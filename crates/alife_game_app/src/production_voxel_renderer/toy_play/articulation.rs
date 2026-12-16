@@ -9,8 +9,7 @@ use bevy::{
 use live_food_projection::CareArt;
 
 pub(super) fn install(app: &mut App) {
-    app.add_observer(articulate)
-        .add_systems(PostUpdate, swing.before(TransformSystems::Propagate));
+    app.add_observer(articulate).add_systems(PostUpdate, swing.before(TransformSystems::Propagate));
 }
 
 #[derive(Component)]
@@ -22,9 +21,7 @@ struct Hinge {
 // The exporter batches the seat or wooden pipes together with the braces.
 // Separate their indices once, retaining every triangle and material attribute.
 fn split_timber(mesh: &Mesh) -> Option<(Mesh, Mesh)> {
-    let VertexAttributeValues::Float32x3(points) =
-        mesh.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()?
-    else {
+    let VertexAttributeValues::Float32x3(points) = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else {
         return None;
     };
     let indices: Vec<_> = mesh.try_indices().ok()?.iter().collect();
@@ -33,9 +30,7 @@ fn split_timber(mesh: &Mesh) -> Option<(Mesh, Mesh)> {
     for face in indices.chunks_exact(3) {
         // The lower brace caps sit outboard, the upper caps meet the crossbar.
         // All hanging timber lies within |x| <= 0.606 and below y = 1.89 m.
-        let fixed = face
-            .iter()
-            .any(|&i| points[i][0].abs() > 0.75 || points[i][1] > 2.);
+        let fixed = face.iter().any(|&i| points[i][0].abs() > 0.75 || points[i][1] > 2.);
         let target = if fixed { &mut braces } else { &mut hanging };
         target.extend(face.iter().map(|&i| i as u32));
     }
@@ -52,11 +47,7 @@ fn articulate(
     ready: On<SceneInstanceReady>,
     art: Query<&SceneRoot, With<CareArt>>,
     children: Query<&Children>,
-    parts: Query<(
-        &GltfMaterialName,
-        &Mesh3d,
-        &MeshMaterial3d<StandardMaterial>,
-    )>,
+    parts: Query<(&GltfMaterialName, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
 ) {
@@ -96,9 +87,7 @@ fn articulate(
             _ => {}
         }
     }
-    commands
-        .entity(ready.entity)
-        .insert(Hinge { pivot, moving });
+    commands.entity(ready.entity).insert(Hinge { pivot, moving });
 }
 
 fn swing(
@@ -118,8 +107,7 @@ fn swing(
             pose.rotation = Quat::from_rotation_y(yaw);
         }
         let rotation = Quat::from_rotation_x(angle);
-        let local = Transform::from_translation(hinge.pivot - rotation * hinge.pivot)
-            .with_rotation(rotation);
+        let local = Transform::from_translation(hinge.pivot - rotation * hinge.pivot).with_rotation(rotation);
         for &part in &hinge.moving {
             if let Ok(mut transform) = parts.get_mut(part) {
                 transform.set_if_neq(local);

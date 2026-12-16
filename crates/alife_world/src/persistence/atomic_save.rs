@@ -8,10 +8,7 @@ use std::{
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn write(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let (staged, mut file) = create_staged_file(parent)?;
     let result = (|| {
         alife_storage::write_all(&staged, &mut file, bytes)?;
@@ -38,11 +35,7 @@ fn create_staged_file(parent: &Path) -> io::Result<(PathBuf, File)> {
             std::process::id(),
             SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-        {
+        match OpenOptions::new().write(true).create_new(true).open(&staged) {
             Ok(file) => return Ok((staged, file)),
             // A previous process may have left recoverable staging data with
             // a reused PID. Keep it intact and allocate a different sibling.

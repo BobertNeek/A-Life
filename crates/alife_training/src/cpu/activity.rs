@@ -8,11 +8,7 @@ pub struct CpuActivityState {
 }
 impl Default for CpuActivityState {
     fn default() -> Self {
-        Self {
-            last_world_tick: None,
-            remaining_atp_q16: BRAIN_ATP_Q16_MAX,
-            source_frame_digest: [0; 4],
-        }
+        Self { last_world_tick: None, remaining_atp_q16: BRAIN_ATP_Q16_MAX, source_frame_digest: [0; 4] }
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -83,8 +79,7 @@ pub fn cpu_activity_budget(
             brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
         },
     )?;
-    let decision =
-        NeuralThrottleDecision::derive(&policy, p, capacity.execution(), identity, pressure)?;
+    let decision = NeuralThrottleDecision::derive(&policy, p, capacity.execution(), identity, pressure)?;
     let work = alife_gpu_backend::derive_executed_work(
         p,
         decision.microsteps,
@@ -92,19 +87,9 @@ pub fn cpu_activity_budget(
         candidates,
         memory_records,
     )?;
-    let debit = policy
-        .cost
-        .q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&work)?)?;
-    let enabled_routes = p
-        .projections()
-        .iter()
-        .map(|r| {
-            decision
-                .enabled_route_ids
-                .binary_search(&r.route_index())
-                .is_ok()
-        })
-        .collect();
+    let debit = policy.cost.q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&work)?)?;
+    let enabled_routes =
+        p.projections().iter().map(|r| decision.enabled_route_ids.binary_search(&r.route_index()).is_ok()).collect();
     Ok(CpuActivityBudget {
         microsteps: decision.microsteps,
         enabled_routes,

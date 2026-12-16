@@ -22,18 +22,15 @@ impl AwakeRestRequestV1 {
             || posture.target.is_some()
             || posture.direction != Vec3f::ZERO
             || !posture.payload.values.is_empty()
-            || bundle.channels.iter().any(|row| {
-                !matches!(
-                    row.channel,
-                    MotorChannel::Posture | MotorChannel::Locomotion
-                )
-            })
+            || bundle
+                .channels
+                .iter()
+                .any(|row| !matches!(row.channel, MotorChannel::Posture | MotorChannel::Locomotion))
         {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         Ok(Self { bundle })
     }
-
     pub fn bundle(&self) -> &MotorCommandBundle {
         &self.bundle
     }
@@ -57,29 +54,15 @@ impl HeadlessWorld {
     ) -> Result<AwakeRestReceiptV1, HeadlessMotorTransactionError> {
         let bundle = request.bundle();
         self.validate_registered_motor_bundle(bundle, world_entity_id)?;
-        let record = self
-            .organism_registry
-            .get(bundle.organism_id)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        if !record
-            .phenotype()
-            .chemistry
-            .biochemical
-            .supports_awake_rest_recovery_v1()
+        let record = self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+        if !record.phenotype().chemistry.biochemical.supports_awake_rest_recovery_v1()
             || record.sleep_phase() != alife_core::SleepPhase::Awake
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
         let before = self.clone();
         let mut recovery = AwakeRestEventV1::NONE;
-        match self.apply_registered_motor_bundle_inner(
-            bundle,
-            world_entity_id,
-            None,
-            None,
-            None,
-            Some(&mut recovery),
-        ) {
+        match self.apply_registered_motor_bundle_inner(bundle, world_entity_id, None, None, None, Some(&mut recovery)) {
             Ok(motor) => Ok(AwakeRestReceiptV1 { motor, recovery }),
             Err(error) => {
                 *self = before;

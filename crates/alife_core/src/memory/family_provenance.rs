@@ -31,9 +31,6 @@ pub struct MemoryFamilySourcesV1 {
 
 impl MemoryFamilySourcesV1 {
     pub(super) fn empty() -> Self {
-        Self {
-            sources: [None; MEMORY_RECALL_TOP_K],
-            category_generalized: false,
-        }
+        Self { sources: [None; MEMORY_RECALL_TOP_K], category_generalized: false }
     }
 }

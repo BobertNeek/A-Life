@@ -11,10 +11,7 @@ pub(super) fn serialize<T: Serialize + ?Sized, S: Serializer>(
         struct Research<'a, T: ?Sized> {
             terminal_context2135_research_record_v1: &'a T,
         }
-        Research {
-            terminal_context2135_research_record_v1: flat,
-        }
-        .serialize(serializer)
+        Research { terminal_context2135_research_record_v1: flat }.serialize(serializer)
     } else {
         flat.serialize(serializer)
     }

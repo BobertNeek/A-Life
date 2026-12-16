@@ -2,10 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ActionKind, ExperiencePatch, OrganismId, PhysicalContactKind, ScaffoldContractError, Tick,
-    Validate,
-};
+use crate::{ActionKind, ExperiencePatch, OrganismId, PhysicalContactKind, ScaffoldContractError, Tick, Validate};
 
 pub const PASSIVE_LIFE_STATISTICS_SCHEMA_VERSION: u16 = 1;
 const Q16_ONE: u32 = 65_535;
@@ -115,17 +112,11 @@ impl BoundedMean {
         if value_q16 > Q16_ONE {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        self.samples = self
-            .samples
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-        self.sum_q16 = self
-            .sum_q16
-            .checked_add(u128::from(value_q16))
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        self.samples = self.samples.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        self.sum_q16 =
+            self.sum_q16.checked_add(u128::from(value_q16)).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         Ok(())
     }
-
     fn reading(self) -> MetricReading {
         if self.samples == 0 {
             return MetricReading::Unknown;
@@ -136,7 +127,6 @@ impl BoundedMean {
             exposures: self.samples,
         }
     }
-
     fn validate(self) -> Result<(), ScaffoldContractError> {
         if self.sum_q16 > u128::from(self.samples).saturating_mul(u128::from(Q16_ONE)) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
@@ -268,50 +258,38 @@ impl PassiveLifeStatistics {
             dialect_divergence: BoundedMean::default(),
         })
     }
-
     pub const fn organism_id(&self) -> OrganismId {
         self.organism_id
     }
-
     pub const fn survival_ticks(&self) -> u64 {
         self.survival_ticks
     }
-
     pub const fn environmental_regime_ticks(&self) -> &[u64; ENVIRONMENTAL_REGIME_COUNT] {
         &self.environmental_regime_ticks
     }
-
     pub fn unknown_environmental_regime_ticks(&self) -> Result<u64, ScaffoldContractError> {
         let known_ticks = self
             .environmental_regime_ticks
             .iter()
             .try_fold(0_u64, |sum, value| sum.checked_add(*value))
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-        self.survival_ticks
-            .checked_sub(known_ticks)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)
+        self.survival_ticks.checked_sub(known_ticks).ok_or(ScaffoldContractError::ScalarOutOfRange)
     }
-
     pub const fn gpu_dispatches(&self) -> u64 {
         self.gpu_dispatches
     }
-
     pub const fn gpu_throttled_dispatches(&self) -> u64 {
         self.gpu_throttled_dispatches
     }
-
     pub const fn heard_token_exposures(&self) -> u64 {
         self.heard_token_exposures
     }
-
     pub const fn narration_utterances(&self) -> u64 {
         self.narration_utterances
     }
-
     pub const fn death_tick(&self) -> Option<Tick> {
         self.death_tick
     }
-
     pub fn observe(&mut self, event: PassiveLifeEvent) -> Result<(), ScaffoldContractError> {
         if self.death_tick.is_some() {
             return Err(ScaffoldContractError::InvalidId);
@@ -332,10 +310,8 @@ impl PassiveLifeStatistics {
                 {
                     return Err(ScaffoldContractError::ScalarOutOfRange);
                 }
-                let survival_ticks = self
-                    .survival_ticks
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+                let survival_ticks =
+                    self.survival_ticks.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
                 let mut environmental_regime_ticks = self.environmental_regime_ticks;
                 if let Some(index) = regime.index() {
                     environmental_regime_ticks[index] = environmental_regime_ticks[index]
@@ -362,27 +338,15 @@ impl PassiveLifeStatistics {
                 self.gpu_dispatches = gpu_dispatches;
                 self.gpu_throttled_dispatches = gpu_throttled_dispatches;
             }
-            PassiveLifeEvent::FoodOutcome { beneficial } => {
-                self.food_success.observe(bool_q16(beneficial))?
+            PassiveLifeEvent::FoodOutcome { beneficial } => self.food_success.observe(bool_q16(beneficial))?,
+            PassiveLifeEvent::PoisonEncounter { avoided } => self.poison_avoidance.observe(bool_q16(avoided))?,
+            PassiveLifeEvent::HazardEncounter { avoided } => self.hazard_avoidance.observe(bool_q16(avoided))?,
+            PassiveLifeEvent::Reproduction { successful } => self.reproduction.observe(bool_q16(successful))?,
+            PassiveLifeEvent::SleepRetention { retained } => self.sleep_retention.observe(bool_q16(retained))?,
+            PassiveLifeEvent::LearningProbe { improvement_q16 } => self.learning_slope.observe(improvement_q16)?,
+            PassiveLifeEvent::ReversalRecovery { ticks_to_recover } => {
+                self.reversal_recovery.observe(Q16_ONE / ticks_to_recover.saturating_add(1))?
             }
-            PassiveLifeEvent::PoisonEncounter { avoided } => {
-                self.poison_avoidance.observe(bool_q16(avoided))?
-            }
-            PassiveLifeEvent::HazardEncounter { avoided } => {
-                self.hazard_avoidance.observe(bool_q16(avoided))?
-            }
-            PassiveLifeEvent::Reproduction { successful } => {
-                self.reproduction.observe(bool_q16(successful))?
-            }
-            PassiveLifeEvent::SleepRetention { retained } => {
-                self.sleep_retention.observe(bool_q16(retained))?
-            }
-            PassiveLifeEvent::LearningProbe { improvement_q16 } => {
-                self.learning_slope.observe(improvement_q16)?
-            }
-            PassiveLifeEvent::ReversalRecovery { ticks_to_recover } => self
-                .reversal_recovery
-                .observe(Q16_ONE / ticks_to_recover.saturating_add(1))?,
             PassiveLifeEvent::VocabularyGrounding { correct } => {
                 self.vocabulary_grounding.observe(bool_q16(correct))?
             }
@@ -394,71 +358,43 @@ impl PassiveLifeStatistics {
                 }
             }
             PassiveLifeEvent::NarrationUtterance => {
-                self.narration_utterances = self
-                    .narration_utterances
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+                self.narration_utterances =
+                    self.narration_utterances.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
             }
-            PassiveLifeEvent::Narration { faithful } => {
-                self.narration_fidelity.observe(bool_q16(faithful))?
-            }
+            PassiveLifeEvent::Narration { faithful } => self.narration_fidelity.observe(bool_q16(faithful))?,
             PassiveLifeEvent::PeerCommunication { successful } => {
                 self.peer_communication.observe(bool_q16(successful))?
             }
-            PassiveLifeEvent::DialectTransfer { successful } => {
-                self.dialect_transfer.observe(bool_q16(successful))?
-            }
-            PassiveLifeEvent::DialectDivergence { distance_q16 } => {
-                self.dialect_divergence.observe(distance_q16)?
-            }
+            PassiveLifeEvent::DialectTransfer { successful } => self.dialect_transfer.observe(bool_q16(successful))?,
+            PassiveLifeEvent::DialectDivergence { distance_q16 } => self.dialect_divergence.observe(distance_q16)?,
         }
         Ok(())
     }
-
-    pub fn observe_sealed_patch(
-        &mut self,
-        patch: &ExperiencePatch,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn observe_sealed_patch(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
         patch.validate_contract()?;
         self.observe_sealed_patch_runtime(patch)
     }
 
     /// Updates passive life statistics in-place from an already-validated sealed
     /// patch without cloning `self` or re-running full patch validation.
-    pub fn observe_sealed_patch_runtime(
-        &mut self,
-        patch: &ExperiencePatch,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn observe_sealed_patch_runtime(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
         if patch.header().organism_id != self.organism_id {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         if self.death_tick.is_some() {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let heard = patch
-            .pre_action()
-            .perception()
-            .sensory()
-            .language_context
-            .heard_tokens
-            .iter()
-            .flatten()
-            .count() as u64;
-        let next_heard = self
-            .heard_token_exposures
-            .checked_add(heard)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        let heard =
+            patch.pre_action().perception().sensory().language_context.heard_tokens.iter().flatten().count() as u64;
+        let next_heard =
+            self.heard_token_exposures.checked_add(heard).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         let outcome = patch.outcome();
         let consumed = outcome.physical.contact == PhysicalContactKind::Consumed;
         let beneficial = !(outcome.pain_delta.raw() > 0.0 || outcome.reward_valence.raw() < 0.0);
         let vocalized = patch.decision().selected_action.kind == ActionKind::Vocalize;
         if consumed
             && (self.food_success.samples == u64::MAX
-                || self
-                    .food_success
-                    .sum_q16
-                    .checked_add(u128::from(bool_q16(beneficial)))
-                    .is_none())
+                || self.food_success.sum_q16.checked_add(u128::from(bool_q16(beneficial))).is_none())
         {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
@@ -474,12 +410,7 @@ impl PassiveLifeStatistics {
         }
         Ok(())
     }
-
-    pub fn finalize(
-        &mut self,
-        death_tick: Tick,
-        death_reason: impl Into<String>,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn finalize(&mut self, death_tick: Tick, death_reason: impl Into<String>) -> Result<(), ScaffoldContractError> {
         let death_reason = death_reason.into();
         if self.death_tick.is_some()
             || death_tick.raw() < self.last_tick.raw()
@@ -492,7 +423,6 @@ impl PassiveLifeStatistics {
         self.death_reason = Some(death_reason);
         self.validate_contract()
     }
-
     pub fn metric(&self, kind: PassiveMetricKind) -> MetricReading {
         match kind {
             PassiveMetricKind::SurvivalTicks => {
@@ -500,9 +430,7 @@ impl PassiveLifeStatistics {
                     MetricReading::Unknown
                 } else {
                     MetricReading::Measured {
-                        value_q16: u32::try_from(self.survival_ticks)
-                            .unwrap_or(Q16_ONE)
-                            .min(Q16_ONE),
+                        value_q16: u32::try_from(self.survival_ticks).unwrap_or(Q16_ONE).min(Q16_ONE),
                         exposures: self.survival_ticks,
                     }
                 }
@@ -518,9 +446,7 @@ impl PassiveLifeStatistics {
             PassiveMetricKind::ReversalRecovery => self.reversal_recovery.reading(),
             PassiveMetricKind::VocabularyGrounding => self.vocabulary_grounding.reading(),
             PassiveMetricKind::UnaidedComprehension => self.unaided_comprehension.reading(),
-            PassiveMetricKind::SlmAssistedComprehension => {
-                self.slm_assisted_comprehension.reading()
-            }
+            PassiveMetricKind::SlmAssistedComprehension => self.slm_assisted_comprehension.reading(),
             PassiveMetricKind::NarrationFidelity => self.narration_fidelity.reading(),
             PassiveMetricKind::PeerCommunication => self.peer_communication.reading(),
             PassiveMetricKind::DialectTransfer => self.dialect_transfer.reading(),
@@ -529,9 +455,7 @@ impl PassiveLifeStatistics {
                 if self.gpu_dispatches == 0 {
                     MetricReading::Unknown
                 } else {
-                    let unthrottled = self
-                        .gpu_dispatches
-                        .saturating_sub(self.gpu_throttled_dispatches);
+                    let unthrottled = self.gpu_dispatches.saturating_sub(self.gpu_throttled_dispatches);
                     MetricReading::Measured {
                         value_q16: ratio_q16(unthrottled, self.gpu_dispatches),
                         exposures: self.gpu_dispatches,
@@ -540,7 +464,6 @@ impl PassiveLifeStatistics {
             }
         }
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         <Self as Validate>::validate_contract(self)
     }
@@ -562,13 +485,8 @@ impl Validate for PassiveLifeStatistics {
         }
         self.organism_id.validate()?;
         if self.death_tick.is_some() != self.death_reason.is_some()
-            || self
-                .death_tick
-                .is_some_and(|tick| tick.raw() < self.last_tick.raw())
-            || self
-                .death_reason
-                .as_ref()
-                .is_some_and(|reason| reason.trim().is_empty() || reason.chars().count() > 160)
+            || self.death_tick.is_some_and(|tick| tick.raw() < self.last_tick.raw())
+            || self.death_reason.as_ref().is_some_and(|reason| reason.trim().is_empty() || reason.chars().count() > 160)
         {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -608,7 +526,6 @@ fn ratio_q16(numerator: u64, denominator: u64) -> u32 {
     if denominator == 0 {
         return 0;
     }
-    let value = (u128::from(numerator) * u128::from(Q16_ONE) + u128::from(denominator / 2))
-        / u128::from(denominator);
+    let value = (u128::from(numerator) * u128::from(Q16_ONE) + u128::from(denominator / 2)) / u128::from(denominator);
     u32::try_from(value).unwrap_or(Q16_ONE).min(Q16_ONE)
 }

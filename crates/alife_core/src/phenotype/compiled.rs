@@ -4,8 +4,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    ActivationFunction, ActiveTilePolicy, BiologicalPriority, CandidateActionFamily, LobeKind,
-    ProjectionType, ScaffoldContractError, UpdateCadence,
+    ActivationFunction, ActiveTilePolicy, BiologicalPriority, CandidateActionFamily, LobeKind, ProjectionType,
+    ScaffoldContractError, UpdateCadence,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -37,17 +37,10 @@ impl NeuronDynamics {
     pub const fn homeostatic_gain(&self) -> f32 {
         self.homeostatic_gain
     }
-
     pub(super) fn validate(&self) -> Result<(), ScaffoldContractError> {
-        if ![
-            self.bias,
-            self.leak,
-            self.activity_ema_decay,
-            self.metabolic_decay,
-            self.homeostatic_gain,
-        ]
-        .into_iter()
-        .all(f32::is_finite)
+        if ![self.bias, self.leak, self.activity_ema_decay, self.metabolic_decay, self.homeostatic_gain]
+            .into_iter()
+            .all(f32::is_finite)
             || !(0.0..=1.0).contains(&self.leak)
             || !(0.0..=1.0).contains(&self.activity_ema_decay)
             || !(0.0..=1.0).contains(&self.metabolic_decay)
@@ -57,7 +50,6 @@ impl NeuronDynamics {
         }
         Ok(())
     }
-
     pub(super) const fn new(
         bias: f32,
         leak: f32,
@@ -66,14 +58,7 @@ impl NeuronDynamics {
         metabolic_decay: f32,
         homeostatic_gain: f32,
     ) -> Self {
-        Self {
-            bias,
-            leak,
-            activation,
-            activity_ema_decay,
-            metabolic_decay,
-            homeostatic_gain,
-        }
+        Self { bias, leak, activation, activity_ema_decay, metabolic_decay, homeostatic_gain }
     }
 }
 
@@ -156,12 +141,7 @@ impl DecoderSynapseCoordinate {
         input_lane: u16,
         motor_index: u16,
     ) -> Self {
-        Self {
-            head,
-            family,
-            input_lane,
-            motor_index,
-        }
+        Self { head, family, input_lane, motor_index }
     }
 }
 
@@ -174,14 +154,12 @@ pub enum CompiledSynapseKind {
 impl CompiledSynapseKind {
     pub const RECURRENT_RAW: u32 = 1;
     pub const DECODER_RAW: u32 = 2;
-
     pub const fn kind_raw(self) -> u32 {
         match self {
             Self::Recurrent => Self::RECURRENT_RAW,
             Self::Decoder(_) => Self::DECODER_RAW,
         }
     }
-
     pub fn validate_kind_raw(raw: u32) -> Result<(), ScaffoldContractError> {
         match raw {
             Self::RECURRENT_RAW | Self::DECODER_RAW => Ok(()),
@@ -231,15 +209,7 @@ impl CompiledSynapse {
         route_index: u16,
         kind: CompiledSynapseKind,
     ) -> Self {
-        Self {
-            source,
-            target,
-            genetic_weight,
-            alpha,
-            route_index,
-            receptor_index: 0,
-            kind,
-        }
+        Self { source, target, genetic_weight, alpha, route_index, receptor_index: 0, kind }
     }
     pub(super) fn set_receptor_index(&mut self, receptor_index: u16) {
         self.receptor_index = receptor_index;
@@ -248,10 +218,7 @@ impl CompiledSynapse {
         self.genetic_weight = genetic_weight;
     }
     pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
-        if !self.genetic_weight.is_finite()
-            || !self.alpha.is_finite()
-            || !(0.0..=1.0).contains(&self.alpha)
-        {
+        if !self.genetic_weight.is_finite() || !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
@@ -286,21 +253,16 @@ impl<'de> Deserialize<'de> for CompiledSynapse {
             kind: KindWire,
         }
         let w = Wire::deserialize(deserializer)?;
-        let kind =
-            match w.kind {
-                KindWire::Recurrent => CompiledSynapseKind::Recurrent,
-                KindWire::Decoder(c) => CompiledSynapseKind::Decoder(
-                    DecoderSynapseCoordinate::new(c.head, c.family, c.input_lane, c.motor_index),
-                ),
-            };
-        let mut value = Self::new(
-            w.source,
-            w.target,
-            w.genetic_weight,
-            w.alpha,
-            w.route_index,
-            kind,
-        );
+        let kind = match w.kind {
+            KindWire::Recurrent => CompiledSynapseKind::Recurrent,
+            KindWire::Decoder(c) => CompiledSynapseKind::Decoder(DecoderSynapseCoordinate::new(
+                c.head,
+                c.family,
+                c.input_lane,
+                c.motor_index,
+            )),
+        };
+        let mut value = Self::new(w.source, w.target, w.genetic_weight, w.alpha, w.route_index, kind);
         value.set_receptor_index(w.receptor_index);
         value.validate_local().map_err(D::Error::custom)?;
         Ok(value)
@@ -382,8 +344,7 @@ impl CompiledProjection {
         }
     }
     pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
-        if self.delay_microsteps != 0 || self.synapse_start.checked_add(self.synapse_len).is_none()
-        {
+        if self.delay_microsteps != 0 || self.synapse_start.checked_add(self.synapse_len).is_none() {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())

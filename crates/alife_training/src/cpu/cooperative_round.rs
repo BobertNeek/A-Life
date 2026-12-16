@@ -1,9 +1,8 @@
-//! One explicit offline CPU round. Collectors never own a learner, and a result
-//! is not an accepted native continuation or a request to replace any lineage.
+//! One explicit offline CPU round.
 use super::{collector_output, round_output, *};
 use crate::{
-    resolve_isolated_training_output, FoundationTrainingBackendV1, FoundationTrainingHandoffV1,
-    PpoConfig, PpoUpdateReceipt,
+    resolve_isolated_training_output, FoundationTrainingBackendV1, FoundationTrainingHandoffV1, PpoConfig,
+    PpoUpdateReceipt,
 };
 use alife_core::PhenotypeCompiler;
 use serde::{Deserialize, Serialize};
@@ -23,20 +22,19 @@ const MAX_SHARD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 fn digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    serde_json::to_writer(&mut hash, value)?;
-    Ok(hash.finalize().into())
+    let mut h = Sha256::new();
+    h.update(domain);
+    serde_json::to_writer(&mut h, value)?;
+    Ok(h.finalize().into())
 }
 fn exact(a: &impl Serialize, b: &impl Serialize) -> Result<bool> {
     Ok(digest(b"ALIFE-CPU-ROUND-EXACT", a)? == digest(b"ALIFE-CPU-ROUND-EXACT", b)?)
 }
 
-/// The caller approves the exact assignment and raw collector-commit.json bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuCooperativeRoundMemberV1 {
@@ -44,8 +42,6 @@ pub struct CpuCooperativeRoundMemberV1 {
     pub collector_commit_sha256: [u8; 32],
 }
 
-/// Fixed membership, sampling provenance and optimizer budget. Paths are supplied
-/// separately; neither a directory scan nor an accepted-source selector fills it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuCooperativeRoundPlanV1 {
@@ -56,11 +52,11 @@ pub struct CpuCooperativeRoundPlanV1 {
     pub config: PpoConfig,
     pub window_ticks: usize,
     pub burn_in: usize,
-    /// Number of complete windows in each effective batch, as in the learner.
     pub effective_batch_size: usize,
     pub members: Vec<CpuCooperativeRoundMemberV1>,
     pub payload_sha256: [u8; 32],
 }
+
 impl CpuCooperativeRoundPlanV1 {
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
@@ -73,11 +69,7 @@ impl CpuCooperativeRoundPlanV1 {
         effective_batch_size: usize,
         mut members: Vec<CpuCooperativeRoundMemberV1>,
     ) -> Result<Self> {
-        members.sort_by(|a, b| {
-            a.assignment
-                .collector_run_id
-                .cmp(&b.assignment.collector_run_id)
-        });
+        members.sort_by(|a, b| a.assignment.collector_run_id.cmp(&b.assignment.collector_run_id));
         let mut plan = Self {
             schema_version: 1,
             round_id,
@@ -94,6 +86,7 @@ impl CpuCooperativeRoundPlanV1 {
         plan.validate()?;
         Ok(plan)
     }
+
     fn digest(&self) -> Result<[u8; 32]> {
         digest(
             b"ALIFE-CPU-COOPERATIVE-ROUND-PLAN-V1",
@@ -110,6 +103,7 @@ impl CpuCooperativeRoundPlanV1 {
             ),
         )
     }
+
     pub(super) fn validate(&self) -> Result<()> {
         self.config.validate()?;
         if self.schema_version != 1
@@ -118,10 +112,7 @@ impl CpuCooperativeRoundPlanV1 {
             || self.source_handoff_sha256 == [0; 32]
             || self.payload_sha256 != self.digest()?
             || self.window_ticks == 0
-            || self
-                .window_ticks
-                .checked_add(self.burn_in)
-                .is_none_or(|n| n > crate::MAX_TRAINING_SEQUENCE_TICKS)
+            || self.window_ticks.checked_add(self.burn_in).is_none_or(|n| n > crate::MAX_TRAINING_SEQUENCE_TICKS)
             || self.effective_batch_size == 0
             || self.config.value_coefficient <= 0.
             || self.config.epochs as usize > MAX_OPTIMIZER_UPDATES
@@ -130,20 +121,16 @@ impl CpuCooperativeRoundPlanV1 {
         {
             return Err(invalid("invalid or unbounded cooperative round plan").into());
         }
-        let mut previous: Option<&str> = None;
-        let mut decisions = 0u64;
-        for member in &self.members {
-            member.assignment.validate()?;
-            let run = member.assignment.collector_run_id.as_str();
-            if previous.is_some_and(|p| p >= run) || member.collector_commit_sha256 == [0; 32] {
+        let (mut prev, mut decisions) = (None::<&str>, 0u64);
+        for m in &self.members {
+            m.assignment.validate()?;
+            let run = m.assignment.collector_run_id.as_str();
+            if prev.is_some_and(|p| p >= run) || m.collector_commit_sha256 == [0; 32] {
                 return Err(invalid("round members must be unique and canonically ordered").into());
             }
-            previous = Some(run);
+            prev = Some(run);
             decisions = decisions
-                .checked_add(u64::from(
-                    member.assignment.sampling_counter_end
-                        - member.assignment.sampling_counter_start,
-                ))
+                .checked_add(u64::from(m.assignment.sampling_counter_end - m.assignment.sampling_counter_start))
                 .ok_or_else(|| invalid("round decision count overflow"))?;
         }
         if decisions > MAX_DECISIONS {
@@ -159,8 +146,6 @@ pub struct CpuCooperativeRoundInput {
     pub directory: PathBuf,
 }
 
-/// A self-contained, recoverable optimizer result. Both checkpoints use the
-/// existing handoff codec; private collector hosts remain in their own outputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuCooperativeRoundResultV1 {
@@ -175,6 +160,7 @@ pub struct CpuCooperativeRoundResultV1 {
     pub window_trajectories: Vec<CpuCollectorTrajectoryId>,
     pub payload_sha256: [u8; 32],
 }
+
 impl CpuCooperativeRoundResultV1 {
     fn digest(&self) -> Result<[u8; 32]> {
         digest(
@@ -192,21 +178,17 @@ impl CpuCooperativeRoundResultV1 {
             ),
         )
     }
+
     pub(super) fn validate(&self) -> Result<()> {
         self.plan.validate()?;
         let (mut trainer, _) = restore_source(&self.source_handoff, &self.plan)?;
         self.output_handoff.validate()?;
-        let before = &self.source_handoff;
-        let after = &self.output_handoff;
+        let (before, after) = (&self.source_handoff, &self.output_handoff);
         let delta = after
             .actor
             .optimizer_step
             .checked_sub(before.actor.optimizer_step)
             .ok_or_else(|| invalid("round actor optimizer moved backwards"))?;
-        let critic_delta = after
-            .value
-            .optimizer_step
-            .checked_sub(before.value.optimizer_step);
         let batches = self.windows.div_ceil(self.plan.effective_batch_size);
         let max_updates = batches
             .checked_mul(self.plan.config.epochs as usize)
@@ -220,42 +202,29 @@ impl CpuCooperativeRoundResultV1 {
             || self.training_rows > MAX_DECISIONS as usize
             || max_updates > MAX_OPTIMIZER_UPDATES
             || self.window_trajectories.len() != self.windows
-            || critic_delta != Some(delta)
+            || after.value.optimizer_step.checked_sub(before.value.optimizer_step) != Some(delta)
             || self.update.collection_policy_version != self.plan.snapshot.policy_version
             || self.update.actor_optimizer_step != after.actor.optimizer_step
             || self.update.value_optimizer_step != after.value.optimizer_step
             || self.update.completed_epochs as usize != delta as usize / batches.max(1)
-            || self.update.mean_kl_before_updates.len()
-                != delta as usize + usize::from(self.update.stopped_for_kl)
+            || self.update.mean_kl_before_updates.len() != delta as usize + usize::from(self.update.stopped_for_kl)
             || (self.update.stopped_for_kl && delta as usize >= max_updates)
             || (!self.update.stopped_for_kl && delta as usize != max_updates)
-            || self
-                .update
-                .mean_kl_before_updates
-                .iter()
-                .enumerate()
-                .any(|(i, kl)| {
-                    !kl.is_finite()
-                        || ((*kl > self.plan.config.target_kl)
-                            != (self.update.stopped_for_kl
-                                && i + 1 == self.update.mean_kl_before_updates.len()))
-                })
+            || self.update.mean_kl_before_updates.iter().enumerate().any(|(i, kl)| {
+                !kl.is_finite()
+                    || ((*kl > self.plan.config.target_kl)
+                        != (self.update.stopped_for_kl && i + 1 == self.update.mean_kl_before_updates.len()))
+            })
         {
             return Err(invalid("invalid cooperative optimizer result or budget").into());
         }
         let mut last_run: Option<&str> = None;
-        for trajectory in &self.window_trajectories {
-            let run = trajectory.collector_run_id.as_str();
-            if last_run.is_some_and(|last| last > run)
-                || !self
-                    .plan
-                    .members
-                    .iter()
-                    .any(|m| m.assignment.collector_run_id == run)
+        for t in &self.window_trajectories {
+            let run = t.collector_run_id.as_str();
+            if last_run.is_some_and(|l| l > run)
+                || !self.plan.members.iter().any(|m| m.assignment.collector_run_id == run)
             {
-                return Err(
-                    invalid("result trajectory order or membership differs from plan").into(),
-                );
+                return Err(invalid("result trajectory order or membership differs from plan").into());
             }
             last_run = Some(run);
         }
@@ -275,9 +244,7 @@ impl CpuCooperativeRoundResultV1 {
         }
         for i in 0..before.actor.weights.len() {
             if before.actor.stage_mask.is_trainable(i) {
-                if before.actor.update_ages[i].checked_add(delta)
-                    != Some(after.actor.update_ages[i])
-                {
+                if before.actor.update_ages[i].checked_add(delta) != Some(after.actor.update_ages[i]) {
                     return Err(invalid("round reset a trainable coordinate age").into());
                 }
             } else if before.actor.weights[i].to_bits() != after.actor.weights[i].to_bits()
@@ -297,10 +264,10 @@ impl CpuCooperativeRoundResultV1 {
         if !exact(&expected_inputs, &after.compiler_inputs)? {
             return Err(invalid("round changed inherited compiler inputs").into());
         }
-        let mut checkpoint = after.actor.clone();
-        checkpoint.phenotype_hash = before.actor.phenotype_hash;
-        checkpoint.source_foundation_digest = before.actor.source_foundation_digest;
-        trainer.restore_checkpoint(checkpoint)?;
+        let mut cp = after.actor.clone();
+        cp.phenotype_hash = before.actor.phenotype_hash;
+        cp.source_foundation_digest = before.actor.source_foundation_digest;
+        trainer.restore_checkpoint(cp)?;
         trainer.rebind_for_next_cohort(phenotype, asset)?;
         let before_stage = before
             .compiler_inputs
@@ -324,10 +291,7 @@ impl CpuCooperativeRoundResultV1 {
 fn compile_round_output(
     source: &FoundationTrainingHandoffV1,
     asset: alife_core::FoundationWeightAsset,
-) -> Result<(
-    alife_core::BrainPhenotype,
-    alife_core::PhenotypeCompilerInputs,
-)> {
+) -> Result<(alife_core::BrainPhenotype, alife_core::PhenotypeCompilerInputs)> {
     Ok(PhenotypeCompiler::compile_n2048_foundation_candidate(
         source.compiler_inputs.genome().clone(),
         source.compiler_inputs.development().clone(),
@@ -345,11 +309,7 @@ fn restore_source(
         return Err(invalid("round needs the exact prior CPU policy version").into());
     }
     let admitted = source.clone().admit()?;
-    let trainer = CpuFoundationTrainer::from_checkpoint(
-        admitted.phenotype,
-        admitted.foundation,
-        admitted.actor,
-    )?;
+    let trainer = CpuFoundationTrainer::from_checkpoint(admitted.phenotype, admitted.foundation, admitted.actor)?;
     let value = CpuValueHead::from_checkpoint(admitted.value)?;
     if CpuCollectionSnapshotV1::capture(
         &trainer,
@@ -370,46 +330,31 @@ struct RoundInputs {
 }
 impl RoundInputs {
     fn load_shards(&self, plan: &CpuCooperativeRoundPlanV1) -> Result<Vec<CpuCollectorShardV1>> {
-        if collector_output::fingerprint(&self.source_path, false)?.sha256
-            != plan.source_handoff_sha256
-        {
+        if collector_output::fingerprint(&self.source_path, false)?.sha256 != plan.source_handoff_sha256 {
             return Err(invalid("round source handoff bytes changed").into());
         }
         let mut shards = Vec::with_capacity(plan.members.len());
-        for (member, directory) in plan.members.iter().zip(&self.directories) {
-            let commit = directory.join(CPU_COLLECTOR_COMMIT_FILE);
-            if collector_output::fingerprint(&commit, false)?.sha256
-                != member.collector_commit_sha256
-            {
+        for (m, dir) in plan.members.iter().zip(&self.directories) {
+            let commit = dir.join(CPU_COLLECTOR_COMMIT_FILE);
+            if collector_output::fingerprint(&commit, false)?.sha256 != m.collector_commit_sha256 {
                 return Err(invalid("round collector commit bytes changed").into());
             }
-            let shard = read_cpu_collector_output(directory)?;
-            if collector_output::fingerprint(&commit, false)?.sha256
-                != member.collector_commit_sha256
-                || shard.assignment != member.assignment
+            let shard = read_cpu_collector_output(dir)?;
+            if collector_output::fingerprint(&commit, false)?.sha256 != m.collector_commit_sha256
+                || shard.assignment != m.assignment
                 || shard.snapshot != plan.snapshot
             {
-                return Err(
-                    invalid("round shard assignment or frozen snapshot differs from plan").into(),
-                );
+                return Err(invalid("round shard assignment or frozen snapshot differs from plan").into());
             }
             shards.push(shard);
         }
         Ok(shards)
     }
     fn verify(&self, plan: &CpuCooperativeRoundPlanV1) -> Result<()> {
-        // Revalidate all private/source artifacts too, not just the shard seals.
-        for shard in self.load_shards(plan)? {
-            drop(shard);
-        }
-        Ok(())
+        self.load_shards(plan).map(|_| ())
     }
 }
 
-/// Execute at most the fixed plan's PPO budget using locally owned optimizers.
-/// Bad evidence cannot mutate caller state. Retrying a committed/completed staged
-/// result never learns again. Caller exclusively owns `output`; care scheduling,
-/// seed reservation, prior-cache isolation and promotion are outside this API.
 pub fn run_cpu_cooperative_round(
     source_handoff: &Path,
     plan: &CpuCooperativeRoundPlanV1,
@@ -420,72 +365,55 @@ pub fn run_cpu_cooperative_round(
     if collector_directories.len() != plan.members.len() {
         return Err(invalid("round collector inventory is incomplete").into());
     }
-    let mut supplied = BTreeMap::new();
-    let mut roots = BTreeSet::new();
-    for input in collector_directories {
-        let directory = collector_output::owned_root(&input.directory)?;
-        if supplied
-            .insert(input.collector_run_id.as_str(), directory.clone())
-            .is_some()
-            || !roots.insert(directory)
-        {
+    let (mut supplied, mut roots) = (BTreeMap::new(), BTreeSet::new());
+    for inp in collector_directories {
+        let dir = collector_output::owned_root(&inp.directory)?;
+        if supplied.insert(inp.collector_run_id.as_str(), dir.clone()).is_some() || !roots.insert(dir) {
             return Err(invalid("round collector inventory contains duplicates").into());
         }
     }
-    let directories = plan
+    let directories: Vec<_> = plan
         .members
         .iter()
-        .map(|member| {
+        .map(|m| {
             supplied
-                .get(member.assignment.collector_run_id.as_str())
+                .get(m.assignment.collector_run_id.as_str())
                 .cloned()
                 .ok_or_else(|| invalid("round is missing a planned collector"))
         })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<std::result::Result<_, _>>()?;
     let source_path = source_handoff.canonicalize()?;
-    let mut preserved = directories.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    let mut preserved: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
     preserved.push(&source_path);
     let output = resolve_isolated_training_output(output, preserved)?;
     if fs::symlink_metadata(&source_path)?.len() > MAX_SOURCE_BYTES {
         return Err(invalid("round source exceeds byte limit").into());
     }
-    // Bound the aggregate before materializing any replay arrays.
     let mut shard_bytes = 0u64;
-    for (member, directory) in plan.members.iter().zip(&directories) {
-        let commit_path = directory.join(CPU_COLLECTOR_COMMIT_FILE);
-        if collector_output::fingerprint(&commit_path, false)?.sha256
-            != member.collector_commit_sha256
-        {
+    for (m, dir) in plan.members.iter().zip(&directories) {
+        let commit_path = dir.join(CPU_COLLECTOR_COMMIT_FILE);
+        if collector_output::fingerprint(&commit_path, false)?.sha256 != m.collector_commit_sha256 {
             return Err(invalid("round collector commit differs from plan").into());
         }
-        let commit: CpuCollectorOutputCommit =
-            collector_output::read_json(&commit_path, MAX_COMMIT_BYTES)?;
+        let commit: CpuCollectorOutputCommit = collector_output::read_json(&commit_path, MAX_COMMIT_BYTES)?;
         let bytes = commit
             .artifacts
             .get(CPU_COLLECTOR_SHARD_FILE)
             .ok_or_else(|| invalid("round collector lacks shard artifact"))?
             .encoded_bytes;
-        if fs::symlink_metadata(directory.join(CPU_COLLECTOR_SHARD_FILE))?.len() != bytes {
+        if fs::symlink_metadata(dir.join(CPU_COLLECTOR_SHARD_FILE))?.len() != bytes {
             return Err(invalid("round shard byte length changed").into());
         }
         shard_bytes = shard_bytes
             .checked_add(bytes)
-            .filter(|n| *n <= MAX_SHARD_BYTES)
+            .filter(|&n| n <= MAX_SHARD_BYTES)
             .ok_or_else(|| invalid("round exceeds aggregate shard byte limit"))?;
     }
-    let inputs = RoundInputs {
-        source_path,
-        directories,
-    };
-    let source: FoundationTrainingHandoffV1 =
-        collector_output::read_json(&inputs.source_path, MAX_SOURCE_BYTES)?;
+    let inputs = RoundInputs { source_path, directories };
+    let source: FoundationTrainingHandoffV1 = collector_output::read_json(&inputs.source_path, MAX_SOURCE_BYTES)?;
     let (mut trainer, mut value) = restore_source(&source, plan)?;
     let shards = inputs.load_shards(plan)?;
-    let assignments = plan
-        .members
-        .iter()
-        .map(|m| m.assignment.clone())
-        .collect::<Vec<_>>();
+    let assignments: Vec<_> = plan.members.iter().map(|m| m.assignment.clone()).collect();
     let cohort = admit_cpu_collector_shards(
         &trainer,
         &value,
@@ -506,22 +434,15 @@ pub fn run_cpu_cooperative_round(
     if windows == 0 || windows > MAX_DECISIONS as usize || training_rows > MAX_DECISIONS as usize {
         return Err(invalid("round has no loss rows or exceeds its window bound").into());
     }
-    let max_updates = windows
-        .div_ceil(plan.effective_batch_size)
-        .checked_mul(plan.config.epochs as usize)
-        .filter(|n| *n <= MAX_OPTIMIZER_UPDATES)
-        .ok_or_else(|| invalid("round exceeds its optimizer update bound"))?;
-    let max_updates = u32::try_from(max_updates)?;
-    if source
-        .actor
-        .optimizer_step
-        .checked_add(max_updates)
-        .is_none()
-        || source
-            .value
-            .optimizer_step
-            .checked_add(max_updates)
-            .is_none()
+    let max_updates = u32::try_from(
+        windows
+            .div_ceil(plan.effective_batch_size)
+            .checked_mul(plan.config.epochs as usize)
+            .filter(|&n| n <= MAX_OPTIMIZER_UPDATES)
+            .ok_or_else(|| invalid("round exceeds its optimizer update bound"))?,
+    )?;
+    if source.actor.optimizer_step.checked_add(max_updates).is_none()
+        || source.value.optimizer_step.checked_add(max_updates).is_none()
     {
         return Err(invalid("round optimizer budget would overflow retained integer steps").into());
     }
@@ -532,13 +453,8 @@ pub fn run_cpu_cooperative_round(
         inputs.verify(plan)?;
         return Ok(result);
     }
-    let update = cohort.train(
-        &mut trainer,
-        &mut value,
-        &source.compiler_inputs,
-        plan.config,
-        plan.effective_batch_size,
-    )?;
+    let update =
+        cohort.train(&mut trainer, &mut value, &source.compiler_inputs, plan.config, plan.effective_batch_size)?;
     let output_handoff = if trainer.optimizer_step() == source.actor.optimizer_step {
         source.clone()
     } else {

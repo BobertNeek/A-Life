@@ -65,16 +65,9 @@ pub struct PortableMemoryBankAssetV2 {
 pub enum MemoryUpdateKind {
     IgnoredLowInformation,
     IgnoredLowerRetention,
-    Inserted {
-        inserted: MemoryId,
-    },
-    Merged {
-        into: MemoryId,
-    },
-    Evicted {
-        removed: MemoryId,
-        inserted: MemoryId,
-    },
+    Inserted { inserted: MemoryId },
+    Merged { into: MemoryId },
+    Evicted { removed: MemoryId, inserted: MemoryId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,10 +152,7 @@ pub struct MemoryCompactionCheckpoint {
 
 impl MemoryCompactionCheckpoint {
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != MEMORY_RECALL_SCHEMA_VERSION
-            || self.organism_id_raw == 0
-            || self.next_cycle_id == 0
-        {
+        if self.schema_version != MEMORY_RECALL_SCHEMA_VERSION || self.organism_id_raw == 0 || self.next_cycle_id == 0 {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         match self.phase {
@@ -209,12 +199,7 @@ impl MemoryCompactionCheckpoint {
                     Ok(())
                 }
             }
-            MemoryCompactionPhase::Committed {
-                cycle_id,
-                output_generation,
-                output_digest,
-                receipt,
-            } => {
+            MemoryCompactionPhase::Committed { cycle_id, output_generation, output_digest, receipt } => {
                 if self.last_committed_cycle_id != Some(cycle_id)
                     || self.next_cycle_id != cycle_id.saturating_add(1)
                     || self.active_generation != output_generation
@@ -268,10 +253,7 @@ impl PartialEq for MemorySidecarState {
 }
 
 impl MemorySidecarState {
-    pub fn new(
-        organism_id: OrganismId,
-        config: MemoryBankConfig,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new(organism_id: OrganismId, config: MemoryBankConfig) -> Result<Self, ScaffoldContractError> {
         Self::new_profiled(
             organism_id,
             crate::SensorProfileIdentity {
@@ -282,7 +264,6 @@ impl MemorySidecarState {
             config,
         )
     }
-
     pub fn new_profiled(
         organism_id: OrganismId,
         profile: crate::SensorProfileIdentity,
@@ -312,19 +293,15 @@ impl MemorySidecarState {
             staged_bank: None,
         })
     }
-
     pub const fn organism_id(&self) -> OrganismId {
         self.organism_id
     }
-
     pub const fn profile(&self) -> crate::SensorProfileIdentity {
         self.profile
     }
-
     pub const fn bank(&self) -> &MemoryBank {
         &self.bank
     }
-
     pub fn run_bounded_sleep_transaction(
         &mut self,
         consolidator: &SleepConsolidator,
@@ -335,23 +312,11 @@ impl MemorySidecarState {
         topology: &mut TopologySidecar,
     ) -> Result<SleepWorkReceipt, ScaffoldContractError> {
         evidence.validate_contract()?;
-        if evidence
-            .prediction_targets
-            .iter()
-            .any(|target| target.organism_id != self.organism_id)
-        {
+        if evidence.prediction_targets.iter().any(|target| target.organism_id != self.organism_id) {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        consolidator.run_bounded_transaction(
-            homeostasis,
-            tick,
-            evidence,
-            &mut self.bank,
-            predictor,
-            topology,
-        )
+        consolidator.run_bounded_transaction(homeostasis, tick, evidence, &mut self.bank, predictor, topology)
     }
-
     pub fn compaction_checkpoint(&self) -> &MemoryCompactionCheckpoint {
         if !self.runtime_checks_deferred {
             return &self.compaction;
@@ -368,7 +333,6 @@ impl MemorySidecarState {
             checkpoint
         })
     }
-
     fn materialize_checkpoint(&mut self) {
         if self.runtime_checks_deferred {
             self.compaction = *self.compaction_checkpoint();
@@ -376,45 +340,29 @@ impl MemorySidecarState {
             self.canonical_checkpoint.take();
         }
     }
-
     pub fn runtime_generation_binding(&self) -> [u64; 4] {
         self.bank.runtime_generation_binding(self.organism_id)
     }
 
     /// Carries durable episodic learning into a new identity while discarding
     /// compaction staging and tracked-object bindings from the old world.
-    pub fn durable_founder_clone(
-        &self,
-        organism_id: OrganismId,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn durable_founder_clone(&self, organism_id: OrganismId) -> Result<Self, ScaffoldContractError> {
         organism_id.validate()?;
         // Event identity and tracked membership cannot be rebound truthfully by
         // the legacy founder-clone operation. Preserve the original bank.
-        if self
-            .bank
-            .candidate_store
-            .records
-            .values()
-            .any(|record| record.joint_event.is_some())
-        {
+        if self.bank.candidate_store.records.values().any(|record| record.joint_event.is_some()) {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         let mut bank = self.bank.clone();
-        let previous_sequence = bank
-            .candidate_store
-            .last_sequence_by_organism
-            .get(&self.organism_id.raw())
-            .copied()
-            .unwrap_or(0);
+        let previous_sequence =
+            bank.candidate_store.last_sequence_by_organism.get(&self.organism_id.raw()).copied().unwrap_or(0);
         for record in bank.candidate_store.records.values_mut() {
             record.organism_id_raw = organism_id.raw();
             record.tracked_object_id_raw = 0;
         }
         bank.candidate_store.last_sequence_by_organism.clear();
         if previous_sequence != 0 {
-            bank.candidate_store
-                .last_sequence_by_organism
-                .insert(organism_id.raw(), previous_sequence);
+            bank.candidate_store.last_sequence_by_organism.insert(organism_id.raw(), previous_sequence);
         }
         bank.candidate_store.rebuild_indices();
         let active_digest = bank.candidate_store.digest(bank.config.capacity)?;
@@ -438,20 +386,10 @@ impl MemorySidecarState {
             staged_bank: None,
         })
     }
-
     pub fn latest_durable_sequence_raw(&self) -> u64 {
-        self.bank
-            .candidate_store
-            .last_sequence_by_organism
-            .get(&self.organism_id.raw())
-            .copied()
-            .unwrap_or(0)
+        self.bank.candidate_store.last_sequence_by_organism.get(&self.organism_id.raw()).copied().unwrap_or(0)
     }
-
-    pub fn recall_frame(
-        &self,
-        draft: &PerceptionFrameDraft,
-    ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+    pub fn recall_frame(&self, draft: &PerceptionFrameDraft) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
         if draft.organism_id() != self.organism_id {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -460,33 +398,25 @@ impl MemorySidecarState {
         }
         self.bank.recall_frame(draft)
     }
-
     pub fn recall_frame_with_execution_evidence(
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_with_execution_evidence(draft)
     }
-
     pub fn recall_frame_runtime_with_execution_evidence(
         &self,
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError>
-    {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        self.bank
-            .recall_frame_runtime_with_execution_evidence(draft, cache, refresh)
+        self.bank.recall_frame_runtime_with_execution_evidence(draft, cache, refresh)
     }
 
     /// Offboard diagnostics only; reported work never changes cognitive debt.
@@ -494,14 +424,11 @@ impl MemorySidecarState {
         &self,
         recall: &FinalizedMemoryRecall,
     ) -> Result<ExecutionEvidenceInspectionV1, ScaffoldContractError> {
-        if recall.receipt.organism_id_raw != self.organism_id.raw()
-            || recall.context.profile != self.profile
-        {
+        if recall.receipt.organism_id_raw != self.organism_id.raw() || recall.context.profile != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.inspect_execution_evidence(recall)
     }
-
     pub fn recall_frame_with_family_sources(
         &self,
         draft: &PerceptionFrameDraft,
@@ -514,22 +441,17 @@ impl MemorySidecarState {
         }
         self.bank.recall_frame_with_family_sources(draft)
     }
-
     pub fn recall_frame_runtime(
         &self,
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError>
-    {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_runtime(draft, cache, refresh)
     }
-
     pub fn reserve_joint_membership_admission_work(
         &self,
         frame: &PerceptionFrame,
@@ -538,10 +460,8 @@ impl MemorySidecarState {
         sequence: ExperienceSequenceId,
         event_tick: Tick,
     ) -> Result<(u64, u64), ScaffoldContractError> {
-        self.bank
-            .reserve_joint_membership_admission_work(frame, bundle, joint, sequence, event_tick)
+        self.bank.reserve_joint_membership_admission_work(frame, bundle, joint, sequence, event_tick)
     }
-
     pub fn observe_sealed_patch_with_joint_membership(
         &mut self,
         patch: &ExperiencePatch,
@@ -552,9 +472,7 @@ impl MemorySidecarState {
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_with_joint_membership(draft)
@@ -566,9 +484,7 @@ impl MemorySidecarState {
         draft: &PerceptionFrameDraft,
         apply: bool,
     ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>), ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_joint_comparison(draft, apply)
@@ -580,108 +496,70 @@ impl MemorySidecarState {
         draft: &PerceptionFrameDraft,
         apply: bool,
     ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>), ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        self.bank
-            .recall_frame_joint_contact_comparison2266(draft, apply)
+        self.bank.recall_frame_joint_contact_comparison2266(draft, apply)
     }
-
     pub fn recall_frame_joint_ingest_outcome_basis2286(
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            OrdinaryIngestOutcomeBasis2286,
-        ),
+        (PreparedMemoryRecall, Vec<JointMembershipSourceV1>, OrdinaryIngestOutcomeBasis2286),
         ScaffoldContractError,
     > {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_joint_ingest_outcome_basis2286(draft)
     }
-
     pub fn recall_frame_joint_ingest_direct2295(
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            OrdinaryIngestOutcomeBasis2286,
-        ),
+        (PreparedMemoryRecall, Vec<JointMembershipSourceV1>, OrdinaryIngestOutcomeBasis2286),
         ScaffoldContractError,
     > {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         self.bank.recall_frame_joint_ingest_direct2295(draft)
     }
-
     pub fn recall_frame_joint_non_ingest_comparison2278(
         &self,
         draft: &PerceptionFrameDraft,
         apply: bool,
     ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>), ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        self.bank
-            .recall_frame_joint_non_ingest_comparison2278(draft, apply)
+        self.bank.recall_frame_joint_non_ingest_comparison2278(draft, apply)
     }
-
     pub fn recall_frame_joint_contact_success_basis2275(
         &self,
         draft: &PerceptionFrameDraft,
-    ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            PreparedMemoryRecall,
-        ),
-        ScaffoldContractError,
-    > {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+    ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>, PreparedMemoryRecall), ScaffoldContractError> {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        self.bank
-            .recall_frame_joint_contact_success_basis2275(draft)
+        self.bank.recall_frame_joint_contact_success_basis2275(draft)
     }
-
     pub fn recall_frame_joint_contact_query_comparison2273(
         &self,
         draft: &PerceptionFrameDraft,
         apply: bool,
     ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>), ScaffoldContractError> {
-        if draft.organism_id() != self.organism_id
-            || draft.profile_provenance().identity() != self.profile
-        {
+        if draft.organism_id() != self.organism_id || draft.profile_provenance().identity() != self.profile {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
-        self.bank
-            .recall_frame_joint_contact_query_comparison2273(draft, apply)
+        self.bank.recall_frame_joint_contact_query_comparison2273(draft, apply)
     }
-
     pub fn observe_sealed_patch(
         &mut self,
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
         self.observe_sealed_patch_impl(patch, false, false)
     }
-
     pub fn observe_sealed_patch_runtime(
         &mut self,
         patch: &ExperiencePatch,
@@ -696,10 +574,8 @@ impl MemorySidecarState {
         patch: &ExperiencePatch,
         runtime: bool,
     ) -> Result<(MemoryUpdateReceipt, MemorySidecarObservationUndo), ScaffoldContractError> {
-        if matches!(
-            self.compaction.phase,
-            MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Staged { .. }
-        ) {
+        if matches!(self.compaction.phase, MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Staged { .. })
+        {
             return Err(ScaffoldContractError::MemoryCompactionConflict);
         }
         if patch.pre_action().organism_id != self.organism_id {
@@ -737,7 +613,6 @@ impl MemorySidecarState {
             },
         ))
     }
-
     pub fn restore_observation_undo(&mut self, undo: MemorySidecarObservationUndo) {
         self.bank.restore_observation_undo(undo.bank_undo);
         self.canonical_checkpoint.take();
@@ -745,17 +620,14 @@ impl MemorySidecarState {
         self.compaction = undo.previous_compaction;
         self.staged_bank = undo.previous_staged_bank;
     }
-
     fn observe_sealed_patch_impl(
         &mut self,
         patch: &ExperiencePatch,
         runtime: bool,
         joint_membership: bool,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
-        if matches!(
-            self.compaction.phase,
-            MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Staged { .. }
-        ) {
+        if matches!(self.compaction.phase, MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Staged { .. })
+        {
             return Err(ScaffoldContractError::MemoryCompactionConflict);
         }
         if patch.pre_action().organism_id != self.organism_id {
@@ -765,8 +637,7 @@ impl MemorySidecarState {
             return Err(ScaffoldContractError::SensorProfileMismatch);
         }
         let receipt = if joint_membership {
-            self.bank
-                .observe_sealed_patch_with_joint_membership(patch)?
+            self.bank.observe_sealed_patch_with_joint_membership(patch)?
         } else if runtime {
             self.bank.observe_sealed_patch_runtime(patch)?
         } else {
@@ -781,7 +652,6 @@ impl MemorySidecarState {
         self.compaction.validate_contract()?;
         Ok(receipt)
     }
-
     pub fn prepare_compaction(
         &mut self,
         cycle_id: u64,
@@ -796,22 +666,14 @@ impl MemorySidecarState {
         if usize::try_from(max_records_after).unwrap_or(usize::MAX) > self.bank.config.capacity {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-
         let previous_checkpoint = self.compaction;
         match self.compaction.phase {
-            MemoryCompactionPhase::Committed {
-                cycle_id: committed_cycle,
-                receipt,
-                ..
-            } => {
+            MemoryCompactionPhase::Committed { cycle_id: committed_cycle, receipt, .. } => {
                 if cycle_id == committed_cycle
                     && receipt.identity.max_records_after == max_records_after
                     && receipt.identity.policy_version == policy_version
                 {
-                    return Ok(PreparedMemoryCompaction {
-                        checkpoint: self.compaction,
-                        receipt,
-                    });
+                    return Ok(PreparedMemoryCompaction { checkpoint: self.compaction, receipt });
                 }
                 if cycle_id != self.compaction.next_cycle_id {
                     return Err(ScaffoldContractError::MemoryCompactionConflict);
@@ -824,20 +686,13 @@ impl MemorySidecarState {
                 self.compaction.phase = MemoryCompactionPhase::Idle;
                 self.staged_bank = None;
             }
-            MemoryCompactionPhase::Staged {
-                cycle_id: staged_cycle,
-                receipt,
-                ..
-            } => {
+            MemoryCompactionPhase::Staged { cycle_id: staged_cycle, receipt, .. } => {
                 if cycle_id == staged_cycle
                     && receipt.identity.max_records_after == max_records_after
                     && receipt.identity.policy_version == policy_version
                     && self.staged_bank.is_some()
                 {
-                    return Ok(PreparedMemoryCompaction {
-                        checkpoint: self.compaction,
-                        receipt,
-                    });
+                    return Ok(PreparedMemoryCompaction { checkpoint: self.compaction, receipt });
                 }
                 return Err(ScaffoldContractError::MemoryCompactionConflict);
             }
@@ -846,32 +701,22 @@ impl MemorySidecarState {
                 max_records_after: pending_max,
                 policy_version: pending_policy,
                 ..
-            } if cycle_id != pending_cycle
-                || max_records_after != pending_max
-                || policy_version != pending_policy =>
-            {
+            } if cycle_id != pending_cycle || max_records_after != pending_max || policy_version != pending_policy => {
                 return Err(ScaffoldContractError::MemoryCompactionConflict);
             }
             MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Idle => {}
         }
-
-        let active_digest = self
-            .bank
-            .candidate_store
-            .digest(self.bank.config.capacity)?;
+        let active_digest = self.bank.candidate_store.digest(self.bank.config.capacity)?;
         if self.compaction.active_generation != self.bank.candidate_store.generation
             || self.compaction.active_digest != active_digest
         {
             return Err(ScaffoldContractError::MemoryCompactionConflict);
         }
-
         if matches!(self.compaction.phase, MemoryCompactionPhase::Idle) {
             if cycle_id != self.compaction.next_cycle_id {
                 return Err(ScaffoldContractError::MemoryCompactionConflict);
             }
-            let next_cycle_id = cycle_id
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            let next_cycle_id = cycle_id.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
             self.compaction.next_cycle_id = next_cycle_id;
             self.compaction.phase = MemoryCompactionPhase::Pending {
                 cycle_id,
@@ -882,7 +727,6 @@ impl MemorySidecarState {
             };
             self.compaction.validate_contract()?;
         }
-
         let mut staged_bank = self.bank.clone();
         let receipt = match staged_bank.compact_candidate_records(
             self.organism_id,
@@ -915,12 +759,8 @@ impl MemorySidecarState {
         }
         self.compaction = checkpoint;
         self.staged_bank = Some(staged_bank);
-        Ok(PreparedMemoryCompaction {
-            checkpoint,
-            receipt,
-        })
+        Ok(PreparedMemoryCompaction { checkpoint, receipt })
     }
-
     pub fn commit_compaction(
         &mut self,
         prepared: PreparedMemoryCompaction,
@@ -933,33 +773,19 @@ impl MemorySidecarState {
         }
         prepared.checkpoint.validate_contract()?;
         if prepared.checkpoint != self.compaction
-            || !matches!(
-                prepared.checkpoint.phase,
-                MemoryCompactionPhase::Staged { .. }
-            )
+            || !matches!(prepared.checkpoint.phase, MemoryCompactionPhase::Staged { .. })
         {
             return Err(ScaffoldContractError::MemoryCompactionConflict);
         }
-        let staged_bank = self
-            .staged_bank
-            .as_ref()
-            .ok_or(ScaffoldContractError::MemoryCompactionConflict)?;
+        let staged_bank = self.staged_bank.as_ref().ok_or(ScaffoldContractError::MemoryCompactionConflict)?;
         if prepared.receipt.identity.organism_id_raw != self.organism_id.raw()
             || prepared.receipt.identity.input_generation != self.compaction.active_generation
             || prepared.receipt.identity.input_digest != self.compaction.active_digest
-            || self
-                .bank
-                .candidate_store
-                .digest(self.bank.config.capacity)?
-                != prepared.receipt.identity.input_digest
-            || staged_bank
-                .candidate_store
-                .digest(staged_bank.config.capacity)?
-                != prepared.receipt.output_digest
+            || self.bank.candidate_store.digest(self.bank.config.capacity)? != prepared.receipt.identity.input_digest
+            || staged_bank.candidate_store.digest(staged_bank.config.capacity)? != prepared.receipt.output_digest
         {
             return Err(ScaffoldContractError::MemoryCompactionConflict);
         }
-
         let committed = MemoryCompactionCheckpoint {
             schema_version: MEMORY_RECALL_SCHEMA_VERSION,
             organism_id_raw: self.organism_id.raw(),
@@ -975,48 +801,30 @@ impl MemorySidecarState {
             },
         };
         committed.validate_contract()?;
-
-        let staged_bank = self
-            .staged_bank
-            .take()
-            .ok_or(ScaffoldContractError::MemoryCompactionConflict)?;
+        let staged_bank = self.staged_bank.take().ok_or(ScaffoldContractError::MemoryCompactionConflict)?;
         self.bank = staged_bank;
         self.compaction = committed;
         Ok(prepared.receipt)
     }
-
     pub fn export_active_bank(&self) -> Result<PortableMemoryBankAssetV2, ScaffoldContractError> {
         portable_bank_from_memory(self.organism_id, self.profile, &self.bank)
     }
-
-    pub fn export_staged_bank(
-        &self,
-    ) -> Result<Option<PortableMemoryBankAssetV2>, ScaffoldContractError> {
+    pub fn export_staged_bank(&self) -> Result<Option<PortableMemoryBankAssetV2>, ScaffoldContractError> {
         self.staged_bank
             .as_ref()
             .map(|bank| portable_bank_from_memory(self.organism_id, self.profile, bank))
             .transpose()
     }
-
     pub fn restore_portable(
         profile: crate::SensorProfileIdentity,
         checkpoint: MemoryCompactionCheckpoint,
         active_asset: PortableMemoryBankAssetV2,
         staged_asset: Option<PortableMemoryBankAssetV2>,
     ) -> Result<Self, ScaffoldContractError> {
-        if active_asset.schema_version == 3
-            || staged_asset
-                .as_ref()
-                .is_some_and(|asset| asset.schema_version == 3)
-        {
+        if active_asset.schema_version == 3 || staged_asset.as_ref().is_some_and(|asset| asset.schema_version == 3) {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        Self::restore_portable_with_joint_membership(
-            profile,
-            checkpoint,
-            active_asset,
-            staged_asset,
-        )
+        Self::restore_portable_with_joint_membership(profile, checkpoint, active_asset, staged_asset)
     }
 
     /// Explicit research admission of joint-observed membership memory.
@@ -1028,35 +836,24 @@ impl MemorySidecarState {
         active_asset: PortableMemoryBankAssetV2,
         staged_asset: Option<PortableMemoryBankAssetV2>,
     ) -> Result<Self, ScaffoldContractError> {
-        profile
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-        checkpoint
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        checkpoint.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         if active_asset.profile != profile
             || active_asset.organism_id_raw != checkpoint.organism_id_raw
-            || staged_asset.as_ref().is_some_and(|asset| {
-                asset.profile != profile || asset.organism_id_raw != checkpoint.organism_id_raw
-            })
+            || staged_asset
+                .as_ref()
+                .is_some_and(|asset| asset.profile != profile || asset.organism_id_raw != checkpoint.organism_id_raw)
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-
         let active_generation = active_asset.generation;
         let active_digest = active_asset.active_bank_digest;
         let active_bank = memory_bank_from_portable(active_asset)?;
-        let staged_meta = staged_asset
-            .as_ref()
-            .map(|asset| (asset.generation, asset.active_bank_digest));
+        let staged_meta = staged_asset.as_ref().map(|asset| (asset.generation, asset.active_bank_digest));
         let staged_bank = staged_asset.map(memory_bank_from_portable).transpose()?;
-        if staged_bank
-            .as_ref()
-            .is_some_and(|bank| bank.config != active_bank.config)
-        {
+        if staged_bank.as_ref().is_some_and(|bank| bank.config != active_bank.config) {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-
         let organism_id = OrganismId(checkpoint.organism_id_raw);
         organism_id.validate()?;
         match checkpoint.phase {
@@ -1077,12 +874,7 @@ impl MemorySidecarState {
                     staged_bank: None,
                 })
             }
-            MemoryCompactionPhase::Pending {
-                cycle_id,
-                max_records_after,
-                policy_version,
-                ..
-            } => {
+            MemoryCompactionPhase::Pending { cycle_id, max_records_after, policy_version, .. } => {
                 if staged_bank.is_some()
                     || active_generation != checkpoint.active_generation
                     || active_digest != checkpoint.active_digest
@@ -1098,27 +890,18 @@ impl MemorySidecarState {
                     canonical_checkpoint: Default::default(),
                     staged_bank: None,
                 };
-                let prepared =
-                    state.prepare_compaction(cycle_id, max_records_after, policy_version)?;
+                let prepared = state.prepare_compaction(cycle_id, max_records_after, policy_version)?;
                 state.commit_compaction(prepared)?;
                 Ok(state)
             }
-            MemoryCompactionPhase::Staged {
-                cycle_id,
-                output_generation,
-                output_digest,
-                receipt,
-                ..
-            } => {
+            MemoryCompactionPhase::Staged { cycle_id, output_generation, output_digest, receipt, .. } => {
                 let Some((staged_generation, staged_digest)) = staged_meta else {
                     return Err(ScaffoldContractError::InvalidMemoryQuery);
                 };
                 if staged_generation != output_generation || staged_digest != output_digest {
                     return Err(ScaffoldContractError::InvalidMemoryQuery);
                 }
-                if active_generation == checkpoint.active_generation
-                    && active_digest == checkpoint.active_digest
-                {
+                if active_generation == checkpoint.active_generation && active_digest == checkpoint.active_digest {
                     let mut state = Self {
                         organism_id,
                         profile,
@@ -1128,22 +911,14 @@ impl MemorySidecarState {
                         canonical_checkpoint: Default::default(),
                         staged_bank,
                     };
-                    state.commit_compaction(PreparedMemoryCompaction {
-                        checkpoint,
-                        receipt,
-                    })?;
+                    state.commit_compaction(PreparedMemoryCompaction { checkpoint, receipt })?;
                     Ok(state)
                 } else if active_generation == output_generation && active_digest == output_digest {
                     let committed = MemoryCompactionCheckpoint {
                         active_generation: output_generation,
                         active_digest: output_digest,
                         last_committed_cycle_id: Some(cycle_id),
-                        phase: MemoryCompactionPhase::Committed {
-                            cycle_id,
-                            output_generation,
-                            output_digest,
-                            receipt,
-                        },
+                        phase: MemoryCompactionPhase::Committed { cycle_id, output_generation, output_digest, receipt },
                         ..checkpoint
                     };
                     committed.validate_contract()?;
@@ -1185,7 +960,6 @@ impl PortableMemoryRecordV2 {
     pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.recompute_digest_with_checked_facts(None, None)
     }
-
     // Only internal immutable facts qualify as a proof, and their exact bytes
     // must match this portable record. Public callers always take the cold path.
     fn recompute_digest_with_checked_facts(
@@ -1219,8 +993,7 @@ impl PortableMemoryRecordV2 {
         digest.write_u32(self.observation_count);
         candidate_index::write_outcome_provenance(&mut digest, self.outcome_contact);
         if let Some(checked) = checked {
-            if self.executed_actions_json.as_deref() != checked.as_ref().map(|facts| facts.bytes())
-            {
+            if self.executed_actions_json.as_deref() != checked.as_ref().map(|facts| facts.bytes()) {
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
             }
             executed_action::write_cached_digest(&mut digest, checked);
@@ -1242,7 +1015,6 @@ impl PortableMemoryRecordV2 {
         }
         Ok(digest.finish256())
     }
-
     fn validate_for(
         &self,
         organism_id_raw: u64,
@@ -1250,7 +1022,6 @@ impl PortableMemoryRecordV2 {
     ) -> Result<(), ScaffoldContractError> {
         self.validate_with_checked_facts(organism_id_raw, profile, None, None)
     }
-
     fn validate_with_checked_facts(
         &self,
         organism_id_raw: u64,
@@ -1263,9 +1034,7 @@ impl PortableMemoryRecordV2 {
             profile_schema_version: self.profile_schema_version,
             sensory_abi_version: self.sensory_abi_version_raw,
         };
-        record_profile
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        record_profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         MemoryId(self.memory_id_raw).validate()?;
         ExperienceSequenceId(self.sealed_sequence_id_raw).validate()?;
         ActionId(self.action_id_raw).validate()?;
@@ -1295,8 +1064,7 @@ impl PortableMemoryRecordV2 {
             || (self.outcome_contact.is_some()
                 && (self.tracked_object_id_raw == 0 || family != CandidateActionFamily::Ingest))
             || !(0.0..=1.0).contains(&confidence)
-            || self.canonical_digest
-                != self.recompute_digest_with_checked_facts(checked, checked_event)?
+            || self.canonical_digest != self.recompute_digest_with_checked_facts(checked, checked_event)?
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -1333,18 +1101,14 @@ impl PortableMemoryBankAssetV2 {
         }
         Ok(digest.finish256())
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_with_checked_store(None)
     }
-
     fn validate_with_checked_store(
         &self,
         checked: Option<&CandidateMemoryStoreV2>,
     ) -> Result<(), ScaffoldContractError> {
-        self.profile
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        self.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         OrganismId(self.organism_id_raw).validate()?;
         let config = portable_memory_config(self)?;
         if self.schema_version
@@ -1378,10 +1142,8 @@ impl PortableMemoryBankAssetV2 {
                 }
             }
             if let Some(store) = checked {
-                let original = store
-                    .records
-                    .get(&record.memory_id_raw)
-                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                let original =
+                    store.records.get(&record.memory_id_raw).ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
                 record.validate_with_checked_facts(
                     self.organism_id_raw,
                     self.profile,
@@ -1414,8 +1176,7 @@ fn portable_bank_from_memory(
     organism_id.validate()?;
     profile.validate_contract()?;
     bank.config.validate_contract()?;
-    bank.candidate_store
-        .validate_for_capacity(bank.config.capacity)?;
+    bank.candidate_store.validate_for_capacity(bank.config.capacity)?;
     if bank.len != 0 || bank.records.iter().any(Option::is_some) {
         return Err(ScaffoldContractError::MemoryModeConflict);
     }
@@ -1437,36 +1198,19 @@ fn portable_bank_from_memory(
             family_raw: record.family_raw,
             tracked_object_id_raw: record.tracked_object_id_raw,
             target_bins: target_bins(&record.query_features),
-            query_feature_bits: record
-                .query_features
-                .iter()
-                .map(|value| portable_float_bits(*value))
-                .collect(),
-            target_latent_bits: record
-                .target_latent
-                .iter()
-                .map(|value| portable_float_bits(*value))
-                .collect(),
-            family_value_bits: record
-                .family_value
-                .iter()
-                .map(|value| portable_float_bits(*value))
-                .collect(),
+            query_feature_bits: record.query_features.iter().map(|value| portable_float_bits(*value)).collect(),
+            target_latent_bits: record.target_latent.iter().map(|value| portable_float_bits(*value)).collect(),
+            family_value_bits: record.family_value.iter().map(|value| portable_float_bits(*value)).collect(),
             confidence_bits: portable_float_bits(record.confidence),
             salience_q16: record.salience_q16,
             observation_count: record.observation_count,
             canonical_digest: [0; 4],
             outcome_contact: record.outcome_contact,
             joint_event_json: record.joint_event.as_ref().map(|e| e.bytes().to_vec()),
-            executed_actions_json: record
-                .executed_actions_json
-                .as_ref()
-                .map(|facts| facts.bytes().to_vec()),
+            executed_actions_json: record.executed_actions_json.as_ref().map(|facts| facts.bytes().to_vec()),
         };
-        portable.canonical_digest = portable.recompute_digest_with_checked_facts(
-            Some(&record.executed_actions_json),
-            Some(&record.joint_event),
-        )?;
+        portable.canonical_digest = portable
+            .recompute_digest_with_checked_facts(Some(&record.executed_actions_json), Some(&record.joint_event))?;
         portable.validate_with_checked_facts(
             organism_id.raw(),
             profile,
@@ -1475,15 +1219,9 @@ fn portable_bank_from_memory(
         )?;
         records.push(portable);
     }
-    let last_observed_sequence_id_raw = bank
-        .candidate_store
-        .last_sequence_by_organism
-        .get(&organism_id.raw())
-        .copied()
-        .unwrap_or(0);
-    if bank.candidate_store.last_sequence_by_organism.len()
-        > usize::from(last_observed_sequence_id_raw != 0)
-    {
+    let last_observed_sequence_id_raw =
+        bank.candidate_store.last_sequence_by_organism.get(&organism_id.raw()).copied().unwrap_or(0);
+    if bank.candidate_store.last_sequence_by_organism.len() > usize::from(last_observed_sequence_id_raw != 0) {
         return Err(ScaffoldContractError::InvalidMemoryQuery);
     }
     let mut asset = PortableMemoryBankAssetV2 {
@@ -1494,8 +1232,7 @@ fn portable_bank_from_memory(
         },
         organism_id_raw: organism_id.raw(),
         profile,
-        capacity: u32::try_from(bank.config.capacity)
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        capacity: u32::try_from(bank.config.capacity).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
         max_feature_len: u32::try_from(bank.config.max_feature_len)
             .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
         max_match_count: u32::try_from(bank.config.max_match_count)
@@ -1516,24 +1253,18 @@ fn portable_bank_from_memory(
     Ok(asset)
 }
 
-fn memory_bank_from_portable(
-    asset: PortableMemoryBankAssetV2,
-) -> Result<MemoryBank, ScaffoldContractError> {
-    asset
-        .validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryBank, ScaffoldContractError> {
+    asset.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
     let config = portable_memory_config(&asset)?;
     let mut records = std::collections::BTreeMap::new();
     for portable in &asset.records {
         let query_features = portable_floats(&portable.query_feature_bits)?;
-        let target_latent: [f32; MEMORY_LATENT_V1_COUNT] =
-            portable_floats(&portable.target_latent_bits)?
-                .try_into()
-                .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-        let family_value: [f32; MEMORY_VALUE_V1_COUNT] =
-            portable_floats(&portable.family_value_bits)?
-                .try_into()
-                .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        let target_latent: [f32; MEMORY_LATENT_V1_COUNT] = portable_floats(&portable.target_latent_bits)?
+            .try_into()
+            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        let family_value: [f32; MEMORY_VALUE_V1_COUNT] = portable_floats(&portable.family_value_bits)?
+            .try_into()
+            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         let record = CandidateMemoryRecordV2 {
             schema_version: portable.schema_version,
             memory_id: MemoryId(portable.memory_id_raw),
@@ -1572,8 +1303,7 @@ fn memory_bank_from_portable(
     }
     let mut last_sequence_by_organism = std::collections::BTreeMap::new();
     if asset.last_observed_sequence_id_raw != 0 {
-        last_sequence_by_organism
-            .insert(asset.organism_id_raw, asset.last_observed_sequence_id_raw);
+        last_sequence_by_organism.insert(asset.organism_id_raw, asset.last_observed_sequence_id_raw);
     }
     let mut candidate_store = CandidateMemoryStoreV2 {
         generation: asset.generation,
@@ -1583,14 +1313,9 @@ fn memory_bank_from_portable(
         records,
         digest_cache: candidate_index::DigestCache::default(),
         last_sequence_by_organism,
-        joint_membership_index: std::collections::BTreeMap::new(),
-        execution_index: std::collections::BTreeMap::new(),
-        family_index: std::collections::BTreeMap::new(),
-        target_index: std::collections::BTreeMap::new(),
-        family_namespace_index: std::collections::BTreeMap::new(),
-        target_namespace_index: std::collections::BTreeMap::new(),
-        family_category_index: std::collections::BTreeMap::new(),
-        target_category_index: std::collections::BTreeMap::new(),
+        joint_membership_index: Vec::new(),
+        execution_index: Vec::new(),
+        buckets: Default::default(),
     };
     candidate_store.validate_for_capacity(config.capacity)?;
     if candidate_store.digest(config.capacity)? != asset.active_bank_digest {
@@ -1609,15 +1334,11 @@ fn memory_bank_from_portable(
     })
 }
 
-fn portable_memory_config(
-    asset: &PortableMemoryBankAssetV2,
-) -> Result<MemoryBankConfig, ScaffoldContractError> {
+fn portable_memory_config(asset: &PortableMemoryBankAssetV2) -> Result<MemoryBankConfig, ScaffoldContractError> {
     MemoryBankConfig::new(
         usize::try_from(asset.capacity).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        usize::try_from(asset.max_feature_len)
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        usize::try_from(asset.max_match_count)
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        usize::try_from(asset.max_feature_len).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        usize::try_from(asset.max_match_count).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
         portable_float(asset.min_match_score_bits)?,
         Confidence::new(portable_float(asset.empty_confidence_bits)?)?,
     )
@@ -1647,10 +1368,7 @@ fn portable_floats(bits: &[u32]) -> Result<Vec<f32>, ScaffoldContractError> {
     bits.iter().copied().map(portable_float).collect()
 }
 
-fn write_portable_float_bits(
-    digest: &mut CanonicalDigestBuilder,
-    bits: &[u32],
-) -> Result<(), ScaffoldContractError> {
+fn write_portable_float_bits(digest: &mut CanonicalDigestBuilder, bits: &[u32]) -> Result<(), ScaffoldContractError> {
     digest.write_sequence_len(bits.len());
     for value in bits {
         digest.write_f32(portable_float(*value)?)?;

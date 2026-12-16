@@ -6,14 +6,11 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    BrainGenome, CanonicalDigestBuilder, DevelopmentState, FoundationSectionPolicy,
-    LifetimePlasticityBand, N2048FoundationLayoutV1, PlasticityReceptorProfile,
-    ScaffoldContractError, SchemaKind, SchemaVersions, Validate,
+    BrainGenome, CanonicalDigestBuilder, DevelopmentState, FoundationSectionPolicy, LifetimePlasticityBand,
+    N2048FoundationLayoutV1, PlasticityReceptorProfile, ScaffoldContractError, SchemaKind, SchemaVersions, Validate,
 };
 
-use super::{
-    BrainCapacityClass, BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind,
-};
+use super::{BrainCapacityClass, BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind};
 
 const REPLAY_CAPTURE_DOMAIN: &[u8] = b"alife.replay-capture-plan.v1";
 const SLEEP_PLAN_DOMAIN: &[u8] = b"alife.sleep-consolidation-plan.v1";
@@ -70,7 +67,6 @@ impl PlasticityReceptorPlan {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn eligibility_decay(&self) -> f32 {
         self.eligibility_decay
     }
@@ -92,7 +88,6 @@ impl PlasticityReceptorPlan {
     pub const fn is_delta_enabled(&self) -> bool {
         self.learning_rate != 0.0 || self.normalization_rate != 0.0 || self.sleep_replay_rate != 0.0
     }
-
     pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let values = [
             self.eligibility_decay,
@@ -117,11 +112,7 @@ impl PlasticityReceptorPlan {
         }
         Ok(())
     }
-
-    fn write_canonical(
-        &self,
-        digest: &mut CanonicalDigestBuilder,
-    ) -> Result<(), ScaffoldContractError> {
+    fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) -> Result<(), ScaffoldContractError> {
         digest.write_f32(self.eligibility_decay)?;
         digest.write_f32(self.learning_rate)?;
         digest.write_f32(self.sleep_replay_rate)?;
@@ -192,7 +183,6 @@ impl ReplayCapturePlan {
         value.canonical_digest = value.recompute_digest();
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
@@ -211,7 +201,6 @@ impl ReplayCapturePlan {
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.canonical_digest
     }
-
     pub fn validate_against(
         &self,
         phenotype: &BrainPhenotype,
@@ -222,17 +211,12 @@ impl ReplayCapturePlan {
         if phenotype.brain_class_id() != capacity.id()
             || self.event_capacity > capacity.execution().max_replay_events()
             || self.sample_capacity > capacity.execution().max_replay_eligibility_samples()
-            || self.global_synapse_ids.len() as u32
-                != phenotype.budgets().global.replay_capture_synapse_count
+            || self.global_synapse_ids.len() as u32 != phenotype.budgets().global.replay_capture_synapse_count
             || self.global_synapse_ids.iter().any(|id| {
                 phenotype
                     .synapses()
                     .get(*id as usize)
-                    .and_then(|synapse| {
-                        phenotype
-                            .plasticity_receptors()
-                            .get(usize::from(synapse.receptor_index()))
-                    })
+                    .and_then(|synapse| phenotype.plasticity_receptors().get(usize::from(synapse.receptor_index())))
                     .is_none_or(|receptor| !receptor.is_delta_enabled())
             })
         {
@@ -240,19 +224,14 @@ impl ReplayCapturePlan {
         }
         Ok(())
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_local()
     }
-
     fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != SchemaVersions::CURRENT.learning.raw()
             || self.global_synapse_ids.is_empty()
             || self.global_synapse_ids.len() > MAX_REPLAY_CAPTURE_SYNAPSES as usize
-            || self
-                .global_synapse_ids
-                .windows(2)
-                .any(|pair| pair[0] >= pair[1])
+            || self.global_synapse_ids.windows(2).any(|pair| pair[0] >= pair[1])
             || usize::from(self.samples_per_event) != self.global_synapse_ids.len()
             || self.event_capacity == 0
             || self.event_capacity > 65_536
@@ -266,7 +245,6 @@ impl ReplayCapturePlan {
         }
         Ok(())
     }
-
     fn validate_local(&self) -> Result<(), ScaffoldContractError> {
         self.validate_shape()?;
         if self.canonical_digest != self.recompute_digest() {
@@ -274,7 +252,6 @@ impl ReplayCapturePlan {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(REPLAY_CAPTURE_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -347,7 +324,6 @@ impl SleepConsolidationPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
@@ -369,7 +345,6 @@ impl SleepConsolidationPlan {
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.canonical_digest
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_fields()?;
         if self.canonical_digest != self.recompute_digest()? {
@@ -377,13 +352,9 @@ impl SleepConsolidationPlan {
         }
         Ok(())
     }
-
     fn validate_fields(&self) -> Result<(), ScaffoldContractError> {
         crate::require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
-        if ![self.staging_rate, self.weight_limit, self.fast_decay_rate]
-            .into_iter()
-            .all(f32::is_finite)
-        {
+        if ![self.staging_rate, self.weight_limit, self.fast_decay_rate].into_iter().all(f32::is_finite) {
             return Err(ScaffoldContractError::NonFiniteFloat);
         }
         if !(0.0..=1.0).contains(&self.staging_rate)
@@ -398,7 +369,6 @@ impl SleepConsolidationPlan {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let mut digest = CanonicalDigestBuilder::new(SLEEP_PLAN_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -469,35 +439,22 @@ pub(super) fn compile_learning_plans(
     )?;
     let mut receptors = vec![disabled];
     let mut replay_candidates = Vec::new();
-
     for projection in projections {
         let (start, len) = projection.synapse_range();
-        let end = start
-            .checked_add(len)
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let end = start.checked_add(len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
         let section_policy = n2048_section_policy(capacity, projection);
         let developmental_multiplier = critical_period_multiplier(development, projection);
-        for (local, synapse) in synapses[start as usize..end as usize]
-            .iter_mut()
-            .enumerate()
-        {
-            let (scale, band_priority) = receptor_scale(
-                genome,
-                projection,
-                synapse.kind(),
-                section_policy,
-                local as u32,
-            );
+        for (local, synapse) in synapses[start as usize..end as usize].iter_mut().enumerate() {
+            let (scale, band_priority) =
+                receptor_scale(genome, projection, synapse.kind(), section_policy, local as u32);
             let effective_scale = (scale * developmental_multiplier).clamp(0.0, 1.0);
             let profile = match (synapse.kind(), parameters.action_candidate_credit_profile()) {
                 (CompiledSynapseKind::Decoder(c), Some(profile))
                     if c.head() == super::DecoderHeadKind::ActionCandidate
-                        || (profile
-                            == crate::ActionCandidateCreditProfileV1::SignedChoiceReadouts
+                        || (profile == crate::ActionCandidateCreditProfileV1::SignedChoiceReadouts
                             && matches!(
                                 c.head(),
-                                super::DecoderHeadKind::MemoryContext
-                                    | super::DecoderHeadKind::CognitiveContext
+                                super::DecoderHeadKind::MemoryContext | super::DecoderHeadKind::CognitiveContext
                             )) =>
                 {
                     profile.receptor_profile()
@@ -517,14 +474,12 @@ pub(super) fn compile_learning_plans(
                     fast_max,
                 )?
             };
-            let receptor_index =
-                if let Some(index) = receptors.iter().position(|row| *row == receptor) {
-                    u16::try_from(index).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
-                } else {
-                    receptors.push(receptor);
-                    u16::try_from(receptors.len() - 1)
-                        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?
-                };
+            let receptor_index = if let Some(index) = receptors.iter().position(|row| *row == receptor) {
+                u16::try_from(index).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
+            } else {
+                receptors.push(receptor);
+                u16::try_from(receptors.len() - 1).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
+            };
             synapse.set_receptor_index(receptor_index);
             if receptor.is_delta_enabled() {
                 let global_id = start + local as u32;
@@ -537,34 +492,23 @@ pub(super) fn compile_learning_plans(
             }
         }
     }
-
     let event_capacity = capacity.execution().max_replay_events();
     let max_per_event = capacity
         .execution()
         .max_replay_eligibility_samples()
         .checked_div(event_capacity)
         .ok_or(ScaffoldContractError::PhenotypeCompile)? as usize;
-    let capture_count = replay_candidates
-        .len()
-        .min(MAX_REPLAY_CAPTURE_SYNAPSES as usize)
-        .min(max_per_event);
+    let capture_count = replay_candidates.len().min(MAX_REPLAY_CAPTURE_SYNAPSES as usize).min(max_per_event);
     if capture_count == 0 {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     let mut capture_buckets = BTreeMap::<ReplayCaptureGroup, Vec<_>>::new();
     for candidate in replay_candidates {
-        capture_buckets
-            .entry(candidate.group)
-            .or_default()
-            .push(candidate);
+        capture_buckets.entry(candidate.group).or_default().push(candidate);
     }
     for bucket in capture_buckets.values_mut() {
         bucket.sort_unstable_by_key(|candidate| {
-            (
-                candidate.band_priority,
-                candidate.biological_priority,
-                candidate.global_synapse_id,
-            )
+            (candidate.band_priority, candidate.biological_priority, candidate.global_synapse_id)
         });
     }
     let mut capture_ids = Vec::with_capacity(capture_count);
@@ -586,44 +530,25 @@ pub(super) fn compile_learning_plans(
         depth += 1;
     }
     capture_ids.sort_unstable();
-    let samples_per_event =
-        u16::try_from(capture_ids.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-    let sample_capacity = event_capacity
-        .checked_mul(u32::from(samples_per_event))
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    let replay = ReplayCapturePlan::try_new(
-        capture_ids,
-        samples_per_event,
-        event_capacity,
-        sample_capacity,
-    )?;
+    let samples_per_event = u16::try_from(capture_ids.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    let sample_capacity =
+        event_capacity.checked_mul(u32::from(samples_per_event)).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let replay = ReplayCapturePlan::try_new(capture_ids, samples_per_event, event_capacity, sample_capacity)?;
     let sleep = SleepConsolidationPlan::try_new_v1(
         parameters.sleep_staging_rate(),
         parameters.sleep_weight_limit(),
         parameters.sleep_fast_decay_rate(),
     )?;
     let digest = compute_plasticity_plan_digest(&receptors, &replay, &sleep)?;
-    Ok(CompiledLearningPlans {
-        receptors,
-        replay,
-        sleep,
-        digest,
-    })
+    Ok(CompiledLearningPlans { receptors, replay, sleep, digest })
 }
 
 fn replay_capture_group(kind: CompiledSynapseKind, route_index: u16) -> ReplayCaptureGroup {
     match kind {
-        CompiledSynapseKind::Decoder(coordinate)
-            if coordinate.head() == super::DecoderHeadKind::ActionCandidate =>
-        {
-            ReplayCaptureGroup {
-                class_priority: 0,
-                logical_group: u16::from(coordinate.family().raw()),
-            }
+        CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == super::DecoderHeadKind::ActionCandidate => {
+            ReplayCaptureGroup { class_priority: 0, logical_group: u16::from(coordinate.family().raw()) }
         }
-        CompiledSynapseKind::Decoder(coordinate)
-            if coordinate.head() == super::DecoderHeadKind::CognitiveContext =>
-        {
+        CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == super::DecoderHeadKind::CognitiveContext => {
             ReplayCaptureGroup {
                 class_priority: 0,
                 logical_group: 8_u16.saturating_add(u16::from(coordinate.family().raw())),
@@ -635,10 +560,7 @@ fn replay_capture_group(kind: CompiledSynapseKind, route_index: u16) -> ReplayCa
                 .saturating_mul(8)
                 .saturating_add(u16::from(coordinate.family().raw())),
         },
-        CompiledSynapseKind::Recurrent => ReplayCaptureGroup {
-            class_priority: 2,
-            logical_group: route_index,
-        },
+        CompiledSynapseKind::Recurrent => ReplayCaptureGroup { class_priority: 2, logical_group: route_index },
     }
 }
 
@@ -652,8 +574,7 @@ fn n2048_section_policy(
                 .iter()
                 .copied()
                 .find(|spec| {
-                    spec.source_lobe() == projection.source_lobe()
-                        && spec.target_lobe() == projection.target_lobe()
+                    spec.source_lobe() == projection.source_lobe() && spec.target_lobe() == projection.target_lobe()
                 })
                 .map(|spec| spec.section_policy())
         })
@@ -671,9 +592,7 @@ fn receptor_scale(
         let scale = genome
             .plasticity_parameters()
             .decoder_lifetime_rate_policy()
-            .map_or(1.0, |policy| {
-                policy.scale_for(coordinate.head(), coordinate.family())
-            });
+            .map_or(1.0, |policy| policy.scale_for(coordinate.head(), coordinate.family()));
         return (scale, 0);
     }
     if let Some(policy) = section_policy {
@@ -682,17 +601,12 @@ fn receptor_scale(
         return if local_index < fixed_end {
             (0.0, 2)
         } else if local_index < slow_end {
-            (
-                0.25 * projection_mask_scale(genome, projection).unwrap_or(1.0),
-                1,
-            )
+            (0.25 * projection_mask_scale(genome, projection).unwrap_or(1.0), 1)
         } else {
             (projection_mask_scale(genome, projection).unwrap_or(1.0), 0)
         };
     }
-    projection_mask_scale(genome, projection).map_or((0.0, 2), |scale| {
-        (scale * PROCEDURAL_RECURRENT_LIFETIME_SCALE, 1)
-    })
+    projection_mask_scale(genome, projection).map_or((0.0, 2), |scale| (scale * PROCEDURAL_RECURRENT_LIFETIME_SCALE, 1))
 }
 
 fn projection_mask_scale(genome: &BrainGenome, projection: &CompiledProjection) -> Option<f32> {
@@ -708,16 +622,11 @@ fn projection_mask_scale(genome: &BrainGenome, projection: &CompiledProjection) 
         .map(|row| row.learning_rate_scale.raw())
 }
 
-fn critical_period_multiplier(
-    development: &DevelopmentState,
-    projection: &CompiledProjection,
-) -> f32 {
+fn critical_period_multiplier(development: &DevelopmentState, projection: &CompiledProjection) -> f32 {
     1.0 + development
         .open_critical_periods
         .iter()
-        .filter(|period| {
-            period.lobe == projection.source_lobe() || period.lobe == projection.target_lobe()
-        })
+        .filter(|period| period.lobe == projection.source_lobe() || period.lobe == projection.target_lobe())
         .map(|period| period.plasticity_bias.raw())
         .fold(0.0_f32, f32::max)
 }
@@ -750,11 +659,8 @@ mod tests {
     fn founder_choice_readouts_use_signed_consequences_without_removing_predictive_recurrence() {
         let capacity = BrainCapacityClass::n2048();
         let genome = BrainGenome::scaffold(0x5A7E_0004, capacity.id());
-        let development = DevelopmentState::new(
-            genome.id,
-            crate::Tick::ZERO,
-            crate::NormalizedScalar::new(1.0).unwrap(),
-        );
+        let development =
+            DevelopmentState::new(genome.id, crate::Tick::ZERO, crate::NormalizedScalar::new(1.0).unwrap());
         let phenotype = super::super::PhenotypeCompiler::compile_testing_procedural_baseline(
             &genome,
             &capacity,
@@ -764,17 +670,9 @@ mod tests {
         .unwrap();
         let signed = crate::ActionCandidateCreditProfileV1::SignedChoiceReadouts.receptor_profile();
         let surprise_with_injury =
-            crate::NeuromodulatoryFrame::try_new([1.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                .unwrap();
+            crate::NeuromodulatoryFrame::try_new([1.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
         assert!(signed.project(&surprise_with_injury).unwrap() < 0.0);
-        assert!(
-            genome
-                .plasticity_parameters()
-                .receptor_profile()
-                .project(&surprise_with_injury)
-                .unwrap()
-                > 0.0
-        );
+        assert!(genome.plasticity_parameters().receptor_profile().project(&surprise_with_injury).unwrap() > 0.0);
         let mut choice_count = 0;
         for synapse in phenotype.synapses() {
             let receptor = phenotype.plasticity_receptors()[usize::from(synapse.receptor_index())];
@@ -782,18 +680,14 @@ mod tests {
                 CompiledSynapseKind::Decoder(c)
                     if matches!(
                         c.head(),
-                        super::super::DecoderHeadKind::ActionCandidate
-                            | super::super::DecoderHeadKind::MemoryContext
+                        super::super::DecoderHeadKind::ActionCandidate | super::super::DecoderHeadKind::MemoryContext
                     ) =>
                 {
                     assert_eq!(receptor.receptor_profile(), signed);
                     choice_count += 1;
                 }
                 CompiledSynapseKind::Recurrent => {
-                    assert_eq!(
-                        receptor.receptor_profile(),
-                        genome.plasticity_parameters().receptor_profile()
-                    );
+                    assert_eq!(receptor.receptor_profile(), genome.plasticity_parameters().receptor_profile());
                 }
                 _ => {}
             }
@@ -801,9 +695,6 @@ mod tests {
         assert_eq!(choice_count, 3_072 + 4_096);
         let wire = serde_json::to_vec(&genome).unwrap();
         let restored: BrainGenome = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(
-            restored.plasticity_parameters(),
-            genome.plasticity_parameters()
-        );
+        assert_eq!(restored.plasticity_parameters(), genome.plasticity_parameters());
     }
 }

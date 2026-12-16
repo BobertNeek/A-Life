@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
 use alife_game_app::{
-    default_environment_manifest_path, default_production_asset_manifest_path,
-    run_production_voxel_frontend_dry_run, validate_production_assets, ProductionFrontendProfileId,
-    ProductionVoxelLaunchConfig, PRODUCTION_VOXEL_COMMAND,
+    default_environment_manifest_path, default_production_asset_manifest_path, run_production_voxel_frontend_dry_run,
+    validate_production_assets, ProductionFrontendProfileId, ProductionVoxelLaunchConfig, PRODUCTION_VOXEL_COMMAND,
 };
 
 const VALIDATE_PRODUCTION_ASSETS_COMMAND: &str = "validate-production-assets";
@@ -39,21 +38,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if command == GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND {
-        if rest
-            .iter()
-            .any(|argument| argument == "--help" || argument == "-h")
-        {
+        if rest.iter().any(|argument| argument == "--help" || argument == "-h") {
             println!("{}", help());
             return Ok(());
         }
         #[cfg(feature = "gpu-runtime")]
         {
             let parsed = parse_gpu_acceptance(rest)?;
-            let receipt = alife_game_app::run_and_write_gpu_closed_loop_acceptance(
-                parsed.options,
-                &parsed.output,
-            )
-            .map_err(|error| error.to_string())?;
+            let receipt = alife_game_app::run_and_write_gpu_closed_loop_acceptance(parsed.options, &parsed.output)
+                .map_err(|error| error.to_string())?;
             println!(
                 "Slice A GPU evidence class={} backend={} adapter={} ticks={} active_synapses={} readback_bytes={} replay_error={} artifact={} commit={} tree={}",
                 receipt.capacity_class,
@@ -71,25 +64,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         #[cfg(not(feature = "gpu-runtime"))]
         {
-            return Err(format!(
-                "{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} requires --features gpu-runtime"
-            ));
+            return Err(format!("{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} requires --features gpu-runtime"));
         }
     }
     if command == GPU_CLOSED_LOOP_SOAK_COMMAND {
-        if rest
-            .iter()
-            .any(|argument| argument == "--help" || argument == "-h")
-        {
+        if rest.iter().any(|argument| argument == "--help" || argument == "-h") {
             println!("{}", help());
             return Ok(());
         }
         #[cfg(feature = "gpu-tests")]
         {
             let parsed = parse_gpu_closed_loop_soak(rest)?;
-            let receipt =
-                alife_game_app::run_and_write_gpu_closed_loop_soak(parsed.options, &parsed.output)
-                    .map_err(|error| error.to_string())?;
+            let receipt = alife_game_app::run_and_write_gpu_closed_loop_soak(parsed.options, &parsed.output)
+                .map_err(|error| error.to_string())?;
             println!(
                 "Slice D GPU evidence class={} profile={} backend={} adapter={} ticks={} dispatches={} learning_commits={} sleep_cycles={} artifact={} commit={} tree={}",
                 receipt.capacity_class_slug,
@@ -108,24 +95,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         #[cfg(not(feature = "gpu-tests"))]
         {
-            return Err(format!(
-                "{GPU_CLOSED_LOOP_SOAK_COMMAND} requires --features gpu-tests"
-            ));
+            return Err(format!("{GPU_CLOSED_LOOP_SOAK_COMMAND} requires --features gpu-tests"));
         }
     }
     if command == GPU_EVIDENCE_VALIDATE_COMMAND {
-        if rest
-            .iter()
-            .any(|argument| argument == "--help" || argument == "-h")
-        {
+        if rest.iter().any(|argument| argument == "--help" || argument == "-h") {
             println!("{}", help());
             return Ok(());
         }
         #[cfg(feature = "gpu-runtime")]
         {
             let (slice_raw, input) = parse_gpu_evidence_validation(rest)?;
-            let evidence = alife_game_app::validate_gpu_evidence_file(slice_raw, &input)
-                .map_err(|error| error.to_string())?;
+            let evidence =
+                alife_game_app::validate_gpu_evidence_file(slice_raw, &input).map_err(|error| error.to_string())?;
             let header = evidence.header();
             println!(
                 "GPU evidence valid slice={} class={} backend={} adapter={} activity={} artifact_digest={:016x}{:016x}{:016x}{:016x}",
@@ -143,17 +125,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         #[cfg(not(feature = "gpu-runtime"))]
         {
-            return Err(format!(
-                "{GPU_EVIDENCE_VALIDATE_COMMAND} requires --features gpu-runtime"
-            ));
+            return Err(format!("{GPU_EVIDENCE_VALIDATE_COMMAND} requires --features gpu-runtime"));
         }
     }
     if command == VALIDATE_PRODUCTION_ASSETS_COMMAND {
         if !rest.is_empty() {
-            return Err(format!(
-                "{VALIDATE_PRODUCTION_ASSETS_COMMAND} does not accept options\n{}",
-                help()
-            ));
+            return Err(format!("{VALIDATE_PRODUCTION_ASSETS_COMMAND} does not accept options\n{}", help()));
         }
         println!("{}", production_asset_validation_receipt()?);
         return Ok(());
@@ -161,10 +138,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if command != PRODUCTION_VOXEL_COMMAND {
         return Err(format!("unknown command: {command}\n{}", help()));
     }
-    if rest
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
+    if rest.iter().any(|argument| argument == "--help" || argument == "-h") {
         println!("{}", help());
         return Ok(());
     }
@@ -187,8 +161,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
 }
 
 fn production_asset_validation_receipt() -> Result<String, String> {
-    let summary = validate_production_assets(default_production_asset_manifest_path())
-        .map_err(|error| error.to_string())?;
+    let summary =
+        validate_production_assets(default_production_asset_manifest_path()).map_err(|error| error.to_string())?;
     Ok(format!(
         "FVR07 production assets schema={} version={} pack={} manifest={} assets={} generated={} external={} final_art={} committed_bytes={} largest={} signature={}",
         summary.schema,
@@ -263,12 +237,8 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
             }
             "--founder" => {
                 founder = Some(
-                    alife_game_app::NewGameFounderSelection::parse(value(
-                        args,
-                        index,
-                        "--founder",
-                    )?)
-                    .map_err(|error| error.to_string())?,
+                    alife_game_app::NewGameFounderSelection::parse(value(args, index, "--founder")?)
+                        .map_err(|error| error.to_string())?,
                 );
                 index += 2;
             }
@@ -303,11 +273,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
                 index += 2;
             }
             "--run-mode" => {
-                run_mode = Some(alife_game_app::ProductionRunMode::parse(value(
-                    args,
-                    index,
-                    "--run-mode",
-                )?)?);
+                run_mode = Some(alife_game_app::ProductionRunMode::parse(value(args, index, "--run-mode")?)?);
                 index += 2;
             }
             "--ui-settings" => {
@@ -333,9 +299,8 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
             unknown => return Err(format!("unknown production option: {unknown}")),
         }
     }
-    let mut launch =
-        ProductionVoxelLaunchConfig::from_manifest(&manifest, scenario.as_deref(), profile)
-            .map_err(|error| error.to_string())?;
+    let mut launch = ProductionVoxelLaunchConfig::from_manifest(&manifest, scenario.as_deref(), profile)
+        .map_err(|error| error.to_string())?;
     launch.use_saved_profile_preference = !explicit_profile;
     if founder.is_some() && !new_game {
         return Err("--founder requires --new-game".to_string());
@@ -368,21 +333,13 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
 }
 
 fn value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, String> {
-    args.get(index + 1)
-        .map(String::as_str)
-        .ok_or_else(|| format!("{flag} requires a value"))
+    args.get(index + 1).map(String::as_str).ok_or_else(|| format!("{flag} requires a value"))
 }
 
 fn parse_resolution(value: &str) -> Result<(u32, u32), String> {
-    let (width, height) = value
-        .split_once('x')
-        .ok_or_else(|| "--resolution must use WIDTHxHEIGHT".to_string())?;
-    let width = width
-        .parse()
-        .map_err(|_| "invalid resolution width".to_string())?;
-    let height = height
-        .parse()
-        .map_err(|_| "invalid resolution height".to_string())?;
+    let (width, height) = value.split_once('x').ok_or_else(|| "--resolution must use WIDTHxHEIGHT".to_string())?;
+    let width = width.parse().map_err(|_| "invalid resolution width".to_string())?;
+    let height = height.parse().map_err(|_| "invalid resolution height".to_string())?;
     if width == 0 || height == 0 {
         return Err("resolution dimensions must be nonzero".to_string());
     }
@@ -450,8 +407,7 @@ fn parse_gpu_acceptance(args: &[String]) -> Result<GpuAcceptanceCli, String> {
             capacity: capacity.ok_or_else(|| "--class is required".to_string())?,
             requested_ticks: ticks.ok_or_else(|| "--ticks is required".to_string())?,
             deterministic_seed: seed.ok_or_else(|| "--seed is required".to_string())?,
-            sensor_profile: sensor_profile
-                .ok_or_else(|| "--sensor-profile is required".to_string())?,
+            sensor_profile: sensor_profile.ok_or_else(|| "--sensor-profile is required".to_string())?,
         },
         output: output.ok_or_else(|| "--output is required".to_string())?,
     })
@@ -501,8 +457,7 @@ fn parse_gpu_closed_loop_soak(args: &[String]) -> Result<GpuClosedLoopSoakCli, S
                     "privileged-affordance-v1" => alife_core::SensorProfile::PrivilegedAffordanceV1,
                     _ => {
                         return Err(
-                            "--sensor-profile must be grounded-object-slots-v1 or privileged-affordance-v1"
-                                .to_string(),
+                            "--sensor-profile must be grounded-object-slots-v1 or privileged-affordance-v1".to_string()
                         );
                     }
                 };
@@ -519,17 +474,13 @@ fn parse_gpu_closed_loop_soak(args: &[String]) -> Result<GpuClosedLoopSoakCli, S
     let parsed = GpuClosedLoopSoakCli {
         options: alife_game_app::GpuClosedLoopSoakOptions {
             capacity: capacity.ok_or_else(|| "--class is required".to_string())?,
-            sensor_profile: sensor_profile
-                .ok_or_else(|| "--sensor-profile is required".to_string())?,
+            sensor_profile: sensor_profile.ok_or_else(|| "--sensor-profile is required".to_string())?,
             completed_ticks: ticks.ok_or_else(|| "--ticks is required".to_string())?,
             deterministic_seed: seed.ok_or_else(|| "--seed is required".to_string())?,
         },
         output: output.ok_or_else(|| "--output is required".to_string())?,
     };
-    let expected = parsed
-        .options
-        .artifact_path()
-        .map_err(|error| error.to_string())?;
+    let expected = parsed.options.artifact_path().map_err(|error| error.to_string())?;
     if parsed.output.file_name() != expected.file_name() {
         return Err("--output filename must match the Slice D profile/class slug".to_string());
     }
@@ -576,17 +527,12 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String>
 }
 
 #[cfg(feature = "bevy-app")]
-fn run_graphical(
-    launch: &ProductionVoxelLaunchConfig,
-) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
-    alife_game_app::bevy_shell::run_production_voxel_frontend_window(launch)
-        .map_err(|error| error.to_string())
+fn run_graphical(launch: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
+    alife_game_app::bevy_shell::run_production_voxel_frontend_window(launch).map_err(|error| error.to_string())
 }
 
 #[cfg(not(feature = "bevy-app"))]
-fn run_graphical(
-    _: &ProductionVoxelLaunchConfig,
-) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
+fn run_graphical(_: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
     Err("production window requires the bevy-app feature".to_string())
 }
 
@@ -606,17 +552,11 @@ mod tests {
 
         let launch = parse_launch(&args).unwrap();
 
-        assert!(matches!(
-            launch.world_source,
-            alife_game_app::ProductionWorldSource::NewGame { seed: 240_824 }
-        ));
+        assert!(matches!(launch.world_source, alife_game_app::ProductionWorldSource::NewGame { seed: 240_824 }));
         assert_eq!(launch.effective_population(), 6);
         assert_eq!(launch.disable_age_death, None);
         assert!(!launch.organ_aging_disabled_for_new_game());
-        assert_eq!(
-            launch.new_game_founder,
-            alife_game_app::NewGameFounderSelection::BuiltinNano512
-        );
+        assert_eq!(launch.new_game_founder, alife_game_app::NewGameFounderSelection::BuiltinNano512);
         let candidate_args = [
             "--new-game",
             "--population",
@@ -632,34 +572,16 @@ mod tests {
         assert_eq!(candidate.disable_age_death, Some(true));
         assert!(parse_launch(&["--disable-age-death".to_string()]).is_err());
         assert!(parse_launch(&["--enable-age-death".to_string()]).is_err());
-        let enabled = parse_launch(
-            &["--new-game", "--seed", "240824", "--enable-age-death"].map(str::to_string),
-        )
-        .unwrap();
+        let enabled =
+            parse_launch(&["--new-game", "--seed", "240824", "--enable-age-death"].map(str::to_string)).unwrap();
         assert_eq!(enabled.disable_age_death, Some(false));
         assert!(parse_launch(
-            &[
-                "--new-game",
-                "--seed",
-                "240824",
-                "--enable-age-death",
-                "--disable-age-death"
-            ]
-            .map(str::to_string)
+            &["--new-game", "--seed", "240824", "--enable-age-death", "--disable-age-death"].map(str::to_string)
         )
         .is_err());
-        assert_eq!(
-            candidate.new_game_founder,
-            alife_game_app::NewGameFounderSelection::ScaledChoiceNociceptiveV1
-        );
-        assert!(
-            parse_launch(&["--founder", "scaled-choice-nociceptive-v1"].map(str::to_string))
-                .is_err()
-        );
-        assert!(parse_launch(
-            &["--new-game", "--seed", "240824", "--founder", "unknown"].map(str::to_string)
-        )
-        .is_err());
+        assert_eq!(candidate.new_game_founder, alife_game_app::NewGameFounderSelection::ScaledChoiceNociceptiveV1);
+        assert!(parse_launch(&["--founder", "scaled-choice-nociceptive-v1"].map(str::to_string)).is_err());
+        assert!(parse_launch(&["--new-game", "--seed", "240824", "--founder", "unknown"].map(str::to_string)).is_err());
     }
 
     #[test]

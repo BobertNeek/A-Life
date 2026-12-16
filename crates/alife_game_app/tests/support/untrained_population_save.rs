@@ -1,18 +1,17 @@
 use alife_core::{
-    BrainScaleTier, CreatureGenome, FoundationGeneticIdentity, FoundationWeightAsset, OrganismId,
-    SensorProfile, Tick, Vec3f,
+    BrainScaleTier, CreatureGenome, FoundationGeneticIdentity, FoundationWeightAsset, OrganismId, SensorProfile, Tick,
+    Vec3f,
 };
 use alife_world::{
-    AssetManifest, CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState,
-    HeadlessScenarioBuilder, LearningTraceSaveSummary, PortableAssetDigest, PortableSaveFile,
-    RuntimeConfig, WeightLayerSaveSummary, WorldObjectKind, WorldOrganismRecord,
+    AssetManifest, CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState, HeadlessScenarioBuilder,
+    LearningTraceSaveSummary, PortableAssetDigest, PortableSaveFile, RuntimeConfig, WeightLayerSaveSummary,
+    WorldObjectKind, WorldOrganismRecord,
 };
 
 /// Construct a test population through individual birth validation.
 pub fn untrained_population_save(config: RuntimeConfig, population: u16) -> PortableSaveFile {
     assert_eq!(config.brain_class, BrainScaleTier::Nano512);
-    let foundation =
-        FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
     let manifest = foundation.manifest();
     let identity = FoundationGeneticIdentity::new(
         manifest.foundation_id().raw(),
@@ -39,16 +38,11 @@ pub fn untrained_population_save(config: RuntimeConfig, population: u16) -> Port
             continue;
         }
         let organism_id = object.organism_id.unwrap();
-        let founder_seed = config
-            .deterministic_seed
-            .checked_mul(64)
-            .and_then(|seed| seed.checked_add(organism_id.raw()))
-            .unwrap();
+        let founder_seed =
+            config.deterministic_seed.checked_mul(64).and_then(|seed| seed.checked_add(organism_id.raw())).unwrap();
         let genome = CreatureGenome::early_mammal_founder(founder_seed, identity).unwrap();
         let phenotype = genome.express().unwrap();
-        let record =
-            WorldOrganismRecord::newborn(organism_id, object.id, genome, phenotype, Tick::ZERO)
-                .unwrap();
+        let record = WorldOrganismRecord::newborn(organism_id, object.id, genome, phenotype, Tick::ZERO).unwrap();
         let biology = record.biochemistry();
         creatures.push(CreatureSaveState {
             organism_id,
@@ -74,10 +68,7 @@ pub fn untrained_population_save(config: RuntimeConfig, population: u16) -> Port
             },
             weights: WeightLayerSaveSummary {
                 generated_weight_asset_id: None,
-                genetic_fixed_digest: PortableAssetDigest::for_bytes(
-                    &serde_json::to_vec(record.genome()).unwrap(),
-                )
-                .0,
+                genetic_fixed_digest: PortableAssetDigest::for_bytes(&serde_json::to_vec(record.genome()).unwrap()).0,
                 genetic_layer_mutable: false,
                 lifetime_consolidated_entries: 0,
                 h_operational_entries: 0,

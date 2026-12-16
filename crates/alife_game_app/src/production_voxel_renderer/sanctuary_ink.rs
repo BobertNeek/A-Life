@@ -10,12 +10,7 @@ pub(crate) fn bevel(raised: bool) -> BorderColor {
     let rim = Color::srgb(0.43, 0.58, 0.58);
     let shade = Color::srgb(0.07, 0.115, 0.15);
     let (top, bottom) = if raised { (rim, shade) } else { (shade, rim) };
-    BorderColor {
-        top,
-        left: top,
-        bottom,
-        right: bottom,
-    }
+    BorderColor { top, left: top, bottom, right: bottom }
 }
 
 /// A repeatable identity mark, independent of the creature's name, age or position.

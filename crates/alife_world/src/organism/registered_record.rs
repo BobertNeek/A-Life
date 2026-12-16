@@ -20,12 +20,8 @@ pub(super) struct RegisteredRecord {
 
 impl RegisteredRecord {
     pub(super) fn new(record: WorldOrganismRecord) -> Self {
-        Self {
-            record,
-            validated: OnceLock::new(),
-        }
+        Self { record, validated: OnceLock::new() }
     }
-
     pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if self.validated.get().is_none() {
             self.record.validate_contract()?;
@@ -34,20 +30,13 @@ impl RegisteredRecord {
         }
         Ok(())
     }
-
     pub(super) fn into_inner(self) -> WorldOrganismRecord {
         self.record
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_validated(&self) -> bool {
-        self.validated.get().is_some()
     }
 }
 
 impl Deref for RegisteredRecord {
     type Target = WorldOrganismRecord;
-
     fn deref(&self) -> &Self::Target {
         &self.record
     }

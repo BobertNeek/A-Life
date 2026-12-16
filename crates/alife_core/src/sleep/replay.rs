@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionId, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder,
-    ExperienceSequenceId, NeuromodulatorSample, PerceptionFrameDigest, PredictionTargetReceipt,
-    ReplayCapturePlan, ScaffoldContractError, Tick, Validate,
+    ActionId, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, ExperienceSequenceId,
+    NeuromodulatorSample, PerceptionFrameDigest, PredictionTargetReceipt, ReplayCapturePlan, ScaffoldContractError,
+    Tick, Validate,
 };
 
 pub const BOUNDED_REPLAY_BATCH_SCHEMA_VERSION: u16 = 1;
@@ -32,12 +32,7 @@ impl SleepReplayEvent {
         self.action_id.validate()?;
         if self.frame_digest == PerceptionFrameDigest([0; 4])
             || self.candidate_feature_digest == CandidateFeatureDigest([0; 2])
-            || self
-                .modulator
-                .frame()
-                .lanes()
-                .iter()
-                .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
+            || self.modulator.frame().lanes().iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
@@ -105,7 +100,6 @@ impl BoundedReplayBatch {
         }
         Ok(digest.finish256())
     }
-
     pub fn validate_contract(
         &self,
         max_events: u32,
@@ -120,20 +114,13 @@ impl BoundedReplayBatch {
             || self.events.len() > max_events as usize
             || self.events.len() > 65_536
             || self.eligibility_samples.len() > max_samples as usize
-            || self
-                .events
-                .windows(2)
-                .any(|pair| pair[0].sequence_id.raw() >= pair[1].sequence_id.raw())
-            || self
-                .synapse_spans
-                .windows(2)
-                .any(|pair| pair[0].local_synapse_id >= pair[1].local_synapse_id)
+            || self.events.windows(2).any(|pair| pair[0].sequence_id.raw() >= pair[1].sequence_id.raw())
+            || self.synapse_spans.windows(2).any(|pair| pair[0].local_synapse_id >= pair[1].local_synapse_id)
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-
-        let event_count = u32::try_from(self.events.len())
-            .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let event_count =
+            u32::try_from(self.events.len()).map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
         let mut expected_sample_start = 0_u32;
         for span in &self.synapse_spans {
             if span.local_synapse_id >= synapse_count
@@ -149,15 +136,13 @@ impl BoundedReplayBatch {
                 .sample_start
                 .checked_add(span.sample_count)
                 .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            let end = usize::try_from(end_u32)
-                .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
+            let end = usize::try_from(end_u32).map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
             let samples = self
                 .eligibility_samples
                 .get(start..end)
                 .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
             for (event_index, sample) in samples.iter().enumerate() {
-                if sample.event_index as usize != event_index || sample.eligibility_q15 == i16::MIN
-                {
+                if sample.event_index as usize != event_index || sample.eligibility_q15 == i16::MIN {
                     return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
                 }
             }
@@ -186,22 +171,13 @@ impl SleepReplayEvidence {
         batch: BoundedReplayBatch,
         prediction_targets: Vec<PredictionTargetReceipt>,
     ) -> Result<Self, ScaffoldContractError> {
-        let mut evidence = Self {
-            batch,
-            prediction_targets,
-            canonical_digest: [0; 4],
-        };
+        let mut evidence = Self { batch, prediction_targets, canonical_digest: [0; 4] };
         evidence.canonical_digest = evidence.recompute_canonical_digest()?;
         evidence.validate_contract()?;
         Ok(evidence)
     }
-
     pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        self.batch.validate_contract(
-            MAX_SLEEP_TRANSACTION_EVENTS,
-            MAX_SLEEP_TRANSACTION_SAMPLES,
-            u32::MAX,
-        )?;
+        self.batch.validate_contract(MAX_SLEEP_TRANSACTION_EVENTS, MAX_SLEEP_TRANSACTION_SAMPLES, u32::MAX)?;
         if self.prediction_targets.len() != self.batch.events.len() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -218,7 +194,6 @@ impl SleepReplayEvidence {
         }
         Ok(digest.finish256())
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if self.canonical_digest != self.recompute_canonical_digest()? {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -249,10 +224,10 @@ pub struct SleepReplayJournal {
 impl SleepReplayJournal {
     pub fn new(plan: ReplayCapturePlan) -> Result<Self, ScaffoldContractError> {
         plan.validate_contract()?;
-        let event_capacity = usize::try_from(plan.event_capacity())
-            .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-        let sample_capacity = usize::try_from(plan.sample_capacity())
-            .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+        let event_capacity =
+            usize::try_from(plan.event_capacity()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+        let sample_capacity =
+            usize::try_from(plan.sample_capacity()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
         Ok(Self {
             plan,
             cursor: 0,
@@ -261,20 +236,13 @@ impl SleepReplayJournal {
             physical_samples: vec![0; sample_capacity],
         })
     }
-
     pub const fn cursor(&self) -> u32 {
         self.cursor
     }
-
     pub const fn event_count(&self) -> u32 {
         self.event_count
     }
-
-    pub fn push(
-        &mut self,
-        event: SleepReplayEvent,
-        eligibility: &[f32],
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn push(&mut self, event: SleepReplayEvent, eligibility: &[f32]) -> Result<(), ScaffoldContractError> {
         event.validate_contract()?;
         if eligibility.len() != usize::from(self.plan.samples_per_event()) {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -282,17 +250,13 @@ impl SleepReplayJournal {
         if self.event_count != 0 {
             let capacity = self.plan.event_capacity();
             let previous = (self.cursor + capacity - 1) % capacity;
-            let previous = self.events[previous as usize]
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+            let previous =
+                self.events[previous as usize].ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
             if event.sequence_id.raw() <= previous.sequence_id.raw() {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
             }
         }
-        let encoded = eligibility
-            .iter()
-            .copied()
-            .map(encode_replay_eligibility_q15)
-            .collect::<Result<Vec<_>, _>>()?;
+        let encoded = eligibility.iter().copied().map(encode_replay_eligibility_q15).collect::<Result<Vec<_>, _>>()?;
         let capacity = self.plan.event_capacity();
         let physical_event = self.cursor;
         self.events[physical_event as usize] = Some(event);
@@ -301,16 +265,14 @@ impl SleepReplayJournal {
                 .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?
                 .checked_mul(capacity)
                 .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            let sample_index = start
-                .checked_add(physical_event)
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+            let sample_index =
+                start.checked_add(physical_event).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
             self.physical_samples[sample_index as usize] = sample;
         }
         self.cursor = (self.cursor + 1) % capacity;
         self.event_count = self.event_count.saturating_add(1).min(capacity);
         Ok(())
     }
-
     pub fn build_bounded_batch(
         &self,
         max_events: u32,
@@ -322,19 +284,12 @@ impl SleepReplayJournal {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let capacity = self.plan.event_capacity();
-        let oldest = if self.event_count == capacity {
-            self.cursor
-        } else {
-            0
-        };
-        let physical_order = (0..self.event_count)
-            .map(|offset| (oldest + offset) % capacity)
-            .collect::<Vec<_>>();
+        let oldest = if self.event_count == capacity { self.cursor } else { 0 };
+        let physical_order = (0..self.event_count).map(|offset| (oldest + offset) % capacity).collect::<Vec<_>>();
         let events = physical_order
             .iter()
             .map(|physical| {
-                self.events[*physical as usize]
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)
+                self.events[*physical as usize].ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut synapse_spans = Vec::with_capacity(self.plan.global_synapse_ids().len());
@@ -344,9 +299,7 @@ impl SleepReplayJournal {
                 .and_then(|count| count.checked_mul(self.plan.global_synapse_ids().len()))
                 .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
         );
-        for (capture_index, local_synapse_id) in
-            self.plan.global_synapse_ids().iter().copied().enumerate()
-        {
+        for (capture_index, local_synapse_id) in self.plan.global_synapse_ids().iter().copied().enumerate() {
             let sample_start = u32::try_from(eligibility_samples.len())
                 .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
             let physical_start = u32::try_from(capture_index)

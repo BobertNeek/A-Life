@@ -1,7 +1,6 @@
 //! Submission-local sensitive-period metadata.
 use alife_core::{
-    BrainPhenotype, CriticalPeriod, DevelopmentState, PlasticityGenomeParameters,
-    ScaffoldContractError, Validate,
+    BrainPhenotype, CriticalPeriod, DevelopmentState, PlasticityGenomeParameters, ScaffoldContractError, Validate,
 };
 
 /// Cached route factors and inherited rate ceilings for the age at actual mutation.
@@ -15,11 +14,7 @@ pub struct GpuDevelopmentalPlasticity {
 
 impl Default for GpuDevelopmentalPlasticity {
     fn default() -> Self {
-        Self {
-            periods: None,
-            phenotype_hash: None,
-            words: vec![0, 0, 0, 0],
-        }
+        Self { periods: None, phenotype_hash: None, words: vec![0, 0, 0, 0] }
     }
 }
 
@@ -56,9 +51,7 @@ impl GpuDevelopmentalPlasticity {
             let bias = development
                 .open_critical_periods
                 .iter()
-                .filter(|p| {
-                    p.lobe == projection.source_lobe() || p.lobe == projection.target_lobe()
-                })
+                .filter(|p| p.lobe == projection.source_lobe() || p.lobe == projection.target_lobe())
                 .map(|p| p.plasticity_bias.raw())
                 .fold(0.0_f32, f32::max);
             words[4 + index] = (1.0 + bias).to_bits();
@@ -81,8 +74,7 @@ pub(crate) fn append_developmental_outcome(
     outcome: &crate::GpuOutcomeCreditRecord,
     development: &GpuDevelopmentalPlasticity,
 ) -> Result<u32, crate::GpuClosedLoopError> {
-    let offset =
-        u32::try_from(payload.len()).map_err(|_| crate::GpuClosedLoopError::CapacityExceeded)?;
+    let offset = u32::try_from(payload.len()).map_err(|_| crate::GpuClosedLoopError::CapacityExceeded)?;
     payload.extend_from_slice(outcome.words());
     payload.extend_from_slice(development.words());
     Ok(offset)
@@ -95,9 +87,7 @@ pub(crate) fn append_sleep_development(
     sample_count: u32,
     development: &GpuDevelopmentalPlasticity,
 ) -> Result<(), ScaffoldContractError> {
-    let end = sample_offset
-        .checked_add(sample_count)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let end = sample_offset.checked_add(sample_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
     if payload.len() != end as usize {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }

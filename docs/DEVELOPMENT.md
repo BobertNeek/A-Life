@@ -60,13 +60,13 @@ cargo check --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --all-targets
 ```
 
-Focused persistence, asset, texture, and soak checks:
+These checks cover current and legacy save admission, assets, textures, and multigeneration survival.
 
 ```powershell
-cargo run -p alife_tools --bin p34_persistence -- validate-save crates/alife_world/tests/fixtures/p34/tiny_save.json crates/alife_world/tests/fixtures/p34
+cargo test --locked -p alife_tools --test save_load_configs_assets
 cargo run -p alife_game_app --bin alife_game_app -- validate-production-assets
 cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
-cargo test -p alife_world --test headless_soak fast_headless_soak_preserves_release_gate_invariants
+cargo test --locked -p alife_world --test integration generational_survivor_loop::
 ```
 
 ## Headless production life trace (`headless-max`)
@@ -86,16 +86,19 @@ cargo run --release --locked -p alife_game_app --features production-voxel-front
 - Rows stream to disk with zero extra neural readback and cover every progressed tick (including sleep and empty-population ticks). Check `.headless.json` for trace coverage and errors.
 - Track one `organism_id`/`stable_id` across rows; `neural_sleep` gives authoritative scheduler/consolidation state (`body_sleeping` is body-only), and sealed action outcomes carry before/after physiology. A missing runtime checkpoint materializes a fresh launch and is not exact continuation.
 
-## Native CPU need-condition comparison
+## Native CPU collection and recovery
 
-Runs the disposable native N2048 CPU loop with no GPU or checkpoint writes across matched hungry/fatigued, fed/fatigued, and fed/rested windows:
+The CPU suite exercises sealed observations, sleep, optimizer continuity and
+recovery with disposable checkpoints. It does not qualify trained GPU brains
+or establish autonomous care.
 
 ```sh
-VK_ICD_FILENAMES=/no-vulkan-icd.json cargo test --locked -p alife_training --features cpu-backend --test cpu_collector native_need_switching -- --nocapture
+VK_ICD_FILENAMES=/no-vulkan-icd.json cargo test --locked -p alife_training --features cpu-backend --test cpu_suite
 ```
 
-- Canonical private CPU checkpoints use **schema 2** (retaining observer tracked-object records and next-ID cursors); schema 1 remains inspectable but is rejected for exact private-life restore (no automatic migration; GPU save formats unchanged).
-- Exercises CPU mechanics only—does not qualify trained GPU brains or autonomous care. (`forced_sleep_completes_wake_and_resumes_real_decisions` tests explicit CPU sleep consolidation separately.)
+Canonical private CPU checkpoints use schema 2 and retain observer tracked-object
+records and next-ID cursors. Schema 1 remains inspectable and cannot resume an
+exact private life. GPU saves keep their existing formats.
 
 ## GPU measurements
 

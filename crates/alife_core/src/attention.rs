@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CanonicalDigestBuilder, ConceptCellId, Confidence, ExperienceSequenceId, NormalizedScalar,
-    OrganismId, ScaffoldContractError, Tick, TrackedObjectId, Validate,
+    CanonicalDigestBuilder, ConceptCellId, Confidence, ExperienceSequenceId, NormalizedScalar, OrganismId,
+    ScaffoldContractError, Tick, TrackedObjectId, Validate,
 };
 
 pub const ATTENTION_SCHEMA_VERSION: u16 = 1;
@@ -24,11 +24,9 @@ impl NeuralStructuralIdentity {
             Some(Self(raw))
         }
     }
-
     pub const fn raw(self) -> u64 {
         self.0
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         if self.0 == 0 {
             Err(ScaffoldContractError::InvalidId)
@@ -55,7 +53,6 @@ impl StableFocusIdentity {
             Self::NeuralStructural(id) => id.validate().map(|_| ()),
         }
     }
-
     fn canonical_key(self) -> (u8, u64) {
         match self {
             Self::TrackedObject(id) => (0, id.raw()),
@@ -183,11 +180,7 @@ impl Validate for AttentionSelectionPolicy {
 
 impl Default for HysteresisState {
     fn default() -> Self {
-        Self {
-            previous_identity: None,
-            retained_ticks: 0,
-            switch_margin: NormalizedScalar(0.0),
-        }
+        Self { previous_identity: None, retained_ticks: 0, switch_margin: NormalizedScalar(0.0) }
     }
 }
 
@@ -295,7 +288,6 @@ impl AttentionFrame {
             AttentionBudgetReceipt::default(),
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         organism_id: OrganismId,
@@ -321,7 +313,6 @@ impl AttentionFrame {
         frame.validate_contract()?;
         Ok(frame)
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-ATTENTION-FRAME");
@@ -439,7 +430,6 @@ pub fn select_focal_targets(
     for summary in peripheral_summaries {
         summary.validate_contract()?;
     }
-
     let requested = usize::from(policy.requested_focal_count);
     let mut ranked = peripheral_summaries
         .iter()
@@ -454,16 +444,10 @@ pub fn select_focal_targets(
                 .cmp(&peripheral_summaries[right.0].identity.canonical_key())
         })
     });
-
-    let mut selected = ranked
-        .iter()
-        .take(requested)
-        .map(|(index, _)| *index)
-        .collect::<Vec<_>>();
+    let mut selected = ranked.iter().take(requested).map(|(index, _)| *index).collect::<Vec<_>>();
     if let Some(previous_identity) = previous_hysteresis.previous_identity {
-        if let Some(previous_index) = peripheral_summaries
-            .iter()
-            .position(|summary| summary.identity == previous_identity)
+        if let Some(previous_index) =
+            peripheral_summaries.iter().position(|summary| summary.identity == previous_identity)
         {
             let previous_score = salience_score(peripheral_summaries[previous_index].salience);
             let challenger_exceeds_switch_cost = ranked
@@ -482,37 +466,23 @@ pub fn select_focal_targets(
     // The ranked prefix already has deterministic salience/tie order. Moving
     // the incumbent to the front leaves every other selected index in that order.
     selected.truncate(requested);
-
     if selected.len() < usize::from(policy.protected_minimum) {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
-    let first_identity = selected
-        .first()
-        .map(|index| peripheral_summaries[*index].identity);
-    let switches: u64 = if previous_hysteresis
-        .previous_identity
-        .is_some_and(|previous| Some(previous) != first_identity)
-    {
-        1
-    } else {
-        0
-    };
+    let first_identity = selected.first().map(|index| peripheral_summaries[*index].identity);
+    let switches: u64 =
+        if previous_hysteresis.previous_identity.is_some_and(|previous| Some(previous) != first_identity) {
+            1
+        } else {
+            0
+        };
     let work_units = u64::try_from(peripheral_summaries.len())
         .unwrap_or(u64::MAX)
-        .saturating_add(
-            u64::try_from(ranked.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(2),
-        )
-        .saturating_add(
-            u64::try_from(selected.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(3),
-        )
+        .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX).saturating_mul(2))
+        .saturating_add(u64::try_from(selected.len()).unwrap_or(u64::MAX).saturating_mul(3))
         .saturating_add(switches.saturating_mul(7));
     let budget_receipt = AttentionBudgetReceipt::new(
-        u16::try_from(peripheral_summaries.len())
-            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
+        u16::try_from(peripheral_summaries.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
         policy.focal_capacity,
         policy.protected_minimum,
         policy.requested_focal_count,
@@ -533,19 +503,9 @@ pub fn select_focal_targets(
         sequence_id,
         world_tick,
         peripheral_summaries.to_vec(),
-        selected
-            .iter()
-            .map(|index| peripheral_summaries[*index].identity)
-            .collect(),
-        selected
-            .iter()
-            .map(|index| peripheral_summaries[*index].salience)
-            .collect(),
-        HysteresisState {
-            previous_identity: first_identity,
-            retained_ticks,
-            switch_margin: policy.hysteresis_margin,
-        },
+        selected.iter().map(|index| peripheral_summaries[*index].identity).collect(),
+        selected.iter().map(|index| peripheral_summaries[*index].salience).collect(),
+        HysteresisState { previous_identity: first_identity, retained_ticks, switch_margin: policy.hysteresis_margin },
         budget_receipt,
     )
 }

@@ -1,8 +1,6 @@
 //! Bounded, deliberately approximate recall for ordinary live cognition.
 //! Cached values are somatic scratch state; decision queries are always fresh.
-use super::candidate_recall::{
-    recall_family_channel_with_budget, recall_target_channel_with_budget,
-};
+use super::candidate_recall::{recall_family_channel_with_budget, recall_target_channel_with_budget};
 use super::*;
 
 pub const RUNTIME_MEMORY_SEARCH_CAP: usize = 16;
@@ -27,16 +25,10 @@ pub(super) fn retain_observed_social_recognition(
                 .flatten()
                 .any(|agent| agent.body_entity == Some(entity))
         });
-        let confidence = emission.confidence
-            * draft.grounded_object_slots()[usize::from(slot)]
-                .confidence
-                .raw();
+        let confidence = emission.confidence * draft.grounded_object_slots()[usize::from(slot)].confidence.raw();
         if observed && confidence > 0.0 {
-            let emission = crate::NeuralEmission::new(
-                crate::NeuralEmissionClass::SocialState,
-                emission.activity,
-                confidence,
-            )?;
+            let emission =
+                crate::NeuralEmission::new(crate::NeuralEmissionClass::SocialState, emission.activity, confidence)?;
             let retained = recognition.entry(tracked).or_insert(emission);
             if (emission.activity * emission.confidence)
                 .total_cmp(&(retained.activity * retained.confidence))
@@ -72,11 +64,7 @@ impl RecallKey {
             target: query.tracked_object_id(),
             // PrivilegedAffordanceV1 has no object slots. Keep its distinct
             // current entities separate without changing durable query keys.
-            untracked_entity: query
-                .tracked_object_id()
-                .is_none()
-                .then_some(candidate.target.entity)
-                .flatten(),
+            untracked_entity: query.tracked_object_id().is_none().then_some(candidate.target.entity).flatten(),
             family: query.action_family().raw(),
             action: query.action_id().raw(),
         }
@@ -97,7 +85,6 @@ impl RuntimeMemoryRecallCache {
     pub fn attention_evidence(&self) -> &[crate::FinalizedMemoryAttentionEvidence] {
         &self.attention
     }
-
     fn from_entries(
         owner: u64,
         profile: crate::SensorProfileIdentity,
@@ -105,31 +92,17 @@ impl RuntimeMemoryRecallCache {
     ) -> Result<Self, ScaffoldContractError> {
         let attention = entries
             .iter()
-            .map(|entry| {
-                crate::memory_query::memory_attention_evidence_for_context(
-                    entry.key.target,
-                    &entry.context,
-                )
-            })
+            .map(|entry| crate::memory_query::memory_attention_evidence_for_context(entry.key.target, &entry.context))
             .collect::<Result<_, ScaffoldContractError>>()?;
-        Ok(Self {
-            owner,
-            profile: Some(profile),
-            entries,
-            attention,
-        })
+        Ok(Self { owner, profile: Some(profile), entries, attention })
     }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
 impl PreparedMemoryRecall {
-    pub(super) fn validate_runtime_binding(
-        &self,
-        draft: &PerceptionFrameDraft,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_runtime_binding(&self, draft: &PerceptionFrameDraft) -> Result<(), ScaffoldContractError> {
         if self.receipt.organism_id_raw != draft.organism_id().raw()
             || self.context.tick != draft.tick()
             || self.context.profile != draft.profile_provenance().identity()
@@ -145,12 +118,7 @@ impl PreparedMemoryRecall {
 
 impl MemoryBank {
     pub fn runtime_generation_binding(&self, owner: OrganismId) -> [u64; 4] {
-        [
-            owner.raw(),
-            self.candidate_store.generation,
-            self.candidate_store.records.len() as u64,
-            1,
-        ]
+        [owner.raw(), self.candidate_store.generation, self.candidate_store.records.len() as u64, 1]
     }
 
     /// Explicit factual cognitive lookup, including on a scalar-cache hit.
@@ -160,8 +128,7 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError>
-    {
+    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
         draft.validate_contract()?;
         let (mut prepared, next) = self.recall_frame_runtime(draft, cache, refresh)?;
         self.populate_execution_evidence(&mut prepared)?;
@@ -175,27 +142,22 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError>
-    {
+    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
         let profile = draft.profile_provenance().identity();
         let owner = draft.organism_id().raw();
         let refresh = refresh || cache.owner != owner || cache.profile != Some(profile);
-
         let mut queries = Vec::with_capacity(draft.candidates().len());
         let mut contexts = Vec::with_capacity(draft.candidates().len());
         let mut emissions = Vec::with_capacity(draft.candidates().len());
         let mut social_recognition = std::collections::BTreeMap::new();
-
         let mut evaluations = 0_u32;
         let mut searched_any = refresh;
         for candidate in draft.candidates() {
             let query = MemoryQueryEncoderV2::encode_validated_candidate(draft, candidate)?;
             let key = RecallKey::from_candidate(&query, candidate);
             let (target_bucket, family_bucket) = keys_for_query(&query);
-            let cached = (!refresh)
-                .then(|| cache.entries.iter().find(|entry| entry.key == key))
-                .flatten()
-                .filter(|entry| {
+            let cached =
+                (!refresh).then(|| cache.entries.iter().find(|entry| entry.key == key)).flatten().filter(|entry| {
                     let context = &entry.context;
                     [context.best_target_source, context.best_family_source]
                         .into_iter()
@@ -235,14 +197,7 @@ impl MemoryBank {
                 )
             };
             context.candidate_index = candidate.candidate_index;
-            retain_observed_social_recognition(
-                draft,
-                candidate,
-                &query,
-                emission,
-                &mut social_recognition,
-            )?;
-
+            retain_observed_social_recognition(draft, candidate, &query, emission, &mut social_recognition)?;
             contexts.push(context);
             queries.push(query);
             emissions.push(emission);
@@ -257,13 +212,11 @@ impl MemoryBank {
                         .zip(draft.candidates())
                         .zip(&contexts)
                         .zip(emissions)
-                        .map(
-                            |(((query, candidate), context), social_emission)| CachedCandidate {
-                                key: RecallKey::from_candidate(query, candidate),
-                                context: *context,
-                                social_emission,
-                            },
-                        )
+                        .map(|(((query, candidate), context), social_emission)| CachedCandidate {
+                            key: RecallKey::from_candidate(query, candidate),
+                            context: *context,
+                            social_emission,
+                        })
                         .collect(),
                 )
             })
@@ -280,12 +233,7 @@ impl MemoryBank {
             input_generation: self.candidate_store.generation,
             // Explicitly marked above: this is a runtime generation binding,
             // never a portable bank checksum or a training audit.
-            bank_digest: [
-                owner,
-                self.candidate_store.generation,
-                self.candidate_store.records.len() as u64,
-                1,
-            ],
+            bank_digest: [owner, self.candidate_store.generation, self.candidate_store.records.len() as u64, 1],
             base_frame_digest: draft.base_digest(),
             context_digest,
             candidate_count: draft.candidates().len() as u16,

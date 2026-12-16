@@ -13,8 +13,8 @@ use crate::{
 use alife_core::{LanguageTokenId, OrganismId, TeacherPerceptionChannel, Vec3f, WorldEntityId};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::{
-    persistence::AssetPresence, EcologyZoneId, HeadlessWorld, TerrainZone, TerrainZoneKind,
-    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord,
+    persistence::AssetPresence, EcologyZoneId, HeadlessWorld, TerrainZone, TerrainZoneKind, WorldEditorSpawnSpec,
+    WorldObjectKind, WorldOrganismRecord,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -126,16 +126,9 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn copy_closed_life_inner(source: &Path, destination: &Path, allow_hardlink: bool) -> Result<()> {
-    let asset_source = source
-        .parent()
-        .ok_or("portable save needs a parent")?
-        .join("world-assets");
+    let asset_source = source.parent().ok_or("portable save needs a parent")?.join("world-assets");
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(source, &asset_source)?;
-    if !manifest
-        .load_sleep_transaction_journal(&loaded)?
-        .entries
-        .is_empty()
-    {
+    if !manifest.load_sleep_transaction_journal(&loaded)?.entries.is_empty() {
         return Err("multi-life stages fork a quiesced portable endpoint".into());
     }
     fs::create_dir(destination)?;
@@ -182,10 +175,7 @@ fn admit_peer(
     founder: Option<&Founder>,
     development_prior: Option<alife_core::CompactDevelopmentPriorV1>,
 ) -> Result<(OrganismId, WorldEntityId)> {
-    let source = world
-        .organism_registry()
-        .get(actor)
-        .ok_or("missing population actor")?;
+    let source = world.organism_registry().get(actor).ok_or("missing population actor")?;
     let mut genome = if let Some(founder) = founder {
         qualia_lifecycle::founder_for(source.genome(), founder)?
     } else {
@@ -195,11 +185,7 @@ fn admit_peer(
         genome = genome.with_compact_development_prior(prior)?;
     }
     let phenotype = genome.express()?;
-    let habitat = world
-        .habitat_authority()
-        .membership(actor)
-        .ok_or("actor has no native habitat")?
-        .habitat_id;
+    let habitat = world.habitat_authority().membership(actor).ok_or("actor has no native habitat")?.habitat_id;
     let mut candidate = world.clone();
     let id = candidate.next_organism_id();
     let entity = candidate.spawn_social_agent(label, id, position, 0.0)?;
@@ -217,21 +203,25 @@ fn admit_peer(
 }
 
 fn bodies(world: &HeadlessWorld) -> Result<Vec<Value>> {
-    world.organism_registry().iter().map(|record| {
-        let id = record.organism_id();
-        let entity = record.world_entity_id();
-        let body = world.entity(entity).ok_or("missing resident body")?;
-        let biology = record.biochemistry();
-        Ok(json!({
-            "id":id, "entity":entity, "birth":record.birth_tick(),
-            "alive":record.lifecycle().is_alive(), "at":body.position, "yaw":body.body_yaw,
-            "health":biology.body.health, "injury":biology.body.injury,
-            "energy":biology.body.energy, "fear":biology.homeostasis.drives.fear,
-            "hunger":biology.homeostasis.drives.hunger, "fatigue":biology.homeostasis.drives.fatigue,
-            "adapter":record.embodiment().adapter_id(), "body_revision":record.embodiment().revision(),
-            "hazard":if record.lifecycle().is_alive() { world.hazard_contact_at_body(id)? } else { None },
-        }))
-    }).collect()
+    world
+        .organism_registry()
+        .iter()
+        .map(|record| {
+            let id = record.organism_id();
+            let entity = record.world_entity_id();
+            let body = world.entity(entity).ok_or("missing resident body")?;
+            let biology = record.biochemistry();
+            Ok(json!({
+                "id":id, "entity":entity, "birth":record.birth_tick(),
+                "alive":record.lifecycle().is_alive(), "at":body.position, "yaw":body.body_yaw,
+                "health":biology.body.health, "injury":biology.body.injury,
+                "energy":biology.body.energy, "fear":biology.homeostasis.drives.fear,
+                "hunger":biology.homeostasis.drives.hunger, "fatigue":biology.homeostasis.drives.fatigue,
+                "adapter":record.embodiment().adapter_id(), "body_revision":record.embodiment().revision(),
+                "hazard":if record.lifecycle().is_alive() { world.hazard_contact_at_body(id)? } else { None },
+            }))
+        })
+        .collect()
 }
 
 fn decisions(runtime: &GpuLiveBrainRuntime, observe_planning: bool) -> Result<Vec<Value>> {
@@ -242,20 +232,21 @@ fn decisions(runtime: &GpuLiveBrainRuntime, observe_planning: bool) -> Result<Ve
             let header = patch.header();
             let perception = patch.pre_action().perception();
             let outcome = patch.outcome();
-            let channels =
-                outcome
-                    .joint
-                    .iter()
-                    .flat_map(|j| &j.channel_outcomes)
-                    .filter_map(|c| {
-                        c.execution_evidence.map(|e| json!({
-                "channel":c.channel, "action":e.primitive, "target":e.command_target,
-                "succeeded":e.succeeded, "energy":c.physical.energy_cost,
-                "contact":c.physical.contact, "displacement":c.physical.displacement,
-                "damage":e.body_inputs.damage,
-            }))
+            let channels = outcome
+                .joint
+                .iter()
+                .flat_map(|j| &j.channel_outcomes)
+                .filter_map(|c| {
+                    c.execution_evidence.map(|e| {
+                        json!({
+                            "channel":c.channel, "action":e.primitive, "target":e.command_target,
+                            "succeeded":e.succeeded, "energy":c.physical.energy_cost,
+                            "contact":c.physical.contact, "displacement":c.physical.displacement,
+                            "damage":e.body_inputs.damage,
+                        })
                     })
-                    .collect::<Vec<_>>();
+                })
+                .collect::<Vec<_>>();
             let candidates = perception
                 .candidates()
                 .iter()
@@ -270,7 +261,9 @@ fn decisions(runtime: &GpuLiveBrainRuntime, observe_planning: bool) -> Result<Ve
                         "available":r.forecast_available, "values":r.values,
                     })).collect::<Vec<_>>(),
                 }))
-            } else { None };
+            } else {
+                None
+            };
             Ok(json!({
                 "header":header, "digest":patch.causal_digest()?, "candidates":candidates,
                 "heard":perception.sensory().language_context.heard_tokens,
@@ -300,12 +293,8 @@ fn nursery_cues(
     }
     let mut delivered = Vec::new();
     for cue in cues.iter().filter(|c| u64::from(c.at) == stage_tick) {
-        let tokens = cue
-            .tokens
-            .iter()
-            .copied()
-            .map(LanguageTokenId::new)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let tokens =
+            cue.tokens.iter().copied().map(LanguageTokenId::new).collect::<std::result::Result<Vec<_>, _>>()?;
         let position = relative(origin, yaw, cue.position)?;
         let addressee = if cue.wrong_addressee {
             other_resident.ok_or("a wrong addressee must be independently embodied")?
@@ -314,11 +303,7 @@ fn nursery_cues(
         };
         let (teacher, utterance) = if let Some(speaker) = cue.speaker.as_ref() {
             let teacher = if let Some(id) = world.entity_id(speaker) {
-                if world
-                    .organism_registry()
-                    .get_by_world_entity_id(id)
-                    .is_some()
-                {
+                if world.organism_registry().get_by_world_entity_id(id).is_some() {
                     return Err("a fixture speaker cannot control a resident".into());
                 }
                 world.editor_move_object(id, position)?;
@@ -334,14 +319,8 @@ fn nursery_cues(
             )?;
             (teacher, utterance)
         } else {
-            let utterance =
-                alife_school::LanguageNursery::speak_in_world(world, addressee, position, tokens)?;
-            (
-                world
-                    .entity_id("nursery-teacher")
-                    .ok_or("speech without nursery actor")?,
-                utterance,
-            )
+            let utterance = alife_world::speak_in_world(world, addressee, position, tokens)?;
+            (world.entity_id("nursery-teacher").ok_or("speech without nursery actor")?, utterance)
         };
         let marker = if let Some(label) = cue.demonstration_target.as_ref() {
             let target = world.entity_id(label).ok_or("nursery target absent")?;
@@ -396,29 +375,21 @@ pub fn run_qualia_population_with_backend(
         || recipe.transparent_props.len() > 4
         || recipe.pressure_links.len() > 2
         || recipe.inspection_panels.len() > 2
-        || (recipe.disable_peer_hearing.is_some()
-            && (recipe.peer.is_some() || recipe.lineage_monitor))
+        || (recipe.disable_peer_hearing.is_some() && (recipe.peer.is_some() || recipe.lineage_monitor))
         || recipe.cohort.len() > 3
         || ((!recipe.cohort.is_empty() || recipe.ecology.is_some()) && !recipe.lineage_monitor)
         || (recipe.lineage_monitor
-            && (recipe.managed_cross.is_some()
-                || !recipe.teacher_cues.is_empty()
-                || recipe.player_query.is_some()))
+            && (recipe.managed_cross.is_some() || !recipe.teacher_cues.is_empty() || recipe.player_query.is_some()))
         || recipe.separate_residents.len() > 3
         || (recipe.separate_focal && recipe.scene_peer.is_none())
-        || (recipe.activate_research_growth
-            && !recipe.verify_growth_anchors
-            && recipe.growth_anchor_reopen.is_none())
+        || (recipe.activate_research_growth && !recipe.verify_growth_anchors && recipe.growth_anchor_reopen.is_none())
         || (recipe.growth_endpoint_reopen.is_some()
             && (!recipe.activate_research_growth || recipe.growth_anchor_reopen.is_none()))
         || (recipe.activate_research_growth
             && (recipe.peer.is_some() || recipe.lineage_monitor || recipe.managed_cross.is_some()))
         || recipe.teacher_cues.len() > 16
         || recipe.teacher_cues.windows(2).any(|c| c[0].at >= c[1].at)
-        || recipe
-            .teacher_cues
-            .iter()
-            .any(|c| c.at >= recipe.world_ticks || c.tokens.is_empty() || c.tokens.len() > 6)
+        || recipe.teacher_cues.iter().any(|c| c.at >= recipe.world_ticks || c.tokens.is_empty() || c.tokens.len() > 6)
     {
         return Err("invalid population fixture bounds".into());
     }
@@ -426,11 +397,7 @@ pub fn run_qualia_population_with_backend(
     if fs::metadata(&source)?.len() > alife_training::MAX_CURRENT_CHECKPOINT_BYTES {
         return Err("population source exceeds the checkpoint bound".into());
     }
-    let original = if fast_metrics_only {
-        Vec::new()
-    } else {
-        fs::read(&source)?
-    };
+    let original = if fast_metrics_only { Vec::new() } else { fs::read(&source)? };
     fs::create_dir(output)?;
     let _budget = alife_storage::OutputBudget::register(output, 2 * 1024 * 1024 * 1024)?;
     let life = output.join("life");
@@ -452,31 +419,23 @@ pub fn run_qualia_population_with_backend(
         None => GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
     };
     let hardware = serde_json::to_value(backend.hardware_receipt())?;
-    let mut runtime =
-        GpuLiveBrainRuntime::restore_qualia_population(backend, manifest, loaded.clone())
-            .map_err(|error| format!("could not reopen native population: {error}"))?;
-    let origin_sha256 = if fast_metrics_only {
-        String::new()
+    let mut runtime = GpuLiveBrainRuntime::restore_qualia_population(backend, manifest, loaded.clone())
+        .map_err(|error| format!("could not reopen native population: {error}"))?;
+    let origin_sha256 = if fast_metrics_only { String::new() } else { sha256(&original) };
+    let growth_anchor_audit = if recipe.verify_growth_anchors || recipe.growth_anchor_reopen.is_some() {
+        Some(runtime.verify_qualia_growth_anchors(
+            recipe.actor,
+            &output.join("growth"),
+            recipe.growth_anchor_reopen.as_deref(),
+            recipe.activate_research_growth,
+        )?)
     } else {
-        sha256(&original)
+        None
     };
-    let growth_anchor_audit =
-        if recipe.verify_growth_anchors || recipe.growth_anchor_reopen.is_some() {
-            Some(runtime.verify_qualia_growth_anchors(
-                recipe.actor,
-                &output.join("growth"),
-                recipe.growth_anchor_reopen.as_deref(),
-                recipe.activate_research_growth,
-            )?)
-        } else {
-            None
-        };
     let reopened_growth = recipe
         .growth_endpoint_reopen
         .as_ref()
-        .map(|endpoint| {
-            runtime.reopen_qualia_grown_life(recipe.actor, &loaded.save, &origin_sha256, endpoint)
-        })
+        .map(|endpoint| runtime.reopen_qualia_grown_life(recipe.actor, &loaded.save, &origin_sha256, endpoint))
         .transpose()?;
     if recipe.lineage_monitor
         || recipe.peer.is_some()
@@ -489,22 +448,15 @@ pub fn run_qualia_population_with_backend(
         runtime.capture_qualia_candidate_uploads();
         runtime.set_saved_life_candidate_lookahead(recipe.enable_lookahead);
     }
-    if runtime
-        .semantic_prior_metrics()
-        .is_some_and(|m| m.backend != "off")
-    {
+    if runtime.semantic_prior_metrics().is_some_and(|m| m.backend != "off") {
         return Err("population fixtures require a disabled semantic prior".into());
     }
-    let development_prior = if recipe
-        .peer
-        .as_ref()
-        .and_then(|p| p.founder.as_ref())
-        .is_some_and(|f| f.learned_developmental_prior)
-    {
-        runtime.qualia_compact_development_prior(recipe.actor)?
-    } else {
-        None
-    };
+    let development_prior =
+        if recipe.peer.as_ref().and_then(|p| p.founder.as_ref()).is_some_and(|f| f.learned_developmental_prior) {
+            runtime.qualia_compact_development_prior(recipe.actor)?
+        } else {
+            None
+        };
     let opening_private = if recipe.private_inventory && !recipe.lineage_monitor {
         Some(runtime.qualia_private_inventory(recipe.actor)?)
     } else {
@@ -516,10 +468,7 @@ pub fn run_qualia_population_with_backend(
         .get(recipe.actor)
         .or_else(|| {
             if recipe.lineage_monitor {
-                world
-                    .organism_registry()
-                    .iter()
-                    .find(|r| r.lifecycle().is_alive())
+                world.organism_registry().iter().find(|r| r.lifecycle().is_alive())
             } else {
                 None
             }
@@ -530,33 +479,23 @@ pub fn run_qualia_population_with_backend(
         world
             .entity_id(label)
             .filter(|id| {
-                world
-                    .organism_registry()
-                    .get_by_world_entity_id(*id)
-                    .is_some_and(|r| r.lifecycle().is_alive())
+                world.organism_registry().get_by_world_entity_id(*id).is_some_and(|r| r.lifecycle().is_alive())
             })
             .ok_or("scene peer is not a live resident")?
     } else {
         focal
     };
-    let body = world
-        .entity(anchor)
-        .ok_or("missing population scene body")?;
+    let body = world.entity(anchor).ok_or("missing population scene body")?;
     let (origin, yaw) = (body.position, body.body_yaw);
-    let transplant = recipe
-        .transplant
-        .as_ref()
-        .map(|profile| qualia_lifecycle::replace_body(world, anchor, profile))
-        .transpose()?;
+    let transplant =
+        recipe.transplant.as_ref().map(|profile| qualia_lifecycle::replace_body(world, anchor, profile)).transpose()?;
     let hearing_control = recipe
         .disable_peer_hearing
         .as_deref()
         .map(|label| {
             use alife_core::SensorCapability;
 
-            let target = world
-                .entity_id(label)
-                .ok_or("hearing control peer absent")?;
+            let target = world.entity_id(label).ok_or("hearing control peer absent")?;
             let resident = world
                 .organism_registry()
                 .get_by_world_entity_id(target)
@@ -565,16 +504,10 @@ pub fn run_qualia_population_with_backend(
             let id = resident.organism_id();
             let mut body = resident.embodiment().clone();
             let before = body.sensor_gain(SensorCapability::Hearing);
-            body.bind_simulated_adapter_without_sensor(
-                0x5143_C190,
-                world.tick(),
-                SensorCapability::Hearing,
-            )?;
+            body.bind_simulated_adapter_without_sensor(0x5143_C190, world.tick(), SensorCapability::Hearing)?;
             let after = body.sensor_gain(SensorCapability::Hearing);
             world.bind_simulated_embodiment(id, body)?;
-            Ok::<_, Box<dyn std::error::Error>>(
-                json!({"organism":id, "before":before, "after":after}),
-            )
+            Ok::<_, Box<dyn std::error::Error>>(json!({"organism":id, "before":before, "after":after}))
         })
         .transpose()?;
     if recipe.separate_focal {
@@ -588,26 +521,14 @@ pub fn run_qualia_population_with_backend(
             .entity_id(label)
             .filter(|id| {
                 *id != anchor
-                    && world
-                        .organism_registry()
-                        .get_by_world_entity_id(*id)
-                        .is_some_and(|r| r.lifecycle().is_alive())
+                    && world.organism_registry().get_by_world_entity_id(*id).is_some_and(|r| r.lifecycle().is_alive())
             })
             .ok_or("separated target is not an independent live resident")?;
-        world.editor_move_object(
-            target,
-            relative(origin, yaw, Vec3f::new(-18.0, 0.0, 1.6 * index as f32))?,
-        )?;
+        world.editor_move_object(target, relative(origin, yaw, Vec3f::new(-18.0, 0.0, 1.6 * index as f32))?)?;
     }
     for label in &recipe.retire_props {
-        let id = world
-            .entity_id(label)
-            .ok_or("retired population prop absent")?;
-        if world
-            .entity(id)
-            .is_none_or(|o| o.kind == WorldObjectKind::Agent)
-            || world.player_held_object() == Some(id)
-        {
+        let id = world.entity_id(label).ok_or("retired population prop absent")?;
+        if world.entity(id).is_none_or(|o| o.kind == WorldObjectKind::Agent) || world.player_held_object() == Some(id) {
             return Err("only unreserved population props can be retired".into());
         }
         world.editor_remove_object(id)?;
@@ -620,9 +541,7 @@ pub fn run_qualia_population_with_backend(
                 recipe.actor,
                 &peer.label,
                 relative(origin, yaw, peer.position)?,
-                peer.face
-                    .map(|target| relative(origin, yaw, target))
-                    .transpose()?,
+                peer.face.map(|target| relative(origin, yaw, target)).transpose()?,
                 peer.founder.as_ref(),
                 development_prior,
             )
@@ -667,12 +586,8 @@ pub fn run_qualia_population_with_backend(
         world.editor_set_optical_opacity(id, 0.0)?;
     }
     for link in &recipe.pressure_links {
-        let plate = world
-            .entity_id(&link.plate)
-            .ok_or("population pressure plate absent")?;
-        let gate = world
-            .entity_id(&link.gate)
-            .ok_or("population pressure gate absent")?;
+        let plate = world.entity_id(&link.plate).ok_or("population pressure plate absent")?;
+        let gate = world.entity_id(&link.gate).ok_or("population pressure gate absent")?;
         world.editor_link_pressure_gate_after(
             plate,
             gate,
@@ -682,16 +597,10 @@ pub fn run_qualia_population_with_backend(
         )?;
     }
     for (label, material) in &recipe.inspection_panels {
-        world.editor_cover_inspection_panel(
-            world.entity_id(label).ok_or("population panel absent")?,
-            *material,
-        )?;
+        world.editor_cover_inspection_panel(world.entity_id(label).ok_or("population panel absent")?, *material)?;
     }
     if let Some(ecology) = &recipe.ecology {
-        if ecology.foods.is_empty()
-            || ecology.foods.len() > 8
-            || !(0.0..=0.8).contains(&ecology.habitat_pressure)
-        {
+        if ecology.foods.is_empty() || ecology.foods.len() > 8 || !(0.0..=0.8).contains(&ecology.habitat_pressure) {
             return Err("invalid bounded selection ecology".into());
         }
         let zone = EcologyZoneId(61_229);
@@ -712,31 +621,19 @@ pub fn run_qualia_population_with_backend(
     let player_query = recipe
         .player_query
         .map(|query| -> Result<_> {
-            let tokens = query
-                .tokens
-                .into_iter()
-                .map(LanguageTokenId::new)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(world.emit_player_tokens(
-                Some(recipe.actor),
-                relative(origin, yaw, query.position)?,
-                tokens,
-            )?)
+            let tokens =
+                query.tokens.into_iter().map(LanguageTokenId::new).collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(world.emit_player_tokens(Some(recipe.actor), relative(origin, yaw, query.position)?, tokens)?)
         })
         .transpose()?;
     let observed = recipe
         .observe_props
         .iter()
-        .map(|label| {
-            world
-                .entity_id(label)
-                .ok_or("observed population prop absent")
-        })
+        .map(|label| world.entity_id(label).ok_or("observed population prop absent"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     runtime.reconcile_population()?;
     let admitted_private = if recipe.private_inventory {
-        peer.map(|(id, _)| runtime.qualia_private_inventory(id))
-            .transpose()?
+        peer.map(|(id, _)| runtime.qualia_private_inventory(id)).transpose()?
     } else {
         None
     };
@@ -746,20 +643,11 @@ pub fn run_qualia_population_with_backend(
         .map(|cross| qualia_lifecycle::cross(&mut runtime, recipe.actor, cross))
         .transpose()?;
     let start = runtime.world().tick().raw();
-    let opening_lineage = recipe
-        .lineage_monitor
-        .then(|| qualia_lifecycle::lineage_census(runtime.world()));
-    let end = start
-        .checked_add(u64::from(recipe.world_ticks))
-        .ok_or("population tick overflow")?;
+    let opening_lineage = recipe.lineage_monitor.then(|| qualia_lifecycle::lineage_census(runtime.world()));
+    let end = start.checked_add(u64::from(recipe.world_ticks)).ok_or("population tick overflow")?;
     let deadline = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 590;
-    let mut trace = if fast_metrics_only {
-        None
-    } else {
-        Some(BufWriter::new(File::create(
-            output.join("population.jsonl"),
-        )?))
-    };
+    let mut trace =
+        if fast_metrics_only { None } else { Some(BufWriter::new(File::create(output.join("population.jsonl"))?)) };
     let mut trace_sha = Sha256::new();
     let mut fast_paid_meals: u64 = 0;
     let mut fast_held_food_decisions: u64 = 0;
@@ -798,36 +686,22 @@ pub fn run_qualia_population_with_backend(
             nursery_tick = Some(tick);
         }
         let (before, props_before, focal_alive_before, held_food_ids) = if fast_metrics_only {
-            let alive_b = runtime
-                .world()
-                .organism_registry()
-                .get(recipe.actor)
-                .is_some_and(|r| r.lifecycle().is_alive());
+            let alive_b =
+                runtime.world().organism_registry().get(recipe.actor).is_some_and(|r| r.lifecycle().is_alive());
             let held: std::collections::BTreeSet<u64> = observed
                 .iter()
                 .filter_map(|id| runtime.world().entity(*id))
-                .filter(|o| {
-                    o.kind == WorldObjectKind::Food
-                        && o.carried_by == Some(recipe.actor)
-                        && !o.consumed
-                })
+                .filter(|o| o.kind == WorldObjectKind::Food && o.carried_by == Some(recipe.actor) && !o.consumed)
                 .map(|o| o.id.raw())
                 .collect();
             (Vec::new(), Vec::new(), alive_b, held)
         } else {
-            (
-                bodies(runtime.world())?,
-                objects(runtime.world(), &observed),
-                false,
-                std::collections::BTreeSet::new(),
-            )
+            (bodies(runtime.world())?, objects(runtime.world(), &observed), false, std::collections::BTreeSet::new())
         };
         if let Some(ns) = recipe.controlled_gpu_time_ns {
             runtime.set_stage_gpu_time(ns);
         }
-        runtime
-            .tick()
-            .map_err(|error| format!("native population tick {tick}: {error}"))?;
+        runtime.tick().map_err(|error| format!("native population tick {tick}: {error}"))?;
         if runtime.world().tick().raw() == tick {
             std::thread::yield_now();
             continue;
@@ -836,11 +710,8 @@ pub fn run_qualia_population_with_backend(
             return Err("discontinuous population interval".into());
         }
         if fast_metrics_only {
-            let alive_a = runtime
-                .world()
-                .organism_registry()
-                .get(recipe.actor)
-                .is_some_and(|r| r.lifecycle().is_alive());
+            let alive_a =
+                runtime.world().organism_registry().get(recipe.actor).is_some_and(|r| r.lifecycle().is_alive());
             if focal_alive_before && !alive_a && fast_death_tick.is_none() {
                 fast_death_tick = Some(tick + 1);
             }
@@ -852,26 +723,15 @@ pub fn run_qualia_population_with_backend(
                 let outcome = patch.outcome();
                 if !held_food_ids.is_empty() {
                     fast_held_food_decisions += 1;
-                    if patch
-                        .pre_action()
-                        .perception()
-                        .candidates()
-                        .iter()
-                        .any(|c| {
-                            c.action_id.raw() == 210
-                                && c.target
-                                    .entity
-                                    .is_some_and(|e| held_food_ids.contains(&e.raw()))
-                        })
-                    {
+                    if patch.pre_action().perception().candidates().iter().any(|c| {
+                        c.action_id.raw() == 210 && c.target.entity.is_some_and(|e| held_food_ids.contains(&e.raw()))
+                    }) {
                         fast_offered_eat_held_food += 1;
                     }
                     for c in outcome.joint.iter().flat_map(|j| &j.channel_outcomes) {
                         if let Some(ev) = c.execution_evidence {
                             if ev.primitive.raw() == 210
-                                && ev
-                                    .command_target
-                                    .is_some_and(|t| held_food_ids.contains(&t.raw()))
+                                && ev.command_target.is_some_and(|t| held_food_ids.contains(&t.raw()))
                             {
                                 fast_chose_eat_held_food += 1;
                             }
@@ -921,12 +781,7 @@ pub fn run_qualia_population_with_backend(
     if !recipe.teacher_cues.is_empty() {
         let labels: std::collections::BTreeSet<_> = ["qualia nursery gesture", "nursery-teacher"]
             .into_iter()
-            .chain(
-                recipe
-                    .teacher_cues
-                    .iter()
-                    .filter_map(|cue| cue.speaker.as_deref()),
-            )
+            .chain(recipe.teacher_cues.iter().filter_map(|cue| cue.speaker.as_deref()))
             .collect();
         for label in labels {
             if let Some(id) = runtime.world().entity_id(label) {
@@ -940,43 +795,26 @@ pub fn run_qualia_population_with_backend(
     }
     runtime
         .quiesce_live_foundation_checkpoint(deadline + 120)
-        .map_err(|error| {
-            format!("could not drain population persistence at tick {end}: {error}")
-        })?;
+        .map_err(|error| format!("could not drain population persistence at tick {end}: {error}"))?;
     let (endpoint, closed_creatures, growth_end) = if recipe.activate_research_growth {
-        let growth = runtime.publish_grown_life(
-            recipe.actor,
-            &loaded.save,
-            &origin_sha256,
-            &output.join("growth"),
-        )?;
+        let growth = runtime.publish_grown_life(recipe.actor, &loaded.save, &origin_sha256, &output.join("growth"))?;
         ("growth/grown-life.json", None, Some(growth))
     } else {
-        let exact = runtime.capture_portable_checkpoint().map_err(|error| {
-            format!("could not capture native population at tick {end}: {error}")
-        })?;
+        let exact = runtime
+            .capture_portable_checkpoint()
+            .map_err(|error| format!("could not capture native population at tick {end}: {error}"))?;
         let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)
-            .map_err(|error| {
-                format!("could not publish native population at tick {end}: {error}")
-            })?;
+            .map_err(|error| format!("could not publish native population at tick {end}: {error}"))?;
         if published.save != exact {
             return Err("portable population boundary changed during publication".into());
         }
-        (
-            "life/world.json",
-            Some(qualia_lifecycle::census(&exact)),
-            None,
-        )
+        ("life/world.json", Some(qualia_lifecycle::census(&exact)), None)
     };
-    if (!fast_metrics_only && fs::read(&source)? != original) || runtime.world().tick().raw() != end
-    {
+    if (!fast_metrics_only && fs::read(&source)? != original) || runtime.world().tick().raw() != end {
         return Err("population checkpoint boundary changed during publication".into());
     }
-    let focal_alive_at_end = runtime
-        .world()
-        .organism_registry()
-        .get(recipe.actor)
-        .is_some_and(|r| r.lifecycle().is_alive());
+    let focal_alive_at_end =
+        runtime.world().organism_registry().get(recipe.actor).is_some_and(|r| r.lifecycle().is_alive());
     let fast_metrics = fast_metrics_only.then(|| {
         json!({
             "paid_meals": fast_paid_meals,
@@ -1008,10 +846,7 @@ pub fn run_qualia_population_with_backend(
         "fast_metrics":fast_metrics,
     });
     if !fast_metrics_only {
-        alife_storage::write(
-            output.join("population.receipt.json"),
-            serde_json::to_vec_pretty(&receipt)?,
-        )?;
+        alife_storage::write(output.join("population.receipt.json"), serde_json::to_vec_pretty(&receipt)?)?;
     }
     Ok(receipt)
 }

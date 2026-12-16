@@ -14,11 +14,9 @@ pub struct Vec2f {
 
 impl Vec2f {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
-
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         validate_finite_slice(&[self.x, self.y])?;
         Ok(self)
@@ -34,28 +32,16 @@ pub struct Vec3f {
 }
 
 impl Vec3f {
-    pub const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
-
     pub const fn to_array(self) -> [f32; 3] {
         [self.x, self.y, self.z]
     }
-
     pub const fn from_array(values: [f32; 3]) -> Self {
-        Self {
-            x: values[0],
-            y: values[1],
-            z: values[2],
-        }
+        Self { x: values[0], y: values[1], z: values[2] }
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         validate_finite_slice(&self.to_array())?;
         Ok(self)
@@ -72,17 +58,10 @@ pub struct Quatf {
 }
 
 impl Quatf {
-    pub const IDENTITY: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-        w: 1.0,
-    };
-
+    pub const IDENTITY: Self = Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
     pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
         Self { x, y, z, w }
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         validate_finite_slice(&[self.x, self.y, self.z, self.w])?;
         if self.x == 0.0 && self.y == 0.0 && self.z == 0.0 && self.w == 0.0 {
@@ -118,11 +97,7 @@ pub struct Pose {
 }
 
 impl Pose {
-    pub const IDENTITY: Self = Self {
-        translation: Vec3f::ZERO,
-        rotation: Quatf::IDENTITY,
-    };
-
+    pub const IDENTITY: Self = Self { translation: Vec3f::ZERO, rotation: Quatf::IDENTITY };
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         self.translation.validate()?;
         self.rotation.validate()?;
@@ -137,11 +112,7 @@ pub struct Velocity {
 }
 
 impl Velocity {
-    pub const ZERO: Self = Self {
-        linear: Vec3f::ZERO,
-        angular: Vec3f::ZERO,
-    };
-
+    pub const ZERO: Self = Self { linear: Vec3f::ZERO, angular: Vec3f::ZERO };
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         self.linear.validate()?;
         self.angular.validate()?;

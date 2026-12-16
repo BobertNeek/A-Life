@@ -17,8 +17,7 @@ impl CreatureVisualBounds {
     }
 
     pub fn is_valid(self) -> bool {
-        self.min.into_iter().chain(self.max).all(f32::is_finite)
-            && (0..3).all(|axis| self.min[axis] <= self.max[axis])
+        self.min.into_iter().chain(self.max).all(f32::is_finite) && (0..3).all(|axis| self.min[axis] <= self.max[axis])
     }
 
     pub fn corners(self) -> [[f32; 3]; 8] {
@@ -55,14 +54,8 @@ pub fn grounded_root_height(
         .corners()
         .into_iter()
         .map(|corner| {
-            let scaled = [
-                corner[0] * scale[0],
-                corner[1] * scale[1],
-                corner[2] * scale[2],
-            ];
-            rotation_columns[1] * scaled[0]
-                + rotation_columns[4] * scaled[1]
-                + rotation_columns[7] * scaled[2]
+            let scaled = [corner[0] * scale[0], corner[1] * scale[1], corner[2] * scale[2]];
+            rotation_columns[1] * scaled[0] + rotation_columns[4] * scaled[1] + rotation_columns[7] * scaled[2]
         })
         .fold(f32::INFINITY, f32::min);
     surface_height + clearance.max(0.0) - min_y

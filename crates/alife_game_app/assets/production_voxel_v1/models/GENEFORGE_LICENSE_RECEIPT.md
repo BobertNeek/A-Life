@@ -13,7 +13,7 @@ inventing an upstream copyright notice.
 - Source author credited by the supplied catalog: Eem Foo
 - License asserted by the project owner: MIT
 - Source SHA-256 values: recorded per donor in
-  `../creature_parts/geneforge_recipes.json`
+  `../creature_parts/geneforge_recipes.json` at revision `340e9017`
 
 ## Historical asset preparation
 

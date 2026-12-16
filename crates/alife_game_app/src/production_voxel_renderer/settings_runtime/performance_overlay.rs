@@ -14,15 +14,10 @@ pub(super) struct Readout {
 impl Readout {
     pub(super) fn refresh_due(&mut self, mode: PerformanceOverlayMode, now: Instant) -> bool {
         if self.mode != mode {
-            *self = Self {
-                mode,
-                ..Self::default()
-            };
+            *self = Self { mode, ..Self::default() };
         }
         if mode == PerformanceOverlayMode::Off
-            || self
-                .last
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+            || self.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
         {
             return false;
         }
@@ -33,10 +28,7 @@ impl Readout {
     #[cfg(windows)]
     pub(super) fn process_usage(&mut self, _: Option<&DiagnosticsStore>) -> String {
         let (current, memory) = process_sample();
-        let cpu = self
-            .cpu
-            .zip(current)
-            .and_then(|(old, new)| new.percent_since(old));
+        let cpu = self.cpu.zip(current).and_then(|(old, new)| new.percent_since(old));
         self.cpu = current;
         usage_label(cpu, memory)
     }
@@ -46,10 +38,7 @@ impl Readout {
         use bevy::diagnostic::SystemInformationDiagnosticsPlugin as Info;
         let value = |path| diagnostics?.get(path)?.smoothed();
         // Bevy 0.18 reports the process working set in GiB.
-        usage_label(
-            value(&Info::PROCESS_CPU_USAGE),
-            value(&Info::PROCESS_MEM_USAGE),
-        )
+        usage_label(value(&Info::PROCESS_CPU_USAGE), value(&Info::PROCESS_MEM_USAGE))
     }
 }
 
@@ -85,22 +74,16 @@ fn process_sample() -> (Option<CpuTimes>, Option<f64>) {
         },
     };
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    let [mut start, mut exit, mut kernel, mut user, mut idle, mut all_kernel, mut all_user] =
-        [FILETIME::default(); 7];
-    let mut memory = PROCESS_MEMORY_COUNTERS {
-        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
+    let [mut start, mut exit, mut kernel, mut user, mut idle, mut all_kernel, mut all_user] = [FILETIME::default(); 7];
+    let mut memory =
+        PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: The current-process pseudo-handle needs no close. Each call writes
     // to independent local ABI records and retains no pointers.
     let (times_ok, memory_ok) = unsafe {
         let handle = GetCurrentProcess();
         let times_ok = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user) != 0
             && GetSystemTimes(&mut idle, &mut all_kernel, &mut all_user) != 0;
-        (
-            times_ok,
-            K32GetProcessMemoryInfo(handle, &mut memory, memory.cb) != 0,
-        )
+        (times_ok, K32GetProcessMemoryInfo(handle, &mut memory, memory.cb) != 0)
     };
     let times = times_ok.then(|| CpuTimes {
         process: ticks(kernel) + ticks(user),
@@ -132,14 +115,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn process_meter_uses_capacity_deltas_and_resets_after_hiding() {
-        let old = CpuTimes {
-            process: 50,
-            total: 700,
-        };
-        let new = CpuTimes {
-            process: 75,
-            total: 900,
-        };
+        let old = CpuTimes { process: 50, total: 700 };
+        let new = CpuTimes { process: 75, total: 900 };
         assert_eq!(new.percent_since(old), Some(12.5));
         assert_eq!(old.percent_since(old), None);
         assert_eq!(old.percent_since(new), None);

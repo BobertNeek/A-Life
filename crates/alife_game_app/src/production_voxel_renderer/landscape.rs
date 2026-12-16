@@ -29,12 +29,7 @@ pub(super) fn spawn(
     let occupied: Vec<Vec3> = roots
         .iter(world)
         .map(|t| t.translation)
-        .chain(
-            snapshot
-                .creatures
-                .iter()
-                .map(|c| Vec3::new(c.tile.x as f32 + 0.5, 0.0, c.tile.z as f32 + 0.5)),
-        )
+        .chain(snapshot.creatures.iter().map(|c| Vec3::new(c.tile.x as f32 + 0.5, 0.0, c.tile.z as f32 + 0.5)))
         .collect();
     let mut cameras = world.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>();
     let center = cameras
@@ -48,21 +43,13 @@ pub(super) fn spawn(
         .unwrap_or(Vec3::ZERO);
     // Fill the player's neighborhood first. Lexicographic tile order spent the
     // dressing budget at the far edge and left the actual playfield bare.
-    let mut candidates = samples
-        .values()
-        .filter(|s| s.material != Fvr03ProductionVoxelMaterialKind::Water)
-        .collect::<Vec<_>>();
+    let mut candidates =
+        samples.values().filter(|s| s.material != Fvr03ProductionVoxelMaterialKind::Water).collect::<Vec<_>>();
     candidates.sort_by(|a, b| {
-        let distance = |s: &ProductionTerrainSample| {
-            (s.center_x - center.x).powi(2) + (s.center_z - center.z).powi(2)
-        };
+        let distance = |s: &ProductionTerrainSample| (s.center_x - center.x).powi(2) + (s.center_z - center.z).powi(2);
         distance(a).total_cmp(&distance(b))
     });
-    let clear = |position: Vec3| {
-        occupied
-            .iter()
-            .all(|p| (p.x - position.x).hypot(p.z - position.z) > 3.2)
-    };
+    let clear = |position: Vec3| occupied.iter().all(|p| (p.x - position.x).hypot(p.z - position.z) > 3.2);
     let mut anchors: Vec<Vec3> = Vec::new();
     let mut count = 0;
     for sample in &candidates {
@@ -71,24 +58,16 @@ pub(super) fn spawn(
             continue;
         }
         let anchor = Vec3::new(sample.center_x, sample.height, sample.center_z);
-        if anchors
-            .iter()
-            .any(|p| (p.x - anchor.x).hypot(p.z - anchor.z) < 4.2)
-        {
+        if anchors.iter().any(|p| (p.x - anchor.x).hypot(p.z - anchor.z) < 4.2) {
             continue;
         }
         anchors.push(anchor);
         let grassy = matches!(
             sample.material,
-            Fvr03ProductionVoxelMaterialKind::SafeGrass
-                | Fvr03ProductionVoxelMaterialKind::Resource
+            Fvr03ProductionVoxelMaterialKind::SafeGrass | Fvr03ProductionVoxelMaterialKind::Resource
         );
         if clear(anchor) {
-            let choice = if grassy {
-                hash as usize % 3
-            } else {
-                3 + hash as usize % 3
-            };
+            let choice = if grassy { hash as usize % 3 } else { 3 + hash as usize % 3 };
             count += place(
                 world,
                 (samples, stride),
@@ -101,15 +80,7 @@ pub(super) fn spawn(
             if grassy {
                 let shrub = anchor + Vec3::new(1.7, 0.0, -1.2);
                 if clear(shrub) {
-                    count += place(
-                        world,
-                        (samples, stride),
-                        &scenes[6],
-                        paths[6],
-                        shrub,
-                        0.7,
-                        hash.wrapping_add(1),
-                    );
+                    count += place(world, (samples, stride), &scenes[6], paths[6], shrub, 0.7, hash.wrapping_add(1));
                 }
                 let other = (choice + 1) % 3;
                 let second = anchor + Vec3::new(-2.0, 0.0, 1.4);
@@ -150,8 +121,7 @@ pub(super) fn spawn(
         .filter(|s| {
             matches!(
                 s.material,
-                Fvr03ProductionVoxelMaterialKind::SafeGrass
-                    | Fvr03ProductionVoxelMaterialKind::Resource
+                Fvr03ProductionVoxelMaterialKind::SafeGrass | Fvr03ProductionVoxelMaterialKind::Resource
             )
         })
         .take(480)
@@ -165,15 +135,7 @@ pub(super) fn spawn(
             sample.height,
             sample.center_z + (hash % 7) as f32 * 0.08 - 0.24,
         );
-        count += place(
-            world,
-            (samples, stride),
-            &scenes[7],
-            paths[7],
-            position,
-            0.65 + (hash % 5) as f32 * 0.12,
-            hash,
-        );
+        count += place(world, (samples, stride), &scenes[7], paths[7], position, 0.65 + (hash % 5) as f32 * 0.12, hash);
     }
     info!("Approved landscape: {count} grouped Blender props");
 }
@@ -199,11 +161,9 @@ fn place(
     if sample.material == Fvr03ProductionVoxelMaterialKind::Water {
         return 0;
     }
-    position.y = world
-        .resource::<creature_grounding::RenderedTerrainSurface>()
-        .height(position)
-        .unwrap_or(sample.height)
-        - 0.015;
+    position.y =
+        world.resource::<creature_grounding::RenderedTerrainSurface>().height(position).unwrap_or(sample.height)
+            - 0.015;
     let mut entity = world.spawn((
         Name::new(format!("Approved landscape {name}")),
         SceneRoot(scene.clone()),
@@ -211,11 +171,7 @@ fn place(
             .with_scale(Vec3::splat(scale))
             .with_rotation(Quat::from_rotation_y((hash % 628) as f32 * 0.01)),
         Fvr04ProductionRuntimeSceneRoot,
-        Fvr07ProductionVisualDressing {
-            kind: Fvr07ProductionDressingKind::LeafPatch,
-            tile,
-            display_only: true,
-        },
+        Fvr07ProductionVisualDressing { kind: Fvr07ProductionDressingKind::LeafPatch, tile, display_only: true },
     ));
     if name.starts_with("Oak_") {
         entity.insert(Canopy);
@@ -242,14 +198,8 @@ pub(super) fn reveal_creatures(
         let obscures = creatures.iter().any(|creature| {
             let sight = creature.translation + Vec3::Y * 0.8 - camera.translation;
             let t = (center - camera.translation).dot(sight) / sight.length_squared().max(0.001);
-            t > 0.0
-                && t < 1.0
-                && (center - camera.translation - sight * t).length_squared() < radius * radius
+            t > 0.0 && t < 1.0 && (center - camera.translation - sight * t).length_squared() < radius * radius
         });
-        visibility.set_if_neq(if obscures {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        });
+        visibility.set_if_neq(if obscures { Visibility::Hidden } else { Visibility::Inherited });
     }
 }

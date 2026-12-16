@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use alife_core::{
-    Confidence, HeardToken, LanguageCodebookV1, LanguageTokenId, OrganismId, PlayerUtterance,
-    ScaffoldContractError, SpeechActKind, SpeechMotorPayload, TeacherPerceptionChannel, Tick,
-    UtteranceId, UtteranceSourceKind, Validate, Vec3f,
+    Confidence, HeardToken, LanguageCodebookV1, LanguageTokenId, OrganismId, PlayerUtterance, ScaffoldContractError,
+    SpeechActKind, SpeechMotorPayload, TeacherPerceptionChannel, Tick, UtteranceId, UtteranceSourceKind, Validate,
+    Vec3f,
 };
 
 pub const DEFAULT_SPEECH_HEARING_RADIUS: f32 = 6.0;
@@ -28,10 +28,7 @@ pub struct AudibleUtterance {
 }
 
 impl AudibleUtterance {
-    pub fn from_player(
-        value: PlayerUtterance,
-        emitted_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_player(value: PlayerUtterance, emitted_tick: Tick) -> Result<Self, ScaffoldContractError> {
         value.validate_contract()?;
         Self::try_new(
             value.utterance_id,
@@ -46,7 +43,6 @@ impl AudibleUtterance {
             emitted_tick,
         )
     }
-
     pub fn from_creature(
         utterance_id: UtteranceId,
         speaker_id: OrganismId,
@@ -69,7 +65,6 @@ impl AudibleUtterance {
             emitted_tick,
         )
     }
-
     pub fn from_teacher(
         utterance_id: UtteranceId,
         addressee: Option<OrganismId>,
@@ -91,7 +86,6 @@ impl AudibleUtterance {
             emitted_tick,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn try_new(
         utterance_id: UtteranceId,
@@ -116,11 +110,7 @@ impl AudibleUtterance {
             confidence,
             teacher_channel,
             emitted_tick,
-            expires_after_tick: Tick::new(
-                emitted_tick
-                    .raw()
-                    .saturating_add(DEFAULT_UTTERANCE_LIFETIME_TICKS),
-            ),
+            expires_after_tick: Tick::new(emitted_tick.raw().saturating_add(DEFAULT_UTTERANCE_LIFETIME_TICKS)),
         };
         value.validate_contract()?;
         Ok(value)
@@ -158,26 +148,19 @@ pub struct SpatialSpeechBus {
 }
 
 impl SpatialSpeechBus {
-    pub fn restore(
-        utterances: Vec<AudibleUtterance>,
-        tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn restore(utterances: Vec<AudibleUtterance>, tick: Tick) -> Result<Self, ScaffoldContractError> {
         let mut bus = Self::default();
         for utterance in utterances {
-            if utterance.emitted_tick.raw() > tick.raw()
-                || utterance.expires_after_tick.raw() < tick.raw()
-            {
+            if utterance.emitted_tick.raw() > tick.raw() || utterance.expires_after_tick.raw() < tick.raw() {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
             bus.emit(utterance)?;
         }
         Ok(bus)
     }
-
     pub fn snapshot(&self) -> Vec<AudibleUtterance> {
         self.utterances.values().cloned().collect()
     }
-
     pub fn emit(&mut self, utterance: AudibleUtterance) -> Result<(), ScaffoldContractError> {
         utterance.validate_contract()?;
         let utterance_id = utterance.utterance_id.raw();
@@ -187,12 +170,9 @@ impl SpatialSpeechBus {
         self.utterances.insert(utterance_id, utterance);
         Ok(())
     }
-
     pub fn retire_expired(&mut self, tick: Tick) {
-        self.utterances
-            .retain(|_, utterance| utterance.expires_after_tick.raw() >= tick.raw());
+        self.utterances.retain(|_, utterance| utterance.expires_after_tick.raw() >= tick.raw());
     }
-
     pub fn heard_tokens(
         &self,
         listener: OrganismId,
@@ -213,8 +193,7 @@ impl SpatialSpeechBus {
                 continue;
             }
             let distance_gain = (1.0 - distance / DEFAULT_SPEECH_HEARING_RADIUS).clamp(0.0, 1.0);
-            let confidence =
-                Confidence::new((utterance.confidence.raw() * distance_gain).clamp(0.0, 1.0))?;
+            let confidence = Confidence::new((utterance.confidence.raw() * distance_gain).clamp(0.0, 1.0))?;
             for (sequence_position, token) in utterance.tokens.iter().copied().enumerate() {
                 heard.push(HeardToken {
                     utterance_id: utterance.utterance_id,
@@ -241,4 +220,20 @@ fn distance(left: Vec3f, right: Vec3f) -> f32 {
     let y = left.y - right.y;
     let z = left.z - right.z;
     (x * x + y * y + z * z).sqrt()
+}
+
+/// Exposes an existing organism to spatial teacher speech through ordinary hearing.
+pub fn speak_in_world(
+    world: &mut crate::HeadlessWorld,
+    subject: OrganismId,
+    position: Vec3f,
+    tokens: Vec<LanguageTokenId>,
+) -> Result<AudibleUtterance, ScaffoldContractError> {
+    let teacher = if let Some(existing) = world.entity_id("nursery-teacher") {
+        world.editor_move_object(existing, position)?;
+        existing
+    } else {
+        world.spawn_social_agent("nursery-teacher", world.next_organism_id(), position, 0.75)?
+    };
+    world.grounded_teacher_actor(teacher)?.speak(world, Some(subject), tokens, TeacherPerceptionChannel::Hearing)
 }

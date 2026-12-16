@@ -12,9 +12,7 @@ impl GpuClosedLoopBackend {
     ///
     /// The ordinary required-hardware factory is unchanged. Live brain
     /// admission/dispatch and world-restore staging reject this fixture.
-    pub fn new_software_vulkan_training_test(
-        profile: GpuRuntimeProfile,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new_software_vulkan_training_test(profile: GpuRuntimeProfile) -> Result<Self, ScaffoldContractError> {
         Self::new_software_vulkan_fixture(profile, false)
     }
 
@@ -22,9 +20,7 @@ impl GpuClosedLoopBackend {
     /// exercise fixed runtime/capture fixtures, never normal hardware admission.
     /// Available only with `gpu-tests`; callers must not use this constructor as
     /// gameplay fallback or report the result as hardware qualification.
-    pub fn new_software_vulkan_runtime_test(
-        profile: GpuRuntimeProfile,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new_software_vulkan_runtime_test(profile: GpuRuntimeProfile) -> Result<Self, ScaffoldContractError> {
         Self::new_software_vulkan_fixture(profile, true)
     }
 
@@ -67,22 +63,9 @@ impl GpuClosedLoopBackend {
             device.set_device_lost_callback(move |_reason, _message| {
                 callback_lost.store(true, Ordering::Release);
             });
-            let hardware = build_hardware_receipt(
-                &info,
-                required_features,
-                device.features(),
-                &device.limits(),
-            )?;
-            let mut backend = Self::from_required_gpu(
-                RequiredGpuDevice {
-                    adapter,
-                    device,
-                    queue,
-                    hardware,
-                    lost,
-                },
-                profile,
-            )?;
+            let hardware = build_hardware_receipt(&info, required_features, device.features(), &device.limits())?;
+            let mut backend =
+                Self::from_required_gpu(RequiredGpuDevice { adapter, device, queue, hardware, lost }, profile)?;
             backend.offline_software_training_test = !runtime_fixture;
             backend.offline_software_runtime_test = runtime_fixture;
             return Ok(backend);
@@ -102,13 +85,11 @@ impl GpuClosedLoopBackend {
     }
 
     pub fn software_runtime_test_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
-        self.offline_software_runtime_test
-            .then(|| self.adapter.get_info())
+        self.offline_software_runtime_test.then(|| self.adapter.get_info())
     }
 
     /// Actual adapter identity, including `DeviceType::Cpu`; never relabelled.
     pub fn software_training_test_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
-        self.offline_software_training_test
-            .then(|| self.adapter.get_info())
+        self.offline_software_training_test.then(|| self.adapter.get_info())
     }
 }

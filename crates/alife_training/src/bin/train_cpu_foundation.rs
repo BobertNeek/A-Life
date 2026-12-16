@@ -1,8 +1,8 @@
 //! Explicit offline CPU fresh-cohort continuation. No graphics device is created.
 use alife_training::{
     cpu::{
-        run_cpu_continuation_with_replay_execution, CpuContinuationConfig as Args,
-        CpuReplayExecution, DefaultCpuEpisode,
+        run_cpu_continuation_with_replay_execution, CpuContinuationConfig as Args, CpuReplayExecution,
+        DefaultCpuEpisode,
     },
     resolve_isolated_training_output,
 };
@@ -23,12 +23,8 @@ fn args() -> Result<(Args, CpuReplayExecution)> {
                 std::process::exit(0);
             }
             "--fixture" => fixture = true,
-            "--previous" | "--output" | "--seed" | "--ticks" | "--temperature"
-            | "--replay-execution" => {
-                if values
-                    .insert(key.clone(), iter.next().ok_or("missing argument value")?)
-                    .is_some()
-                {
+            "--previous" | "--output" | "--seed" | "--ticks" | "--temperature" | "--replay-execution" => {
+                if values.insert(key.clone(), iter.next().ok_or("missing argument value")?).is_some() {
                     return Err(format!("duplicate argument {key}").into());
                 }
             }
@@ -40,26 +36,14 @@ fn args() -> Result<(Args, CpuReplayExecution)> {
         Some("cadence-csr") => CpuReplayExecution::CadenceCsr,
         _ => return Err("--replay-execution must be reference or cadence-csr".into()),
     };
-    let previous = values
-        .remove("--previous")
-        .map(|path| PathBuf::from(path).canonicalize())
-        .transpose()?;
+    let previous = values.remove("--previous").map(|path| PathBuf::from(path).canonicalize()).transpose()?;
     let output = resolve_isolated_training_output(
         Path::new(&values.remove("--output").ok_or("--output is required")?),
         previous.iter().map(PathBuf::as_path),
     )?;
-    let seed = values
-        .remove("--seed")
-        .ok_or("--seed is required; allocation is caller-owned")?
-        .parse()?;
-    let ticks = values
-        .remove("--ticks")
-        .unwrap_or_else(|| "64".into())
-        .parse()?;
-    let temperature = values
-        .remove("--temperature")
-        .unwrap_or_else(|| "1".into())
-        .parse()?;
+    let seed = values.remove("--seed").ok_or("--seed is required; allocation is caller-owned")?.parse()?;
+    let ticks = values.remove("--ticks").unwrap_or_else(|| "64".into()).parse()?;
+    let temperature = values.remove("--temperature").unwrap_or_else(|| "1".into()).parse()?;
     if fixture == previous.is_some()
         || seed == 0
         || !(2..=2048).contains(&ticks)
@@ -71,22 +55,11 @@ fn args() -> Result<(Args, CpuReplayExecution)> {
     if output.exists() {
         return Err("output must be a new experiment directory".into());
     }
-    Ok((
-        Args {
-            previous,
-            output,
-            seed,
-            ticks,
-            temperature,
-            fixture,
-        },
-        execution,
-    ))
+    Ok((Args { previous, output, seed, ticks, temperature, fixture }, execution))
 }
 fn main() -> Result<()> {
     let (args, execution) = args()?;
-    let receipt =
-        run_cpu_continuation_with_replay_execution(args, &mut DefaultCpuEpisode, execution)?;
+    let receipt = run_cpu_continuation_with_replay_execution(args, &mut DefaultCpuEpisode, execution)?;
     println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }

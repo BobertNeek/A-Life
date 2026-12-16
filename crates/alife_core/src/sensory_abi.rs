@@ -5,9 +5,8 @@ use core::ops::{BitOr, BitOrAssign};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_optional_target, ConceptCellId, Confidence, GaussianClusterId,
-    NormalizedScalar, OrganismId, ScaffoldContractError, SchemaKind, SchemaVersions, SignedValence,
-    Tick, Validate, Vec3f, WorldEntityId,
+    ensure_current_version, validate_optional_target, ConceptCellId, Confidence, GaussianClusterId, NormalizedScalar,
+    OrganismId, ScaffoldContractError, SchemaKind, SchemaVersions, SignedValence, Tick, Validate, Vec3f, WorldEntityId,
 };
 
 pub const SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT: usize = 16;
@@ -33,7 +32,6 @@ pub struct SensoryAbiVersion(pub u16);
 
 impl SensoryAbiVersion {
     pub const CURRENT: Self = Self(SchemaVersions::CURRENT.sensory_abi.0);
-
     pub const fn raw(self) -> u16 {
         self.0
     }
@@ -61,11 +59,9 @@ impl AffordanceBits {
     pub const GLYPH_OR_WRITING: Self = Self(1 << 7);
     pub const TEACHER_OBJECT: Self = Self(1 << 8);
     pub const RESOURCE: Self = Self(1 << 9);
-
     pub const fn raw(self) -> u32 {
         self.0
     }
-
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -79,7 +75,6 @@ impl Default for AffordanceBits {
 
 impl BitOr for AffordanceBits {
     type Output = Self;
-
     fn bitor(self, rhs: Self) -> Self::Output {
         Self(self.0 | rhs.0)
     }
@@ -103,11 +98,9 @@ impl ContextFeatureFlags {
     pub const INTERNAL_SLM_MODULATION: Self = Self(1 << 3);
     pub const TEACHER_PERCEPTION_MARKER: Self = Self(1 << 4);
     pub const SCHOOL_PERCEPTION_MARKER: Self = Self(1 << 5);
-
     pub const fn raw(self) -> u32 {
         self.0
     }
-
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -121,7 +114,6 @@ impl Default for ContextFeatureFlags {
 
 impl BitOr for ContextFeatureFlags {
     type Output = Self;
-
     fn bitor(self, rhs: Self) -> Self::Output {
         Self(self.0 | rhs.0)
     }
@@ -154,7 +146,6 @@ impl SensoryChannels {
         novelty_signal: NormalizedScalar(0.0),
         nearby_affordances: AffordanceBits::NONE,
     };
-
     pub fn try_from_groups(
         visual_affordance: [f32; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT],
         auditory_acoustic: [f32; SENSORY_AUDITORY_CHANNEL_COUNT],
@@ -176,28 +167,19 @@ impl SensoryChannels {
         channels.validate_contract()?;
         Ok(channels)
     }
-
     pub fn as_flat_array(&self) -> [f32; SENSORY_ABI_CHANNEL_COUNT] {
         let mut out = [0.0; SENSORY_ABI_CHANNEL_COUNT];
         let mut offset = 0;
-
-        out[offset..offset + SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT]
-            .copy_from_slice(&self.visual_affordance);
+        out[offset..offset + SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT].copy_from_slice(&self.visual_affordance);
         offset += SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT;
-
-        out[offset..offset + SENSORY_AUDITORY_CHANNEL_COUNT]
-            .copy_from_slice(&self.auditory_acoustic);
+        out[offset..offset + SENSORY_AUDITORY_CHANNEL_COUNT].copy_from_slice(&self.auditory_acoustic);
         offset += SENSORY_AUDITORY_CHANNEL_COUNT;
-
         out[offset..offset + SENSORY_SMELL_CHANNEL_COUNT].copy_from_slice(&self.smell_chemistry);
         offset += SENSORY_SMELL_CHANNEL_COUNT;
-
         out[offset..offset + SENSORY_TACTILE_CHANNEL_COUNT].copy_from_slice(&self.tactile_contact);
         offset += SENSORY_TACTILE_CHANNEL_COUNT;
-
         out[offset] = self.pain_signal.raw();
         out[offset + 1] = self.novelty_signal.raw();
-
         out
     }
 }
@@ -313,11 +295,9 @@ impl TeacherPerceptionChannel {
         TeacherPerceptionChannel::Gesture,
         TeacherPerceptionChannel::Object,
     ];
-
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::Hearing),
@@ -438,9 +418,7 @@ pub struct SocialContextSnapshot {
 
 impl Default for SocialContextSnapshot {
     fn default() -> Self {
-        Self {
-            nearest_agents: [None; MAX_SOCIAL_AGENTS],
-        }
+        Self { nearest_agents: [None; MAX_SOCIAL_AGENTS] }
     }
 }
 
@@ -555,21 +533,12 @@ impl SensorySnapshot {
     /// The second bank is a private hint and cannot create sensory object slots.
     pub fn language_prior_neural_lanes(&self) -> [f32; 256] {
         let mut lanes = [0.0; 256];
-        for (slot, heard) in self
-            .language_context
-            .heard_tokens
-            .iter()
-            .enumerate()
-            .take(16)
-        {
+        for (slot, heard) in self.language_context.heard_tokens.iter().enumerate().take(16) {
             if let Some(heard) = heard {
                 let token = heard.token_id;
                 for bit in 0..8 {
-                    lanes[slot * 8 + bit] = if token & (1 << bit) != 0 {
-                        heard.confidence.raw()
-                    } else {
-                        -heard.confidence.raw()
-                    };
+                    lanes[slot * 8 + bit] =
+                        if token & (1 << bit) != 0 { heard.confidence.raw() } else { -heard.confidence.raw() };
                 }
             }
         }
@@ -581,20 +550,14 @@ impl SensorySnapshot {
                 .take(16)
                 .enumerate()
             {
-                let gain = prior.confidence.raw().min(crate::SEMANTIC_PRIOR_MAX_GAIN)
-                    * code.salience.raw();
+                let gain = prior.confidence.raw().min(crate::SEMANTIC_PRIOR_MAX_GAIN) * code.salience.raw();
                 for bit in 0..8 {
-                    lanes[128 + slot * 8 + bit] = if code.code & (1 << bit) != 0 {
-                        gain
-                    } else {
-                        -gain
-                    };
+                    lanes[128 + slot * 8 + bit] = if code.code & (1 << bit) != 0 { gain } else { -gain };
                 }
             }
         }
         lanes
     }
-
     pub fn new(
         organism_id: OrganismId,
         tick: Tick,
@@ -638,9 +601,7 @@ impl Validate for SensorySnapshot {
     }
 }
 
-fn validate_option_array<T: Validate, const N: usize>(
-    values: &[Option<T>; N],
-) -> Result<(), ScaffoldContractError> {
+fn validate_option_array<T: Validate, const N: usize>(values: &[Option<T>; N]) -> Result<(), ScaffoldContractError> {
     for value in values.iter().flatten() {
         value.validate_contract()?;
     }
@@ -691,8 +652,7 @@ fn validate_temperature_celsius(value: f32) -> Result<(), ScaffoldContractError>
     if !value.is_finite() {
         return Err(ScaffoldContractError::NonFiniteFloat);
     }
-    if (MIN_ATMOSPHERIC_TEMPERATURE_CELSIUS..=MAX_ATMOSPHERIC_TEMPERATURE_CELSIUS).contains(&value)
-    {
+    if (MIN_ATMOSPHERIC_TEMPERATURE_CELSIUS..=MAX_ATMOSPHERIC_TEMPERATURE_CELSIUS).contains(&value) {
         Ok(())
     } else {
         Err(ScaffoldContractError::ScalarOutOfRange)

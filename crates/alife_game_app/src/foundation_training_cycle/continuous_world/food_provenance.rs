@@ -1,7 +1,5 @@
 //! Passive, session-local acquisition/meal associations; never causal attribution.
-use crate::foundation_training::food_outcome::{
-    FoodAcquisitionKind, FoodOutcomeEvents, FoodOutcomeObservation,
-};
+use crate::foundation_training::food_outcome::{FoodAcquisitionKind, FoodOutcomeEvents, FoodOutcomeObservation};
 
 #[derive(Default)]
 pub(super) struct FoodMealProvenance {
@@ -24,46 +22,33 @@ impl FoodMealProvenance {
     pub fn repositioned(&mut self, tick: u64) {
         self.last_reposition = Some(tick);
     }
-
     pub fn cue_emitted(&mut self, tick: u64) {
         self.last_cue_emission = Some(tick);
     }
-
     pub fn observe(
         &mut self,
-        observation: FoodOutcomeObservation,
-        events: FoodOutcomeEvents,
-        last_food_token_heard: Option<u64>,
+        obs: FoodOutcomeObservation,
+        ev: FoodOutcomeEvents,
+        heard: Option<u64>,
     ) -> Option<MealLink> {
-        // Do not link through a release, missing ownership or unobserved gap.
-        // PPO window boundaries themselves do not reset any history.
-        if observation.held_before() != Some(true)
-            || self.last_outcome != Some(observation.decision_tick.raw())
-        {
+        if obs.held_before() != Some(true) || self.last_outcome != Some(obs.decision_tick.raw()) {
             self.acquisition = None;
         }
-        let assisted = self.last_reposition.is_some()
-            || self.last_cue_emission.is_some()
-            || last_food_token_heard.is_some();
-        if let Some(kind) = events.acquisition {
-            self.acquisition = Some((kind, observation.outcome_tick.raw(), assisted));
+        let assisted = self.last_reposition.is_some() || self.last_cue_emission.is_some() || heard.is_some();
+        if let Some(kind) = ev.acquisition {
+            self.acquisition = Some((kind, obs.outcome_tick.raw(), assisted));
         }
-        let meal = events.nourished.then_some(MealLink {
+        let meal = ev.nourished.then_some(MealLink {
             acquisition: self.acquisition,
-            outcome_tick: observation.outcome_tick.raw(),
+            outcome_tick: obs.outcome_tick.raw(),
             cue_emission: self.last_cue_emission,
-            food_token_heard: last_food_token_heard,
+            food_token_heard: heard,
             target_reposition: self.last_reposition,
         });
-        if observation
-            .after
-            .is_none_or(|food| food.consumed || food.owner != Some(observation.organism))
-        {
+        if obs.after.is_none_or(|f| f.consumed || f.owner != Some(obs.organism)) {
             self.acquisition = None;
         }
-        self.last_outcome = Some(observation.outcome_tick.raw());
-        // Placement and cue history deliberately survive consumption/regrowth:
-        // the same entity can regrow at its earlier assisted position.
+        self.last_outcome = Some(obs.outcome_tick.raw());
         meal
     }
 }
@@ -74,12 +59,11 @@ struct TickRange {
     min: Option<u64>,
     max: Option<u64>,
 }
-
 impl TickRange {
-    fn observe(&mut self, ticks: u64) {
+    fn observe(&mut self, t: u64) {
         self.count += 1;
-        self.min = Some(self.min.map_or(ticks, |old| old.min(ticks)));
-        self.max = Some(self.max.map_or(ticks, |old| old.max(ticks)));
+        self.min = Some(self.min.map_or(t, |o| o.min(t)));
+        self.max = Some(self.max.map_or(t, |o| o.max(t)));
     }
 }
 
@@ -97,8 +81,6 @@ struct MealAssociations {
     target_reposition_to_meal_ticks: TickRange,
 }
 
-/// Three fixed categories, not a per-meal archive. Counts can overlap within a
-/// category; no absence of observed session assistance proves independence.
 #[derive(Default, serde::Serialize)]
 pub(super) struct MealProvenanceSummary {
     eat_acquired: MealAssociations,
@@ -107,55 +89,38 @@ pub(super) struct MealProvenanceSummary {
 }
 
 impl MealProvenanceSummary {
-    pub fn observe(&mut self, meal: MealLink) {
-        let counts = match meal.acquisition.map(|(kind, _, _)| kind) {
+    pub fn observe(&mut self, m: MealLink) {
+        let c = match m.acquisition.map(|(k, _, _)| k) {
             Some(FoodAcquisitionKind::Eat) => &mut self.eat_acquired,
             Some(FoodAcquisitionKind::Grab) => &mut self.grab_acquired,
             None => &mut self.acquisition_unobserved,
         };
-        counts.meals += 1;
-        if let Some((_, tick, assisted)) = meal.acquisition {
-            counts
-                .acquisition_to_meal_ticks
-                .observe(meal.outcome_tick - tick);
-            counts.with_observed_assistance_before_acquisition += u64::from(assisted);
+        c.meals += 1;
+        if let Some((_, t, assisted)) = m.acquisition {
+            c.acquisition_to_meal_ticks.observe(m.outcome_tick - t);
+            c.with_observed_assistance_before_acquisition += u64::from(assisted);
         }
-        for (tick, count, range) in [
-            (
-                meal.cue_emission,
-                &mut counts.with_prior_session_cue_emission,
-                &mut counts.cue_emission_to_meal_ticks,
-            ),
-            (
-                meal.food_token_heard,
-                &mut counts.with_prior_session_food_token_heard,
-                &mut counts.food_token_heard_to_meal_ticks,
-            ),
-            (
-                meal.target_reposition,
-                &mut counts.with_prior_session_target_reposition,
-                &mut counts.target_reposition_to_meal_ticks,
-            ),
+        let mut hit = false;
+        for (tick, cnt, rng) in [
+            (m.cue_emission, &mut c.with_prior_session_cue_emission, &mut c.cue_emission_to_meal_ticks),
+            (m.food_token_heard, &mut c.with_prior_session_food_token_heard, &mut c.food_token_heard_to_meal_ticks),
+            (m.target_reposition, &mut c.with_prior_session_target_reposition, &mut c.target_reposition_to_meal_ticks),
         ] {
-            if let Some(tick) = tick {
-                *count += 1;
-                range.observe(meal.outcome_tick - tick);
+            if let Some(t) = tick {
+                hit = true;
+                *cnt += 1;
+                rng.observe(m.outcome_tick - t);
             }
         }
-        if meal.cue_emission.is_none()
-            && meal.food_token_heard.is_none()
-            && meal.target_reposition.is_none()
-        {
-            counts.with_no_observed_session_assistance += 1;
-        }
+        c.with_no_observed_session_assistance += u64::from(!hit);
     }
 
-    pub fn rows(rows: &[(usize, MealLink)], trained_rows: usize) -> Self {
-        let mut summary = Self::default();
-        for (_, meal) in rows.iter().filter(|(row, _)| *row < trained_rows) {
-            summary.observe(*meal);
+    pub fn rows(rows: &[(usize, MealLink)], trained: usize) -> Self {
+        let mut s = Self::default();
+        for &(_, m) in rows.iter().filter(|(r, _)| *r < trained) {
+            s.observe(m);
         }
-        summary
+        s
     }
 }
 

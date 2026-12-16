@@ -12,20 +12,13 @@ const LIMIT: u64 = 2 * 1024 * 1024;
 const SHELF: usize = 48;
 
 fn plate_name(name: &str) -> bool {
-    let Some(body) = name
-        .strip_prefix("qualia-")
-        .and_then(|s| s.strip_suffix(".png"))
-    else {
+    let Some(body) = name.strip_prefix("qualia-").and_then(|s| s.strip_suffix(".png")) else {
         return false;
     };
     let Some((time, seq)) = body.split_once('-') else {
         return false;
     };
-    time.len() == 20
-        && seq.len() == 3
-        && [time, seq]
-            .into_iter()
-            .all(|s| s.bytes().all(|c| c.is_ascii_digit()))
+    time.len() == 20 && seq.len() == 3 && [time, seq].into_iter().all(|s| s.bytes().all(|c| c.is_ascii_digit()))
 }
 fn valid_header(bytes: &[u8]) -> bool {
     bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")
@@ -46,11 +39,7 @@ pub(super) fn index(folder: &Path) -> io::Result<Vec<PathBuf>> {
             continue;
         }
         let mut header = [0; 24];
-        if fs::File::open(entry.path())
-            .and_then(|mut f| f.read_exact(&mut header))
-            .is_err()
-            || !valid_header(&header)
-        {
+        if fs::File::open(entry.path()).and_then(|mut f| f.read_exact(&mut header)).is_err() || !valid_header(&header) {
             continue;
         }
         newest.insert(entry.path());
@@ -62,22 +51,14 @@ pub(super) fn index(folder: &Path) -> io::Result<Vec<PathBuf>> {
 }
 pub(super) fn store(folder: &Path, ms: u64, rgba: &image::RgbaImage) -> io::Result<PathBuf> {
     if rgba.dimensions() != (WIDTH, HEIGHT) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "wrong plate dimensions",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong plate dimensions"));
     }
     let mut png = std::io::Cursor::new(Vec::new());
-    rgba.write_to(&mut png, image::ImageFormat::Png)
-        .map_err(io::Error::other)?;
+    rgba.write_to(&mut png, image::ImageFormat::Png).map_err(io::Error::other)?;
     fs::create_dir_all(folder)?;
     for n in 0..1000 {
         let path = folder.join(format!("qualia-{ms:020}-{n:03}.png"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(error) = f.write_all(png.get_ref()).and_then(|()| f.sync_all()) {
                     drop(f);
@@ -90,10 +71,7 @@ pub(super) fn store(folder: &Path, ms: u64, rgba: &image::RgbaImage) -> io::Resu
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "plate exposure limit reached",
-    ))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "plate exposure limit reached"))
 }
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "not a field-camera plate");
@@ -102,9 +80,7 @@ pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LIMIT || !valid_header(&bytes) {
         return Err(invalid());
     }

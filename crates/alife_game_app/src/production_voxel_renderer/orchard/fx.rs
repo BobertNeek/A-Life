@@ -1,4 +1,4 @@
-//! The targeting light is a preview. Brief particles are emitted only from a real tool receipt.
+//! Targeting preview light and brief particles emitted only from a real tool receipt.
 use super::*;
 use alife_world::orchard::OrchardReceipt;
 
@@ -30,10 +30,8 @@ fn ground(tile: VoxelTileCoord, surface: &creature_grounding::RenderedTerrainSur
     let p = Vec3::new(tile.x as f32 + 0.5, 0., tile.z as f32 + 0.5);
     Vec3::new(p.x, surface.height(p).unwrap_or(0.) + 0.035, p.z)
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Independent scene, Hand, input and mesh resources."
-)]
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::production_voxel_renderer) fn project(
     mut commands: Commands,
     mut cache: Local<Art>,
@@ -47,60 +45,37 @@ pub(in crate::production_voxel_renderer) fn project(
     mut preview: Query<(Entity, &mut Transform), With<SoilPreview>>,
 ) {
     let target = if dock.garden_armed {
-        (if dock.garden_pointer {
-            soil_tile(selection.hovered)
-        } else {
-            dock.garden_cursor
-        })
-        .filter(|tile| {
-            runtime
-                .as_ref()
-                .is_some_and(|r| r.runtime.world().orchard_gesture(*tile).is_some())
-        })
+        (if dock.garden_pointer { soil_tile(selection.hovered) } else { dock.garden_cursor })
+            .filter(|t| runtime.as_ref().is_some_and(|r| r.runtime.world().orchard_gesture(*t).is_some()))
     } else {
         None
     };
     let effect = dock.garden_effect.take();
     if target.is_none() && effect.is_none() {
-        for (entity, _) in &mut preview {
-            commands.entity(entity).despawn();
+        for (e, _) in &mut preview {
+            commands.entity(e).despawn();
         }
         return;
     }
     let soil_pose = |tile| {
-        // These are unparented scene roots. Use the actual offset, grade and
-        // half-turn, including on the first frame of a newly sown bed.
-        if let Some((_, bed)) = beds.iter().find(|(garden, _)| garden.0 == tile) {
+        if let Some((_, bed)) = beds.iter().find(|(g, _)| g.0 == tile) {
             let mut pose = *bed;
-            // Soil crests reach 0.237 m, plus up to 7 mm at a planting lip.
             pose.translation = bed.transform_point(Vec3::Y * 0.25);
             pose
         } else {
             Transform::from_translation(ground(tile, &surface))
         }
     };
-    let EffectArt {
-        ring,
-        bead,
-        pigment,
-    } = cache.0.get_or_insert_with(|| {
-        let colors = [
+    let EffectArt { ring, bead, pigment } = cache.0.get_or_insert_with(|| EffectArt {
+        ring: meshes.add(Annulus::new(0.30, 0.33)),
+        bead: meshes.add(Sphere::new(1.).mesh().ico(1).unwrap()),
+        pigment: [
             Color::srgb(0.93, 0.69, 0.34),
             Color::srgb(0.44, 0.84, 0.90),
             Color::srgb(0.54, 0.94, 0.72),
             Color::srgb(1., 0.65, 0.29),
-        ];
-        EffectArt {
-            ring: meshes.add(Annulus::new(0.30, 0.33)),
-            bead: meshes.add(Sphere::new(1.).mesh().ico(1).unwrap()),
-            pigment: colors.map(|color| {
-                materials.add(StandardMaterial {
-                    base_color: color,
-                    unlit: true,
-                    ..default()
-                })
-            }),
-        }
+        ]
+        .map(|base_color| materials.add(StandardMaterial { base_color, unlit: true, ..default() })),
     });
     if let Some(tile) = target {
         let mut transform = soil_pose(tile);
@@ -118,8 +93,8 @@ pub(in crate::production_voxel_renderer) fn project(
             ));
         }
     } else {
-        for (entity, _) in &mut preview {
-            commands.entity(entity).despawn();
+        for (e, _) in &mut preview {
+            commands.entity(e).despawn();
         }
     }
     if let Some((tile, receipt)) = effect {
@@ -132,12 +107,7 @@ pub(in crate::production_voxel_renderer) fn project(
         let base = soil_pose(tile);
         for i in 0..7 {
             commands.spawn((
-                Mote {
-                    base,
-                    index: i,
-                    kind,
-                    age: 0.,
-                },
+                Mote { base, index: i, kind, age: 0. },
                 Mesh3d(bead.clone()),
                 MeshMaterial3d(pigment[index].clone()),
                 Transform::from_translation(base.translation).with_scale(Vec3::ZERO),
@@ -146,6 +116,7 @@ pub(in crate::production_voxel_renderer) fn project(
         }
     }
 }
+
 pub(in crate::production_voxel_renderer) fn drift(
     mut commands: Commands,
     time: Res<Time>,
@@ -163,36 +134,20 @@ pub(in crate::production_voxel_renderer) fn drift(
         }
         let angle = mote.index as f32 * 2.39996;
         let (rad, height, scale) = match mote.kind {
-            Kind::Rain => (
-                0.22 + 0.04 * angle.cos(),
-                0.09 + (1. - t * t) * 0.81,
-                Vec3::new(0.017, 0.053, 0.017),
-            ),
-            Kind::Soil => (
-                0.12 + 0.23 * t,
-                0.07 + 0.25 * (t * std::f32::consts::PI).sin(),
-                Vec3::splat(0.025),
-            ),
+            Kind::Rain => (0.22 + 0.04 * angle.cos(), 0.09 + (1. - t * t) * 0.81, Vec3::new(0.017, 0.053, 0.017)),
+            Kind::Soil => (0.12 + 0.23 * t, 0.07 + 0.25 * (t * std::f32::consts::PI).sin(), Vec3::splat(0.025)),
             Kind::Observe => (0.38 - 0.1 * t, 0.08 + 0.22 * t, Vec3::splat(0.019)),
-            Kind::Pollen => (
-                0.1 + 0.41 * t,
-                0.60 + 0.32 * (t * std::f32::consts::PI).sin() - 0.25 * t,
-                Vec3::splat(0.026),
-            ),
+            Kind::Pollen => {
+                (0.1 + 0.41 * t, 0.60 + 0.32 * (t * std::f32::consts::PI).sin() - 0.25 * t, Vec3::splat(0.026))
+            }
         };
-        // The footprint follows the soil while rain and loft stay vertical.
-        let offset = Vec3::new(rad * angle.cos(), 0., rad * angle.sin());
-        pose.translation = mote.base.transform_point(offset) + Vec3::Y * height;
+        pose.translation =
+            mote.base.transform_point(Vec3::new(rad * angle.cos(), 0., rad * angle.sin())) + Vec3::Y * height;
         pose.scale = scale * (1. - t * t);
     }
 }
 
-/// A deliberate Hand inspection frames a real bed or keepsake, then relinquishes the camera.
-/// Ordinary pan, scroll, follow, a new selection, or a modal cancels the move.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Camera, modal and player input are separate scene resources."
-)]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     mut dock: ResMut<care_dock::State>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
@@ -213,18 +168,11 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     if runtime.is_none() && committed_climate.is_some() {
         return;
     }
-    let new_target = dock.hand_focus.take();
-    let instant = settings.as_deref().is_some_and(|s| {
-        let live = s.live_preview();
-        !live.gameplay.smooth_portrait_camera || live.accessibility.reduced_motion
-    });
-    let wheel = scroll.read().count() > 0;
-    if let Some(tile) = new_target {
+    if let Some(tile) = dock.hand_focus.take() {
         dock.framing = Some((tile, 0.));
     }
-    let Some((focus, age)) = dock.framing else {
-        return;
-    };
+    let wheel = scroll.read().count() > 0;
+    let Some((focus, age)) = dock.framing else { return };
     if selection.selected != focus.guard
         || follow.enabled
         || wheel
@@ -237,49 +185,43 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
             KeyCode::Home,
         ])
         || menu.as_deref().is_some_and(menu::captures_input_state)
-        || conversation
-            .as_deref()
-            .is_some_and(|s| s.blocks_world_shortcuts())
+        || conversation.as_deref().is_some_and(|s| s.blocks_world_shortcuts())
     {
         dock.framing = None;
         return;
     }
     let dt = time.delta_secs().min(0.1);
-    // A gift's optical mark briefly outlasts the camera move. Do not keep
-    // steering the camera once it has arrived.
     if age >= 0.85 {
-        dock.framing = (focus.gift.is_some() && age + dt < field_signs::glass::SIGN_SECONDS)
-            .then_some((focus, age + dt));
+        dock.framing =
+            (focus.gift.is_some() && age + dt < field_signs::glass::SIGN_SECONDS).then_some((focus, age + dt));
         return;
     }
+    let instant = settings.as_deref().is_some_and(|s| {
+        let live = s.live_preview();
+        !live.gameplay.smooth_portrait_camera || live.accessibility.reduced_motion
+    });
     let settle = instant || age + dt >= 0.85;
     let blend = if settle { 1. } else { 1. - (-7.5 * dt).exp() };
     let point = if let Some(id) = focus.gift {
-        let Some(point) = runtime
-            .as_ref()
-            .and_then(|r| field_signs::glass::current_point(r.runtime.world(), id))
-        else {
+        let Some(p) = runtime.as_ref().and_then(|r| field_signs::glass::current_point(r.runtime.world(), id)) else {
             dock.framing = None;
             return;
         };
-        point
+        p
     } else {
         focus.point
     };
     let mut position = Vec3::new(point.x, 0., point.y);
     position.y = surface.height(position).unwrap_or(0.) - 0.265;
     for (mode, mut transform, mut projection) in &mut camera {
-        let target = production_follow_camera_transform(
-            mode.mode,
-            production_camera_extent(scene.profile_id),
-            position,
-        );
+        let target =
+            production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position);
         transform.translation = transform.translation.lerp(target.translation, blend);
         transform.rotation = transform.rotation.slerp(target.rotation, blend);
         if let Projection::Orthographic(p) = projection.as_mut() {
             if let bevy::camera::ScalingMode::FixedVertical { viewport_height } = p.scaling_mode {
                 let wanted = (5.6 / viewport_height).min(p.scale);
-                p.scale = p.scale + (wanted - p.scale) * blend;
+                p.scale += (wanted - p.scale) * blend;
             }
         }
     }

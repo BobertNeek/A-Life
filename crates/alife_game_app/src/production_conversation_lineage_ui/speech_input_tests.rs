@@ -1,8 +1,10 @@
 //! Raw keyboard boundary and Bevy input-edge contracts; no neural runtime fixture.
 use super::*;
-use bevy::ecs::message::{MessageCursor, Messages};
-use bevy::input::{keyboard::Key, InputPlugin};
-use bevy::prelude::Entity;
+use bevy::{
+    ecs::message::{MessageCursor, Messages},
+    input::{keyboard::Key, InputPlugin},
+    prelude::Entity,
+};
 
 fn key(key_code: KeyCode, state: ButtonState, text: Option<&str>, repeat: bool) -> KeyboardInput {
     KeyboardInput {
@@ -18,45 +20,34 @@ fn key(key_code: KeyCode, state: ButtonState, text: Option<&str>, repeat: bool) 
         window: Entity::PLACEHOLDER,
     }
 }
-
 fn enter(repeat: bool) -> KeyboardInput {
     key(KeyCode::Enter, ButtonState::Pressed, Some("\r"), repeat)
 }
-
-fn character(text: &str) -> KeyboardInput {
+fn ch(text: &str) -> KeyboardInput {
     key(KeyCode::KeyC, ButtonState::Pressed, Some(text), false)
 }
-
-#[test]
-fn opening_frame_keeps_only_text_after_the_first_fresh_enter() {
-    for (events, expected) in [
-        (vec![character("c"), enter(false)], ""),
-        (vec![enter(false), character("c")], "c"),
-        (vec![character("c"), enter(false), character("é猫")], "é猫"),
-        (vec![enter(false), character("c"), enter(true)], "c"),
-        (vec![enter(false), character("c"), enter(false)], "c"),
-    ] {
-        let mut messages = Messages::default();
-        let mut reader = MessageCursor::default();
-        messages.write_batch(events);
-        let mut input = String::new();
-        assert!(!append_player_speech_key_text(
-            &mut input,
-            reader.read(&messages),
-            true
-        ));
-        assert_eq!(input, expected);
-        assert!(
-            reader.is_empty(&messages),
-            "opening frame must be fully consumed"
-        );
-    }
+fn write_keys(app: &mut App, events: impl IntoIterator<Item = KeyboardInput>) {
+    app.world_mut().resource_mut::<Messages<KeyboardInput>>().write_batch(events);
 }
 
 #[test]
-fn active_typing_preserves_unicode_printable_repeats_and_the_existing_limit() {
+fn opening_frame_typing_unicode_and_limit_boundaries() {
+    for (events, expected) in [
+        (vec![ch("c"), enter(false)], ""),
+        (vec![enter(false), ch("c")], "c"),
+        (vec![ch("c"), enter(false), ch("é猫")], "é猫"),
+        (vec![enter(false), ch("c"), enter(true)], "c"),
+        (vec![enter(false), ch("c"), enter(false)], "c"),
+    ] {
+        let (mut messages, mut reader, mut input) = (Messages::default(), MessageCursor::default(), String::new());
+        messages.write_batch(events);
+        assert!(!append_player_speech_key_text(&mut input, reader.read(&messages), true));
+        assert_eq!(input, expected);
+        assert!(reader.is_empty(&messages), "opening frame must be fully consumed");
+    }
+
     let events = [
-        character("é猫\r\n\t"),
+        ch("é猫\r\n\t"),
         key(KeyCode::KeyC, ButtonState::Released, Some("ignored"), false),
         key(KeyCode::KeyC, ButtonState::Pressed, Some("c"), true),
     ];
@@ -64,103 +55,62 @@ fn active_typing_preserves_unicode_printable_repeats_and_the_existing_limit() {
     append_player_speech_key_text(&mut input, events.iter(), false);
     assert_eq!(input, "é猫c");
     input = "猫".repeat(MAX_TYPED_CHARS - 1);
-    append_player_speech_key_text(&mut input, [character("é猫")].iter(), false);
+    append_player_speech_key_text(&mut input, [ch("é猫")].iter(), false);
     assert_eq!(input.chars().count(), MAX_TYPED_CHARS);
     assert!(input.ends_with('é'));
 }
 
-fn write_keys(app: &mut App, events: impl IntoIterator<Item = KeyboardInput>) {
-    app.world_mut()
-        .resource_mut::<Messages<KeyboardInput>>()
-        .write_batch(events);
-}
-
 #[test]
-fn held_enter_repeats_do_not_retrigger_the_bevy_submit_edge() {
+fn enter_repeats_and_preenter_submission_freeze_without_replay() {
     let mut app = App::new();
     app.add_plugins(InputPlugin);
     let mut input = "c".to_string();
     let mut submit_edges = 0;
-    let events = [enter(false)];
-    write_keys(&mut app, events.clone());
+    let first = [enter(false)];
+    write_keys(&mut app, first.clone());
     app.update();
-    let submit_enter = append_player_speech_key_text(&mut input, events.iter(), false);
-    let keyboard = app.world().resource::<ButtonInput<KeyCode>>();
-    assert!(keyboard.just_pressed(KeyCode::Enter));
+    let kb = app.world().resource::<ButtonInput<KeyCode>>();
+    assert!(kb.just_pressed(KeyCode::Enter));
     submit_edges += usize::from(
-        submit_enter && keyboard.just_pressed(KeyCode::Enter) && !input.trim().is_empty(),
+        append_player_speech_key_text(&mut input, first.iter(), false)
+            && kb.just_pressed(KeyCode::Enter)
+            && !input.trim().is_empty(),
     );
     for _ in 0..3 {
-        let events = [enter(true), enter(true)];
-        write_keys(&mut app, events.clone());
+        let ev = [enter(true), enter(true)];
+        write_keys(&mut app, ev.clone());
         app.update();
-        let submit_enter = append_player_speech_key_text(&mut input, events.iter(), false);
-        assert!(!submit_enter);
-        let keyboard = app.world().resource::<ButtonInput<KeyCode>>();
-        assert!(keyboard.pressed(KeyCode::Enter));
-        assert!(!keyboard.just_pressed(KeyCode::Enter));
-        submit_edges += usize::from(
-            submit_enter && keyboard.just_pressed(KeyCode::Enter) && !input.trim().is_empty(),
-        );
+        assert!(!append_player_speech_key_text(&mut input, ev.iter(), false));
+        let kb = app.world().resource::<ButtonInput<KeyCode>>();
+        assert!(kb.pressed(KeyCode::Enter) && !kb.just_pressed(KeyCode::Enter));
     }
-    // A focus/reset-like lost held state can make a repeat look like an aggregate edge.
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .reset(KeyCode::Enter);
-    let events = [enter(true)];
-    write_keys(&mut app, events.clone());
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset(KeyCode::Enter);
+    let rep = [enter(true)];
+    write_keys(&mut app, rep.clone());
     app.update();
-    let keyboard = app.world().resource::<ButtonInput<KeyCode>>();
-    assert!(keyboard.just_pressed(KeyCode::Enter));
-    let submit_enter = append_player_speech_key_text(&mut input, events.iter(), false);
-    assert!(!submit_enter);
-    submit_edges += usize::from(
-        submit_enter && keyboard.just_pressed(KeyCode::Enter) && !input.trim().is_empty(),
-    );
+    assert!(app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Enter));
+    assert!(!append_player_speech_key_text(&mut input, rep.iter(), false));
     assert_eq!(submit_edges, 1);
-    let events = [
-        key(KeyCode::Enter, ButtonState::Released, None, false),
-        enter(false),
-        enter(true),
-    ];
-    write_keys(&mut app, events.clone());
+    let again = [key(KeyCode::Enter, ButtonState::Released, None, false), enter(false), enter(true)];
+    write_keys(&mut app, again.clone());
     app.update();
-    let submit_enter = append_player_speech_key_text(&mut input, events.iter(), false);
-    let keyboard = app.world().resource::<ButtonInput<KeyCode>>();
-    assert!(submit_enter && keyboard.just_pressed(KeyCode::Enter));
-    submit_edges += usize::from(
-        submit_enter && keyboard.just_pressed(KeyCode::Enter) && !input.trim().is_empty(),
-    );
-    assert_eq!(
-        submit_edges, 2,
-        "a new physical press remains a distinct request"
-    );
-}
+    let s = append_player_speech_key_text(&mut input, again.iter(), false);
+    assert!(s && app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Enter));
+    submit_edges += usize::from(s);
+    assert_eq!(submit_edges, 2, "a new physical press remains a distinct request");
 
-fn backspace(repeat: bool) -> KeyboardInput {
-    key(
-        KeyCode::Backspace,
-        ButtonState::Pressed,
-        Some("\u{8}"),
-        repeat,
-    )
-}
-
-#[test]
-fn bevy_submission_uses_preenter_text_once_and_cannot_replay_a_later_edit() {
     for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
         let mut app = App::new();
         app.add_plugins(InputPlugin);
-        let mut reader = MessageCursor::<KeyboardInput>::default();
-        let mut input = "hello ".to_string();
-        let mut utterances = Vec::new();
+        let (mut reader, mut input, mut utterances) =
+            (MessageCursor::<KeyboardInput>::default(), "hello ".to_string(), Vec::new());
         write_keys(
             &mut app,
             [
-                character("é猫"),
+                ch("é猫"),
                 key(code, ButtonState::Pressed, Some("\r"), false),
-                backspace(false),
-                character("not spoken"),
+                key(KeyCode::Backspace, ButtonState::Pressed, Some("\u{8}"), false),
+                ch("not spoken"),
                 enter(false),
             ],
         );
@@ -180,15 +130,15 @@ fn bevy_submission_uses_preenter_text_once_and_cannot_replay_a_later_edit() {
         assert!(!append_player_speech_key_text(
             &mut input,
             reader.read(app.world().resource::<Messages<KeyboardInput>>()),
-            false,
+            false
         ));
         assert!(input.is_empty());
-        write_keys(&mut app, [character("next draft")]);
+        write_keys(&mut app, [ch("next draft")]);
         app.update();
         assert!(!append_player_speech_key_text(
             &mut input,
             reader.read(app.world().resource::<Messages<KeyboardInput>>()),
-            false,
+            false
         ));
         assert_eq!(input, "next draft");
     }

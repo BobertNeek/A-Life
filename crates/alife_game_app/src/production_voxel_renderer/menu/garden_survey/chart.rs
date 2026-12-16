@@ -15,24 +15,11 @@ struct MapBounds {
 }
 impl MapBounds {
     fn new(plots: &[(VoxelTileCoord, OrchardStage)]) -> Self {
-        let points = plots
-            .iter()
-            .map(|(t, _)| Vec2::new(t.x as f32 + 0.5, t.z as f32 + 0.5));
-        let (lo, hi) = points.fold(
-            (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
-            |(lo, hi), p| (lo.min(p), hi.max(p)),
-        );
-        let (center, span) = if plots.is_empty() {
-            (Vec2::ZERO, Vec2::ZERO)
-        } else {
-            ((hi + lo) * 0.5, hi - lo)
-        };
-        Self {
-            center,
-            units: (span.x / (W - 68) as f32)
-                .max(span.y / (H - 68) as f32)
-                .max(0.020),
-        }
+        let points = plots.iter().map(|(t, _)| Vec2::new(t.x as f32 + 0.5, t.z as f32 + 0.5));
+        let (lo, hi) = points
+            .fold((Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        let (center, span) = if plots.is_empty() { (Vec2::ZERO, Vec2::ZERO) } else { ((hi + lo) * 0.5, hi - lo) };
+        Self { center, units: (span.x / (W - 68) as f32).max(span.y / (H - 68) as f32).max(0.020) }
     }
     fn position(self, x: f32, y: f32) -> Vec2 {
         self.center + (Vec2::new(x, y) - Vec2::new(W as f32, H as f32) * 0.5) * self.units
@@ -43,10 +30,7 @@ impl MapBounds {
         (p.x.round() as i32, p.y.round() as i32)
     }
 }
-pub(super) fn pick(
-    plots: &[(VoxelTileCoord, OrchardStage)],
-    normalized: Vec2,
-) -> Option<VoxelTileCoord> {
+pub(super) fn pick(plots: &[(VoxelTileCoord, OrchardStage)], normalized: Vec2) -> Option<VoxelTileCoord> {
     let bounds = MapBounds::new(plots);
     let p = (normalized + Vec2::splat(0.5)) * Vec2::new(W as f32, H as f32);
     plots
@@ -100,18 +84,11 @@ pub(super) fn draw(
     for y in 0_i32..14 {
         let wing = (y / 3).min(3);
         for x in -wing..=wing {
-            dab(
-                &mut im,
-                22 + x,
-                14 + y,
-                if x < 0 { [172, 183, 154] } else { PORCELAIN },
-            );
+            dab(&mut im, 22 + x, 14 + y, if x < 0 { [172, 183, 154] } else { PORCELAIN });
         }
     }
-    for (tile, stage) in plots
-        .iter()
-        .filter(|(t, _)| Some(*t) != selected)
-        .chain(plots.iter().filter(|(t, _)| Some(*t) == selected))
+    for (tile, stage) in
+        plots.iter().filter(|(t, _)| Some(*t) != selected).chain(plots.iter().filter(|(t, _)| Some(*t) == selected))
     {
         let (x, y) = survey.pin(*tile);
         let color = match stage {
@@ -151,35 +128,21 @@ pub(super) fn draw(
             }
         }
     }
-    Image::from_dynamic(
-        image::DynamicImage::ImageRgba8(im),
-        true,
-        RenderAssetUsages::default(),
-    )
+    Image::from_dynamic(image::DynamicImage::ImageRgba8(im), true, RenderAssetUsages::default())
 }
 
 fn relief(surface: Option<&TerrainSurface>, survey: MapBounds) -> RgbaImage {
     RgbaImage::from_fn(W, H, |x, y| {
         let p = survey.position(x as f32, y as f32);
-        let (tone, relief) =
-            surface
-                .and_then(|s| s.sample(p.x, p.y))
-                .map_or((PAPER, 0.), |(h, g)| {
-                    // Spaced contour intervals express actual elevation, not walkability.
-                    let interval = (survey.units * 18.).max(0.22);
-                    let edge = (h / interval).rem_euclid(1.);
-                    let contour = (1. - (edge - 0.5).abs() * 13.).max(0.);
-                    (
-                        [180, 191, 147],
-                        (-g[0] - g[1] * 0.55).clamp(-1., 1.) * 13. - contour * 13.,
-                    )
-                });
+        let (tone, relief) = surface.and_then(|s| s.sample(p.x, p.y)).map_or((PAPER, 0.), |(h, g)| {
+            // Spaced contour intervals express actual elevation, not walkability.
+            let interval = (survey.units * 18.).max(0.22);
+            let edge = (h / interval).rem_euclid(1.);
+            let contour = (1. - (edge - 0.5).abs() * 13.).max(0.);
+            ([180, 191, 147], (-g[0] - g[1] * 0.55).clamp(-1., 1.) * 13. - contour * 13.)
+        });
         let (gx, gy) = ((x + 20) % 28, (y + 22) % 28);
-        let grid = if (gx == 0 && gy < 3) || (gy == 0 && gx < 3) {
-            13.
-        } else {
-            0.
-        };
+        let grid = if (gx == 0 && gy < 3) || (gy == 0 && gx < 3) { 13. } else { 0. };
         rgba(shade(tone, relief + grid))
     })
 }

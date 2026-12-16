@@ -1,12 +1,12 @@
 //! Opt-in scalar reconstruction of captured GPU selector diagnostics.
 
 use super::{
-    GpuMemoryContextUpload, GpuSelectorCandidateDiagnostic, GpuSelectorDiagnosticReceipt,
-    GpuSelectorExplorationMode, PerceptionFrame, ScaffoldContractError,
+    GpuMemoryContextUpload, GpuSelectorCandidateDiagnostic, GpuSelectorDiagnosticReceipt, GpuSelectorExplorationMode,
+    PerceptionFrame, ScaffoldContractError,
 };
 use alife_core::{
-    ActionCandidate, ActionKind, CandidateFeatureVector, CandidateObservationRef, Confidence,
-    DurationTicks, NormalizedScalar,
+    ActionCandidate, ActionKind, CandidateFeatureVector, CandidateObservationRef, Confidence, DurationTicks,
+    NormalizedScalar,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,10 +31,7 @@ impl GpuSelectorExplorationCandidateIdentity {
         })
     }
 
-    fn validate(
-        &self,
-        candidate: &GpuSelectorCandidateDiagnostic,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate(&self, candidate: &GpuSelectorCandidateDiagnostic) -> Result<(), ScaffoldContractError> {
         let source = ActionCandidate::new(
             candidate.candidate_index,
             candidate.action_id,
@@ -79,9 +76,7 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
         decoder_input_stride: u32,
     ) -> Result<Self, ScaffoldContractError> {
         let drives = frame.homeostasis().drives;
-        let need = drives
-            .hunger
-            .max(drives.fatigue.max(drives.temperature_stress));
+        let need = drives.hunger.max(drives.fatigue.max(drives.temperature_stress));
         let critical_need = ((need - 0.65) / (1.0 - 0.65)).clamp(0.0, 1.0);
         let candidate_gap_matches = (0..frame.candidates().len())
             .map(|index| {
@@ -91,10 +86,7 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
                 let Some(upload) = memory_upload else {
                     return Ok(0.0);
                 };
-                let row = upload
-                    .cognitive_records
-                    .get(index)
-                    .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                let row = upload.cognitive_records.get(index).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
                 if row.candidate_index as usize != index {
                     return Err(ScaffoldContractError::InvalidDecisionEvidence);
                 }
@@ -140,9 +132,7 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
     }
 
     fn scale(&self, candidate_index: usize) -> f32 {
-        0.5 * self
-            .focal_novelty
-            .max(self.candidate_gap_matches[candidate_index])
+        0.5 * self.focal_novelty.max(self.candidate_gap_matches[candidate_index])
             * (0.6 + 0.4 * self.curiosity)
             * (1.0 - self.urgency)
     }
@@ -160,11 +150,7 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
 
 impl GpuSelectorExplorationCandidateIdentity {
     fn noise(&self, organism: u64, tick: u64) -> f32 {
-        let draw_tick = if self.kind == ActionKind::Move {
-            tick >> 2
-        } else {
-            tick
-        };
+        let draw_tick = if self.kind == ActionKind::Move { tick >> 2 } else { tick };
         bounded_noise(organism, draw_tick, self.digest)
     }
 }
@@ -193,9 +179,7 @@ fn bounded_noise(organism: u64, tick: u64, candidate_identity: [u32; 4]) -> f32 
     2.0 * (2.0 * uniform - 1.0)
 }
 
-pub(super) fn validate_arbitration(
-    receipt: &GpuSelectorDiagnosticReceipt,
-) -> Result<(), ScaffoldContractError> {
+pub(super) fn validate_arbitration(receipt: &GpuSelectorDiagnosticReceipt) -> Result<(), ScaffoldContractError> {
     match receipt.policy.exploration_mode {
         GpuSelectorExplorationMode::Disabled => {
             if receipt.adaptive_exploration.is_some()
@@ -207,20 +191,11 @@ pub(super) fn validate_arbitration(
         }
         GpuSelectorExplorationMode::AdaptiveBoundedUniformV1 => {}
     }
-    let evidence = receipt
-        .adaptive_exploration
-        .as_ref()
-        .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+    let evidence = receipt.adaptive_exploration.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
     evidence.validate(receipt.candidates.len())?;
     // The global receipt must validate against the global margin, even if
     // an independent motor slot uses a different runner-up.
-    let support = |i: u16| {
-        evidence
-            .blockage_support
-            .get(usize::from(i))
-            .copied()
-            .unwrap_or(0.)
-    };
+    let support = |i: u16| evidence.blockage_support.get(usize::from(i)).copied().unwrap_or(0.);
     let mut gap = 0.;
     if evidence.blockage_support.iter().any(|&p| p > 0.) {
         let mut top = [f32::NEG_INFINITY; 2];
@@ -241,13 +216,11 @@ pub(super) fn validate_arbitration(
     let mut best = None::<(u16, f32)>;
     let mut chosen_score = None;
     for candidate in &receipt.candidates {
-        evidence.candidate_identities[usize::from(candidate.candidate_index)]
-            .validate(candidate)?;
+        evidence.candidate_identities[usize::from(candidate.candidate_index)].validate(candidate)?;
         let Some(logit) = candidate.final_logit else {
             continue;
         };
-        let score =
-            evidence.score(candidate, logit) - 2.0 * support(candidate.candidate_index) * gap;
+        let score = evidence.score(candidate, logit) - 2.0 * support(candidate.candidate_index) * gap;
         if !score.is_finite() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -290,10 +263,7 @@ mod tests {
         let identity = |entity, x, kind| {
             let (action, family) = match kind {
                 ActionKind::Move => (ActionId(101), CandidateActionFamily::Approach),
-                ActionKind::Look => (
-                    ActionKind::Look.canonical_id(),
-                    CandidateActionFamily::Inspect,
-                ),
+                ActionKind::Look => (ActionKind::Look.canonical_id(), CandidateActionFamily::Inspect),
                 _ => unreachable!(),
             };
             let candidate = ActionCandidate::new(
@@ -315,14 +285,8 @@ mod tests {
         let entity = Some(WorldEntityId(7));
         let first = identity(entity, 1., ActionKind::Move);
         assert_eq!(first, identity(entity, 2., ActionKind::Move));
-        assert_ne!(
-            first,
-            identity(Some(WorldEntityId(8)), 1., ActionKind::Move)
-        );
-        assert_ne!(
-            identity(None, 1., ActionKind::Move),
-            identity(None, 2., ActionKind::Move)
-        );
+        assert_ne!(first, identity(Some(WorldEntityId(8)), 1., ActionKind::Move));
+        assert_ne!(identity(None, 1., ActionKind::Move), identity(None, 2., ActionKind::Move));
         let tick = 1u64 << 32;
         for t in tick..tick + 4 {
             assert_eq!(first.noise(30, t).to_bits(), 0x3e1b32b0);

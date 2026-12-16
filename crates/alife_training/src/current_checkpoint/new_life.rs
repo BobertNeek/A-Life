@@ -1,7 +1,6 @@
 //! Explicit offline lineage continuation. Learned heads and, when explicitly
-//! selected, exact neural structure cross the boundary. The old individual's
-//! death and private experience remain source evidence.
-use super::same_individual::{private_binding, sha};
+//! selected, exact neural structure cross the boundary.
+use super::same_individual::{private_asset, private_binding};
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -18,87 +17,52 @@ pub struct NewLifeNeuralInheritanceV1 {
     pub source_fast_sha256: String,
     pub source_predictor_sha256: String,
 }
+
 impl NewLifeNeuralInheritanceV1 {
-    fn validate_transfer(
-        &self,
-        source: &CurrentLifeCheckpointV1,
-        target: &CurrentLifeCheckpointV1,
-    ) -> Result<()> {
-        use super::same_individual::private_asset;
+    fn validate_transfer(&self, source: &CurrentLifeCheckpointV1, target: &CurrentLifeCheckpointV1) -> Result<()> {
         let old = alife_world::PortableSaveFile::from_json_str(&source.world_json)?;
         let new = alife_world::PortableSaveFile::from_json_str(&target.world_json)?;
         if old.creatures.len() != 1 || new.creatures.len() != 1 {
             return Err("neural transfer requires exact source and target individuals".into());
         }
-        let old_brain = old.creatures[0]
-            .gpu_brain
-            .as_ref()
-            .ok_or("source neural brain missing")?;
-        let new_brain = new.creatures[0]
-            .gpu_brain
-            .as_ref()
-            .ok_or("target neural brain missing")?;
-        let old_top = old_brain
-            .live_structural_topology
-            .as_ref()
-            .ok_or("source neural topology missing")?;
-        let new_top = new_brain
-            .live_structural_topology
-            .as_ref()
-            .ok_or("target neural topology missing")?;
-        let topology: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
-            serde_json::from_slice(&private_asset(source, &old, &old_top.asset_id)?)?;
-        if self.live_synapse_count != topology.total_synapse_count
-            || self.live_recurrent_count != topology.recurrent_synapse_count
-            || self.live_decoder_count != topology.decoder_synapse_count
+        let ob = old.creatures[0].gpu_brain.as_ref().ok_or("source neural brain missing")?;
+        let nb = new.creatures[0].gpu_brain.as_ref().ok_or("target neural brain missing")?;
+        let ot = ob.live_structural_topology.as_ref().ok_or("source neural topology missing")?;
+        let nt = nb.live_structural_topology.as_ref().ok_or("target neural topology missing")?;
+        let topo: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
+            serde_json::from_slice(&private_asset(source, &old, &ot.asset_id)?)?;
+        if self.live_synapse_count != topo.total_synapse_count
+            || self.live_recurrent_count != topo.recurrent_synapse_count
+            || self.live_decoder_count != topo.decoder_synapse_count
         {
             return Err("neural inheritance evidence differs from source coordinates".into());
         }
         for (a, b, expected) in [
-            (old_top, new_top, &self.source_topology_sha256),
-            (
-                &old_brain.lifetime_weights,
-                &new_brain.lifetime_weights,
-                &self.source_lifetime_sha256,
-            ),
-            (
-                &old_brain.fast_weights,
-                &new_brain.fast_weights,
-                &self.source_fast_sha256,
-            ),
+            (ot, nt, &self.source_topology_sha256),
+            (&ob.lifetime_weights, &nb.lifetime_weights, &self.source_lifetime_sha256),
+            (&ob.fast_weights, &nb.fast_weights, &self.source_fast_sha256),
         ] {
             let bytes = private_asset(source, &old, &a.asset_id)?;
             if &format!("{:x}", Sha256::digest(&bytes)) != expected
                 || bytes != private_asset(target, &new, &b.asset_id)?
             {
-                return Err(
-                    "new-life inherited neural assets differ from exact terminal source".into(),
-                );
+                return Err("new-life inherited neural assets differ from exact terminal source".into());
             }
         }
-        let source_exact = alife_world::ExactCognitiveCheckpointState::decode(&private_asset(
+        let se = alife_world::ExactCognitiveCheckpointState::decode(&private_asset(
             source,
             &old,
-            &old_brain
-                .exact_cognitive_state
-                .as_ref()
-                .ok_or("source exact cognition missing")?
-                .asset_id,
+            &ob.exact_cognitive_state.as_ref().ok_or("source exact cognition missing")?.asset_id,
         )?)?;
-        let target_exact = alife_world::ExactCognitiveCheckpointState::decode(&private_asset(
+        let te = alife_world::ExactCognitiveCheckpointState::decode(&private_asset(
             target,
             &new,
-            &new_brain
-                .exact_cognitive_state
-                .as_ref()
-                .ok_or("target exact cognition missing")?
-                .asset_id,
+            &nb.exact_cognitive_state.as_ref().ok_or("target exact cognition missing")?.asset_id,
         )?)?;
-        if sha(&source_exact.predictor)? != self.source_predictor_sha256
-            || sha(&source_exact.predictor)? != sha(&target_exact.predictor)?
-            || sha(&source_exact.dendritic_branches)? != sha(&target_exact.dendritic_branches)?
-            || sha(&source_exact.structural_plasticity)?
-                != sha(&target_exact.structural_plasticity)?
+        if sha(&se.predictor)? != self.source_predictor_sha256
+            || sha(&se.predictor)? != sha(&te.predictor)?
+            || sha(&se.dendritic_branches)? != sha(&te.dendritic_branches)?
+            || sha(&se.structural_plasticity)? != sha(&te.structural_plasticity)?
         {
             return Err("new-life inherited learned cognition differs from terminal source".into());
         }
@@ -110,10 +74,7 @@ impl NewLifeNeuralInheritanceV1 {
             || self.kind != "exact-live-order-global-adam-neural-inheritance-v1"
             || self.canonical_actor_coordinates != actor_coordinates
             || (self.live_synapse_count as usize) < actor_coordinates
-            || self
-                .live_recurrent_count
-                .checked_add(self.live_decoder_count)
-                != Some(self.live_synapse_count)
+            || self.live_recurrent_count.checked_add(self.live_decoder_count) != Some(self.live_synapse_count)
             || [
                 &self.source_topology_sha256,
                 &self.source_lifetime_sha256,
@@ -121,7 +82,7 @@ impl NewLifeNeuralInheritanceV1 {
                 &self.source_predictor_sha256,
             ]
             .iter()
-            .any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .any(|h| !is_hash(h))
         {
             return Err("invalid retained-neural inheritance identity or coordinates".into());
         }
@@ -156,8 +117,6 @@ pub struct NewLifeEvidenceV1 {
 pub struct NewLifeOriginV1 {
     pub schema: u16,
     pub kind: String,
-    /// Oldest first. Constant-depth provenance; original source files remain
-    /// separately archived, never substituted with these hash records.
     pub lives: Vec<NewLifeEvidenceV1>,
     pub record_sha256: String,
 }
@@ -168,6 +127,7 @@ impl NewLifeOriginV1 {
         unsigned.record_sha256.clear();
         sha(&unsigned)
     }
+
     pub(super) fn validate(&self, current: &CurrentTrainingCheckpointV1) -> Result<()> {
         if self.schema != 1
             || self.kind != "explicit-new-individual-learned-heads-v1"
@@ -177,12 +137,11 @@ impl NewLifeOriginV1 {
         {
             return Err("new-life provenance is incomplete or changed".into());
         }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut seeds = std::collections::BTreeSet::new();
+        let (mut ids, mut seeds) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for life in &self.lives {
             life.source_seeds.validate()?;
-            if let Some(inherited) = &life.neural_inheritance {
-                inherited.validate(current.handoff.actor.weights.len())?;
+            if let Some(inh) = &life.neural_inheritance {
+                inh.validate(current.handoff.actor.weights.len())?;
             }
             if life.organism_id == 0
                 || life.organism_id <= life.source_terminal.organism_id
@@ -197,39 +156,26 @@ impl NewLifeOriginV1 {
                     .pending_range
                     .is_some_and(|[a, b]| a <= life.initialization_nonce && life.world_seed <= b)
                 || life.source_seeds.historical_freshness != current.seeds.historical_freshness
-                || life.source_seeds.excluded_ranges.iter().any(|[a, b]| {
-                    !current
-                        .seeds
-                        .excluded_ranges
-                        .iter()
-                        .any(|[x, y]| x <= a && b <= y)
-                })
+                || life
+                    .source_seeds
+                    .excluded_ranges
+                    .iter()
+                    .any(|[a, b]| !current.seeds.excluded_ranges.iter().any(|[x, y]| x <= a && b <= y))
             {
                 return Err("new-life identities or conservative seed history changed".into());
             }
         }
         let initial = self.lives.last().expect("nonempty");
-        let save = alife_world::PortableSaveFile::from_json_str(
-            &current
-                .life
-                .as_ref()
-                .ok_or("new-life private state missing")?
-                .world_json,
-        )?;
-        let tag = current
-            .same_individual
-            .as_ref()
-            .ok_or("new-life continuous identity missing")?;
+        let life = current.life.as_ref().ok_or("new-life private state missing")?;
+        let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
+        let tag = current.same_individual.as_ref().ok_or("new-life continuous identity missing")?;
         if current.seed != initial.world_seed
             || save.creatures.len() != 1
             || save.creatures[0].organism_id.raw() != initial.organism_id
             || current.handoff.policy_version < initial.policy_version
             || current.handoff.actor.optimizer_step < initial.actor_optimizer_step
             || current.handoff.value.optimizer_step < initial.value_optimizer_step
-            || tag
-                .total_completed_updates
-                .checked_add(initial.policy_version)
-                != Some(current.handoff.policy_version)
+            || tag.total_completed_updates.checked_add(initial.policy_version) != Some(current.handoff.policy_version)
         {
             return Err("new-life body identity or retained optimizer history changed".into());
         }
@@ -241,9 +187,7 @@ impl NewLifeOriginV1 {
         {
             return Err("new-life imported heads differ from exact terminal source".into());
         }
-        if save.world.tick.raw() == 0
-            && sha(current.life.as_ref().expect("checked"))? != initial.initial_private_life_sha256
-        {
+        if save.world.tick.raw() == 0 && sha(life)? != initial.initial_private_life_sha256 {
             return Err("new-life initial private state changed".into());
         }
         Ok(())
@@ -251,26 +195,14 @@ impl NewLifeOriginV1 {
 }
 
 impl CurrentTrainingCheckpointV1 {
-    /// Device-free preflight. A fresh world and initialization boundary consume
-    /// two entries from the next reservation, preserving its entire unused tail.
     pub fn new_life_seeds(&self, world_seed: u64, organism_id: u64) -> Result<CheckpointSeedsV1> {
         self.validate()?;
-        let terminal = self
-            .terminal_disposition
-            .as_ref()
-            .ok_or("new life requires an observed terminal checkpoint")?;
+        let terminal = self.terminal_disposition.as_ref().ok_or("new life requires an observed terminal checkpoint")?;
         if self.same_individual.is_none() || self.handoff.compiler_inputs.live_policy().is_none() {
             return Err("new life requires exact same-individual compiler and heads".into());
         }
-        let previous_ids = self
-            .new_life_origin
-            .as_ref()
-            .into_iter()
-            .flat_map(|o| &o.lives);
         if organism_id <= terminal.organism_id
-            || previous_ids
-                .into_iter()
-                .any(|p| organism_id <= p.organism_id)
+            || self.new_life_origin.as_ref().into_iter().flat_map(|o| &o.lives).any(|p| organism_id <= p.organism_id)
         {
             return Err("new-life organism identity collides with retained lineage".into());
         }
@@ -286,8 +218,6 @@ impl CurrentTrainingCheckpointV1 {
         Ok(seeds)
     }
 
-    /// Seal a newly constructed, never-dispatched private body. The native host
-    /// additionally admits all private codecs and verifies canonical birth.
     pub fn seal_new_life(
         &self,
         source_bytes: &[u8],
@@ -307,17 +237,8 @@ impl CurrentTrainingCheckpointV1 {
         inheritance: NewLifeNeuralInheritanceV1,
     ) -> Result<Self> {
         inheritance.validate(self.handoff.actor.weights.len())?;
-        inheritance.validate_transfer(
-            self.life.as_ref().ok_or("source neural life missing")?,
-            &life,
-        )?;
-        self.seal_new_life_inner(
-            source_bytes,
-            world_seed,
-            organism_id,
-            life,
-            Some(inheritance),
-        )
+        inheritance.validate_transfer(self.life.as_ref().ok_or("source neural life missing")?, &life)?;
+        self.seal_new_life_inner(source_bytes, world_seed, organism_id, life, Some(inheritance))
     }
 
     fn seal_new_life_inner(
@@ -329,22 +250,23 @@ impl CurrentTrainingCheckpointV1 {
         neural_inheritance: Option<NewLifeNeuralInheritanceV1>,
     ) -> Result<Self> {
         let seeds = self.new_life_seeds(world_seed, organism_id)?;
-        let source_current_sha256 = self.admitted_source_sha256(source_bytes)?;
+        let source_sha = self.admitted_source_sha256(source_bytes)?;
         let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
         let world = save.restore_headless_world()?;
-        let records = world.organism_registry().iter().collect::<Vec<_>>();
+        let recs: Vec<_> = world.organism_registry().iter().collect();
         if world.seed() != world_seed
             || world.tick().raw() != 0
-            || records.len() != 1
-            || records[0].organism_id().raw() != organism_id
-            || !records[0].lifecycle().is_alive()
-            || records[0].birth_tick().raw() != 0
-            || records[0].biochemistry().tick.raw() != 0
-            || records[0].sleep_cycle_id() != 0
-            || records[0].cognitive_work() != &alife_core::CognitiveWorkReceipt::zero()
+            || recs.len() != 1
+            || recs[0].organism_id().raw() != organism_id
+            || !recs[0].lifecycle().is_alive()
+            || recs[0].birth_tick().raw() != 0
+            || recs[0].biochemistry().tick.raw() != 0
+            || recs[0].sleep_cycle_id() != 0
+            || recs[0].cognitive_work() != &alife_core::CognitiveWorkReceipt::zero()
         {
             return Err("new life must be an actual newborn at an undispatched boundary".into());
         }
+        let prev_sampling = self.saved_training_sampling()?.ok_or("terminal sampler missing")?;
         let progress = SameIndividualProgressV1 {
             session_nonce: world_seed + 1,
             organism_id,
@@ -352,31 +274,15 @@ impl CurrentTrainingCheckpointV1 {
             world_tick: 0,
             trained_rows: 0,
             completed_updates: 0,
-            sampling_temperature: self
-                .saved_training_sampling()?
-                .ok_or("terminal sampler missing")?
-                .temperature,
+            sampling_temperature: prev_sampling.temperature,
         };
         let adopted = if save.creatures[0].composite_genetics.is_none() {
-            Some(
-                self.handoff
-                    .compiler_inputs
-                    .live_policy()
-                    .ok_or("live compiler missing")?
-                    .birth_foundation_digest,
-            )
+            Some(self.handoff.compiler_inputs.live_policy().ok_or("live compiler missing")?.birth_foundation_digest)
         } else {
             None
         };
         let sampling = private_binding(&life, &self.handoff, &progress, adopted)?;
-        if sampling.counter != 0
-            || sampling.demonstrator.is_some()
-            || sampling.seed
-                == self
-                    .saved_training_sampling()?
-                    .ok_or("terminal sampler missing")?
-                    .seed
-        {
+        if sampling.counter != 0 || sampling.demonstrator.is_some() || sampling.seed == prev_sampling.seed {
             return Err("new-life sampling stream is not fresh".into());
         }
         let mut origin = self.new_life_origin.clone().unwrap_or(NewLifeOriginV1 {
@@ -385,25 +291,24 @@ impl CurrentTrainingCheckpointV1 {
             lives: Vec::new(),
             record_sha256: String::new(),
         });
+        let (ci_sha, a_sha, v_sha, l_sha) =
+            (sha(&self.handoff.compiler_inputs)?, sha(&self.handoff.actor)?, sha(&self.handoff.value)?, sha(&life)?);
         origin.lives.push(NewLifeEvidenceV1 {
-            source_current_sha256: source_current_sha256.clone(),
-            source_terminal: self
-                .terminal_disposition
-                .clone()
-                .ok_or("terminal missing")?,
+            source_current_sha256: source_sha.clone(),
+            source_terminal: self.terminal_disposition.clone().ok_or("terminal missing")?,
             source_training_attempt_origin: self.training_attempt_origin.clone(),
             source_seeds: self.seeds.clone(),
             source_handoff_sha256: sha(&self.handoff)?,
-            compiler_inputs_sha256: sha(&self.handoff.compiler_inputs)?,
-            actor_sha256: sha(&self.handoff.actor)?,
-            value_sha256: sha(&self.handoff.value)?,
+            compiler_inputs_sha256: ci_sha.clone(),
+            actor_sha256: a_sha.clone(),
+            value_sha256: v_sha.clone(),
             policy_version: self.handoff.policy_version,
             actor_optimizer_step: self.handoff.actor.optimizer_step,
             value_optimizer_step: self.handoff.value.optimizer_step,
             world_seed,
             initialization_nonce: world_seed + 1,
             organism_id,
-            initial_private_life_sha256: sha(&life)?,
+            initial_private_life_sha256: l_sha.clone(),
             neural_inheritance,
         });
         origin.record_sha256 = origin.digest()?;
@@ -412,7 +317,7 @@ impl CurrentTrainingCheckpointV1 {
             kind: "same-individual-ppo-v1".into(),
             counting_scope: "retained-same-individual-ppo-since-first-tag".into(),
             progress,
-            baseline_current_sha256: source_current_sha256,
+            baseline_current_sha256: source_sha,
             baseline_policy_version: self.handoff.policy_version,
             baseline_actor_optimizer_step: self.handoff.actor.optimizer_step,
             baseline_value_optimizer_step: self.handoff.value.optimizer_step,
@@ -420,10 +325,10 @@ impl CurrentTrainingCheckpointV1 {
             baseline_completed_updates: 0,
             total_trained_rows: 0,
             total_completed_updates: 0,
-            compiler_inputs_sha256: sha(&self.handoff.compiler_inputs)?,
-            actor_sha256: sha(&self.handoff.actor)?,
-            value_sha256: sha(&self.handoff.value)?,
-            private_life_sha256: sha(&life)?,
+            compiler_inputs_sha256: ci_sha,
+            actor_sha256: a_sha,
+            value_sha256: v_sha,
+            private_life_sha256: l_sha,
             adopted_foundation_digest: adopted,
             sampling_state: sampling,
         };

@@ -117,167 +117,126 @@ impl BrainExecutionBudget {
             copy_bytes_per_row_alignment: 256,
         }
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
-
     pub const fn gpu_layout_version(&self) -> u16 {
         self.gpu_layout_version
     }
-
     pub const fn max_neurons(&self) -> u32 {
         self.max_neurons
     }
-
     pub const fn max_total_synapses(&self) -> u32 {
         self.max_total_synapses
     }
-
     pub const fn max_recurrent_synapses(&self) -> u32 {
         self.max_recurrent_synapses
     }
-
     pub const fn max_action_decoder_synapses(&self) -> u32 {
         self.max_action_decoder_synapses
     }
-
     pub const fn max_memory_decoder_synapses(&self) -> u32 {
         self.max_memory_decoder_synapses
     }
-
     pub const fn max_active_tiles(&self) -> u32 {
         self.max_active_tiles
     }
-
     pub const fn max_candidates(&self) -> u16 {
         self.max_candidates
     }
-
     pub const fn max_object_slots(&self) -> u16 {
         self.max_object_slots
     }
-
     pub const fn max_memory_context_records(&self) -> u16 {
         self.max_memory_context_records
     }
-
     pub const fn microstep_range(&self) -> (u8, u8) {
         (self.min_microsteps, self.max_microsteps)
     }
-
     pub const fn max_replay_events(&self) -> u32 {
         self.max_replay_events
     }
-
     pub const fn max_replay_eligibility_samples(&self) -> u32 {
         self.max_replay_eligibility_samples
     }
-
     pub const fn max_compact_readback_bytes(&self) -> u32 {
         self.max_compact_readback_bytes
     }
-
     pub const fn microtile_edge(&self) -> u16 {
         self.microtile_edge
     }
-
     pub const fn supertile_edge(&self) -> u16 {
         self.supertile_edge
     }
-
     pub const fn candidate_feature_count(&self) -> u16 {
         self.candidate_feature_count
     }
-
     pub const fn max_decoder_input_lanes(&self) -> u16 {
         self.max_decoder_input_lanes
     }
-
     pub const fn required_limits_schema_version(&self) -> u16 {
         self.required_limits_schema_version
     }
-
     pub const fn required_feature_mask_words(&self) -> u8 {
         self.required_feature_mask_words
     }
-
     pub const fn required_feature_mask(&self) -> u64 {
         self.required_feature_mask
     }
-
     pub const fn required_max_buffer_size(&self) -> u64 {
         self.required_max_buffer_size
     }
-
     pub const fn required_max_storage_buffer_binding_size(&self) -> u64 {
         self.required_max_storage_buffer_binding_size
     }
-
     pub const fn required_max_bind_groups(&self) -> u32 {
         self.required_max_bind_groups
     }
-
     pub const fn required_max_bindings_per_bind_group(&self) -> u32 {
         self.required_max_bindings_per_bind_group
     }
-
     pub const fn required_max_storage_buffers_per_shader_stage(&self) -> u32 {
         self.required_max_storage_buffers_per_shader_stage
     }
-
     pub const fn required_max_uniform_buffers_per_shader_stage(&self) -> u32 {
         self.required_max_uniform_buffers_per_shader_stage
     }
-
     pub const fn required_max_dynamic_storage_buffers_per_pipeline_layout(&self) -> u32 {
         self.required_max_dynamic_storage_buffers_per_pipeline_layout
     }
-
     pub const fn required_max_dynamic_uniform_buffers_per_pipeline_layout(&self) -> u32 {
         self.required_max_dynamic_uniform_buffers_per_pipeline_layout
     }
-
     pub const fn required_max_compute_workgroup_storage_size(&self) -> u32 {
         self.required_max_compute_workgroup_storage_size
     }
-
     pub const fn required_max_compute_workgroup_size_x(&self) -> u32 {
         self.required_max_compute_workgroup_size_x
     }
-
     pub const fn required_max_compute_workgroup_size_y(&self) -> u32 {
         self.required_max_compute_workgroup_size_y
     }
-
     pub const fn required_max_compute_workgroup_size_z(&self) -> u32 {
         self.required_max_compute_workgroup_size_z
     }
-
     pub const fn required_max_compute_invocations_per_workgroup(&self) -> u32 {
         self.required_max_compute_invocations_per_workgroup
     }
-
     pub const fn required_max_compute_workgroups_per_dimension(&self) -> u32 {
         self.required_max_compute_workgroups_per_dimension
     }
-
     pub const fn storage_offset_alignment_bytes(&self) -> u32 {
         self.storage_offset_alignment_bytes
     }
-
     pub const fn uniform_offset_alignment_bytes(&self) -> u32 {
         self.uniform_offset_alignment_bytes
     }
-
     pub const fn copy_buffer_alignment_bytes(&self) -> u32 {
         self.copy_buffer_alignment_bytes
     }
-
     pub const fn copy_bytes_per_row_alignment(&self) -> u32 {
         self.copy_bytes_per_row_alignment
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let canonical = BrainCapacityClass::supported_classes();
         if canonical.iter().any(|capacity| capacity.execution == *self) {
@@ -286,7 +245,6 @@ impl BrainExecutionBudget {
             Err(ScaffoldContractError::PhenotypeCompile)
         }
     }
-
     fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) {
         digest.write_u16(self.schema_version);
         digest.write_u16(self.gpu_layout_version);
@@ -343,25 +301,18 @@ impl BrainCapacityClass {
     pub const N1024_ID: BrainClassId = BrainClassId(2);
     pub const N2048_ID: BrainClassId = BrainClassId(3);
     pub const N4096_RESEARCH_ID: BrainClassId = BrainClassId(4);
-
     pub const fn n512() -> Self {
         Self {
             id: Self::N512_ID,
-            execution: BrainExecutionBudget::production(
-                512, 8_192, 6_144, 1_024, 1_024, 64, 32, 2_048,
-            ),
+            execution: BrainExecutionBudget::production(512, 8_192, 6_144, 1_024, 1_024, 64, 32, 2_048),
         }
     }
-
     pub const fn n1024() -> Self {
         Self {
             id: Self::N1024_ID,
-            execution: BrainExecutionBudget::production(
-                1_024, 16_384, 12_288, 2_048, 2_048, 128, 64, 4_096,
-            ),
+            execution: BrainExecutionBudget::production(1_024, 16_384, 12_288, 2_048, 2_048, 128, 64, 4_096),
         }
     }
-
     pub const fn n2048() -> Self {
         // The fixed genetic layout fills 32,768 synapses. Reserve physical GPU
         // room for the bounded lifetime structural edges without changing the
@@ -381,7 +332,6 @@ impl BrainCapacityClass {
             ),
         }
     }
-
     pub const fn n4096_research() -> Self {
         const STRUCTURAL_RESERVE: u32 = crate::MAX_STRUCTURAL_EDGES as u32;
         Self {
@@ -398,7 +348,6 @@ impl BrainCapacityClass {
             ),
         }
     }
-
     pub fn production_for_id(id: BrainClassId) -> Result<Self, ScaffoldContractError> {
         match id {
             Self::N512_ID => Ok(Self::n512()),
@@ -416,35 +365,24 @@ impl BrainCapacityClass {
             _ => Self::production_for_id(id),
         }
     }
-
     pub const fn supported_classes() -> [Self; 4] {
-        [
-            Self::n512(),
-            Self::n1024(),
-            Self::n2048(),
-            Self::n4096_research(),
-        ]
+        [Self::n512(), Self::n1024(), Self::n2048(), Self::n4096_research()]
     }
-
     pub const fn production_classes() -> [Self; 3] {
         [Self::n512(), Self::n1024(), Self::n2048()]
     }
-
     pub const fn id(&self) -> BrainClassId {
         self.id
     }
-
     pub const fn execution(&self) -> &BrainExecutionBudget {
         &self.execution
     }
-
     pub fn canonical_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(CAPACITY_DIGEST_DOMAIN);
         digest.write_u16(self.id.raw());
         self.execution.write_canonical(&mut digest);
         digest.finish256()
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let canonical = Self::supported_for_id(self.id)?;
         if *self != canonical {
@@ -535,23 +473,18 @@ impl From<BrainExecutionBudgetWire> for BrainExecutionBudget {
             required_max_storage_buffer_binding_size: wire.required_max_storage_buffer_binding_size,
             required_max_bind_groups: wire.required_max_bind_groups,
             required_max_bindings_per_bind_group: wire.required_max_bindings_per_bind_group,
-            required_max_storage_buffers_per_shader_stage: wire
-                .required_max_storage_buffers_per_shader_stage,
-            required_max_uniform_buffers_per_shader_stage: wire
-                .required_max_uniform_buffers_per_shader_stage,
+            required_max_storage_buffers_per_shader_stage: wire.required_max_storage_buffers_per_shader_stage,
+            required_max_uniform_buffers_per_shader_stage: wire.required_max_uniform_buffers_per_shader_stage,
             required_max_dynamic_storage_buffers_per_pipeline_layout: wire
                 .required_max_dynamic_storage_buffers_per_pipeline_layout,
             required_max_dynamic_uniform_buffers_per_pipeline_layout: wire
                 .required_max_dynamic_uniform_buffers_per_pipeline_layout,
-            required_max_compute_workgroup_storage_size: wire
-                .required_max_compute_workgroup_storage_size,
+            required_max_compute_workgroup_storage_size: wire.required_max_compute_workgroup_storage_size,
             required_max_compute_workgroup_size_x: wire.required_max_compute_workgroup_size_x,
             required_max_compute_workgroup_size_y: wire.required_max_compute_workgroup_size_y,
             required_max_compute_workgroup_size_z: wire.required_max_compute_workgroup_size_z,
-            required_max_compute_invocations_per_workgroup: wire
-                .required_max_compute_invocations_per_workgroup,
-            required_max_compute_workgroups_per_dimension: wire
-                .required_max_compute_workgroups_per_dimension,
+            required_max_compute_invocations_per_workgroup: wire.required_max_compute_invocations_per_workgroup,
+            required_max_compute_workgroups_per_dimension: wire.required_max_compute_workgroups_per_dimension,
             storage_offset_alignment_bytes: wire.storage_offset_alignment_bytes,
             uniform_offset_alignment_bytes: wire.uniform_offset_alignment_bytes,
             copy_buffer_alignment_bytes: wire.copy_buffer_alignment_bytes,

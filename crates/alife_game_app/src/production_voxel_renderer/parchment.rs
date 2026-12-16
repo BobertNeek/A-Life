@@ -33,11 +33,7 @@ pub(super) fn decoration() -> (FocusPolicy, Pickable, AccessibilityNode) {
 }
 
 pub(super) fn border(width: f32, radius: f32) -> Node {
-    Node {
-        border: UiRect::all(Val::Px(width)),
-        border_radius: BorderRadius::all(Val::Px(radius)),
-        ..default()
-    }
+    Node { border: UiRect::all(Val::Px(width)), border_radius: BorderRadius::all(Val::Px(radius)), ..default() }
 }
 
 pub(super) fn button(width: f32, height: f32) -> Node {
@@ -52,23 +48,13 @@ pub(super) fn button(width: f32, height: f32) -> Node {
 }
 
 pub(crate) fn text(value: impl Into<String>, size: f32) -> impl Bundle {
-    (
-        Text::new(value),
-        TextFont::from_font_size(size),
-        TextColor(INK),
-        decoration(),
-    )
+    (Text::new(value), TextFont::from_font_size(size), TextColor(INK), decoration())
 }
 
 pub(super) fn icon(image: Handle<Image>, size: f32) -> impl Bundle {
     (
         ImageNode::new(image).with_color(INK),
-        Node {
-            width: Val::Px(size),
-            height: Val::Px(size),
-            flex_shrink: 0.0,
-            ..default()
-        },
+        Node { width: Val::Px(size), height: Val::Px(size), flex_shrink: 0.0, ..default() },
         decoration(),
     )
 }
@@ -107,13 +93,7 @@ pub(super) fn tooltip(world: &mut World, parent: Entity, label: &str, below: boo
             ChildOf(parent),
         ))
         .id();
-    world
-        .spawn((
-            text(label, 13.),
-            TextLayout::new_with_no_wrap(),
-            ChildOf(tip),
-        ))
-        .id()
+    world.spawn((text(label, 13.), TextLayout::new_with_no_wrap(), ChildOf(tip))).id()
 }
 
 pub(super) fn sync_tooltips(

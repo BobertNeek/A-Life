@@ -21,8 +21,7 @@ pub(crate) fn game_candidate_exploration_identity(
     }
     // An observed entity can move within a draw. Only point goals need
     // coordinates to distinguish them on the locomotion channel.
-    let entity_move =
-        candidate.kind == alife_core::ActionKind::Move && candidate.target.entity.is_some();
+    let entity_move = candidate.kind == alife_core::ActionKind::Move && candidate.target.entity.is_some();
     match candidate.target.position.filter(|_| !entity_move) {
         Some(position) => {
             digest.write_some();

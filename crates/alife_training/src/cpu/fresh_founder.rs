@@ -2,13 +2,11 @@
 //! Optimizer state is initialized, never advanced. This is not a trained life.
 use super::{continuation::compile_game, CpuFoundationTrainer};
 use crate::{
-    native_receipt::sha256, resolve_isolated_training_output, AdamWConfig,
-    FoundationTrainingBackendV1, FoundationTrainingHandoffV1, PpoValueHeadCheckpoint,
-    StageTrainableMask,
+    native_receipt::sha256, resolve_isolated_training_output, AdamWConfig, FoundationTrainingBackendV1,
+    FoundationTrainingHandoffV1, PpoValueHeadCheckpoint, StageTrainableMask,
 };
 use alife_core::{
-    BrainCapacityClass, FoundationWeightAsset, PhenotypeCompiler, SensorProfile, Tick,
-    TrainingStageManifest,
+    BrainCapacityClass, FoundationWeightAsset, PhenotypeCompiler, SensorProfile, Tick, TrainingStageManifest,
 };
 use serde_json::{json, Value};
 use std::{
@@ -47,12 +45,8 @@ fn construct(seed: u64, asset: &FoundationWeightAsset) -> Result<FoundationTrain
     {
         return Err("untrained founder differs from its procedural birth weights".into());
     }
-    let mask = StageTrainableMask::from_synapse_indices(
-        &phenotype,
-        &(0..phenotype.synapses().len() as u32).collect::<Vec<_>>(),
-    )?;
-    let trainer =
-        CpuFoundationTrainer::new(phenotype, asset.clone(), mask, AdamWConfig::default())?;
+    let mask = StageTrainableMask::all(&phenotype)?;
+    let trainer = CpuFoundationTrainer::new(phenotype, asset.clone(), mask, AdamWConfig::default())?;
     let value = PpoValueHeadCheckpoint {
         feature_count: trainer.phenotype().neuron_count(),
         optimizer_step: 0,
@@ -71,21 +65,9 @@ fn construct(seed: u64, asset: &FoundationWeightAsset) -> Result<FoundationTrain
     )?)
 }
 
-fn receipt(
-    seed: u64,
-    handoff: &FoundationTrainingHandoffV1,
-    pins: &BTreeMap<String, String>,
-) -> Value {
-    let asset = handoff
-        .compiler_inputs
-        .n2048_candidate_asset()
-        .expect("constructed candidate");
-    let digest = asset
-        .digest()
-        .bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+fn receipt(seed: u64, handoff: &FoundationTrainingHandoffV1, pins: &BTreeMap<String, String>) -> Value {
+    let asset = handoff.compiler_inputs.n2048_candidate_asset().expect("constructed candidate");
+    let digest = asset.digest().bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     json!({
         "schema_version":1,"complete":true,"mode":CPU_UNTRAINED_FOUNDER_MODE,
         "backend":"native-cpu","receipt_filename":"cpu-cycle.json",
@@ -107,32 +89,20 @@ fn receipt(
     })
 }
 
-pub(super) fn validate_source(
-    receipt_value: &Value,
-    handoff: &FoundationTrainingHandoffV1,
-) -> Result<()> {
-    let seed = receipt_value["seed"]
-        .as_u64()
-        .ok_or("untrained founder seed missing")?;
-    let asset = handoff
-        .compiler_inputs
-        .n2048_candidate_asset()
-        .ok_or("untrained candidate missing")?;
+pub(super) fn validate_source(receipt_value: &Value, handoff: &FoundationTrainingHandoffV1) -> Result<()> {
+    let seed = receipt_value["seed"].as_u64().ok_or("untrained founder seed missing")?;
+    let asset = handoff.compiler_inputs.n2048_candidate_asset().ok_or("untrained candidate missing")?;
     let expected = construct(seed, asset)?;
     if serde_json::to_vec(handoff)? != serde_json::to_vec(&expected)? {
-        return Err("untrained founder has changed weights, compiler inputs, optimizer state, or policy identity".into());
+        return Err(
+            "untrained founder has changed weights, compiler inputs, optimizer state, or policy identity".into()
+        );
     }
-    let pins: BTreeMap<String, String> =
-        serde_json::from_value(receipt_value["native_output_sha256"].clone())?;
+    let pins: BTreeMap<String, String> = serde_json::from_value(receipt_value["native_output_sha256"].clone())?;
     if pins.len() != 4
-        || [
-            "training-handoff.json",
-            "trained.alife-foundation",
-            "actor-checkpoint.json",
-            "value-checkpoint.json",
-        ]
-        .iter()
-        .any(|key| !pins.contains_key(*key))
+        || ["training-handoff.json", "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"]
+            .iter()
+            .any(|key| !pins.contains_key(*key))
         || *receipt_value != receipt(seed, &expected, &pins)
     {
         return Err("untrained founder construction receipt is inconsistent".into());
@@ -152,17 +122,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 /// and refused. This never collects a decision, initializes a semantic provider,
 /// creates a canonical host, or calls training. The application supplies its
 /// ordinary canonical birth asset; it is independently rechecked here.
-pub fn initialize_cpu_untrained_founder(
-    output: &Path,
-    seed: u64,
-    asset: FoundationWeightAsset,
-) -> Result<Value> {
+pub fn initialize_cpu_untrained_founder(output: &Path, seed: u64, asset: FoundationWeightAsset) -> Result<Value> {
     // Never let lexical normalization hide an existing symlink behind a
     // nonexistent ancestor such as missing/../link/new-source.
-    if output
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    if output.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err("untrained founder output must not contain parent traversal".into());
     }
     for ancestor in output.ancestors() {
@@ -172,33 +135,16 @@ pub fn initialize_cpu_untrained_founder(
     }
     let output = resolve_isolated_training_output(output, std::iter::empty::<&Path>())?;
     if fs::symlink_metadata(&output).is_ok() {
-        return Err(
-            "untrained founder requires a fresh output; existing evidence is never replaced".into(),
-        );
+        return Err("untrained founder requires a fresh output; existing evidence is never replaced".into());
     }
     let handoff = construct(seed, &asset)?;
     let mut files = BTreeMap::from([
-        (
-            "training-handoff.json".to_owned(),
-            serde_json::to_vec(&handoff)?,
-        ),
-        (
-            "trained.alife-foundation".to_owned(),
-            asset.encode_canonical()?,
-        ),
-        (
-            "actor-checkpoint.json".to_owned(),
-            serde_json::to_vec(&handoff.actor)?,
-        ),
-        (
-            "value-checkpoint.json".to_owned(),
-            serde_json::to_vec(&handoff.value)?,
-        ),
+        ("training-handoff.json".to_owned(), serde_json::to_vec(&handoff)?),
+        ("trained.alife-foundation".to_owned(), asset.encode_canonical()?),
+        ("actor-checkpoint.json".to_owned(), serde_json::to_vec(&handoff.actor)?),
+        ("value-checkpoint.json".to_owned(), serde_json::to_vec(&handoff.value)?),
     ]);
-    let pins = files
-        .iter()
-        .map(|(name, bytes)| (name.clone(), sha256(bytes)))
-        .collect();
+    let pins = files.iter().map(|(name, bytes)| (name.clone(), sha256(bytes))).collect();
     let sealed = receipt(seed, &handoff, &pins);
     validate_source(&sealed, &handoff)?;
     files.insert("phase.txt".into(), PHASE.as_bytes().to_vec());
@@ -208,21 +154,13 @@ pub fn initialize_cpu_untrained_founder(
     for (name, bytes) in &files {
         write_new(&output.join(name), bytes)?;
     }
-    write_new(
-        &output.join("cpu-cycle.json"),
-        &serde_json::to_vec(&sealed)?,
-    )?;
+    write_new(&output.join("cpu-cycle.json"), &serde_json::to_vec(&sealed)?)?;
     super::collector_output::sync_directory_ancestry(&output)?;
     let source = super::read_cpu_founder_source(&output)?;
-    let source_sha256 = source
-        .files
-        .iter()
-        .map(|(name, bytes)| (name.clone(), sha256(bytes)))
-        .collect::<BTreeMap<_, _>>();
-    Ok(
-        json!({"mode":"construction_only_zero_updates_v1","source_sha256":source_sha256,
+    let source_sha256 =
+        source.files.iter().map(|(name, bytes)| (name.clone(), sha256(bytes))).collect::<BTreeMap<_, _>>();
+    Ok(json!({"mode":"construction_only_zero_updates_v1","source_sha256":source_sha256,
         "founder_seed":seed,"world_steps":0,"training_rows":0,
         "actor_optimizer_updates":0,"value_optimizer_updates":0,"actor_optimizer_step":0,"value_optimizer_step":0,
-        "teacher_present":false,"semantic_prior_enabled":false}),
-    )
+        "teacher_present":false,"semantic_prior_enabled":false}))
 }

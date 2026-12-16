@@ -1,49 +1,25 @@
 //! Native GPU-authoritative WGSL `vNext` BPTT + PPO bridge inside `hot_weight_workbench`.
-//!
-//! Enables exact-gradient PPO over the full unprotected plastic reserve (`>100,000` recurrent
-//! and decoder synapses simultaneously) while strictly locking all protected R62 framework
-//! neurons/synapses via `StageTrainableMask::from_framework_mask_json` and preserving all
-//! `vNext` dendritic branches, sparse cross-lobe edges, silent inner speech, lexical mirror,
-//! and multi-tick KV scratchpad dynamics bit-identically.
-//!
-//! RPC lifecycle:
-//! 1. `ppo_init`: Opens a matching `Training` GPU session, parses `qualia.framework_mask.v1`,
-//!    and initializes persistent `FoundationTrainer` + `PpoTrainingState`.
-//! 2. `ppo_collect`: Runs a captured Crucible v2 cut with stochastic `temperature` + `seed`
-//!    and zero-disk in-RAM replay capture (`encoded_inputs`, `GpuTrainingRolloutReceipt`,
-//!    `VNextReplayContext`), caching the exact `TrainingSequence`s under `rollout_id`
-//!    and returning the standard `EvaluateResult` rooms JSON for Crucible grading.
-//! 3. `ppo_update`: Accepts per-room step rewards (`rewards_by_room`), computes GPU value
-//!    predictions + GAE, runs `train_recurrent_ppo_cohort` with full WGSL `vNext`
-//!    BPTT (including built-in `< 1e-3` forward log-prob parity check!), commits
-//!    the updated weights into `Session.current`, and snapshots rollback state.
-//! 4. `ppo_rollback`: Restores pre-update `FoundationTrainer` + `PpoTrainingState` + `Session.current`
-//!    if Tier-0a/0b Self-Antigen Gate rejects the update.
-
 use super::*;
-use crate::gpu_live_runtime::workbench::tick_rooms_with_replay;
-use alife_core::SynapseWeightEdit;
 use alife_gpu_backend::{
     closed_loop_buffers::GpuPhenotypeUpload, GpuTrainingRolloutReceipt, GpuTrainingSamplingConfig,
 };
 use alife_training::{
-    train_recurrent_ppo_batched, AdamWConfig, FoundationTrainer, FoundationTrainerCheckpoint,
-    PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState, PpoTrainingWindow,
-    PpoTransition, PpoValueHeadCheckpoint, StageTrainableMask, TrainingFrozenSynapse,
-    TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick, TrainingSequence,
-    VNextReplayContext,
+    train_recurrent_ppo_batched, AdamWConfig, FoundationTrainer, FoundationTrainerCheckpoint, PpoBatch, PpoBoundary,
+    PpoConfig, PpoJointAction, PpoTrainingState, PpoTrainingWindow, PpoTransition, PpoValueHeadCheckpoint,
+    StageTrainableMask, TrainingFrozenSynapse, TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick,
+    TrainingSequence, VNextReplayContext,
 };
 
 const MAX_CACHED_PPO_ROLLOUTS: usize = 8;
 
-pub(super) struct PpoRollbackSnapshot {
+struct PpoRollbackSnapshot {
     actor: FoundationTrainerCheckpoint,
     value: PpoValueHeadCheckpoint,
     policy: Arc<Policy>,
     policy_version: u64,
 }
 
-pub(super) struct CachedPpoRoom {
+struct CachedPpoRoom {
     room_id: String,
     sequence: TrainingSequence,
     vnext_context: VNextReplayContext,
@@ -52,7 +28,7 @@ pub(super) struct CachedPpoRoom {
     alive_at_end: bool,
 }
 
-pub(super) struct CachedPpoRollout {
+struct CachedPpoRollout {
     policy_version: u64,
     temperature: f32,
     rooms: Vec<CachedPpoRoom>,
@@ -67,6 +43,17 @@ pub(super) struct PpoSessionState {
     policy_version: u64,
     rollouts: BTreeMap<String, CachedPpoRollout>,
     rollback: Option<PpoRollbackSnapshot>,
+}
+
+macro_rules! fn_defaults {
+    ($($name:ident : $ty:ty = $val:expr),* $(,)?) => { $(fn $name() -> $ty { $val })* };
+}
+fn_defaults! {
+    default_ppo_temperature: f32 = 1.0, default_ppo_epochs: u32 = 2,
+    default_clip_ratio: f32 = 0.2, default_target_kl: f32 = 0.025,
+    default_entropy_coeff: f32 = 0.005, default_value_coeff: f32 = 0.5,
+    default_discount_hl: f32 = 12.0, default_gae_hl: f32 = 6.0,
+    default_center_adv: bool = true, default_effective_batch: usize = 4, default_true: bool = true,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,10 +100,6 @@ pub struct PpoCollectArgs {
     pub include_decision_traces: bool,
 }
 
-fn default_ppo_temperature() -> f32 {
-    1.0
-}
-
 #[derive(Debug, Serialize)]
 pub struct PpoCollectResult {
     rollout_id: String,
@@ -161,37 +144,6 @@ pub struct PpoUpdateArgs {
     pub discard_rollout: bool,
 }
 
-fn default_ppo_epochs() -> u32 {
-    2
-}
-fn default_clip_ratio() -> f32 {
-    0.2
-}
-fn default_target_kl() -> f32 {
-    0.025
-}
-fn default_entropy_coeff() -> f32 {
-    0.005
-}
-fn default_value_coeff() -> f32 {
-    0.5
-}
-fn default_discount_hl() -> f32 {
-    12.0
-}
-fn default_gae_hl() -> f32 {
-    6.0
-}
-fn default_center_adv() -> bool {
-    true
-}
-fn default_effective_batch() -> usize {
-    4
-}
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Serialize)]
 pub struct PpoUpdateResult {
     pub batch_b: usize,
@@ -215,31 +167,109 @@ pub struct PpoRollbackResult {
     value_optimizer_step: u32,
 }
 
-fn build_joint_action(behavior: &GpuTrainingRolloutReceipt) -> Result<PpoJointAction> {
-    let count = u16::try_from(behavior.forced_motor_slots.len())
-        .map_err(|_| Error::request("PPO candidate count overflow"))?;
-    let old_logp = behavior
-        .on_policy_log_probability()
-        .map_err(Error::request)?;
-    let action = PpoJointAction {
+fn ppo_init_result(s: &Session, pv: u64, trainable: usize) -> PpoInitResult {
+    let total = s.current.phenotype.synapses().len();
+    PpoInitResult {
+        revision: DecimalU64(s.revision),
+        policy_version: DecimalU64(pv),
+        total_synapses: total,
+        trainable_synapses: trainable,
+        locked_synapses: total.saturating_sub(trainable),
+        vnext_enabled: s.current.vnext_config.is_enabled() || !s.current.vnext_sparse_edges.is_empty(),
+    }
+}
+
+fn build_joint_action(b: &GpuTrainingRolloutReceipt) -> Result<PpoJointAction> {
+    let count =
+        u16::try_from(b.forced_motor_slots.len()).map_err(|_| Error::request("PPO candidate count overflow"))?;
+    let act = PpoJointAction {
         candidate_count: count,
-        representative_mask: behavior.representative_mask,
-        motor_masks: behavior.motor_masks,
-        representative: behavior.representative_index,
-        forced_slots: behavior
-            .forced_motor_slots
-            .iter()
-            .copied()
-            .map(Some)
-            .collect(),
-        motor_candidates: behavior.motor_indices.map(|i| (i != u16::MAX).then_some(i)),
-        old_joint_log_probability: old_logp,
-        temperature: behavior.sampling.temperature,
+        representative_mask: b.representative_mask,
+        motor_masks: b.motor_masks,
+        representative: b.representative_index,
+        forced_slots: b.forced_motor_slots.iter().copied().map(Some).collect(),
+        motor_candidates: b.motor_indices.map(|i| (i != u16::MAX).then_some(i)),
+        old_joint_log_probability: req(b.on_policy_log_probability())?,
+        temperature: b.sampling.temperature,
     };
-    action
-        .validate(behavior.sampling.temperature)
-        .map_err(Error::request)?;
-    Ok(action)
+    req(act.validate(b.sampling.temperature))?;
+    Ok(act)
+}
+
+fn extract_weight_offsets(
+    run: &scenario::RoomRun,
+    trainer_phenotype: &BrainPhenotype,
+    upload: &GpuPhenotypeUpload,
+    life_w: &[u32],
+    fast_w: &[u32],
+) -> Result<(Vec<f32>, Vec<TrainingFrozenSynapse>)> {
+    let base_n = trainer_phenotype.synapses().len();
+    if life_w.len() < base_n || fast_w.len() != life_w.len() {
+        return Err(Error::request("cut snapshot weight bank length mismatch").room(&run.id));
+    }
+    let topo = &run.gpu.topology;
+    let (mut slots, mut frozen) = (Vec::new(), Vec::new());
+    if life_w.len() > base_n {
+        for target in 0..topo.neuron_count {
+            let (b, e) =
+                (topo.target_offsets[target as usize] as usize, topo.target_offsets[target as usize + 1] as usize);
+            for c in b..e {
+                let ab = topo.alpha_bits[c];
+                if ab != (-0.0_f32).to_bits() {
+                    continue;
+                }
+                let route = topo.route_indices[c];
+                let proj = &trainer_phenotype.projections()[route as usize];
+                let eff_w = f32::from_bits(topo.genetic_weight_bits[c])
+                    + f32::from_bits(life_w[c])
+                    + f32::from_bits(ab) * f32::from_bits(fast_w[c]);
+                slots.push(c);
+                frozen.push(TrainingFrozenSynapse {
+                    source: topo.source_indices[c],
+                    target,
+                    route,
+                    cadence: u32::from(proj.update_cadence().raw()),
+                    effective_weight: eff_w,
+                });
+            }
+        }
+        if slots.len() != life_w.len() - base_n {
+            return Err(Error::request(format!(
+                "live structural synapse count mismatch: found {} vs expected {}",
+                slots.len(),
+                life_w.len() - base_n
+            ))
+            .room(&run.id));
+        }
+    }
+    let genetic_slots = (!slots.is_empty())
+        .then(|| -> Result<Vec<usize>> {
+            let mut idx = Vec::with_capacity(base_n);
+            let mut added = slots.iter().copied().peekable();
+            for slot in 0..life_w.len() {
+                if added.peek() == Some(&slot) {
+                    added.next();
+                } else {
+                    idx.push(slot);
+                }
+            }
+            if idx.len() != base_n || added.next().is_some() {
+                return Err(Error::request("incomplete live structural slot mapping").room(&run.id));
+            }
+            Ok(idx)
+        })
+        .transpose()?;
+    let offsets = trainer_phenotype
+        .synapses()
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let local = upload.canonical_to_local_synapse[i] as usize;
+            let slot = genetic_slots.as_ref().map_or(local, |idx| idx[local]);
+            f32::from_bits(life_w[slot]) + s.alpha() * f32::from_bits(fast_w[slot])
+        })
+        .collect();
+    Ok((offsets, frozen))
 }
 
 fn build_room_replay(
@@ -252,138 +282,38 @@ fn build_room_replay(
     if run.replay_rows.is_empty() {
         return Err(Error::request("PPO room captured zero decision steps").room(&run.id));
     }
-    let phenotype = &policy.phenotype;
-    let n = phenotype.neuron_count() as usize;
+    let n = policy.phenotype.neuron_count() as usize;
     let parts = run.gpu.checkpoint.clone().into_parts();
-    let act_bits = if parts.active_activation_side == 0 {
-        &parts.activation_a_bits
-    } else {
-        &parts.activation_b_bits
-    };
+    let act_bits = if parts.active_activation_side == 0 { &parts.activation_a_bits } else { &parts.activation_b_bits };
     if act_bits.len() != n || parts.neuron_homeostasis_bits.len() != n * 2 {
-        return Err(
-            Error::request("cut snapshot activation/homeostasis width mismatch").room(&run.id),
-        );
+        return Err(Error::request("cut snapshot activation/homeostasis width mismatch").room(&run.id));
     }
     let activations: Vec<f32> = act_bits.iter().copied().map(f32::from_bits).collect();
-    let mut activity_ema = Vec::with_capacity(n);
-    let mut metabolic_load = Vec::with_capacity(n);
+    let (mut activity_ema, mut metabolic_load) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for pair in parts.neuron_homeostasis_bits.chunks_exact(2) {
         activity_ema.push(f32::from_bits(pair[0]));
         metabolic_load.push(f32::from_bits(pair[1]));
     }
-    let (lifetime_words, fast_words) = if parts.active_weight_bank == 0 {
+    let (life_w, fast_w) = if parts.active_weight_bank == 0 {
         (&parts.lifetime_bank_0_bits, &parts.fast_bank_0_bits)
     } else {
         (&parts.lifetime_bank_1_bits, &parts.fast_bank_1_bits)
     };
-    let base_syn_count = trainer_phenotype.synapses().len();
-    if lifetime_words.len() < base_syn_count || fast_words.len() != lifetime_words.len() {
-        return Err(Error::request("cut snapshot weight bank length mismatch").room(&run.id));
-    }
-    let topo = &run.gpu.topology;
-    let mut structural_slots: Vec<usize> = Vec::new();
-    let mut structural_synapses: Vec<TrainingFrozenSynapse> = Vec::new();
-    if lifetime_words.len() > base_syn_count {
-        for target in 0..topo.neuron_count {
-            let begin = topo.target_offsets[target as usize] as usize;
-            let end = topo.target_offsets[target as usize + 1] as usize;
-            for cursor in begin..end {
-                let alpha_bits = topo.alpha_bits[cursor];
-                if alpha_bits != (-0.0_f32).to_bits() {
-                    continue;
-                }
-                let route = topo.route_indices[cursor];
-                let projection = &trainer_phenotype.projections()[route as usize];
-                let genetic_weight = f32::from_bits(topo.genetic_weight_bits[cursor]);
-                let alpha = f32::from_bits(alpha_bits);
-                let eff_w = genetic_weight
-                    + f32::from_bits(lifetime_words[cursor])
-                    + alpha * f32::from_bits(fast_words[cursor]);
-                structural_slots.push(cursor);
-                structural_synapses.push(TrainingFrozenSynapse {
-                    source: topo.source_indices[cursor],
-                    target,
-                    route,
-                    cadence: u32::from(projection.update_cadence().raw()),
-                    effective_weight: eff_w,
-                });
-            }
-        }
-        if structural_slots.len() != lifetime_words.len() - base_syn_count {
-            return Err(Error::request(format!(
-                "live structural synapse count mismatch: found {} vs expected {}",
-                structural_slots.len(),
-                lifetime_words.len() - base_syn_count
-            ))
-            .room(&run.id));
-        }
-    }
-    let genetic_slot_indices: Option<Vec<usize>> = if structural_slots.is_empty() {
-        None
-    } else {
-        let mut indices = Vec::with_capacity(base_syn_count);
-        let mut added = structural_slots.iter().copied().peekable();
-        for slot in 0..lifetime_words.len() {
-            if added.peek().is_some_and(|&s| s == slot) {
-                added.next();
-            } else {
-                indices.push(slot);
-            }
-        }
-        if indices.len() != base_syn_count || added.next().is_some() {
-            return Err(Error::request("incomplete live structural slot mapping").room(&run.id));
-        }
-        Some(indices)
-    };
-    let effective_weight_offsets: Vec<f32> = match &genetic_slot_indices {
-        None => trainer_phenotype
-            .synapses()
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let slot = upload.canonical_to_local_synapse[i] as usize;
-                f32::from_bits(lifetime_words[slot]) + s.alpha() * f32::from_bits(fast_words[slot])
-            })
-            .collect(),
-        Some(indices) => trainer_phenotype
-            .synapses()
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let local = upload.canonical_to_local_synapse[i] as usize;
-                let slot = indices[local];
-                f32::from_bits(lifetime_words[slot]) + s.alpha() * f32::from_bits(fast_words[slot])
-            })
-            .collect(),
-    };
-
-    let initial = TrainingInitialState {
-        activations,
-        activity_ema,
-        metabolic_load,
-        dendrites: policy.branches.clone(),
-    };
-
+    let (offsets, frozen) = extract_weight_offsets(run, trainer_phenotype, upload, life_w, fast_w)?;
+    let initial =
+        TrainingInitialState { activations, activity_ema, metabolic_load, dendrites: policy.branches.clone() };
     let vnext_context = VNextReplayContext {
         config: policy.vnext_config,
-        sparse_edges: policy
-            .vnext_sparse_edges
-            .iter()
-            .map(|e| (e.source, e.target, e.weight))
-            .collect(),
+        sparse_edges: policy.vnext_sparse_edges.iter().map(|e| (e.source, e.target, e.weight)).collect(),
         initial_kv_scratchpad: run.gpu.topology.v11_checkpoint.vnext_kv_scratchpad.clone(),
     };
-
-    let route_count = phenotype.projections().len();
-    let mut ticks = Vec::with_capacity(run.replay_rows.len());
-    let mut actions = Vec::with_capacity(run.replay_rows.len());
-    let mut live_logits = Vec::with_capacity(run.replay_rows.len());
-
+    let (route_count, len) = (policy.phenotype.projections().len(), run.replay_rows.len());
+    let (mut ticks, mut actions, mut live_logits) =
+        (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len));
     for row in &run.replay_rows {
         let mut enabled_routes = vec![false; route_count];
-        for &route_id in &row.capture.enabled_route_ids {
-            if let Some(slot) = enabled_routes.get_mut(usize::from(route_id)) {
+        for &rid in &row.capture.enabled_route_ids {
+            if let Some(slot) = enabled_routes.get_mut(usize::from(rid)) {
                 *slot = true;
             }
         }
@@ -394,37 +324,30 @@ fn build_room_replay(
         {
             return Err(Error::request("captured decoder input shape mismatch").room(&run.id));
         }
-        let mut candidates = Vec::with_capacity(row.candidate_families.len());
-        for (c_idx, (&family, &innate_bias)) in row
+        let candidates = row
             .candidate_families
             .iter()
             .zip(&row.capture.innate_biases)
             .enumerate()
-        {
-            let slice = &row.behavior.decoder_inputs[c_idx * stride..(c_idx + 1) * stride];
-            let mut decoder_inputs = [0.0f32; 54];
-            decoder_inputs[..stride].copy_from_slice(slice);
-            candidates.push(TrainingReplayCandidate {
-                memory_readout: None,
-                family,
-                decoder_inputs,
-                innate_bias,
-            });
-        }
+            .map(|(ci, (&family, &innate_bias))| {
+                let mut decoder_inputs = [0.0f32; 54];
+                decoder_inputs[..stride].copy_from_slice(&row.behavior.decoder_inputs[ci * stride..(ci + 1) * stride]);
+                TrainingReplayCandidate { memory_readout: None, family, decoder_inputs, innate_bias }
+            })
+            .collect();
         ticks.push(TrainingReplayTick {
             encoded_inputs: row.capture.encoded_inputs.clone(),
             projection_gain: row.capture.projection_gain,
             local_threshold_shift: row.capture.local_threshold_shift,
             microstep_count: u32::from(row.microsteps),
             enabled_routes,
-            effective_weight_offsets: effective_weight_offsets.clone(),
-            structural_synapses: structural_synapses.clone(),
+            effective_weight_offsets: offsets.clone(),
+            structural_synapses: frozen.clone(),
             candidates,
         });
         actions.push(build_joint_action(&row.behavior)?);
         live_logits.push(row.behavior.logits.clone());
     }
-
     let sequence = TrainingSequence {
         phenotype_hash: trainer_phenotype_hash,
         initial,
@@ -437,10 +360,7 @@ fn build_room_replay(
     };
     sequence
         .validate_for_vnext(trainer_phenotype, Some(&vnext_context))
-        .map_err(|e| {
-            Error::request(format!("vNext sequence validation failed: {e}")).room(&run.id)
-        })?;
-
+        .map_err(|e| Error::request(format!("vNext sequence validation failed: {e}")).room(&run.id))?;
     Ok(CachedPpoRoom {
         room_id: run.id.clone(),
         sequence,
@@ -451,57 +371,48 @@ fn build_room_replay(
     })
 }
 
+fn logit_parity_diagnostic(
+    trainer: &mut FoundationTrainer,
+    rooms: &[CachedPpoRoom],
+    err: impl std::fmt::Display,
+) -> Error {
+    let mut diag = format!("WGSL vNext PPO cohort failed: {err}");
+    for room in rooms {
+        let _ = trainer.set_vnext_context(Some(room.vnext_context.clone()));
+        if let Ok(eval) = trainer.evaluate_replay(&room.sequence) {
+            let (mut worst_t, mut worst_d) = (0usize, 0.0_f32);
+            for (t, (rep, live)) in eval.candidate_logits.iter().zip(&room.live_logits).enumerate() {
+                for (&a, &b) in rep.iter().zip(live) {
+                    let d = (a - b).abs();
+                    if d > worst_d {
+                        (worst_d, worst_t) = (d, t);
+                    }
+                }
+            }
+            diag.push_str(&format!(" | room={} worst_logit_d={worst_d:.5}@t{worst_t}", room.room_id));
+        }
+    }
+    Error::request(diag)
+}
+
 impl HotWeightWorkbench {
     pub fn ppo_init(&mut self, args: PpoInitArgs) -> Result<PpoInitResult> {
-        let session = self.session_mut()?;
-        session.expect_revision(args.expected_revision)?;
-        if let Some(ppo) = session.ppo.as_ref().filter(|_| !args.reset_if_initialized) {
-            let total = session.current.phenotype.synapses().len();
-            return Ok(PpoInitResult {
-                revision: DecimalU64(session.revision),
-                policy_version: DecimalU64(ppo.policy_version),
-                total_synapses: total,
-                trainable_synapses: ppo.mask_trainable_count,
-                locked_synapses: total.saturating_sub(ppo.mask_trainable_count),
-                vnext_enabled: session.current.vnext_config.is_enabled()
-                    || !session.current.vnext_sparse_edges.is_empty(),
-            });
+        let s = self.session_mut()?;
+        s.expect_revision(args.expected_revision)?;
+        if let Some(ppo) = s.ppo.as_ref().filter(|_| !args.reset_if_initialized) {
+            return Ok(ppo_init_result(s, ppo.policy_version, ppo.mask_trainable_count));
         }
-
-        let phenotype = session.current.phenotype.clone();
-        let total = phenotype.synapses().len();
-        let mask = if let Some(mask_path) = &args.framework_mask_path {
-            let raw = fs::read_to_string(mask_path)?;
-            StageTrainableMask::from_framework_mask_json_with_options(
-                &phenotype,
-                &raw,
-                args.unlock_approach_steer,
-            )
-            .map_err(|e| Error::request(format!("invalid framework mask JSON: {e}")))?
+        let phenotype = Arc::clone(&s.current.phenotype);
+        let mask = if let Some(path) = &args.framework_mask_path {
+            let raw = fs::read_to_string(path)?;
+            StageTrainableMask::from_framework_mask_json_with_options(&phenotype, &raw, args.unlock_approach_steer)
+                .map_err(|e| Error::request(format!("invalid framework mask JSON: {e}")))?
         } else {
-            StageTrainableMask::from_synapse_indices(
-                &phenotype,
-                &(0..total as u32).collect::<Vec<_>>(),
-            )
-            .map_err(Error::request)?
+            req(StageTrainableMask::all(&phenotype))?
         };
-        let trainable_count = mask.trainable_count();
-        let current_weights: Vec<f32> = phenotype
-            .synapses()
-            .iter()
-            .map(|s| s.genetic_weight())
-            .collect();
-        let stage = session
-            .base
-            .inputs
-            .n2048_candidate_asset()
-            .expect("marked asset")
-            .manifest()
-            .training_stage();
-        let asset =
-            FoundationWeightAsset::from_trained_weights(&phenotype, current_weights.clone(), stage)
-                .map_err(Error::request)?;
-
+        let trainable = mask.trainable_count();
+        let stage = s.base.inputs.n2048_candidate_asset().expect("marked asset").manifest().training_stage();
+        let asset = req(FoundationWeightAsset::from_trained_weights(&phenotype, s.current.weights_vec(), stage))?;
         let mut adamw = AdamWConfig::default();
         if let Some(lr) = args.learning_rate {
             adamw.learning_rate = lr;
@@ -512,192 +423,69 @@ impl HotWeightWorkbench {
         if let Some(gc) = args.gradient_clip {
             adamw.gradient_clip = gc;
         }
-        adamw.validate().map_err(Error::request)?;
-
-        let selected =
-            GpuClosedLoopBackend::preselect_matching_adapter(session.profile, &session.selector)
-                .map_err(|e| Error::new("backend_lost", e))?;
-        let staging = GpuClosedLoopBackend::new_production_from_preselected_adapter(
-            selected,
-            session.profile,
-        )
-        .map_err(|e| Error::new("backend_lost", e))?;
-        let train_session = alife_runtime::GpuAuthoritativeSession::new(
-            staging,
-            alife_runtime::GpuSessionConsumerKind::Training,
-        );
-        let trainer_phenotype_hash = phenotype.phenotype_hash();
-        let trainer = FoundationTrainer::from_session(
-            train_session,
-            (*phenotype).clone(),
-            asset,
-            mask,
-            adamw,
-        )
-        .map_err(|e| Error::request(format!("FoundationTrainer init failed: {e}")))?;
-
-        let base_weights: Vec<f32> = session
-            .base
-            .phenotype
-            .synapses()
-            .iter()
-            .map(|s| s.genetic_weight())
-            .collect();
-        let policy_version = session.source.handoff.policy_version.saturating_add(1);
-        let vnext_enabled = session.current.vnext_config.is_enabled()
-            || !session.current.vnext_sparse_edges.is_empty();
-
-        session.ppo = Some(PpoSessionState {
+        req(adamw.validate())?;
+        let staging = s.open_production_backend(s.profile, "backend_lost")?;
+        let ts = alife_runtime::GpuAuthoritativeSession::new(staging, alife_runtime::GpuSessionConsumerKind::Training);
+        let hash = phenotype.phenotype_hash();
+        let trainer = FoundationTrainer::from_session(ts, (*phenotype).clone(), asset, mask, adamw)
+            .map_err(|e| Error::request(format!("FoundationTrainer init failed: {e}")))?;
+        let pv = s.source.handoff.policy_version.saturating_add(1);
+        s.ppo = Some(PpoSessionState {
             trainer,
-            trainer_phenotype_hash,
+            trainer_phenotype_hash: hash,
             value_state: PpoTrainingState::default(),
-            base_weights,
-            mask_trainable_count: trainable_count,
-            policy_version,
+            base_weights: s.base.weights_vec(),
+            mask_trainable_count: trainable,
+            policy_version: pv,
             rollouts: BTreeMap::new(),
             rollback: None,
         });
-
-        Ok(PpoInitResult {
-            revision: DecimalU64(session.revision),
-            policy_version: DecimalU64(policy_version),
-            total_synapses: total,
-            trainable_synapses: trainable_count,
-            locked_synapses: total.saturating_sub(trainable_count),
-            vnext_enabled,
-        })
+        Ok(ppo_init_result(s, pv, trainable))
     }
 
     pub fn ppo_collect(&mut self, args: PpoCollectArgs) -> Result<PpoCollectResult> {
-        if !(1..=MAX_DECISIONS).contains(&args.max_decisions)
-            || !(1..=8192).contains(&args.max_world_ticks)
-            || !args.temperature.is_finite()
-            || !(0.01..=16.0).contains(&args.temperature)
-            || args.rollout_id.is_empty()
-        {
-            return Err(Error::request("invalid ppo_collect arguments"));
-        }
-        let session = self.session_mut()?;
-        let (policy_version, trainer_phenotype_hash) = {
-            let ppo = session
-                .ppo
-                .as_ref()
-                .ok_or_else(|| Error::request("call ppo_init before ppo_collect"))?;
+        let ok = (1..=MAX_DECISIONS).contains(&args.max_decisions)
+            && (1..=8192).contains(&args.max_world_ticks)
+            && args.temperature.is_finite()
+            && (0.01..=16.0).contains(&args.temperature)
+            && !args.rollout_id.is_empty();
+        ensure(ok, "invalid ppo_collect arguments")?;
+        let s = self.session_mut()?;
+        let (pv, hash) = {
+            let ppo = s.ppo.as_ref().ok_or_else(|| Error::request("call ppo_init before ppo_collect"))?;
             (ppo.policy_version, ppo.trainer_phenotype_hash)
         };
-        let cut = session
-            .cuts
-            .get(&args.cut_id)
-            .ok_or_else(|| Error::request("unknown cut ID"))?;
-        let selected: BTreeSet<_> = args.room_ids.iter().flatten().cloned().collect();
-        if args
-            .room_ids
-            .as_ref()
-            .is_some_and(|ids| ids.is_empty() || ids.len() != selected.len())
-            || selected
-                .iter()
-                .any(|id| !cut.rooms.iter().any(|room| room.spec.room_id == *id))
-        {
-            return Err(Error::request(
-                "room IDs must identify a unique nonempty subset",
-            ));
-        }
-
-        let prior = cut.policy.clone();
-        let current = session.current.clone();
-        let revision = session.revision;
-        let slots = session.admitted_slots;
-        let pressure = session.pressure(args.controlled_gpu_time_ns);
-        let mut runs: Vec<_> = cut
-            .rooms
-            .iter()
-            .filter(|room| selected.is_empty() || selected.contains(&room.spec.room_id))
-            .map(scenario::RoomCut::run)
-            .collect();
-        let before = session.backend_mut()?.workbench_submission_telemetry();
-
-        // Install stochastic sampling config on each room for on-policy PPO exploration!
+        let (cut, selected) = s.select_cut_rooms(&args.cut_id, &args.room_ids)?;
+        let (prior, current) = (Arc::clone(&cut.policy), Arc::clone(&s.current));
+        let mut runs = collect_runs(cut, &selected, false);
+        let before = s.backend_mut()?.workbench_submission_telemetry();
         for (idx, run) in runs.iter_mut().enumerate() {
-            let room_seed = args
-                .sample_seed
-                .wrapping_add((idx as u32).wrapping_mul(0x9e37_79b9))
-                ^ (policy_version as u32).wrapping_mul(0x85eb_ca6b);
-            run.room.sampling = GpuTrainingSamplingConfig {
-                seed: room_seed,
-                counter: 0,
-                temperature: args.temperature,
-                demonstrator: None,
-            };
+            let seed = args.sample_seed.wrapping_add((idx as u32).wrapping_mul(0x9e37_79b9))
+                ^ (pv as u32).wrapping_mul(0x85eb_ca6b);
+            run.room.sampling =
+                GpuTrainingSamplingConfig { seed, counter: 0, temperature: args.temperature, demonstrator: None };
         }
-
-        session.unpin()?;
-        let run_result = (|| {
-            let backend = session.backend_mut()?;
-            for wave in runs.chunks_mut(slots) {
-                let handles = admit_wave(backend, wave, &prior, &current)?;
-                let wave_res = (|| {
-                    for _ in 0..args.max_decisions.min(args.max_world_ticks) {
-                        let mut active = Vec::new();
-                        let mut active_handles = Vec::new();
-                        for (run, &handle) in wave.iter_mut().zip(&handles) {
-                            if run.room.alive() {
-                                run.before_tick(true)?;
-                                active.push(run);
-                                active_handles.push(handle);
-                            }
-                        }
-                        if active.is_empty() {
-                            break;
-                        }
-                        let mut rooms: Vec<_> = active.iter_mut().map(|r| &mut r.room).collect();
-                        let evidence = tick_rooms_with_replay(
-                            backend,
-                            &mut rooms,
-                            &active_handles,
-                            revision,
-                            pressure,
-                            WorkbenchPlasticity::Frozen,
-                            false,
-                            true,
-                        )
-                        .map_err(room_error)?;
-                        for (run, row) in active.into_iter().zip(evidence) {
-                            run.after_tick(row)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                finish_wave(backend, &handles, wave_res)?;
-            }
-            Ok(())
-        })();
-        session.track_backend_failure(run_result)?;
-
-        let trainer_phenotype = &session.base.phenotype;
-        let upload =
-            GpuPhenotypeUpload::try_from(trainer_phenotype.as_ref()).map_err(Error::request)?;
-        let mut cached_rooms = Vec::with_capacity(runs.len());
-        let mut total_steps = 0usize;
+        s.unpin()?;
+        let cfg = WaveStepCfg {
+            revision: s.revision,
+            pressure: s.pressure(args.controlled_gpu_time_ns),
+            plasticity: WorkbenchPlasticity::Frozen,
+            emit: true,
+            capture_activations: false,
+            capture_replay: true,
+        };
+        s.run_unpinned_waves(&mut runs, &prior, &current, args.max_decisions.min(args.max_world_ticks), cfg)?;
+        let tp = &s.base.phenotype;
+        let upload = req(GpuPhenotypeUpload::try_from(tp.as_ref()))?;
+        let (mut cached, mut steps) = (Vec::with_capacity(runs.len()), 0usize);
         for run in &runs {
-            let cr = build_room_replay(
-                run,
-                &current,
-                trainer_phenotype,
-                trainer_phenotype_hash,
-                &upload,
-            )?;
-            total_steps += cr.actions.len();
-            cached_rooms.push(cr);
+            let cr = build_room_replay(run, &current, tp, hash, &upload)?;
+            steps += cr.actions.len();
+            cached.push(cr);
         }
-
-        let outcomes: Vec<_> = runs
-            .into_iter()
-            .map(|run| run.outcome(args.include_decision_traces, false))
-            .collect::<Result<_>>()?;
-        let after = session.backend_mut()?.workbench_submission_telemetry();
-        let passed_count = outcomes.iter().filter(|r| r.passed).count();
-
-        let ppo = session.ppo.as_mut().expect("checked");
+        let outcomes = collect_outcomes(runs, args.include_decision_traces, false)?;
+        let after = s.backend_mut()?.workbench_submission_telemetry();
+        let ppo = s.ppo.as_mut().expect("checked");
         while ppo.rollouts.len() >= MAX_CACHED_PPO_ROLLOUTS {
             if let Some(oldest) = ppo.rollouts.keys().next().cloned() {
                 ppo.rollouts.remove(&oldest);
@@ -705,82 +493,43 @@ impl HotWeightWorkbench {
         }
         ppo.rollouts.insert(
             args.rollout_id.clone(),
-            CachedPpoRollout {
-                policy_version,
-                temperature: args.temperature,
-                rooms: cached_rooms,
-            },
+            CachedPpoRollout { policy_version: pv, temperature: args.temperature, rooms: cached },
         );
-
         let captured_rooms = outcomes.len();
-        let evaluation = EvaluateResult {
-            cut_id: args.cut_id,
-            revision: DecimalU64(revision),
-            plasticity_mode: WorkbenchPlasticity::Frozen,
-            admitted_wave_slots: slots,
-            wave_count: captured_rooms.div_ceil(slots),
-            pinned_same_slot: false,
-            reused_source_slots_across_cuts: false,
-            all_passed: passed_count == captured_rooms,
-            passed_count,
-            total_rooms: captured_rooms,
-            rooms: outcomes,
-            measured_gpu_wall_ns: DecimalU64(after.gpu_wall_ns.saturating_sub(before.gpu_wall_ns)),
-            submission_telemetry: SubmissionTelemetry::since(after, before),
-            memory_accounting: session.memory_accounting(),
-        };
-
+        let evaluation = s.build_evaluate_result(
+            args.cut_id,
+            WorkbenchPlasticity::Frozen,
+            (false, false),
+            outcomes,
+            (before, after),
+        );
         Ok(PpoCollectResult {
             rollout_id: args.rollout_id,
-            policy_version: DecimalU64(policy_version),
+            policy_version: DecimalU64(pv),
             temperature: args.temperature,
             captured_rooms,
-            captured_steps: total_steps,
+            captured_steps: steps,
             evaluation,
         })
     }
 
     pub fn ppo_update(&mut self, args: PpoUpdateArgs) -> Result<PpoUpdateResult> {
-        let session = self.session_mut()?;
-        let current_policy = session.current.clone();
-        let ppo = session
-            .ppo
-            .as_mut()
-            .ok_or_else(|| Error::request("call ppo_init before ppo_update"))?;
+        let s = self.session_mut()?;
+        let cur_policy = Arc::clone(&s.current);
+        let ppo = s.ppo.as_mut().ok_or_else(|| Error::request("call ppo_init before ppo_update"))?;
+        let discarded;
         let rollout = if args.discard_rollout {
-            ppo.rollouts.remove(&args.rollout_id)
+            discarded = ppo.rollouts.remove(&args.rollout_id);
+            discarded.as_ref()
         } else {
-            ppo.rollouts
-                .get(&args.rollout_id)
-                .map(|r| CachedPpoRollout {
-                    policy_version: r.policy_version,
-                    temperature: r.temperature,
-                    rooms: r
-                        .rooms
-                        .iter()
-                        .map(|cr| CachedPpoRoom {
-                            room_id: cr.room_id.clone(),
-                            sequence: cr.sequence.clone(),
-                            vnext_context: cr.vnext_context.clone(),
-                            actions: cr.actions.clone(),
-                            live_logits: cr.live_logits.clone(),
-                            alive_at_end: cr.alive_at_end,
-                        })
-                        .collect(),
-                })
+            ppo.rollouts.get(&args.rollout_id)
         }
         .ok_or_else(|| Error::request("unknown PPO rollout_id"))?;
-
-        if rollout.policy_version != ppo.policy_version {
-            return Err(Error::request(
-                "stale PPO rollout policy_version does not match current trainer",
-            ));
-        }
-
-        ppo.trainer
-            .set_step_hyperparameters(args.learning_rate, args.weight_decay)
-            .map_err(Error::request)?;
-
+        ensure(
+            rollout.policy_version == ppo.policy_version,
+            "stale PPO rollout policy_version does not match current trainer",
+        )?;
+        req(ppo.trainer.set_step_hyperparameters(args.learning_rate, args.weight_decay))?;
         let mut value_opt = AdamWConfig::default();
         if let Some(vlr) = args.value_learning_rate {
             value_opt.learning_rate = vlr;
@@ -796,31 +545,18 @@ impl HotWeightWorkbench {
             temperature: rollout.temperature,
             value_optimizer: value_opt,
         };
-        ppo_cfg.validate().map_err(Error::request)?;
-
-        // Snapshot exact pre-update actor + value + policy state for instant rollback!
-        let pre_actor_ckpt = ppo.trainer.checkpoint().map_err(Error::request)?;
-        let pre_value_ckpt = ppo.value_state.checkpoint(ppo.trainer.session()).ok();
-
-        let dt_seconds = 1.0_f32 / (alife_world::WORLD_TICKS_PER_SECOND as f32).max(1.0);
-        let mut windows = Vec::new();
-        let mut all_transitions = Vec::new();
-        let mut room_spans = Vec::new();
-
-        let selected = rollout
+        req(ppo_cfg.validate())?;
+        let pre_actor = req(ppo.trainer.checkpoint())?;
+        let pre_value = ppo.value_state.checkpoint(ppo.trainer.session()).ok();
+        let dt = 1.0_f32 / (alife_world::WORLD_TICKS_PER_SECOND as f32).max(1.0);
+        let selected: Vec<_> = rollout
             .rooms
             .iter()
             .enumerate()
-            .filter_map(|(index, room)| {
-                args.rewards_by_room
-                    .get(&room.room_id)
-                    .map(|rewards| (index, room, rewards))
-            })
-            .collect::<Vec<_>>();
+            .filter_map(|(i, r)| args.rewards_by_room.get(&r.room_id).map(|rew| (i, r, rew)))
+            .collect();
         let Some((_, first, _)) = selected.first() else {
-            return Err(Error::request(
-                "rewards_by_room matched zero collected rooms",
-            ));
+            return Err(Error::request("rewards_by_room matched zero collected rooms"));
         };
         for (_, room, rewards) in &selected {
             if rewards.len() != room.actions.len() || rewards.is_empty() {
@@ -835,249 +571,147 @@ impl HotWeightWorkbench {
                 return Err(Error::request("non-finite PPO reward").room(&room.room_id));
             }
         }
-
-        // The rollout shares the policy's vNext topology. Each room supplies
-        // its own opening KV state to both value prediction and PPO.
-        let mut context = first.vnext_context.clone();
-        context.initial_kv_scratchpad.clear();
-        ppo.trainer
-            .set_vnext_context(Some(context))
-            .map_err(Error::request)?;
-        let sequences = selected
-            .iter()
-            .map(|(_, room, _)| &room.sequence)
-            .collect::<Vec<_>>();
-        let initial_kvs = selected
-            .iter()
-            .map(|(_, room, _)| room.vnext_context.initial_kv_scratchpad.as_slice())
-            .collect::<Vec<_>>();
+        // Rollout shares the policy's vNext topology; each room supplies its own opening KV state.
+        let mut ctx = first.vnext_context.clone();
+        ctx.initial_kv_scratchpad.clear();
+        req(ppo.trainer.set_vnext_context(Some(ctx)))?;
+        let seqs: Vec<_> = selected.iter().map(|(_, r, _)| &r.sequence).collect();
+        let kvs: Vec<_> = selected.iter().map(|(_, r, _)| r.vnext_context.initial_kv_scratchpad.as_slice()).collect();
         let eff_batch = args.effective_batch_size.max(1).min(selected.len());
-        let replay_width = ppo
-            .trainer
-            .replay_batch_size(&sequences, eff_batch)
-            .map_err(Error::request)?;
-        let mut frozen_values = Vec::new();
-        for (sequences, kvs) in sequences
-            .chunks(replay_width)
-            .zip(initial_kvs.chunks(replay_width))
-        {
-            let values = ppo
+        let replay_w = req(ppo.trainer.replay_batch_size(&seqs, eff_batch))?;
+        let mut frozen_vals = Vec::new();
+        for (sq, kv) in seqs.chunks(replay_w).zip(kvs.chunks(replay_w)) {
+            let vals = ppo
                 .value_state
-                .predict_values_batch(&mut ppo.trainer, sequences, kvs)
+                .predict_values_batch(&mut ppo.trainer, sq, kv)
                 .map_err(|e| Error::request(format!("GPU value prediction failed: {e}")))?;
-            frozen_values.extend(values);
+            frozen_vals.extend(vals);
         }
-        let mut remaining_values = frozen_values.as_slice();
-        for (traj_idx, room, rewards) in selected {
-            let (values, remaining) = remaining_values
+        let (mut transitions, mut spans) = (Vec::new(), Vec::new());
+        let mut rem = frozen_vals.as_slice();
+        for (ti, room, rewards) in selected {
+            let (vals, rest) = rem
                 .split_at_checked(room.actions.len())
                 .ok_or_else(|| Error::request("value prediction length mismatch"))?;
-            remaining_values = remaining;
-            let start = all_transitions.len();
-            let last_i = room.actions.len() - 1;
-            for (step_idx, ((action, &reward), &val)) in
-                room.actions.iter().zip(rewards).zip(values).enumerate()
-            {
-                let is_last = step_idx == last_i;
-                let (boundary, next_value) = if !is_last {
-                    (PpoBoundary::Continuing, values[step_idx + 1])
+            rem = rest;
+            let (start, last) = (transitions.len(), room.actions.len() - 1);
+            for (si, ((act, &reward), &val)) in room.actions.iter().zip(rewards).zip(vals).enumerate() {
+                let (boundary, next_value) = if si != last {
+                    (PpoBoundary::Continuing, vals[si + 1])
                 } else if !room.alive_at_end {
                     (PpoBoundary::Terminated, 0.0)
                 } else {
                     (PpoBoundary::Truncated, val)
                 };
-                all_transitions.push(PpoTransition {
+                transitions.push(PpoTransition {
                     policy_version: rollout.policy_version,
-                    trajectory_id: traj_idx as u64,
-                    step: step_idx as u64,
-                    action: action.clone(),
+                    trajectory_id: ti as u64,
+                    step: si as u64,
+                    action: act.clone(),
                     reward,
                     old_value: val,
                     next_value,
-                    elapsed_seconds: dt_seconds,
+                    elapsed_seconds: dt,
                     boundary,
                 });
             }
-            let end = all_transitions.len();
-            room_spans.push((traj_idx, start..end));
+            spans.push((ti, start..transitions.len()));
         }
-
-        if !remaining_values.is_empty() {
-            return Err(Error::request("value prediction length mismatch"));
-        }
-
-        let mut full_batch =
-            PpoBatch::from_rollout(rollout.policy_version, all_transitions, ppo_cfg)
-                .map_err(Error::request)?;
+        ensure(rem.is_empty(), "value prediction length mismatch")?;
+        let mut batch = req(PpoBatch::from_rollout(rollout.policy_version, transitions, ppo_cfg))?;
         if args.center_advantages {
-            full_batch
-                .center_actor_advantages()
-                .map_err(Error::request)?;
+            req(batch.center_actor_advantages())?;
         }
-        let mean_return = full_batch.returns().iter().copied().sum::<f32>()
-            / (full_batch.returns().len().max(1) as f32);
-
-        for (traj_idx, span) in room_spans {
-            let room = &rollout.rooms[traj_idx];
-            windows.push(PpoTrainingWindow {
-                sequence: room.sequence.clone(),
-                batch: full_batch.window(span).map_err(Error::request)?,
-                auxiliary: None,
-                speech_targets: vec![None; room.sequence.ticks.len()],
-            });
-        }
-
-        // Capture value checkpoint AFTER value_state is prepared if it wasn't initialized yet
-        let pre_value_ckpt = match pre_value_ckpt {
+        let mean_return = batch.returns().iter().copied().sum::<f32>() / (batch.returns().len().max(1) as f32);
+        let windows: Vec<_> = spans
+            .into_iter()
+            .map(|(ti, span)| {
+                let room = &rollout.rooms[ti];
+                Ok(PpoTrainingWindow {
+                    sequence: room.sequence.clone(),
+                    batch: req(batch.window(span))?,
+                    auxiliary: None,
+                    speech_targets: vec![None; room.sequence.ticks.len()],
+                })
+            })
+            .collect::<Result<_>>()?;
+        let pre_value = match pre_value {
             Some(c) => c,
-            None => ppo
-                .value_state
-                .checkpoint(ppo.trainer.session())
-                .map_err(Error::request)?,
+            None => req(ppo.value_state.checkpoint(ppo.trainer.session()))?,
         };
-
-        let receipt = match train_recurrent_ppo_batched(
+        let receipt = train_recurrent_ppo_batched(
             &mut ppo.trainer,
             &mut ppo.value_state,
             &windows,
             eff_batch,
-            &initial_kvs,
-            replay_width,
+            &kvs,
+            replay_w,
             ppo_cfg,
             rollout.policy_version,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                let mut diag = format!("WGSL vNext PPO cohort failed: {e}");
-                for room in &rollout.rooms {
-                    let _ = ppo
-                        .trainer
-                        .set_vnext_context(Some(room.vnext_context.clone()));
-                    if let Ok(eval) = ppo.trainer.evaluate_replay(&room.sequence) {
-                        let mut worst_t = 0usize;
-                        let mut worst_d = 0.0_f32;
-                        for (t, (rep, live)) in eval
-                            .candidate_logits
-                            .iter()
-                            .zip(&room.live_logits)
-                            .enumerate()
-                        {
-                            for (&a, &b) in rep.iter().zip(live) {
-                                let d = (a - b).abs();
-                                if d > worst_d {
-                                    worst_d = d;
-                                    worst_t = t;
-                                }
-                            }
-                        }
-                        diag.push_str(&format!(
-                            " | room={} worst_logit_d={worst_d:.5}@t{worst_t}",
-                            room.room_id,
-                        ));
-                    }
-                }
-                return Err(Error::request(diag));
-            }
-        };
-
-        let post_ckpt = ppo.trainer.checkpoint().map_err(Error::request)?;
-        let mut edits = Vec::new();
-        let mut max_abs_delta = 0.0_f32;
-        for (syn_idx, (&base_w, &new_w)) in
-            ppo.base_weights.iter().zip(&post_ckpt.weights).enumerate()
-        {
-            if base_w.to_bits() != new_w.to_bits() {
-                let d = (new_w - base_w).abs();
-                if d > max_abs_delta {
-                    max_abs_delta = d;
-                }
-                edits.push(SynapseWeightEdit {
-                    index: syn_idx as u32,
-                    old_bits: base_w.to_bits(),
-                    new_bits: new_w.to_bits(),
-                });
+        )
+        .map_err(|e| logit_parity_diagnostic(&mut ppo.trainer, &rollout.rooms, e))?;
+        let post = req(ppo.trainer.checkpoint())?;
+        let (mut edits, mut max_delta) = (Vec::new(), 0.0_f32);
+        for (i, (&bw, &nw)) in ppo.base_weights.iter().zip(&post.weights).enumerate() {
+            if bw.to_bits() != nw.to_bits() {
+                max_delta = max_delta.max((nw - bw).abs());
+                edits.push(SynapseWeightEdit { index: i as u32, old_bits: bw.to_bits(), new_bits: nw.to_bits() });
             }
         }
         let changed_weights = edits.len();
-
         ppo.rollback = Some(PpoRollbackSnapshot {
-            actor: pre_actor_ckpt,
-            value: pre_value_ckpt,
-            policy: current_policy.clone(),
+            actor: pre_actor,
+            value: pre_value,
+            policy: Arc::clone(&cur_policy),
             policy_version: ppo.policy_version,
         });
         ppo.policy_version = ppo.policy_version.saturating_add(1);
-        let new_policy_version = ppo.policy_version;
-
-        // Commit updated genetic weights directly into Session.current (preserving all vNext branches/edges!)
-        let stage = session
-            .base
-            .inputs
-            .n2048_candidate_asset()
-            .expect("marked asset")
-            .manifest()
-            .training_stage();
-        let asset = FoundationWeightAsset::from_trained_weights(
-            &session.base.phenotype,
-            post_ckpt.weights,
-            stage,
-        )
-        .map_err(Error::request)?;
-        let transition = N2048LivePolicyTransition::calibrate_existing_policy(
-            &session.base.inputs,
-            session.source.handoff.policy_version,
-            asset,
-        )
-        .map_err(Error::request)?;
-        let next_policy = Arc::new(Policy {
-            inputs: Arc::new(transition.next_inputs().clone()),
-            phenotype: Arc::new(transition.next_phenotype().clone()),
-            branches: current_policy.branches.clone(),
-            vnext_config: current_policy.vnext_config,
-            vnext_sparse_edges: current_policy.vnext_sparse_edges.clone(),
+        let new_pv = ppo.policy_version;
+        let (inputs, phenotype) = s.compile_calibrated_policy(post.weights, false)?;
+        let pr = s.commit_policy(Arc::new(Policy {
+            inputs,
+            phenotype,
+            branches: cur_policy.branches.clone(),
+            vnext_config: cur_policy.vnext_config,
+            vnext_sparse_edges: cur_policy.vnext_sparse_edges.clone(),
             edits,
             scope: WeightEditScope::RecurrentAndDecoder,
-            guardrails: current_policy.guardrails,
-        });
-        let patch_res = session.commit_policy(next_policy)?;
-
+            guardrails: cur_policy.guardrails,
+        }))?;
         Ok(PpoUpdateResult {
-            batch_b: replay_width,
-            revision: patch_res.revision,
-            policy_version: DecimalU64(new_policy_version),
+            batch_b: replay_w,
+            revision: pr.revision,
+            policy_version: DecimalU64(new_pv),
             completed_epochs: receipt.completed_epochs,
             stopped_for_kl: receipt.stopped_for_kl,
             mean_kl_before_updates: receipt.mean_kl_before_updates,
             actor_optimizer_step: receipt.actor_optimizer_step,
             value_optimizer_step: receipt.value_optimizer_step,
             changed_weights,
-            max_abs_delta_from_base: max_abs_delta,
+            max_abs_delta_from_base: max_delta,
             mean_return,
         })
     }
 
     pub fn ppo_rollback(&mut self) -> Result<PpoRollbackResult> {
-        let session = self.session_mut()?;
-        let snap = session
+        let s = self.session_mut()?;
+        let snap = s
             .ppo
             .as_mut()
             .ok_or_else(|| Error::request("call ppo_init before ppo_rollback"))?
             .rollback
             .take()
             .ok_or_else(|| Error::request("no PPO update available to roll back"))?;
-        let ppo = session.ppo.as_mut().expect("checked");
-        ppo.trainer
-            .restore_checkpoint(&snap.actor)
-            .map_err(Error::request)?;
+        let ppo = s.ppo.as_mut().expect("checked");
+        req(ppo.trainer.restore_checkpoint(&snap.actor))?;
         let value_step = snap.value.optimizer_step;
-        ppo.value_state = PpoTrainingState::from_checkpoint(snap.value).map_err(Error::request)?;
+        ppo.value_state = req(PpoTrainingState::from_checkpoint(snap.value))?;
         ppo.policy_version = snap.policy_version;
         let actor_step = ppo.trainer.optimizer_step();
-        let restored_pv = snap.policy_version;
-        let patch_res = session.commit_policy(snap.policy)?;
+        let pr = s.commit_policy(snap.policy)?;
         Ok(PpoRollbackResult {
-            revision: patch_res.revision,
-            policy_version: DecimalU64(restored_pv),
+            revision: pr.revision,
+            policy_version: DecimalU64(snap.policy_version),
             actor_optimizer_step: actor_step,
             value_optimizer_step: value_step,
         })

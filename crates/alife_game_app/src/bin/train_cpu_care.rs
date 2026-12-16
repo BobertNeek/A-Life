@@ -1,8 +1,30 @@
 //! Explicit CPU continuation using the existing held/reachable/feeding/blocked-route lessons.
-use alife_game_app::{run_cpu_care_with_replay_execution, CpuCareRequest, FoundationTeacherLesson};
+
+use alife_game_app as app;
 use alife_training::cpu::CpuReplayExecution;
-use std::{collections::BTreeMap, path::PathBuf};
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+type Res = Result<(), Box<dyn std::error::Error>>;
+
+const VALUE_FLAGS: &str = "--previous --output --seed-history --seed --lesson --decisions --temperature --replay-execution --layout-json --food-offset-x --food-offset-z --food-need-condition";
+
+fn print_json(v: &impl serde::Serialize) -> Res {
+    println!("{}", serde_json::to_string(v)?);
+    Ok(())
+}
+
+fn set_flag(slot: &mut bool, err: &'static str) -> Res {
+    if *slot {
+        return Err(err.into());
+    }
+    *slot = true;
+    Ok(())
+}
+
+fn main() -> Res {
     // Cooperative predecessors validate full round proofs. Use the same bounded
     // offline stack as the round CLI on Windows' smaller executable main stack.
     #[cfg(windows)]
@@ -10,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::Builder::new()
             .name("cpu-care".into())
             .stack_size(32 * 1024 * 1024)
-            .spawn(|| run().map_err(|error| error.to_string()))?
+            .spawn(|| run().map_err(|e| e.to_string()))?
             .join()
             .map_err(|_| "CPU care worker panicked; retained output requires inspection")??;
         Ok(())
@@ -18,43 +40,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(windows))]
     run()
 }
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let special: Vec<_> = std::env::args().skip(1).collect();
-    if special
-        .first()
-        .is_some_and(|arg| arg == "--initialize-founder")
-    {
-        if special.len() != 5 || special[1] != "--output" || special[3] != "--seed" {
+
+fn run() -> Res {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if strs.first() == Some(&"--initialize-founder") {
+        let ["--initialize-founder", "--output", out, "--seed", seed] = strs.as_slice() else {
             return Err("construction only: --initialize-founder --output NEW_SOURCE --seed SEED; training arguments are forbidden".into());
-        }
-        let result = alife_game_app::initialize_cpu_care_founder(
-            std::path::Path::new(&special[2]),
-            special[4].parse()?,
-        )?;
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
-    }
-    if special.len() == 2 {
-        let result = match special[0].as_str() {
-            "--validate-output" => Some(alife_game_app::validate_cpu_care_output(
-                std::path::Path::new(&special[1]),
-            )?),
-            "--reconcile-pending" => Some(alife_game_app::reconcile_cpu_care_attempt(
-                std::path::Path::new(&special[1]),
-            )?),
-            _ => None,
         };
-        if let Some(result) = result {
-            println!("{}", serde_json::to_string(&result)?);
-            return Ok(());
-        }
+        let r = app::initialize_cpu_care_founder(Path::new(out), seed.parse()?)?;
+        return print_json(&r);
     }
-    let mut arguments = std::env::args().skip(1);
-    let mut values = BTreeMap::new();
-    let mut fixture = false;
-    let mut known_exclusions = false;
-    let mut record_diagnostic_replay = false;
-    while let Some(key) = arguments.next() {
+    match strs.as_slice() {
+        ["--validate-output", p] => return print_json(&app::validate_cpu_care_output(Path::new(p))?),
+        ["--reconcile-pending", p] => return print_json(&app::reconcile_cpu_care_attempt(Path::new(p))?),
+        _ => {}
+    }
+    let (mut iter, mut values) = (args.into_iter(), BTreeMap::new());
+    let (mut fixture, mut known_exclusions, mut record_diagnostic_replay) = (false, false, false);
+    while let Some(key) = iter.next() {
         match key.as_str() {
             "--help" | "-h" => {
                 println!("Construction only: train_cpu_care --initialize-founder --output NEW_SOURCE --seed SEED. Creates an explicitly untrained disposable founder with zero world steps and zero optimizer updates; it runs no care lesson or evaluation.");
@@ -63,37 +67,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("\n--replay-execution reference|cadence-csr selects offline CPU training replay only. Reference is default; collection remains Reference. This does not accelerate GPU PPO.");
                 return Ok(());
             }
-            "--fixture" => {
-                if fixture {
-                    return Err("duplicate --fixture".into());
-                }
-                fixture = true;
-            }
+            "--fixture" => set_flag(&mut fixture, "duplicate --fixture")?,
             "--record-diagnostic-replay" => {
-                if record_diagnostic_replay {
-                    return Err("duplicate diagnostic recording flag".into());
-                }
-                record_diagnostic_replay = true;
+                set_flag(&mut record_diagnostic_replay, "duplicate diagnostic recording flag")?
             }
-            "--known-exclusions" => {
-                if known_exclusions {
-                    return Err("duplicate admission flag".into());
-                }
-                known_exclusions = true;
-            }
-            "--previous"
-            | "--output"
-            | "--seed-history"
-            | "--seed"
-            | "--lesson"
-            | "--decisions"
-            | "--temperature"
-            | "--replay-execution"
-            | "--layout-json"
-            | "--food-offset-x"
-            | "--food-offset-z"
-            | "--food-need-condition" => {
-                let value = arguments.next().ok_or("missing argument value")?;
+            "--known-exclusions" => set_flag(&mut known_exclusions, "duplicate admission flag")?,
+            k if VALUE_FLAGS.split(' ').any(|f| f == k) => {
+                let value = iter.next().ok_or("missing argument value")?;
                 if values.insert(key, value).is_some() {
                     return Err("duplicate argument".into());
                 }
@@ -101,58 +81,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown CPU care argument {key}").into()),
         }
     }
-    let execution = match values.remove("--replay-execution").as_deref() {
+    let mut val = |k: &str| values.remove(k);
+    let execution = match val("--replay-execution").as_deref() {
         None | Some("reference") => CpuReplayExecution::Reference,
         Some("cadence-csr") => CpuReplayExecution::CadenceCsr,
         _ => return Err("--replay-execution must be reference or cadence-csr".into()),
     };
-    let lesson = match values.remove("--lesson").as_deref() {
-        Some("eat_held_food") => FoundationTeacherLesson::EatHeldFood,
-        Some("eat_reachable_food") => FoundationTeacherLesson::EatReachableFood,
-        Some("feeding") => FoundationTeacherLesson::Feeding,
-        Some("obstacle_navigation") => FoundationTeacherLesson::ObstacleNavigation,
-        Some("relocated_food") => FoundationTeacherLesson::RelocatedFood,
+    let lesson = match val("--lesson").as_deref() {
+        Some("eat_held_food") => app::FoundationTeacherLesson::EatHeldFood,
+        Some("eat_reachable_food") => app::FoundationTeacherLesson::EatReachableFood,
+        Some("feeding") => app::FoundationTeacherLesson::Feeding,
+        Some("obstacle_navigation") => app::FoundationTeacherLesson::ObstacleNavigation,
+        Some("relocated_food") => app::FoundationTeacherLesson::RelocatedFood,
         _ => return Err("an explicit supported care lesson is required".into()),
     };
-    let food_offset = match (
-        values.remove("--food-offset-x"),
-        values.remove("--food-offset-z"),
-    ) {
+    let food_offset = match (val("--food-offset-x"), val("--food-offset-z")) {
         (None, None) => None,
         (Some(x), Some(z)) => Some([x.parse()?, z.parse()?]),
         _ => return Err("--food-offset-x and --food-offset-z must be supplied together".into()),
     };
-    let request = CpuCareRequest {
+    let request = app::CpuCareRequest {
         food_offset,
-        layout: values
-            .remove("--layout-json")
-            .map(|value| serde_json::from_str(&value))
-            .transpose()?,
-        previous: values.remove("--previous").map(PathBuf::from),
-        output: values.remove("--output").ok_or("--output required")?.into(),
-        seed: values.remove("--seed").ok_or("--seed required")?.parse()?,
-        decisions: values
-            .remove("--decisions")
-            .ok_or("--decisions required")?
-            .parse()?,
-        temperature: values
-            .remove("--temperature")
-            .unwrap_or_else(|| "1".into())
-            .parse()?,
-        seed_history: values.remove("--seed-history").map(PathBuf::from),
+        layout: val("--layout-json").map(|v| serde_json::from_str(&v)).transpose()?,
+        previous: val("--previous").map(PathBuf::from),
+        output: val("--output").ok_or("--output required")?.into(),
+        seed: val("--seed").ok_or("--seed required")?.parse()?,
+        decisions: val("--decisions").ok_or("--decisions required")?.parse()?,
+        temperature: val("--temperature").as_deref().unwrap_or("1").parse()?,
+        seed_history: val("--seed-history").map(PathBuf::from),
         lesson,
-        food_need_condition: values
-            .remove("--food-need-condition")
-            .as_deref()
-            .unwrap_or("newborn_v1")
-            .parse()?,
+        food_need_condition: val("--food-need-condition").as_deref().unwrap_or("newborn_v1").parse()?,
         fixture,
         known_exclusions,
         record_diagnostic_replay,
     };
-    println!(
-        "{}",
-        serde_json::to_string(&run_cpu_care_with_replay_execution(request, execution)?)?
-    );
-    Ok(())
+    print_json(&app::run_cpu_care_with_replay_execution(request, execution)?)
 }

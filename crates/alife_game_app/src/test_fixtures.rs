@@ -3,13 +3,9 @@
 
 use std::path::Path;
 
-use alife_core::{
-    BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f,
-};
+use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f};
 use alife_world::{
-    persistence::{
-        AssetManifest, CreatureSaveState, PortableAssetDigest, PortableSaveFile, RuntimeConfig,
-    },
+    persistence::{AssetManifest, CreatureSaveState, PortableAssetDigest, PortableSaveFile, RuntimeConfig},
     HeadlessScenarioBuilder, WorldObjectKind, WorldOrganismRecord,
 };
 
@@ -35,26 +31,12 @@ pub(crate) fn current_scene_save(root: &Path, population: usize) -> PortableSave
         builder = match object["kind"].as_str().unwrap() {
             "Agent" if existing < population => {
                 existing += 1;
-                builder.agent(
-                    label,
-                    OrganismId(object["organism_id"].as_u64().unwrap()),
-                    position,
-                )
+                builder.agent(label, OrganismId(object["organism_id"].as_u64().unwrap()), position)
             }
             "Agent" => continue,
-            "Food" => builder.food(
-                label,
-                position,
-                object["nutrition"].as_f64().unwrap() as f32,
-            ),
-            "Hazard" => builder.hazard(
-                label,
-                position,
-                object["hazard_pain"].as_f64().unwrap() as f32,
-            ),
-            "Obstacle" => {
-                builder.obstacle(label, position, object["radius"].as_f64().unwrap() as f32)
-            }
+            "Food" => builder.food(label, position, object["nutrition"].as_f64().unwrap() as f32),
+            "Hazard" => builder.hazard(label, position, object["hazard_pain"].as_f64().unwrap() as f32),
+            "Obstacle" => builder.obstacle(label, position, object["radius"].as_f64().unwrap() as f32),
             kind => panic!("unsupported test scene object kind {kind}"),
         };
     }
@@ -78,12 +60,8 @@ pub(crate) fn current_scene_save(root: &Path, population: usize) -> PortableSave
         )
         .unwrap();
         let phenotype = genome.express().unwrap();
-        let record =
-            WorldOrganismRecord::newborn(organism_id, object.id, genome, phenotype, Tick::ZERO)
-                .unwrap();
-        let template = templates
-            .iter()
-            .find(|creature| creature.organism_id == organism_id);
+        let record = WorldOrganismRecord::newborn(organism_id, object.id, genome, phenotype, Tick::ZERO).unwrap();
+        let template = templates.iter().find(|creature| creature.organism_id == organism_id);
         let mut creature = template.unwrap_or(&templates[0]).clone();
         creature.organism_id = organism_id;
         creature.genome_id = record.genome().id;
@@ -98,14 +76,8 @@ pub(crate) fn current_scene_save(root: &Path, population: usize) -> PortableSave
         world.register_organism_record(record).unwrap();
         creatures.push(creature);
     }
-    let save = PortableSaveFile::from_headless_world(
-        "current-app-test-scene",
-        &world,
-        config,
-        assets,
-        creatures,
-    )
-    .unwrap();
+    let save =
+        PortableSaveFile::from_headless_world("current-app-test-scene", &world, config, assets, creatures).unwrap();
     save.validate_with_asset_root(root).unwrap();
     save
 }

@@ -1,8 +1,6 @@
 //! Production runtime-profile, adapter-budget, and GPU admission receipts.
 
-use alife_core::{
-    BrainCapacityClass, BrainExecutionBudget, CanonicalDigestBuilder, ScaffoldContractError,
-};
+use alife_core::{BrainCapacityClass, BrainExecutionBudget, CanonicalDigestBuilder, ScaffoldContractError};
 use serde::{Deserialize, Serialize};
 
 const ADMISSION_SCHEMA_VERSION: u16 = 1;
@@ -178,10 +176,8 @@ impl GpuRuntimeBudget {
             max_bindings_per_bind_group: limits.max_bindings_per_bind_group,
             max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
             max_uniform_buffers_per_shader_stage: limits.max_uniform_buffers_per_shader_stage,
-            max_dynamic_storage_buffers_per_pipeline_layout: limits
-                .max_dynamic_storage_buffers_per_pipeline_layout,
-            max_dynamic_uniform_buffers_per_pipeline_layout: limits
-                .max_dynamic_uniform_buffers_per_pipeline_layout,
+            max_dynamic_storage_buffers_per_pipeline_layout: limits.max_dynamic_storage_buffers_per_pipeline_layout,
+            max_dynamic_uniform_buffers_per_pipeline_layout: limits.max_dynamic_uniform_buffers_per_pipeline_layout,
             max_compute_workgroup_storage_size: limits.max_compute_workgroup_storage_size,
             max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
             max_compute_workgroup_size_y: limits.max_compute_workgroup_size_y,
@@ -226,23 +222,18 @@ impl GpuRuntimeBudget {
             max_storage_buffer_binding_size: execution.required_max_storage_buffer_binding_size(),
             max_bind_groups: execution.required_max_bind_groups(),
             max_bindings_per_bind_group: execution.required_max_bindings_per_bind_group(),
-            max_storage_buffers_per_shader_stage: execution
-                .required_max_storage_buffers_per_shader_stage(),
-            max_uniform_buffers_per_shader_stage: execution
-                .required_max_uniform_buffers_per_shader_stage(),
+            max_storage_buffers_per_shader_stage: execution.required_max_storage_buffers_per_shader_stage(),
+            max_uniform_buffers_per_shader_stage: execution.required_max_uniform_buffers_per_shader_stage(),
             max_dynamic_storage_buffers_per_pipeline_layout: execution
                 .required_max_dynamic_storage_buffers_per_pipeline_layout(),
             max_dynamic_uniform_buffers_per_pipeline_layout: execution
                 .required_max_dynamic_uniform_buffers_per_pipeline_layout(),
-            max_compute_workgroup_storage_size: execution
-                .required_max_compute_workgroup_storage_size(),
+            max_compute_workgroup_storage_size: execution.required_max_compute_workgroup_storage_size(),
             max_compute_workgroup_size_x: execution.required_max_compute_workgroup_size_x(),
             max_compute_workgroup_size_y: execution.required_max_compute_workgroup_size_y(),
             max_compute_workgroup_size_z: execution.required_max_compute_workgroup_size_z(),
-            max_compute_invocations_per_workgroup: execution
-                .required_max_compute_invocations_per_workgroup(),
-            max_compute_workgroups_per_dimension: execution
-                .required_max_compute_workgroups_per_dimension(),
+            max_compute_invocations_per_workgroup: execution.required_max_compute_invocations_per_workgroup(),
+            max_compute_workgroups_per_dimension: execution.required_max_compute_workgroups_per_dimension(),
             required_feature_mask_words: execution.required_feature_mask_words(),
             required_feature_mask: execution.required_feature_mask(),
             available_feature_mask: execution.required_feature_mask(),
@@ -253,10 +244,7 @@ impl GpuRuntimeBudget {
         Ok(budget)
     }
 
-    pub fn validate_for(
-        &self,
-        execution: &BrainExecutionBudget,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for(&self, execution: &BrainExecutionBudget) -> Result<(), ScaffoldContractError> {
         if self.schema_version != ADMISSION_SCHEMA_VERSION
             || self.profile_id == 0
             || self.gpu_layout_version != execution.gpu_layout_version()
@@ -270,30 +258,23 @@ impl GpuRuntimeBudget {
             || self.required_feature_mask_words != 1
             || self.required_feature_mask_words != execution.required_feature_mask_words()
             || self.required_feature_mask != execution.required_feature_mask()
-            || self.available_feature_mask & self.required_feature_mask
-                != self.required_feature_mask
+            || self.available_feature_mask & self.required_feature_mask != self.required_feature_mask
             || self.max_buffer_size < execution.required_max_buffer_size()
-            || self.max_storage_buffer_binding_size
-                < execution.required_max_storage_buffer_binding_size()
+            || self.max_storage_buffer_binding_size < execution.required_max_storage_buffer_binding_size()
             || self.max_bind_groups < execution.required_max_bind_groups()
             || self.max_bindings_per_bind_group < execution.required_max_bindings_per_bind_group()
-            || self.max_storage_buffers_per_shader_stage
-                < execution.required_max_storage_buffers_per_shader_stage()
-            || self.max_uniform_buffers_per_shader_stage
-                < execution.required_max_uniform_buffers_per_shader_stage()
+            || self.max_storage_buffers_per_shader_stage < execution.required_max_storage_buffers_per_shader_stage()
+            || self.max_uniform_buffers_per_shader_stage < execution.required_max_uniform_buffers_per_shader_stage()
             || self.max_dynamic_storage_buffers_per_pipeline_layout
                 < execution.required_max_dynamic_storage_buffers_per_pipeline_layout()
             || self.max_dynamic_uniform_buffers_per_pipeline_layout
                 < execution.required_max_dynamic_uniform_buffers_per_pipeline_layout()
-            || self.max_compute_workgroup_storage_size
-                < execution.required_max_compute_workgroup_storage_size()
+            || self.max_compute_workgroup_storage_size < execution.required_max_compute_workgroup_storage_size()
             || self.max_compute_workgroup_size_x < execution.required_max_compute_workgroup_size_x()
             || self.max_compute_workgroup_size_y < execution.required_max_compute_workgroup_size_y()
             || self.max_compute_workgroup_size_z < execution.required_max_compute_workgroup_size_z()
-            || self.max_compute_invocations_per_workgroup
-                < execution.required_max_compute_invocations_per_workgroup()
-            || self.max_compute_workgroups_per_dimension
-                < execution.required_max_compute_workgroups_per_dimension()
+            || self.max_compute_invocations_per_workgroup < execution.required_max_compute_invocations_per_workgroup()
+            || self.max_compute_workgroups_per_dimension < execution.required_max_compute_workgroups_per_dimension()
             || self.storage_alignment_bytes > execution.storage_offset_alignment_bytes()
             || self.uniform_alignment_bytes > execution.uniform_offset_alignment_bytes()
             || self.copy_buffer_alignment_bytes != execution.copy_buffer_alignment_bytes()
@@ -625,9 +606,10 @@ impl GpuAdmissionReceipt {
             || self.peak_logical_committed_bytes < self.logical_committed_bytes
             || self.peak_physical_allocated_bytes < self.physical_allocated_bytes
             || (self.allocation_generation == 0) != self.last_event.is_none()
-            || self.last_event.as_ref().is_some_and(|event| {
-                event.validate_contract().is_err() || !event.reconciles_after(self)
-            })
+            || self
+                .last_event
+                .as_ref()
+                .is_some_and(|event| event.validate_contract().is_err() || !event.reconciles_after(self))
         {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }

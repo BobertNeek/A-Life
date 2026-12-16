@@ -100,9 +100,7 @@ pub fn default_production_asset_manifest_path() -> PathBuf {
     ca12_workspace_root().join(FVR07_PRODUCTION_ASSET_MANIFEST_RELATIVE_PATH)
 }
 
-pub fn production_asset_manifest_path_for_environment_manifest(
-    environment_manifest_path: impl AsRef<Path>,
-) -> PathBuf {
+pub fn production_asset_manifest_path_for_environment_manifest(environment_manifest_path: impl AsRef<Path>) -> PathBuf {
     let candidate = environment_manifest_path
         .as_ref()
         .parent()
@@ -114,19 +112,14 @@ pub fn production_asset_manifest_path_for_environment_manifest(
 }
 
 fn production_asset_validation_root(manifest_path: &Path) -> PathBuf {
-    manifest_path
-        .ancestors()
-        .nth(5)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(ca12_workspace_root)
+    manifest_path.ancestors().nth(5).map(Path::to_path_buf).unwrap_or_else(ca12_workspace_root)
 }
 
 pub fn validate_production_assets(
     manifest_path: impl AsRef<Path>,
 ) -> Result<ProductionAssetValidationSummary, GameAppShellError> {
     let manifest_path = manifest_path.as_ref();
-    let manifest: ProductionVoxelAssetManifest =
-        serde_json::from_str(&std::fs::read_to_string(manifest_path)?)?;
+    let manifest: ProductionVoxelAssetManifest = serde_json::from_str(&std::fs::read_to_string(manifest_path)?)?;
     let root = production_asset_validation_root(manifest_path);
     let summary = validate_production_assets_inner(&root, manifest_path, &manifest)?;
     summary.validate()?;
@@ -176,9 +169,7 @@ pub(crate) fn validate_production_assets_inner(
     })
 }
 
-fn validate_manifest_header(
-    manifest: &ProductionVoxelAssetManifest,
-) -> Result<(), GameAppShellError> {
+fn validate_manifest_header(manifest: &ProductionVoxelAssetManifest) -> Result<(), GameAppShellError> {
     if manifest.schema != FVR07_PRODUCTION_ASSET_MANIFEST_SCHEMA
         || manifest.schema_version != FVR07_PRODUCTION_ASSET_MANIFEST_SCHEMA_VERSION
         || manifest.pack_id != FVR07_PRODUCTION_ASSET_PACK_ID
@@ -232,34 +223,21 @@ fn validate_production_asset_entry(
         return Err(invalid_asset("production asset metadata is incomplete"));
     }
     if entry.generated {
-        let generator = entry
-            .generator
-            .as_ref()
-            .ok_or_else(|| invalid_asset("generated asset is missing generator metadata"))?;
+        let generator =
+            entry.generator.as_ref().ok_or_else(|| invalid_asset("generated asset is missing generator metadata"))?;
         validate_generated_asset_source(generator)?;
     } else if entry.generator.is_some() {
-        return Err(invalid_asset(
-            "external asset cannot carry generator metadata",
-        ));
+        return Err(invalid_asset("external asset cannot carry generator metadata"));
     }
     if !license_allowed(&entry.license) {
-        return Err(invalid_asset(
-            "production asset has unknown or rejected license",
-        ));
+        return Err(invalid_asset("production asset has unknown or rejected license"));
     }
     Ok(())
 }
 
-fn validate_generated_asset_source(
-    generator: &GeneratedAssetSource,
-) -> Result<(), GameAppShellError> {
-    if generator.tool.trim().is_empty()
-        || generator.seed.trim().is_empty()
-        || generator.date.trim().is_empty()
-    {
-        return Err(invalid_asset(
-            "generated asset source metadata is incomplete",
-        ));
+fn validate_generated_asset_source(generator: &GeneratedAssetSource) -> Result<(), GameAppShellError> {
+    if generator.tool.trim().is_empty() || generator.seed.trim().is_empty() || generator.date.trim().is_empty() {
+        return Err(invalid_asset("generated asset source metadata is incomplete"));
     }
     validate_production_asset_local_path(&generator.config_path)?;
     Ok(())
@@ -283,9 +261,7 @@ fn license_allowed(license: &str) -> bool {
 fn require_production_asset_id(value: &str) -> Result<(), GameAppShellError> {
     if value.is_empty()
         || value.len() > 80
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || !value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
         return Err(invalid_asset("invalid production asset identifier"));
     }
@@ -298,21 +274,14 @@ fn validate_production_asset_local_path(relative: &str) -> Result<(), GameAppShe
     }
     let path = Path::new(relative);
     if path.is_absolute() {
-        return Err(invalid_asset(
-            "absolute production asset paths are forbidden",
-        ));
+        return Err(invalid_asset("absolute production asset paths are forbidden"));
     }
     for component in path.components() {
         match component {
             Component::Normal(name) => {
                 let lower = name.to_string_lossy().to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "captures" | "screenshots" | ".cache" | "cache" | "target" | "artifacts"
-                ) {
-                    return Err(invalid_asset(
-                        "production asset path points at a generated/cache artifact",
-                    ));
+                if matches!(lower.as_str(), "captures" | "screenshots" | ".cache" | "cache" | "target" | "artifacts") {
+                    return Err(invalid_asset("production asset path points at a generated/cache artifact"));
                 }
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -325,9 +294,7 @@ fn validate_production_asset_local_path(relative: &str) -> Result<(), GameAppShe
 }
 
 fn invalid_asset(message: &'static str) -> GameAppShellError {
-    GameAppShellError::InvalidProductionFrontend {
-        message: message.to_string(),
-    }
+    GameAppShellError::InvalidProductionFrontend { message: message.to_string() }
 }
 
 #[cfg(test)]
@@ -337,7 +304,16 @@ mod tests {
     #[test]
     fn production_asset_manifest_validates_license_and_digest() {
         let path = default_production_asset_manifest_path();
-        let summary = validate_production_assets(&path).unwrap();
-        summary.validate().unwrap();
+        // The CLI and bundle tests validate the whole pack. Isolate each rejection here.
+        let manifest: ProductionVoxelAssetManifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let root = production_asset_validation_root(&path);
+        let mut entry = manifest.entries.into_iter().min_by_key(|e| e.size_bytes).unwrap();
+        let check = |e: &ProductionVoxelAssetEntry| validate_production_asset_entry(&root, e, &mut BTreeSet::new());
+        check(&entry).unwrap();
+        let license = std::mem::replace(&mut entry.license, "unknown".into());
+        assert!(check(&entry).is_err());
+        entry.license = license;
+        entry.digest = format!("fnv1a64:{:016x}", u64::from_str_radix(&entry.digest[8..], 16).unwrap() ^ 1);
+        assert!(check(&entry).unwrap_err().to_string().contains("digest mismatch"));
     }
 }

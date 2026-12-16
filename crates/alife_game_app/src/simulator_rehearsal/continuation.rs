@@ -57,35 +57,17 @@ impl SourceIdentity {
     }
 
     fn valid_for(&self, manifest: &Continuation) -> bool {
-        let expected: Vec<_> = if self
-            .file_digests
-            .iter()
-            .any(|file| file.file_name == "cycle.json")
-        {
-            vec![
-                "cycle.json",
-                "trained.alife-foundation",
-                "actor-checkpoint.json",
-                "value-checkpoint.json",
-            ]
+        let expected: Vec<_> = if self.file_digests.iter().any(|file| file.file_name == "cycle.json") {
+            vec!["cycle.json", "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"]
         } else {
-            FILES
-                .into_iter()
-                .chain(["rehearsal-continuation.json"])
-                .collect()
+            FILES.into_iter().chain(["rehearsal-continuation.json"]).collect()
         };
         self.policy_version.checked_add(1) == Some(manifest.policy_version)
             && self.founder_seed_base == manifest.founder_seed_base
             && self.actor_optimizer_step.checked_add(1) == Some(manifest.actor_optimizer_step)
             && self.value_optimizer_step.checked_add(1) == Some(manifest.value_optimizer_step)
             && self.file_digests.len() == expected.len()
-            && expected.iter().all(|name| {
-                self.file_digests
-                    .iter()
-                    .filter(|file| file.file_name == *name)
-                    .count()
-                    == 1
-            })
+            && expected.iter().all(|name| self.file_digests.iter().filter(|file| file.file_name == *name).count() == 1)
     }
 }
 
@@ -145,10 +127,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn inspect(
-    source: &Path,
-    expected: u64,
-) -> Result<crate::FoundationCheckpointInspection> {
+pub(super) fn inspect(source: &Path, expected: u64) -> Result<crate::FoundationCheckpointInspection> {
     if !source.join("rehearsal-continuation.json").try_exists()? {
         return crate::inspect_foundation_checkpoint(source, expected);
     }
@@ -209,33 +188,22 @@ fn inspect_package(
         || residual.final_age != manifest.value_optimizer_step
         || residual.adam_reset
     {
-        return Err(
-            "simulator receipt disagrees with source ancestry or optimizer continuation".into(),
-        );
+        return Err("simulator receipt disagrees with source ancestry or optimizer continuation".into());
     }
     if require_completion && receipt.config.qualification_wall_limit_seconds.is_some() {
         require_qualification_completion(source, &receipt)?;
     }
     let asset = FoundationWeightAsset::decode_canonical(&bytes["trained.alife-foundation"])?;
-    let actor: alife_training::FoundationTrainerCheckpoint =
-        serde_json::from_slice(&bytes["actor-checkpoint.json"])?;
-    let value: alife_training::PpoValueHeadCheckpoint =
-        serde_json::from_slice(&bytes["value-checkpoint.json"])?;
-    let phenotype = crate::foundation_archived_success_replay::compile_source(
-        asset.clone(),
-        1,
-        manifest.founder_seed_base,
-    )?;
+    let actor: alife_training::FoundationTrainerCheckpoint = serde_json::from_slice(&bytes["actor-checkpoint.json"])?;
+    let value: alife_training::PpoValueHeadCheckpoint = serde_json::from_slice(&bytes["value-checkpoint.json"])?;
+    let phenotype =
+        crate::foundation_archived_success_replay::compile_source(asset.clone(), 1, manifest.founder_seed_base)?;
     actor.validate_for(&phenotype, asset.digest())?;
     if actor.optimizer_step != manifest.actor_optimizer_step
         || value.optimizer_step != manifest.value_optimizer_step
         || value.last_updated_policy_version != Some(expected)
         || value.feature_count != phenotype.neuron_count()
-        || actor
-            .weights
-            .iter()
-            .zip(asset.weights())
-            .any(|(a, b)| a.to_bits() != b.to_bits())
+        || actor.weights.iter().zip(asset.weights()).any(|(a, b)| a.to_bits() != b.to_bits())
     {
         return Err("simulator optimizer handoff disagrees with exported policy".into());
     }
@@ -256,9 +224,7 @@ fn inspect_package(
                 crate::FoundationCheckpointFileDigest {
                     file_name: name,
                     encoded_bytes: bytes[name].len(),
-                    digest: alife_core::Blake3Digest::from_bytes(
-                        *blake3::hash(&bytes[name]).as_bytes(),
-                    ),
+                    digest: alife_core::Blake3Digest::from_bytes(*blake3::hash(&bytes[name]).as_bytes()),
                     sha256: format!("{:x}", Sha256::digest(&bytes[name])),
                 }
             })
@@ -291,16 +257,8 @@ struct CompletionStage {
 }
 
 fn require_qualification_completion(source: &Path, receipt: &ReceiptIdentity) -> Result<()> {
-    let timing: CompletionTiming =
-        serde_json::from_slice(&read_bounded(&source.join("stage-timing.json"))?)?;
-    let completed_stage = |name: &str| {
-        timing
-            .stages
-            .iter()
-            .filter(|stage| stage.name == name)
-            .count()
-            == 1
-    };
+    let timing: CompletionTiming = serde_json::from_slice(&read_bounded(&source.join("stage-timing.json"))?)?;
+    let completed_stage = |name: &str| timing.stages.iter().filter(|stage| stage.name == name).count() == 1;
     let allowance = receipt
         .config
         .qualification_wall_limit_seconds
@@ -325,15 +283,11 @@ fn require_qualification_completion(source: &Path, receipt: &ReceiptIdentity) ->
                 || !stage.started_seconds.is_finite()
                 || stage.started_seconds < 0.0
                 || stage.elapsed_seconds.is_none_or(|elapsed| {
-                    !elapsed.is_finite()
-                        || elapsed < 0.0
-                        || stage.started_seconds + elapsed > timing.elapsed_seconds
+                    !elapsed.is_finite() || elapsed < 0.0 || stage.started_seconds + elapsed > timing.elapsed_seconds
                 })
         })
     {
-        return Err(
-            "qualification continuation lacks completed in-budget finalization timing".into(),
-        );
+        return Err("qualification continuation lacks completed in-budget finalization timing".into());
     }
     Ok(())
 }
@@ -349,9 +303,7 @@ pub(super) fn read_verified(
         .iter()
         .find(|file| file.file_name == name)
         .ok_or("source inspection omitted required file")?;
-    if bytes.len() != expected.encoded_bytes
-        || blake3::hash(&bytes).as_bytes() != expected.digest.bytes()
-    {
+    if bytes.len() != expected.encoded_bytes || blake3::hash(&bytes).as_bytes() != expected.digest.bytes() {
         return Err("source changed after checkpoint admission".into());
     }
     Ok(bytes)
@@ -366,15 +318,9 @@ pub(super) fn publish(
 ) -> Result<()> {
     let files = FILES
         .into_iter()
-        .map(|name| {
-            Ok((
-                name.to_owned(),
-                *blake3::hash(&read_bounded(&output.join(name))?).as_bytes(),
-            ))
-        })
+        .map(|name| Ok((name.to_owned(), *blake3::hash(&read_bounded(&output.join(name))?).as_bytes())))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let receipt: ReceiptIdentity =
-        serde_json::from_slice(&read_bounded(&output.join("rehearsal.json"))?)?;
+    let receipt: ReceiptIdentity = serde_json::from_slice(&read_bounded(&output.join("rehearsal.json"))?)?;
     let manifest = Continuation {
         schema_version: 2,
         complete: true,

@@ -3,18 +3,17 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use alife_core::{
-    BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, CanonicalDigestBuilder,
-    PhenotypeEvidenceManifest, PhenotypeHash, SchemaKind, SchemaVersions, SensorProfile,
+    BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, CanonicalDigestBuilder, PhenotypeEvidenceManifest,
+    PhenotypeHash, SchemaKind, SchemaVersions, SensorProfile,
 };
 pub use alife_core::{
-    GpuClosedLoopBenchmarkProtocolV1, GPU_CLOSED_LOOP_BENCHMARK_BASE_SEED,
-    GPU_CLOSED_LOOP_BENCHMARK_MEASURED_TICKS, GPU_CLOSED_LOOP_BENCHMARK_PROTOCOL_VERSION,
-    GPU_CLOSED_LOOP_BENCHMARK_SCHEMA, GPU_CLOSED_LOOP_BENCHMARK_TIMESTAMP_SCOPE_SPLIT,
-    GPU_CLOSED_LOOP_BENCHMARK_WARMUP_TICKS,
+    GpuClosedLoopBenchmarkProtocolV1, GPU_CLOSED_LOOP_BENCHMARK_BASE_SEED, GPU_CLOSED_LOOP_BENCHMARK_MEASURED_TICKS,
+    GPU_CLOSED_LOOP_BENCHMARK_PROTOCOL_VERSION, GPU_CLOSED_LOOP_BENCHMARK_SCHEMA,
+    GPU_CLOSED_LOOP_BENCHMARK_TIMESTAMP_SCOPE_SPLIT, GPU_CLOSED_LOOP_BENCHMARK_WARMUP_TICKS,
 };
 use alife_game_app::{
-    compile_gpu_closed_loop_benchmark_phenotype, run_gpu_closed_loop_benchmark_trial,
-    GpuClosedLoopBenchmarkTrialError, GpuClosedLoopBenchmarkTrialOptions,
+    compile_gpu_closed_loop_benchmark_phenotype, run_gpu_closed_loop_benchmark_trial, GpuClosedLoopBenchmarkTrialError,
+    GpuClosedLoopBenchmarkTrialOptions,
 };
 use alife_gpu_backend::GpuAdmissionReceipt;
 use alife_world::GpuBackendProvenanceSave;
@@ -57,6 +56,22 @@ pub enum GpuBenchmarkStatus {
     Unavailable { reason_code: u16 },
 }
 
+fn adapter_identity_or_zero(adapter: Option<&GpuBackendProvenanceSave>) -> Result<[u64; 4], GpuBenchmarkError> {
+    Ok(adapter.map(adapter_identity_digest).transpose()?.unwrap_or([0; 4]))
+}
+
+fn convert_raw_tick_ns(inference: &[u64], plasticity: &[u64], period_q24: u64) -> Result<Vec<u64>, GpuBenchmarkError> {
+    let mut out = Vec::with_capacity(inference.len());
+    for (&inf, &pla) in inference.iter().zip(plasticity) {
+        out.push(
+            timestamp_ticks_to_ns(inf, period_q24)?
+                .checked_add(timestamp_ticks_to_ns(pla, period_q24)?)
+                .ok_or(GpuBenchmarkError::Contract("timing sum overflow"))?,
+        );
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuBenchmarkEnvironmentReceipt {
     pub schema_version: u16,
@@ -71,21 +86,16 @@ impl GpuBenchmarkEnvironmentReceipt {
         availability_reason_code: u16,
         adapter: Option<GpuBackendProvenanceSave>,
     ) -> Result<Self, GpuBenchmarkError> {
-        let adapter_identity_digest_or_zero = adapter
-            .as_ref()
-            .map(adapter_identity_digest)
-            .transpose()?
-            .unwrap_or([0; 4]);
-        let mut receipt = Self {
+        let mut r = Self {
             schema_version: GPU_CLOSED_LOOP_BENCHMARK_SCHEMA,
             availability_reason_code,
+            adapter_identity_digest_or_zero: adapter_identity_or_zero(adapter.as_ref())?,
             adapter,
-            adapter_identity_digest_or_zero,
             environment_digest: [0; 4],
         };
-        receipt.environment_digest = receipt.recompute_digest()?;
-        receipt.validate()?;
-        Ok(receipt)
+        r.environment_digest = r.recompute_digest()?;
+        r.validate()?;
+        Ok(r)
     }
 
     pub fn recompute_digest(&self) -> Result<[u64; 4], GpuBenchmarkError> {
@@ -93,34 +103,27 @@ impl GpuBenchmarkEnvironmentReceipt {
     }
 
     pub fn validate(&self) -> Result<(), GpuBenchmarkError> {
-        let expected_identity = self
-            .adapter
-            .as_ref()
-            .map(adapter_identity_digest)
-            .transpose()?
-            .unwrap_or([0; 4]);
-        if let Some(adapter) = &self.adapter {
-            adapter.validate()?;
+        let expected_id = adapter_identity_or_zero(self.adapter.as_ref())?;
+        if let Some(a) = &self.adapter {
+            a.validate()?;
         }
+        let code_ok = if self.adapter.is_none() {
+            matches!(
+                self.availability_reason_code,
+                GPU_BENCHMARK_UNAVAILABLE_NO_ADAPTER | GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY
+            )
+        } else {
+            matches!(
+                self.availability_reason_code,
+                0 | GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY | GPU_BENCHMARK_UNAVAILABLE_ADMISSION
+            )
+        };
         if self.schema_version != GPU_CLOSED_LOOP_BENCHMARK_SCHEMA
-            || self.adapter_identity_digest_or_zero != expected_identity
+            || self.adapter_identity_digest_or_zero != expected_id
             || self.environment_digest != self.recompute_digest()?
-            || (self.adapter.is_none()
-                && !matches!(
-                    self.availability_reason_code,
-                    GPU_BENCHMARK_UNAVAILABLE_NO_ADAPTER
-                        | GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY
-                ))
-            || (self.adapter.is_some()
-                && !matches!(
-                    self.availability_reason_code,
-                    0 | GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY
-                        | GPU_BENCHMARK_UNAVAILABLE_ADMISSION
-                ))
+            || !code_ok
         {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark environment receipt is inconsistent",
-            ));
+            return Err(GpuBenchmarkError::Contract("benchmark environment receipt is inconsistent"));
         }
         Ok(())
     }
@@ -181,15 +184,12 @@ impl GpuClosedLoopBenchmarkRow {
             .map_err(|_| GpuBenchmarkError::Contract("sample count does not fit usize"))?;
         let expected_events = u64::from(protocol.measured_ticks)
             .checked_mul(u64::from(self.population))
-            .ok_or(GpuBenchmarkError::Contract(
-                "benchmark event count overflow",
-            ))?;
+            .ok_or(GpuBenchmarkError::Contract("benchmark event count overflow"))?;
         self.phenotype_manifest.validate_for_capacity(&capacity)?;
         self.environment.validate()?;
         if self.schema_version != GPU_CLOSED_LOOP_BENCHMARK_SCHEMA
             || self.population == 0
-            || self.sensor_profile_schema
-                != SchemaVersions::current_for(SchemaKind::SensorProfile).raw()
+            || self.sensor_profile_schema != SchemaVersions::current_for(SchemaKind::SensorProfile).raw()
             || self.sensory_abi_raw != SchemaVersions::CURRENT.sensory_abi.raw()
             || self.phenotype_manifest.phenotype_sensor_profile_raw != profile.raw()
             || self.phenotype_hash != self.phenotype_manifest.phenotype_hash
@@ -199,40 +199,28 @@ impl GpuClosedLoopBenchmarkRow {
             || self.runtime_profile_digest == [0; 4]
             || self.activity_policy_digest != BrainActivityPolicyV1::production_v1().policy_digest
             || self.protocol_digest != protocol.protocol_digest
-            || self.fixture_seed
-                != protocol.row_seed(
-                    self.class_id_raw,
-                    self.sensor_profile_id_raw,
-                    self.population,
-                )
+            || self.fixture_seed != protocol.row_seed(self.class_id_raw, self.sensor_profile_id_raw, self.population)
             || target.key() != self.key()
             || target.target_p95_ns != self.target_p95_ns
             || self.target_p95_ns == 0
             || self.active_synapses == 0
             || self.row_digest != self.recompute_row_digest()?
         {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark row identity is inconsistent",
-            ));
+            return Err(GpuBenchmarkError::Contract("benchmark row identity is inconsistent"));
         }
 
-        if let Some(admission) = &self.admission {
-            admission.validate_contract()?;
-            admission.runtime.validate_for(capacity.execution())?;
+        if let Some(adm) = &self.admission {
+            adm.validate_contract()?;
+            adm.runtime.validate_for(capacity.execution())?;
             let adapter = self
                 .environment
                 .adapter
                 .as_ref()
-                .ok_or(GpuBenchmarkError::Contract(
-                    "benchmark admission has no observed adapter",
-                ))?;
-            if admission.runtime.profile_digest != self.runtime_profile_digest
-                || admission.runtime.adapter_limits_digest != adapter.adapter_limits_digest
-                || admission.runtime.required_features_digest()? != adapter.required_features_digest
-                || admission
-                    .runtime
-                    .required_limits_digest_for(capacity.execution())?
-                    != adapter.required_limits_digest
+                .ok_or(GpuBenchmarkError::Contract("benchmark admission has no observed adapter"))?;
+            if adm.runtime.profile_digest != self.runtime_profile_digest
+                || adm.runtime.adapter_limits_digest != adapter.adapter_limits_digest
+                || adm.runtime.required_features_digest()? != adapter.required_features_digest
+                || adm.runtime.required_limits_digest_for(capacity.execution())? != adapter.required_limits_digest
             {
                 return Err(GpuBenchmarkError::Contract(
                     "benchmark admission disagrees with adapter or runtime profile",
@@ -242,9 +230,10 @@ impl GpuClosedLoopBenchmarkRow {
 
         match self.status {
             GpuBenchmarkStatus::Completed | GpuBenchmarkStatus::Missed => {
-                let admission = self.admission.as_ref().ok_or(GpuBenchmarkError::Contract(
-                    "executed benchmark row has no admission receipt",
-                ))?;
+                let adm = self
+                    .admission
+                    .as_ref()
+                    .ok_or(GpuBenchmarkError::Contract("executed benchmark row has no admission receipt"))?;
                 if self.environment.availability_reason_code != 0
                     || self.environment.adapter.is_none()
                     || self.timestamp_period_ns_q24 == 0
@@ -257,27 +246,15 @@ impl GpuClosedLoopBenchmarkRow {
                     || self.learning_commits == 0
                     || self.learning_commits > self.sealed_patches
                     || self.distinct_selected_families < 2
-                    || admission.live_brains != self.population
+                    || adm.live_brains != self.population
                 {
-                    return Err(GpuBenchmarkError::Contract(
-                        "executed benchmark row did not prove causal work",
-                    ));
+                    return Err(GpuBenchmarkError::Contract("executed benchmark row did not prove causal work"));
                 }
-                let mut converted = Vec::with_capacity(expected_samples);
-                for (&inference, &plasticity) in self
-                    .raw_inference_timestamp_ticks
-                    .iter()
-                    .zip(&self.raw_plasticity_timestamp_ticks)
-                {
-                    converted.push(
-                        timestamp_ticks_to_ns(inference, self.timestamp_period_ns_q24)?
-                            .checked_add(timestamp_ticks_to_ns(
-                                plasticity,
-                                self.timestamp_period_ns_q24,
-                            )?)
-                            .ok_or(GpuBenchmarkError::Contract("timing sum overflow"))?,
-                    );
-                }
+                let mut converted = convert_raw_tick_ns(
+                    &self.raw_inference_timestamp_ticks,
+                    &self.raw_plasticity_timestamp_ticks,
+                    self.timestamp_period_ns_q24,
+                )?;
                 if converted != self.raw_neural_tick_ns {
                     return Err(GpuBenchmarkError::Contract(
                         "raw timestamp samples do not reproduce neural tick samples",
@@ -285,14 +262,10 @@ impl GpuClosedLoopBenchmarkRow {
                 }
                 let measured = nearest_rank_p95(&mut converted)?;
                 if self.measured_p95_ns != Some(measured)
-                    || (self.status == GpuBenchmarkStatus::Completed)
-                        != (measured <= self.target_p95_ns)
-                    || (self.status == GpuBenchmarkStatus::Missed)
-                        != (measured > self.target_p95_ns)
+                    || (self.status == GpuBenchmarkStatus::Completed) != (measured <= self.target_p95_ns)
+                    || (self.status == GpuBenchmarkStatus::Missed) != (measured > self.target_p95_ns)
                 {
-                    return Err(GpuBenchmarkError::Contract(
-                        "benchmark status does not derive from measured p95",
-                    ));
+                    return Err(GpuBenchmarkError::Contract("benchmark status does not derive from measured p95"));
                 }
             }
             GpuBenchmarkStatus::Unavailable { reason_code } => {
@@ -307,28 +280,23 @@ impl GpuClosedLoopBenchmarkRow {
                     || !self.raw_inference_timestamp_ticks.is_empty()
                     || !self.raw_plasticity_timestamp_ticks.is_empty()
                     || !self.raw_neural_tick_ns.is_empty()
-                    || self.gpu_selections != 0
-                    || self.executed_actions != 0
-                    || self.sealed_patches != 0
-                    || self.learning_commits != 0
-                    || self.distinct_selected_families != 0
+                    || (self.gpu_selections
+                        | self.executed_actions
+                        | self.sealed_patches
+                        | self.learning_commits
+                        | u64::from(self.distinct_selected_families))
+                        != 0
                     || (reason_code == GPU_BENCHMARK_UNAVAILABLE_NO_ADAPTER
                         && (self.environment.adapter.is_some() || self.admission.is_some()))
-                    || (reason_code == GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY
-                        && self.admission.is_some())
-                    || (reason_code == GPU_BENCHMARK_UNAVAILABLE_ADMISSION
-                        && self.environment.adapter.is_none())
+                    || (reason_code == GPU_BENCHMARK_UNAVAILABLE_REQUIRED_CAPABILITY && self.admission.is_some())
+                    || (reason_code == GPU_BENCHMARK_UNAVAILABLE_ADMISSION && self.environment.adapter.is_none())
                 {
-                    return Err(GpuBenchmarkError::Contract(
-                        "unavailable benchmark row forges executed evidence",
-                    ));
+                    return Err(GpuBenchmarkError::Contract("unavailable benchmark row forges executed evidence"));
                 }
-                if let Some(admission) = &self.admission {
-                    if admission.live_brains >= self.population {
-                        return Err(GpuBenchmarkError::Contract(
-                            "admission-unavailable row contains a successful admission",
-                        ));
-                    }
+                if self.admission.as_ref().is_some_and(|a| a.live_brains >= self.population) {
+                    return Err(GpuBenchmarkError::Contract(
+                        "admission-unavailable row contains a successful admission",
+                    ));
                 }
             }
         }
@@ -336,11 +304,7 @@ impl GpuClosedLoopBenchmarkRow {
     }
 
     pub const fn key(&self) -> (u16, u16, u32) {
-        (
-            self.class_id_raw,
-            self.sensor_profile_id_raw,
-            self.population,
-        )
+        (self.class_id_raw, self.sensor_profile_id_raw, self.population)
     }
 }
 
@@ -369,9 +333,7 @@ impl GpuClosedLoopBenchmarkManifest {
     pub fn validate(&self, targets: &GpuPerformanceTargetsV1) -> Result<(), GpuBenchmarkError> {
         targets.validate()?;
         if !self.protocol.is_canonical() {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark protocol is not canonical",
-            ));
+            return Err(GpuBenchmarkError::Contract("benchmark protocol is not canonical"));
         }
         if self.schema_version != GPU_CLOSED_LOOP_BENCHMARK_SCHEMA
             || !is_lower_hex_oid(&self.git_commit)
@@ -379,56 +341,37 @@ impl GpuClosedLoopBenchmarkManifest {
             || self.rows.is_empty()
             || self.manifest_digest != self.recompute_manifest_digest()?
         {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark manifest header is inconsistent",
-            ));
+            return Err(GpuBenchmarkError::Contract("benchmark manifest header is inconsistent"));
         }
-        let manifest_identity = self
-            .adapter
-            .as_ref()
-            .map(adapter_identity_digest)
-            .transpose()?
-            .unwrap_or([0; 4]);
-        if self.adapter_identity_digest_or_zero != manifest_identity {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark manifest adapter digest is inconsistent",
-            ));
+        let manifest_id = adapter_identity_or_zero(self.adapter.as_ref())?;
+        if self.adapter_identity_digest_or_zero != manifest_id {
+            return Err(GpuBenchmarkError::Contract("benchmark manifest adapter digest is inconsistent"));
         }
-        if let Some(adapter) = &self.adapter {
-            adapter.validate()?;
+        if let Some(a) = &self.adapter {
+            a.validate()?;
         }
 
-        let mut keys = BTreeSet::new();
-        let mut observed_identity = None;
+        let (mut keys, mut observed) = (BTreeSet::new(), None);
         for row in &self.rows {
             let target = targets
                 .rows
                 .iter()
-                .find(|target| target.key() == row.key())
-                .ok_or(GpuBenchmarkError::Contract(
-                    "benchmark row has no matching target",
-                ))?;
+                .find(|t| t.key() == row.key())
+                .ok_or(GpuBenchmarkError::Contract("benchmark row has no matching target"))?;
             if !keys.insert(row.key()) {
                 return Err(GpuBenchmarkError::Contract("benchmark rows are duplicated"));
             }
             row.validate(&self.protocol, target)?;
             if let Some(adapter) = &row.environment.adapter {
-                let identity = adapter_identity_digest(adapter)?;
-                match observed_identity {
-                    None => observed_identity = Some(identity),
-                    Some(expected) if expected == identity => {}
-                    Some(_) => {
-                        return Err(GpuBenchmarkError::Contract(
-                            "benchmark child rows used different adapters",
-                        ));
-                    }
+                let id = adapter_identity_digest(adapter)?;
+                if observed.is_some_and(|exp| exp != id) {
+                    return Err(GpuBenchmarkError::Contract("benchmark child rows used different adapters"));
                 }
+                observed = Some(id);
             }
         }
-        if observed_identity.unwrap_or([0; 4]) != manifest_identity {
-            return Err(GpuBenchmarkError::Contract(
-                "benchmark manifest adapter disagrees with child rows",
-            ));
+        if observed.unwrap_or([0; 4]) != manifest_id {
+            return Err(GpuBenchmarkError::Contract("benchmark manifest adapter disagrees with child rows"));
         }
         Ok(())
     }
@@ -444,11 +387,7 @@ pub struct GpuPerformanceTargetRowV1 {
 
 impl GpuPerformanceTargetRowV1 {
     pub const fn key(self) -> (u16, u16, u32) {
-        (
-            self.class_id_raw,
-            self.sensor_profile_id_raw,
-            self.population,
-        )
+        (self.class_id_raw, self.sensor_profile_id_raw, self.population)
     }
 }
 
@@ -476,22 +415,14 @@ impl GpuPerformanceTargetsV1 {
             || self.rows.is_empty()
             || self.targets_digest != self.recompute_digest()?
         {
-            return Err(GpuBenchmarkError::Contract(
-                "performance target header or digest is invalid",
-            ));
+            return Err(GpuBenchmarkError::Contract("performance target header or digest is invalid"));
         }
         let mut keys = BTreeSet::new();
-        for row in &self.rows {
-            BrainCapacityClass::production_for_id(BrainClassId(row.class_id_raw))?;
-            SensorProfile::try_from_raw(row.sensor_profile_id_raw)?;
-            if row.population == 0
-                || row.population > 500
-                || row.target_p95_ns == 0
-                || !keys.insert(row.key())
-            {
-                return Err(GpuBenchmarkError::Contract(
-                    "invalid or duplicate performance target",
-                ));
+        for r in &self.rows {
+            BrainCapacityClass::production_for_id(BrainClassId(r.class_id_raw))?;
+            SensorProfile::try_from_raw(r.sensor_profile_id_raw)?;
+            if r.population == 0 || r.population > 500 || r.target_p95_ns == 0 || !keys.insert(r.key()) {
+                return Err(GpuBenchmarkError::Contract("invalid or duplicate performance target"));
             }
         }
         Ok(())
@@ -499,28 +430,16 @@ impl GpuPerformanceTargetsV1 {
 }
 
 pub fn canonical_performance_targets_v1() -> GpuPerformanceTargetsV1 {
-    let populations = [1_u32, 10, 50, 100, 250, 500];
-    let class_targets_ms = [
-        (
-            BrainCapacityClass::N512_ID.raw(),
-            [4_u64, 8, 16, 32, 80, 160],
-        ),
-        (
-            BrainCapacityClass::N1024_ID.raw(),
-            [6_u64, 12, 32, 64, 160, 320],
-        ),
-        (
-            BrainCapacityClass::N2048_ID.raw(),
-            [8_u64, 16, 64, 128, 320, 640],
-        ),
+    let pops = [1_u32, 10, 50, 100, 250, 500];
+    let classes = [
+        (BrainCapacityClass::N512_ID.raw(), [4_u64, 8, 16, 32, 80, 160]),
+        (BrainCapacityClass::N1024_ID.raw(), [6_u64, 12, 32, 64, 160, 320]),
+        (BrainCapacityClass::N2048_ID.raw(), [8_u64, 16, 64, 128, 320, 640]),
     ];
     let mut rows = Vec::with_capacity(36);
-    for (class_id_raw, targets_ms) in class_targets_ms {
-        for profile in [
-            SensorProfile::PrivilegedAffordanceV1,
-            SensorProfile::GroundedObjectSlotsV1,
-        ] {
-            for (population, target_ms) in populations.into_iter().zip(targets_ms) {
+    for (class_id_raw, ms) in classes {
+        for profile in [SensorProfile::PrivilegedAffordanceV1, SensorProfile::GroundedObjectSlotsV1] {
+            for (population, target_ms) in pops.into_iter().zip(ms) {
                 rows.push(GpuPerformanceTargetRowV1 {
                     class_id_raw,
                     sensor_profile_id_raw: profile.raw(),
@@ -537,15 +456,11 @@ pub fn canonical_performance_targets_v1() -> GpuPerformanceTargetsV1 {
         rows,
         targets_digest: [0; 4],
     };
-    targets.targets_digest = targets
-        .recompute_digest()
-        .expect("the static benchmark target table is canonical JSON");
+    targets.targets_digest = targets.recompute_digest().expect("the static benchmark target table is canonical JSON");
     targets
 }
 
-pub fn load_performance_targets(
-    path: impl AsRef<Path>,
-) -> Result<GpuPerformanceTargetsV1, GpuBenchmarkError> {
+pub fn load_performance_targets(path: impl AsRef<Path>) -> Result<GpuPerformanceTargetsV1, GpuBenchmarkError> {
     let targets: GpuPerformanceTargetsV1 = serde_json::from_slice(&fs::read(path)?)?;
     targets.validate()?;
     Ok(targets)
@@ -565,27 +480,19 @@ pub fn run_single_benchmark_row(
 ) -> Result<GpuClosedLoopBenchmarkRow, GpuBenchmarkError> {
     let protocol = GpuClosedLoopBenchmarkProtocolV1::canonical();
     let capacity = BrainCapacityClass::production_for_id(BrainClassId(target.class_id_raw))?;
-    let sensor_profile = SensorProfile::try_from_raw(target.sensor_profile_id_raw)?;
     let options = GpuClosedLoopBenchmarkTrialOptions {
         capacity,
-        sensor_profile,
+        sensor_profile: SensorProfile::try_from_raw(target.sensor_profile_id_raw)?,
         population: target.population,
-        fixture_seed: protocol.row_seed(
-            target.class_id_raw,
-            target.sensor_profile_id_raw,
-            target.population,
-        ),
+        fixture_seed: protocol.row_seed(target.class_id_raw, target.sensor_profile_id_raw, target.population),
         warmup_ticks: protocol.warmup_ticks,
         measured_ticks: protocol.measured_ticks,
     };
     let phenotype = compile_gpu_closed_loop_benchmark_phenotype(options)
-        .map_err(|error| GpuBenchmarkError::ContractDetail(error.to_string()))?;
-    let runtime_profile_digest =
-        alife_gpu_backend::GpuRuntimeProfile::production_v1().canonical_digest()?;
-    let activity_policy_digest = alife_core::BrainActivityPolicyV1::production_v1().policy_digest;
-    let base = |environment: GpuBenchmarkEnvironmentReceipt,
-                admission: Option<GpuAdmissionReceipt>,
-                status: GpuBenchmarkStatus| GpuClosedLoopBenchmarkRow {
+        .map_err(|e| GpuBenchmarkError::ContractDetail(e.to_string()))?;
+    let runtime_profile_digest = alife_gpu_backend::GpuRuntimeProfile::production_v1().canonical_digest()?;
+    let activity_policy_digest = BrainActivityPolicyV1::production_v1().policy_digest;
+    let base = |environment, admission, status| GpuClosedLoopBenchmarkRow {
         schema_version: GPU_CLOSED_LOOP_BENCHMARK_SCHEMA,
         class_id_raw: target.class_id_raw,
         sensor_profile_id_raw: target.sensor_profile_id_raw,
@@ -619,73 +526,45 @@ pub fn run_single_benchmark_row(
     };
 
     let mut row = match run_gpu_closed_loop_benchmark_trial(options) {
-        Ok(trial) => {
-            if trial.phenotype_manifest != phenotype.manifest
-                || trial.runtime_profile_digest != runtime_profile_digest
-                || trial.activity_policy_digest != activity_policy_digest
+        Ok(t) => {
+            if t.phenotype_manifest != phenotype.manifest
+                || t.runtime_profile_digest != runtime_profile_digest
+                || t.activity_policy_digest != activity_policy_digest
             {
-                return Err(GpuBenchmarkError::Contract(
-                    "runtime benchmark trial disagrees with compiled fixture",
-                ));
+                return Err(GpuBenchmarkError::Contract("runtime benchmark trial disagrees with compiled fixture"));
             }
-            let environment =
-                GpuBenchmarkEnvironmentReceipt::new(0, Some(trial.backend_provenance.clone()))?;
-            let mut raw_neural_tick_ns = Vec::with_capacity(protocol.measured_ticks as usize);
-            for (&inference, &plasticity) in trial
-                .raw_inference_timestamp_ticks
-                .iter()
-                .zip(&trial.raw_plasticity_timestamp_ticks)
-            {
-                raw_neural_tick_ns.push(
-                    timestamp_ticks_to_ns(inference, trial.timestamp_period_ns_q24)?
-                        .checked_add(timestamp_ticks_to_ns(
-                            plasticity,
-                            trial.timestamp_period_ns_q24,
-                        )?)
-                        .ok_or(GpuBenchmarkError::Contract("timing sum overflow"))?,
-                );
-            }
-            let mut sorted = raw_neural_tick_ns.clone();
-            let measured_p95_ns = nearest_rank_p95(&mut sorted)?;
-            let status = if measured_p95_ns <= target.target_p95_ns {
+            let env = GpuBenchmarkEnvironmentReceipt::new(0, Some(t.backend_provenance.clone()))?;
+            let raw_ns = convert_raw_tick_ns(
+                &t.raw_inference_timestamp_ticks,
+                &t.raw_plasticity_timestamp_ticks,
+                t.timestamp_period_ns_q24,
+            )?;
+            let measured = nearest_rank_p95(&mut raw_ns.clone())?;
+            let status = if measured <= target.target_p95_ns {
                 GpuBenchmarkStatus::Completed
             } else {
                 GpuBenchmarkStatus::Missed
             };
-            let mut row = base(environment, Some(trial.admission), status);
-            row.measured_p95_ns = Some(measured_p95_ns);
-            row.timestamp_period_ns_q24 = trial.timestamp_period_ns_q24;
-            row.raw_inference_timestamp_ticks = trial.raw_inference_timestamp_ticks;
-            row.raw_plasticity_timestamp_ticks = trial.raw_plasticity_timestamp_ticks;
-            row.raw_neural_tick_ns = raw_neural_tick_ns;
-            row.gpu_selections = trial.gpu_selections;
-            row.executed_actions = trial.executed_actions;
-            row.sealed_patches = trial.sealed_patches;
-            row.learning_commits = trial.learning_commits;
-            row.distinct_selected_families = trial.distinct_selected_families;
-            row.active_synapses = trial.active_synapses;
+            let mut row = base(env, Some(t.admission), status);
+            row.measured_p95_ns = Some(measured);
+            row.timestamp_period_ns_q24 = t.timestamp_period_ns_q24;
+            row.raw_inference_timestamp_ticks = t.raw_inference_timestamp_ticks;
+            row.raw_plasticity_timestamp_ticks = t.raw_plasticity_timestamp_ticks;
+            row.raw_neural_tick_ns = raw_ns;
+            row.gpu_selections = t.gpu_selections;
+            row.executed_actions = t.executed_actions;
+            row.sealed_patches = t.sealed_patches;
+            row.learning_commits = t.learning_commits;
+            row.distinct_selected_families = t.distinct_selected_families;
+            row.active_synapses = t.active_synapses;
             row
         }
-        Err(GpuClosedLoopBenchmarkTrialError::Unavailable(unavailable)) => {
-            let environment =
-                GpuBenchmarkEnvironmentReceipt::new(unavailable.reason_code, unavailable.adapter)?;
-            base(
-                environment,
-                unavailable.admission,
-                GpuBenchmarkStatus::Unavailable {
-                    reason_code: unavailable.reason_code,
-                },
-            )
-        }
-        Err(GpuClosedLoopBenchmarkTrialError::Fatal(error)) => {
-            return Err(GpuBenchmarkError::ContractDetail(error.to_string()));
-        }
-        Err(
-            error @ (GpuClosedLoopBenchmarkTrialError::Tick { .. }
-            | GpuClosedLoopBenchmarkTrialError::CausalInvariant(_)),
-        ) => {
-            return Err(GpuBenchmarkError::ContractDetail(error.to_string()));
-        }
+        Err(GpuClosedLoopBenchmarkTrialError::Unavailable(u)) => base(
+            GpuBenchmarkEnvironmentReceipt::new(u.reason_code, u.adapter)?,
+            u.admission,
+            GpuBenchmarkStatus::Unavailable { reason_code: u.reason_code },
+        ),
+        Err(e) => return Err(GpuBenchmarkError::ContractDetail(e.to_string())),
     };
     row.seal_digest()?;
     row.validate(&protocol, &target)?;
@@ -694,123 +573,99 @@ pub fn run_single_benchmark_row(
 
 pub fn nearest_rank_p95(samples: &mut [u64]) -> Result<u64, GpuBenchmarkError> {
     if samples.len() != GPU_CLOSED_LOOP_BENCHMARK_MEASURED_TICKS as usize {
-        return Err(GpuBenchmarkError::Contract(
-            "p95 requires exactly 1024 measured samples",
-        ));
+        return Err(GpuBenchmarkError::Contract("p95 requires exactly 1024 measured samples"));
     }
     samples.sort_unstable();
     Ok(samples[GPU_CLOSED_LOOP_BENCHMARK_P95_INDEX])
 }
 
-pub fn timestamp_ticks_to_ns(
-    delta_ticks: u64,
-    timestamp_period_ns_q24: u64,
-) -> Result<u64, GpuBenchmarkError> {
-    if delta_ticks == 0 || timestamp_period_ns_q24 == 0 {
+pub fn timestamp_ticks_to_ns(delta_ticks: u64, period_q24: u64) -> Result<u64, GpuBenchmarkError> {
+    if delta_ticks == 0 || period_q24 == 0 {
         return Err(GpuBenchmarkError::Contract("timestamp sample is zero"));
     }
     let rounded = u128::from(delta_ticks)
-        .checked_mul(u128::from(timestamp_period_ns_q24))
-        .and_then(|value| value.checked_add(1_u128 << 23))
+        .checked_mul(u128::from(period_q24))
+        .and_then(|v| v.checked_add(1_u128 << 23))
         .ok_or(GpuBenchmarkError::Contract("timestamp conversion overflow"))?
         >> 24;
-    u64::try_from(rounded)
-        .map_err(|_| GpuBenchmarkError::Contract("timestamp conversion exceeds u64"))
+    u64::try_from(rounded).map_err(|_| GpuBenchmarkError::Contract("timestamp conversion exceeds u64"))
 }
 
-pub fn adapter_identity_digest(
-    adapter: &GpuBackendProvenanceSave,
-) -> Result<[u64; 4], GpuBenchmarkError> {
-    adapter.validate()?;
-    let mut digest = CanonicalDigestBuilder::new(ADAPTER_IDENTITY_DOMAIN);
-    digest.write_u16(adapter.schema_version);
-    digest.write_u16(adapter.backend_api_raw);
-    digest.write_u32(adapter.vendor_id);
-    digest.write_u32(adapter.device_id);
-    digest.write_u16(adapter.backend_version_major);
-    digest.write_u16(adapter.backend_version_minor);
-    digest.write_u16(adapter.backend_version_patch);
-    for words in [
-        adapter.driver_digest,
-        adapter.available_features_digest,
-        adapter.adapter_limits_digest,
-    ] {
-        for word in words {
-            digest.write_u64(word);
+pub fn adapter_identity_digest(a: &GpuBackendProvenanceSave) -> Result<[u64; 4], GpuBenchmarkError> {
+    a.validate()?;
+    let mut d = CanonicalDigestBuilder::new(ADAPTER_IDENTITY_DOMAIN);
+    d.write_u16(a.schema_version);
+    d.write_u16(a.backend_api_raw);
+    d.write_u32(a.vendor_id);
+    d.write_u32(a.device_id);
+    d.write_u16(a.backend_version_major);
+    d.write_u16(a.backend_version_minor);
+    d.write_u16(a.backend_version_patch);
+    for words in [a.driver_digest, a.available_features_digest, a.adapter_limits_digest] {
+        for w in words {
+            d.write_u64(w);
         }
     }
-    Ok(digest.finish256())
+    Ok(d.finish256())
 }
 
 pub fn is_lower_hex_oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn canonical_struct_digest<T: Serialize>(
     domain: &[u8],
     value: &T,
-    excluded_field: &str,
+    excluded: &str,
 ) -> Result<[u64; 4], GpuBenchmarkError> {
-    let mut value = serde_json::to_value(value)?;
-    let object = value.as_object_mut().ok_or(GpuBenchmarkError::Contract(
-        "canonical digest requires a struct",
-    ))?;
-    object
-        .remove(excluded_field)
-        .ok_or(GpuBenchmarkError::Contract(
-            "canonical digest exclusion field is missing",
-        ))?;
-    let mut digest = CanonicalDigestBuilder::new(domain);
-    encode_json_value(&mut digest, &value)?;
-    Ok(digest.finish256())
+    let mut val = serde_json::to_value(value)?;
+    val.as_object_mut()
+        .ok_or(GpuBenchmarkError::Contract("canonical digest requires a struct"))?
+        .remove(excluded)
+        .ok_or(GpuBenchmarkError::Contract("canonical digest exclusion field is missing"))?;
+    let mut d = CanonicalDigestBuilder::new(domain);
+    encode_json_value(&mut d, &val)?;
+    Ok(d.finish256())
 }
 
-fn encode_json_value(
-    digest: &mut CanonicalDigestBuilder,
-    value: &Value,
-) -> Result<(), GpuBenchmarkError> {
+fn encode_json_value(d: &mut CanonicalDigestBuilder, value: &Value) -> Result<(), GpuBenchmarkError> {
     match value {
-        Value::Null => digest.write_u8(0),
-        Value::Bool(value) => {
-            digest.write_u8(1);
-            digest.write_bool(*value);
+        Value::Null => d.write_u8(0),
+        Value::Bool(v) => {
+            d.write_u8(1);
+            d.write_bool(*v);
         }
-        Value::Number(value) => {
-            digest.write_u8(2);
-            if let Some(value) = value.as_u64() {
-                digest.write_u8(0);
-                digest.write_u64(value);
-            } else if let Some(value) = value.as_i64() {
-                digest.write_u8(1);
-                digest.write_u64(value as u64);
+        Value::Number(v) => {
+            d.write_u8(2);
+            if let Some(u) = v.as_u64() {
+                d.write_u8(0);
+                d.write_u64(u);
+            } else if let Some(i) = v.as_i64() {
+                d.write_u8(1);
+                d.write_u64(i as u64);
             } else {
-                return Err(GpuBenchmarkError::Contract(
-                    "canonical benchmark evidence cannot contain JSON floats",
-                ));
+                return Err(GpuBenchmarkError::Contract("canonical benchmark evidence cannot contain JSON floats"));
             }
         }
-        Value::String(value) => {
-            digest.write_u8(3);
-            digest.write_utf8(value);
+        Value::String(s) => {
+            d.write_u8(3);
+            d.write_utf8(s);
         }
-        Value::Array(values) => {
-            digest.write_u8(4);
-            digest.write_sequence_len(values.len());
-            for value in values {
-                encode_json_value(digest, value)?;
+        Value::Array(arr) => {
+            d.write_u8(4);
+            d.write_sequence_len(arr.len());
+            for v in arr {
+                encode_json_value(d, v)?;
             }
         }
-        Value::Object(values) => {
-            digest.write_u8(5);
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-            digest.write_sequence_len(entries.len());
-            for (key, value) in entries {
-                digest.write_utf8(key);
-                encode_json_value(digest, value)?;
+        Value::Object(map) => {
+            d.write_u8(5);
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by(|l, r| l.0.cmp(r.0));
+            d.write_sequence_len(entries.len());
+            for (k, v) in entries {
+                d.write_utf8(k);
+                encode_json_value(d, v)?;
             }
         }
     }

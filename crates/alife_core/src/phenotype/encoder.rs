@@ -81,32 +81,18 @@ impl SensorEncoderAssignment {
         clamp_min: f32,
         clamp_max: f32,
     ) -> Self {
-        Self {
-            source_group,
-            source_index,
-            target_neuron,
-            scale,
-            bias,
-            clamp_min,
-            clamp_max,
-        }
+        Self { source_group, source_index, target_neuron, scale, bias, clamp_min, clamp_max }
     }
     fn validate_local(&self, widths: (u16, u16, u16)) -> Result<(), ScaffoldContractError> {
         let width = match self.source_group {
             SensorEncoderSourceGroup::SensoryChannel => widths.0,
             SensorEncoderSourceGroup::Body => widths.1,
             SensorEncoderSourceGroup::Homeostasis => widths.2,
-            SensorEncoderSourceGroup::HeardLanguage | SensorEncoderSourceGroup::SemanticPrior => {
-                128
-            }
-            SensorEncoderSourceGroup::VisibleObject => {
-                crate::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u16
-            }
+            SensorEncoderSourceGroup::HeardLanguage | SensorEncoderSourceGroup::SemanticPrior => 128,
+            SensorEncoderSourceGroup::VisibleObject => crate::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u16,
         };
         if self.source_index >= width
-            || ![self.scale, self.bias, self.clamp_min, self.clamp_max]
-                .into_iter()
-                .all(f32::is_finite)
+            || ![self.scale, self.bias, self.clamp_min, self.clamp_max].into_iter().all(f32::is_finite)
             || self.clamp_min > self.clamp_max
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
@@ -148,7 +134,6 @@ impl SensorEncoderPlan {
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.canonical_digest
     }
-
     pub(super) fn try_new(
         sensor_profile: SensorProfile,
         assignments: Vec<SensorEncoderAssignment>,
@@ -166,11 +151,7 @@ impl SensorEncoderPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-
-    pub fn validate_against(
-        &self,
-        phenotype: &BrainPhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_local()?;
         if self.sensor_profile != phenotype.sensor_profile() {
             return Err(ScaffoldContractError::PhenotypeCompile);
@@ -186,39 +167,34 @@ impl SensorEncoderPlan {
         }
         Ok(())
     }
-
     pub(super) fn validate_against_inputs(
         &self,
         phenotype: &BrainPhenotype,
         inputs: &PhenotypeCompilerInputs,
     ) -> Result<(), ScaffoldContractError> {
         self.validate_against(phenotype)?;
-        let expected = if inputs
-            .foundation_abi()
-            .n2048_experimental_graph()
-            .is_some_and(|r| r.uses_anchored_sensor_layout())
-        {
-            super::io_compile::compile_anchored_encoder_v2(
-                inputs.genome(),
-                inputs.development(),
-                phenotype.lobe_layout(),
-                self.sensor_profile,
-            )?
-        } else {
-            super::io_compile::compile_encoder(
-                inputs.genome(),
-                inputs.development(),
-                phenotype.lobe_layout(),
-                self.sensor_profile,
-            )?
-        };
+        let expected =
+            if inputs.foundation_abi().n2048_experimental_graph().is_some_and(|r| r.uses_anchored_sensor_layout()) {
+                super::io_compile::compile_anchored_encoder_v2(
+                    inputs.genome(),
+                    inputs.development(),
+                    phenotype.lobe_layout(),
+                    self.sensor_profile,
+                )?
+            } else {
+                super::io_compile::compile_encoder(
+                    inputs.genome(),
+                    inputs.development(),
+                    phenotype.lobe_layout(),
+                    self.sensor_profile,
+                )?
+            };
         if self == &expected {
             Ok(())
         } else {
             Err(ScaffoldContractError::PhenotypeCompile)
         }
     }
-
     pub(super) fn validate_n2048_growth(
         &self,
         phenotype: &BrainPhenotype,
@@ -235,9 +211,7 @@ impl SensorEncoderPlan {
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        source
-            .sensor_encoder()
-            .validate_against_inputs(source, source_inputs)?;
+        source.sensor_encoder().validate_against_inputs(source, source_inputs)?;
         self.validate_against(phenotype)?;
         let assignments = source
             .sensor_encoder()
@@ -261,27 +235,16 @@ impl SensorEncoderPlan {
     }
     fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != ENCODER_SCHEMA_VERSION
-            || (
-                self.sensory_lane_count,
-                self.body_lane_count,
-                self.homeostasis_lane_count,
-            ) != (SENSORY_LANES, BODY_LANES, HOMEOSTASIS_LANES)
+            || (self.sensory_lane_count, self.body_lane_count, self.homeostasis_lane_count)
+                != (SENSORY_LANES, BODY_LANES, HOMEOSTASIS_LANES)
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        let widths = (
-            self.sensory_lane_count,
-            self.body_lane_count,
-            self.homeostasis_lane_count,
-        );
+        let widths = (self.sensory_lane_count, self.body_lane_count, self.homeostasis_lane_count);
         let mut previous = None;
         for assignment in &self.assignments {
             assignment.validate_local(widths)?;
-            let key = (
-                assignment.target_neuron,
-                assignment.source_group.raw(),
-                assignment.source_index,
-            );
+            let key = (assignment.target_neuron, assignment.source_group.raw(), assignment.source_index);
             if previous.is_some_and(|prior| prior >= key) {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
@@ -289,7 +252,6 @@ impl SensorEncoderPlan {
         }
         Ok(())
     }
-
     pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
         self.validate_shape()?;
         if self.recompute_digest()? != self.canonical_digest {
@@ -297,7 +259,6 @@ impl SensorEncoderPlan {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let mut digest = CanonicalDigestBuilder::new(ENCODER_DOMAIN);
         digest.write_u16(self.schema_version);

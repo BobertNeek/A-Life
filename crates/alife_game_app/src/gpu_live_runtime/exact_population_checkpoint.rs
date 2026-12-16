@@ -48,7 +48,6 @@ impl ExactPopulationCheckpointIdentityV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ManualCheckpointRequestV1 {
-    /// Minimum requested world tick that may satisfy this manual request.
     pub checkpoint_tick: Tick,
     pub destination: PathBuf,
 }
@@ -89,11 +88,9 @@ impl ExactPopulationCheckpointCoordinatorV1 {
     pub(super) const fn is_active(&self) -> bool {
         self.active.is_some()
     }
-
     pub(super) const fn stage(&self) -> ExactPopulationCheckpointStageV1 {
         self.stage
     }
-
     pub(super) fn active_identity(&self) -> Option<&ExactPopulationCheckpointIdentityV1> {
         self.active.as_ref()
     }
@@ -103,10 +100,24 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         self.stage = ExactPopulationCheckpointStageV1::Encoding;
     }
 
-    // Read-only evidence accessor used by coordinator and GPU feature tests.
     #[cfg(any(test, feature = "gpu-tests"))]
     pub(super) const fn checkpoint_needed_after_current(&self) -> bool {
         self.checkpoint_needed_after_current
+    }
+
+    fn start_transaction(
+        &mut self,
+        checkpoint_tick: Tick,
+        expected_base_digest: String,
+        initial_stage: ExactPopulationCheckpointStageV1,
+    ) -> Result<u64, ScaffoldContractError> {
+        let tx = self.next_transaction_id;
+        let next = tx.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let identity = ExactPopulationCheckpointIdentityV1::try_new(tx, checkpoint_tick, expected_base_digest)?;
+        self.active = Some(identity);
+        self.next_transaction_id = next;
+        self.stage = initial_stage;
+        Ok(tx)
     }
 
     pub(super) fn request_exact(
@@ -114,38 +125,27 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         checkpoint_tick: Tick,
         expected_base_digest: String,
     ) -> Result<ExactCheckpointRequestDispositionV1, ScaffoldContractError> {
-        if self.stage == ExactPopulationCheckpointStageV1::Failed {
+        use ExactCheckpointRequestDispositionV1 as D;
+        use ExactPopulationCheckpointStageV1 as S;
+        if self.stage == S::Failed {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         if let Some(active) = &self.active {
-            if active.checkpoint_tick == checkpoint_tick
-                && active.expected_base_digest == expected_base_digest
-            {
-                return Ok(ExactCheckpointRequestDispositionV1::CoalescedWithActive);
+            if active.checkpoint_tick == checkpoint_tick && active.expected_base_digest == expected_base_digest {
+                return Ok(D::CoalescedWithActive);
             }
-            if self.checkpoint_needed_after_current {
-                return Ok(ExactCheckpointRequestDispositionV1::FollowUpAlreadyQueued);
-            }
-            self.checkpoint_needed_after_current = true;
-            return Ok(ExactCheckpointRequestDispositionV1::FollowUpQueued);
+            return Ok(if self.checkpoint_needed_after_current {
+                D::FollowUpAlreadyQueued
+            } else {
+                self.checkpoint_needed_after_current = true;
+                D::FollowUpQueued
+            });
         }
-        if self.stage != ExactPopulationCheckpointStageV1::Idle {
+        if self.stage != S::Idle {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        let transaction_id = self.next_transaction_id;
-        let next_transaction_id = self
-            .next_transaction_id
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let identity = ExactPopulationCheckpointIdentityV1::try_new(
-            transaction_id,
-            checkpoint_tick,
-            expected_base_digest,
-        )?;
-        self.active = Some(identity);
-        self.next_transaction_id = next_transaction_id;
-        self.stage = ExactPopulationCheckpointStageV1::CaptureSubmitted;
-        Ok(ExactCheckpointRequestDispositionV1::Started { transaction_id })
+        let transaction_id = self.start_transaction(checkpoint_tick, expected_base_digest, S::CaptureSubmitted)?;
+        Ok(D::Started { transaction_id })
     }
 
     pub(super) fn admit_durable_recommit(
@@ -156,100 +156,51 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         if self.active.is_some() || self.stage != ExactPopulationCheckpointStageV1::Idle {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        let transaction_id = self.next_transaction_id;
-        let next_transaction_id = self
-            .next_transaction_id
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let identity = ExactPopulationCheckpointIdentityV1::try_new(
-            transaction_id,
+        self.start_transaction(
             checkpoint_tick,
             expected_base_digest,
-        )?;
-        self.active = Some(identity);
-        self.next_transaction_id = next_transaction_id;
-        self.stage = ExactPopulationCheckpointStageV1::DurablePermitInstalled;
-        Ok(transaction_id)
+            ExactPopulationCheckpointStageV1::DurablePermitInstalled,
+        )
     }
 
-    pub(super) fn request_manual(
-        &mut self,
-        request: ManualCheckpointRequestV1,
-    ) -> ExactCheckpointRequestDispositionV1 {
-        if self.stage == ExactPopulationCheckpointStageV1::Failed {
-            return ExactCheckpointRequestDispositionV1::Busy;
+    pub(super) fn request_manual(&mut self, request: ManualCheckpointRequestV1) -> ExactCheckpointRequestDispositionV1 {
+        use ExactCheckpointRequestDispositionV1 as D;
+        use ExactPopulationCheckpointStageV1 as S;
+        if self.stage == S::Failed {
+            return D::Busy;
         }
-        let Some(active_checkpoint_tick) =
-            self.active.as_ref().map(|active| active.checkpoint_tick)
-        else {
-            return ExactCheckpointRequestDispositionV1::Busy;
-        };
+        let Some(active_tick) = self.active.as_ref().map(|a| a.checkpoint_tick) else { return D::Busy };
+        let past_permit = matches!(self.stage, S::DeferredJournalPublishing | S::Complete);
         if let Some(pending) = self.pending_manual.as_mut() {
             if pending.destination != request.destination {
-                return ExactCheckpointRequestDispositionV1::Busy;
+                return D::Busy;
             }
             pending.checkpoint_tick = pending.checkpoint_tick.max(request.checkpoint_tick);
-            if active_checkpoint_tick < pending.checkpoint_tick
-                || matches!(
-                    self.stage,
-                    ExactPopulationCheckpointStageV1::DeferredJournalPublishing
-                        | ExactPopulationCheckpointStageV1::Complete
-                )
-            {
+            if active_tick < pending.checkpoint_tick || past_permit {
                 self.checkpoint_needed_after_current = true;
             }
-            return ExactCheckpointRequestDispositionV1::ManualCoalesced;
+            return D::ManualCoalesced;
         }
-        if active_checkpoint_tick < request.checkpoint_tick
-            || matches!(
-                self.stage,
-                ExactPopulationCheckpointStageV1::DeferredJournalPublishing
-                    | ExactPopulationCheckpointStageV1::Complete
-            )
-        {
+        if active_tick < request.checkpoint_tick || past_permit {
             self.checkpoint_needed_after_current = true;
         }
         self.pending_manual = Some(request);
-        ExactCheckpointRequestDispositionV1::ManualQueued
+        D::ManualQueued
     }
 
-    pub(super) fn transition(
-        &mut self,
-        next: ExactPopulationCheckpointStageV1,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn transition(&mut self, next: ExactPopulationCheckpointStageV1) -> Result<(), ScaffoldContractError> {
+        use ExactPopulationCheckpointStageV1 as S;
         let valid = matches!(
             (self.stage, next),
-            (
-                ExactPopulationCheckpointStageV1::CaptureSubmitted,
-                ExactPopulationCheckpointStageV1::MappingPending
-            ) | (
-                ExactPopulationCheckpointStageV1::MappingPending,
-                ExactPopulationCheckpointStageV1::CpuBytesReady
-            ) | (
-                ExactPopulationCheckpointStageV1::CpuBytesReady,
-                ExactPopulationCheckpointStageV1::Encoding
-            ) | (
-                ExactPopulationCheckpointStageV1::Encoding,
-                ExactPopulationCheckpointStageV1::ManifestPrepared
-            ) | (
-                ExactPopulationCheckpointStageV1::ManifestPrepared,
-                ExactPopulationCheckpointStageV1::CasCommitted
-            ) | (
-                ExactPopulationCheckpointStageV1::CasCommitted,
-                ExactPopulationCheckpointStageV1::ReloadValidated
-            ) | (
-                ExactPopulationCheckpointStageV1::ReloadValidated,
-                ExactPopulationCheckpointStageV1::DurablePermitInstalled
-            ) | (
-                ExactPopulationCheckpointStageV1::DurablePermitInstalled,
-                ExactPopulationCheckpointStageV1::DeferredJournalPublishing
-            ) | (
-                ExactPopulationCheckpointStageV1::DurablePermitInstalled,
-                ExactPopulationCheckpointStageV1::Complete
-            ) | (
-                ExactPopulationCheckpointStageV1::DeferredJournalPublishing,
-                ExactPopulationCheckpointStageV1::Complete
-            )
+            (S::CaptureSubmitted, S::MappingPending)
+                | (S::MappingPending, S::CpuBytesReady)
+                | (S::CpuBytesReady, S::Encoding)
+                | (S::Encoding, S::ManifestPrepared)
+                | (S::ManifestPrepared, S::CasCommitted)
+                | (S::CasCommitted, S::ReloadValidated)
+                | (S::ReloadValidated, S::DurablePermitInstalled)
+                | (S::DurablePermitInstalled, S::DeferredJournalPublishing | S::Complete)
+                | (S::DeferredJournalPublishing, S::Complete)
         );
         if !valid {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -268,16 +219,9 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         if self.stage != ExactPopulationCheckpointStageV1::DurablePermitInstalled {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        let active_checkpoint_tick = self
-            .active
-            .as_ref()
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?
-            .checkpoint_tick;
-        if self
-            .pending_manual
-            .as_ref()
-            .is_some_and(|request| request.checkpoint_tick > active_checkpoint_tick)
-        {
+        let active_tick =
+            self.active.as_ref().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?.checkpoint_tick;
+        if self.pending_manual.as_ref().is_some_and(|r| r.checkpoint_tick > active_tick) {
             return Ok(None);
         }
         Ok(self.pending_manual.take())
@@ -292,106 +236,67 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         }
         self.active = None;
         self.stage = ExactPopulationCheckpointStageV1::Idle;
-        let follow_up = std::mem::take(&mut self.checkpoint_needed_after_current);
-        Ok(follow_up)
+        Ok(std::mem::take(&mut self.checkpoint_needed_after_current))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ExactCheckpointRequestDispositionV1 as D;
+    use ExactPopulationCheckpointStageV1 as S;
 
     #[test]
-    fn transaction_order_is_strict_and_follow_up_is_one_bit() {
-        let mut coordinator = ExactPopulationCheckpointCoordinatorV1::default();
-        assert_eq!(
-            coordinator
-                .request_exact(Tick::new(10), "base-a".to_string())
-                .unwrap(),
-            ExactCheckpointRequestDispositionV1::Started { transaction_id: 1 }
-        );
-        assert_eq!(
-            coordinator
-                .request_exact(Tick::new(10), "base-a".to_string())
-                .unwrap(),
-            ExactCheckpointRequestDispositionV1::CoalescedWithActive
-        );
-        assert_eq!(
-            coordinator
-                .request_exact(Tick::new(11), "base-a".to_string())
-                .unwrap(),
-            ExactCheckpointRequestDispositionV1::FollowUpQueued
-        );
-        assert_eq!(
-            coordinator
-                .request_exact(Tick::new(12), "base-a".to_string())
-                .unwrap(),
-            ExactCheckpointRequestDispositionV1::FollowUpAlreadyQueued
-        );
-        assert!(coordinator.checkpoint_needed_after_current());
-        assert!(coordinator
-            .transition(ExactPopulationCheckpointStageV1::CasCommitted)
-            .is_err());
+    fn ordered_checkpoint_coalesces_follow_ups_and_fail_stops_on_terminal_error() {
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        assert_eq!(c.request_exact(Tick::new(10), "base-a".into()).unwrap(), D::Started { transaction_id: 1 });
+        assert_eq!(c.request_exact(Tick::new(10), "base-a".into()).unwrap(), D::CoalescedWithActive);
+        assert_eq!(c.request_exact(Tick::new(11), "base-a".into()).unwrap(), D::FollowUpQueued);
+        assert_eq!(c.request_exact(Tick::new(12), "base-a".into()).unwrap(), D::FollowUpAlreadyQueued);
+        assert!(c.checkpoint_needed_after_current());
+        assert!(c.transition(S::CasCommitted).is_err());
         for stage in [
-            ExactPopulationCheckpointStageV1::MappingPending,
-            ExactPopulationCheckpointStageV1::CpuBytesReady,
-            ExactPopulationCheckpointStageV1::Encoding,
-            ExactPopulationCheckpointStageV1::ManifestPrepared,
-            ExactPopulationCheckpointStageV1::CasCommitted,
-            ExactPopulationCheckpointStageV1::ReloadValidated,
-            ExactPopulationCheckpointStageV1::DurablePermitInstalled,
-            ExactPopulationCheckpointStageV1::Complete,
+            S::MappingPending,
+            S::CpuBytesReady,
+            S::Encoding,
+            S::ManifestPrepared,
+            S::CasCommitted,
+            S::ReloadValidated,
+            S::DurablePermitInstalled,
+            S::Complete,
         ] {
-            coordinator.transition(stage).unwrap();
+            c.transition(stage).unwrap();
         }
-        assert!(coordinator.finish().unwrap());
-        assert_eq!(coordinator.stage(), ExactPopulationCheckpointStageV1::Idle);
-    }
+        assert!(c.finish().unwrap());
+        assert_eq!(c.stage(), S::Idle);
 
-    #[test]
-    fn invalid_admission_and_terminal_failure_cannot_poison_or_retry() {
-        let mut coordinator = ExactPopulationCheckpointCoordinatorV1::default();
-        assert!(coordinator
-            .request_exact(Tick::new(30), String::new())
-            .is_err());
-        assert!(!coordinator.is_active());
-        assert_eq!(coordinator.stage(), ExactPopulationCheckpointStageV1::Idle);
-
-        coordinator
-            .request_exact(Tick::new(30), "base-c".to_string())
-            .unwrap();
-        let queued_manual = ManualCheckpointRequestV1 {
+        // An invalid follow-up must leave the coordinator idle and retryable.
+        assert!(c.request_exact(Tick::new(30), String::new()).is_err());
+        assert!(!c.is_active() && c.stage() == S::Idle);
+        assert_eq!(c.request_exact(Tick::new(30), "base-c".into()).unwrap(), D::Started { transaction_id: 2 });
+        let req = ManualCheckpointRequestV1 {
             checkpoint_tick: Tick::new(31),
             destination: PathBuf::from("manual-terminal.json"),
         };
-        assert_eq!(
-            coordinator.request_manual(queued_manual.clone()),
-            ExactCheckpointRequestDispositionV1::ManualQueued
-        );
-        coordinator.fail_stop();
-        assert!(coordinator.is_active());
-        assert_eq!(
-            coordinator.stage(),
-            ExactPopulationCheckpointStageV1::Failed
-        );
-        let snapshot = format!("{coordinator:?}");
+        assert_eq!(c.request_manual(req.clone()), D::ManualQueued);
+        c.fail_stop();
+        assert!(c.is_active() && c.stage() == S::Failed);
+        let snap = format!("{c:?}");
         assert!(matches!(
-            coordinator.request_exact(Tick::new(30), "base-c".to_string()),
+            c.request_exact(Tick::new(30), "base-c".into()),
             Err(ScaffoldContractError::ConsolidationGenerationMismatch)
         ));
-        assert_eq!(format!("{coordinator:?}"), snapshot);
         assert!(matches!(
-            coordinator.request_exact(Tick::new(31), "base-c".to_string()),
+            c.request_exact(Tick::new(31), "base-c".into()),
             Err(ScaffoldContractError::ConsolidationGenerationMismatch)
         ));
-        assert_eq!(format!("{coordinator:?}"), snapshot);
         assert_eq!(
-            coordinator.request_manual(ManualCheckpointRequestV1 {
+            c.request_manual(ManualCheckpointRequestV1 {
                 checkpoint_tick: Tick::new(99),
-                destination: queued_manual.destination.clone(),
+                destination: req.destination
             }),
-            ExactCheckpointRequestDispositionV1::Busy
+            D::Busy
         );
-        assert_eq!(format!("{coordinator:?}"), snapshot);
+        assert_eq!(format!("{c:?}"), snap);
     }
 }

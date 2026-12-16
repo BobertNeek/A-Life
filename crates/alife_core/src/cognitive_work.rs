@@ -63,7 +63,6 @@ impl CognitiveWorkCounters {
         counters.validate_contract()?;
         Ok(counters)
     }
-
     pub const fn zero() -> Self {
         Self {
             neural_updates: 0,
@@ -80,11 +79,9 @@ impl CognitiveWorkCounters {
             sleep_ops: 0,
         }
     }
-
     pub fn into_receipt(self) -> Result<CognitiveWorkReceipt, ScaffoldContractError> {
         CognitiveWorkReceipt::aggregate(self)
     }
-
     fn values(self) -> [u64; 12] {
         [
             self.neural_updates,
@@ -101,13 +98,8 @@ impl CognitiveWorkCounters {
             self.sleep_ops,
         ]
     }
-
     fn validate_counter_bounds(self) -> Result<(), ScaffoldContractError> {
-        if self
-            .values()
-            .into_iter()
-            .any(|value| value > MAX_COGNITIVE_WORK_COUNTER)
-        {
+        if self.values().into_iter().any(|value| value > MAX_COGNITIVE_WORK_COUNTER) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         Ok(())
@@ -137,29 +129,17 @@ pub struct CognitiveWorkCostPolicy {
 
 impl CognitiveWorkCostPolicy {
     pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            energy_per_work_unit: 0.0,
-        }
+        Self { enabled: false, energy_per_work_unit: 0.0 }
     }
-
     pub fn enabled(energy_per_work_unit: f32) -> Result<Self, ScaffoldContractError> {
-        let policy = Self {
-            enabled: true,
-            energy_per_work_unit,
-        };
+        let policy = Self { enabled: true, energy_per_work_unit };
         policy.validate_contract()?;
         Ok(policy)
     }
-
     pub const fn is_enabled(self) -> bool {
         self.enabled
     }
-
-    pub fn energy_debit(
-        &self,
-        receipt: &CognitiveWorkReceipt,
-    ) -> Result<f32, ScaffoldContractError> {
+    pub fn energy_debit(&self, receipt: &CognitiveWorkReceipt) -> Result<f32, ScaffoldContractError> {
         self.validate_contract()?;
         receipt.validate_contract()?;
         if !self.enabled {
@@ -242,7 +222,6 @@ impl CognitiveWorkReceipt {
         )
         .and_then(Self::aggregate)
     }
-
     pub fn aggregate(counters: CognitiveWorkCounters) -> Result<Self, ScaffoldContractError> {
         counters.validate_contract()?;
         let [neural_updates, synapses_evaluated, dendritic_ops, focal_target_ops, memory_ops, concept_ops, gap_ops, prediction_ops, replay_ops, structural_ops, learning_ops, sleep_ops] =
@@ -266,7 +245,6 @@ impl CognitiveWorkReceipt {
         };
         receipt.with_computed_total()
     }
-
     pub const fn zero() -> Self {
         Self {
             schema_version: COGNITIVE_WORK_SCHEMA_VERSION,
@@ -286,11 +264,9 @@ impl CognitiveWorkReceipt {
             policy_version: COGNITIVE_WORK_POLICY_VERSION,
         }
     }
-
     pub const fn attention_ops(&self) -> u64 {
         self.focal_target_ops
     }
-
     pub fn recompute_total(&self) -> Result<u64, ScaffoldContractError> {
         CognitiveWorkCounters {
             neural_updates: self.neural_updates,
@@ -308,19 +284,13 @@ impl CognitiveWorkReceipt {
         }
         .values()
         .into_iter()
-        .try_fold(0u64, |total, value| {
-            total
-                .checked_add(value)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)
-        })
+        .try_fold(0u64, |total, value| total.checked_add(value).ok_or(ScaffoldContractError::ScalarOutOfRange))
     }
-
     pub fn with_computed_total(mut self) -> Result<Self, ScaffoldContractError> {
         self.validate_counter_bounds()?;
         self.weighted_total = self.recompute_total()?;
         Ok(self)
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-COGNITIVE-WORK");
@@ -345,7 +315,6 @@ impl CognitiveWorkReceipt {
         builder.write_u16(self.policy_version);
         Ok(builder.finish256())
     }
-
     fn validate_counter_bounds(&self) -> Result<(), ScaffoldContractError> {
         CognitiveWorkCounters {
             neural_updates: self.neural_updates,
@@ -373,8 +342,7 @@ impl Default for CognitiveWorkReceipt {
 
 impl Validate for CognitiveWorkReceipt {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != COGNITIVE_WORK_SCHEMA_VERSION
-            || self.policy_version != COGNITIVE_WORK_POLICY_VERSION
+        if self.schema_version != COGNITIVE_WORK_SCHEMA_VERSION || self.policy_version != COGNITIVE_WORK_POLICY_VERSION
         {
             return Err(ScaffoldContractError::IncompatibleAbi {
                 kind: crate::SchemaKind::Experience,

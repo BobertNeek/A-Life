@@ -20,7 +20,6 @@ impl ProjectionType {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::FeedForward),
@@ -48,7 +47,6 @@ impl ActiveTilePolicy {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::EssentialReservation),
@@ -73,7 +71,6 @@ impl BiologicalPriority {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::Essential),
@@ -104,14 +101,7 @@ impl RoutingMask {
         update_cadence: UpdateCadence,
         priority: BiologicalPriority,
     ) -> Self {
-        Self {
-            source_lobe,
-            target_lobe,
-            projection_type,
-            active_tile_policy,
-            update_cadence,
-            priority,
-        }
+        Self { source_lobe, target_lobe, projection_type, active_tile_policy, update_cadence, priority }
     }
 }
 
@@ -126,51 +116,34 @@ impl RoutingMatrix {
             .iter()
             .copied()
             .filter(|mask| {
-                layout
-                    .region(mask.source_lobe)
-                    .is_some_and(|region| region.enabled)
-                    && layout
-                        .region(mask.target_lobe)
-                        .is_some_and(|region| region.enabled)
+                layout.region(mask.source_lobe).is_some_and(|region| region.enabled)
+                    && layout.region(mask.target_lobe).is_some_and(|region| region.enabled)
             })
             .collect();
         Self { routes }
     }
-
     pub fn from_masks(routes: Vec<RoutingMask>) -> Self {
         Self { routes }
     }
-
     pub fn masks(&self) -> &[RoutingMask] {
         &self.routes
     }
-
     pub fn push(&mut self, mask: RoutingMask) {
         self.routes.push(mask);
     }
-
     pub fn route(&self, source_lobe: LobeKind, target_lobe: LobeKind) -> Option<&RoutingMask> {
-        self.routes
-            .iter()
-            .find(|mask| mask.source_lobe == source_lobe && mask.target_lobe == target_lobe)
+        self.routes.iter().find(|mask| mask.source_lobe == source_lobe && mask.target_lobe == target_lobe)
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &RoutingMask> {
         self.routes.iter()
     }
-
     pub fn validate_for_layout(&self, layout: &LobeLayout) -> Result<(), ScaffoldContractError> {
         for (index, mask) in self.routes.iter().enumerate() {
-            let source_enabled = layout
-                .region(mask.source_lobe)
-                .is_some_and(|region| region.enabled);
-            let target_enabled = layout
-                .region(mask.target_lobe)
-                .is_some_and(|region| region.enabled);
+            let source_enabled = layout.region(mask.source_lobe).is_some_and(|region| region.enabled);
+            let target_enabled = layout.region(mask.target_lobe).is_some_and(|region| region.enabled);
             if !source_enabled || !target_enabled {
                 return Err(ScaffoldContractError::RoutingReferencesDisabledLobe);
             }
-
             if self.routes[index + 1..].iter().any(|other| {
                 other.source_lobe == mask.source_lobe
                     && other.target_lobe == mask.target_lobe
@@ -179,7 +152,6 @@ impl RoutingMatrix {
                 return Err(ScaffoldContractError::RoutingDuplicateMask);
             }
         }
-
         Ok(())
     }
 }

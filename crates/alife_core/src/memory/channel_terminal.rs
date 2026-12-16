@@ -5,10 +5,9 @@
 //! is not an estimate of an isolated channel's reward.
 
 use crate::{
-    channel_command_for_action, ActionKind, CandidateActionFamily, CandidateMemoryQueryV2,
-    CanonicalDigestBuilder, EpisodicDecisionKeyV2, ExperiencePatch, ExperienceSequenceId,
-    FinalizedMemoryRecall, MeasuredChannelObservation, MotorChannel, PhysicalActionOutcome,
-    PhysicalContactKind, ScaffoldContractError, Tick, Validate, WorldEntityId,
+    channel_command_for_action, ActionKind, CandidateActionFamily, CandidateMemoryQueryV2, CanonicalDigestBuilder,
+    EpisodicDecisionKeyV2, ExperiencePatch, ExperienceSequenceId, FinalizedMemoryRecall, MeasuredChannelObservation,
+    MotorChannel, PhysicalActionOutcome, PhysicalContactKind, ScaffoldContractError, Tick, Validate, WorldEntityId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +56,6 @@ struct Wire {
 
 impl TryFrom<Wire> for ChannelTerminalObservationV1 {
     type Error = ScaffoldContractError;
-
     fn try_from(wire: Wire) -> Result<Self, Self::Error> {
         let value = Self {
             schema_version: wire.schema_version,
@@ -103,25 +101,17 @@ impl ChannelTerminalObservationV1 {
         key.validate_contract()?;
         let query = key.query();
         let index = usize::from(query.candidate_index());
-        let candidate = frame
-            .candidates()
-            .get(index)
-            .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+        let candidate = frame.candidates().get(index).ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
         if recall.candidate_keys().get(index) != Some(key) {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         query.validate_against_frame(frame, candidate)?;
-
-        let bundle = patch
-            .selected_bundle()
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let bundle = patch.selected_bundle().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         let Some(command) = bundle.channels.iter().find(|c| c.channel == channel) else {
             return Ok(None);
         };
-        let expected = channel_command_for_action(
-            channel,
-            &candidate.to_command(query.organism_id(), command.confidence)?,
-        )?;
+        let expected =
+            channel_command_for_action(channel, &candidate.to_command(query.organism_id(), command.confidence)?)?;
         if command != &expected
             || frame
                 .candidates()
@@ -141,15 +131,8 @@ impl ChannelTerminalObservationV1 {
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        let target_entity = candidate
-            .target
-            .entity
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        let joint = patch
-            .outcome()
-            .joint
-            .as_ref()
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let target_entity = candidate.target.entity.ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let joint = patch.outcome().joint.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         let Some(physical) = joint.channel_outcomes.iter().find(|p| p.channel == channel) else {
             return Ok(None);
         };
@@ -159,19 +142,12 @@ impl ChannelTerminalObservationV1 {
         if physical.physical.target_entity != Some(target_entity) {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        let observed = joint
-            .channel_observations
-            .iter()
-            .find(|o| o.channel == channel)
-            .copied();
+        let observed = joint.channel_observations.iter().find(|o| o.channel == channel).copied();
         if observed.is_some_and(|o| !o.executed) {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        let physiology = patch
-            .outcome()
-            .measured_physiology
-            .as_ref()
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let physiology =
+            patch.outcome().measured_physiology.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         physiology.validate_contract()?;
         let (valence, pain, disappointment) = super::memory_consequence(patch.outcome());
         let mut observation = Self {
@@ -209,9 +185,7 @@ impl ChannelTerminalObservationV1 {
         let query = self.query();
         if self.schema_version != SCHEMA
             || self.channel != MotorChannel::Manipulation
-            || self
-                .channel_observation
-                .is_some_and(|o| o.channel != self.channel || !o.executed)
+            || self.channel_observation.is_some_and(|o| o.channel != self.channel || !o.executed)
             || self.physical.contact != PhysicalContactKind::Consumed
             || self.physical.target_entity != Some(self.target_entity)
             || query.action_family() != CandidateActionFamily::Ingest
@@ -232,7 +206,6 @@ impl ChannelTerminalObservationV1 {
         }
         Ok(())
     }
-
     pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let mut digest = CanonicalDigestBuilder::new(DOMAIN);
         digest.write_u16(self.schema_version);
@@ -249,11 +222,7 @@ impl ChannelTerminalObservationV1 {
                 digest.write_u16(observed.channel.canonical_key());
                 digest.write_bool(observed.executed);
                 digest.write_f32(observed.measured_intensity.raw())?;
-                for v in [
-                    observed.displacement.x,
-                    observed.displacement.y,
-                    observed.displacement.z,
-                ] {
+                for v in [observed.displacement.x, observed.displacement.y, observed.displacement.z] {
                     digest.write_f32(v)?;
                 }
             }
@@ -274,11 +243,7 @@ impl ChannelTerminalObservationV1 {
             }
             None => digest.write_none(),
         }
-        for v in [
-            self.physical.displacement.x,
-            self.physical.displacement.y,
-            self.physical.displacement.z,
-        ] {
+        for v in [self.physical.displacement.x, self.physical.displacement.y, self.physical.displacement.z] {
             digest.write_f32(v)?;
         }
         match self.physical.collision_normal {
@@ -302,7 +267,6 @@ impl ChannelTerminalObservationV1 {
         }
         Ok(digest.finish256())
     }
-
     pub const fn key(&self) -> &EpisodicDecisionKeyV2 {
         &self.key
     }

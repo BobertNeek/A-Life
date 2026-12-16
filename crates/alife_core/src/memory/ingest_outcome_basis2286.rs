@@ -21,10 +21,7 @@ impl IngestOutcomeWork2286 {
             self.cpu_transform,
         ]
         .into_iter()
-        .try_fold(0_u64, |a, b| {
-            a.checked_add(b)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)
-        })
+        .try_fold(0_u64, |a, b| a.checked_add(b).ok_or(ScaffoldContractError::ScalarOutOfRange))
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,9 +96,7 @@ impl OrdinaryIngestOutcomeBasis2286 {
             if c.family != CandidateActionFamily::Ingest {
                 continue;
             }
-            let row = rows
-                .next()
-                .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+            let row = rows.next().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
             actual += 1;
             if usize::from(row.candidate_index) != i {
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
@@ -162,11 +157,7 @@ pub(super) fn validate_support(
             }
         }
     }
-    if seen != usize::from(count)
-        || first != best
-        || !confidence.is_finite()
-        || !(0.0..=1.0).contains(&confidence)
-    {
+    if seen != usize::from(count) || first != best || !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
         return Err(ScaffoldContractError::InvalidMemoryQuery);
     }
     Ok((count > 0 && confidence > 0.0, actual))

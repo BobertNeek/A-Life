@@ -27,7 +27,7 @@ establish a speedup. No worker throughput gain has been measured yet.
 
 ## Host encoding measurements
 
-[Raw trials, source and binary identities, environment and limits](20261031-throughput-pipeline.json)
+[Raw trials, source and binary identities, environment and limits](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261031-throughput-pipeline.json)
 bind the measurements to trainer commit `c50ffdb9c00ec3c85fc825d736030aa4d978efea`
 on main `a1ea75a03b5f2cbbfa55b0034303cead85d439b7`. The replay worker is commit
 `ef668cc1bd50ca6e96fe0e64f0bc598b37919a70` and was not linked into this trainer assay.

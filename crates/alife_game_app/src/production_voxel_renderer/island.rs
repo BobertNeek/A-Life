@@ -23,6 +23,11 @@ use bevy::{
 
 #[derive(Resource)]
 pub(super) struct IslandActive;
+
+const VIEW_JUMP_SQUARED: f32 = 12. * 12.;
+const SOLID_PROP_DRAW_DISTANCE: f32 = 210.0;
+pub(super) const FIELD_FOV: f32 = 1.10;
+
 fn placements() -> &'static [Prop] {
     static PLACEMENTS: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
     PLACEMENTS.get_or_init(|| {
@@ -30,19 +35,13 @@ fn placements() -> &'static [Prop] {
             .expect("validated island prop placements")
     })
 }
-pub(super) fn has_baked_art(terrain: Option<&alife_world::WorldTerrain>) -> bool {
-    terrain.is_some_and(|terrain| {
-        terrain.binding() == alife_world::island_terrain().binding() || is_v2(terrain)
-    })
-}
 
-pub(super) fn is_v2(terrain: &alife_world::WorldTerrain) -> bool {
-    terrain.binding() == alife_world::island_v2_terrain().binding()
+pub(super) fn has_baked_art(t: Option<&alife_world::WorldTerrain>) -> bool {
+    t.is_some_and(|t| t.binding() == alife_world::island_terrain().binding() || is_v2(t))
 }
-
-// A cut to another part of the island cannot reuse the previous
-// terrain, foliage or shadow distances until the next timed refresh.
-const VIEW_JUMP_SQUARED: f32 = 12. * 12.;
+pub(super) fn is_v2(t: &alife_world::WorldTerrain) -> bool {
+    t.binding() == alife_world::island_v2_terrain().binding()
+}
 
 #[derive(Resource)]
 pub(super) struct IslandAssets {
@@ -61,23 +60,20 @@ pub(super) struct IslandAssets {
 }
 
 impl IslandAssets {
-    // At eye height the centre ray can graze a ridge, then hit the far bank
-    // a frame later. Keep detail at the displayed creature during follow.
-    // Picking, navigation and the map still use the real terrain intersection.
-    fn detail_focus(&self, camera: &Transform, projection: &Projection) -> Vec3 {
+    fn detail_focus(&self, cam: &Transform, proj: &Projection) -> Vec3 {
         self.follow_focus.unwrap_or_else(|| {
             if self.v2 {
-                island_detail_focus(camera, projection, &self.surface)
+                island_detail_focus(cam, proj, &self.surface)
             } else {
-                focus_on_surface(camera, &self.surface)
+                focus_on_surface(cam, &self.surface)
             }
         })
     }
-
-    pub(super) fn uses_field_shadows(&self, projection: &Projection) -> bool {
-        self.v2 && matches!(projection, Projection::Perspective(_))
+    pub(super) fn uses_field_shadows(&self, proj: &Projection) -> bool {
+        self.v2 && matches!(proj, Projection::Perspective(_))
     }
 }
+
 #[derive(Component)]
 pub(super) struct TerrainLod {
     materials: [Handle<StandardMaterial>; 3],
@@ -93,9 +89,6 @@ pub(super) struct PropRange {
     current: usize,
     tree: bool,
 }
-
-// Non-tree prop visibility must remain below the L2 selection cutoffs.
-const SOLID_PROP_DRAW_DISTANCE: f32 = 210.0;
 #[derive(Component)]
 pub(super) struct TerrainSun {
     enabled: bool,
@@ -106,14 +99,11 @@ impl TerrainSun {
     pub(super) const fn enabled(&self) -> bool {
         self.enabled
     }
-
     pub(super) const fn cascades(&self) -> usize {
         self.cascades
     }
-
     pub(super) fn set_shadow_config(&mut self, enabled: bool, cascades: usize) {
-        self.enabled = enabled;
-        self.cascades = cascades.max(1);
+        (self.enabled, self.cascades) = (enabled, cascades.max(1));
     }
 }
 
@@ -124,65 +114,34 @@ struct ShadowCascadeInputs {
     far: f32,
     field: bool,
 }
-
-impl ShadowCascadeInputs {
-    fn config(self) -> bevy::light::CascadeShadowConfig {
-        // A perspective frustum grows with distance. Keep the near cascades
-        // fixed in camera space as the focus crosses slopes and river banks.
-        // With three maps, cover the creature, clearing, then distant hills.
-        if self.field && self.count == 3 {
-            return bevy::light::CascadeShadowConfig {
-                minimum_distance: self.near,
-                bounds: vec![14., 40., self.far],
-                overlap_proportion: 0.12,
-            };
-        }
-        bevy::light::CascadeShadowConfigBuilder {
-            num_cascades: self.count,
-            minimum_distance: self.near,
-            maximum_distance: self.far,
-            first_cascade_far_bound: self.near + (self.far - self.near) * 0.55,
-            overlap_proportion: 0.18,
-        }
-        .build()
-    }
-}
-
-struct CachedShadowConfig {
-    inputs: ShadowCascadeInputs,
-    config: bevy::light::CascadeShadowConfig,
-}
-
-// Cache only the desired configuration. Each actual component is still checked
-// every eligible update, including newly spawned or externally edited lights.
 #[derive(Default)]
 pub(super) struct ShadowConfigCache {
-    current: Option<CachedShadowConfig>,
+    current: Option<(ShadowCascadeInputs, bevy::light::CascadeShadowConfig)>,
 }
 
 impl ShadowConfigCache {
-    fn desired(&mut self, inputs: ShadowCascadeInputs) -> &bevy::light::CascadeShadowConfig {
-        if self.current.as_ref().is_none_or(|c| c.inputs != inputs) {
-            self.current = Some(CachedShadowConfig {
-                inputs,
-                config: inputs.config(),
-            });
+    fn desired(&mut self, i: ShadowCascadeInputs) -> &bevy::light::CascadeShadowConfig {
+        if self.current.as_ref().is_none_or(|(old, _)| *old != i) {
+            let cfg = if i.field && i.count == 3 {
+                bevy::light::CascadeShadowConfig {
+                    minimum_distance: i.near,
+                    bounds: vec![14., 40., i.far],
+                    overlap_proportion: 0.12,
+                }
+            } else {
+                bevy::light::CascadeShadowConfigBuilder {
+                    num_cascades: i.count,
+                    minimum_distance: i.near,
+                    maximum_distance: i.far,
+                    first_cascade_far_bound: i.near + (i.far - i.near) * 0.55,
+                    overlap_proportion: 0.18,
+                }
+                .build()
+            };
+            self.current = Some((i, cfg));
         }
-        &self
-            .current
-            .as_ref()
-            .expect("desired cascade config")
-            .config
+        &self.current.as_ref().unwrap().1
     }
-}
-
-fn cascade_configs_equal(
-    actual: &bevy::light::CascadeShadowConfig,
-    desired: &bevy::light::CascadeShadowConfig,
-) -> bool {
-    actual.minimum_distance == desired.minimum_distance
-        && actual.overlap_proportion == desired.overlap_proportion
-        && actual.bounds == desired.bounds
 }
 
 #[derive(serde::Deserialize)]
@@ -193,58 +152,38 @@ struct Prop {
     yaw: f32,
 }
 
-fn grounded_prop_position(
-    kind: &str,
-    authored: [f32; 3],
-    surface: &alife_world::TerrainSurface,
-) -> Vec3 {
-    let mut position = Vec3::from_array(authored);
-    // Ground-centred plants follow the selected near-mesh triangles. Keep
-    // authored placements for trees and solid props with baked collision proxies.
-    if matches!(
-        kind,
-        "Grass" | "Fern" | "Flowers" | "BerryBush" | "CoastalShrub"
-    ) {
-        if let Some(height) = surface.height(position.x, position.z) {
-            position.y = height;
+fn grounded_prop_position(kind: &str, authored: [f32; 3], surface: &alife_world::TerrainSurface) -> Vec3 {
+    let mut p = Vec3::from_array(authored);
+    if matches!(kind, "Grass" | "Fern" | "Flowers" | "BerryBush" | "CoastalShrub") {
+        if let Some(h) = surface.height(p.x, p.z) {
+            p.y = h;
         }
     }
-    position
+    p
 }
 
-fn prop_view_state(
-    tree: bool,
-    draw_distance: f32,
-    distance: f32,
-    height: f32,
-) -> (Visibility, usize) {
-    let range = if tree {
-        draw_distance.max(height * 0.9)
-    } else {
-        draw_distance
-    };
-    let visibility = if distance < range && (tree || height < 240.0) {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    let lod = if height > 350.0 || distance > 240.0 {
-        2
-    } else if height > 80.0 || distance > 100.0 {
-        1
-    } else {
-        0
-    };
-    (visibility, lod)
+fn prop_view_state(tree: bool, draw_distance: f32, distance: f32, height: f32) -> (Visibility, usize) {
+    let range = if tree { draw_distance.max(height * 0.9) } else { draw_distance };
+    let vis = if distance < range && (tree || height < 240.0) { Visibility::Inherited } else { Visibility::Hidden };
+    (
+        vis,
+        if height > 350.0 || distance > 240.0 {
+            2
+        } else if height > 80.0 || distance > 100.0 {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 pub(super) fn stop(world: &mut World) {
     if let Some(island) = world.remove_resource::<IslandAssets>() {
         if island.wet {
-            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-            for (handle, dry) in island.terrain_roughness {
-                if let Some(material) = materials.get_mut(&handle) {
-                    material.perceptual_roughness = dry;
+            let mut mats = world.resource_mut::<Assets<StandardMaterial>>();
+            for (h, dry) in island.terrain_roughness {
+                if let Some(m) = mats.get_mut(&h) {
+                    m.perceptual_roughness = dry;
                 }
             }
         }
@@ -254,63 +193,38 @@ pub(super) fn stop(world: &mut World) {
     world.remove_resource::<materials::IslandMaterials>();
     world.remove_resource::<foliage::WindMaterials>();
 }
+
 pub(super) fn start(world: &mut World) {
-    let Some(selected) = world.get_resource::<creature_grounding::SelectedTerrain>() else {
-        return;
-    };
-    if !has_baked_art(Some(&selected.0)) {
+    let Some(sel) = world.get_resource::<creature_grounding::SelectedTerrain>() else { return };
+    if !has_baked_art(Some(&sel.0)) {
         return;
     }
-    let v2 = is_v2(&selected.0);
-    let sanctuary = v2.then(|| selected.0.clone());
-    let surface = selected.0.surface().clone();
+    let (v2, sanctuary, surface) = (is_v2(&sel.0), is_v2(&sel.0).then(|| sel.0.clone()), sel.0.surface().clone());
     stop(world);
     world.insert_resource(IslandActive);
-    let mut lights = world.query_filtered::<(
-        Entity,
-        &DirectionalLight,
-        Option<&bevy::light::CascadeShadowConfig>,
-    ), With<Fvr04ProductionRuntimeSceneRoot>>();
-    let suns: Vec<_> = lights
-        .iter(world)
-        .map(|(e, l, c)| {
-            (
-                e,
-                TerrainSun {
-                    enabled: l.shadows_enabled,
-                    cascades: c.map_or(1, |c| c.bounds.len()),
-                },
-            )
-        })
-        .collect();
-    for (entity, sun) in suns {
-        world.entity_mut(entity).insert(sun);
+    let suns: Vec<_> = world.query_filtered::<(Entity, &DirectionalLight, Option<&bevy::light::CascadeShadowConfig>), With<Fvr04ProductionRuntimeSceneRoot>>()
+        .iter(world).map(|(e, l, c)| (e, TerrainSun { enabled: l.shadows_enabled, cascades: c.map_or(1, |c| c.bounds.len()) })).collect();
+    for (e, sun) in suns {
+        world.entity_mut(e).insert(sun);
     }
-    let Some(server) = world.get_resource::<AssetServer>() else {
-        return;
-    };
-    let mut handles = BTreeMap::new();
+    let Some(server) = world.get_resource::<AssetServer>() else { return };
+    let mut props = BTreeMap::new();
     if !v2 {
         for p in placements() {
-            handles
-                .entry(p.kind.clone())
-                .or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
+            props.entry(p.kind.clone()).or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
         }
     }
-    let terrain = server.load(if v2 {
-        "landscape/island-v2/terrain-chunks.glb"
-    } else {
-        "landscape/island/terrain-chunks.glb"
-    });
+    let terrain =
+        server.load(if v2 { "landscape/island-v2/terrain-chunks.glb" } else { "landscape/island/terrain-chunks.glb" });
     let details: Vec<(String, Handle<Scene>)> = if v2 {
         ["inland-water", "surface-detail"]
             .into_iter()
-            .map(|name| {
-                let scene = server.load(
-                    bevy::gltf::GltfAssetLabel::Scene(0)
-                        .from_asset(format!("landscape/island-v2/{name}.glb")),
-                );
-                (name.to_owned(), scene)
+            .map(|n| {
+                (
+                    n.to_owned(),
+                    server
+                        .load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset(format!("landscape/island-v2/{n}.glb"))),
+                )
             })
             .collect()
     } else {
@@ -322,21 +236,15 @@ pub(super) fn start(world: &mut World) {
         0.0,
         surface.origin_z + (surface.depth - 1) as f32 * surface.spacing * 0.5,
     );
-    let bootstrap_mesh = world
-        .resource_mut::<Assets<Mesh>>()
-        .add(bootstrap_surface(&surface));
-    let bootstrap_material =
-        world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial {
-                perceptual_roughness: 1.0,
-                ..default()
-            });
+    let bmesh = world.resource_mut::<Assets<Mesh>>().add(bootstrap_surface(&surface));
+    let bmat = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial { perceptual_roughness: 1.0, ..default() });
     let bootstrap_ground = world
         .spawn((
             Name::new("Island while detailed terrain streams"),
-            Mesh3d(bootstrap_mesh),
-            MeshMaterial3d(bootstrap_material),
+            Mesh3d(bmesh),
+            MeshMaterial3d(bmat),
             NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
             Fvr04ProductionRuntimeSceneRoot,
@@ -344,7 +252,7 @@ pub(super) fn start(world: &mut World) {
         .id();
     world.insert_resource(IslandAssets {
         terrain,
-        props: handles,
+        props,
         v2,
         surface: surface.clone(),
         spawned: false,
@@ -358,8 +266,8 @@ pub(super) fn start(world: &mut World) {
     });
     if v2 {
         materials::spawn(world, &surface, size, center);
-        if let Some(terrain) = sanctuary.as_ref() {
-            sanctuary_render::start(world, terrain);
+        if let Some(t) = sanctuary.as_ref() {
+            sanctuary_render::start(world, t);
         }
         atmosphere::spawn_particles(world, &surface);
         for (name, scene) in details {
@@ -380,13 +288,12 @@ pub(super) fn start(world: &mut World) {
     }
     nursery::plant(world, &surface);
     let (mesh, mut material, images) = terrain_water::island_water(&surface, size, center);
-    let [shore, ripple] = images.map(|image| world.resource_mut::<Assets<Image>>().add(image));
-    material.base_color_texture = Some(shore);
-    material.normal_map_texture = Some(ripple);
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
-    let water = world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(material);
+    let [shore, ripple] = images.map(|i| world.resource_mut::<Assets<Image>>().add(i));
+    (material.base_color_texture, material.normal_map_texture) = (Some(shore), Some(ripple));
+    let (mesh, water) = (
+        world.resource_mut::<Assets<Mesh>>().add(mesh),
+        world.resource_mut::<Assets<StandardMaterial>>().add(material),
+    );
     world.spawn((
         Name::new("Approved terrain water"),
         Mesh3d(mesh),
@@ -397,6 +304,7 @@ pub(super) fn start(world: &mut World) {
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_water(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
@@ -413,44 +321,27 @@ fn register_water(
     mut commands: Commands,
 ) {
     let mut water = water_surface::BakedWater::new(&island.surface);
-    for entity in children.iter_descendants(ready.entity) {
-        commands
-            .entity(entity)
-            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
-        if let (Ok((handle, art_material)), Ok(pose)) = (
-            geometry.get(entity),
-            transforms.compute_global_transform(entity),
-        ) {
-            let waterfall = names
-                .get(entity)
-                .is_ok_and(|name| name.contains("Mist_Falls"))
-                || parents.get(entity).is_ok_and(|parent| {
-                    names
-                        .get(parent.parent())
-                        .is_ok_and(|name| name.contains("Mist_Falls"))
-                });
-            let material = materials.freshwater(waterfall);
-            if waterfall {
-                if let Some(mesh) = meshes.get_mut(&handle.0) {
-                    water_surface::smooth_chute_normals(mesh);
-                }
+    for e in children.iter_descendants(ready.entity) {
+        commands.entity(e).insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        let (Ok((handle, art_mat)), Ok(pose)) = (geometry.get(e), transforms.compute_global_transform(e)) else {
+            continue;
+        };
+        let wf = names.get(e).is_ok_and(|n| n.contains("Mist_Falls"))
+            || parents.get(e).is_ok_and(|p| names.get(p.parent()).is_ok_and(|n| n.contains("Mist_Falls")));
+        let mat_h = materials.freshwater(wf);
+        if wf {
+            if let Some(m) = meshes.get_mut(&handle.0) {
+                water_surface::smooth_chute_normals(m);
             }
-            commands
-                .entity(entity)
-                .remove::<MeshMaterial3d<StandardMaterial>>()
-                .insert(MeshMaterial3d(material.clone()));
-            if let Some(mesh) = meshes.get(&handle.0) {
-                water.mesh(mesh, &pose);
-                if let Some(material) = waters.get_mut(&material) {
-                    let edge = waterfall
-                        .then(|| water_surface::feathered_waterfall_edges(mesh))
-                        .flatten()
-                        .map(|image| images.add(image));
-                    let detail = art_materials
-                        .get(art_material)
-                        .and_then(|art| art.normal_map_texture.clone());
-                    material.bind_surface_detail(edge, detail);
-                }
+        }
+        commands.entity(e).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(mat_h.clone()));
+        if let Some(m) = meshes.get(&handle.0) {
+            water.mesh(m, &pose);
+            if let Some(mat) = waters.get_mut(&mat_h) {
+                mat.bind_surface_detail(
+                    wf.then(|| water_surface::feathered_waterfall_edges(m)).flatten().map(|i| images.add(i)),
+                    art_materials.get(art_mat).and_then(|a| a.normal_map_texture.clone()),
+                );
             }
         }
     }
@@ -474,161 +365,101 @@ fn light_ground_cover(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
 ) {
-    let mut adjusted_meshes = std::collections::HashSet::new();
-    let mut adjusted_materials = std::collections::HashSet::new();
-    for entity in children.iter_descendants(ready.entity) {
-        commands
-            .entity(entity)
-            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
-        if let Ok((handle, material)) = geometry.get(entity) {
-            commands
-                .entity(entity)
-                .insert(foliage::WindSurface::AuthoredGroundCover);
-            if adjusted_meshes.insert(handle.id()) {
-                if let Some(mesh) = meshes.get_mut(&handle.0) {
-                    mesh.insert_attribute(
-                        Mesh::ATTRIBUTE_NORMAL,
-                        vec![[0., 1., 0.]; mesh.count_vertices()],
-                    );
-                }
+    let (mut sm, mut smat) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for e in children.iter_descendants(ready.entity) {
+        commands.entity(e).insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        let Ok((h, mat)) = geometry.get(e) else { continue };
+        commands.entity(e).insert(foliage::WindSurface::AuthoredGroundCover);
+        if sm.insert(h.id()) {
+            if let Some(m) = meshes.get_mut(&h.0) {
+                m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; m.count_vertices()]);
             }
-            if adjusted_materials.insert(material.id()) {
-                if let Some(material) = materials.get_mut(&material.0) {
-                    // Both card faces are visible and use the same upward lighting normal.
-                    material.cull_mode = None;
-                    material.double_sided = false;
-                    material.perceptual_roughness = 1.;
-                }
+        }
+        if smat.insert(mat.id()) {
+            if let Some(m) = materials.get_mut(&mat.0) {
+                (m.cull_mode, m.double_sided, m.perceptual_roughness) = (None, false, 1.);
             }
         }
     }
-}
-/// The real island is immediately visible, even while the authored glTF is
-/// streaming. The coarse mesh samples the same immutable heightfield and never
-/// participates in picking, collision, or the simulation.
-fn bootstrap_surface(surface: &alife_world::TerrainSurface) -> Mesh {
-    let samples = |count| {
-        (0..count - 1)
-            .step_by(4)
-            .chain(std::iter::once(count - 1))
-            .collect::<Vec<usize>>()
-    };
-    let xs = samples(surface.width);
-    let zs = samples(surface.depth);
-    let mut positions = Vec::with_capacity(xs.len() * zs.len());
-    let mut colors = Vec::with_capacity(positions.capacity());
-    let mut indices = Vec::with_capacity((xs.len() - 1) * (zs.len() - 1) * 6);
-    for (j, &z) in zs.iter().enumerate() {
-        for (i, &x) in xs.iter().enumerate() {
-            let wx = surface.origin_x + x as f32 * surface.spacing;
-            let wz = surface.origin_z + z as f32 * surface.spacing;
-            let h = surface.height(wx, wz).unwrap_or(0.0);
-            positions.push([wx, h, wz]);
-            let grass = ((h - 1.0) / 2.5).clamp(0., 1.);
-            let grain = (wx * 0.23 + wz * 0.41).sin() * 0.014;
-            colors.push([
-                0.46 - 0.23 * grass + grain,
-                0.40 - 0.085 * grass + grain,
-                0.26 - 0.12 * grass + grain,
-                1.0,
-            ]);
-            if i + 1 < xs.len() && j + 1 < zs.len() {
-                let a = positions.len() as u32 - 1;
-                let b = a + xs.len() as u32;
-                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
-            }
-        }
-    }
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(Indices::U32(indices));
-    mesh.compute_smooth_normals();
-    mesh
 }
 
-pub(super) fn view_height(projection: &Projection) -> f32 {
-    match projection {
-        Projection::Orthographic(p) => match p.scaling_mode {
-            bevy::camera::ScalingMode::FixedVertical { viewport_height } => {
-                viewport_height * p.scale
+fn bootstrap_surface(surface: &alife_world::TerrainSurface) -> Mesh {
+    let samples = |n| (0..n - 1).step_by(4).chain(std::iter::once(n - 1)).collect::<Vec<usize>>();
+    let (xs, zs) = (samples(surface.width), samples(surface.depth));
+    let (mut pos, mut col, mut idx) = (
+        Vec::with_capacity(xs.len() * zs.len()),
+        Vec::with_capacity(xs.len() * zs.len()),
+        Vec::with_capacity((xs.len() - 1) * (zs.len() - 1) * 6),
+    );
+    for (j, &z) in zs.iter().enumerate() {
+        for (i, &x) in xs.iter().enumerate() {
+            let (wx, wz) =
+                (surface.origin_x + x as f32 * surface.spacing, surface.origin_z + z as f32 * surface.spacing);
+            let h = surface.height(wx, wz).unwrap_or(0.0);
+            pos.push([wx, h, wz]);
+            let (g, grain) = (((h - 1.0) / 2.5).clamp(0., 1.), (wx * 0.23 + wz * 0.41).sin() * 0.014);
+            col.push([0.46 - 0.23 * g + grain, 0.40 - 0.085 * g + grain, 0.26 - 0.12 * g + grain, 1.0]);
+            if i + 1 < xs.len() && j + 1 < zs.len() {
+                let a = pos.len() as u32 - 1;
+                let b = a + xs.len() as u32;
+                idx.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
+        }
+    }
+    let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(Indices::U32(idx));
+    m.compute_smooth_normals();
+    m
+}
+
+pub(super) fn view_height(proj: &Projection) -> f32 {
+    match proj {
+        Projection::Orthographic(p) => match p.scaling_mode {
+            ScalingMode::FixedVertical { viewport_height } => viewport_height * p.scale,
             _ => p.area.height(),
         },
         _ => 30.0,
     }
 }
 
-pub(super) const FIELD_FOV: f32 = 1.10;
-
 pub(super) fn field_view(target: Vec3) -> Transform {
     let focus = target + Vec3::Y * 0.70;
     Transform::from_translation(focus + Vec3::new(2.0, 4.65, 23.7)).looking_at(focus, Vec3::Y)
 }
-pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::TerrainSurface) -> Vec3 {
-    let d = camera.rotation * Vec3::NEG_Z;
+
+pub(super) fn focus_on_surface(cam: &Transform, surface: &alife_world::TerrainSurface) -> Vec3 {
+    let (d, c) = (cam.rotation * Vec3::NEG_Z, cam.translation);
     surface
-        .ray_hit(
-            Vec3f::new(
-                camera.translation.x,
-                camera.translation.y,
-                camera.translation.z,
-            ),
-            Vec3f::new(d.x, d.y, d.z),
-            10000.0,
-        )
+        .ray_hit(Vec3f::new(c.x, c.y, c.z), Vec3f::new(d.x, d.y, d.z), 10000.0)
         .map(|p| Vec3::new(p.x, p.y, p.z))
-        .unwrap_or_else(|| camera.translation + d * (-camera.translation.y / d.y.min(-0.01)))
+        .unwrap_or_else(|| c + d * (-c.y / d.y.min(-0.01)))
 }
 
-// A level or upward ray can miss the island or cross a distant ridge.
-// Keep foreground detail around the viewer in either case. Let the footprint
-// grow with altitude for aerial views. Orthographic cameras have an artificial
-// setback and must keep their original intersection.
-fn island_detail_focus(
-    camera: &Transform,
-    projection: &Projection,
-    surface: &alife_world::TerrainSurface,
-) -> Vec3 {
-    let hit = focus_on_surface(camera, surface);
-    if !matches!(projection, Projection::Perspective(_)) {
+fn island_detail_focus(cam: &Transform, proj: &Projection, surface: &alife_world::TerrainSurface) -> Vec3 {
+    let hit = focus_on_surface(cam, surface);
+    if !matches!(proj, Projection::Perspective(_)) {
         return hit;
     }
-    let eye = camera.translation;
+    let eye = cam.translation;
     let floor = surface.height(eye.x, eye.z).unwrap_or(0.);
     let reach = (2. * (eye.y - floor)).max(18.);
-    let delta = hit.xz() - eye.xz();
-    if delta.length_squared() <= reach * reach && camera.forward().y < 0. {
+    if (hit.xz() - eye.xz()).length_squared() <= reach * reach && cam.forward().y < 0. {
         return hit;
     }
-    let at = eye.xz() + camera.forward().xz().normalize_or_zero() * reach;
+    let at = eye.xz() + cam.forward().xz().normalize_or_zero() * reach;
     Vec3::new(at.x, surface.height(at.x, at.y).unwrap_or(floor), at.y)
 }
 
-/// Orthographic eye placement backs far away to keep terrain below its near
-/// plane. The viewing footprint, rather than that synthetic origin, controls LOD.
-pub(super) fn viewing_eye(
-    camera: &Transform,
-    projection: &Projection,
-    surface: Option<&alife_world::TerrainSurface>,
-) -> Vec3 {
-    let (Projection::Orthographic(view), Some(surface)) = (projection, surface) else {
-        return camera.translation;
-    };
-    let height = match view.scaling_mode {
-        ScalingMode::FixedVertical { viewport_height } => viewport_height * view.scale,
-        _ => view.area.height(),
-    };
-    focus_on_surface(camera, surface) + camera.rotation * Vec3::Z * height
+pub(super) fn viewing_eye(cam: &Transform, proj: &Projection, surface: Option<&alife_world::TerrainSurface>) -> Vec3 {
+    match (proj, surface) {
+        (Projection::Orthographic(_), Some(s)) => focus_on_surface(cam, s) + cam.rotation * Vec3::Z * view_height(proj),
+        _ => cam.translation,
+    }
 }
-#[allow(
-    clippy::too_many_arguments,
-    clippy::type_complexity,
-    reason = "Bevy injects independent ECS system parameters and disjoint component queries."
-)]
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update(
     mut commands: Commands,
     time: Res<Time>,
@@ -638,13 +469,7 @@ pub(super) fn update(
     standard_materials: Option<Res<Assets<StandardMaterial>>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut chunks: Query<
-        (
-            &mut Mesh3d,
-            Option<&mut MeshMaterial3d<StandardMaterial>>,
-            &mut TerrainLod,
-            Entity,
-            Has<NotShadowCaster>,
-        ),
+        (&mut Mesh3d, Option<&mut MeshMaterial3d<StandardMaterial>>, &mut TerrainLod, Entity, Has<NotShadowCaster>),
         Without<PropRange>,
     >,
     mut props: Query<(&mut Mesh3d, &mut Visibility, &mut PropRange), Without<TerrainLod>>,
@@ -652,59 +477,36 @@ pub(super) fn update(
     creatures: Query<(&Transform, &ProductionCreatureAssemblyRoot)>,
     follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
-    mut suns: Query<(
-        &mut DirectionalLight,
-        &mut bevy::light::CascadeShadowConfig,
-        &TerrainSun,
-    )>,
+    mut suns: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig, &TerrainSun)>,
     mut shadow_configs: Local<ShadowConfigCache>,
 ) {
-    let Some(mut assets) = assets else {
-        return;
-    };
-    let (Some(gltfs), Some(gltf_meshes)) = (gltfs, gltf_meshes) else {
-        return;
-    };
-    let Some((camera, projection)) = cameras.iter().next() else {
-        return;
-    };
+    let (Some(mut assets), Some(gltfs), Some(gltf_meshes)) = (assets, gltfs, gltf_meshes) else { return };
+    let Some((camera, projection)) = cameras.iter().next() else { return };
     if !assets.spawned {
-        let Some(terrain) = gltfs.get(&assets.terrain) else {
-            return;
-        };
+        let Some(terrain) = gltfs.get(&assets.terrain) else { return };
         if assets.props.values().any(|h| gltfs.get(h).is_none()) {
             return;
         }
         let surface = &assets.surface;
-        let mut material_handles = BTreeMap::new();
-        let nx = (surface.width - 1).div_ceil(32);
-        let nz = (surface.depth - 1).div_ceil(32);
+        let (mut mat_handles, nx, nz) =
+            (BTreeMap::new(), (surface.width - 1).div_ceil(32), (surface.depth - 1).div_ceil(32));
         for z in 0..nz {
             for x in 0..nx {
-                let mesh_for = |level| {
-                    let name = format!("Island_{x}_{z}_L{level}");
+                let mf = |l| {
                     gltf_meshes
-                        .get(&terrain.named_meshes[name.as_str()])
+                        .get(&terrain.named_meshes[format!("Island_{x}_{z}_L{l}").as_str()])
                         .expect("approved chunk")
                 };
-                let levels =
-                    std::array::from_fn(|level| mesh_for(level).primitives[0].mesh.clone());
-                let materials = std::array::from_fn(|level| {
-                    mesh_for(level).primitives[0]
-                        .material
-                        .clone()
-                        .expect("approved terrain material")
-                });
-                for handle in &materials {
-                    material_handles
-                        .entry(handle.id())
-                        .or_insert_with(|| handle.clone());
+                let levels = std::array::from_fn(|l| mf(l).primitives[0].mesh.clone());
+                let materials =
+                    std::array::from_fn(|l| mf(l).primitives[0].material.clone().expect("approved terrain material"));
+                for h in &materials {
+                    mat_handles.entry(h.id()).or_insert_with(|| h.clone());
                 }
-                let cx = surface.origin_x
-                    + (x * 32 + 16).min(surface.width - 1) as f32 * surface.spacing;
-                let cz = surface.origin_z
-                    + (z * 32 + 16).min(surface.depth - 1) as f32 * surface.spacing;
-                let center = Vec3::new(cx, surface.height(cx, cz).unwrap_or(0.0), cz);
+                let (cx, cz) = (
+                    surface.origin_x + (x * 32 + 16).min(surface.width - 1) as f32 * surface.spacing,
+                    surface.origin_z + (z * 32 + 16).min(surface.depth - 1) as f32 * surface.spacing,
+                );
                 commands.spawn((
                     Name::new(format!("Island chunk {x}/{z}")),
                     Mesh3d(levels[0].clone()),
@@ -713,20 +515,21 @@ pub(super) fn update(
                     TerrainLod {
                         meshes: levels,
                         materials,
-                        center,
+                        center: Vec3::new(cx, surface.height(cx, cz).unwrap_or(0.0), cz),
                         current: 0,
                     },
                     Fvr04ProductionRuntimeSceneRoot,
                 ));
             }
         }
-        let mut shared_prop_material = None;
-        let prop_placements = if assets.v2 { &[] } else { placements() };
-        for p in prop_placements {
+        let mut shared_mat = None;
+        for p in if assets.v2 { &[] } else { placements() } {
             let gltf = gltfs.get(&assets.props[&p.kind]).unwrap();
-            let position = grounded_prop_position(&p.kind, p.position, surface);
-            let tree = matches!(p.kind.as_str(), "Broadleaf" | "Conifer" | "Sapling");
-            let small = matches!(p.kind.as_str(), "Grass" | "Fern" | "Flowers");
+            let (pos, tree, small) = (
+                grounded_prop_position(&p.kind, p.position, surface),
+                matches!(p.kind.as_str(), "Broadleaf" | "Conifer" | "Sapling"),
+                matches!(p.kind.as_str(), "Grass" | "Fern" | "Flowers"),
+            );
             let distance = if small {
                 45.0
             } else if tree {
@@ -734,147 +537,119 @@ pub(super) fn update(
             } else {
                 SOLID_PROP_DRAW_DISTANCE
             };
-            let primitive = &gltf_meshes
-                .get(&gltf.named_meshes[format!("{}_L0", p.kind).as_str()])
-                .unwrap()
-                .primitives[0];
-            let levels = std::array::from_fn(|level| {
-                gltf_meshes
-                    .get(&gltf.named_meshes[format!("{}_L{level}", p.kind).as_str()])
-                    .unwrap()
-                    .primitives[0]
+            let prim0 = &gltf_meshes.get(&gltf.named_meshes[format!("{}_L0", p.kind).as_str()]).unwrap().primitives[0];
+            let levels = std::array::from_fn(|l| {
+                gltf_meshes.get(&gltf.named_meshes[format!("{}_L{l}", p.kind).as_str()]).unwrap().primitives[0]
                     .mesh
                     .clone()
             });
-            let material = shared_prop_material
-                .get_or_insert_with(|| primitive.material.clone().unwrap())
-                .clone();
-            let mut entity = commands.spawn((
+            let mat = shared_mat.get_or_insert_with(|| prim0.material.clone().unwrap()).clone();
+            let mut e = commands.spawn((
                 Name::new(format!("Island {}", p.kind)),
                 Mesh3d(levels[0].clone()),
-                MeshMaterial3d(material),
-                Transform::from_translation(position)
+                MeshMaterial3d(mat),
+                Transform::from_translation(pos)
                     .with_scale(Vec3::splat(p.scale))
                     .with_rotation(Quat::from_rotation_y(p.yaw)),
-                PropRange {
-                    position,
-                    distance,
-                    meshes: levels,
-                    current: 0,
-                    tree,
-                },
+                PropRange { position: pos, distance, meshes: levels, current: 0, tree },
                 Visibility::Hidden,
                 Fvr04ProductionRuntimeSceneRoot,
             ));
             if small {
-                entity.insert(NotShadowCaster);
+                e.insert(NotShadowCaster);
             }
         }
         info!("Island loaded: {nx}x{nz} terrain chunks, shared prop meshes, 3 LODs");
-        if let Some(materials) = standard_materials.as_deref() {
+        if let Some(mats) = standard_materials.as_deref() {
             if assets.v2 {
-                let mut textures = BTreeMap::new();
-                for material in material_handles
-                    .values()
-                    .filter_map(|handle| materials.get(handle))
-                {
-                    for image in [
-                        &material.base_color_texture,
-                        &material.normal_map_texture,
-                        &material.metallic_roughness_texture,
-                        &material.occlusion_texture,
+                let mut tex = BTreeMap::new();
+                for m in mat_handles.values().filter_map(|h| mats.get(h)) {
+                    for img in [
+                        &m.base_color_texture,
+                        &m.normal_map_texture,
+                        &m.metallic_roughness_texture,
+                        &m.occlusion_texture,
                     ]
                     .into_iter()
                     .flatten()
                     {
-                        textures.entry(image.id()).or_insert_with(|| image.clone());
+                        tex.entry(img.id()).or_insert_with(|| img.clone());
                     }
                 }
-                assets.terrain_textures.extend(textures.into_values());
+                assets.terrain_textures.extend(tex.into_values());
             }
-            assets.terrain_roughness = material_handles
+            assets.terrain_roughness = mat_handles
                 .into_values()
-                .filter_map(|handle| {
-                    Some((handle.clone(), materials.get(&handle)?.perceptual_roughness))
-                })
+                .filter_map(|h| Some((h.clone(), mats.get(&h)?.perceptual_roughness)))
                 .collect();
         }
-        if let Some(ground) = assets.bootstrap_ground.take() {
-            commands.entity(ground).despawn();
+        if let Some(g) = assets.bootstrap_ground.take() {
+            commands.entity(g).despawn();
         }
         assets.spawned = true;
     }
     if let Some(images) = images.as_deref_mut() {
         let aniso = gfx.as_deref().map_or(8, |g| g.anisotropy_clamp);
-        if let Some(index) = assets
-            .terrain_textures
-            .iter()
-            .position(|handle| images.contains(handle))
-        {
-            let handle = assets.terrain_textures.swap_remove(index);
-            if let Some(image) = images.get_mut(&handle) {
-                materials::filter_terrain_texture_with_anisotropy(image, aniso);
+        if let Some(i) = assets.terrain_textures.iter().position(|h| images.contains(h)) {
+            let h = assets.terrain_textures.swap_remove(i);
+            if let Some(img) = images.get_mut(&h) {
+                materials::filter_terrain_texture_with_anisotropy(img, aniso);
             }
         }
     }
-    // Refresh on every rendered frame. Ground cover, props and terrain each
-    // have their own slower refresh intervals and must agree on the target.
     let target = follow
         .as_deref()
-        .filter(|state| state.enabled && matches!(projection, Projection::Perspective(_)))
-        .and_then(|state| state.target_stable_id)
-        .and_then(|id| creatures.iter().find(|(_, root)| root.stable_id == id))
-        .map(|(pose, _)| pose.translation);
+        .filter(|s| s.enabled && matches!(projection, Projection::Perspective(_)))
+        .and_then(|s| s.target_stable_id)
+        .and_then(|id| creatures.iter().find(|(_, r)| r.stable_id == id))
+        .map(|(p, _)| p.translation);
     if assets.follow_focus != target {
         assets.follow_focus = target;
     }
     let eye = camera.translation.xz();
-    let jumped = assets.v2 && eye.distance_squared(assets.last_eye) > VIEW_JUMP_SQUARED;
-    if !jumped && time.elapsed_secs_f64() < assets.next_update {
+    if !(assets.v2 && eye.distance_squared(assets.last_eye) > VIEW_JUMP_SQUARED)
+        && time.elapsed_secs_f64() < assets.next_update
+    {
         return;
     }
-    assets.last_eye = eye;
-    assets.next_update = time.elapsed_secs_f64() + 0.2;
-    let focus = assets.detail_focus(camera, projection);
-    let height = view_height(projection);
+    (assets.last_eye, assets.next_update) = (eye, time.elapsed_secs_f64() + 0.2);
+    let (focus, height) = (assets.detail_focus(camera, projection), view_height(projection));
     for (mut light, mut cascades, sun) in &mut suns {
-        let shadows_enabled = sun.enabled && height < 240.0;
-        // The island atmosphere applies the weather and zoom gates together
-        // every frame. Legacy maps have no atmosphere system.
-        if !assets.v2 && light.shadows_enabled != shadows_enabled {
-            light.shadows_enabled = shadows_enabled;
+        let on = sun.enabled && height < 240.0;
+        if !assets.v2 && light.shadows_enabled != on {
+            light.shadows_enabled = on;
         }
-        if shadows_enabled {
-            let distance = camera.translation.distance(focus);
-            let (near_padding, far_padding) = if assets.v2 {
-                (58.0, 58.0)
-            } else {
-                (90.0, 130.0)
-            };
-            let near = (distance - height * 0.5 - near_padding).max(0.1);
-            let far = distance + height * 0.5 + far_padding;
-            let field = sun.cascades == 3 && assets.uses_field_shadows(projection);
+        if on {
+            let dist = camera.translation.distance(focus);
+            let (np, fp) = if assets.v2 { (58.0, 58.0) } else { (90.0, 130.0) };
+            let (near, far, field) = (
+                (dist - height * 0.5 - np).max(0.1),
+                dist + height * 0.5 + fp,
+                sun.cascades == 3 && assets.uses_field_shadows(projection),
+            );
             let desired = shadow_configs.desired(ShadowCascadeInputs {
                 count: sun.cascades,
                 near: if field { 0.1 } else { near },
                 far: if field { far.max(104.) } else { far },
                 field,
             });
-            if !cascade_configs_equal(&cascades, desired) {
-                let actual = &mut *cascades;
-                actual.bounds.clone_from(&desired.bounds);
-                actual.minimum_distance = desired.minimum_distance;
-                actual.overlap_proportion = desired.overlap_proportion;
+            if cascades.minimum_distance != desired.minimum_distance
+                || cascades.overlap_proportion != desired.overlap_proportion
+                || cascades.bounds != desired.bounds
+            {
+                cascades.bounds.clone_from(&desired.bounds);
+                (cascades.minimum_distance, cascades.overlap_proportion) =
+                    (desired.minimum_distance, desired.overlap_proportion);
             }
         }
     }
+    let (half_chunk, occ_span) = (16. * assets.surface.spacing, assets.surface.spacing * 16.5);
     for (mut mesh, material, mut lod, entity, no_shadow) in &mut chunks {
-        let distance = Vec2::new(lod.center.x - focus.x, lod.center.z - focus.z).length();
+        let dist = (lod.center.xz() - focus.xz()).length();
         if assets.v2 {
-            let offset = (lod.center.xz() - focus.xz()).abs();
-            let half_chunk = 16. * assets.surface.spacing;
-            let outside = (offset - Vec2::splat(half_chunk)).max(Vec2::ZERO);
-            let disable = outside.length_squared() > 55. * 55.;
+            let disable =
+                ((lod.center.xz() - focus.xz()).abs() - Vec2::splat(half_chunk)).max(Vec2::ZERO).length_squared()
+                    > 3025.;
             if disable != no_shadow {
                 if disable {
                     commands.entity(entity).insert(NotShadowCaster);
@@ -883,45 +658,37 @@ pub(super) fn update(
                 }
             }
         }
-        let occupied = creatures.iter().any(|(c, _)| {
-            (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
-                && (c.translation.z - lod.center.z).abs() < assets.surface.spacing * 16.5
+        let occ = creatures.iter().any(|(c, _)| {
+            (c.translation.x - lod.center.x).abs() < occ_span && (c.translation.z - lod.center.z).abs() < occ_span
         });
-        let target = if occupied || (height < 100.0 && distance < 150.0) {
+        let target = if occ || (height < 100.0 && dist < 150.0) {
             0
-        } else if height < 500.0 && distance < 350.0 {
+        } else if height < 500.0 && dist < 350.0 {
             1
         } else {
             2
         };
         if target != lod.current {
             mesh.0 = lod.meshes[target].clone();
-            if let Some(mut material) = material {
-                if material.0 != lod.materials[target] {
-                    material.0 = lod.materials[target].clone();
+            if let Some(mut m) = material {
+                if m.0 != lod.materials[target] {
+                    m.0 = lod.materials[target].clone();
                 }
             }
             lod.current = target;
         }
     }
-    let (draw_scale, foliage_ratio) = gfx.as_deref().map_or((1.0, 1.0), |g| {
-        (g.draw_distance_scale, g.foliage_density_ratio)
-    });
-    for (mut mesh, mut visibility, mut prop) in &mut props {
+    let (draw_scale, foliage_ratio) =
+        gfx.as_deref().map_or((1.0, 1.0), |g| (g.draw_distance_scale, g.foliage_density_ratio));
+    for (mut mesh, mut vis, mut prop) in &mut props {
         let is_foliage = !prop.tree && prop.distance <= 50.0;
         if is_foliage && foliage_ratio <= 0.0 {
-            visibility.set_if_neq(Visibility::Hidden);
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
-        let distance = Vec2::new(prop.position.x - focus.x, prop.position.z - focus.z).length();
-        let effective_distance = if is_foliage {
-            prop.distance * draw_scale * foliage_ratio.sqrt()
-        } else {
-            prop.distance * draw_scale
-        };
-        let (next_visibility, target) =
-            prop_view_state(prop.tree, effective_distance, distance, height);
-        visibility.set_if_neq(next_visibility);
+        let eff = prop.distance * draw_scale * if is_foliage { foliage_ratio.sqrt() } else { 1.0 };
+        let (next_vis, target) = prop_view_state(prop.tree, eff, (prop.position.xz() - focus.xz()).length(), height);
+        vis.set_if_neq(next_vis);
         if target != prop.current {
             mesh.0 = prop.meshes[target].clone();
             prop.current = target;
@@ -929,25 +696,13 @@ pub(super) fn update(
     }
 }
 
-#[cfg(test)]
-#[path = "island_update_tests.rs"]
-mod update_tests;
-// A hatchling's eyes are well below the old two-metre field-camera floor.
-// Keep the lens above land and water, and check the projected near plane
-// separately so the lower corners cannot cut into an uphill bank.
-fn field_camera_floor(
-    pose: &Transform,
-    lens: &PerspectiveProjection,
-    height: impl Fn(Vec2) -> f32,
-) -> f32 {
-    let eye = pose.translation.xz();
-    let mut floor = height(eye) + 0.42;
-    let half_y = lens.near * (0.5 * lens.fov).tan();
-    let half_x = half_y * lens.aspect_ratio;
-    for x in [-half_x, half_x] {
-        for y in [-half_y, half_y] {
-            let offset = pose.rotation * Vec3::new(x, y, -lens.near);
-            floor = floor.max(height(eye + offset.xz()) - offset.y + 0.06);
+fn field_camera_floor(pose: &Transform, lens: &PerspectiveProjection, height: impl Fn(Vec2) -> f32) -> f32 {
+    let (eye, hy) = (pose.translation.xz(), lens.near * (0.5 * lens.fov).tan());
+    let (mut floor, hx) = (height(eye) + 0.42, hy * lens.aspect_ratio);
+    for x in [-hx, hx] {
+        for y in [-hy, hy] {
+            let off = pose.rotation * Vec3::new(x, y, -lens.near);
+            floor = floor.max(height(eye + off.xz()) - off.y + 0.06);
         }
     }
     floor
@@ -958,18 +713,12 @@ pub(super) fn constrain_camera(
     water: Option<Res<water_surface::BakedWater>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<Fvr03ProductionVoxelCamera>>,
 ) {
-    let Some(active) = active else {
-        return;
-    };
-    let field_terrain = is_v2(&active.0);
+    let Some(active) = active else { return };
+    let (field_terrain, surface, sea) = (is_v2(&active.0), active.0.surface(), active.0.water_level().unwrap_or(0.));
     for (mut camera, mut projection) in &mut cameras {
         if let (true, Projection::Perspective(lens)) = (field_terrain, &*projection) {
-            let surface = active.0.surface();
-            let sea = active.0.water_level().unwrap_or(0.);
             let floor = field_camera_floor(&camera, lens, |p| {
-                let bed = surface.height(p.x, p.y).unwrap_or(sea);
-                let river = water.as_ref().map_or(sea, |map| map.height(p));
-                bed.max(sea).max(river)
+                surface.height(p.x, p.y).unwrap_or(sea).max(sea).max(water.as_ref().map_or(sea, |m| m.height(p)))
             });
             if camera.translation.y < floor {
                 camera.translation.y = floor;
@@ -977,123 +726,63 @@ pub(super) fn constrain_camera(
             continue;
         }
         let height = view_height(&projection);
-        if matches!(
-            &*projection,
-            Projection::Orthographic(p) if p.near != 0.1 || p.far != 10000.0
-        ) {
+        if matches!(&*projection, Projection::Orthographic(p) if p.near != 0.1 || p.far != 10000.0) {
             if let Projection::Orthographic(p) = &mut *projection {
-                p.near = 0.1;
-                p.far = 10000.0;
+                (p.near, p.far) = (0.1, 10000.0);
             }
         }
-        let surface = active.0.surface();
-        // Keep the original clamp math on a copy, so equal results do not dirty
-        // the ECS transform. Bit equality also preserves signed-zero and NaN outputs.
-        let mut constrained = *camera;
-        constrain_to_surface(&mut constrained, height, surface);
-        if constrained.translation.to_array().map(f32::to_bits)
-            != camera.translation.to_array().map(f32::to_bits)
-        {
-            camera.translation = constrained.translation;
+        let mut c = *camera;
+        constrain_to_surface(&mut c, height, surface);
+        if c.translation.to_array().map(f32::to_bits) != camera.translation.to_array().map(f32::to_bits) {
+            camera.translation = c.translation;
         }
     }
 }
 
-fn constrain_to_surface(
-    camera: &mut Transform,
-    height: f32,
-    surface: &alife_world::TerrainSurface,
-) {
+fn constrain_to_surface(camera: &mut Transform, height: f32, surface: &alife_world::TerrainSurface) {
     let focus = focus_on_surface(camera, surface);
-    let x = focus.x.clamp(
-        surface.origin_x,
-        surface.origin_x + (surface.width - 1) as f32 * surface.spacing,
-    );
-    let z = focus.z.clamp(
-        surface.origin_z,
-        surface.origin_z + (surface.depth - 1) as f32 * surface.spacing,
-    );
-    camera.translation.x += x - focus.x;
-    camera.translation.z += z - focus.z;
-    let forward = camera.rotation * Vec3::NEG_Z;
-    let up = camera.rotation * Vec3::Y;
+    let x = focus.x.clamp(surface.origin_x, surface.origin_x + (surface.width - 1) as f32 * surface.spacing);
+    let z = focus.z.clamp(surface.origin_z, surface.origin_z + (surface.depth - 1) as f32 * surface.spacing);
+    (camera.translation.x, camera.translation.z) =
+        (camera.translation.x + x - focus.x, camera.translation.z + z - focus.z);
+    let (fwd, up) = (camera.rotation * Vec3::NEG_Z, camera.rotation * Vec3::Y);
     let safe = surface.height(x, z).unwrap_or(0.0) + 245.0 + up.y.abs() * height * 0.5;
     if camera.translation.y < safe {
-        let backoff = (safe - camera.translation.y) / (-forward.y).max(0.05);
-        camera.translation -= forward * backoff;
+        camera.translation -= fwd * ((safe - camera.translation.y) / (-fwd.y).max(0.05));
     }
 }
+
+#[cfg(test)]
+#[path = "island_camera_tests.rs"]
+mod camera_tests;
+#[cfg(test)]
+#[path = "island_update_tests.rs"]
+mod update_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_ground_spans_the_real_island_and_uses_its_elevation() {
+    fn bootstrap_ground_plant_grounding_and_camera_zoom_clearance() {
         let terrain = alife_world::island_terrain();
         let surface = terrain.surface();
         let mesh = bootstrap_surface(surface);
-        let bevy::mesh::VertexAttributeValues::Float32x3(points) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+        let bevy::mesh::VertexAttributeValues::Float32x3(pts) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
         else {
-            panic!("positions");
+            panic!()
         };
-        assert!(points.len() < surface.width * surface.depth / 8);
-        assert!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some());
-        assert_eq!(points[0][0], surface.origin_x);
-        assert_eq!(
-            points.last().unwrap()[2],
-            surface.origin_z + (surface.depth - 1) as f32 * surface.spacing
+        assert!(
+            pts.len() < surface.width * surface.depth / 8
+                && mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some()
+                && pts[0][0] == surface.origin_x
         );
-        assert!(points
-            .iter()
-            .all(|&[x, y, z]| (surface.height(x, z).unwrap() - y).abs() < 1e-5));
-        assert_eq!(mesh.indices().unwrap().len() % 3, 0);
-    }
-
-    #[test]
-    fn corrected_island_binding_preserves_old_save_state_with_generic_art_fallback() {
-        let current = alife_world::island_terrain();
-        let current_state = current.state();
-        let restored =
-            alife_world::WorldTerrain::restore(Some(current.binding()), Some(&current_state))
-                .unwrap()
-                .unwrap();
-        assert_eq!(restored.state(), current_state);
-        assert!(has_baked_art(Some(&restored)));
-
-        for original_main in [false, true] {
-            let mut previous_state = current_state.clone();
-            for (proxy, lo, hi) in [
-                (1316, 0x42826693, 0x4286f3aa),
-                (1348, 0x40a93bb5, 0x40ec0376),
-                (1489, 0x42abb407, 0x42acf04c),
-                (1631, 0x4309422f, 0x430a306d),
-            ] {
-                previous_state.data.obstacles[proxy][4] = f32::from_bits(lo);
-                previous_state.data.obstacles[proxy][5] = f32::from_bits(hi);
-            }
-            if original_main {
-                previous_state.data.obstacles[1310][4] = 155.707_53;
-                previous_state.data.obstacles[1310][5] = 156.379_7;
-            }
-            let previous = alife_world::WorldTerrain::new(
-                previous_state.data.clone(),
-                previous_state.locomotion,
-            )
-            .unwrap();
-            let restored =
-                alife_world::WorldTerrain::restore(Some(previous.binding()), Some(&previous_state))
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(restored.state(), previous_state);
-            assert_ne!(restored.binding(), current.binding());
-            assert!(!has_baked_art(Some(&restored)));
-        }
-    }
-
-    fn plant_grounding_surface() -> alife_world::TerrainSurface {
-        alife_world::TerrainSurface::from_data(alife_world::TerrainData {
+        assert_eq!(pts.last().unwrap()[2], surface.origin_z + (surface.depth - 1) as f32 * surface.spacing);
+        assert!(
+            pts.iter().all(|&[x, y, z]| (surface.height(x, z).unwrap() - y).abs() < 1e-5)
+                && mesh.indices().unwrap().len().is_multiple_of(3)
+        );
+        let patch = alife_world::TerrainSurface::from_data(alife_world::TerrainData {
             width: 2,
             depth: 2,
             origin_x: 0.0,
@@ -1103,39 +792,53 @@ mod tests {
             obstacles: vec![],
             water_level: None,
         })
-        .unwrap()
-    }
-
-    #[test]
-    fn plant_grounding_uses_both_near_mesh_triangles() {
-        let surface = plant_grounding_surface();
+        .unwrap();
         for kind in ["Grass", "Fern", "Flowers", "BerryBush", "CoastalShrub"] {
-            for (x, z, height) in [(0.75, 0.25, 3.5), (0.25, 0.75, 4.5)] {
-                let position = grounded_prop_position(kind, [x, 12.0, z], &surface);
-                assert_eq!(position, Vec3::new(x, height, z));
-                assert_eq!(Some(position.y), surface.height(x, z));
+            for (x, z, h) in [(0.75, 0.25, 3.5), (0.25, 0.75, 4.5)] {
+                let p = grounded_prop_position(kind, [x, 12.0, z], &patch);
+                assert_eq!((p, Some(p.y)), (Vec3::new(x, h, z), patch.height(x, z)));
+            }
+        }
+        for (x, z) in [(80.0, 250.0), (-200.0, -100.0), (160.0, -170.0)] {
+            let focus = Vec3::new(x, surface.height(x, z).unwrap(), z);
+            let mut cam = Transform::from_translation(focus + Vec3::new(35.0, 55.0, 45.0)).looking_at(focus, Vec3::Y);
+            for height in [10.5, 30.0, 400.0, 1600.0, 400.0, 30.0, 10.5] {
+                constrain_to_surface(&mut cam, height, surface);
+                assert!(
+                    focus_on_surface(&cam, surface).distance(focus) < 0.03
+                        && cam.translation.y >= focus.y + 244.9
+                        && cam.translation.distance(focus) < 10000.0
+                );
             }
         }
     }
 
     #[test]
-    fn camera_zoom_keeps_the_ground_focus_and_clearance() {
-        let terrain = alife_world::island_terrain();
-        let surface = terrain.surface();
-        for (x, z) in [(80.0, 250.0), (-200.0, -100.0), (160.0, -170.0)] {
-            let focus = Vec3::new(x, surface.height(x, z).unwrap(), z);
-            let mut camera = Transform::from_translation(focus + Vec3::new(35.0, 55.0, 45.0))
-                .looking_at(focus, Vec3::Y);
-            for height in [10.5, 30.0, 400.0, 1600.0, 400.0, 30.0, 10.5] {
-                constrain_to_surface(&mut camera, height, surface);
-                assert!(focus_on_surface(&camera, surface).distance(focus) < 0.03);
-                assert!(camera.translation.y >= focus.y + 244.9);
-                assert!(camera.translation.distance(focus) < 10000.0);
+    fn corrected_island_binding_preserves_old_save_state_with_generic_art_fallback() {
+        let current = alife_world::island_terrain();
+        let current_state = current.state();
+        let restored =
+            alife_world::WorldTerrain::restore(Some(current.binding()), Some(&current_state)).unwrap().unwrap();
+        assert!(restored.state() == current_state && has_baked_art(Some(&restored)));
+        for original_main in [false, true] {
+            let mut prev = current_state.clone();
+            for (proxy, lo, hi) in [
+                (1316, 0x42826693, 0x4286f3aa),
+                (1348, 0x40a93bb5, 0x40ec0376),
+                (1489, 0x42abb407, 0x42acf04c),
+                (1631, 0x4309422f, 0x430a306d),
+            ] {
+                (prev.data.obstacles[proxy][4], prev.data.obstacles[proxy][5]) =
+                    (f32::from_bits(lo), f32::from_bits(hi));
             }
+            if original_main {
+                (prev.data.obstacles[1310][4], prev.data.obstacles[1310][5]) = (155.707_53, 156.379_7);
+            }
+            let old = alife_world::WorldTerrain::new(prev.data.clone(), prev.locomotion).unwrap();
+            let restored = alife_world::WorldTerrain::restore(Some(old.binding()), Some(&prev)).unwrap().unwrap();
+            assert!(
+                restored.state() == prev && restored.binding() != current.binding() && !has_baked_art(Some(&restored))
+            );
         }
     }
 }
-
-#[cfg(test)]
-#[path = "island_camera_tests.rs"]
-mod camera_tests;

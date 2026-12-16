@@ -6,14 +6,13 @@ mod session;
 mod sleep_scheduler;
 
 pub use checkpoint_assets::{
-    backend_provenance_from_receipt_and_budget, current_backend_provenance,
-    merge_gpu_checkpoint_manifest_entries, retain_current_gpu_checkpoint_manifest_entries,
-    GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore,
-    GpuDurableFounderWrite, GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1,
-    GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
-    GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming,
-    GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2, RestoredGpuBrainCheckpoint,
-    RestoredRetainedLearning, RetainedLearningCapture, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+    backend_provenance_from_receipt_and_budget, current_backend_provenance, merge_gpu_checkpoint_manifest_entries,
+    retain_current_gpu_checkpoint_manifest_entries, GpuBrainCheckpointWrite, GpuBrainSidecarCapture,
+    GpuCheckpointAssetStore, GpuDurableFounderWrite, GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1,
+    GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest, GpuSleepJournalPublicationReceipt,
+    GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2,
+    RestoredGpuBrainCheckpoint, RestoredRetainedLearning, RetainedLearningCapture,
+    GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
 pub use session::*;
 pub use sleep_scheduler::*;
@@ -28,9 +27,7 @@ pub enum GpuRuntimeError {
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
-    #[error(
-        "GPU checkpoint manifest compare-and-swap conflict: expected {expected}, found {actual}"
-    )]
+    #[error("GPU checkpoint manifest compare-and-swap conflict: expected {expected}, found {actual}")]
     GpuCheckpointManifestConflict { expected: String, actual: String },
     #[error(
         "GPU checkpoint authority generation {committed_generation} committed but post-commit validation failed; last known-good generation was {last_known_good_generation}: {message}"

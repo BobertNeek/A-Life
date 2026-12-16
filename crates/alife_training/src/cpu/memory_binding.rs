@@ -31,15 +31,8 @@ impl FrozenMemoryReadoutConstructionV1 {
         }
         Ok(())
     }
-    pub(super) fn validate_parent(
-        &self,
-        founder: &CpuFoundationTrainer,
-    ) -> Result<(), TrainingError> {
-        let asset = self
-            .parent_genome
-            .n2048_foundation_candidate
-            .as_ref()
-            .ok_or_else(invalid)?;
+    pub(super) fn validate_parent(&self, founder: &CpuFoundationTrainer) -> Result<(), TrainingError> {
+        let asset = self.parent_genome.n2048_foundation_candidate.as_ref().ok_or_else(invalid)?;
         if asset.digest() != founder.source_foundation.digest()
             || founder
                 .phenotype()
@@ -79,10 +72,7 @@ pub(super) fn serialize_research_row<T: Serialize + ?Sized, S: serde::Serializer
     struct Envelope<'a, T: ?Sized> {
         memory_readout_research_record_v1: &'a T,
     }
-    Envelope {
-        memory_readout_research_record_v1: flat,
-    }
-    .serialize(serializer)
+    Envelope { memory_readout_research_record_v1: flat }.serialize(serializer)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,25 +96,16 @@ pub(super) fn bind_prepared_memory_readout(
         || recall.context().profile != frame.profile_provenance().identity()
         || recall.candidate_keys().len() != frame.candidates().len()
     {
-        return Err(CpuHostError::State(
-            "research readout owner/frame/profile mismatch",
-        ));
+        return Err(CpuHostError::State("research readout owner/frame/profile mismatch"));
     }
-    let provenance = recall.family_sources().ok_or(CpuHostError::State(
-        "research readout lacks prepared family provenance",
-    ))?;
-    if provenance.len() != frame.candidates().len()
-        || tick.candidates.len() != frame.candidates().len()
-    {
-        return Err(CpuHostError::State(
-            "research readout candidate count mismatch",
-        ));
+    let provenance =
+        recall.family_sources().ok_or(CpuHostError::State("research readout lacks prepared family provenance"))?;
+    if provenance.len() != frame.candidates().len() || tick.candidates.len() != frame.candidates().len() {
+        return Err(CpuHostError::State("research readout candidate count mismatch"));
     }
     for (native, encoded) in frame.candidates().iter().zip(&tick.candidates) {
         if native.family != encoded.family || encoded.memory_readout.is_some() {
-            return Err(CpuHostError::State(
-                "research readout source/destination row mismatch",
-            ));
+            return Err(CpuHostError::State("research readout source/destination row mismatch"));
         }
     }
     // Research logical tariff, not an instruction/hardware measurement: 16
@@ -135,10 +116,7 @@ pub(super) fn bind_prepared_memory_readout(
     let mut work = MemoryReadoutWorkV1 {
         total_ops: 16
             + tick.candidates.len() as u64
-            + 16 * provenance
-                .iter()
-                .map(|p| p.sources.iter().flatten().count() as u64)
-                .sum::<u64>(),
+            + 16 * provenance.iter().map(|p| p.sources.iter().flatten().count() as u64).sum::<u64>(),
     };
     for (destination, candidate) in frame.candidates().iter().enumerate() {
         if candidate.family != config.destination_family {
@@ -163,8 +141,7 @@ pub(super) fn bind_prepared_memory_readout(
             provenance: None,
         };
         work.total_ops += 4;
-        if let (Some(entity), Some(tracked)) = (candidate.target.entity, query.tracked_object_id())
-        {
+        if let (Some(entity), Some(tracked)) = (candidate.target.entity, query.tracked_object_id()) {
             let mut matching = Vec::new();
             for (index, source) in frame.candidates().iter().enumerate() {
                 work.total_ops += 6;
@@ -188,10 +165,7 @@ pub(super) fn bind_prepared_memory_readout(
                         term.source_energy = memory.family_value[3];
                         term.source_confidence = memory.family_confidence.raw();
                         term.provenance = Some(
-                            (provenance
-                                .get(*index)
-                                .ok_or(CpuHostError::State("missing source annotation"))?)
-                            .clone(),
+                            (provenance.get(*index).ok_or(CpuHostError::State("missing source annotation"))?).clone(),
                         );
                         Status::Bound
                     }
@@ -199,12 +173,8 @@ pub(super) fn bind_prepared_memory_readout(
                 _ => Status::AmbiguousSourceCandidate,
             };
         }
-        work.total_ops += 3
-            * (32
-                + 16 * term
-                    .provenance
-                    .as_ref()
-                    .map_or(0, |p| p.sources.iter().flatten().count() as u64));
+        work.total_ops +=
+            3 * (32 + 16 * term.provenance.as_ref().map_or(0, |p| p.sources.iter().flatten().count() as u64));
         tick.candidates[destination].memory_readout = Some(Box::new(term));
     }
     for (index, candidate) in tick.candidates.iter().enumerate() {
@@ -225,14 +195,10 @@ pub(super) fn charge_memory_readout_work(
         .checked_add(work.total_ops)
         .ok_or(CpuHostError::State("memory readout work overflow"))?;
     let policy = BrainActivityPolicyV1::production_v1();
-    activity.debit_atp_q16 = policy
-        .cost
-        .q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&activity.work)?)?;
+    activity.debit_atp_q16 = policy.cost.q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&activity.work)?)?;
     activity.affordable = activity.debit_atp_q16 <= activity.available_atp_q16;
     if !activity.affordable {
-        return Err(CpuHostError::State(
-            "research memory readout exceeds ATP availability",
-        ));
+        return Err(CpuHostError::State("research memory readout exceeds ATP availability"));
     }
     Ok(())
 }

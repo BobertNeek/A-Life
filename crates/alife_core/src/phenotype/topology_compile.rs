@@ -3,20 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ActiveTilePolicy, BiologicalPriority, BrainGenome, LobeKind, LobeLayout, ProjectionKey,
-    ProjectionType, RoutingMask, ScaffoldContractError, UpdateCadence,
+    ActiveTilePolicy, BiologicalPriority, BrainGenome, LobeKind, LobeLayout, ProjectionKey, ProjectionType,
+    RoutingMask, ScaffoldContractError, UpdateCadence,
 };
 
-use super::{
-    BrainCapacityClass, CompiledProjection, CompiledSynapse, CompiledSynapseKind,
-    RouteBudgetReceipt,
-};
+use super::{BrainCapacityClass, CompiledProjection, CompiledSynapse, CompiledSynapseKind, RouteBudgetReceipt};
 
-type RecurrentCompilation = (
-    Vec<CompiledProjection>,
-    Vec<CompiledSynapse>,
-    Vec<RouteBudgetReceipt>,
-);
+type RecurrentCompilation = (Vec<CompiledProjection>, Vec<CompiledSynapse>, Vec<RouteBudgetReceipt>);
 
 pub(super) fn compile_recurrent(
     genome: &BrainGenome,
@@ -25,10 +18,7 @@ pub(super) fn compile_recurrent(
 ) -> Result<RecurrentCompilation, ScaffoldContractError> {
     let mut masks = BTreeMap::new();
     for mask in &genome.macro_connectome_masks {
-        let key = (
-            mask.projection.source_lobe.raw(),
-            mask.projection.target_lobe.raw(),
-        );
+        let key = (mask.projection.source_lobe.raw(), mask.projection.target_lobe.raw());
         if masks.insert(key, mask).is_some()
             || canonical_route(mask.projection).is_none()
             || mask.structural_growth_allowed
@@ -38,10 +28,7 @@ pub(super) fn compile_recurrent(
     }
     let mut densities = BTreeMap::new();
     for density in &genome.sparse_density_priors {
-        let key = (
-            density.projection.source_lobe.raw(),
-            density.projection.target_lobe.raw(),
-        );
+        let key = (density.projection.source_lobe.raw(), density.projection.target_lobe.raw());
         if density.density.raw() <= 0.0
             || density.max_active_synapse_share.raw() <= 0.0
             || densities.insert(key, density).is_some()
@@ -65,43 +52,25 @@ pub(super) fn compile_recurrent(
         .map(|mask| {
             (
                 canonical_route(mask.projection).expect("validated canonical route"),
-                densities[&(
-                    mask.projection.source_lobe.raw(),
-                    mask.projection.target_lobe.raw(),
-                )],
+                densities[&(mask.projection.source_lobe.raw(), mask.projection.target_lobe.raw())],
             )
         })
         .collect::<Vec<_>>();
-    enabled.sort_by_key(|(route, _)| {
-        (
-            route.priority.raw(),
-            route.source_lobe.raw(),
-            route.target_lobe.raw(),
-        )
-    });
-
+    enabled.sort_by_key(|(route, _)| (route.priority.raw(), route.source_lobe.raw(), route.target_lobe.raw()));
     let mut projections = Vec::new();
     let mut synapses = Vec::new();
     let mut receipts = Vec::new();
     let execution = capacity.execution();
     let mut tile_total = 0_u32;
     for (route_index, (route, density)) in enabled.into_iter().enumerate() {
-        let source = layout
-            .region(route.source_lobe)
-            .filter(|region| region.enabled)
-            .ok_or_else(compile_error)?;
-        let target = layout
-            .region(route.target_lobe)
-            .filter(|region| region.enabled)
-            .ok_or_else(compile_error)?;
+        let source = layout.region(route.source_lobe).filter(|region| region.enabled).ok_or_else(compile_error)?;
+        let target = layout.region(route.target_lobe).filter(|region| region.enabled).ok_or_else(compile_error)?;
         let possible = u64::from(source.len) * u64::from(target.len);
         let density_count = (possible as f64 * f64::from(density.density.raw())).ceil() as u32;
         let share_count = (f64::from(execution.max_recurrent_synapses())
             * f64::from(density.max_active_synapse_share.raw()))
         .floor() as u32;
-        let remaining = execution
-            .max_recurrent_synapses()
-            .saturating_sub(synapses.len() as u32);
+        let remaining = execution.max_recurrent_synapses().saturating_sub(synapses.len() as u32);
         let count = density_count.max(1).min(share_count.max(1)).min(remaining);
         if count == 0 {
             return Err(compile_error());
@@ -181,15 +150,12 @@ fn compile_n2048_foundation(
     if layout != &crate::N2048FoundationLayoutV1::lobe_layout()
         || masks.len() != specs.len()
         || densities.len() != specs.len()
-        || capacity.execution().max_recurrent_synapses()
-            < crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT
+        || capacity.execution().max_recurrent_synapses() < crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT
     {
         return Err(compile_error());
     }
-
     let mut projections = Vec::with_capacity(specs.len());
-    let mut synapses =
-        Vec::with_capacity(crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as usize);
+    let mut synapses = Vec::with_capacity(crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as usize);
     let mut receipts = Vec::with_capacity(specs.len());
     let mut tile_total = 0_u32;
     for (index, spec) in specs.iter().copied().enumerate() {
@@ -199,18 +165,12 @@ fn compile_n2048_foundation(
         if !mask.enabled || mask.structural_growth_allowed {
             return Err(compile_error());
         }
-        let source = layout
-            .region(spec.source_lobe())
-            .filter(|region| region.enabled)
-            .ok_or_else(compile_error)?;
-        let target = layout
-            .region(spec.target_lobe())
-            .filter(|region| region.enabled)
-            .ok_or_else(compile_error)?;
+        let source = layout.region(spec.source_lobe()).filter(|region| region.enabled).ok_or_else(compile_error)?;
+        let target = layout.region(spec.target_lobe()).filter(|region| region.enabled).ok_or_else(compile_error)?;
         let possible = (u64::from(source.len) * u64::from(target.len)) as f32;
         let expected_density = spec.synapse_count() as f32 / possible;
-        let expected_share = spec.synapse_count() as f32
-            / crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as f32;
+        let expected_share =
+            spec.synapse_count() as f32 / crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as f32;
         if density.density.raw().to_bits() != expected_density.to_bits()
             || density.max_active_synapse_share.raw().to_bits() != expected_share.to_bits()
         {
@@ -219,9 +179,7 @@ fn compile_n2048_foundation(
         let route_index = u16::try_from(index).map_err(|_| compile_error())?;
         let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
         let active_tiles = spec.synapse_count().div_ceil(256).max(1);
-        tile_total = tile_total
-            .checked_add(active_tiles)
-            .ok_or_else(compile_error)?;
+        tile_total = tile_total.checked_add(active_tiles).ok_or_else(compile_error)?;
         if tile_total > capacity.execution().max_active_tiles() {
             return Err(compile_error());
         }
@@ -234,23 +192,12 @@ fn compile_n2048_foundation(
             spec.priority(),
         );
         let segments = crate::foundation::n2048_coordinate_segments(index)?;
-        if segments
-            .iter()
-            .map(|segment| segment.synapse_count())
-            .sum::<u32>()
-            != spec.synapse_count()
-        {
+        if segments.iter().map(|segment| segment.synapse_count()).sum::<u32>() != spec.synapse_count() {
             return Err(compile_error());
         }
         for segment in segments {
-            let segment_source = source
-                .start
-                .checked_add(segment.source_offset())
-                .ok_or_else(compile_error)?;
-            let segment_target = target
-                .start
-                .checked_add(segment.target_offset())
-                .ok_or_else(compile_error)?;
+            let segment_source = source.start.checked_add(segment.source_offset()).ok_or_else(compile_error)?;
+            let segment_target = target.start.checked_add(segment.target_offset()).ok_or_else(compile_error)?;
             if segment.source_offset() + segment.source_len() > source.len
                 || segment.target_offset() + segment.target_len() > target.len
             {
@@ -328,37 +275,24 @@ pub(super) fn compile_n2048_experimental(
     layout: &LobeLayout,
     capacity: &BrainCapacityClass,
 ) -> Result<RecurrentCompilation, ScaffoldContractError> {
-    let (mut projections, mut synapses, mut receipts) =
-        compile_recurrent(genome, layout, capacity)?;
+    let (mut projections, mut synapses, mut receipts) = compile_recurrent(genome, layout, capacity)?;
     if capacity.id() != BrainCapacityClass::N2048_ID {
         return Err(compile_error());
     }
     for (index, projection) in projections.iter_mut().enumerate() {
         let spec = crate::N2048FoundationLayoutV1::route_specs()[index];
-        let source = layout
-            .region(spec.source_lobe())
-            .ok_or_else(compile_error)?;
-        let target = layout
-            .region(spec.target_lobe())
-            .ok_or_else(compile_error)?;
+        let source = layout.region(spec.source_lobe()).ok_or_else(compile_error)?;
+        let target = layout.region(spec.target_lobe()).ok_or_else(compile_error)?;
         let (start, count) = projection.synapse_range();
         let range = start as usize..(start + count) as usize;
         let mut tiles: BTreeSet<(u32, u32)> = match index {
             // Every sensory/social/interoceptive source can reach its hub.
             0..=3 => (0..source.len / 16).map(|s| (s, 0)).collect(),
             // Temporal source coverage and direct hub access to all motor families.
-            5 => (0..source.len / 16)
-                .map(|s| (s, 0))
-                .chain((0..target.len / 16).map(|t| (0, t)))
-                .collect(),
+            5 => (0..source.len / 16).map(|s| (s, 0)).chain((0..target.len / 16).map(|t| (0, t))).collect(),
             _ => synapses[range.clone()]
                 .iter()
-                .map(|s| {
-                    (
-                        (s.source() - source.start) / 16,
-                        (s.target() - target.start) / 16,
-                    )
-                })
+                .map(|s| ((s.source() - source.start) / 16, (s.target() - target.start) / 16))
                 .collect(),
         };
         // Explicit closed recurrent paths for working context, memory and
@@ -378,10 +312,7 @@ pub(super) fn compile_n2048_experimental(
             for k in 0..n {
                 // First 16 pairs cover both ends; later diagonals add bounded
                 // alternatives without duplicate coordinates or empty neurons.
-                rows.push((
-                    source.start + st * 16 + k % 16,
-                    target.start + tt * 16 + (k % 16 + k / 16) % 16,
-                ));
+                rows.push((source.start + st * 16 + k % 16, target.start + tt * 16 + (k % 16 + k / 16) % 16));
             }
         }
         rows.sort_unstable();
@@ -397,13 +328,7 @@ pub(super) fn compile_n2048_experimental(
             *slot = CompiledSynapse::new(
                 from,
                 to,
-                genetic_weight(
-                    genome.genetic_prior_seed,
-                    index as u16,
-                    from,
-                    to,
-                    spec.projection_type(),
-                ),
+                genetic_weight(genome.genetic_prior_seed, index as u16, from, to, spec.projection_type()),
                 alpha_for(genome, route, from, to, target.start),
                 index as u16,
                 CompiledSynapseKind::Recurrent,
@@ -425,9 +350,7 @@ pub(super) fn compile_n2048_experimental(
         receipts[index].active_tiles = tile_count;
         receipts[index].tile_ceiling = tile_count;
     }
-    if receipts.iter().map(|r| r.active_tiles).sum::<u32>()
-        > capacity.execution().max_active_tiles()
-    {
+    if receipts.iter().map(|r| r.active_tiles).sum::<u32>() > capacity.execution().max_active_tiles() {
         return Err(compile_error());
     }
     Ok((projections, synapses, receipts))
@@ -438,8 +361,7 @@ pub(super) fn validate_n2048_experimental_coordinates(
     capacity: &BrainCapacityClass,
 ) -> Result<(), ScaffoldContractError> {
     let genome = BrainGenome::scaffold(1, capacity.id());
-    let (projections, synapses, _) =
-        compile_n2048_experimental(&genome, phenotype.lobe_layout(), capacity)?;
+    let (projections, synapses, _) = compile_n2048_experimental(&genome, phenotype.lobe_layout(), capacity)?;
     if phenotype.projections().get(..projections.len()) != Some(projections.as_slice())
         || phenotype.synapses().len() != 32768
         || synapses.iter().zip(phenotype.synapses()).any(|(a, b)| {
@@ -537,9 +459,7 @@ fn deterministic_tile_pairs(
         }
     }
     let tile_start = splitmix64(policy_seed ^ 0xD1B5_4A32_D192_ED03) % available_tiles;
-    let tiles = (0..tile_count)
-        .map(|index| (tile_start + index * tile_step) % available_tiles)
-        .collect::<Vec<_>>();
+    let tiles = (0..tile_count).map(|index| (tile_start + index * tile_step) % available_tiles).collect::<Vec<_>>();
     (0..count)
         .map(|index| {
             let tile = tiles[index as usize % tiles.len()];
@@ -554,15 +474,8 @@ fn deterministic_tile_pairs(
         .collect()
 }
 
-fn genetic_weight(
-    seed: u64,
-    route: u16,
-    source: u32,
-    target: u32,
-    projection: ProjectionType,
-) -> f32 {
-    let bits =
-        splitmix64(seed ^ (u64::from(route) << 48) ^ (u64::from(source) << 16) ^ u64::from(target));
+fn genetic_weight(seed: u64, route: u16, source: u32, target: u32, projection: ProjectionType) -> f32 {
+    let bits = splitmix64(seed ^ (u64::from(route) << 48) ^ (u64::from(source) << 16) ^ u64::from(target));
     let magnitude = 0.02 + ((bits >> 40) as f32 / ((1_u32 << 24) - 1) as f32) * 0.23;
     match projection {
         ProjectionType::LateralInhibition => -magnitude,
@@ -575,10 +488,7 @@ fn genetic_weight(
 fn validate_alpha_keys(genome: &BrainGenome) -> Result<(), ScaffoldContractError> {
     let mut projections = BTreeSet::new();
     for row in &genome.alpha_mask.projection_overrides {
-        if !projections.insert((
-            row.projection.source_lobe.raw(),
-            row.projection.target_lobe.raw(),
-        )) {
+        if !projections.insert((row.projection.source_lobe.raw(), row.projection.target_lobe.raw())) {
             return Err(compile_error());
         }
     }
@@ -602,13 +512,8 @@ fn validate_alpha_keys(genome: &BrainGenome) -> Result<(), ScaffoldContractError
     }
     let mut plasticity = BTreeSet::new();
     for row in &genome.plasticity_mask.projection_masks {
-        if !plasticity.insert((
-            row.projection.source_lobe.raw(),
-            row.projection.target_lobe.raw(),
-        )) || !genome
-            .macro_connectome_masks
-            .iter()
-            .any(|mask| mask.enabled && mask.projection == row.projection)
+        if !plasticity.insert((row.projection.source_lobe.raw(), row.projection.target_lobe.raw()))
+            || !genome.macro_connectome_masks.iter().any(|mask| mask.enabled && mask.projection == row.projection)
         {
             return Err(compile_error());
         }
@@ -616,13 +521,7 @@ fn validate_alpha_keys(genome: &BrainGenome) -> Result<(), ScaffoldContractError
     Ok(())
 }
 
-fn alpha_for(
-    genome: &BrainGenome,
-    route: RoutingMask,
-    source: u32,
-    target: u32,
-    target_start: u32,
-) -> f32 {
+fn alpha_for(genome: &BrainGenome, route: RoutingMask, source: u32, target: u32, target_start: u32) -> f32 {
     let base_alpha = if let Some(row) = genome
         .alpha_mask
         .per_synapse_overrides
@@ -630,9 +529,12 @@ fn alpha_for(
         .find(|row| row.synapse.source.0 == source && row.synapse.target.0 == target)
     {
         row.alpha.raw()
-    } else if let Some(row) = genome.alpha_mask.tile_overrides.iter().find(|row| {
-        row.tile.lobe == route.target_lobe && row.tile.tile_index == (target - target_start) / 16
-    }) {
+    } else if let Some(row) = genome
+        .alpha_mask
+        .tile_overrides
+        .iter()
+        .find(|row| row.tile.lobe == route.target_lobe && row.tile.tile_index == (target - target_start) / 16)
+    {
         row.alpha.raw()
     } else if let Some(row) = genome
         .alpha_mask
@@ -641,19 +543,9 @@ fn alpha_for(
         .find(|row| row.projection == ProjectionKey::new(route.source_lobe, route.target_lobe))
     {
         row.alpha.raw()
-    } else if let Some(row) = genome
-        .alpha_mask
-        .lobe_overrides
-        .iter()
-        .find(|row| row.lobe == route.target_lobe)
-    {
+    } else if let Some(row) = genome.alpha_mask.lobe_overrides.iter().find(|row| row.lobe == route.target_lobe) {
         row.alpha.raw()
-    } else if let Some(row) = genome
-        .alpha_mask
-        .lobe_overrides
-        .iter()
-        .find(|row| row.lobe == route.source_lobe)
-    {
+    } else if let Some(row) = genome.alpha_mask.lobe_overrides.iter().find(|row| row.lobe == route.source_lobe) {
         row.alpha.raw()
     } else {
         genome.alpha_mask.default_alpha.raw()
@@ -666,13 +558,7 @@ fn alpha_for(
         .projection_masks
         .iter()
         .find(|row| row.projection == ProjectionKey::new(route.source_lobe, route.target_lobe))
-        .map_or(base_alpha, |row| {
-            if row.plasticity_enabled {
-                base_alpha * row.learning_rate_scale.raw()
-            } else {
-                0.0
-            }
-        })
+        .map_or(base_alpha, |row| if row.plasticity_enabled { base_alpha * row.learning_rate_scale.raw() } else { 0.0 })
 }
 
 pub(super) fn validate_alpha_matches(
@@ -691,21 +577,14 @@ pub(super) fn validate_alpha_matches(
     }
     for row in &genome.alpha_mask.lobe_overrides {
         if !synapses.iter().any(|synapse| {
-            layout
-                .lobe_by_neuron_index(synapse.source())
-                .is_some_and(|lobe| lobe.kind == row.lobe)
-                || layout
-                    .lobe_by_neuron_index(synapse.target())
-                    .is_some_and(|lobe| lobe.kind == row.lobe)
+            layout.lobe_by_neuron_index(synapse.source()).is_some_and(|lobe| lobe.kind == row.lobe)
+                || layout.lobe_by_neuron_index(synapse.target()).is_some_and(|lobe| lobe.kind == row.lobe)
         }) {
             return Err(compile_error());
         }
     }
     for row in &genome.alpha_mask.tile_overrides {
-        let region = layout
-            .region(row.tile.lobe)
-            .filter(|region| region.enabled)
-            .ok_or_else(compile_error)?;
+        let region = layout.region(row.tile.lobe).filter(|region| region.enabled).ok_or_else(compile_error)?;
         if row.tile.tile_index >= region.len / 16
             || !synapses.iter().any(|synapse| {
                 region.contains_neuron(synapse.target())
@@ -716,9 +595,10 @@ pub(super) fn validate_alpha_matches(
         }
     }
     for row in &genome.alpha_mask.per_synapse_overrides {
-        if !synapses.iter().any(|synapse| {
-            synapse.source() == row.synapse.source.0 && synapse.target() == row.synapse.target.0
-        }) {
+        if !synapses
+            .iter()
+            .any(|synapse| synapse.source() == row.synapse.source.0 && synapse.target() == row.synapse.target.0)
+        {
             return Err(compile_error());
         }
     }

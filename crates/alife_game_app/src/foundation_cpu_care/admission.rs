@@ -1,132 +1,105 @@
 //! Dedicated CPU lane: exact history, durable exclusions and terminal attempts.
-use super::{CpuCareRequest, Result};
+use super::*;
 use crate::foundation_training_cycle::{
-    admit_native_cpu_care_collection_seed, admit_native_cpu_care_seed,
-    read_native_cpu_care_evidence,
+    admit_native_cpu_care_collection_seed, admit_native_cpu_care_seed, read_native_cpu_care_evidence as read_raw_ev,
 };
-use alife_training::{
-    cpu::{
-        admit_cpu_collector_shards, cpu_private_checkpoint_path, read_cpu_collector_output,
-        read_cpu_private_checkpoint, CpuCanonicalCheckpoint, CpuCanonicalHost,
-        CpuCollectionSnapshotV1, CpuCollectorAssignmentV1, CpuContinuationConfig,
-        CpuFoundationTrainer, CpuValueHead, CPU_COLLECTOR_COMMIT_FILE,
-    },
-    FoundationTrainerCheckpoint, FoundationTrainingBackendV1, PpoConfig, PpoValueHeadCheckpoint,
-};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use alife_training::{FoundationTrainerCheckpoint, FoundationTrainingBackendV1, PpoValueHeadCheckpoint};
+use std::{collections::BTreeSet, io::Write, path::Component};
 
 pub(super) const LEDGER: &str = ".grab-food-seed-reservations.json";
 const LOCK: &str = ".eat-held-food-owner.lock";
+const NATIVE_SCALARS: &str = "policy_version seed founder_seed_base biological_objective_version critic_objective_version objective_state_reset mode backend receipt_filename handoff_filename";
 
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-pub(super) fn write_atomic(path: &Path, value: &Value) -> Result<()> {
-    let temporary = path.with_extension(format!(
-        "{}-{}.pending",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    let result = (|| -> Result<()> {
-        file.write_all(&serde_json::to_vec_pretty(value)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
+pub(super) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let now = std::time::SystemTime::now();
+    let ns = now.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let tmp = path.with_extension(format!("{}-{ns}.pending", std::process::id()));
+    let mut f = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let res = (|| -> Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
         #[cfg(unix)]
-        fs::File::open(path.parent().ok_or("ledger lacks parent")?)?.sync_all()?;
+        fs::File::open(path.parent().ok_or("no parent")?)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    result
+    res
+}
+pub(super) fn write_atomic(path: &Path, value: &Value) -> Result<()> {
+    write_atomic_bytes(path, &serde_json::to_vec_pretty(value)?)
 }
 struct LaneLock(PathBuf, Option<fs::File>);
-fn lock_lane(lane: &Path) -> Result<LaneLock> {
-    let path = lane.join(LOCK);
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)?;
-    writeln!(file, "pid={}", std::process::id())?;
-    file.sync_all()?;
-    Ok(LaneLock(path, Some(file)))
-}
-
-fn read_ledger(path: &Path) -> Result<Value> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err("CPU care ledger must not be a symlink".into());
-    }
-    let (_, ledger) = read_native_cpu_care_evidence(path)?;
-    if ledger["kind"] != "grab-food-seed-ledger" || ledger["cpu_care_schema"] != 1 {
-        return Err("CPU care refuses another owner's ledger; use a dedicated lane".into());
-    }
-    let attempts = ledger["cpu_care_attempts"]
-        .as_array()
-        .ok_or("invalid CPU attempts")?;
-    let mut seeds = std::collections::BTreeSet::new();
-    let mut outputs = std::collections::BTreeSet::new();
-    let mut latest = None;
-    for (i, attempt) in attempts.iter().enumerate() {
-        let seed = attempt["seed"]
-            .as_u64()
-            .filter(|s| *s > 0)
-            .ok_or("invalid attempted seed")?;
-        let output = attempt["output"]
-            .as_str()
-            .ok_or("invalid attempted output")?;
-        let status = attempt["status"].as_str().ok_or("invalid attempt status")?;
-        if !seeds.insert(seed)
-            || !outputs.insert(output)
-            || !Path::new(output).is_absolute()
-            || !matches!(status, "pending" | "accepted" | "failed" | "collected")
-            || status == "pending" && i + 1 != attempts.len()
-            || latest.is_some_and(|pins| pins != &attempt["source_sha256"])
-            || !ledger["training_seed_ranges"]
-                .as_array()
-                .is_some_and(|ranges| ranges.iter().any(|r| r == &json!([seed, seed])))
-        {
-            return Err("CPU attempt lineage/status/exclusion changed".into());
-        }
-        if attempt.get("collection").is_some() {
-            collection_binding(attempt)?;
-            if status == "accepted" {
-                return Err("CPU collection cannot advance the accepted founder".into());
-            }
-        } else if status == "collected" {
-            return Err("CPU collected attempt lacks its reserved assignment and plan".into());
-        }
-        if status == "collected" && !valid_sha(&attempt["result"]["collector_commit_sha256"]) {
-            return Err("CPU collected attempt lacks its exact collector commit pin".into());
-        }
-        latest = Some(if status == "accepted" {
-            &attempt["native_output_sha256"]
-        } else {
-            &attempt["source_sha256"]
-        });
-        if latest.is_none_or(|pins| pins.as_object().is_none_or(|p| p.len() != 4)) {
-            return Err("CPU attempt lacks exact native source pins".into());
-        }
-    }
-    Ok(ledger)
-}
 impl Drop for LaneLock {
     fn drop(&mut self) {
         drop(self.1.take());
         let _ = fs::remove_file(&self.0);
     }
+}
+fn lock_lane(lane: &Path) -> Result<LaneLock> {
+    let path = lane.join(LOCK);
+    let mut f = fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    writeln!(f, "pid={}", std::process::id())?;
+    f.sync_all()?;
+    Ok(LaneLock(path, Some(f)))
+}
+fn has_seal(out: &Path, name: &str) -> Result<bool> {
+    match fs::symlink_metadata(out.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn valid_sha(v: &Value) -> bool {
+    v.as_str().is_some_and(hex64)
+}
+fn pending_match(att: &Value, seed: u64, out: &Path) -> bool {
+    att["status"] == "pending" && att["seed"].as_u64() == Some(seed) && att["output"] == json!(out)
+}
+fn last_att(ledger: &Value) -> Result<&Value> {
+    j_arr(ledger, "cpu_care_attempts")?.last().ok_or_else(|| "attempt missing".into())
+}
+fn last_att_mut(ledger: &mut Value) -> Result<&mut Value> {
+    let a = ledger["cpu_care_attempts"].as_array_mut();
+    a.and_then(|v| v.last_mut()).ok_or_else(|| "attempt missing".into())
+}
+
+fn read_ledger(path: &Path) -> Result<Value> {
+    let is_sym = fs::symlink_metadata(path)?.file_type().is_symlink();
+    ok(!is_sym, "CPU care ledger must not be a symlink")?;
+    let ledger = read_ev(path)?;
+    let hdr = ledger["kind"] == "grab-food-seed-ledger" && ledger["cpu_care_schema"] == 1;
+    ok(hdr, "wrong ledger owner; use a dedicated lane")?;
+    let atts = j_arr(&ledger, "cpu_care_attempts")?;
+    let ranges = ledger["training_seed_ranges"].as_array();
+    let (mut seeds, mut outs, mut latest) = (BTreeSet::new(), BTreeSet::new(), None);
+    for (i, att) in atts.iter().enumerate() {
+        let (seed, out, st) = (j_u64(att, "seed")?, j_str(att, "output")?, j_str(att, "status")?);
+        let good = seed > 0
+            && seeds.insert(seed)
+            && outs.insert(out)
+            && Path::new(out).is_absolute()
+            && matches!(st, "pending" | "accepted" | "failed" | "collected")
+            && (st != "pending" || i + 1 == atts.len())
+            && latest.is_none_or(|p| p == &att["source_sha256"])
+            && ranges.is_some_and(|r| r.iter().any(|e| e == &json!([seed, seed])));
+        ok(good, "CPU attempt lineage/status/exclusion changed")?;
+        if att.get("collection").is_some() {
+            collection_binding(att)?;
+            ok(st != "accepted", "collection cannot accept founder")?;
+        } else {
+            ok(st != "collected", "collected attempt lacks plan")?;
+        }
+        let pin = st != "collected" || valid_sha(&att["result"]["collector_commit_sha256"]);
+        ok(pin, "collected attempt lacks commit pin")?;
+        latest = Some(if st == "accepted" { &att["native_output_sha256"] } else { &att["source_sha256"] });
+        let has4 = latest.is_some_and(|p| p.as_object().is_some_and(|m| m.len() == 4));
+        ok(has4, "CPU attempt lacks exact native source pins")?;
+    }
+    Ok(ledger)
 }
 
 pub(super) struct CareSeedReservation {
@@ -136,99 +109,47 @@ pub(super) struct CareSeedReservation {
     seed: u64,
     _lock: LaneLock,
 }
-
 impl CareSeedReservation {
     pub fn reserve_collection(
-        config: &CpuContinuationConfig,
-        request: &CpuCareRequest,
+        cfg: &CpuContinuationConfig,
+        req: &CpuCareRequest,
         assignment: &CpuCollectorAssignmentV1,
         plan_sha256: [u8; 32],
     ) -> Result<Self> {
-        if config.fixture
-            || request.fixture
-            || config.seed != request.seed
-            || config.ticks
-                != request
-                    .decisions
-                    .checked_add(1)
-                    .ok_or("care dose overflow")?
-            || config.temperature.to_bits() != request.temperature.to_bits()
-        {
-            return Err("CPU collection reservation differs from its care request".into());
-        }
+        let matches = !cfg.fixture
+            && !req.fixture
+            && cfg.seed == req.seed
+            && cfg.ticks == req.decisions.checked_add(1).ok_or("dose overflow")?
+            && cfg.temperature.to_bits() == req.temperature.to_bits();
+        ok(matches, "collection reservation differs from request")?;
         let binding = json!({"assignment":assignment,"plan_sha256":plan_sha256,
-            "temperature":config.temperature,"provenance_sha256":"0".repeat(64)});
-        collection_binding(&json!({"seed":config.seed,"lesson":request.lesson,
-            "decisions":request.decisions,"collection":binding}))?;
-        let reservation = Self::reserve_inner(config, request, true)?;
-        let mut ledger = read_ledger(&reservation.ledger_path)?;
-        let attempt = ledger["cpu_care_attempts"]
-            .as_array_mut()
-            .and_then(|attempts| attempts.last_mut())
-            .ok_or("CPU collection attempt missing")?;
-        if attempt["status"] != "pending"
-            || attempt["seed"] != config.seed
-            || attempt["output"] != json!(config.output)
-        {
-            return Err("CPU collection attempt changed before binding".into());
-        }
-        attempt["collection"] = binding;
-        attempt["collection"]["provenance_sha256"] =
-            json!(sha(&serde_json::to_vec(&reservation.provenance)?));
-        write_atomic(&reservation.ledger_path, &ledger)?;
-        Ok(reservation)
+            "temperature":cfg.temperature,"provenance_sha256":"0".repeat(64)});
+        collection_binding(&json!({"seed":cfg.seed,"lesson":req.lesson,
+            "decisions":req.decisions,"collection":binding}))?;
+        let res = Self::reserve_inner(cfg, req, true)?;
+        let mut ledger = read_ledger(&res.ledger_path)?;
+        let att = last_att_mut(&mut ledger)?;
+        ok(pending_match(att, cfg.seed, &cfg.output), "attempt changed")?;
+        att["collection"] = binding;
+        att["collection"]["provenance_sha256"] = json!(sha_val(&res.provenance)?);
+        write_atomic(&res.ledger_path, &ledger)?;
+        Ok(res)
     }
-
-    pub fn reserve(config: &CpuContinuationConfig, request: &CpuCareRequest) -> Result<Self> {
-        Self::reserve_inner(config, request, false)
+    pub fn reserve(cfg: &CpuContinuationConfig, req: &CpuCareRequest) -> Result<Self> {
+        Self::reserve_inner(cfg, req, false)
     }
-
-    fn reserve_inner(
-        config: &CpuContinuationConfig,
-        request: &CpuCareRequest,
-        collection: bool,
-    ) -> Result<Self> {
-        let previous = config
-            .previous
-            .as_deref()
-            .ok_or("care continuation lacks source")?;
-        let history = request
-            .seed_history
-            .as_deref()
-            .ok_or("care continuation requires seed history")?;
-        let lane = config.output.parent().ok_or("care output has no lane")?;
-        // A portable clone is not the original PC lane. Never alter a running
-        // or surviving GPU campaign's lock, ledger or acceptance semantics.
-        if lane.join(".mixed-care-seed-reservations.json").exists() {
-            return Err(
-                "CPU care requires a dedicated CPU lane; preserve the original mixed-care lane"
-                    .into(),
-            );
-        }
-        let admit = if collection {
-            admit_native_cpu_care_collection_seed
-        } else {
-            admit_native_cpu_care_seed
-        };
-        let admitted = admit(
-            previous,
-            history,
-            &config.output,
-            config.seed,
-            request.known_exclusions,
-        )?;
+    fn reserve_inner(cfg: &CpuContinuationConfig, req: &CpuCareRequest, col: bool) -> Result<Self> {
+        let prev = cfg.previous.as_deref().ok_or("care source missing")?;
+        let hist = req.seed_history.as_deref().ok_or("seed history missing")?;
+        let lane = cfg.output.parent().ok_or("care output has no lane")?;
+        let mixed = lane.join(".mixed-care-seed-reservations.json").exists();
+        ok(!mixed, "CPU care requires a dedicated CPU lane")?;
+        let admit = if col { admit_native_cpu_care_collection_seed } else { admit_native_cpu_care_seed };
+        let admitted = admit(prev, hist, &cfg.output, cfg.seed, req.known_exclusions)?;
         fs::create_dir_all(lane)?;
         let lock = lock_lane(lane)?;
-        let provenance = admit(
-            previous,
-            history,
-            &config.output,
-            config.seed,
-            request.known_exclusions,
-        )?;
-        if provenance != admitted {
-            return Err("care source/history changed before reservation".into());
-        }
+        let prov = admit(prev, hist, &cfg.output, cfg.seed, req.known_exclusions)?;
+        ok(prov == admitted, "source/history changed before reserve")?;
         let ledger_path = lane.join(LEDGER);
         let mut ledger = if ledger_path.exists() {
             read_ledger(&ledger_path)?
@@ -236,519 +157,325 @@ impl CareSeedReservation {
             json!({"schema":1,"kind":"grab-food-seed-ledger","cpu_care_schema":1,
                 "training_seed_ranges":[],"assessment_seeds":[],"allocations":[],"cpu_care_attempts":[]})
         };
-        let attempts = ledger["cpu_care_attempts"]
-            .as_array()
-            .ok_or("invalid CPU care attempt ledger")?;
-        if attempts.iter().any(|a| a["status"] == "pending") {
-            return Err("CPU lane has an uncertain pending attempt; reconcile its sealed output before any new dispatch".into());
-        }
-        if attempts
-            .iter()
-            .any(|a| a["seed"].as_u64() == Some(config.seed) || a["output"] == json!(config.output))
-        {
-            return Err("care seed/output already attempted; no retries or overwrites".into());
-        }
-        let expected = attempts
+        let atts = j_arr(&ledger, "cpu_care_attempts")?;
+        let no_pend = !atts.iter().any(|a| a["status"] == "pending");
+        ok(no_pend, "pending attempt exists; reconcile first")?;
+        let dup = atts.iter().any(|a| a["seed"].as_u64() == Some(cfg.seed) || a["output"] == json!(cfg.output));
+        ok(!dup, "care seed/output already attempted; no retries")?;
+        let exp = atts
             .iter()
             .rev()
             .find(|a| a["status"] == "accepted")
             .map(|a| &a["native_output_sha256"])
-            .or_else(|| attempts.first().map(|a| &a["source_sha256"]));
-        if expected.is_some_and(|pins| *pins != provenance["source_sha256"]) {
-            return Err(
-                "CPU care must continue the latest accepted founder and full optimizers".into(),
-            );
-        }
-        ledger["training_seed_ranges"]
-            .as_array_mut()
-            .ok_or("invalid CPU seed ranges")?
-            .push(json!([config.seed, config.seed]));
-        ledger["cpu_care_attempts"].as_array_mut().unwrap().push(json!({"status":"pending","seed":config.seed,
-            "output":config.output,"source":previous,"source_sha256":provenance["source_sha256"],
-            "source_policy_version":provenance["native_source_receipt"]["policy_version"],
-            "lesson":request.lesson,"decisions":request.decisions,"food_need_condition":request.food_need_condition,
-            "food_offset":request.food_offset,"layout":request.layout,
-            "seed_admission":provenance["seed_admission"]}));
+            .or_else(|| atts.first().map(|a| &a["source_sha256"]));
+        let cont = exp.is_none_or(|p| *p == prov["source_sha256"]);
+        ok(cont, "must continue latest accepted founder")?;
+        let r_arr = ledger["training_seed_ranges"].as_array_mut().ok_or("bad ranges")?;
+        r_arr.push(json!([cfg.seed, cfg.seed]));
+        let a_arr = ledger["cpu_care_attempts"].as_array_mut().ok_or("bad attempts")?;
+        a_arr.push(json!({"status":"pending","seed":cfg.seed,"output":cfg.output,
+            "source":prev,"source_sha256":prov["source_sha256"],
+            "source_policy_version":prov["native_source_receipt"]["policy_version"],
+            "lesson":req.lesson,"decisions":req.decisions,"food_need_condition":req.food_need_condition,
+            "food_offset":req.food_offset,"layout":req.layout,"seed_admission":prov["seed_admission"]}));
         write_atomic(&ledger_path, &ledger)?;
-        Ok(Self {
-            provenance,
-            ledger_path,
-            output: config.output.clone(),
-            seed: config.seed,
-            _lock: lock,
-        })
+        Ok(Self { provenance: prov, ledger_path, output: cfg.output.clone(), seed: cfg.seed, _lock: lock })
     }
     fn update(&self, status: &str, receipt: Value) -> Result<()> {
         let mut ledger = read_ledger(&self.ledger_path)?;
-        let attempt = ledger["cpu_care_attempts"]
-            .as_array_mut()
-            .ok_or("CPU attempt ledger missing")?
-            .last_mut()
-            .ok_or("CPU attempt missing")?;
-        if attempt["status"] != "pending"
-            || attempt["seed"].as_u64() != Some(self.seed)
-            || attempt["output"] != json!(self.output)
-        {
-            return Err("CPU attempt identity/status changed under owner lock".into());
-        }
-        attempt["status"] = json!(status);
-        attempt["result"] = receipt.clone();
+        let att = last_att_mut(&mut ledger)?;
+        ok(pending_match(att, self.seed, &self.output), "attempt changed")?;
+        att["status"] = json!(status);
+        att["result"] = receipt.clone();
         if status == "accepted" {
-            attempt["native_output_sha256"] = receipt["native_source_sha256"].clone();
+            att["native_output_sha256"] = receipt["native_source_sha256"].clone();
         }
         write_atomic(&self.ledger_path, &ledger)
     }
     pub fn accept(&mut self, receipt: &Value) -> Result<()> {
         validate_care_output(&self.output, receipt)?;
         let ledger = read_ledger(&self.ledger_path)?;
-        let attempt = ledger["cpu_care_attempts"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap();
-        if attempt.get("collection").is_some() {
-            return Err("CPU collection reservation cannot accept a trained founder".into());
-        }
-        validate_attempt_output(attempt, receipt)?;
-        let pins = [
-            "cpu-cycle.json",
-            "trained.alife-foundation",
-            "actor-checkpoint.json",
-            "value-checkpoint.json",
-        ]
-        .into_iter()
-        .map(|name| {
-            Ok((
-                name.to_owned(),
-                json!(sha(&fs::read(self.output.join(name))?)),
-            ))
-        })
-        .collect::<Result<serde_json::Map<_, _>>>()?;
-        self.update("accepted", json!({"native_source_sha256":pins,"policy_version":receipt["policy_version"],
-            "actor_optimizer_step":receipt["actor_optimizer_step"],"value_optimizer_step":receipt["value_optimizer_step"]}))
+        let att = last_att(&ledger)?;
+        ok(att.get("collection").is_none(), "collection cannot accept")?;
+        validate_attempt_output(att, receipt)?;
+        let pins = SOURCE_CORE_FILES
+            .split(' ')
+            .map(|n| Ok((n.to_owned(), json!(sha_at(&self.output, n)?))))
+            .collect::<Result<Map<_, _>>>()?;
+        let res = json!({"native_source_sha256":pins,"policy_version":receipt["policy_version"],
+            "actor_optimizer_step":receipt["actor_optimizer_step"],
+            "value_optimizer_step":receipt["value_optimizer_step"]});
+        self.update("accepted", res)
     }
     pub fn fail(&mut self, reason: &str) -> Result<()> {
-        // The exclusion survives even a zero-dose failure. A complete seal with
-        // a failed acceptance write stays pending for explicit reconciliation.
-        if has_seal(&self.output, "cpu-cycle.json")?
-            || has_seal(&self.output, CPU_COLLECTOR_COMMIT_FILE)?
-        {
-            return Err(
-                "CPU output acquired a seal despite failure; keep pending for reconciliation"
-                    .into(),
-            );
-        }
+        let sealed = has_seal(&self.output, "cpu-cycle.json")? || has_seal(&self.output, CPU_COLLECTOR_COMMIT_FILE)?;
+        ok(!sealed, "output acquired seal despite failure")?;
         self.update("failed", json!({"error":reason,"seed_consumed":true}))
     }
-
     pub fn collected(&mut self) -> Result<Value> {
         let ledger = read_ledger(&self.ledger_path)?;
-        let attempt = ledger["cpu_care_attempts"]
-            .as_array()
-            .and_then(|attempts| attempts.last())
-            .ok_or("CPU collection attempt missing")?;
-        if attempt["status"] != "pending"
-            || attempt["seed"] != self.seed
-            || attempt["output"] != json!(self.output)
-        {
-            return Err("CPU collection identity/status changed under owner lock".into());
-        }
-        let receipt = validate_collection_output(attempt, &self.output)?;
+        let att = last_att(&ledger)?;
+        ok(pending_match(att, self.seed, &self.output), "collection changed")?;
+        let receipt = validate_collection_output(att, &self.output)?;
         self.update("collected", receipt.clone())?;
         Ok(receipt)
     }
 }
 
-fn has_seal(output: &Path, name: &str) -> Result<bool> {
-    match fs::symlink_metadata(output.join(name)) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+fn collection_binding(att: &Value) -> Result<(CpuCollectorAssignmentV1, [u8; 32], f32)> {
+    let b = att.get("collection").ok_or("attempt not collection-bound")?;
+    let (a, plan): (CpuCollectorAssignmentV1, [u8; 32]) = (j_as(&b["assignment"])?, j_as(&b["plan_sha256"])?);
+    let temp = b["temperature"].as_f64().ok_or("missing temp")? as f32;
+    let (seed, dose) = (j_u64(att, "seed")?, j_u64(att, "decisions")?);
+    let txt = |s: &str| !s.trim().is_empty() && s.len() <= 256;
+    let valid = (1..=128).contains(&dose)
+        && plan != [0; 32]
+        && temp.is_finite()
+        && temp > 0.
+        && valid_sha(&b["provenance_sha256"])
+        && txt(&a.collector_run_id)
+        && txt(&a.producer_revision)
+        && txt(&a.lesson)
+        && a.backend == FoundationTrainingBackendV1::NativeCpu
+        && seed != 0
+        && a.world_seed == seed
+        && a.sampling_seed == (seed as u32) ^ ((seed >> 32) as u32)
+        && a.sampling_counter_start == 0
+        && u64::from(a.sampling_counter_end) == dose + 1
+        && a.episode_config_sha256 != [0; 32]
+        && att["lesson"] == a.lesson;
+    ok(valid, "collection binding differs from reserved episode")?;
+    Ok((a, plan, temp))
 }
 
-fn valid_sha(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| {
-        text.len() == 64
-            && text
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+struct FrozenState {
+    actor: FoundationTrainerCheckpoint,
+    value: PpoValueHeadCheckpoint,
+    inputs: alife_core::PhenotypeCompilerInputs,
+    policy_bytes: Vec<u8>,
+    founder: CpuFoundationTrainer,
 }
-
-fn collection_binding(attempt: &Value) -> Result<(CpuCollectorAssignmentV1, [u8; 32], f32)> {
-    let binding = attempt
-        .get("collection")
-        .ok_or("CPU attempt is not collection-bound")?;
-    let assignment: CpuCollectorAssignmentV1 =
-        serde_json::from_value(binding["assignment"].clone())?;
-    let plan: [u8; 32] = serde_json::from_value(binding["plan_sha256"].clone())?;
-    let temperature = binding["temperature"]
-        .as_f64()
-        .ok_or("missing collection temperature")? as f32;
-    let seed = attempt["seed"].as_u64().ok_or("missing collection seed")?;
-    let dose = attempt["decisions"]
-        .as_u64()
-        .filter(|n| (1..=128).contains(n))
-        .ok_or("invalid collection decision dose")?;
-    let text = |s: &str| !s.trim().is_empty() && s.len() <= 256;
-    if plan == [0; 32]
-        || !temperature.is_finite()
-        || temperature <= 0.
-        || !valid_sha(&binding["provenance_sha256"])
-        || !text(&assignment.collector_run_id)
-        || !text(&assignment.producer_revision)
-        || !text(&assignment.lesson)
-        || assignment.backend != FoundationTrainingBackendV1::NativeCpu
-        || seed == 0
-        || assignment.world_seed != seed
-        || assignment.sampling_seed != (seed as u32) ^ ((seed >> 32) as u32)
-        || assignment.sampling_counter_start != 0
-        || u64::from(assignment.sampling_counter_end) != dose + 1
-        || assignment.episode_config_sha256 == [0; 32]
-        || attempt["lesson"] != assignment.lesson
-    {
-        return Err("CPU collection binding differs from its reserved episode".into());
-    }
-    Ok((assignment, plan, temperature))
-}
-
-fn validate_collection_output(attempt: &Value, output: &Path) -> Result<Value> {
-    let (assignment, plan, temperature) = collection_binding(attempt)?;
-    if has_seal(output, "cpu-cycle.json")? {
-        return Err("CPU care output mixes trained and collected receipt domains".into());
-    }
-    let shard = read_cpu_collector_output(output)?;
-    let (commit_bytes, _) = read_native_cpu_care_evidence(&output.join(CPU_COLLECTOR_COMMIT_FILE))?;
-    let (_, metadata) = read_native_cpu_care_evidence(&output.join("collection-metadata.json"))?;
-    let (_, episode) = read_native_cpu_care_evidence(&output.join("care-episode.json"))?;
-    let (provenance_bytes, provenance) =
-        read_native_cpu_care_evidence(&output.join("care-seed-admission.json"))?;
-    validate_food_need_condition(attempt, &episode)?;
-    validate_food_offset_binding(attempt, &episode)?;
-    let source_version = attempt["source_policy_version"]
-        .as_u64()
-        .ok_or("collection attempt lacks source version")?;
-    let version = source_version
-        .checked_add(1)
-        .ok_or("collection policy version overflow")?;
-    let dose = attempt["decisions"]
-        .as_u64()
-        .ok_or("collection dose missing")? as usize;
-    if shard.assignment != assignment
-        || metadata["schema_version"] != 1
-        || metadata["mode"] != "native_cpu_collect_only"
-        || metadata["backend"] != "native-cpu"
-        || metadata["source_policy_version"] != source_version
-        || metadata["collection_policy_version"] != version
-        || metadata["offline_actor_optimizer_updates"] != 0
-        || metadata["offline_value_optimizer_updates"] != 0
-        || metadata["world_seed"] != assignment.world_seed
-        || metadata["seed_admission"] != attempt["seed_admission"]
-        || metadata["episode"] != episode
-        || episode["kind"] != "care-first-cpu-episode"
-        || episode["lesson"] != attempt["lesson"]
-        || provenance["source_sha256"] != attempt["source_sha256"]
-        || provenance["world_seed"] != assignment.world_seed
-        || provenance["seed_admission"] != attempt["seed_admission"]
-        || json!(sha(&provenance_bytes)) != attempt["collection"]["provenance_sha256"]
-        || shard.trajectories.len() != 1
-    {
-        return Err("sealed CPU collection differs from its bound reservation/provenance".into());
-    }
-    let trajectory = &shard.trajectories[0];
-    if !trajectory.final_record.lifecycle().is_alive() || trajectory.decisions.len() != dose + 1 {
-        return Err(
-            "CPU care collection requires its complete decision dose and real living bootstrap"
-                .into(),
-        );
-    }
-    let recorded = episode["raw_replay_recorded"]
-        .as_bool()
-        .ok_or("collection replay recording metadata missing")?;
-    if recorded != output.join("care-replay.json").is_file() {
-        return Err("CPU collection diagnostic replay differs from metadata".into());
-    }
-    let (_, trace) = read_native_cpu_care_evidence(&output.join("care-trace.json"))?;
-    let trace_rows = trace["rows"]
-        .as_array()
-        .ok_or("collection trace rows missing")?;
-    if trace["backend"] != "native-cpu"
-        || trace["lesson"] != attempt["lesson"]
-        || trace_rows.len() != dose + 1
-        || trace_rows
-            .iter()
-            .enumerate()
-            .any(|(i, row)| row["loss_row"] != (i < dose))
-    {
-        return Err("CPU care trace does not preserve the reserved loss/bootstrap boundary".into());
-    }
-    let source = output.join("source-native");
-    let pins = attempt["source_sha256"]
-        .as_object()
-        .filter(|pins| pins.len() == 4)
-        .ok_or("collection predecessor pins missing")?;
-    let receipt_name = ["cpu-cycle.json", "cycle.json", "group50.json"]
-        .into_iter()
-        .filter(|name| pins.contains_key(*name))
-        .collect::<Vec<_>>();
-    let [receipt_name] = receipt_name.as_slice() else {
-        return Err("collection predecessor receipt domain is ambiguous".into());
-    };
-    for name in [
-        *receipt_name,
-        "trained.alife-foundation",
-        "actor-checkpoint.json",
-        "value-checkpoint.json",
-    ] {
-        let expected = pins
-            .get(name)
-            .filter(|value| valid_sha(value))
-            .ok_or("collection predecessor pin missing or invalid")?;
-        if json!(sha(&fs::read(source.join(name))?)) != *expected {
-            return Err("collection retained predecessor bytes changed".into());
-        }
-    }
-    crate::validate_foundation_training_group_source(&source)?;
-    let (_, native) = read_native_cpu_care_evidence(&source.join(receipt_name))?;
-    // Raw receipt pins and the raw provenance artifact bind both originals.
-    // Timing f64 values need not survive nested JSON reserialization to prove
-    // source identity; compare its continuation-critical scalar fields here.
-    let reserved_native = &provenance["native_source_receipt"];
-    if [
-        "policy_version",
-        "seed",
-        "founder_seed_base",
-        "biological_objective_version",
-        "critic_objective_version",
-        "objective_state_reset",
-        "mode",
-        "backend",
-        "receipt_filename",
-        "handoff_filename",
-    ]
-    .iter()
-    .any(|field| native[*field] != reserved_native[*field])
-        || native["policy_version"] != source_version
-    {
-        return Err("collection source receipt differs from reservation provenance".into());
-    }
-    let imported: FoundationTrainerCheckpoint =
-        serde_json::from_slice(&fs::read(output.join("collection-actor-checkpoint.json"))?)?;
-    let imported_value: PpoValueHeadCheckpoint =
-        serde_json::from_slice(&fs::read(output.join("initial-value-checkpoint.json"))?)?;
-    let source_actor: FoundationTrainerCheckpoint =
-        serde_json::from_slice(&fs::read(source.join("actor-checkpoint.json"))?)?;
-    let source_value: PpoValueHeadCheckpoint =
-        serde_json::from_slice(&fs::read(source.join("value-checkpoint.json"))?)?;
-    let policy_bytes = fs::read(output.join("collection-policy.alife-foundation"))?;
-    if serde_json::to_vec(&imported)? != serde_json::to_vec(&source_actor)?
-        || serde_json::to_vec(&imported_value)? != serde_json::to_vec(&source_value)?
-        || policy_bytes != fs::read(source.join("trained.alife-foundation"))?
-    {
-        return Err(
-            "CPU collection changed its frozen founder or full actor/value optimizers".into(),
-        );
-    }
-    let inputs: alife_core::PhenotypeCompilerInputs =
-        serde_json::from_slice(&fs::read(output.join("collection-compiler-inputs.json"))?)?;
-    let phenotype = alife_core::PhenotypeCompiler::compile_validated(
-        &inputs,
-        &alife_core::BrainCapacityClass::n2048(),
-    )?;
+fn load_and_restore(
+    out: &Path,
+    check_cp: impl FnOnce(&CpuCanonicalCheckpoint) -> Result<()>,
+) -> Result<(FrozenState, CpuCanonicalHost)> {
+    let actor: FoundationTrainerCheckpoint = json_at(out, "collection-actor-checkpoint.json")?;
+    let value: PpoValueHeadCheckpoint = json_at(out, "initial-value-checkpoint.json")?;
+    let inputs: alife_core::PhenotypeCompilerInputs = json_at(out, "collection-compiler-inputs.json")?;
+    let cap = alife_core::BrainCapacityClass::n2048();
+    let phen = alife_core::PhenotypeCompiler::compile_validated(&inputs, &cap)?;
+    let policy_bytes = fs::read(out.join("collection-policy.alife-foundation"))?;
     let asset = alife_core::FoundationWeightAsset::decode_canonical(&policy_bytes)?;
-    if inputs.n2048_candidate_asset() != Some(&asset) {
-        return Err("CPU collection compiler asset differs".into());
-    }
-    let founder = CpuFoundationTrainer::from_checkpoint(phenotype, asset, imported.clone())?;
-    let value = CpuValueHead::from_checkpoint(imported_value.clone())?;
-    let config = PpoConfig {
-        temperature,
-        ..Default::default()
+    ok(inputs.n2048_candidate_asset() == Some(&asset), "compiler asset differs")?;
+    let founder = CpuFoundationTrainer::from_checkpoint(phen, asset, actor.clone())?;
+    let cp = read_cpu_private_checkpoint(out)?;
+    check_cp(&cp)?;
+    let host = CpuCanonicalHost::from_checkpoint(cp, &founder)?;
+    Ok((FrozenState { actor, value, inputs, policy_bytes, founder }, host))
+}
+fn check_source_frozen(src: &Path, f: &FrozenState, exact_json: bool) -> Result<()> {
+    let actor: FoundationTrainerCheckpoint = json_at(src, "actor-checkpoint.json")?;
+    let value: PpoValueHeadCheckpoint = json_at(src, "value-checkpoint.json")?;
+    let same = if exact_json {
+        serde_json::to_vec(&f.actor)? == serde_json::to_vec(&actor)?
+            && serde_json::to_vec(&f.value)? == serde_json::to_vec(&value)?
+    } else {
+        actor == f.actor && value == f.value
     };
-    if CpuCollectionSnapshotV1::capture(&founder, &value, &inputs, config, version)?
-        != shard.snapshot
-    {
-        return Err(
-            "CPU collection snapshot differs from its frozen actor/value/compiler/config".into(),
-        );
+    let same_pol = f.policy_bytes == fs::read(src.join("trained.alife-foundation"))?;
+    ok(same && same_pol, "frozen founder or optimizer changed")
+}
+fn check_prov(prov: &Value, src: &Value, adm: &Value, seed: &Value) -> Result<()> {
+    let same = prov["source_sha256"] == *src && prov["seed_admission"] == *adm && prov["world_seed"] == *seed;
+    ok(same, "care admission provenance differs")
+}
+fn check_replay(out: &Path, ep: &Value, arts: Option<&Map<String, Value>>) -> Result<()> {
+    let rec = match ep.get("raw_replay_recorded") {
+        Some(Value::Bool(v)) => *v,
+        None if arts.is_some() => true,
+        _ => return Err("invalid raw replay recording metadata".into()),
+    };
+    let art_ok = arts.is_none_or(|a| a.contains_key("care-replay.json") == rec);
+    ok(art_ok && rec == out.join("care-replay.json").is_file(), "replay mismatch")
+}
+fn verify_pin_map(dir: &Path, pins: &Map<String, Value>, allow_coop: bool) -> Result<()> {
+    let base = if allow_coop && !pins.is_empty() { Some(dir.canonicalize()?) } else { None };
+    for (name, exp) in pins {
+        let key = Path::new(name);
+        let ok_key = (key.components().count() == 1
+            || (allow_coop && name == "cooperative-result/cooperative-round.json"))
+            && key.components().all(|c| matches!(c, Component::Normal(_)));
+        ok(ok_key, "noncanonical pinned path")?;
+        let mut p = dir.to_path_buf();
+        for c in key.components() {
+            p.push(c.as_os_str());
+            if allow_coop {
+                ok(!fs::symlink_metadata(&p)?.file_type().is_symlink(), "pinned symlink")?;
+            }
+        }
+        if let Some(ref b) = base {
+            ok(p.canonicalize()?.starts_with(b), "pinned path escaped")?;
+        }
+        ok(exp.as_str() == Some(sha(&fs::read(p)?).as_str()), "pinned bytes changed")?;
     }
-    let checkpoint: CpuCanonicalCheckpoint = read_cpu_private_checkpoint(output)?;
-    if checkpoint.sampling_seed != assignment.sampling_seed
-        || checkpoint.sampling_counter != assignment.sampling_counter_end
-        || checkpoint.world.config.deterministic_seed != assignment.world_seed
-    {
-        return Err("CPU collection private host sampling provenance differs".into());
+    Ok(())
+}
+
+fn validate_collection_output(att: &Value, out: &Path) -> Result<Value> {
+    let (a, plan, temp) = collection_binding(att)?;
+    ok(!has_seal(out, "cpu-cycle.json")?, "mixed receipt domains")?;
+    let shard = read_cpu_collector_output(out)?;
+    let (commit_bytes, _) = read_raw_ev(&out.join(CPU_COLLECTOR_COMMIT_FILE))?;
+    let (md, ep) = (ev_at(out, "collection-metadata.json")?, ev_at(out, "care-episode.json")?);
+    let (prov_bytes, prov) = read_raw_ev(&out.join("care-seed-admission.json"))?;
+    validate_food_need_condition(att, &ep)?;
+    validate_food_offset_binding(att, &ep)?;
+    let src_v = j_u64(att, "source_policy_version")?;
+    let ver = src_v.checked_add(1).ok_or("policy version overflow")?;
+    let dose = j_u64(att, "decisions")? as usize;
+    let md_exp = json!({"schema_version":1,"mode":"native_cpu_collect_only","backend":"native-cpu",
+        "source_policy_version":src_v,"collection_policy_version":ver,
+        "offline_actor_optimizer_updates":0,"offline_value_optimizer_updates":0,
+        "world_seed":a.world_seed,"seed_admission":att["seed_admission"],"episode":ep});
+    let bound = shard.assignment == a
+        && shard.trajectories.len() == 1
+        && json_eq(&md, md_exp)
+        && ep["kind"] == "care-first-cpu-episode"
+        && ep["lesson"] == att["lesson"]
+        && json!(sha(&prov_bytes)) == att["collection"]["provenance_sha256"];
+    ok(bound, "collection differs from bound reservation")?;
+    check_prov(&prov, &att["source_sha256"], &att["seed_admission"], &json!(a.world_seed))?;
+    let traj = &shard.trajectories[0];
+    let alive = traj.final_record.lifecycle().is_alive() && traj.decisions.len() == dose + 1;
+    ok(alive, "collection requires complete dose and living bootstrap")?;
+    check_replay(out, &ep, None)?;
+    let tr = ev_at(out, "care-trace.json")?;
+    let rows = j_arr(&tr, "rows")?;
+    let tr_ok = tr["backend"] == "native-cpu"
+        && tr["lesson"] == att["lesson"]
+        && rows.len() == dose + 1
+        && rows.iter().enumerate().all(|(i, r)| r["loss_row"] == (i < dose));
+    ok(tr_ok, "care trace breaks reserved loss/bootstrap boundary")?;
+    let src = out.join("source-native");
+    let pins = j_obj(att, "source_sha256")?;
+    ok(pins.len() == 4, "collection predecessor pins missing")?;
+    let rnames: Vec<_> =
+        ["cpu-cycle.json", "cycle.json", "group50.json"].into_iter().filter(|n| pins.contains_key(*n)).collect();
+    let [rname] = rnames.as_slice() else {
+        return Err("collection predecessor receipt domain ambiguous".into());
+    };
+    for name in [*rname, "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"] {
+        let exp = pins.get(name).filter(|v| valid_sha(v)).ok_or("predecessor pin missing")?;
+        ok(json!(sha_at(&src, name)?) == *exp, "predecessor changed")?;
     }
-    let restored = CpuCanonicalHost::from_checkpoint(checkpoint, &founder)?;
-    let record = restored
-        .world()
-        .organism_registry()
-        .get(trajectory.final_record.organism_id())
-        .ok_or("CPU collection private host lost its trajectory organism")?;
-    if serde_json::to_vec(record)? != serde_json::to_vec(&trajectory.final_record)? {
-        return Err("CPU collection trajectory and private host state differ".into());
-    }
-    let (_, lives) = read_native_cpu_care_evidence(&output.join("care-prior-lives.json"))?;
-    if lives["collection_policy_sha256"] != sha(&policy_bytes)
-        || lives["world_tick"] != json!(restored.world().tick())
-    {
-        return Err(
-            "CPU collection private prior archive differs from its frozen host boundary".into(),
-        );
-    }
-    let shard_payload_sha256 = shard.payload_sha256;
-    // This reuses native probability, replay, GAE and terminal/bootstrap
-    // validation without calling the cohort's separate train method.
-    let cohort = admit_cpu_collector_shards(
-        &founder,
-        &value,
-        &inputs,
-        config,
-        version,
-        std::slice::from_ref(&assignment),
-        vec![shard],
-        1,
-        0,
-    )?;
-    if cohort
-        .windows()
-        .iter()
-        .map(|window| window.actor.batch.len())
-        .sum::<usize>()
-        != dose
-    {
-        return Err("CPU collection admitted loss rows differ from reserved dose".into());
-    }
-    if fs::read(output.join(CPU_COLLECTOR_COMMIT_FILE))? != commit_bytes {
-        return Err("CPU collector commit changed during reservation validation".into());
-    }
-    Ok(
-        json!({"collector_commit_sha256":sha(&commit_bytes),"shard_payload_sha256":shard_payload_sha256,
-        "plan_sha256":plan,"source_sha256":attempt["source_sha256"],"source_policy_version":source_version,
-        "collection_policy_version":version,"seed":assignment.world_seed,"lesson":assignment.lesson,
+    crate::validate_foundation_training_group_source(&src)?;
+    let (native, rnat) = (ev_at(&src, rname)?, &prov["native_source_receipt"]);
+    let nat_ok = native["policy_version"] == src_v && NATIVE_SCALARS.split(' ').all(|f| native[f] == rnat[f]);
+    ok(nat_ok, "source receipt differs from reservation provenance")?;
+    let (f, host) = load_and_restore(out, |cp| {
+        let cp_ok = cp.sampling_seed == a.sampling_seed
+            && cp.sampling_counter == a.sampling_counter_end
+            && cp.world.config.deterministic_seed == a.world_seed;
+        ok(cp_ok, "private host sampling provenance differs")
+    })?;
+    check_source_frozen(&src, &f, true)?;
+    let (val, cfg) = (CpuValueHead::from_checkpoint(f.value.clone())?, ppo_cfg(temp));
+    let snap = CpuCollectionSnapshotV1::capture(&f.founder, &val, &f.inputs, cfg, ver)?;
+    ok(snap == shard.snapshot, "collection snapshot mismatch")?;
+    let org_id = traj.final_record.organism_id();
+    let rec_org = host.world().organism_registry().get(org_id).ok_or("host lost org")?;
+    let same_org = serde_json::to_vec(rec_org)? == serde_json::to_vec(&traj.final_record)?;
+    ok(same_org, "trajectory and private host state differ")?;
+    let lives = ev_at(out, "care-prior-lives.json")?;
+    let lives_ok =
+        lives["collection_policy_sha256"] == sha(&f.policy_bytes) && lives["world_tick"] == json!(host.world().tick());
+    ok(lives_ok, "prior archive differs from frozen host")?;
+    let payload_sha = shard.payload_sha256;
+    let cohort =
+        admit_cpu_collector_shards(&f.founder, &val, &f.inputs, cfg, ver, std::slice::from_ref(&a), vec![shard], 1, 0)?;
+    let admitted_rows: usize = cohort.windows().iter().map(|w| w.actor.batch.len()).sum();
+    ok(admitted_rows == dose, "admitted loss rows differ from dose")?;
+    let same_commit = fs::read(out.join(CPU_COLLECTOR_COMMIT_FILE))? == commit_bytes;
+    ok(same_commit, "collector commit changed during validation")?;
+    Ok(json!({"collector_commit_sha256":sha(&commit_bytes),"shard_payload_sha256":payload_sha,
+        "plan_sha256":plan,"source_sha256":att["source_sha256"],"source_policy_version":src_v,
+        "collection_policy_version":ver,"seed":a.world_seed,"lesson":a.lesson,
         "training_rows":dose,"captured_rows":dose+1,"bootstrap_rows":1,
         "offline_actor_optimizer_updates":0,"offline_value_optimizer_updates":0,
-        "actor_optimizer_step":imported.optimizer_step,"value_optimizer_step":imported_value.optimizer_step}),
-    )
+        "actor_optimizer_step":f.actor.optimizer_step,"value_optimizer_step":f.value.optimizer_step}))
 }
 
 /// Read-only reuse of the consumed reservation; this does not seed-admit again.
 pub(super) fn validate_collected_attempt(
     lane: &Path,
-    output: &Path,
+    out: &Path,
     assignment: &CpuCollectorAssignmentV1,
     plan_sha256: [u8; 32],
 ) -> Result<Value> {
     let lane = lane.canonicalize()?;
-    if output.is_symlink() {
-        return Err("collected CPU output must not be a symlink".into());
-    }
-    let output = output.canonicalize()?;
-    if output.parent() != Some(lane.as_path()) {
-        return Err("collected CPU output escaped its dedicated lane".into());
-    }
-    let attempts = collection_attempts(&lane)?;
-    let attempt = attempts
+    ok(!out.is_symlink(), "collected output is a symlink")?;
+    let out = out.canonicalize()?;
+    ok(out.parent() == Some(lane.as_path()), "output escaped lane")?;
+    let atts = collection_attempts(&lane)?;
+    let att = atts
         .iter()
-        .find(|attempt| attempt["output"] == json!(output))
-        .filter(|attempt| attempt["status"] == "collected")
+        .find(|a| a["output"] == json!(out) && a["status"] == "collected")
         .ok_or("no terminal collected reservation for CPU output")?;
-    let (bound_assignment, bound_plan, _) = collection_binding(attempt)?;
-    if &bound_assignment != assignment || bound_plan != plan_sha256 {
-        return Err("collected CPU reservation differs from requested assignment/plan".into());
-    }
-    let receipt = validate_collection_output(attempt, &output)?;
-    if receipt != attempt["result"] {
-        return Err("collected CPU receipt differs from durable reservation result".into());
-    }
+    let (ba, bp, _) = collection_binding(att)?;
+    ok(&ba == assignment && bp == plan_sha256, "reservation mismatch")?;
+    let receipt = validate_collection_output(att, &out)?;
+    ok(receipt == att["result"], "receipt differs from reservation")?;
     Ok(receipt)
 }
 
 pub(super) fn collection_attempts(lane: &Path) -> Result<Vec<Value>> {
-    let path = lane.join(LEDGER);
     if !has_seal(lane, LEDGER)? {
         return Ok(Vec::new());
     }
-    Ok(read_ledger(&path)?["cpu_care_attempts"]
-        .as_array()
-        .ok_or("invalid CPU attempt ledger")?
-        .clone())
+    Ok(j_arr(&read_ledger(&lane.join(LEDGER))?, "cpu_care_attempts")?.clone())
 }
 
-pub(super) fn validate_food_offset_binding(attempt: &Value, episode: &Value) -> Result<()> {
-    let requested_layout: Option<super::CpuCareLayout> =
-        serde_json::from_value(attempt["layout"].clone())?;
-    let actual_layout: Option<super::CpuCareLayout> =
-        serde_json::from_value(episode["layout"].clone())?;
-    if requested_layout != actual_layout {
-        return Err("CPU layout differs from its reserved attempt".into());
-    }
-    if let Some(layout) = requested_layout {
-        layout.validate(
-            serde_json::from_value(attempt["lesson"].clone())?,
-            serde_json::from_value(attempt["food_offset"].clone())?,
-        )?;
-    }
-    // Missing fields in historical receipts mean legacy seed-derived placement.
-    let requested: Option<[f32; 2]> = serde_json::from_value(attempt["food_offset"].clone())?;
-    let actual: Option<[f32; 2]> = serde_json::from_value(episode["food_offset"].clone())?;
-    if requested != actual {
-        return Err("CPU food offset differs from its reserved attempt".into());
-    }
-    if requested.is_some() {
-        let lesson = serde_json::from_value(attempt["lesson"].clone())?;
-        super::validate_food_offset(lesson, requested)?;
+pub(super) fn validate_food_offset_binding(att: &Value, ep: &Value) -> Result<()> {
+    let (req_l, act_l): (Option<CpuCareLayout>, Option<CpuCareLayout>) = (j_as(&att["layout"])?, j_as(&ep["layout"])?);
+    ok(req_l == act_l, "CPU layout differs from reserved attempt")?;
+    let (req_o, act_o): (Option<[f32; 2]>, Option<[f32; 2]>) = (j_as(&att["food_offset"])?, j_as(&ep["food_offset"])?);
+    ok(req_o == act_o, "food offset differs from reserved attempt")?;
+    if req_l.is_some() || req_o.is_some() {
+        let lesson = j_as(&att["lesson"])?;
+        if let Some(l) = req_l {
+            l.validate(lesson, req_o)?;
+        }
+        if req_o.is_some() {
+            validate_food_offset(lesson, req_o)?;
+        }
     }
     Ok(())
 }
 
-pub(super) fn validate_food_need_condition(attempt: &Value, episode: &Value) -> Result<()> {
-    // Absence on historical reservations stays unknown; it never authorizes
-    // an explicitly aged prospective episode. Do not rewrite old evidence.
-    let Some(condition) = attempt.get("food_need_condition") else {
-        let Some(initialization) = episode
-            .get("food_need_initialization")
-            .filter(|v| !v.is_null())
-        else {
-            return Ok(());
-        };
-        let actual: crate::FoundationFoodNeedCondition =
-            serde_json::from_value(initialization["condition"].clone())?;
-        if actual != crate::FoundationFoodNeedCondition::NewbornV1 {
-            return Err(
-                "legacy/default CPU reservation cannot authorize an aged food need condition"
-                    .into(),
-            );
+pub(super) fn validate_food_need_condition(att: &Value, ep: &Value) -> Result<()> {
+    let Some(cond) = att.get("food_need_condition") else {
+        if let Some(init) = ep.get("food_need_initialization").filter(|v| !v.is_null()) {
+            let act: FoundationFoodNeedCondition = j_as(&init["condition"])?;
+            ok(act == FoundationFoodNeedCondition::NewbornV1, "legacy cannot age food need")?;
         }
         return Ok(());
     };
-    let condition: crate::FoundationFoodNeedCondition = serde_json::from_value(condition.clone())?;
-    let lesson: crate::FoundationTeacherLesson = serde_json::from_value(attempt["lesson"].clone())?;
-    condition.validate_lesson(Some(lesson))?;
-    if matches!(
-        lesson,
-        crate::FoundationTeacherLesson::Feeding | crate::FoundationTeacherLesson::RelocatedFood
-    ) && episode["food_need_initialization"]["condition"] != json!(condition)
-    {
-        return Err("CPU food need condition differs from its reserved attempt".into());
-    }
-    Ok(())
+    let (cond, lesson): (FoundationFoodNeedCondition, FoundationTeacherLesson) = (j_as(cond)?, j_as(&att["lesson"])?);
+    cond.validate_lesson(Some(lesson))?;
+    let aged = matches!(lesson, FoundationTeacherLesson::Feeding | FoundationTeacherLesson::RelocatedFood);
+    ok(!aged || ep["food_need_initialization"]["condition"] == json!(cond), "food need mismatch")
 }
 
-fn validate_attempt_output(attempt: &Value, receipt: &Value) -> Result<()> {
-    validate_food_need_condition(attempt, &receipt["episode"])?;
-    validate_food_offset_binding(attempt, &receipt["episode"])?;
-    if receipt["seed"] != attempt["seed"]
-        || receipt["source_policy_version"] != attempt["source_policy_version"]
-        || receipt["seed_provenance"]["source_sha256"] != attempt["source_sha256"]
-        || receipt["episode"]["lesson"] != attempt["lesson"]
-        || receipt["requested_training_ticks"] != attempt["decisions"]
-        || receipt["seed_admission"] != attempt["seed_admission"]
-    {
-        return Err("sealed CPU output differs from its reserved attempt".into());
-    }
-    Ok(())
+fn validate_attempt_output(att: &Value, receipt: &Value) -> Result<()> {
+    validate_food_need_condition(att, &receipt["episode"])?;
+    validate_food_offset_binding(att, &receipt["episode"])?;
+    let matched = receipt["seed"] == att["seed"]
+        && receipt["source_policy_version"] == att["source_policy_version"]
+        && receipt["seed_provenance"]["source_sha256"] == att["source_sha256"]
+        && receipt["episode"]["lesson"] == att["lesson"]
+        && receipt["requested_training_ticks"] == att["decisions"]
+        && receipt["seed_admission"] == att["seed_admission"];
+    ok(matched, "sealed CPU output differs from reserved attempt")
 }
 
 /// No dispatch occurs here. An unsealed interrupted attempt is terminally failed;
@@ -758,233 +485,73 @@ pub(super) fn reconcile(lane: &Path) -> Result<Value> {
     let lock = lock_lane(&lane)?;
     let ledger_path = lane.join(LEDGER);
     let ledger = read_ledger(&ledger_path)?;
-    let attempt = ledger["cpu_care_attempts"]
-        .as_array()
-        .ok_or("missing attempts")?
-        .last()
-        .filter(|a| a["status"] == "pending")
-        .ok_or("no pending CPU attempt")?;
-    let output = PathBuf::from(attempt["output"].as_str().ok_or("invalid pending output")?);
-    if output.parent() != Some(lane.as_path()) || output.is_symlink() {
-        return Err("pending output escaped its dedicated lane".into());
-    }
-    let mut reservation = CareSeedReservation {
-        provenance: Value::Null,
-        ledger_path,
-        output,
-        seed: attempt["seed"].as_u64().ok_or("missing pending seed")?,
-        _lock: lock,
-    };
-    let trained = has_seal(&reservation.output, "cpu-cycle.json")?;
-    let collected = has_seal(&reservation.output, CPU_COLLECTOR_COMMIT_FILE)?;
-    if trained && collected {
-        return Err("pending CPU output mixes trained and collected receipt domains".into());
-    }
-    if collected {
-        let receipt = reservation.collected()?;
-        Ok(
-            json!({"status":"collected","output":reservation.output,"seed":reservation.seed,
-            "dispatch":false,"result":receipt}),
-        )
-    } else if trained {
-        let (_, receipt) =
-            read_native_cpu_care_evidence(&reservation.output.join("cpu-cycle.json"))?;
-        reservation.accept(&receipt)?;
-        Ok(
-            json!({"status":"accepted","output":reservation.output,"seed":reservation.seed,"dispatch":false}),
-        )
+    let att = last_att(&ledger).ok().filter(|a| a["status"] == "pending").ok_or("no pending attempt")?;
+    let output = PathBuf::from(j_str(att, "output")?);
+    let in_lane = output.parent() == Some(lane.as_path()) && !output.is_symlink();
+    ok(in_lane, "pending output escaped its dedicated lane")?;
+    let mut r =
+        CareSeedReservation { provenance: Value::Null, ledger_path, output, seed: j_u64(att, "seed")?, _lock: lock };
+    let (tr, col) = (has_seal(&r.output, "cpu-cycle.json")?, has_seal(&r.output, CPU_COLLECTOR_COMMIT_FILE)?);
+    ok(!(tr && col), "pending output mixes trained/collected")?;
+    let mut out = json!({"output":r.output,"seed":r.seed,"dispatch":false});
+    if col {
+        out["status"] = json!("collected");
+        out["result"] = r.collected()?;
+    } else if tr {
+        let receipt = ev_at(&r.output, "cpu-cycle.json")?;
+        r.accept(&receipt)?;
+        out["status"] = json!("accepted");
     } else {
-        reservation.fail("interrupted unsealed episode reconciled; seed remains excluded")?;
-        Ok(
-            json!({"status":"failed","output":reservation.output,"seed":reservation.seed,"dispatch":false}),
-        )
+        r.fail("interrupted unsealed episode reconciled; seed remains excluded")?;
+        out["status"] = json!("failed");
     }
+    Ok(out)
 }
 
-pub(super) fn validate_care_output(output: &Path, receipt: &Value) -> Result<()> {
-    crate::validate_foundation_training_group_source(output)?;
-    let (_, actual) = read_native_cpu_care_evidence(&output.join("cpu-cycle.json"))?;
-    let n = receipt["requested_training_ticks"]
-        .as_u64()
-        .filter(|n| (1..=128).contains(n))
-        .ok_or("CPU care dose missing")?;
-    if actual != *receipt
-        || receipt["complete"] != true
-        || receipt["backend"] != "native-cpu"
-        || receipt["objective_state_reset"] != false
-        || receipt["biological_objective_version"] != 2
-        || receipt["critic_objective_version"] != 1
-        || receipt["policy_version"].as_u64()
-            != receipt["source_policy_version"]
-                .as_u64()
-                .and_then(|p| p.checked_add(1))
-        || receipt["training_ticks"] != n
-        || receipt["trained_replay_rows"] != n
-        || receipt["captured_replay_rows"] != n + 1
-        || receipt["bootstrap_replay_rows"] != 1
-        || receipt["episode"]["kind"] != "care-first-cpu-episode"
-        || receipt["terminal_gpu_individual_restore_proven"] != false
-    {
-        return Err(
-            "CPU care output has inconsistent sealed identity or decision/bootstrap dose".into(),
-        );
+pub(super) fn validate_care_output(out: &Path, receipt: &Value) -> Result<()> {
+    crate::validate_foundation_training_group_source(out)?;
+    let actual = ev_at(out, "cpu-cycle.json")?;
+    let n = j_u64(receipt, "requested_training_ticks")?;
+    let next_v = receipt["source_policy_version"].as_u64().and_then(|p| p.checked_add(1));
+    let seal_exp = json!({"complete":true,"backend":"native-cpu","objective_state_reset":false,
+        "biological_objective_version":2,"critic_objective_version":1,"training_ticks":n,
+        "trained_replay_rows":n,"captured_replay_rows":n+1,"bootstrap_replay_rows":1,
+        "terminal_gpu_individual_restore_proven":false});
+    let seal_ok = (1..=128).contains(&n)
+        && actual == *receipt
+        && json_eq(receipt, seal_exp)
+        && receipt["policy_version"].as_u64() == next_v
+        && receipt["episode"]["kind"] == "care-first-cpu-episode";
+    ok(seal_ok, "care output seal or decision/bootstrap dose bad")?;
+    let arts = j_obj(receipt, "episode_artifact_sha256")?;
+    check_replay(out, &receipt["episode"], Some(arts))?;
+    let has_priv = arts.contains_key(&private_name(out)?);
+    ok(has_priv, "private recovery artifact missing from seal")?;
+    let has_base = CARE_BASE_ARTIFACTS.split(' ').all(|n| arts.contains_key(n));
+    ok(has_base, "required CPU care artifact missing")?;
+    verify_pin_map(out, arts, false)?;
+    ok(ev_at(out, "care-episode.json")? == receipt["episode"], "episode mismatch")?;
+    let (f, _host) = load_and_restore(out, |_| Ok(()))?;
+    let src = out.join("source-native");
+    let src_pins = j_obj(receipt, "source_native_sha256")?;
+    let anc_pins = j_obj(&receipt["seed_provenance"], "source_sha256")?;
+    let anc_ok = anc_pins.iter().all(|(k, v)| src_pins.get(k) == Some(v));
+    ok(anc_ok, "retained source pins differ from predecessor")?;
+    verify_pin_map(&src, src_pins, true)?;
+    let root_fix = receipt["source_policy_version"] == 0 && receipt["fixture"] == true && src_pins.is_empty();
+    if !root_fix {
+        ok(arts.contains_key("care-seed-admission.json"), "admission missing")?;
+        let prov = ev_at(out, "care-seed-admission.json")?;
+        check_prov(&prov, &receipt["seed_provenance"]["source_sha256"], &receipt["seed_admission"], &receipt["seed"])?;
+        check_source_frozen(&src, &f, false)?;
     }
-    let artifacts = receipt["episode_artifact_sha256"]
-        .as_object()
-        .ok_or("care artifacts missing")?;
-    // Earlier receipts always recorded the replay. Absence is only allowed by
-    // an explicit new receipt field, never inferred from a missing file.
-    let recorded = match receipt["episode"].get("raw_replay_recorded") {
-        None => true,
-        Some(Value::Bool(value)) => *value,
-        _ => return Err("invalid raw replay recording metadata".into()),
-    };
-    if recorded != artifacts.contains_key("care-replay.json")
-        || recorded != output.join("care-replay.json").is_file()
-    {
-        return Err("raw replay recording does not match its seal".into());
-    }
-    let private_path = cpu_private_checkpoint_path(output)?;
-    let private_name = private_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("invalid private checkpoint path")?;
-    if !artifacts.contains_key(private_name) {
-        return Err("private recovery artifact missing from care seal".into());
-    }
-    for name in [
-        "care-trace.json",
-        "care-prior-lives.json",
-        "care-episode.json",
-        "collection-policy.alife-foundation",
-        "collection-compiler-inputs.json",
-        "collection-actor-checkpoint.json",
-        "initial-value-checkpoint.json",
+    for (init, fk, uk) in [
+        (f.actor.optimizer_step, "actor_optimizer_step", "actor_optimizer_updates"),
+        (f.value.optimizer_step, "value_optimizer_step", "value_optimizer_updates"),
     ] {
-        if !artifacts.contains_key(name) {
-            return Err("required CPU care artifact missing".into());
-        }
-    }
-    for (name, expected) in receipt["episode_artifact_sha256"]
-        .as_object()
-        .ok_or("care artifacts missing")?
-    {
-        if Path::new(name).components().count() != 1
-            || !matches!(
-                Path::new(name).components().next(),
-                Some(std::path::Component::Normal(_))
-            )
-            || expected.as_str() != Some(sha(&fs::read(output.join(name))?).as_str())
-        {
-            return Err("CPU care artifact changed".into());
-        }
-    }
-    if read_native_cpu_care_evidence(&output.join("care-episode.json"))?.1 != receipt["episode"] {
-        return Err("CPU care episode metadata differs from seal".into());
-    }
-    let imported: FoundationTrainerCheckpoint =
-        serde_json::from_slice(&fs::read(output.join("collection-actor-checkpoint.json"))?)?;
-    let imported_value: PpoValueHeadCheckpoint =
-        serde_json::from_slice(&fs::read(output.join("initial-value-checkpoint.json"))?)?;
-    let inputs: alife_core::PhenotypeCompilerInputs =
-        serde_json::from_slice(&fs::read(output.join("collection-compiler-inputs.json"))?)?;
-    let phenotype = alife_core::PhenotypeCompiler::compile_validated(
-        &inputs,
-        &alife_core::BrainCapacityClass::n2048(),
-    )?;
-    let asset = alife_core::FoundationWeightAsset::decode_canonical(&fs::read(
-        output.join("collection-policy.alife-foundation"),
-    )?)?;
-    if inputs.n2048_candidate_asset() != Some(&asset) {
-        return Err("collection compiler asset differs".into());
-    }
-    let founder = alife_training::cpu::CpuFoundationTrainer::from_checkpoint(
-        phenotype,
-        asset,
-        imported.clone(),
-    )?;
-    let checkpoint = read_cpu_private_checkpoint(output)?;
-    let _restored = alife_training::cpu::CpuCanonicalHost::from_checkpoint(checkpoint, &founder)?;
-    let source = output.join("source-native");
-    let source_pins = receipt["source_native_sha256"]
-        .as_object()
-        .ok_or("missing native source pins")?;
-    let ancestry_pins = receipt["seed_provenance"]["source_sha256"]
-        .as_object()
-        .ok_or("missing predecessor pins")?;
-    for (name, expected) in ancestry_pins {
-        if source_pins.get(name) != Some(expected) {
-            return Err("retained source pins differ from reserved predecessor".into());
-        }
-    }
-    for (name, expected) in source_pins {
-        let key = Path::new(name);
-        if key.components().count() != 1 && name != "cooperative-result/cooperative-round.json"
-            || !key
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err("noncanonical retained native source path".into());
-        }
-        let mut path = source.clone();
-        for component in key.components() {
-            path.push(component.as_os_str());
-            if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-                return Err("retained native source cannot contain symlinks".into());
-            }
-        }
-        if !path.canonicalize()?.starts_with(source.canonicalize()?)
-            || expected.as_str() != Some(sha(&fs::read(path)?).as_str())
-        {
-            return Err("retained native source changed".into());
-        }
-    }
-    if receipt["source_policy_version"] == 0 && receipt["fixture"] == true && source_pins.is_empty()
-    {
-        // Only the explicit root development fixture has no retained predecessor.
-    } else {
-        if !artifacts.contains_key("care-seed-admission.json") {
-            return Err("care admission artifact missing".into());
-        }
-        let provenance = read_native_cpu_care_evidence(&output.join("care-seed-admission.json"))?.1;
-        if provenance["source_sha256"] != receipt["seed_provenance"]["source_sha256"]
-            || provenance["seed_admission"] != receipt["seed_admission"]
-            || provenance["world_seed"] != receipt["seed"]
-        {
-            return Err("care admission provenance differs".into());
-        }
-        let actor: FoundationTrainerCheckpoint =
-            serde_json::from_slice(&fs::read(source.join("actor-checkpoint.json"))?)?;
-        let value: PpoValueHeadCheckpoint =
-            serde_json::from_slice(&fs::read(source.join("value-checkpoint.json"))?)?;
-        if actor != imported
-            || value != imported_value
-            || fs::read(source.join("trained.alife-foundation"))?
-                != fs::read(output.join("collection-policy.alife-foundation"))?
-        {
-            return Err(
-                "CPU care changed retained founder/full optimizer state before collection".into(),
-            );
-        }
-    }
-    for (initial, final_age, updates) in [
-        (
-            imported.optimizer_step,
-            &receipt["actor_optimizer_step"],
-            &receipt["actor_optimizer_updates"],
-        ),
-        (
-            imported_value.optimizer_step,
-            &receipt["value_optimizer_step"],
-            &receipt["value_optimizer_updates"],
-        ),
-    ] {
-        if updates
-            .as_u64()
-            .is_none_or(|u| u == 0 || u64::from(initial).checked_add(u) != final_age.as_u64())
-        {
-            return Err("CPU care optimizer age/update evidence disagrees".into());
-        }
+        let fin = receipt[fk].as_u64();
+        let age_ok = receipt[uk].as_u64().is_some_and(|u| u > 0 && u64::from(init).checked_add(u) == fin);
+        ok(age_ok, "optimizer age/update evidence disagrees")?;
     }
     Ok(())
 }

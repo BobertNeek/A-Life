@@ -1,7 +1,6 @@
 use alife_core::{
-    ScaffoldContractError, SemanticPriorPacket, SemanticPriorRequest, Tick, Validate,
-    SEMANTIC_PRIOR_MAX_GAIN, SEMANTIC_PRIOR_MAX_LEXICON_BIAS_SLOTS,
-    SEMANTIC_PRIOR_MAX_PACKET_TICKS,
+    ScaffoldContractError, SemanticPriorPacket, SemanticPriorRequest, Tick, Validate, SEMANTIC_PRIOR_MAX_GAIN,
+    SEMANTIC_PRIOR_MAX_LEXICON_BIAS_SLOTS, SEMANTIC_PRIOR_MAX_PACKET_TICKS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,27 +25,23 @@ impl DevelopmentalPriorController {
     pub fn validate_resume(&self, tick: Tick) -> Result<(), ScaffoldContractError> {
         if self.last_probe_exposure > self.unaided_exposures
             || self.consecutive_passing_probes > PASSING_PROBES_TO_ZERO
-            || self
-                .last_reactivation_tick
-                .is_some_and(|t| t.raw() > tick.raw())
+            || self.last_reactivation_tick.is_some_and(|t| t.raw() > tick.raw())
             || self.active_reactivation_until.is_some_and(|until| {
-                self.last_reactivation_tick.is_none_or(|at| {
-                    until.raw() != at.raw().saturating_add(NOVELTY_REACTIVATION_TICKS)
-                })
+                self.last_reactivation_tick
+                    .is_none_or(|at| until.raw() != at.raw().saturating_add(NOVELTY_REACTIVATION_TICKS))
             })
         {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
         Ok(())
     }
+
     pub const fn unaided_exposures(&self) -> u32 {
         self.unaided_exposures
     }
-
     pub const fn consecutive_passing_probes(&self) -> u8 {
         self.consecutive_passing_probes
     }
-
     pub const fn active_reactivation_until(&self) -> Option<Tick> {
         self.active_reactivation_until
     }
@@ -58,27 +53,19 @@ impl DevelopmentalPriorController {
     }
 
     pub fn probe_due(&self) -> bool {
-        self.unaided_exposures
-            .saturating_sub(self.last_probe_exposure)
-            >= UNAIDED_PROBE_INTERVAL_EXPOSURES
+        self.unaided_exposures.saturating_sub(self.last_probe_exposure) >= UNAIDED_PROBE_INTERVAL_EXPOSURES
     }
 
-    pub fn record_unaided_probe(
-        &mut self,
-        lower_confidence_bound: f32,
-    ) -> Result<(), ScaffoldContractError> {
-        if !lower_confidence_bound.is_finite() || !(0.0..=1.0).contains(&lower_confidence_bound) {
+    pub fn record_unaided_probe(&mut self, lcb: f32) -> Result<(), ScaffoldContractError> {
+        if !lcb.is_finite() || !(0.0..=1.0).contains(&lcb) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.last_probe_exposure = self.unaided_exposures;
-        if lower_confidence_bound >= PASSING_PROBE_LOWER_CONFIDENCE {
-            self.consecutive_passing_probes = self
-                .consecutive_passing_probes
-                .saturating_add(1)
-                .min(PASSING_PROBES_TO_ZERO);
+        self.consecutive_passing_probes = if lcb >= PASSING_PROBE_LOWER_CONFIDENCE {
+            self.consecutive_passing_probes.saturating_add(1).min(PASSING_PROBES_TO_ZERO)
         } else {
-            self.consecutive_passing_probes = 0;
-        }
+            0
+        };
         Ok(())
     }
 
@@ -86,8 +73,8 @@ impl DevelopmentalPriorController {
         if self.unaided_exposures < FADE_START_UNAIDED_EXPOSURES {
             return SEMANTIC_PRIOR_MAX_GAIN;
         }
-        let remaining = PASSING_PROBES_TO_ZERO.saturating_sub(self.consecutive_passing_probes);
-        SEMANTIC_PRIOR_MAX_GAIN * f32::from(remaining) / f32::from(PASSING_PROBES_TO_ZERO)
+        let rem = PASSING_PROBES_TO_ZERO.saturating_sub(self.consecutive_passing_probes);
+        SEMANTIC_PRIOR_MAX_GAIN * f32::from(rem) / f32::from(PASSING_PROBES_TO_ZERO)
     }
 
     pub fn issue_packet(
@@ -101,42 +88,27 @@ impl DevelopmentalPriorController {
         lexicon_bias_slots.sort_unstable();
         lexicon_bias_slots.dedup();
         lexicon_bias_slots.truncate(SEMANTIC_PRIOR_MAX_LEXICON_BIAS_SLOTS);
-        if lexicon_bias_slots.iter().any(|slot| *slot >= 256) {
+        if lexicon_bias_slots.iter().any(|&s| s >= 256) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-
-        let developmental_gain = self.developmental_gain();
-        if developmental_gain == 0.0 && novelty && self.reactivation_available(tick) {
+        let gain = self.developmental_gain();
+        let cooldown_ok = self
+            .last_reactivation_tick
+            .is_none_or(|last| tick.raw() >= last.raw().saturating_add(NOVELTY_REACTIVATION_COOLDOWN_TICKS));
+        if gain == 0.0 && novelty && cooldown_ok {
             self.last_reactivation_tick = Some(tick);
-            self.active_reactivation_until =
-                Some(Tick(tick.raw().saturating_add(NOVELTY_REACTIVATION_TICKS)));
+            self.active_reactivation_until = Some(Tick(tick.raw().saturating_add(NOVELTY_REACTIVATION_TICKS)));
         }
-        let reactivation_active = developmental_gain == 0.0
-            && self
-                .active_reactivation_until
-                .is_some_and(|until| tick.raw() < until.raw());
+        let reactivating = gain == 0.0 && self.active_reactivation_until.is_some_and(|u| tick.raw() < u.raw());
         let packet = SemanticPriorPacket {
             request,
             lexicon_bias_slots,
-            plasticity_modulation: if reactivation_active {
-                NOVELTY_REACTIVATION_GAIN
-            } else {
-                developmental_gain
-            },
+            plasticity_modulation: if reactivating { NOVELTY_REACTIVATION_GAIN } else { gain },
             issued_at_tick: tick,
             expires_at_tick: Tick(tick.raw().saturating_add(SEMANTIC_PRIOR_MAX_PACKET_TICKS)),
             assisted: true,
         };
         packet.validate_contract()?;
         Ok(packet)
-    }
-
-    fn reactivation_available(&self, tick: Tick) -> bool {
-        self.last_reactivation_tick.is_none_or(|last| {
-            tick.raw()
-                >= last
-                    .raw()
-                    .saturating_add(NOVELTY_REACTIVATION_COOLDOWN_TICKS)
-        })
     }
 }

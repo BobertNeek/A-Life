@@ -49,7 +49,6 @@ impl SanctuaryModel {
             Self::Bramble => "bramble_thicket",
         }
     }
-
     pub const fn is_tree(self) -> bool {
         matches!(
             self,
@@ -65,7 +64,6 @@ impl SanctuaryModel {
                 | Self::MotherTree
         )
     }
-
     pub const fn has_lod(self) -> bool {
         self.is_tree() || matches!(self, Self::Bramble)
     }
@@ -99,12 +97,7 @@ pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
     let mut out = Vec::new();
     let mut place = |model, [x, z]: [f32; 2], yaw, scale, sink| {
         if let Some(y) = surface.bed_height(x, z) {
-            out.push(SanctuaryPlacement {
-                model,
-                position: Vec3f::new(x, y - sink, z),
-                yaw,
-                scale,
-            });
+            out.push(SanctuaryPlacement { model, position: Vec3f::new(x, y - sink, z), yaw, scale });
         }
     };
     for (model, at, yaw, scale, sink) in [
@@ -126,19 +119,10 @@ pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
     ] {
         place(model, at, yaw, scale, sink);
     }
-
     for (model, grove) in [
         (
             LanternPear,
-            &[
-                [82., 167.],
-                [105., 173.],
-                [115., 163.],
-                [119., 146.],
-                [108., 106.],
-                [127., 98.],
-                [134., 84.],
-            ][..],
+            &[[82., 167.], [105., 173.], [115., 163.], [119., 146.], [108., 106.], [127., 98.], [134., 84.]][..],
         ),
         (
             HearthOak,
@@ -153,27 +137,8 @@ pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
                 [-159., 132.],
             ][..],
         ),
-        (
-            AutumnMaple,
-            &[
-                [-189., 154.],
-                [-218., 173.],
-                [-225., 152.],
-                [-165., 109.],
-                [-146., 115.],
-                [-149., 83.],
-            ][..],
-        ),
-        (
-            SilverBirch,
-            &[
-                [-160., 155.],
-                [-178., 198.],
-                [-97., 104.],
-                [-70., 85.],
-                [125., 188.],
-            ][..],
-        ),
+        (AutumnMaple, &[[-189., 154.], [-218., 173.], [-225., 152.], [-165., 109.], [-146., 115.], [-149., 83.]][..]),
+        (SilverBirch, &[[-160., 155.], [-178., 198.], [-97., 104.], [-70., 85.], [125., 188.]][..]),
         (
             HighlandPine,
             &[
@@ -187,61 +152,19 @@ pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
                 [165., -185.],
             ][..],
         ),
-        (
-            SunFig,
-            &[
-                [163., -47.],
-                [174., -53.],
-                [185., -48.],
-                [193., -62.],
-                [212., -39.],
-            ][..],
-        ),
-        (
-            GoldenPeach,
-            &[
-                [202., -25.],
-                [192., -17.],
-                [179., -28.],
-                [172., -33.],
-                [146., -24.],
-            ][..],
-        ),
+        (SunFig, &[[163., -47.], [174., -53.], [185., -48.], [193., -62.], [212., -39.]][..]),
+        (GoldenPeach, &[[202., -25.], [192., -17.], [179., -28.], [172., -33.], [146., -24.]][..]),
         (
             RiverWillow,
-            &[
-                [47., 166.],
-                [44., 147.],
-                [27., 116.],
-                [34., 102.],
-                [-31., 113.],
-                [270., 78.],
-                [257., 93.],
-            ][..],
+            &[[47., 166.], [44., 147.], [27., 116.], [34., 102.], [-31., 113.], [270., 78.], [257., 93.]][..],
         ),
-        (
-            CoastalCypress,
-            &[
-                [144., 259.],
-                [126., 269.],
-                [106., 275.],
-                [-126., 260.],
-                [-144., 247.],
-                [-159., 234.],
-            ][..],
-        ),
+        (CoastalCypress, &[[144., 259.], [126., 269.], [106., 275.], [-126., 260.], [-144., 247.], [-159., 234.]][..]),
     ] {
         for (index, &[x, z]) in grove.iter().enumerate() {
             if surface.height(x, z).is_some_and(|height| height > 1.)
                 && crate::island_climate::water_at(terrain, x, z).is_none()
             {
-                place(
-                    model,
-                    [x, z],
-                    index as f32 * 2.399_96,
-                    0.86 + (index % 4) as f32 * 0.095,
-                    0.15,
-                );
+                place(model, [x, z], index as f32 * 2.399_96, 0.86 + (index % 4) as f32 * 0.095, 0.15);
             }
         }
     }

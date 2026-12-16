@@ -4,10 +4,7 @@ use core::num::NonZeroU64;
 
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{
-    BrainClassId, CanonicalDigestBuilder, OrganismId, PhenotypeHash, ScaffoldContractError,
-    Validate,
-};
+use crate::{BrainClassId, CanonicalDigestBuilder, OrganismId, PhenotypeHash, ScaffoldContractError, Validate};
 
 pub const GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION: u16 = 1;
 const REQUEST_DIGEST_DOMAIN: &[u8] = b"ALIFE-GPU-SLEEP-REQUEST-V1";
@@ -172,11 +169,8 @@ pub struct ConsolidationJobId(NonZeroU64);
 
 impl ConsolidationJobId {
     pub fn try_from_raw(value: u64) -> Result<Self, ScaffoldContractError> {
-        NonZeroU64::new(value)
-            .map(Self)
-            .ok_or(ScaffoldContractError::InvalidId)
+        NonZeroU64::new(value).map(Self).ok_or(ScaffoldContractError::InvalidId)
     }
-
     pub const fn raw(self) -> u64 {
         self.0.get()
     }
@@ -224,10 +218,7 @@ impl GpuConsolidationRequest {
             || self.phenotype_hash == PhenotypeHash([0; 4])
             || self.input_generation == 0
             || self.expected_output_generation
-                != self
-                    .input_generation
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?
+                != self.input_generation.checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?
             || self.input_digest == [0; 4]
             || self.replay_digest == [0; 4]
             || self.max_replay_events == 0
@@ -311,7 +302,6 @@ impl ConsolidationStagedOutput {
         digest.write_u32(self.replay_induced_fast_l1_bits);
         Ok(digest.finish256())
     }
-
     pub fn validate_against(
         &self,
         request: &GpuConsolidationRequest,
@@ -319,29 +309,19 @@ impl ConsolidationStagedOutput {
         replay_consume_policy_raw: u16,
     ) -> Result<(), ScaffoldContractError> {
         if self.staging_digest
-            != self.recompute_staging_digest(
-                request,
-                eligibility_reset_policy_raw,
-                replay_consume_policy_raw,
-            )?
+            != self.recompute_staging_digest(request, eligibility_reset_policy_raw, replay_consume_policy_raw)?
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         Ok(())
     }
-
     pub fn promoted_fast_l1(self) -> f32 {
         f32::from_bits(self.promoted_fast_l1_bits)
     }
-
     pub fn replay_induced_fast_l1(self) -> f32 {
         f32::from_bits(self.replay_induced_fast_l1_bits)
     }
-
-    fn validate_fields(
-        &self,
-        request: &GpuConsolidationRequest,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate_fields(&self, request: &GpuConsolidationRequest) -> Result<(), ScaffoldContractError> {
         let promoted = self.promoted_fast_l1();
         let replay = self.replay_induced_fast_l1();
         if self.output_generation != request.expected_output_generation
@@ -404,16 +384,10 @@ impl ConsolidationState {
             Self::Committed { .. } => 5,
         }
     }
-
     pub fn validate_for_cycle(&self, active_cycle_id: u64) -> Result<(), ScaffoldContractError> {
         match *self {
             Self::None => Ok(()),
-            Self::Pending {
-                intent,
-                replay_digest,
-                replay_event_count,
-                replay_eligibility_sample_count,
-            } => {
+            Self::Pending { intent, replay_digest, replay_event_count, replay_eligibility_sample_count } => {
                 intent.validate_contract()?;
                 if intent.cycle_id != active_cycle_id
                     || replay_digest == [0; 4]
@@ -441,13 +415,8 @@ impl ConsolidationState {
                     Err(ScaffoldContractError::ConsolidationGenerationMismatch)
                 }
             }
-            Self::Committed {
-                cycle_id,
-                output_generation,
-                output_digest,
-            } if cycle_id == active_cycle_id
-                && output_generation != 0
-                && output_digest != [0; 4] =>
+            Self::Committed { cycle_id, output_generation, output_digest }
+                if cycle_id == active_cycle_id && output_generation != 0 && output_digest != [0; 4] =>
             {
                 Ok(())
             }

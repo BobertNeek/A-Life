@@ -1,38 +1,21 @@
 use std::{fs, path::Path};
 
-use alife_core::{
-    BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f,
-};
+use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f};
 use alife_world::{
     persistence::{AssetManifest, PortableSaveFile, RuntimeConfig},
     HeadlessScenarioBuilder, WorldOrganismRecord,
 };
 
-fn copy_tree(source: &Path, destination: &Path) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
-// Preserve the committed legacy fixture. Positive validators use a fresh
-// owned-organism save, not an invented migration of missing historical state.
 pub fn current_fixture_workspace() -> tempfile::TempDir {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap();
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     let p34_relative = "crates/alife_world/tests/fixtures/p34";
     let p34 = root.path().join(p34_relative);
-    copy_tree(&source.join(p34_relative), &p34);
+    fs::create_dir_all(p34.join("assets")).unwrap();
+    for file in ["tiny_config.json", "tiny_asset_manifest.json", "assets/tiny_generated_weights_ref.json"] {
+        fs::copy(source.join(p34_relative).join(file), p34.join(file)).unwrap();
+    }
 
     let config = RuntimeConfig::from_json_file(p34.join("tiny_config.json")).unwrap();
     let organism_id = OrganismId(1);
@@ -58,14 +41,9 @@ pub fn current_fixture_workspace() -> tempfile::TempDir {
     .unwrap();
     world.register_organism_record(record).unwrap();
     let assets = AssetManifest::from_json_file(p34.join("tiny_asset_manifest.json")).unwrap();
-    let save = PortableSaveFile::from_headless_world(
-        "tools-current-owned-organism",
-        &world,
-        config,
-        assets,
-        Vec::new(),
-    )
-    .unwrap();
+    let save =
+        PortableSaveFile::from_headless_world("tools-current-owned-organism", &world, config, assets, Vec::new())
+            .unwrap();
     assert_eq!(save.world.organism_records.as_ref().unwrap().len(), 1);
     save.validate_with_asset_root(&p34).unwrap();
     save.to_json_file(p34.join("tiny_save.json")).unwrap();

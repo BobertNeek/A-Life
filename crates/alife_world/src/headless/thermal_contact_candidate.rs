@@ -21,22 +21,12 @@ impl ThermalContactCandidate {
     /// Deliberately conservative dimensionless research timescales: ten seconds
     /// to unit load before tolerance, twenty seconds to remove unit load.
     pub fn research(surface_conductance: BTreeMap<u64, f32>) -> Self {
-        Self {
-            surface_conductance,
-            neutral_band: 0.25,
-            exposure_per_second: 0.10,
-            relief_per_second: 0.05,
-        }
+        Self { surface_conductance, neutral_band: 0.25, exposure_per_second: 0.10, relief_per_second: 0.05 }
     }
-
     fn validate(&self, world: &HeadlessWorld) -> Result<(), ScaffoldContractError> {
-        for value in [
-            self.neutral_band,
-            self.exposure_per_second,
-            self.relief_per_second,
-        ]
-        .into_iter()
-        .chain(self.surface_conductance.values().copied())
+        for value in [self.neutral_band, self.exposure_per_second, self.relief_per_second]
+            .into_iter()
+            .chain(self.surface_conductance.values().copied())
         {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                 return Err(ScaffoldContractError::ScalarOutOfRange);
@@ -76,11 +66,9 @@ impl HeadlessWorld {
         *self = staged;
         Ok(result)
     }
-
     pub(super) fn thermal_contact_severity_at(&self, own: WorldEntityId, position: Vec3f) -> f32 {
         self.thermal_contact_severity_at_cached(own, position, None)
     }
-
     pub(super) fn thermal_contact_severity_at_cached(
         &self,
         own: WorldEntityId,
@@ -97,17 +85,13 @@ impl HeadlessWorld {
                 let object = self.objects.get(id)?;
                 if object.id == own
                     || object.consumed
-                    || distance(position, object.position)
-                        > object.radius.max(HEADLESS_CONTACT_RADIUS)
+                    || distance(position, object.position) > object.radius.max(HEADLESS_CONTACT_RADIUS)
                     || !match motor_cache {
                         Some(cache) => self.solid_segment_clear_from(
                             position,
                             object.position,
                             Some(object.id),
-                            cache
-                                .obstacles
-                                .iter()
-                                .filter_map(|oid| self.objects.get(oid)),
+                            cache.obstacles.iter().filter_map(|oid| self.objects.get(oid)),
                         ),
                         None => self.solid_segment_clear_from(
                             position,
@@ -119,15 +103,13 @@ impl HeadlessWorld {
                 {
                     return None;
                 }
-                let severity = ((object.grounded_physical.surface_temperature.abs()
-                    - parameters.neutral_band)
+                let severity = ((object.grounded_physical.surface_temperature.abs() - parameters.neutral_band)
                     / (1.0 - parameters.neutral_band))
                     .clamp(0.0, 1.0);
                 Some(severity * conductance)
             })
             .fold(0.0, f32::max)
     }
-
     pub(super) fn thermal_interval_event(
         &self,
         mut event: BodyEventDelta,
@@ -144,20 +126,9 @@ impl HeadlessWorld {
         if exposure > 0.0 {
             event.temperature_stress = (event.temperature_stress + exposure).clamp(0.0, 1.0);
         }
-        let relief = if severity == 0.0 {
-            parameters.relief_per_second * seconds
-        } else {
-            0.0
-        };
-        (
-            event,
-            ThermalBalanceCandidate {
-                passive_relief: relief,
-                suppress_sleep_thermal_relief: exposure > 0.0,
-            },
-        )
+        let relief = if severity == 0.0 { parameters.relief_per_second * seconds } else { 0.0 };
+        (event, ThermalBalanceCandidate { passive_relief: relief, suppress_sleep_thermal_relief: exposure > 0.0 })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance_biology_with_thermal_candidate(
         &mut self,
@@ -196,14 +167,11 @@ impl HeadlessWorld {
             || relief.passive_relief > 0.0
             || relief.suppress_sleep_thermal_relief
         {
-            self.organism_registry
-                .advance_biology_thermal_candidate(organism, tick, event, neural, relief)
+            self.organism_registry.advance_biology_thermal_candidate(organism, tick, event, neural, relief)
         } else if let Some(neural) = neural {
-            self.organism_registry
-                .advance_biology_with_neural_emission(organism, tick, event, neural)
+            self.organism_registry.advance_biology_with_neural_emission(organism, tick, event, neural)
         } else {
-            self.organism_registry
-                .advance_biology(organism, tick, event)
+            self.organism_registry.advance_biology(organism, tick, event)
         }
         .map_err(map_organism_registry_error)
     }

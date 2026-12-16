@@ -151,12 +151,9 @@ fn validate_app_bundle_manifest_inner(
     let environment_manifest = EnvironmentManifest::from_json_file(&environment_manifest_path)?;
     environment_manifest.validate(&environment_manifest_path)?;
 
-    let production_voxel_asset_path =
-        resolve_workspace_path(root, &manifest.production_voxel_asset_manifest)?;
-    largest_file_bytes = largest_file_bytes.max(bounded_file_size(
-        &production_voxel_asset_path,
-        MAX_PRODUCTION_ASSET_MANIFEST_BYTES,
-    )?);
+    let production_voxel_asset_path = resolve_workspace_path(root, &manifest.production_voxel_asset_manifest)?;
+    largest_file_bytes =
+        largest_file_bytes.max(bounded_file_size(&production_voxel_asset_path, MAX_PRODUCTION_ASSET_MANIFEST_BYTES)?);
     let production_voxel_assets = validate_production_assets(&production_voxel_asset_path)?;
     largest_file_bytes = largest_file_bytes.max(production_voxel_assets.largest_asset_bytes);
 
@@ -186,9 +183,7 @@ fn validate_app_bundle_manifest_inner(
         let path = resolve_workspace_path(root, &shader.relative_path)?;
         if !path.exists() {
             if shader.required {
-                return Err(GameAppShellError::VisibleWorldMismatch {
-                    message: "required shader asset is missing",
-                });
+                return Err(GameAppShellError::VisibleWorldMismatch { message: "required shader asset is missing" });
             }
             continue;
         }
@@ -232,10 +227,7 @@ fn validate_app_bundle_manifest_inner(
     })
 }
 
-fn validate_bundle_entry_kind(
-    entry: &AppBundleEntry,
-    path: &Path,
-) -> Result<u64, GameAppShellError> {
+fn validate_bundle_entry_kind(entry: &AppBundleEntry, path: &Path) -> Result<u64, GameAppShellError> {
     let bytes = match entry.kind.as_str() {
         "runtime-config" => bounded_file_size(path, CA12_MAX_BUNDLE_FILE_BYTES)?,
         "asset-manifest" => bounded_file_size(path, CA12_MAX_REFERENCED_MANIFEST_BYTES)?,
@@ -250,16 +242,12 @@ fn validate_bundle_entry_kind(
         }
         "asset-manifest" => {
             let manifest = AssetManifest::from_json_file(path)?;
-            let root = path
-                .parent()
-                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            let root = path.parent().ok_or(ScaffoldContractError::MissingPhaseData)?;
             manifest.validate_with_root(root)?;
         }
         "portable-save" => {
             let save = PortableSaveFile::from_json_file(path)?;
-            let root = path
-                .parent()
-                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            let root = path.parent().ok_or(ScaffoldContractError::MissingPhaseData)?;
             save.validate_with_asset_root(root)?;
         }
         _ => return Err(ScaffoldContractError::MissingPhaseData.into()),
@@ -267,10 +255,7 @@ fn validate_bundle_entry_kind(
     Ok(bytes)
 }
 
-fn validate_entry(
-    entry: &AppBundleEntry,
-    ids: &mut BTreeSet<String>,
-) -> Result<(), GameAppShellError> {
+fn validate_entry(entry: &AppBundleEntry, ids: &mut BTreeSet<String>) -> Result<(), GameAppShellError> {
     require_id(&entry.id)?;
     require_id(&entry.kind)?;
     validate_relative_path(&entry.relative_path)?;
@@ -325,17 +310,13 @@ fn validate_relative_path(relative: &str) -> Result<(), GameAppShellError> {
     }
     let path = Path::new(relative);
     let bytes = relative.as_bytes();
-    let has_windows_drive_prefix =
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_windows_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if path.is_absolute()
         || relative.starts_with('\\')
         || has_windows_drive_prefix
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
     {
         return Err(ScaffoldContractError::MissingPhaseData.into());
     }

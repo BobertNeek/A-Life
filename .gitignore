@@ -3,7 +3,8 @@
 /graphify-out
 /models/local
 /.cache/alife_models
-/scripts/__pycache__/
-/scripts/colab/__pycache__/
+/config/player_settings.json
+**/__pycache__/
+stdout.long-type-*.txt
 /crates/alife_world/tests/fixtures/production_voxel/gpu-brain/
 .DS_Store

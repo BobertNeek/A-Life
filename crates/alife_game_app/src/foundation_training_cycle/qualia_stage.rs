@@ -8,8 +8,7 @@ use crate::hot_weight_workbench::{
 };
 use alife_core::{CandidateObservationRef, LanguageTokenId, OrganismId, Vec3f, WorldEntityId};
 use alife_world::{
-    EcologyZoneId, FoodConsequence, HeadlessWorld, TerrainZone, TerrainZoneKind,
-    WorldEditorSpawnSpec, WorldObjectKind,
+    EcologyZoneId, FoodConsequence, HeadlessWorld, TerrainZone, TerrainZoneKind, WorldEditorSpawnSpec, WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -167,12 +166,7 @@ fn resolve(world: &HeadlessWorld, label: &str) -> Result<WorldEntityId> {
     Ok(entity.id)
 }
 
-fn frame(
-    world: &HeadlessWorld,
-    actor: OrganismId,
-    paid: bool,
-    labels: &[(String, WorldEntityId)],
-) -> Result<Value> {
+fn frame(world: &HeadlessWorld, actor: OrganismId, paid: bool, labels: &[(String, WorldEntityId)]) -> Result<Value> {
     let mut value = flat_fixture::observe(world, actor, paid, labels).map_err(|e| e.to_string())?;
     if let Some(r) = world.organism_registry().get(actor) {
         value["fear"] = json!(r.biochemistry().homeostasis.drives.fear);
@@ -260,10 +254,7 @@ impl StageObserver for Recorder {
         }
         for p in &self.stage.move_props {
             let id = resolve(world, &p.label)?;
-            if world
-                .entity(id)
-                .is_none_or(|o| o.carried_by.is_some() || o.consumed)
-            {
+            if world.entity(id).is_none_or(|o| o.carried_by.is_some() || o.consumed) {
                 return Err("stage may move only loose present props".into());
             }
             world.editor_move_object(id, self.scene_position(p.position)?)?;
@@ -310,9 +301,7 @@ impl StageObserver for Recorder {
         }
         let mut repair_labels = BTreeSet::new();
         for payload in &self.stage.food_repair {
-            if !repair_labels.insert(&payload.label)
-                || !self.stage.observe_labels.contains(&payload.label)
-            {
+            if !repair_labels.insert(&payload.label) || !self.stage.observe_labels.contains(&payload.label) {
                 return Err("food repair needs a unique observed label".into());
             }
             world.editor_set_food_repair(resolve(world, &payload.label)?, payload.dose)?;
@@ -321,15 +310,10 @@ impl StageObserver for Recorder {
             if !self.stage.observe_labels.contains(&panel.label) {
                 return Err("covered panel requires an observed label".into());
             }
-            world.editor_cover_inspection_panel(
-                resolve(world, &panel.label)?,
-                panel.inner_material,
-            )?;
+            world.editor_cover_inspection_panel(resolve(world, &panel.label)?, panel.inner_material)?;
         }
         for link in &self.stage.pressure_links {
-            if !self.stage.observe_labels.contains(&link.plate)
-                || !self.stage.observe_labels.contains(&link.gate)
-            {
+            if !self.stage.observe_labels.contains(&link.plate) || !self.stage.observe_labels.contains(&link.gate) {
                 return Err("pressure link requires observed plate and gate".into());
             }
             world.editor_link_pressure_gate_after(
@@ -385,10 +369,7 @@ impl StageObserver for Recorder {
         for (offset, p) in &self.stage.timed_moves {
             if tick - self.start == u64::from(*offset) {
                 let id = resolve(world, &p.label)?;
-                if world
-                    .entity(id)
-                    .is_none_or(|o| o.carried_by.is_some() || o.consumed)
-                {
+                if world.entity(id).is_none_or(|o| o.carried_by.is_some() || o.consumed) {
                     return Err("scheduled move needs a loose prop".into());
                 }
                 world.editor_move_object(id, self.scene_position(p.position)?)?;
@@ -398,9 +379,7 @@ impl StageObserver for Recorder {
         for (offset, label) in &self.stage.timed_remove_hazards {
             if tick - self.start == u64::from(*offset) {
                 let id = resolve(world, label)?;
-                if world
-                    .entity(id)
-                    .is_none_or(|o| o.kind != WorldObjectKind::Hazard)
+                if world.entity(id).is_none_or(|o| o.kind != WorldObjectKind::Hazard)
                     || world.player_held_object() == Some(id)
                 {
                     return Err("scheduled hazard removal requires an unreserved hazard".into());
@@ -432,13 +411,17 @@ impl StageObserver for Recorder {
         let mut frame = frame(world, actor, false, &self.labels)?;
         if self.stage.observe_cognition {
             frame["body_hazard_contact"] = json!(world.hazard_contact_at_body(actor)?);
-            frame["object_properties"] = json!(self.labels.iter().filter_map(|(label, id)| {
-                let o = world.entity(*id)?;
-                Some(json!({"slot":label,"id":id,"kind":o.kind,"radius":o.radius,
+            frame["object_properties"] = json!(self
+                .labels
+                .iter()
+                .filter_map(|(label, id)| {
+                    let o = world.entity(*id)?;
+                    Some(json!({"slot":label,"id":id,"kind":o.kind,"radius":o.radius,
                     "hazard_pain":o.hazard_pain,"temperature":o.grounded_physical.surface_temperature,
                     "material":o.grounded_physical.material,"color":o.grounded_physical.color,
                     "token":o.token_id,"tracking_key":o.tracking_key}))
-            }).collect::<Vec<_>>());
+                })
+                .collect::<Vec<_>>());
         }
         if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
             let food = self
@@ -446,19 +429,13 @@ impl StageObserver for Recorder {
                 .iter()
                 .filter(|(label, id)| {
                     self.stage.regrowing_food.contains(label)
-                        || world
-                            .entity(*id)
-                            .is_some_and(|o| o.kind == WorldObjectKind::Food)
+                        || world.entity(*id).is_some_and(|o| o.kind == WorldObjectKind::Food)
                 })
                 .map(|(label, id)| {
-                    let o = world
-                        .entity(*id)
-                        .ok_or("regrowing food lost its identity")?;
-                    Ok(
-                        json!({"slot": label, "id": id, "tracking_key": o.tracking_key,
+                    let o = world.entity(*id).ok_or("regrowing food lost its identity")?;
+                    Ok(json!({"slot": label, "id": id, "tracking_key": o.tracking_key,
                         "appearance": o.grounded_physical, "nutrition": o.nutrition,
-                        "ingestion_pain": o.hazard_pain, "repair":o.ingested_repair_v1, "token": o.token_id}),
-                    )
+                        "ingestion_pain": o.hazard_pain, "repair":o.ingested_repair_v1, "token": o.token_id}))
                 })
                 .collect::<Result<Vec<_>>>()?;
             frame["food_contents"] = json!(food);
@@ -478,16 +455,9 @@ impl StageObserver for Recorder {
         Ok(())
     }
 
-    fn after(
-        &mut self,
-        runtime: &GpuLiveBrainRuntime,
-        step: Option<&FoundationTrainingStep>,
-    ) -> Result<()> {
+    fn after(&mut self, runtime: &GpuLiveBrainRuntime, step: Option<&FoundationTrainingStep>) -> Result<()> {
         let world = runtime.world();
-        let before = self
-            .before
-            .take()
-            .ok_or("stage lacks pre-action observation")?;
+        let before = self.before.take().ok_or("stage lacks pre-action observation")?;
         let actor = self.actor.ok_or("stage lacks owner")?;
         let mut after = frame(world, actor, step.is_some(), &self.labels)?;
         if self.stage.observe_cognition && after["alive"] == true {
@@ -503,8 +473,7 @@ impl StageObserver for Recorder {
                     if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
                         channel["damage"] = json!(e.body_inputs.damage);
                     }
-                    if !self.stage.food_repair.is_empty() || e.body_inputs.ingested_repair_v1 != 0.0
-                    {
+                    if !self.stage.food_repair.is_empty() || e.body_inputs.ingested_repair_v1 != 0.0 {
                         channel["repair"] = json!(e.body_inputs.ingested_repair_v1);
                     }
                     channels.push(channel);
@@ -526,9 +495,7 @@ impl StageObserver for Recorder {
                 .last_topology_observations()
                 .iter()
                 .filter_map(|observation| observation.receipt())
-                .find(|r| {
-                    r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id
-                });
+                .find(|r| r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id);
             let grounded_targets = step
                 .frame
                 .candidates()
@@ -566,19 +533,25 @@ impl StageObserver for Recorder {
                 "topology": topology,
             });
             if self.stage.observe_recall_sources {
-                let update = runtime.last_memory_update_receipts().iter().find(|r| {
-                    r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id
-                });
+                let update = runtime
+                    .last_memory_update_receipts()
+                    .iter()
+                    .find(|r| r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id);
                 line["cognition"]["memory_sources"] = json!(step.memory_sources);
                 line["cognition"]["memory_update"] = json!(update);
             }
             if self.stage.observe_predictions {
                 let context = runtime.sealed_cognitive_context(actor, header.sequence_id);
                 let projection = context.and_then(|c| c.cognitive_projection.as_ref());
-                let uploads = step.memory_upload.cognitive_records().iter().map(|row| {
-                    json!({"candidate_index": row.candidate_index, "schema_version": row.schema_version,
+                let uploads = step
+                    .memory_upload
+                    .cognitive_records()
+                    .iter()
+                    .map(|row| {
+                        json!({"candidate_index": row.candidate_index, "schema_version": row.schema_version,
                         "forecast_available": row.forecast_available, "values": row.values})
-                }).collect::<Vec<_>>();
+                    })
+                    .collect::<Vec<_>>();
                 line["cognition"]["prediction_projection"] = json!(projection);
                 line["cognition"]["gpu_prediction_upload"] = json!(uploads);
             }
@@ -590,10 +563,8 @@ impl StageObserver for Recorder {
                 .filter_map(|(label, id)| {
                     let object = world.entity(*id)?;
                     let reveal = object.inspection_panel?.reveal;
-                    Some(
-                        json!({"label":label,"id":id,"material":object.grounded_physical.material,
-                    "reveal":reveal}),
-                    )
+                    Some(json!({"label":label,"id":id,"material":object.grounded_physical.material,
+                    "reveal":reveal}))
                 })
                 .collect::<Vec<_>>();
             line["inspection_panels"] = json!(panels);
@@ -601,9 +572,8 @@ impl StageObserver for Recorder {
         }
         if self.stage.observe_sleep_structure {
             if let Some(mut structure) = runtime.observe_sleep_structure(actor) {
-                let cycle = structure["state"]["last_consolidated_cycle_id"]
-                    .as_u64()
-                    .ok_or("missing native sleep cycle")?;
+                let cycle =
+                    structure["state"]["last_consolidated_cycle_id"].as_u64().ok_or("missing native sleep cycle")?;
                 if self.last_observed_sleep_cycle != Some(cycle) {
                     structure["readback"] = runtime.readback_sleep_topology(actor)?;
                     self.last_observed_sleep_cycle = Some(cycle);
@@ -620,10 +590,7 @@ impl StageObserver for Recorder {
         }
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
-        self.output
-            .as_mut()
-            .ok_or("stage output closed")?
-            .write_all(&bytes)?;
+        self.output.as_mut().ok_or("stage output closed")?.write_all(&bytes)?;
         self.digest.update(&bytes);
         self.intervals += 1;
         Ok(())
@@ -632,10 +599,8 @@ impl StageObserver for Recorder {
         let mut output = self.output.take().ok_or("stage output closed")?;
         output.flush()?;
         output.get_ref().sync_all()?;
-        Ok(
-            json!({"file":"intervals.jsonl","sha256":format!("{:x}",self.digest.clone().finalize()),
-            "intervals":self.intervals}),
-        )
+        Ok(json!({"file":"intervals.jsonl","sha256":format!("{:x}",self.digest.clone().finalize()),
+            "intervals":self.intervals}))
     }
 }
 
@@ -656,11 +621,7 @@ impl Recorder {
         ))
     }
 
-    fn move_relative_props(
-        &self,
-        world: &mut HeadlessWorld,
-        actor: OrganismId,
-    ) -> Result<Vec<Value>> {
+    fn move_relative_props(&self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Vec<Value>> {
         if self.stage.relative_moves.is_empty() {
             return Ok(Vec::new());
         }
@@ -683,9 +644,7 @@ impl Recorder {
                 .find(|(label, _)| label == &p.label)
                 .map(|(_, id)| *id)
                 .ok_or("relative move needs an observed prop")?;
-            let loose = world
-                .entity(id)
-                .is_some_and(|o| o.carried_by.is_none() && !o.consumed)
+            let loose = world.entity(id).is_some_and(|o| o.carried_by.is_none() && !o.consumed)
                 && world.player_held_object() != Some(id);
             if loose {
                 world.editor_move_object(
@@ -715,9 +674,7 @@ impl Recorder {
                 let id = resolve(world, label)?;
                 world
                     .entity(id)
-                    .filter(|o| {
-                        o.kind == WorldObjectKind::Food && !o.consumed && o.carried_by.is_none()
-                    })
+                    .filter(|o| o.kind == WorldObjectKind::Food && !o.consumed && o.carried_by.is_none())
                     .map(|o| (id, o.position))
                     .ok_or_else(|| "regrowing food must start present and loose".into())
             })
@@ -759,9 +716,7 @@ fn run_qualia_stage_inner(
     bytes: &[u8],
 ) -> Result<Value> {
     let request: Request = serde_json::from_slice(bytes)?;
-    if (request.stage.observe_recall_sources || request.stage.observe_predictions)
-        && !request.stage.observe_cognition
-    {
+    if (request.stage.observe_recall_sources || request.stage.observe_predictions) && !request.stage.observe_cognition {
         return Err("advanced evidence requires the sealed cognition observer".into());
     }
     if request.stage.local_semantic_prior && request.stage.recorded_semantic_prior {

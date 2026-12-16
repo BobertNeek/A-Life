@@ -9,7 +9,6 @@ impl HeadlessWorld {
     pub fn can_roll_toy(&self, id: WorldEntityId) -> bool {
         self.player_held_object().is_none() && self.loose_rollable(id)
     }
-
     fn loose_rollable(&self, id: WorldEntityId) -> bool {
         self.entity(id).is_some_and(|o| {
             (o.kind == WorldObjectKind::Ball
@@ -22,11 +21,7 @@ impl HeadlessWorld {
     }
 
     /// X/Z offset in ground metres, not an absolute destination and not a command to an animal.
-    pub fn roll_player_toy(
-        &mut self,
-        id: WorldEntityId,
-        offset: [f32; 2],
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn roll_player_toy(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), ScaffoldContractError> {
         let distance = offset[0].hypot(offset[1]);
         if !self.can_roll_toy(id) || !distance.is_finite() || distance < SETTLE {
             return Err(ScaffoldContractError::InvalidActionDecision);
@@ -41,14 +36,9 @@ impl HeadlessWorld {
     pub fn last_chime_strike(&self) -> Option<(Tick, WorldEntityId)> {
         self.last_chime_strike
     }
-
     // Collision is the first sphere entry on the actual ground triangles, not the
     // straight chord joining their endpoints. Moving out of an existing overlap is legal.
-    fn roll_step(
-        &self,
-        ball: &WorldObject,
-        offset: [f32; 2],
-    ) -> Option<(Vec3f, Option<WorldEntityId>)> {
+    fn roll_step(&self, ball: &WorldObject, offset: [f32; 2]) -> Option<(Vec3f, Option<WorldEntityId>)> {
         let start = ball.position;
         let requested = add(start, Vec3f::new(offset[0], 0., offset[1]));
         let sweep = |a: Vec3f, b: Vec3f| {
@@ -56,9 +46,9 @@ impl HeadlessWorld {
                 .values()
                 .filter(|other| {
                     other.id != ball.id
-                        && self.island_care(other.id).is_none_or(|care| {
-                            care.kind != crate::island_dressing::IslandCareKind::SingingStone
-                        })
+                        && self
+                            .island_care(other.id)
+                            .is_none_or(|care| care.kind != crate::island_dressing::IslandCareKind::SingingStone)
                         && !other.consumed
                         && matches!(
                             other.kind,
@@ -69,8 +59,7 @@ impl HeadlessWorld {
                         )
                 })
                 .filter_map(|other| {
-                    motion_sphere_entry(a, b, other.position, ball.radius + other.radius)
-                        .map(|t| (t, other.id))
+                    motion_sphere_entry(a, b, other.position, ball.radius + other.radius).map(|t| (t, other.id))
                 })
                 .min_by(|(at, ai), (bt, bi)| at.total_cmp(bt).then_with(|| ai.raw().cmp(&bi.raw())))
                 .map(|(t, id)| (add(a, scale(subtract(b, a), t as f32)), Some(id)))
@@ -91,7 +80,6 @@ impl HeadlessWorld {
             Some(sweep(start, requested).unwrap_or((requested, None)))
         }
     }
-
     pub(super) fn advance_toy_rolls(&mut self) {
         if self.toy_rolls.is_empty() {
             return;
@@ -107,24 +95,17 @@ impl HeadlessWorld {
             let finishing = remaining[0].hypot(remaining[1]) <= SETTLE;
             let step = remaining.map(|v| if finishing { v } else { v * 0.11 });
             let motion = self.roll_step(ball, step);
-            if let Some(hit) = motion.and_then(|(_, hit)| hit).filter(|&id| {
-                self.entity(id)
-                    .is_some_and(|o| o.kind == WorldObjectKind::ActivityToy)
-            }) {
+            if let Some(hit) = motion
+                .and_then(|(_, hit)| hit)
+                .filter(|&id| self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::ActivityToy))
+            {
                 self.last_chime_strike = Some((self.tick, hit));
             }
-            let ball = self
-                .objects
-                .get_mut(&raw)
-                .expect("loose ball was validated");
+            let ball = self.objects.get_mut(&raw).expect("loose ball was validated");
             let (end, hit) = motion.unwrap_or((start, None));
             ball.position = end;
             let rolling = motion.is_some() && hit.is_none() && !finishing;
-            ball.grounded_physical.velocity = if rolling {
-                subtract(end, start)
-            } else {
-                Vec3f::ZERO
-            };
+            ball.grounded_physical.velocity = if rolling { subtract(end, start) } else { Vec3f::ZERO };
             remaining[0] -= step[0];
             remaining[1] -= step[1];
             rolling
@@ -147,16 +128,11 @@ impl crate::WorldSaveState {
                     && !o.consumed
                     && o.carried_by.is_none()
                     && !o.activity_hold
-                    && !self
-                        .player_hold
-                        .as_ref()
-                        .is_some_and(|held| held.object_id == o.id)
+                    && !self.player_hold.as_ref().is_some_and(|held| held.object_id == o.id)
             })
             .count();
-        let speeds_valid = self
-            .toy_rolls
-            .values()
-            .all(|&[x, z]| (f32::MIN_POSITIVE..=MAX_TRAVEL + 0.00001).contains(&x.hypot(z)));
+        let speeds_valid =
+            self.toy_rolls.values().all(|&[x, z]| (f32::MIN_POSITIVE..=MAX_TRAVEL + 0.00001).contains(&x.hypot(z)));
         if eligible == self.toy_rolls.len() && speeds_valid {
             Ok(())
         } else {
@@ -164,6 +140,3 @@ impl crate::WorldSaveState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

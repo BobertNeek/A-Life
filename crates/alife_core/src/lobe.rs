@@ -20,7 +20,6 @@ pub enum LobeKind {
 
 impl LobeKind {
     pub const CORE: [LobeKind; 9] = Self::ALL;
-
     pub const ALL: [LobeKind; 9] = [
         LobeKind::PerceptualIntegration,
         LobeKind::InteroceptiveMotivational,
@@ -32,15 +31,12 @@ impl LobeKind {
         LobeKind::SocialCommunication,
         LobeKind::FlexibleReserve,
     ];
-
     pub const fn stable_id(self) -> LobeIndex {
         LobeIndex(self.raw())
     }
-
     pub const fn raw(self) -> u16 {
         self as u16
     }
-
     pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
         match raw {
             1 => Ok(Self::PerceptualIntegration),
@@ -55,7 +51,6 @@ impl LobeKind {
             _ => Err(ScaffoldContractError::PhenotypeCompile),
         }
     }
-
     pub const fn purpose(self) -> &'static str {
         match self {
             LobeKind::PerceptualIntegration => "typed sensory and spatial integration",
@@ -69,7 +64,6 @@ impl LobeKind {
             LobeKind::FlexibleReserve => "developmentally recruitable flexible capacity",
         }
     }
-
     pub const fn default_update_cadence(self) -> UpdateCadence {
         match self {
             LobeKind::PerceptualIntegration | LobeKind::ActionPlanning => UpdateCadence::Hot60Hz,
@@ -81,27 +75,23 @@ impl LobeKind {
             LobeKind::MemoryInterface | LobeKind::FlexibleReserve => UpdateCadence::Hot5To15Hz,
         }
     }
-
     pub const fn default_plasticity_policy(self) -> PlasticityPolicy {
         match self {
             LobeKind::PerceptualIntegration
             | LobeKind::InteroceptiveMotivational
             | LobeKind::ActionPlanning
             | LobeKind::SocialCommunication => PlasticityPolicy::Modulated,
-            LobeKind::MultimodalAssociation
-            | LobeKind::TemporalPredictive
-            | LobeKind::WorkingContextExecutive => PlasticityPolicy::FastOjaHebbian,
-            LobeKind::MemoryInterface | LobeKind::FlexibleReserve => {
-                PlasticityPolicy::DecimatedOjaHebbian
+            LobeKind::MultimodalAssociation | LobeKind::TemporalPredictive | LobeKind::WorkingContextExecutive => {
+                PlasticityPolicy::FastOjaHebbian
             }
+            LobeKind::MemoryInterface | LobeKind::FlexibleReserve => PlasticityPolicy::DecimatedOjaHebbian,
         }
     }
-
     pub const fn default_activation_policy(self) -> ActivationPolicy {
         match self {
-            LobeKind::PerceptualIntegration
-            | LobeKind::InteroceptiveMotivational
-            | LobeKind::SocialCommunication => ActivationPolicy::InputCoupled,
+            LobeKind::PerceptualIntegration | LobeKind::InteroceptiveMotivational | LobeKind::SocialCommunication => {
+                ActivationPolicy::InputCoupled
+            }
             LobeKind::MultimodalAssociation
             | LobeKind::TemporalPredictive
             | LobeKind::WorkingContextExecutive
@@ -110,24 +100,22 @@ impl LobeKind {
             LobeKind::ActionPlanning => ActivationPolicy::OutputCoupled,
         }
     }
-
     pub const fn default_essentiality(self) -> LobeEssentiality {
         match self {
-            LobeKind::PerceptualIntegration
-            | LobeKind::InteroceptiveMotivational
-            | LobeKind::ActionPlanning => LobeEssentiality::Essential,
+            LobeKind::PerceptualIntegration | LobeKind::InteroceptiveMotivational | LobeKind::ActionPlanning => {
+                LobeEssentiality::Essential
+            }
             _ => LobeEssentiality::NonEssential,
         }
     }
-
     pub const fn default_throttle_priority(self) -> LobeThrottlePriority {
         match self {
-            LobeKind::PerceptualIntegration
-            | LobeKind::InteroceptiveMotivational
-            | LobeKind::ActionPlanning => LobeThrottlePriority::Critical,
-            LobeKind::MultimodalAssociation
-            | LobeKind::TemporalPredictive
-            | LobeKind::WorkingContextExecutive => LobeThrottlePriority::High,
+            LobeKind::PerceptualIntegration | LobeKind::InteroceptiveMotivational | LobeKind::ActionPlanning => {
+                LobeThrottlePriority::Critical
+            }
+            LobeKind::MultimodalAssociation | LobeKind::TemporalPredictive | LobeKind::WorkingContextExecutive => {
+                LobeThrottlePriority::High
+            }
             LobeKind::SocialCommunication => LobeThrottlePriority::Medium,
             LobeKind::MemoryInterface => LobeThrottlePriority::Low,
             LobeKind::FlexibleReserve => LobeThrottlePriority::SleepOnly,
@@ -181,20 +169,16 @@ impl LegacyLobeKindV1 {
             _ => Err(ScaffoldContractError::PhenotypeCompile),
         }
     }
-
     pub const fn raw(self) -> u16 {
         self as u16
     }
-
     pub const fn migrate_to_founder(self) -> LobeKind {
         match self {
             Self::SensoryGrounding => LobeKind::PerceptualIntegration,
             Self::MetabolicDrive => LobeKind::InteroceptiveMotivational,
             Self::AuditorySpeech | Self::GlyphVision => LobeKind::SocialCommunication,
             Self::LexiconConcept | Self::MathQuantity => LobeKind::MultimodalAssociation,
-            Self::CoreAssociation | Self::NarrativeHistory | Self::PlanningDream => {
-                LobeKind::TemporalPredictive
-            }
+            Self::CoreAssociation | Self::NarrativeHistory | Self::PlanningDream => LobeKind::TemporalPredictive,
             Self::EpisodicMemory => LobeKind::MemoryInterface,
             Self::WorkingMemory | Self::SelfCriticUncertainty => LobeKind::WorkingContextExecutive,
             Self::MotorArbitration | Self::SpeechWritingMotor => LobeKind::ActionPlanning,
@@ -220,7 +204,6 @@ impl UpdateCadence {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::Hot60Hz),
@@ -297,7 +280,6 @@ impl LobeRegion {
             throttle_priority: kind.default_throttle_priority(),
         }
     }
-
     pub fn disabled(kind: LobeKind, start: u32) -> Self {
         Self {
             id: kind.stable_id(),
@@ -312,15 +294,12 @@ impl LobeRegion {
             throttle_priority: LobeThrottlePriority::SleepOnly,
         }
     }
-
     pub const fn end(self) -> u32 {
         self.start + self.len
     }
-
     pub const fn end_exclusive(self) -> u32 {
         self.end()
     }
-
     pub const fn contains_neuron(self, neuron_index: u32) -> bool {
         self.enabled && self.start <= neuron_index && neuron_index < self.end()
     }
@@ -334,71 +313,45 @@ pub struct LobeLayout {
 impl LobeLayout {
     pub fn reference_for_neuron_count(neuron_count: u32) -> Result<Self, ScaffoldContractError> {
         let lengths = founder_floor_share_lengths(neuron_count)?;
-        let layout = Self {
-            regions: build_regions_from_lengths(&lengths),
-        };
+        let layout = Self { regions: build_regions_from_lengths(&lengths) };
         layout.validate_for_neuron_count(neuron_count)?;
         Ok(layout)
     }
-
     pub fn total_neurons(&self) -> u32 {
         self.regions.iter().map(|region| region.len).sum()
     }
-
     pub fn contains_lobe(&self, kind: LobeKind) -> bool {
         self.region(kind).is_some()
     }
-
     pub fn region(&self, kind: LobeKind) -> Option<&LobeRegion> {
         self.regions.iter().find(|region| region.kind == kind)
     }
-
     pub fn lobe_by_neuron_index(&self, neuron_index: u32) -> Option<&LobeRegion> {
-        self.enabled_regions()
-            .find(|region| region.contains_neuron(neuron_index))
+        self.enabled_regions().find(|region| region.contains_neuron(neuron_index))
     }
-
     pub fn iter_regions(&self) -> impl Iterator<Item = &LobeRegion> {
         self.regions.iter()
     }
-
     pub fn enabled_regions(&self) -> impl Iterator<Item = &LobeRegion> {
         self.regions.iter().filter(|region| region.enabled)
     }
-
     pub fn routing_lobes(&self) -> impl Iterator<Item = LobeKind> + '_ {
         self.enabled_regions().map(|region| region.kind)
     }
-
     pub fn regions_are_aligned(&self, alignment: u32) -> bool {
-        alignment != 0
-            && self
-                .regions
-                .iter()
-                .all(|region| region.start % alignment == 0 && region.len % alignment == 0)
+        alignment != 0 && self.regions.iter().all(|region| region.start % alignment == 0 && region.len % alignment == 0)
     }
-
-    pub fn validate_for_neuron_count(
-        &self,
-        neuron_count: u32,
-    ) -> Result<(), ScaffoldContractError> {
-        let total = self
-            .regions
-            .iter()
-            .try_fold(0_u32, |total, region| total.checked_add(region.len));
+    pub fn validate_for_neuron_count(&self, neuron_count: u32) -> Result<(), ScaffoldContractError> {
+        let total = self.regions.iter().try_fold(0_u32, |total, region| total.checked_add(region.len));
         if total != Some(neuron_count) {
             return Err(ScaffoldContractError::LobeTotalMismatch);
         }
         if !self.regions_are_aligned(16) {
             return Err(ScaffoldContractError::LobeAlignment);
         }
-
         let mut cursor = 0;
         for region in self.enabled_regions() {
-            let end = region
-                .start
-                .checked_add(region.len)
-                .ok_or(ScaffoldContractError::LobeRangeCoverage)?;
+            let end = region.start.checked_add(region.len).ok_or(ScaffoldContractError::LobeRangeCoverage)?;
             if region.len == 0 || region.start != cursor || end > neuron_count {
                 return Err(ScaffoldContractError::LobeRangeCoverage);
             }
@@ -407,19 +360,11 @@ impl LobeLayout {
         if cursor != neuron_count {
             return Err(ScaffoldContractError::LobeRangeCoverage);
         }
-
         for kind in LobeKind::ALL {
-            if self
-                .regions
-                .iter()
-                .filter(|region| region.kind == kind)
-                .count()
-                != 1
-            {
+            if self.regions.iter().filter(|region| region.kind == kind).count() != 1 {
                 return Err(ScaffoldContractError::LobeRangeCoverage);
             }
         }
-
         Ok(())
     }
 }
@@ -441,7 +386,6 @@ fn founder_floor_share_lengths(neuron_count: u32) -> Result<[u32; 9], ScaffoldCo
     if !neuron_count.is_multiple_of(16) {
         return Err(ScaffoldContractError::LobeAlignment);
     }
-
     const FLOORS: [u32; 9] = [64, 32, 64, 48, 48, 32, 48, 32, 32];
     const SHARES: [u32; 9] = [16, 6, 23, 13, 10, 7, 10, 8, 7];
     let floor_total = FLOORS.iter().sum::<u32>();
@@ -457,10 +401,7 @@ fn founder_floor_share_lengths(neuron_count: u32) -> Result<[u32; 9], ScaffoldCo
         remainders[index] = ((weighted % 100) as u32, index);
     }
     remainders.sort_by(|left, right| right.cmp(left));
-    for (_, index) in remainders
-        .into_iter()
-        .take((remainder_blocks - assigned_blocks) as usize)
-    {
+    for (_, index) in remainders.into_iter().take((remainder_blocks - assigned_blocks) as usize) {
         lengths[index] += 16;
     }
     debug_assert_eq!(lengths.iter().sum::<u32>(), neuron_count);

@@ -1,18 +1,14 @@
 //! Populated phenotype, memory, and runtime-profile fixtures for Slice D scaling tests.
 
 use alife_core::{
-    BrainCapacityClass, BrainPhenotype, Confidence, FinalizedMemoryRecall, MemoryBank,
-    MemoryBankConfig, PerceptionFrame, PerceptionFrameDraft, SensorProfile,
+    BrainCapacityClass, BrainPhenotype, Confidence, FinalizedMemoryRecall, MemoryBank, MemoryBankConfig,
+    PerceptionFrame, PerceptionFrameDraft, SensorProfile,
 };
 use alife_gpu_backend::GpuRuntimeProfile;
 
 use super::{perception_frame_for_profile_at_tick, phenotype_for_capacity_at_maturation};
 
-pub fn populated(
-    capacity: BrainCapacityClass,
-    seed: u64,
-    profile: SensorProfile,
-) -> BrainPhenotype {
+pub fn populated(capacity: BrainCapacityClass, seed: u64, profile: SensorProfile) -> BrainPhenotype {
     phenotype_for_capacity_at_maturation(capacity, seed, 0.35, profile)
 }
 
@@ -35,17 +31,9 @@ pub fn bounded_profile(
     }
 }
 
-pub fn finalized_memory_frame(
-    organism_raw: u64,
-    tick: u64,
-) -> (PerceptionFrame, FinalizedMemoryRecall) {
-    let source = perception_frame_for_profile_at_tick(
-        organism_raw,
-        tick,
-        SensorProfile::GroundedObjectSlotsV1,
-        true,
-        2,
-    );
+pub fn finalized_memory_frame(organism_raw: u64, tick: u64) -> (PerceptionFrame, FinalizedMemoryRecall) {
+    let source =
+        perception_frame_for_profile_at_tick(organism_raw, tick, SensorProfile::GroundedObjectSlotsV1, true, 2);
     let draft = PerceptionFrameDraft::new(
         source.organism_id(),
         source.tick(),
@@ -58,9 +46,6 @@ pub fn finalized_memory_frame(
         source.grounded_object_slots().to_vec(),
     )
     .unwrap();
-    let bank = MemoryBank::new(
-        MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap(),
-    )
-    .unwrap();
+    let bank = MemoryBank::new(MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap()).unwrap();
     bank.recall_frame(&draft).unwrap().finalize(draft).unwrap()
 }

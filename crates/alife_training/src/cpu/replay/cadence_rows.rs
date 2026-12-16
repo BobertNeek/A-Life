@@ -23,11 +23,7 @@ impl CadenceRows {
         for step in 0..3 {
             offsets[step].push(0);
             for row in incoming {
-                ids[step].extend(
-                    row.iter()
-                        .copied()
-                        .filter(|&id| route_fires(cadence(id), step)),
-                );
+                ids[step].extend(row.iter().copied().filter(|&id| route_fires(cadence(id), step)));
                 offsets[step].push(ids[step].len());
             }
         }

@@ -54,7 +54,6 @@ impl GpuClosedLoopBenchmarkProtocolV1 {
         protocol.protocol_digest = protocol.recompute_digest();
         protocol
     }
-
     pub fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(BENCHMARK_PROTOCOL_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -67,16 +66,11 @@ impl GpuClosedLoopBenchmarkProtocolV1 {
         digest.write_u64(self.base_seed);
         digest.finish256()
     }
-
     pub fn is_canonical(&self) -> bool {
         self == &Self::canonical()
     }
-
     pub const fn row_seed(self, class_id_raw: u16, profile_id_raw: u16, population: u32) -> u64 {
-        self.base_seed
-            ^ ((class_id_raw as u64) << 48)
-            ^ ((profile_id_raw as u64) << 32)
-            ^ (population as u64)
+        self.base_seed ^ ((class_id_raw as u64) << 48) ^ ((profile_id_raw as u64) << 32) ^ (population as u64)
     }
 }
 
@@ -105,14 +99,12 @@ impl PhenotypeEvidenceManifest {
     ) -> Result<Self, ScaffoldContractError> {
         Self::build(phenotype, capacity, false)
     }
-
     pub fn from_learning_phenotype(
         phenotype: &BrainPhenotype,
         capacity: &BrainCapacityClass,
     ) -> Result<Self, ScaffoldContractError> {
         Self::build(phenotype, capacity, true)
     }
-
     fn build(
         phenotype: &BrainPhenotype,
         capacity: &BrainCapacityClass,
@@ -120,15 +112,9 @@ impl PhenotypeEvidenceManifest {
     ) -> Result<Self, ScaffoldContractError> {
         phenotype.validate_against(capacity)?;
         let (plasticity_plan_digest, replay_capture_plan_digest) = if learning {
-            (
-                phenotype.plasticity_plan_digest(),
-                phenotype.replay_capture_plan().canonical_digest(),
-            )
+            (phenotype.plasticity_plan_digest(), phenotype.replay_capture_plan().canonical_digest())
         } else {
-            (
-                explicit_none_digest(PLASTICITY_NONE_DOMAIN),
-                explicit_none_digest(REPLAY_CAPTURE_NONE_DOMAIN),
-            )
+            (explicit_none_digest(PLASTICITY_NONE_DOMAIN), explicit_none_digest(REPLAY_CAPTURE_NONE_DOMAIN))
         };
         let mut manifest = Self {
             schema_version: GPU_PHENOTYPE_EVIDENCE_MANIFEST_SCHEMA,
@@ -150,17 +136,12 @@ impl PhenotypeEvidenceManifest {
         manifest.validate_for_capacity(capacity)?;
         Ok(manifest)
     }
-
     pub fn recompute_manifest_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(MANIFEST_DOMAIN);
         self.encode_without_digest(&mut digest);
         digest.finish256()
     }
-
-    pub fn validate_for_capacity(
-        &self,
-        capacity: &BrainCapacityClass,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_capacity(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
         capacity.validate_contract()?;
         SensorProfile::try_from_raw(self.phenotype_sensor_profile_raw)?;
         if self.schema_version != GPU_PHENOTYPE_EVIDENCE_MANIFEST_SCHEMA
@@ -168,16 +149,12 @@ impl PhenotypeEvidenceManifest {
             || self.capacity_digest != capacity.canonical_digest()
             || self.phenotype_hash == PhenotypeHash([0; 4])
             || self.manifest_digest != self.recompute_manifest_digest()
-            || self
-                .component_digests()
-                .into_iter()
-                .any(|digest| digest == [0; 4])
+            || self.component_digests().into_iter().any(|digest| digest == [0; 4])
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
     }
-
     pub fn encode_without_digest(&self, digest: &mut CanonicalDigestBuilder) {
         digest.write_u16(self.schema_version);
         digest.write_u16(self.class_id_raw);
@@ -187,12 +164,10 @@ impl PhenotypeEvidenceManifest {
             write_digest4(digest, component);
         }
     }
-
     pub fn encode_with_digest(&self, digest: &mut CanonicalDigestBuilder) {
         self.encode_without_digest(digest);
         write_digest4(digest, self.manifest_digest);
     }
-
     pub const fn component_digests(&self) -> [[u64; 4]; 9] {
         [
             self.compile_inputs_digest,
@@ -246,9 +221,7 @@ pub fn projection_plan_evidence_digest(phenotype: &BrainPhenotype) -> [u64; 4] {
     digest.finish256()
 }
 
-pub fn synapse_payload_evidence_digest(
-    phenotype: &BrainPhenotype,
-) -> Result<[u64; 4], ScaffoldContractError> {
+pub fn synapse_payload_evidence_digest(phenotype: &BrainPhenotype) -> Result<[u64; 4], ScaffoldContractError> {
     let mut digest = CanonicalDigestBuilder::new(SYNAPSE_PAYLOAD_DOMAIN);
     digest.write_sequence_len(phenotype.synapses().len());
     for synapse in phenotype.synapses() {

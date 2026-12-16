@@ -2,11 +2,11 @@
 
 use alife_core::cognitive_work::CognitiveWorkCounters;
 use alife_core::{
-    BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder, CoactivationEvidence,
-    CognitiveWorkReceipt, DendriticBranch, DendriticBranchSet, DendriticInputRef,
-    DendriticWorkReceipt, PhenotypeHash, ScaffoldContractError, StructuralPlasticityConfig,
-    StructuralPlasticityState, StructuralWorkReceipt, VNextNeuralConfig, MAX_DENDRITIC_BRANCHES,
-    MAX_DENDRITIC_BRANCHES_PER_NEURON, MAX_DENDRITIC_INPUTS, MAX_VNEXT_SPARSE_EDGES, VNEXT_KV_LEN,
+    BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder, CoactivationEvidence, CognitiveWorkReceipt,
+    DendriticBranch, DendriticBranchSet, DendriticInputRef, DendriticWorkReceipt, PhenotypeHash, ScaffoldContractError,
+    StructuralPlasticityConfig, StructuralPlasticityState, StructuralWorkReceipt, VNextNeuralConfig,
+    MAX_DENDRITIC_BRANCHES, MAX_DENDRITIC_BRANCHES_PER_NEURON, MAX_DENDRITIC_INPUTS, MAX_VNEXT_SPARSE_EDGES,
+    VNEXT_KV_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,18 +71,15 @@ impl GpuLiveTopologyCheckpointV1 {
         Ok(digest.finish256())
     }
 
-    pub fn validate_for_capacity(
-        &self,
-        capacity: &BrainCapacityClass,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_capacity(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
         let recurrent = usize::try_from(self.recurrent_synapse_count)
             .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
         let total = usize::try_from(self.total_synapse_count)
             .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
         let decoder = usize::try_from(self.decoder_synapse_count)
             .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        let neuron_count = usize::try_from(self.neuron_count)
-            .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
+        let neuron_count =
+            usize::try_from(self.neuron_count).map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
         GpuV11CausalState::restore(self.v11_checkpoint.clone())?;
         if self.schema_version != GPU_LIVE_TOPOLOGY_CHECKPOINT_SCHEMA_VERSION
             || self.phenotype_hash == PhenotypeHash([0; 4])
@@ -90,27 +87,17 @@ impl GpuLiveTopologyCheckpointV1 {
             || self.neuron_count > capacity.execution().max_neurons()
             || self.total_synapse_count > capacity.execution().max_total_synapses()
             || self.recurrent_synapse_count > capacity.execution().max_recurrent_synapses()
-            || self
-                .recurrent_synapse_count
-                .checked_add(self.decoder_synapse_count)
-                != Some(self.total_synapse_count)
+            || self.recurrent_synapse_count.checked_add(self.decoder_synapse_count) != Some(self.total_synapse_count)
             || self.target_offsets.len() != neuron_count.saturating_add(1)
             || self.target_offsets.first().copied() != Some(0)
             || self.target_offsets.last().copied() != Some(self.recurrent_synapse_count)
             || self.target_offsets.windows(2).any(|pair| pair[0] > pair[1])
             || self.source_indices.len() != recurrent
             || self.route_indices.len() != recurrent
-            || self
-                .source_indices
-                .iter()
-                .any(|source| *source >= self.neuron_count)
+            || self.source_indices.iter().any(|source| *source >= self.neuron_count)
             || self.genetic_weight_bits.len() != total
             || self.alpha_bits.len() != total
-            || self
-                .genetic_weight_bits
-                .iter()
-                .chain(&self.alpha_bits)
-                .any(|bits| !f32::from_bits(*bits).is_finite())
+            || self.genetic_weight_bits.iter().chain(&self.alpha_bits).any(|bits| !f32::from_bits(*bits).is_finite())
             || self.decoder_eligibility_metadata_words.is_empty() != (decoder == 0)
             || self.v11_checkpoint.neuron_count != self.neuron_count
             || self.v11_checkpoint.pending_lifetime_synapse.is_some()
@@ -198,18 +185,12 @@ pub struct GpuV11Checkpoint {
 }
 
 impl GpuV11Checkpoint {
-    pub fn canonical_for_phenotype(
-        phenotype: &BrainPhenotype,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn canonical_for_phenotype(phenotype: &BrainPhenotype) -> Result<Self, ScaffoldContractError> {
         Ok(GpuV11CausalState::for_phenotype(phenotype)?.checkpoint())
     }
 
     /// Remap the actual live graph and preserve the order of dendritic taps.
-    pub fn transport_growth_topology(
-        &self,
-        anchors: &[u32],
-        target_count: u32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn transport_growth_topology(&self, anchors: &[u32], target_count: u32) -> Result<Self, ScaffoldContractError> {
         GpuV11CausalState::restore(self.clone())?;
         if self.pending_lifetime_synapse.is_some() || anchors.len() != self.neuron_count as usize {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -241,22 +222,14 @@ impl GpuV11Checkpoint {
                 edges: span
                     .edges
                     .iter()
-                    .map(|edge| GpuV11SparseEdge {
-                        source: map(edge.source),
-                        target: map(edge.target),
-                        ..*edge
-                    })
+                    .map(|edge| GpuV11SparseEdge { source: map(edge.source), target: map(edge.target), ..*edge })
                     .collect(),
             })
             .collect();
         let vnext_sparse_edges = self
             .vnext_sparse_edges
             .iter()
-            .map(|edge| GpuV11SparseEdge {
-                source: map(edge.source),
-                target: map(edge.target),
-                ..*edge
-            })
+            .map(|edge| GpuV11SparseEdge { source: map(edge.source), target: map(edge.target), ..*edge })
             .collect();
         let grown = Self {
             neuron_count: target_count,
@@ -293,33 +266,22 @@ impl GpuV11CausalState {
         let neuron_count = phenotype.neuron_count();
         let motor_start = phenotype.candidate_decoder().motor_start();
         let motor_width = phenotype.candidate_decoder().motor_width();
-        let branch_count = usize::from(
-            phenotype
-                .cognitive_architecture_plan()
-                .dendritic_branch_capacity(),
-        )
-        .max(1)
-        .min(usize::from(motor_width))
-        .min(64);
+        let branch_count = usize::from(phenotype.cognitive_architecture_plan().dendritic_branch_capacity())
+            .max(1)
+            .min(usize::from(motor_width))
+            .min(64);
         let mut branches = Vec::with_capacity(branch_count);
         for index in 0..branch_count {
             let target = motor_start + index as u32;
             if target >= neuron_count {
                 return Err(ScaffoldContractError::GpuLayoutMismatch);
             }
-            let second_source = if target + 1 < neuron_count {
-                target + 1
-            } else {
-                target.saturating_sub(1)
-            };
+            let second_source = if target + 1 < neuron_count { target + 1 } else { target.saturating_sub(1) };
             branches.push(DendriticBranch::new(
                 target,
                 -1.0,
                 6.0,
-                vec![
-                    DendriticInputRef::new(target, 1.0)?,
-                    DendriticInputRef::new(second_source, 1.0)?,
-                ],
+                vec![DendriticInputRef::new(target, 1.0)?, DendriticInputRef::new(second_source, 1.0)?],
             )?);
         }
         let architecture = phenotype.cognitive_architecture_plan();
@@ -332,11 +294,7 @@ impl GpuV11CausalState {
             min_candidate_score: 2,
             prune_score_below: 1,
         };
-        Self::new(
-            neuron_count,
-            DendriticBranchSet::new(branches)?,
-            structural_config,
-        )
+        Self::new(neuron_count, DendriticBranchSet::new(branches)?, structural_config)
     }
 
     pub fn new(
@@ -383,10 +341,7 @@ impl GpuV11CausalState {
         &self.vnext_kv_scratchpad
     }
 
-    pub fn set_vnext_config(
-        &mut self,
-        config: VNextNeuralConfig,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn set_vnext_config(&mut self, config: VNextNeuralConfig) -> Result<(), ScaffoldContractError> {
         config.validate_for_neuron_count(self.neuron_count)?;
         self.vnext_config = config;
         if config.kv_scratchpad_enabled && self.vnext_kv_scratchpad.is_empty() {
@@ -397,10 +352,7 @@ impl GpuV11CausalState {
         Ok(())
     }
 
-    pub fn set_vnext_sparse_edges(
-        &mut self,
-        mut edges: Vec<GpuV11SparseEdge>,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn set_vnext_sparse_edges(&mut self, mut edges: Vec<GpuV11SparseEdge>) -> Result<(), ScaffoldContractError> {
         validate_vnext_sparse_edges(self.neuron_count, &edges)?;
         edges.sort_by_key(|edge| (edge.target, edge.source, edge.route));
         self.vnext_sparse_edges = edges;
@@ -455,15 +407,11 @@ impl GpuV11CausalState {
             gated_branches,
             work_units: branches_evaluated.saturating_add(inputs_evaluated),
         };
-        work.cognitive =
-            self.make_cognitive_receipt_for(work.dendritic.work_units, structural_edges_evaluated)?;
+        work.cognitive = self.make_cognitive_receipt_for(work.dendritic.work_units, structural_edges_evaluated)?;
         Ok(work)
     }
 
-    pub fn set_dendritic_branches(
-        &mut self,
-        branches: DendriticBranchSet,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn set_dendritic_branches(&mut self, branches: DendriticBranchSet) -> Result<(), ScaffoldContractError> {
         validate_dendritic_branches(self.neuron_count, &branches)?;
         self.dendritic_branches = branches;
         Ok(())
@@ -476,9 +424,7 @@ impl GpuV11CausalState {
         evidence: &[CoactivationEvidence],
     ) -> Result<GpuV11WorkReceipt, ScaffoldContractError> {
         if self.pending_lifetime_synapse.is_some()
-            || evidence
-                .iter()
-                .any(|item| item.source >= self.neuron_count || item.target >= self.neuron_count)
+            || evidence.iter().any(|item| item.source >= self.neuron_count || item.target >= self.neuron_count)
         {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
@@ -495,53 +441,30 @@ impl GpuV11CausalState {
         let mut indexed_pairs = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
         for span in &self.sparse_spans {
             for edge in &span.edges {
-                indexed_pairs
-                    .entry(edge.source)
-                    .or_default()
-                    .insert(edge.target, edge.route);
+                indexed_pairs.entry(edge.source).or_default().insert(edge.target, edge.route);
             }
         }
         for item in evidence {
-            indexed_pairs
-                .entry(item.source)
-                .or_default()
-                .entry(item.target)
-                .or_insert(u32::from(item.region));
+            indexed_pairs.entry(item.source).or_default().entry(item.target).or_insert(u32::from(item.region));
         }
 
         let mut rebuilt_by_target = BTreeMap::<u32, Vec<GpuV11SparseEdge>>::new();
         for (source, target, weight) in next.structural.connections() {
-            let Some(&route) = indexed_pairs
-                .get(&source)
-                .and_then(|targets| targets.get(&target))
-            else {
+            let Some(&route) = indexed_pairs.get(&source).and_then(|targets| targets.get(&target)) else {
                 continue;
             };
             if weight == 0.0 {
                 continue;
             }
-            rebuilt_by_target
-                .entry(target)
-                .or_default()
-                .push(GpuV11SparseEdge {
-                    source,
-                    target,
-                    route,
-                    weight,
-                });
+            rebuilt_by_target.entry(target).or_default().push(GpuV11SparseEdge { source, target, route, weight });
         }
-        let rebuilt = rebuilt_by_target
-            .into_iter()
-            .map(|(target, edges)| GpuV11SparseSpan { target, edges })
-            .collect::<Vec<_>>();
+        let rebuilt =
+            rebuilt_by_target.into_iter().map(|(target, edges)| GpuV11SparseSpan { target, edges }).collect::<Vec<_>>();
         if structural.accepted_edges > 0 {
             let accepted = evidence.iter().find_map(|item| {
                 let already_present = self.sparse_spans.iter().any(|span| {
                     span.target == item.target
-                        && span
-                            .edges
-                            .iter()
-                            .any(|edge| edge.source == item.source && edge.target == item.target)
+                        && span.edges.iter().any(|edge| edge.source == item.source && edge.target == item.target)
                 });
                 if already_present {
                     return None;
@@ -550,9 +473,7 @@ impl GpuV11CausalState {
                     .iter()
                     .find(|span| span.target == item.target)
                     .and_then(|span| {
-                        span.edges
-                            .iter()
-                            .find(|edge| edge.source == item.source && edge.target == item.target)
+                        span.edges.iter().find(|edge| edge.source == item.source && edge.target == item.target)
                     })
                     .filter(|edge| edge.weight.is_finite() && edge.weight != 0.0)
                     .map(|edge| AddLifetimeSynapse {
@@ -588,21 +509,13 @@ impl GpuV11CausalState {
     }
 
     pub fn restore(checkpoint: GpuV11Checkpoint) -> Result<Self, ScaffoldContractError> {
-        if checkpoint.schema_version != GPU_V11_CAUSAL_STATE_SCHEMA_VERSION
-            || checkpoint.neuron_count == 0
-        {
+        if checkpoint.schema_version != GPU_V11_CAUSAL_STATE_SCHEMA_VERSION || checkpoint.neuron_count == 0 {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
-        checkpoint
-            .vnext_config
-            .validate_for_neuron_count(checkpoint.neuron_count)?;
+        checkpoint.vnext_config.validate_for_neuron_count(checkpoint.neuron_count)?;
         validate_vnext_sparse_edges(checkpoint.neuron_count, &checkpoint.vnext_sparse_edges)?;
-        if !(checkpoint.vnext_kv_scratchpad.is_empty()
-            || checkpoint.vnext_kv_scratchpad.len() == VNEXT_KV_LEN)
-            || checkpoint
-                .vnext_kv_scratchpad
-                .iter()
-                .any(|value| !value.is_finite())
+        if !(checkpoint.vnext_kv_scratchpad.is_empty() || checkpoint.vnext_kv_scratchpad.len() == VNEXT_KV_LEN)
+            || checkpoint.vnext_kv_scratchpad.iter().any(|value| !value.is_finite())
         {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
@@ -663,8 +576,7 @@ impl GpuV11CausalState {
             .saturating_add(u64::from(structural.active_edges));
         self.make_cognitive_receipt_for(
             self.last_work.dendritic.work_units,
-            u32::try_from(structural_work_units)
-                .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?,
+            u32::try_from(structural_work_units).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?,
         )
     }
 
@@ -691,10 +603,7 @@ impl GpuV11CausalState {
     }
 }
 
-fn validate_dendritic_branches(
-    neuron_count: u32,
-    branches: &DendriticBranchSet,
-) -> Result<(), ScaffoldContractError> {
+fn validate_dendritic_branches(neuron_count: u32, branches: &DendriticBranchSet) -> Result<(), ScaffoldContractError> {
     if branches.branches().len() > MAX_DENDRITIC_BRANCHES {
         return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
     }
@@ -706,10 +615,7 @@ fn validate_dendritic_branches(
             || branch.inputs.len() > MAX_DENDRITIC_INPUTS
             || !branch.threshold.is_finite()
             || !branch.output_gain.is_finite()
-            || branch
-                .inputs
-                .iter()
-                .any(|input| input.source >= neuron_count || !input.weight.is_finite())
+            || branch.inputs.iter().any(|input| input.source >= neuron_count || !input.weight.is_finite())
             || previous_target.is_some_and(|previous| branch.target < previous)
         {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
@@ -727,10 +633,7 @@ fn validate_dendritic_branches(
     Ok(())
 }
 
-fn validate_vnext_sparse_edges(
-    neuron_count: u32,
-    edges: &[GpuV11SparseEdge],
-) -> Result<(), ScaffoldContractError> {
+fn validate_vnext_sparse_edges(neuron_count: u32, edges: &[GpuV11SparseEdge]) -> Result<(), ScaffoldContractError> {
     if edges.len() > MAX_VNEXT_SPARSE_EDGES {
         return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
     }

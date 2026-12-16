@@ -59,7 +59,7 @@ jobs:
         with:
           toolchain: stable
       - name: Preserve prior saves through write and publication failures
-        run: cargo test --locked -p alife_world --test atomic_portable_save
+        run: 'cargo test --locked -p alife_world --test integration atomic_portable_save::'
       - name: Keep births supported without stalling world ticks
         run: 'cargo test --locked -p alife_world --lib task_4_3a2_tests:: -- --test-threads=1 --color=never'
 
@@ -92,63 +92,16 @@ jobs:
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets
         run: cargo check --locked -p alife_game_app --features production-voxel-frontend --all-targets
-      - name: Run exact-head speech and naming CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui:: -- --test-threads=1 --color=never'
-      - name: Run exact-head menu opening-key and modal CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::menu:: -- --test-threads=1 --color=never'
-      - name: Run exact-head care dock CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests:: -- --test-threads=1 --color=never'
-      - name: Run exact-head playback focus and key-repeat CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::ux_input::tests:: -- --test-threads=1 --color=never'
+      - name: Run production input, speech, island, appearance and care regressions
+        run: >-
+          cargo test --locked -p alife_game_app --features production-voxel-frontend --lib --
+          production_conversation_lineage_ui:: production_voxel_renderer:: hearthling appearance
+          --test-threads=1 --color=never
+      - name: Bound shipping Hearthling skin across authored and inherited transforms
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_hearthling_skin_bounds.py
       - name: Strict production frontend library and test Clippy
         run: cargo clippy --locked -p alife_game_app --features production-voxel-frontend --lib --tests -- -D warnings
-
-  island-output-changes:
-    name: Island output-change frontend CPU regression
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: '1'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      RUST_MIN_STACK: '33554432'
-      RUST_TEST_THREADS: '1'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-      - name: Install Linux controller and audio build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
-      - name: Run island output change-tick and invalidation CPU tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::island::update_tests:: -- --test-threads=1 --color=never'
-      - name: Run camera clamp and change-tick CPU tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::island::camera_tests:: -- --test-threads=1 --color=never'
-      - name: Run camera scroll units and display-scale CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::camera_navigation::tests:: -- --test-threads=1 --color=never'
-      - name: Run creature navigation and urgent-care handler CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::tests:: -- --test-threads=1 --color=never'
-      - name: Run selection highlight parity and neighboring pointer CPU tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::god_hand:: -- --test-threads=1 --color=never'
-      - name: Run live food projection and carried-object CPU tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::live_food_projection::tests:: -- --test-threads=1 --color=never'
-      - name: Run live sleep phase and lifecycle CPU tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::live_sleep_feedback::tests:: -- --test-threads=1 --color=never'
-      - name: Run selected-creature HUD CPU data and layout tests
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::status_hud:: -- --test-threads=1 --color=never'
-      - name: Run individual naming and shared speech input CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui:: -- --test-threads=1 --color=never'
-      - name: Run menu opening-key and modal CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::menu:: -- --test-threads=1 --color=never'
-      - name: Run Hearthling skin, shared-material and inherited-paw CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib hearthling -- --test-threads=1 --color=never'
-      - name: Bound shipping Hearthling skin across authored and inherited transforms
-        run: python3 scripts/test_hearthling_skin_bounds.py
-      - name: Run saved-appearance identity and inheritance CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib appearance -- --test-threads=1 --color=never'
 
   training-continuity:
     name: Training checkpoint continuity
@@ -217,6 +170,9 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+
+      - name: Install platform dependencies for Creature Forge
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
 
       - name: Format
         run: cargo fmt --all -- --check

@@ -13,7 +13,6 @@ use bevy::{
 pub(super) const NOSE: &str = "Norn Panda | Nasal leather";
 pub(super) const CORNEA: &str = "Norn Panda | Iris and sclera";
 const MOUTH_AND_PAWS: &str = "Norn Panda | Mouth and ivory";
-const IRIS: &str = "Norn Panda | Iris and sclera";
 const WHISKERS: &str = "Norn Panda | Whiskers";
 const WET_ROUGHNESS: f32 = 0.34;
 
@@ -30,16 +29,14 @@ impl Detail {
         match name.strip_suffix(" - elder").unwrap_or(name) {
             NOSE => Some(Self::Nose),
             MOUTH_AND_PAWS => Some(Self::MouthAndPaws),
-            IRIS => Some(Self::Iris),
+            CORNEA => Some(Self::Iris),
             WHISKERS => Some(Self::Whiskers),
             _ => None,
         }
     }
-
     pub(super) fn visibility(self) -> Option<Visibility> {
         None
     }
-
     pub(super) fn disable_shadows(self) -> bool {
         matches!(self, Self::Whiskers)
     }
@@ -52,15 +49,11 @@ pub(super) fn apply_detail_entity_flags(commands: &mut Commands, entity: Entity,
 }
 
 pub(super) fn roughness_map() -> Image {
-    let rows = (0..16).flat_map(|row| [255, if row < 12 { 112 } else { 56 }, 0, 255]);
+    let rows = (0..16).flat_map(|row| [255, if row < 12 { 112 } else { 56 }, 0, 255]).collect();
     Image::new(
-        Extent3d {
-            width: 1,
-            height: 16,
-            depth_or_array_layers: 1,
-        },
+        Extent3d { width: 1, height: 16, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        rows.collect(),
+        rows,
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::default(),
     )
@@ -82,112 +75,88 @@ impl DetailAssets {
         if let Some(handle) = self.materials.get(&base.id()) {
             return handle.clone();
         }
-        let Some(mut material) = materials.get(base).cloned() else {
-            return base.clone();
-        };
-        material.emissive = LinearRgba::BLACK;
-        material.emissive_texture = None;
+        let Some(mut m) = materials.get(base).cloned() else { return base.clone() };
+        m.emissive = LinearRgba::BLACK;
+        m.emissive_texture = None;
         match detail {
             Detail::Nose => {
-                // Retain a soft, damp highlight on the bridge without
-                // reflecting a hard grey border around both nostrils.
-                material.perceptual_roughness = WET_ROUGHNESS;
-                material.reflectance = 0.38;
+                m.perceptual_roughness = WET_ROUGHNESS;
+                m.reflectance = 0.38;
             }
             Detail::MouthAndPaws => {
-                material.perceptual_roughness = 0.38;
-                material.reflectance = 0.45;
+                m.perceptual_roughness = 0.38;
+                m.reflectance = 0.45;
             }
             Detail::Iris => {
-                material.base_color = Color::srgb(1.08, 1.05, 1.02);
-                material.alpha_mode = AlphaMode::Opaque;
-                material.specular_transmission = 0.0;
-                material.diffuse_transmission = 0.0;
-                material.reflectance = 0.5;
-                material.clearcoat = 1.0;
-                material.clearcoat_perceptual_roughness = 0.035;
-                material.perceptual_roughness = 0.04;
+                m.base_color = Color::srgb(1.08, 1.05, 1.02);
+                m.alpha_mode = AlphaMode::Opaque;
+                m.specular_transmission = 0.0;
+                m.diffuse_transmission = 0.0;
+                m.reflectance = 0.5;
+                m.clearcoat = 1.0;
+                m.clearcoat_perceptual_roughness = 0.035;
+                m.perceptual_roughness = 0.04;
             }
             Detail::Whiskers => {
-                material.perceptual_roughness = 0.45;
-                material.reflectance = 0.35;
+                m.perceptual_roughness = 0.45;
+                m.reflectance = 0.35;
             }
         }
-        let handle = materials.add(material);
+        let handle = materials.add(m);
         self.materials.insert(base.id(), handle.clone());
         handle
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nose_mouth_and_whiskers_keep_authored_albedo_without_emissive() {
-        use image::GenericImageView;
-
-        for bytes in [
-            &include_bytes!("../../../assets/creatures/hearthling/groom/albedo.png")[..],
-            &include_bytes!("../../../assets/creatures/hearthling/groom/elder-albedo.png")[..],
-        ] {
-            let albedo = image::load_from_memory(bytes).unwrap();
-            assert_eq!(albedo.dimensions(), (2048, 2048));
-            // Rhinarium tile sits in u=[0.752..0.873], v=[0.002..0.123] -> top-down y=[1800..2040].
-            let [r, g, b, _] = albedo.get_pixel(1660, 1920).0;
-            assert!(
-                r.max(g).max(b) < 75,
-                "rhinarium must stay dark charcoal, got [{r}, {g}, {b}]"
-            );
-        }
-
-        let mut materials = Assets::<StandardMaterial>::default();
-        let mut images = Assets::<Image>::default();
-        let texture = images.add(Image::default());
-        let mut details = DetailAssets::default();
-        for (name, roughness_factor) in [(NOSE, WET_ROUGHNESS), (MOUTH_AND_PAWS, 0.38)] {
-            let base = materials.add(StandardMaterial {
-                base_color_texture: Some(texture.clone()),
-                emissive: LinearRgba::rgb(0.12, 0.095, 0.025),
-                emissive_texture: Some(texture.clone()),
-                ..default()
-            });
-            let role = Detail::named(name).unwrap();
-            let handle = details.material(role, &base, &mut materials);
-            let material = materials.get(&handle).unwrap();
-            assert_eq!(material.base_color_texture.as_ref(), Some(&texture));
-            assert_eq!(material.emissive, LinearRgba::BLACK);
-            assert!(material.emissive_texture.is_none());
-            assert_eq!(material.perceptual_roughness, roughness_factor);
-            assert_eq!(details.material(role, &base, &mut materials), handle);
-        }
+#[test]
+fn detail_albedo_and_pbr_materials_keep_authored_textures_without_emissive() {
+    use image::GenericImageView;
+    for bytes in [
+        &include_bytes!("../../../assets/creatures/hearthling/groom/albedo.png")[..],
+        &include_bytes!("../../../assets/creatures/hearthling/groom/elder-albedo.png")[..],
+    ] {
+        let albedo = image::load_from_memory(bytes).unwrap();
+        assert_eq!(albedo.dimensions(), (2048, 2048));
+        let [r, g, b, _] = albedo.get_pixel(1660, 1920).0;
+        assert!(r.max(g).max(b) < 75, "rhinarium must stay dark charcoal, got [{r}, {g}, {b}]");
     }
-
-    #[test]
-    fn glossy_iris_preserves_amber_texture_with_real_clearcoat_and_zero_emissive() {
-        let mut materials = Assets::<StandardMaterial>::default();
-        let texture = Assets::<Image>::default().add(Image::default());
+    let mut materials = Assets::<StandardMaterial>::default();
+    let texture = Assets::<Image>::default().add(Image::default());
+    let mut details = DetailAssets::default();
+    for (name, rough) in [(NOSE, WET_ROUGHNESS), (MOUTH_AND_PAWS, 0.38)] {
         let base = materials.add(StandardMaterial {
             base_color_texture: Some(texture.clone()),
-            emissive: LinearRgba::rgb(0.18, 0.18, 0.18),
-            alpha_mode: AlphaMode::Blend,
-            specular_transmission: 0.8,
-            diffuse_transmission: 0.4,
+            emissive: LinearRgba::rgb(0.12, 0.095, 0.025),
+            emissive_texture: Some(texture.clone()),
             ..default()
         });
-        let mut details = DetailAssets::default();
-        let iris = Detail::named("Norn Panda | Iris and sclera - elder").unwrap();
-        let handle = details.material(iris, &base, &mut materials);
-        let material = materials.get(&handle).unwrap();
-        assert_eq!(material.base_color_texture.as_ref(), Some(&texture));
-        assert_eq!(material.emissive, LinearRgba::BLACK);
-        assert_eq!(material.alpha_mode, AlphaMode::Opaque);
-        assert_eq!(material.specular_transmission, 0.0);
-        assert_eq!(material.diffuse_transmission, 0.0);
-        assert_eq!(material.reflectance, 0.5);
-        assert_eq!(material.clearcoat, 1.0);
-        assert_eq!(material.clearcoat_perceptual_roughness, 0.035);
-        assert_eq!(material.perceptual_roughness, 0.04);
-        assert!(iris.visibility().is_none());
+        let role = Detail::named(name).unwrap();
+        let h = details.material(role, &base, &mut materials);
+        let m = materials.get(&h).unwrap();
+        assert_eq!(m.base_color_texture.as_ref(), Some(&texture));
+        assert_eq!(m.emissive, LinearRgba::BLACK);
+        assert!(m.emissive_texture.is_none() && m.perceptual_roughness == rough);
+        assert_eq!(details.material(role, &base, &mut materials), h);
     }
+    let iris_base = materials.add(StandardMaterial {
+        base_color_texture: Some(texture.clone()),
+        emissive: LinearRgba::rgb(0.18, 0.18, 0.18),
+        alpha_mode: AlphaMode::Blend,
+        specular_transmission: 0.8,
+        diffuse_transmission: 0.4,
+        ..default()
+    });
+    let iris = Detail::named("Norn Panda | Iris and sclera - elder").unwrap();
+    let handle = details.material(iris, &iris_base, &mut materials);
+    let m = materials.get(&handle).unwrap();
+    assert!(m.base_color_texture.as_ref() == Some(&texture) && m.emissive == LinearRgba::BLACK);
+    assert!(m.alpha_mode == AlphaMode::Opaque && m.specular_transmission == 0.0 && m.diffuse_transmission == 0.0);
+    assert!(
+        m.reflectance == 0.5
+            && m.clearcoat == 1.0
+            && m.clearcoat_perceptual_roughness == 0.035
+            && m.perceptual_roughness == 0.04
+    );
+    assert!(iris.visibility().is_none());
 }

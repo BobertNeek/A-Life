@@ -85,9 +85,7 @@ impl GpuRuntimeHardwareProbe {
             driver: Some(info.driver),
             driver_info: Some(info.driver_info),
             required_storage_buffers_per_shader_stage: required_storage_buffers(requested_backend),
-            adapter_storage_buffers_per_shader_stage: Some(
-                limits.max_storage_buffers_per_shader_stage,
-            ),
+            adapter_storage_buffers_per_shader_stage: Some(limits.max_storage_buffers_per_shader_stage),
             error,
         }
     }
@@ -136,16 +134,8 @@ async fn probe_local_wgpu_runtime_async(
 
     let info = adapter.get_info();
     let limits = adapter.limits();
-    if let Some(error) =
-        adapter_admission_error(info.device_type, info.backend, adapter.features(), &limits)
-    {
-        return GpuRuntimeHardwareProbe::from_adapter(
-            requested_backend,
-            info,
-            limits,
-            false,
-            Some(error),
-        );
+    if let Some(error) = adapter_admission_error(info.device_type, info.backend, adapter.features(), &limits) {
+        return GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, false, Some(error));
     }
 
     match adapter
@@ -159,9 +149,7 @@ async fn probe_local_wgpu_runtime_async(
         })
         .await
     {
-        Ok((_device, _queue)) => {
-            GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, true, None)
-        }
+        Ok((_device, _queue)) => GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, true, None),
         Err(error) => GpuRuntimeHardwareProbe::from_adapter(
             requested_backend,
             info,
@@ -192,8 +180,7 @@ fn adapter_admission_error(
     if !required.check_limits(limits) {
         return Some(format!(
             "adapter limits do not meet gameplay requirements (storage buffers per stage: {} required, {} available)",
-            required.max_storage_buffers_per_shader_stage,
-            limits.max_storage_buffers_per_shader_stage,
+            required.max_storage_buffers_per_shader_stage, limits.max_storage_buffers_per_shader_stage,
         ));
     }
     None
@@ -210,15 +197,9 @@ mod tests {
         let backend = wgpu::Backend::Vulkan;
         let features = required_device_features();
         assert!(adapter_admission_error(hardware, backend, features, &limits).is_none());
-        assert!(
-            adapter_admission_error(wgpu::DeviceType::Cpu, backend, features, &limits).is_some()
-        );
-        assert!(
-            adapter_admission_error(hardware, wgpu::Backend::Noop, features, &limits).is_some()
-        );
-        assert!(
-            adapter_admission_error(hardware, backend, wgpu::Features::empty(), &limits).is_some()
-        );
+        assert!(adapter_admission_error(wgpu::DeviceType::Cpu, backend, features, &limits).is_some());
+        assert!(adapter_admission_error(hardware, wgpu::Backend::Noop, features, &limits).is_some());
+        assert!(adapter_admission_error(hardware, backend, wgpu::Features::empty(), &limits).is_some());
         let mut insufficient = limits;
         insufficient.max_storage_buffers_per_shader_stage -= 1;
         assert!(adapter_admission_error(hardware, backend, features, &insufficient).is_some());

@@ -33,19 +33,18 @@ founder and submit `CpuCollectorShardV1` evidence to one central learner:
    before slicing detached burn-in windows. `(collector_run_id, organism_id)`
    accompanies every window; local organism IDs may repeat across runs.
 5. Consume `AdmittedCpuCollectorCohort::train`. It rechecks the exact central
-   snapshot, then uses `train_cpu_residual_cohort` and its frozen preflight. There
+   snapshot, then passes borrowed windows through the shared PPO trainer. There
    is one canonical actor Adam history and one canonical critic Adam history,
    sample-weighted across each effective batch. Partial updates still need the
    ordinary pre-cohort checkpoint rollback if execution fails.
 
-The `collector_shards` tests in `cpu_collector` exercise two independent synthetic
-hosts sharing one snapshot, wire round-trip, colliding local organism IDs, live
-bootstrap versus terminal boundaries, per-life GAE and one central actor/critic
-step. Rejection cases check unchanged optimizer checkpoints. These are untrained
-fixtures, not evidence of learned competence or positive transfer. Run them with:
+The CPU integration suite exercises two synthetic hosts sharing a policy,
+shard serialization, a central actor and critic update, and recovery after
+a retry. It checks that corrupt evidence leaves both optimizers untouched.
+Run the collector and cooperative round checks together.
 
 ```sh
-cargo test --locked -p alife_training --features cpu-backend --test cpu_collector collector_shards
+cargo test --locked -p alife_training --features cpu-backend --test cpu_suite -- cpu_collector_shards cpu_cooperative_round
 ```
 
 This first boundary is in memory, CPU-only and homogeneous n2048. It does not
@@ -141,44 +140,3 @@ whole-episode seed reservations, provide native cooperative continuation
 admission or promote any result. Those adapters and a trainer-removed mixed-skill
 assessment are still needed for an actual synergy comparison against matched
 serial mixed-curriculum learning.
-
-## Disposable connection-budget replay experiment
-
-```sh
-cargo run --locked -p alife_training --features cpu-backend --bin experiment_connection_budget -- --disposable-public-founder --seed 70411 --ticks 32
-```
-
-This opt-in prototype creates a fresh public built-in N2048 founder, collects
-canonical CPU world decisions, ranks recurrent connections using only the first
-half's past coactivity, and compares that selection with a seeded control on the
-second half's actual baseline frames. The JSON stdout receipt reports per-lobe
-requested and resolved connection counts, capacity constraints, source/frame/
-effective-state/topology identities, candidate-logit changes and single-pass
-CPU timings. It verifies that the founder checkpoint and repeated baseline
-replay remain identical. It writes no checkpoint or native handoff and accepts
-no existing individual or trained-source path.
-
-The 0/16/32/48/64 settings are **average recurrent fan-in budgets per lobe**:
-`requested = fan_in * lobe_neurons`. Each is explicitly capped to the available
-compiled recurrent pool; the receipt flags every constraint. Degrees need not
-be uniform across neurons. The library's `exact_plan` instead requires a feasible
-explicit connection count for every enabled lobe and rejects missing, duplicate,
-unknown or excessive budgets. Decoders and dendrites retain their original
-state. Existing route gates and cadence still determine which selected
-connections fire at each microstep.
-
-This is an effective connection-mask experiment through the real CPU replay
-engine. Inactive connections have their detached effective weights cancelled;
-adaptive selection can reactivate entries in that same compiled pool. All world
-actions remain baseline actions, and each replay starts from the actual baseline
-state. It does not execute a closed-loop experimental creature, create absent
-coordinates, train weights, or demonstrate learning. Zeroed entries are still
-scanned, and trial timings include cloning and hashing; they cannot demonstrate
-a throughput gain. Native topology admission and continuation guards remain
-unchanged. The next step for a full adaptive-wiring trial is an explicit fresh
-experimental phenotype/compiler contract with rebuilt coordinate-bound learning
-plans, followed by compact native execution and matched closed-loop trials.
-
-```sh
-cargo test --locked -p alife_training --features cpu-backend --lib connection_budget_experiment
-```

@@ -1,8 +1,5 @@
 //! Stable coordinates and bit-exact calibration of immutable genetic weights.
-use super::{
-    BrainCapacityClass, BrainPhenotype, CompiledSynapseKind, DecoderHeadKind,
-    GeneticWeightSignPolicy,
-};
+use super::{BrainCapacityClass, BrainPhenotype, CompiledSynapseKind, DecoderHeadKind, GeneticWeightSignPolicy};
 use crate::{CandidateActionFamily, LobeKind, ProjectionType, ScaffoldContractError};
 use serde::{Deserialize, Serialize};
 
@@ -11,11 +8,8 @@ macro_rules! wire_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name { $($variant),+ }
-
         impl From<$native> for $name {
-            fn from(value: $native) -> Self {
-                match value { $($native::$variant => Self::$variant),+ }
-            }
+            fn from(value: $native) -> Self { match value { $($native::$variant => Self::$variant),+ } }
         }
     };
 }
@@ -56,21 +50,8 @@ wire_enum!(
     Ingest,
     Other,
 );
-wire_enum!(
-    DecoderHeadDto,
-    DecoderHeadKind,
-    ActionCandidate,
-    MemoryContext,
-    SpeechPayload,
-    CognitiveContext
-);
-wire_enum!(
-    SignPolicyDto,
-    GeneticWeightSignPolicy,
-    Signed,
-    StrictNegative,
-    Nonnegative
-);
+wire_enum!(DecoderHeadDto, DecoderHeadKind, ActionCandidate, MemoryContext, SpeechPayload, CognitiveContext);
+wire_enum!(SignPolicyDto, GeneticWeightSignPolicy, Signed, StrictNegative, Nonnegative);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,13 +115,10 @@ impl BrainPhenotype {
                     .ok_or(ScaffoldContractError::PhenotypeCompile)?;
                 let (kind, decoder) = match synapse.kind() {
                     CompiledSynapseKind::Recurrent => (SynapseKindDto::Recurrent, None),
-                    CompiledSynapseKind::Decoder(coordinate) => {
-                        (SynapseKindDto::Decoder, Some(coordinate))
-                    }
+                    CompiledSynapseKind::Decoder(coordinate) => (SynapseKindDto::Decoder, Some(coordinate)),
                 };
                 Ok(SynapseAddressInfo {
-                    index: u32::try_from(index)
-                        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
+                    index: u32::try_from(index).map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
                     source: synapse.source(),
                     target: synapse.target(),
                     source_lobe: projection.source_lobe().into(),
@@ -152,9 +130,7 @@ impl BrainPhenotype {
                     decoder_family: decoder.map(|c| c.family().into()),
                     input_lane: decoder.map(|c| c.input_lane()),
                     motor_index: decoder.map(|c| c.motor_index()),
-                    sign_policy: self
-                        .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                        .into(),
+                    sign_policy: self.genetic_weight_sign_policy(synapse.kind(), projection.projection_type()).into(),
                     genetic_weight_bits: synapse.genetic_weight().to_bits(),
                     alpha_bits: synapse.alpha().to_bits(),
                 })
@@ -191,11 +167,7 @@ pub enum WeightEditValidationError {
     #[error("synapse {0} is outside the requested scope")]
     OutsideScope(u32),
     #[error("synapse {index} cannot take {value} under {required_policy:?}")]
-    Sign {
-        index: u32,
-        value: f32,
-        required_policy: SignPolicyDto,
-    },
+    Sign { index: u32, value: f32, required_policy: SignPolicyDto },
     #[error("weight edit exceeds {0}")]
     Limit(&'static str),
 }
@@ -215,29 +187,19 @@ pub fn validate_n2048_weight_edits(
     let synapses = phenotype.synapses();
     if phenotype.brain_class_id() != BrainCapacityClass::N2048_ID
         || base_weights.len() != synapses.len()
-        || base_weights
-            .iter()
-            .zip(synapses)
-            .any(|(w, s)| w.to_bits() != s.genetic_weight().to_bits())
+        || base_weights.iter().zip(synapses).any(|(w, s)| w.to_bits() != s.genetic_weight().to_bits())
     {
         return Err(InvalidBase);
     }
-    if [
-        guardrails.max_edited_fraction,
-        guardrails.max_relative_l2_delta,
-        guardrails.max_abs_weight,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|v| !v.is_finite() || v < 0.0)
+    if [guardrails.max_edited_fraction, guardrails.max_relative_l2_delta, guardrails.max_abs_weight]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v < 0.0)
         || guardrails.max_edited_fraction.is_some_and(|v| v > 1.0)
     {
         return Err(InvalidGuardrail);
     }
-    if guardrails
-        .max_edited_synapses
-        .is_some_and(|limit| edits.len() > limit)
-    {
+    if guardrails.max_edited_synapses.is_some_and(|limit| edits.len() > limit) {
         return Err(Limit("max_edited_synapses"));
     }
     let mut weights = base_weights.to_vec();
@@ -257,24 +219,13 @@ pub fn validate_n2048_weight_edits(
         if !scope.includes(synapse.kind()) {
             return Err(OutsideScope(edit.index));
         }
-        if guardrails
-            .max_abs_weight
-            .is_some_and(|max| next.abs() > max)
-        {
+        if guardrails.max_abs_weight.is_some_and(|max| next.abs() > max) {
             return Err(Limit("max_abs_weight"));
         }
-        let projection = phenotype
-            .projections()
-            .get(usize::from(synapse.route_index()))
-            .ok_or(InvalidBase)?;
-        let policy =
-            phenotype.genetic_weight_sign_policy(synapse.kind(), projection.projection_type());
+        let projection = phenotype.projections().get(usize::from(synapse.route_index())).ok_or(InvalidBase)?;
+        let policy = phenotype.genetic_weight_sign_policy(synapse.kind(), projection.projection_type());
         if !policy.accepts(next) {
-            return Err(Sign {
-                index: edit.index,
-                value: next,
-                required_policy: policy.into(),
-            });
+            return Err(Sign { index: edit.index, value: next, required_policy: policy.into() });
         }
         delta_squared += (f64::from(next) - f64::from(base_weights[i])).powi(2);
         weights[i] = next;
@@ -287,11 +238,8 @@ pub fn validate_n2048_weight_edits(
         }
     }
     if let Some(limit) = guardrails.max_relative_l2_delta {
-        let base_squared: f64 = synapses
-            .iter()
-            .filter(|s| scope.includes(s.kind()))
-            .map(|s| f64::from(s.genetic_weight()).powi(2))
-            .sum();
+        let base_squared: f64 =
+            synapses.iter().filter(|s| scope.includes(s.kind())).map(|s| f64::from(s.genetic_weight()).powi(2)).sum();
         if delta_squared.sqrt() > f64::from(limit) * base_squared.sqrt() {
             return Err(Limit("max_relative_l2_delta"));
         }
@@ -302,16 +250,13 @@ pub fn validate_n2048_weight_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
-    };
+    use crate::{BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick};
 
     #[test]
     fn calibration_preserves_exact_bits_and_refuses_wrong_scope_or_stale_base() {
         let capacity = BrainCapacityClass::n2048();
         let genome = BrainGenome::scaffold(0x74_04, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
         let phenotype = PhenotypeCompiler::compile_testing_procedural_baseline(
             &genome,
             &capacity,
@@ -319,11 +264,7 @@ mod tests {
             SensorProfile::GroundedObjectSlotsV1,
         )
         .unwrap();
-        let weights: Vec<_> = phenotype
-            .synapses()
-            .iter()
-            .map(|s| s.genetic_weight())
-            .collect();
+        let weights: Vec<_> = phenotype.synapses().iter().map(|s| s.genetic_weight()).collect();
         let table = phenotype.synapse_address_table().unwrap();
         let entry = table
             .iter()
@@ -346,19 +287,10 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        assert_eq!(
-            validated[entry.index as usize].to_bits(),
-            (-0.0_f32).to_bits()
-        );
+        assert_eq!(validated[entry.index as usize].to_bits(), (-0.0_f32).to_bits());
         assert!(!weights_bits_equal(&[-0.0], &[0.0]));
         assert!(matches!(
-            validate_n2048_weight_edits(
-                &phenotype,
-                &weights,
-                &[edit],
-                WeightEditScope::DecoderAll,
-                Default::default(),
-            ),
+            validate_n2048_weight_edits(&phenotype, &weights, &[edit], WeightEditScope::DecoderAll, Default::default(),),
             Err(WeightEditValidationError::OutsideScope(_))
         ));
         assert!(matches!(

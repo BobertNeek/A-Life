@@ -58,19 +58,8 @@ fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> 
         }
         (object.position, loose)
     };
-    let point = Vec2::new(
-        pos.x,
-        if world.terrain().is_some() {
-            pos.z
-        } else {
-            pos.y
-        },
-    );
-    point.is_finite().then_some(Sighting {
-        gift: id,
-        point,
-        condition,
-    })
+    let point = Vec2::new(pos.x, if world.terrain().is_some() { pos.z } else { pos.y });
+    point.is_finite().then_some(Sighting { gift: id, point, condition })
 }
 
 pub(in crate::production_voxel_renderer) fn current_point(
@@ -87,11 +76,7 @@ pub(in crate::production_voxel_renderer) fn look(
 ) {
     if let Some(s) = sighting(world, dock.last_gift) {
         dock.garden_armed = false;
-        dock.hand_focus = Some(care_dock::HandFocus {
-            guard: selected,
-            gift: Some(s.gift),
-            point: s.point,
-        });
+        dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
         follow.enabled = false;
     }
 }
@@ -106,12 +91,7 @@ pub(in crate::production_voxel_renderer) fn spawn(world: &mut World) {
     world.spawn((
         Name::new("Fieldglass optical mark"),
         OpticalMark,
-        Node {
-            position_type: PositionType::Absolute,
-            width: Val::Px(64.),
-            height: Val::Px(48.),
-            ..default()
-        },
+        Node { position_type: PositionType::Absolute, width: Val::Px(64.), height: Val::Px(48.), ..default() },
         ImageNode::new(marks[0].clone()),
         Visibility::Hidden,
         GlobalZIndex(1),
@@ -123,12 +103,8 @@ pub(in crate::production_voxel_renderer) fn spawn(world: &mut World) {
 pub(in crate::production_voxel_renderer) fn sync(world: &mut World, debug: bool) {
     let last = world.resource::<care_dock::State>().last_gift;
     let blocked = debug
-        || world
-            .get_resource::<menu::MenuState>()
-            .is_some_and(menu::captures_input_state)
-        || world
-            .get_resource::<ProductionConversationLineageUiState>()
-            .is_some_and(|s| s.blocks_world_shortcuts());
+        || world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
+        || world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
     let seen = (!blocked)
         .then(|| {
             world
@@ -154,20 +130,13 @@ fn sync_mark(world: &mut World, seen: Option<&Sighting>) {
             .single(world)
             .ok()?;
         let center = camera.world_to_viewport(pose, at).ok()?;
-        let scale = world
-            .get_resource::<bevy::ui::UiScale>()
-            .map_or(1., |s| s.0);
+        let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
         let icon = usize::from(s.condition == Condition::Consumed);
         let opacity = ((SIGN_SECONDS - age) / 0.65).clamp(0., 1.);
-        Some((
-            center / scale,
-            world.resource::<Marks>().0[icon].clone(),
-            opacity,
-        ))
+        Some((center / scale, world.resource::<Marks>().0[icon].clone(), opacity))
     });
-    for (mut node, mut image, mut view) in world
-        .query_filtered::<(&mut Node, &mut ImageNode, &mut Visibility), With<OpticalMark>>()
-        .iter_mut(world)
+    for (mut node, mut image, mut view) in
+        world.query_filtered::<(&mut Node, &mut ImageNode, &mut Visibility), With<OpticalMark>>().iter_mut(world)
     {
         if let Some((p, handle, opacity)) = &target {
             node.left = Val::Px(p.x - 32.);

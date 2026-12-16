@@ -18,8 +18,7 @@ pub const CA12_MAX_BUNDLE_FILE_BYTES: u64 = 128 * 1024;
 /// while runtime configs and WGSL remain subject to the smaller metadata cap.
 pub const CA12_MAX_REFERENCED_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const CA12_MAX_BUNDLE_ENTRIES: usize = 32;
-pub const CA13_DOUBLE_BUFFERED_SCHEDULER_SCHEMA: &str =
-    "alife.ca13.double_buffered_graphical_scheduler.v1";
+pub const CA13_DOUBLE_BUFFERED_SCHEDULER_SCHEMA: &str = "alife.ca13.double_buffered_graphical_scheduler.v1";
 pub const CA13_DOUBLE_BUFFERED_SCHEDULER_SCHEMA_VERSION: u16 = 1;
 pub const CA13_FIXED_SIM_TICK_HZ: u32 = alife_world::WORLD_TICKS_PER_SECOND;
 pub const CA13_TARGET_RENDER_FRAME_HZ: u32 = 60;

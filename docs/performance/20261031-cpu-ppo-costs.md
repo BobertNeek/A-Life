@@ -178,7 +178,7 @@ is the later harness/destruction-timer check, not another matched comparison.
 | candidate-final / PPO | 481.546, 476.584, 496.045, 509.799, 552.743, 517.888, 510.392 |
 | candidate-final / Residual | 476.057, 468.924, 490.786, 454.109, 457.441, 463.444, 466.077 |
 
-The [recorded individual trials](20261031-cpu-ppo-trials.csv) preserve every saved
+The [recorded individual trials](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261031-cpu-ppo-trials.csv) preserve every saved
 component/cohort sample from these five processes, plus the native replay
 checks below. The ignored benchmark also
 emits raw JSON arrays for reproduction. Frozen preflight, forward, backward, window evaluation and public
@@ -219,7 +219,7 @@ concurrent local tests/builds. The candidate runs before the baseline in this
 comparison. For baseline compilation only, the three production CPU source files
 are temporarily replaced by their exact `eaf9e120` bytes in the same working path
 and restored in a `finally` block. Source hashes and every trial/configuration
-are preserved in [native replay evidence](20261031-native-cpu-replay-trials.json).
+are preserved in [native replay evidence](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261031-native-cpu-replay-trials.json).
 The candidate production code is still `0f57ff6f`; follow-up changes are tests,
 benchmark lint and documentation only. No alternate checkpoint is substituted.
 

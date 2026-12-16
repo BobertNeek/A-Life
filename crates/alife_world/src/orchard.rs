@@ -45,10 +45,11 @@ pub struct OrchardBed {
 
 impl OrchardBed {
     pub fn stage(self, now: Tick) -> OrchardStage {
-        let age = now
-            .raw()
-            .saturating_sub(self.cycle_started.raw())
-            .saturating_add(if self.watered { WATER_BONUS } else { 0 });
+        let age = now.raw().saturating_sub(self.cycle_started.raw()).saturating_add(if self.watered {
+            WATER_BONUS
+        } else {
+            0
+        });
         match age {
             n if n >= RIPE => OrchardStage::Ripe,
             n if n >= BLOOM => OrchardStage::Bloom,
@@ -72,17 +73,15 @@ pub(crate) fn valid_coordinate(t: VoxelTileCoord) -> bool {
 /// Canonical ordering allows binary search and rejects ambiguous save records.
 pub(crate) fn validate_beds(beds: &[OrchardBed]) -> Result<(), ScaffoldContractError> {
     let mut fruit_ids = std::collections::BTreeSet::new();
-    if beds.iter().any(|b| {
-        (b.offered && b.last_fruit.is_none())
-            || b.last_fruit.is_some_and(|id| !fruit_ids.insert(id.raw()))
-    }) {
+    if beds
+        .iter()
+        .any(|b| (b.offered && b.last_fruit.is_none()) || b.last_fruit.is_some_and(|id| !fruit_ids.insert(id.raw())))
+    {
         return Err(ScaffoldContractError::InvalidId);
     }
     if beds.len() > MAX_ORCHARD_BEDS
         || beds.windows(2).any(|p| p[0].tile >= p[1].tile)
-        || beds
-            .iter()
-            .any(|b| !valid_coordinate(b.tile) || b.last_fruit.is_some_and(|id| id.raw() == 0))
+        || beds.iter().any(|b| !valid_coordinate(b.tile) || b.last_fruit.is_some_and(|id| id.raw() == 0))
     {
         return Err(ScaffoldContractError::InvalidId);
     }

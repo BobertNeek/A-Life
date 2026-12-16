@@ -24,9 +24,7 @@ pub const PROCEDURAL_WORLD_CONTENT_SCHEMA: &str = "alife.ca44a.procedural_world_
 pub const PROCEDURAL_WORLD_CONTENT_SCHEMA_VERSION: u16 = 1;
 pub const PROCEDURAL_CONTENT_ID_BASE: u64 = 8_800_000_000_000;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ProceduralChunkCoord {
     pub x: i32,
     pub z: i32,
@@ -38,9 +36,7 @@ impl ProceduralChunkCoord {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ProceduralTileCoord {
     pub x: i32,
     pub z: i32,
@@ -77,9 +73,7 @@ impl ProceduralBiomeKind {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ProceduralTerrainMaterial {
     SafeGrass,
     NeutralSoil,
@@ -131,12 +125,8 @@ impl Default for ProceduralWorldConfig {
 
 impl ProceduralWorldConfig {
     pub fn with_seed(seed: u64) -> Self {
-        Self {
-            seed,
-            ..Self::default()
-        }
+        Self { seed, ..Self::default() }
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         if self.schema_version != PROCEDURAL_WORLD_CHUNKS_SCHEMA_VERSION
             || !(4..=64).contains(&self.chunk_tile_size)
@@ -154,9 +144,7 @@ impl ProceduralWorldConfig {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ProceduralWorldContentKind {
     Food,
     Hazard,
@@ -173,7 +161,6 @@ impl ProceduralWorldContentKind {
             Self::DressingProp => "prop-dressing",
         }
     }
-
     pub const fn world_object_kind(self) -> Option<WorldObjectKind> {
         match self {
             Self::Food => Some(WorldObjectKind::Food),
@@ -182,7 +169,6 @@ impl ProceduralWorldContentKind {
             Self::DressingProp => None,
         }
     }
-
     const fn id_discriminator(self) -> u64 {
         match self {
             Self::Food => 1,
@@ -191,7 +177,6 @@ impl ProceduralWorldContentKind {
             Self::DressingProp => 4,
         }
     }
-
     const fn label(self) -> &'static str {
         match self {
             Self::Food => "procedural food",
@@ -227,8 +212,7 @@ impl ProceduralWorldContentCandidate {
         NormalizedScalar::new(self.radius)?;
         NormalizedScalar::new(self.nutrition)?;
         NormalizedScalar::new(self.hazard_pain)?;
-        if self.alpha_art_role != self.kind.alpha_art_role()
-            || self.world_object_kind != self.kind.world_object_kind()
+        if self.alpha_art_role != self.kind.alpha_art_role() || self.world_object_kind != self.kind.world_object_kind()
         {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
@@ -284,12 +268,8 @@ impl ProceduralWorldContentReport {
         }
         Ok(())
     }
-
     pub fn count_kind(&self, kind: ProceduralWorldContentKind) -> usize {
-        self.candidates
-            .iter()
-            .filter(|candidate| candidate.kind == kind)
-            .count()
+        self.candidates.iter().filter(|candidate| candidate.kind == kind).count()
     }
 }
 
@@ -301,25 +281,17 @@ pub struct CreatureWorldAnchor {
 
 impl CreatureWorldAnchor {
     pub fn new(stable_id: WorldEntityId, position: Vec3f) -> Result<Self, ScaffoldContractError> {
-        let anchor = Self {
-            stable_id,
-            position,
-        };
+        let anchor = Self { stable_id, position };
         anchor.validate()?;
         Ok(anchor)
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         self.stable_id.validate()?;
         self.position.validate()?;
         Ok(self)
     }
-
     pub fn tile_coord(self) -> ProceduralTileCoord {
-        ProceduralTileCoord::new(
-            self.position.x.round() as i32,
-            self.position.z.round() as i32,
-        )
+        ProceduralTileCoord::new(self.position.x.round() as i32, self.position.z.round() as i32)
     }
 }
 
@@ -375,12 +347,7 @@ pub struct ProceduralTerrainSample {
 
 impl ProceduralTerrainSample {
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
-        for value in [
-            self.resource_bias,
-            self.hazard_pressure,
-            self.roughness,
-            self.traversal_cost,
-        ] {
+        for value in [self.resource_bias, self.hazard_pressure, self.roughness, self.traversal_cost] {
             NormalizedScalar::new(value)?;
         }
         Ok(self)
@@ -425,9 +392,7 @@ pub(crate) fn chunks_in_view(
     let center = chunk_coord_for_tile(config, tile)?;
     let r = config.activation_radius_chunks;
     Ok((-r..=r)
-        .flat_map(move |dz| {
-            (-r..=r).map(move |dx| ProceduralChunkCoord::new(center.x + dx, center.z + dz))
-        })
+        .flat_map(move |dz| (-r..=r).map(move |dx| ProceduralChunkCoord::new(center.x + dx, center.z + dz)))
         .filter(move |coord| chunk_in_virtual_extent(config, *coord)))
 }
 
@@ -436,12 +401,8 @@ pub fn activate_procedural_chunks_around_creatures(
     anchors: &[CreatureWorldAnchor],
 ) -> Result<ProceduralChunkActivationReport, ScaffoldContractError> {
     let config = config.validate()?;
-    let mut valid_anchors = anchors
-        .iter()
-        .map(|anchor| anchor.validate())
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut valid_anchors = anchors.iter().map(|anchor| anchor.validate()).collect::<Result<Vec<_>, _>>()?;
     valid_anchors.sort_by_key(|anchor| anchor.stable_id.raw());
-
     let mut active_chunks = Vec::new();
     let mut seen = BTreeSet::new();
     let mut skipped_due_to_cap = 0_usize;
@@ -455,11 +416,7 @@ pub fn activate_procedural_chunks_around_creatures(
                 skipped_due_to_cap = skipped_due_to_cap.saturating_add(1);
                 continue;
             }
-            active_chunks.push(ProceduralActiveChunk {
-                coord,
-                anchor_stable_id: anchor.stable_id,
-                anchor_tile,
-            });
+            active_chunks.push(ProceduralActiveChunk { coord, anchor_stable_id: anchor.stable_id, anchor_tile });
         }
     }
     active_chunks.sort_by_key(|chunk| (chunk.coord.x, chunk.coord.z, chunk.anchor_stable_id.raw()));
@@ -486,8 +443,7 @@ pub fn sample_procedural_terrain_tile(
     }
     let chunk_hash = seeded_hash(config.seed, chunk.x, chunk.z);
     let local_hash = seeded_hash(config.seed ^ 0xA11F_EC01_0DDB_A5E5, tile.x, tile.z);
-    let path_band =
-        (tile.z - floor_div(tile.x, 4)).abs() <= 1 || (tile.z + floor_div(tile.x, 6)).abs() <= 1;
+    let path_band = (tile.z - floor_div(tile.x, 4)).abs() <= 1 || (tile.z + floor_div(tile.x, 6)).abs() <= 1;
     let origin_nursery = {
         let x = tile.x as i64;
         let z = tile.z as i64;
@@ -509,10 +465,10 @@ pub fn sample_procedural_terrain_tile(
         dx * dx + dz * dz <= 7 * 7 || ((-15..=-6).contains(&tile.x) && (0..=10).contains(&tile.z))
     };
     let water_channel_metric = tile.z + floor_div(tile.x, 5) + 18;
-    let local_water_lowland = water_channel_metric.abs() <= 2
-        || ((-34..=-18).contains(&tile.x) && (-27..=-16).contains(&tile.z));
-    let local_sand_bank = water_channel_metric.abs() <= 4
-        || ((-38..=-14).contains(&tile.x) && (-30..=-12).contains(&tile.z));
+    let local_water_lowland =
+        water_channel_metric.abs() <= 2 || ((-34..=-18).contains(&tile.x) && (-27..=-16).contains(&tile.z));
+    let local_sand_bank =
+        water_channel_metric.abs() <= 4 || ((-38..=-14).contains(&tile.x) && (-30..=-12).contains(&tile.z));
     let hazard_basin = (18..=34).contains(&tile.x) && (4..=22).contains(&tile.z);
     let resource_glade = (8..=28).contains(&tile.x) && (-24..=-7).contains(&tile.z);
     let stone_ridge = (-28..=-10).contains(&tile.x) && (6..=24).contains(&tile.z);
@@ -577,17 +533,8 @@ pub fn sample_procedural_terrain_tile(
         ProceduralTerrainMaterial::Water => (0.12, 0.10, 0.24, 0.44),
         ProceduralTerrainMaterial::Sand => (0.22, 0.07, 0.38, 0.30),
     };
-    ProceduralTerrainSample {
-        tile,
-        chunk,
-        biome,
-        material,
-        resource_bias,
-        hazard_pressure,
-        roughness,
-        traversal_cost,
-    }
-    .validate()
+    ProceduralTerrainSample { tile, chunk, biome, material, resource_bias, hazard_pressure, roughness, traversal_cost }
+        .validate()
 }
 
 fn procedural_blob_material(
@@ -598,7 +545,6 @@ fn procedural_blob_material(
     let cell_x = floor_div(tile.x, cell_size);
     let cell_z = floor_div(tile.z, cell_size);
     let mut best: Option<(i32, ProceduralTerrainMaterial)> = None;
-
     for cx in cell_x - 1..=cell_x + 1 {
         for cz in cell_z - 1..=cell_z + 1 {
             let hash = seeded_hash(config.seed ^ 0x71E5_AA55_5EED_CAFE, cx, cz);
@@ -626,7 +572,6 @@ fn procedural_blob_material(
             }
         }
     }
-
     best.map(|(_, material)| material)
 }
 
@@ -646,10 +591,7 @@ pub fn procedural_chunk_summary(
     let mut tile_count = 0_usize;
     for dz in 0..config.chunk_tile_size {
         for dx in 0..config.chunk_tile_size {
-            let sample = sample_procedural_terrain_tile(
-                config,
-                ProceduralTileCoord::new(base_x + dx, base_z + dz),
-            )?;
+            let sample = sample_procedural_terrain_tile(config, ProceduralTileCoord::new(base_x + dx, base_z + dz))?;
             *counts.entry(sample.material).or_default() += 1;
             resource_sum += sample.resource_bias;
             hazard_sum += sample.hazard_pressure;
@@ -661,10 +603,8 @@ pub fn procedural_chunk_summary(
         .max_by_key(|(material, count)| (**count, **material as u8))
         .map(|(material, _)| *material)
         .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-    let material_counts = counts
-        .into_iter()
-        .map(|(material, count)| ProceduralMaterialCount { material, count })
-        .collect::<Vec<_>>();
+    let material_counts =
+        counts.into_iter().map(|(material, count)| ProceduralMaterialCount { material, count }).collect::<Vec<_>>();
     let summary = ProceduralChunkSummary {
         coord,
         dominant_material,
@@ -686,21 +626,14 @@ pub fn generate_procedural_world_content(
     let mut candidates = Vec::new();
     let mut skipped_due_to_cap = 0_usize;
     let mut seen_ids = BTreeSet::new();
-
     let mut active_chunks = activation.active_chunks.clone();
     active_chunks.sort_by_key(|chunk| {
         let chunk_center_x = chunk.coord.x * config.chunk_tile_size + config.chunk_tile_size / 2;
         let chunk_center_z = chunk.coord.z * config.chunk_tile_size + config.chunk_tile_size / 2;
         let dx = chunk_center_x - chunk.anchor_tile.x;
         let dz = chunk_center_z - chunk.anchor_tile.z;
-        (
-            dx * dx + dz * dz,
-            chunk.anchor_stable_id.raw(),
-            chunk.coord.x,
-            chunk.coord.z,
-        )
+        (dx * dx + dz * dz, chunk.anchor_stable_id.raw(), chunk.coord.x, chunk.coord.z)
     });
-
     for active_chunk in &active_chunks {
         let base_x = active_chunk.coord.x * config.chunk_tile_size;
         let base_z = active_chunk.coord.z * config.chunk_tile_size;
@@ -721,20 +654,13 @@ pub fn generate_procedural_world_content(
                     continue;
                 }
                 let stable_id = procedural_content_stable_id(config, kind, tile, &mut seen_ids)?;
-                let candidate = procedural_world_content_candidate(
-                    stable_id,
-                    kind,
-                    sample,
-                    active_chunk,
-                    hash,
-                )?;
+                let candidate = procedural_world_content_candidate(stable_id, kind, sample, active_chunk, hash)?;
                 candidate.validate()?;
                 candidates.push(candidate);
                 chunk_candidate_count = chunk_candidate_count.saturating_add(1);
             }
         }
     }
-
     candidates.sort_by_key(|candidate| candidate.stable_id.raw());
     let report = ProceduralWorldContentReport {
         schema: PROCEDURAL_WORLD_CONTENT_SCHEMA.to_string(),
@@ -754,16 +680,12 @@ pub fn chunk_coord_for_tile(
     tile: ProceduralTileCoord,
 ) -> Result<ProceduralChunkCoord, ScaffoldContractError> {
     let config = config.validate()?;
-    Ok(ProceduralChunkCoord::new(
-        floor_div(tile.x, config.chunk_tile_size),
-        floor_div(tile.z, config.chunk_tile_size),
-    ))
+    Ok(ProceduralChunkCoord::new(floor_div(tile.x, config.chunk_tile_size), floor_div(tile.z, config.chunk_tile_size)))
 }
 
 fn chunk_in_virtual_extent(config: ProceduralWorldConfig, coord: ProceduralChunkCoord) -> bool {
     (-config.virtual_half_extent_chunks..=config.virtual_half_extent_chunks).contains(&coord.x)
-        && (-config.virtual_half_extent_chunks..=config.virtual_half_extent_chunks)
-            .contains(&coord.z)
+        && (-config.virtual_half_extent_chunks..=config.virtual_half_extent_chunks).contains(&coord.z)
 }
 
 fn procedural_content_kind_for_sample(
@@ -771,33 +693,21 @@ fn procedural_content_kind_for_sample(
     hash: u32,
 ) -> Option<ProceduralWorldContentKind> {
     match sample.material {
-        ProceduralTerrainMaterial::ResourceGrove if hash.is_multiple_of(4) => {
-            Some(ProceduralWorldContentKind::Food)
-        }
+        ProceduralTerrainMaterial::ResourceGrove if hash.is_multiple_of(4) => Some(ProceduralWorldContentKind::Food),
         ProceduralTerrainMaterial::ResourceGrove if hash.is_multiple_of(2) => {
             Some(ProceduralWorldContentKind::DressingProp)
         }
-        ProceduralTerrainMaterial::HazardPressure if hash.is_multiple_of(8) => {
-            Some(ProceduralWorldContentKind::Hazard)
-        }
+        ProceduralTerrainMaterial::HazardPressure if hash.is_multiple_of(8) => Some(ProceduralWorldContentKind::Hazard),
         ProceduralTerrainMaterial::HazardPressure if hash.is_multiple_of(3) => {
             Some(ProceduralWorldContentKind::DressingProp)
         }
-        ProceduralTerrainMaterial::StoneRough if hash.is_multiple_of(5) => {
-            Some(ProceduralWorldContentKind::Obstacle)
-        }
+        ProceduralTerrainMaterial::StoneRough if hash.is_multiple_of(5) => Some(ProceduralWorldContentKind::Obstacle),
         ProceduralTerrainMaterial::StoneRough if hash.is_multiple_of(2) => {
             Some(ProceduralWorldContentKind::DressingProp)
         }
-        ProceduralTerrainMaterial::Water if hash.is_multiple_of(7) => {
-            Some(ProceduralWorldContentKind::DressingProp)
-        }
-        ProceduralTerrainMaterial::Sand if hash.is_multiple_of(3) => {
-            Some(ProceduralWorldContentKind::DressingProp)
-        }
-        ProceduralTerrainMaterial::SafeGrass | ProceduralTerrainMaterial::NeutralSoil
-            if hash.is_multiple_of(2) =>
-        {
+        ProceduralTerrainMaterial::Water if hash.is_multiple_of(7) => Some(ProceduralWorldContentKind::DressingProp),
+        ProceduralTerrainMaterial::Sand if hash.is_multiple_of(3) => Some(ProceduralWorldContentKind::DressingProp),
+        ProceduralTerrainMaterial::SafeGrass | ProceduralTerrainMaterial::NeutralSoil if hash.is_multiple_of(2) => {
             Some(ProceduralWorldContentKind::DressingProp)
         }
         _ => None,
@@ -811,14 +721,8 @@ fn procedural_content_stable_id(
     seen_ids: &mut BTreeSet<u64>,
 ) -> Result<WorldEntityId, ScaffoldContractError> {
     for salt in 0..16_u64 {
-        let hash = seeded_hash(
-            config.seed ^ (kind.id_discriminator() << 48) ^ salt,
-            tile.x,
-            tile.z,
-        ) as u64;
-        let raw = PROCEDURAL_CONTENT_ID_BASE
-            + kind.id_discriminator() * 1_000_000_000
-            + (hash % 900_000_000);
+        let hash = seeded_hash(config.seed ^ (kind.id_discriminator() << 48) ^ salt, tile.x, tile.z) as u64;
+        let raw = PROCEDURAL_CONTENT_ID_BASE + kind.id_discriminator() * 1_000_000_000 + (hash % 900_000_000);
         if seen_ids.insert(raw) {
             return WorldEntityId(raw).validate();
         }
@@ -851,11 +755,7 @@ fn procedural_world_content_candidate(
         chunk: sample.chunk,
         material: sample.material,
         anchor_stable_id: active_chunk.anchor_stable_id,
-        position: Vec3f::new(
-            sample.tile.x as f32 + offset_x,
-            0.0,
-            sample.tile.z as f32 + offset_z,
-        ),
+        position: Vec3f::new(sample.tile.x as f32 + offset_x, 0.0, sample.tile.z as f32 + offset_z),
         radius,
         nutrition: nutrition.min(0.95),
         hazard_pain: hazard_pain.min(0.95),

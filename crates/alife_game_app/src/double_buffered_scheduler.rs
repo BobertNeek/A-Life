@@ -130,9 +130,7 @@ impl DoubleBufferedGraphicalScheduler {
         if self.schema != CA13_DOUBLE_BUFFERED_SCHEDULER_SCHEMA
             || self.schema_version != CA13_DOUBLE_BUFFERED_SCHEDULER_SCHEMA_VERSION
         {
-            return Err(GameAppShellError::VisibleWorldMismatch {
-                message: "CA13 scheduler schema must be current",
-            });
+            return Err(GameAppShellError::VisibleWorldMismatch { message: "CA13 scheduler schema must be current" });
         }
         if self.front_buffer == self.back_buffer {
             return Err(GameAppShellError::VisibleWorldMismatch {
@@ -182,14 +180,12 @@ impl DoubleBufferedGraphicalScheduler {
         let dropped = total_due.saturating_sub(u64::from(ticks_to_run));
         let catch_up_capped = dropped > 0;
         self.catch_up_ticks_dropped = self.catch_up_ticks_dropped.saturating_add(dropped);
-        self.accumulator_micros = self
-            .accumulator_micros
-            .saturating_sub(tick_micros.saturating_mul(ticks_to_run as u64));
+        self.accumulator_micros =
+            self.accumulator_micros.saturating_sub(tick_micros.saturating_mul(ticks_to_run as u64));
         if catch_up_capped {
             self.accumulator_micros = tick_micros.saturating_sub(1);
         }
-        self.render_alpha_milli =
-            ((self.accumulator_micros.saturating_mul(1000)) / tick_micros).min(999) as u16;
+        self.render_alpha_milli = ((self.accumulator_micros.saturating_mul(1000)) / tick_micros).min(999) as u16;
         Ok(self.frame_plan(ticks_to_run, catch_up_capped))
     }
 
@@ -211,8 +207,7 @@ impl DoubleBufferedGraphicalScheduler {
             .accumulator_micros
             .saturating_add(tick_micros.saturating_mul(u64::from(count)))
             .min(self.config.max_accumulator_micros);
-        self.render_alpha_milli =
-            ((self.accumulator_micros.saturating_mul(1000)) / tick_micros).min(999) as u16;
+        self.render_alpha_milli = ((self.accumulator_micros.saturating_mul(1000)) / tick_micros).min(999) as u16;
         self.validate()
     }
 
@@ -284,9 +279,7 @@ mod tests {
     fn long_frame_accounts_for_ticks_discarded_by_accumulator_bound() {
         let mut scheduler = DoubleBufferedGraphicalScheduler::default();
 
-        let plan = scheduler
-            .observe_render_frame(1.0, RuntimePlaybackState::Running, 1)
-            .unwrap();
+        let plan = scheduler.observe_render_frame(1.0, RuntimePlaybackState::Running, 1).unwrap();
 
         assert_eq!(plan.ticks_to_run, 4);
         assert!(plan.catch_up_capped);

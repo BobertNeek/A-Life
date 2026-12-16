@@ -3,8 +3,7 @@
 use crate::{Blake3Digest, BrainCapacityClass, ScaffoldContractError};
 
 use super::{
-    BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
-    DecoderSynapseCoordinate,
+    BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,29 +14,20 @@ pub(super) enum ProjectionKind {
     CognitiveDecoder,
 }
 
-pub(super) fn classify_projection(
-    synapses: &[CompiledSynapse],
-) -> Result<ProjectionKind, ScaffoldContractError> {
+pub(super) fn classify_projection(synapses: &[CompiledSynapse]) -> Result<ProjectionKind, ScaffoldContractError> {
     let mut kind = None;
     for synapse in synapses {
         let current = match synapse.kind() {
             CompiledSynapseKind::Recurrent => ProjectionKind::Recurrent,
             CompiledSynapseKind::Decoder(coordinate)
-                if matches!(
-                    coordinate.head(),
-                    DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload
-                ) =>
+                if matches!(coordinate.head(), DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload) =>
             {
                 ProjectionKind::ActionAndSpeechDecoder
             }
-            CompiledSynapseKind::Decoder(coordinate)
-                if coordinate.head() == DecoderHeadKind::CognitiveContext =>
-            {
+            CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == DecoderHeadKind::CognitiveContext => {
                 ProjectionKind::CognitiveDecoder
             }
-            CompiledSynapseKind::Decoder(coordinate)
-                if coordinate.head() == DecoderHeadKind::MemoryContext =>
-            {
+            CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == DecoderHeadKind::MemoryContext => {
                 ProjectionKind::MemoryDecoder
             }
             _ => return Err(ScaffoldContractError::PhenotypeCompile),
@@ -73,9 +63,7 @@ pub(super) fn validate_decoder_synapse(
             }
         }
         DecoderHeadKind::SpeechPayload => {
-            let plan = phenotype
-                .speech_decoder()
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let plan = phenotype.speech_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
             let motor_start = phenotype.candidate_decoder().motor_start();
             if projection_kind != ProjectionKind::ActionAndSpeechDecoder
                 || plan.head() != DecoderHeadKind::SpeechPayload
@@ -95,9 +83,7 @@ pub(super) fn validate_decoder_synapse(
             }
         }
         DecoderHeadKind::MemoryContext => {
-            let plan = phenotype
-                .memory_decoder()
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let plan = phenotype.memory_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
             let episodic = phenotype
                 .lobe_layout()
                 .region(crate::LobeKind::MemoryInterface)
@@ -106,18 +92,10 @@ pub(super) fn validate_decoder_synapse(
                 .lobe_layout()
                 .region(crate::LobeKind::TemporalPredictive)
                 .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let channel = phenotype
-                .candidate_decoder()
-                .memory_channel()
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let source_end = episodic
-                .start
-                .checked_add(episodic.len)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let target_end = core
-                .start
-                .checked_add(core.len)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let channel =
+                phenotype.candidate_decoder().memory_channel().ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let source_end = episodic.start.checked_add(episodic.len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let target_end = core.start.checked_add(core.len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
             if projection_kind != ProjectionKind::MemoryDecoder
                 || plan.head() != DecoderHeadKind::MemoryContext
                 || u32::from(coordinate.input_lane()) < channel.target_latent_lane_start()
@@ -135,9 +113,7 @@ pub(super) fn validate_decoder_synapse(
             }
         }
         DecoderHeadKind::CognitiveContext => {
-            let plan = phenotype
-                .cognitive_decoder()
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let plan = phenotype.cognitive_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
             let episodic = phenotype
                 .lobe_layout()
                 .region(crate::LobeKind::MemoryInterface)
@@ -174,11 +150,7 @@ pub(super) fn compute_abi_digests(
         use crate::blake3_digest::{domain_hasher, Blake3Write};
         let mut route = domain_hasher(b"alife.n2048.experimental-route-abi.v1");
         let mut plasticity = domain_hasher(b"alife.n2048.experimental-plasticity-abi.v1");
-        for word in selection
-            .n2048_experimental_graph()
-            .expect("checked above")
-            .selected_recipe_digest()
-        {
+        for word in selection.n2048_experimental_graph().expect("checked above").selected_recipe_digest() {
             route.write_u64(word);
             plasticity.write_u64(word);
         }
@@ -189,10 +161,7 @@ pub(super) fn compute_abi_digests(
             plasticity.write_u32(s.alpha().to_bits());
             plasticity.write_u16(s.receptor_index());
         }
-        return (
-            Blake3Digest::from_hasher(route),
-            Blake3Digest::from_hasher(plasticity),
-        );
+        return (Blake3Digest::from_hasher(route), Blake3Digest::from_hasher(plasticity));
     }
     if capacity.id() == BrainCapacityClass::N2048_ID {
         return (
@@ -206,21 +175,17 @@ pub(super) fn compute_abi_digests(
             .iter()
             .all(|synapse| matches!(synapse.kind(), CompiledSynapseKind::Recurrent))
     });
-    let route = crate::foundation::procedural_route_digest(recurrent.clone().map(|projection| {
-        (
-            projection.source_lobe(),
-            projection.target_lobe(),
-            projection.synapse_range().1,
-        )
-    }));
+    let route = crate::foundation::procedural_route_digest(
+        recurrent
+            .clone()
+            .map(|projection| (projection.source_lobe(), projection.target_lobe(), projection.synapse_range().1)),
+    );
     let plasticity = crate::foundation::procedural_plasticity_digest(recurrent.map(|projection| {
         let (start, len) = projection.synapse_range();
         let alpha_fold = synapses[start as usize..(start + len) as usize]
             .iter()
             .enumerate()
-            .fold(0_u32, |fold, (index, synapse)| {
-                fold ^ synapse.alpha().to_bits().rotate_left((index % 31) as u32)
-            });
+            .fold(0_u32, |fold, (index, synapse)| fold ^ synapse.alpha().to_bits().rotate_left((index % 31) as u32));
         (projection.route_index(), len, alpha_fold)
     }));
     (route, plasticity)
@@ -231,10 +196,7 @@ pub(super) fn canonical_recurrent_projection(projection: &CompiledProjection) ->
     if let Some(spec) = crate::N2048FoundationLayoutV1::route_specs()
         .iter()
         .copied()
-        .find(|spec| {
-            spec.source_lobe() == projection.source_lobe()
-                && spec.target_lobe() == projection.target_lobe()
-        })
+        .find(|spec| spec.source_lobe() == projection.source_lobe() && spec.target_lobe() == projection.target_lobe())
     {
         return projection.projection_type() == spec.projection_type()
             && projection.update_cadence() == spec.update_cadence()

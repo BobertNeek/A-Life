@@ -1,20 +1,11 @@
 use super::*;
 use crate::orchard::{
-    valid_coordinate, OrchardBed, OrchardCourt, OrchardCourtCare, OrchardCourtFoot, OrchardGesture,
-    OrchardReceipt, MAX_ORCHARD_BEDS, ORCHARD_COURT_REVIEW,
+    valid_coordinate, OrchardBed, OrchardCourt, OrchardCourtCare, OrchardCourtFoot, OrchardGesture, OrchardReceipt,
+    MAX_ORCHARD_BEDS, ORCHARD_COURT_REVIEW,
 };
 use crate::VoxelTileCoord;
 
-const ORCHARD_SIDE_OFFSETS: [(i32, i32); 8] = [
-    (0, 1),
-    (1, 0),
-    (0, -1),
-    (-1, 0),
-    (1, 1),
-    (-1, 1),
-    (1, -1),
-    (-1, -1),
-];
+const ORCHARD_SIDE_OFFSETS: [(i32, i32); 8] = [(0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)];
 const ORCHARD_SIDE_MARGIN: f32 = 0.35;
 const ORCHARD_PASSAGE_RADIUS: f32 = 0.55;
 
@@ -28,11 +19,7 @@ impl HeadlessWorld {
             return None;
         }
         if self.objects.values().any(|o| {
-            let depth = if self.terrain().is_some() {
-                o.position.z
-            } else {
-                o.position.y
-            };
+            let depth = if self.terrain().is_some() { o.position.z } else { o.position.y };
             !o.consumed
                 && matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
                 && (o.position.x - x).hypot(depth - z) <= o.radius + 0.42
@@ -68,9 +55,7 @@ impl HeadlessWorld {
         if !self.original_player_chime(self.entity(id)?) {
             return None;
         }
-        self.orchard_court()
-            .filter(|court| court.chime == id)
-            .map(|court| court.bed)
+        self.orchard_court().filter(|court| court.chime == id).map(|court| court.bed)
     }
 
     /// Grounded next-use projection. The same native decision supplies ordinary
@@ -88,11 +73,7 @@ impl HeadlessWorld {
 
     /// The same settled layout, witnessed while aiming the real Chime Hand.
     /// A real unsettled hold still does not reserve ground or receive fruit.
-    pub fn orchard_court_preview(
-        &self,
-        chime: WorldEntityId,
-        aim: Vec3f,
-    ) -> Option<(Vec3f, OrchardCourt)> {
+    pub fn orchard_court_preview(&self, chime: WorldEntityId, aim: Vec3f) -> Option<(Vec3f, OrchardCourt)> {
         if !ORCHARD_COURT_REVIEW {
             return None;
         }
@@ -100,7 +81,6 @@ impl HeadlessWorld {
         let court = self.orchard_court_at(chime, ground).filter(|c| c.open)?;
         Some((ground, court))
     }
-
     fn orchard_court_at(&self, id: WorldEntityId, at: Vec3f) -> Option<OrchardCourt> {
         let support = self.court_foot(at.x, at.z, self.entity(id)?.radius)?;
         if (support.ground.y - at.y).abs() > 0.012 {
@@ -113,7 +93,6 @@ impl HeadlessWorld {
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.bed.cmp(&b.1.bed)))
             .map(|(_, court)| court)
     }
-
     fn court_foot(&self, x: f32, z: f32, r: f32) -> Option<OrchardCourtFoot> {
         let t = self.terrain()?;
         let surface = t.surface();
@@ -125,28 +104,14 @@ impl HeadlessWorld {
             return None;
         }
         let d = r * std::f32::consts::FRAC_1_SQRT_2;
-        for (dx, dz) in [
-            (0., 0.),
-            (r, 0.),
-            (-r, 0.),
-            (0., r),
-            (0., -r),
-            (d, d),
-            (d, -d),
-            (-d, d),
-            (-d, -d),
-        ] {
+        for (dx, dz) in [(0., 0.), (r, 0.), (-r, 0.), (0., r), (0., -r), (d, d), (d, -d), (-d, d), (-d, -d)] {
             let h = surface.height(x + dx, z + dz)?;
             if (h - y).abs() > 0.18 || surface.water_level.is_some_and(|w| h <= w + 0.035) {
                 return None;
             }
         }
-        Some(OrchardCourtFoot {
-            ground: Vec3f::new(x, y, z),
-            rise,
-        })
+        Some(OrchardCourtFoot { ground: Vec3f::new(x, y, z), rise })
     }
-
     fn orchard_court_for_bed(
         &self,
         chime: WorldEntityId,
@@ -167,12 +132,7 @@ impl HeadlessWorld {
         let (aisle, landing) = (tile(1), tile(2));
         for target in [aisle, landing] {
             self.soil_position(target)?;
-            if self
-                .ecology
-                .orchard_beds
-                .binary_search_by_key(&target, |b| b.tile)
-                .is_ok()
-            {
+            if self.ecology.orchard_beds.binary_search_by_key(&target, |b| b.tile).is_ok() {
                 return None;
             }
         }
@@ -180,9 +140,7 @@ impl HeadlessWorld {
         let sz = axis[1] as f32;
         self.soil_position(bed)?;
         let root = self.court_foot(x, z, 0.43)?.ground;
-        let middle = self
-            .court_foot(x + sx, z + sz, ORCHARD_PASSAGE_RADIUS)?
-            .ground;
+        let middle = self.court_foot(x + sx, z + sz, ORCHARD_PASSAGE_RADIUS)?.ground;
         let end = self.court_foot(x + 2.0 * sx, z + 2.0 * sz, 0.56)?.ground;
         let t = self.terrain()?;
         let mut passage = t.limits();
@@ -191,35 +149,20 @@ impl HeadlessWorld {
         t.surface().resolve_move_with(root, middle, passage)?;
         t.surface().resolve_move_with(middle, end, passage)?;
         let rim = |p: Vec3f, side: f32| self.court_foot(p.x - sz * side, p.z + sx * side, 0.40);
-        let rims = [
-            rim(middle, -0.77)?,
-            rim(middle, 0.77)?,
-            rim(end, -0.77)?,
-            rim(end, 0.77)?,
-        ];
+        let rims = [rim(middle, -0.77)?, rim(middle, 0.77)?, rim(end, -0.77)?, rim(end, 0.77)?];
         // Do not frame a route through scene props or a neighboring cultivated
         // bed. Shallow ceramic edging adds no new movement or collision rule.
-        if self
-            .ecology
-            .orchard_beds
-            .iter()
-            .filter(|other| other.tile != bed)
-            .any(|other| {
-                rims.iter().any(|r| {
-                    (r.ground.x - (other.tile.x as f32 + 0.5))
-                        .hypot(r.ground.z - (other.tile.z as f32 + 0.5))
-                        < 0.82
-                })
+        if self.ecology.orchard_beds.iter().filter(|other| other.tile != bed).any(|other| {
+            rims.iter().any(|r| {
+                (r.ground.x - (other.tile.x as f32 + 0.5)).hypot(r.ground.z - (other.tile.z as f32 + 0.5)) < 0.82
             })
-        {
+        }) {
             return None;
         }
         let flat = |p: Vec3f| Vec3f::new(p.x, 0.0, p.z);
         let crosses = |object: &WorldObject| {
-            distance(
-                flat(object.position),
-                closest_point_on_segment(flat(object.position), flat(middle), flat(end)),
-            ) < object.radius + ORCHARD_PASSAGE_RADIUS
+            distance(flat(object.position), closest_point_on_segment(flat(object.position), flat(middle), flat(end)))
+                < object.radius + ORCHARD_PASSAGE_RADIUS
         };
         let loose = |object: &&WorldObject| {
             object.id != chime
@@ -228,35 +171,19 @@ impl HeadlessWorld {
                 && self.player_held_object() != Some(object.id)
         };
         if self.objects.values().filter(loose).any(|object| {
-            matches!(
-                object.kind,
-                WorldObjectKind::Obstacle | WorldObjectKind::Hazard | WorldObjectKind::ActivityToy
-            ) && (crosses(object)
-                || rims.iter().any(|r| {
-                    (object.position.x - r.ground.x).hypot(object.position.z - r.ground.z)
-                        < object.radius + 0.40
-                }))
+            matches!(object.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard | WorldObjectKind::ActivityToy)
+                && (crosses(object)
+                    || rims.iter().any(|r| {
+                        (object.position.x - r.ground.x).hypot(object.position.z - r.ground.z) < object.radius + 0.40
+                    }))
         }) {
             return None;
         }
         // Traffic can occupy the landing without unbuilding it. In that case
         // harvest goes to an ordinary legal non-court side, if there is one.
         let open = !self.objects.values().filter(loose).any(crosses);
-        Some((
-            dx.hypot(dz),
-            OrchardCourt {
-                chime,
-                bed,
-                aisle,
-                landing,
-                landing_ground: end,
-                axis,
-                rims,
-                open,
-            },
-        ))
+        Some((dx.hypot(dz), OrchardCourt { chime, bed, aisle, landing, landing_ground: end, axis, rims, open }))
     }
-
     fn harvest_space(&self, tile: VoxelTileCoord, court: Option<OrchardCourt>) -> Option<Vec3f> {
         if let Some(receiving) = court.filter(|s| s.bed == tile && s.open) {
             return Some(receiving.landing_ground);
@@ -266,22 +193,13 @@ impl HeadlessWorld {
             .map(|(x, z)| VoxelTileCoord::new(tile.x + x, tile.z + z))
             .filter(|t| {
                 court.is_none_or(|c| !c.reserves(*t))
-                    && self
-                        .ecology
-                        .orchard_beds
-                        .binary_search_by_key(t, |b| b.tile)
-                        .is_err()
+                    && self.ecology.orchard_beds.binary_search_by_key(t, |b| b.tile).is_err()
             })
             .filter_map(|t| self.soil_position(t))
             .find(|p| {
                 !self.objects.values().any(|o| {
-                    let depth = if self.terrain().is_some() {
-                        o.position.z - p.z
-                    } else {
-                        o.position.y - p.y
-                    };
-                    !o.consumed
-                        && (o.position.x - p.x).hypot(depth) < o.radius + ORCHARD_SIDE_MARGIN
+                    let depth = if self.terrain().is_some() { o.position.z - p.z } else { o.position.y - p.y };
+                    !o.consumed && (o.position.x - p.x).hypot(depth) < o.radius + ORCHARD_SIDE_MARGIN
                 })
             })
     }
@@ -324,20 +242,11 @@ impl HeadlessWorld {
         recipient: WorldEntityId,
         tile: VoxelTileCoord,
     ) -> Result<WorldEntityId, ScaffoldContractError> {
-        let id = self
-            .orchard_offering(recipient)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let position = self
-            .soil_position(tile)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let person = self
-            .entity(recipient)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let depth = if self.terrain().is_some() {
-            position.z - person.position.z
-        } else {
-            position.y - person.position.y
-        };
+        let id = self.orchard_offering(recipient).ok_or(ScaffoldContractError::InvalidId)?;
+        let position = self.soil_position(tile).ok_or(ScaffoldContractError::InvalidId)?;
+        let person = self.entity(recipient).ok_or(ScaffoldContractError::InvalidId)?;
+        let depth =
+            if self.terrain().is_some() { position.z - person.position.z } else { position.y - person.position.y };
         if (position.x - person.position.x).hypot(depth) > 3.6 {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -356,24 +265,17 @@ impl HeadlessWorld {
     pub fn orchard_gesture(&self, tile: VoxelTileCoord) -> Option<OrchardGesture> {
         self.orchard_gesture_with_court(tile, self.orchard_court())
     }
-
-    fn orchard_gesture_with_court(
-        &self,
-        tile: VoxelTileCoord,
-        court: Option<OrchardCourt>,
-    ) -> Option<OrchardGesture> {
+    fn orchard_gesture_with_court(&self, tile: VoxelTileCoord, court: Option<OrchardCourt>) -> Option<OrchardGesture> {
         self.soil_position(tile)?;
         let beds = &self.ecology.orchard_beds;
         match beds.binary_search_by_key(&tile, |bed| bed.tile) {
             Ok(i) => {
                 let g = beds[i].gesture(self.tick);
-                Some(
-                    if g == OrchardGesture::Pick && self.harvest_space(tile, court).is_none() {
-                        OrchardGesture::Watch
-                    } else {
-                        g
-                    },
-                )
+                Some(if g == OrchardGesture::Pick && self.harvest_space(tile, court).is_none() {
+                    OrchardGesture::Watch
+                } else {
+                    g
+                })
             }
             Err(_) if beds.len() < MAX_ORCHARD_BEDS && court.is_none_or(|c| !c.reserves(tile)) => {
                 Some(OrchardGesture::Sow)
@@ -399,27 +301,19 @@ impl HeadlessWorld {
         if fruit.consumed {
             return true;
         }
-
-        let crop = Vec3f::new(
-            fruit.position.x - (at.x as f32 + 0.5),
-            0.0,
-            fruit.position.z - (at.z as f32 + 0.5),
-        );
+        let crop = Vec3f::new(fruit.position.x - (at.x as f32 + 0.5), 0.0, fruit.position.z - (at.z as f32 + 0.5));
         // Use the same side-landing disks as ordinary harvest. Include the root
         // at their center so bringing this pear back cannot invent portability.
         let near_side = std::iter::once((0, 0))
             .chain(ORCHARD_SIDE_OFFSETS)
-            .any(|(x, z)| {
-                (crop.x - x as f32).hypot(crop.z - z as f32) < fruit.radius + ORCHARD_SIDE_MARGIN
-            });
+            .any(|(x, z)| (crop.x - x as f32).hypot(crop.z - z as f32) < fruit.radius + ORCHARD_SIDE_MARGIN);
         // Any former court may already have been dismantled. The four
         // legal cardinal approaches use the same aisle-to-tray reach as
         // the actual court, without depending on a saved or current Chime.
         let near_apron = ORCHARD_SIDE_OFFSETS[..4].iter().any(|&(x, z)| {
             let start = Vec3f::new(x as f32, 0.0, z as f32);
             let end = Vec3f::new((2 * x) as f32, 0.0, (2 * z) as f32);
-            distance(crop, closest_point_on_segment(crop, start, end))
-                < fruit.radius + ORCHARD_PASSAGE_RADIUS
+            distance(crop, closest_point_on_segment(crop, start, end)) < fruit.radius + ORCHARD_PASSAGE_RADIUS
         });
         !near_side && !near_apron
     }
@@ -436,25 +330,19 @@ impl HeadlessWorld {
         }
         let beds = &self.ecology.orchard_beds;
         let bed = beds[beds.binary_search_by_key(&tile, |bed| bed.tile).ok()?];
-        (bed.stage(self.tick) != crate::orchard::OrchardStage::Ripe
-            && self.orchard_crop_clears_planter(bed, tile))
-        .then_some(bed)
+        (bed.stage(self.tick) != crate::orchard::OrchardStage::Ripe && self.orchard_crop_clears_planter(bed, tile))
+            .then_some(bed)
     }
 
     /// A dry native seat for both ceramic fittings and the actual planted soil.
     /// This is a read-only check, never an auto-move to a neighbouring tile.
-    pub fn survey_orchard_planter(
-        &self,
-        source: OrchardBed,
-        target: VoxelTileCoord,
-    ) -> Option<Vec3f> {
+    pub fn survey_orchard_planter(&self, source: OrchardBed, target: VoxelTileCoord) -> Option<Vec3f> {
         const ROOT_PAD: f32 = 0.53;
         const MAX_REACH: f32 = 6.0;
         if self.movable_orchard_planter(source.tile) != Some(source)
             || source.tile == target
             || !valid_coordinate(target)
-            || ((target.x - source.tile.x) as f32).hypot((target.z - source.tile.z) as f32)
-                > MAX_REACH
+            || ((target.x - source.tile.x) as f32).hypot((target.z - source.tile.z) as f32) > MAX_REACH
             || !self.orchard_crop_clears_planter(source, target)
         {
             return None;
@@ -462,10 +350,7 @@ impl HeadlessWorld {
         // A settled court reserves the same two tiles from moving a rooted
         // planter as from sowing. Leaving the court by moving its own root
         // to other ground still works. Commit goes through this same vote.
-        if self
-            .orchard_court()
-            .is_some_and(|court| court.reserves(target))
-        {
+        if self.orchard_court().is_some_and(|court| court.reserves(target)) {
             return None;
         }
         let p = self.soil_position(target)?;
@@ -491,9 +376,7 @@ impl HeadlessWorld {
             (-edge, -edge),
         ] {
             let y = surface.height(p.x + dx, p.z + dz)?;
-            if (y - center).abs() > 0.16
-                || surface.water_level.is_some_and(|water| y <= water + 0.035)
-            {
+            if (y - center).abs() > 0.16 || surface.water_level.is_some_and(|water| y <= water + 0.035) {
                 return None;
             }
         }
@@ -507,8 +390,7 @@ impl HeadlessWorld {
         let body_gap = self.objects.values().all(|object| {
             object.consumed
                 || object.carried_by.is_some()
-                || ((object.position.x - p.x).hypot(object.position.z - p.z)
-                    >= object.radius + ROOT_PAD)
+                || ((object.position.x - p.x).hypot(object.position.z - p.z) >= object.radius + ROOT_PAD)
         });
         (plot_gap && body_gap).then_some(Vec3f::new(p.x, center, p.z))
     }
@@ -520,45 +402,26 @@ impl HeadlessWorld {
         source: OrchardBed,
         target: VoxelTileCoord,
     ) -> Result<OrchardBed, ScaffoldContractError> {
-        self.survey_orchard_planter(source, target)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        self.survey_orchard_planter(source, target).ok_or(ScaffoldContractError::InvalidId)?;
         let beds = &mut self.ecology.orchard_beds;
-        let from = beds
-            .binary_search_by_key(&source.tile, |bed| bed.tile)
-            .map_err(|_| ScaffoldContractError::InvalidId)?;
+        let from =
+            beds.binary_search_by_key(&source.tile, |bed| bed.tile).map_err(|_| ScaffoldContractError::InvalidId)?;
         let mut bed = beds.remove(from);
         bed.tile = target;
         let dest = beds.partition_point(|other| other.tile < target);
         beds.insert(dest, bed);
         Ok(bed)
     }
-
-    pub fn tend_orchard(
-        &mut self,
-        tile: VoxelTileCoord,
-    ) -> Result<OrchardReceipt, ScaffoldContractError> {
+    pub fn tend_orchard(&mut self, tile: VoxelTileCoord) -> Result<OrchardReceipt, ScaffoldContractError> {
         let court = self.orchard_court();
-        let action = self
-            .orchard_gesture_with_court(tile, court)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let slot = self
-            .ecology
-            .orchard_beds
-            .binary_search_by_key(&tile, |bed| bed.tile);
-        let raining = self
-            .island_climate()
-            .is_some_and(|climate| climate.weather == crate::IslandWeather::Rain);
+        let action = self.orchard_gesture_with_court(tile, court).ok_or(ScaffoldContractError::InvalidId)?;
+        let slot = self.ecology.orchard_beds.binary_search_by_key(&tile, |bed| bed.tile);
+        let raining = self.island_climate().is_some_and(|climate| climate.weather == crate::IslandWeather::Rain);
         match (action, slot) {
             (OrchardGesture::Sow, Err(i)) => {
                 self.ecology.orchard_beds.insert(
                     i,
-                    OrchardBed {
-                        tile,
-                        cycle_started: self.tick,
-                        watered: raining,
-                        last_fruit: None,
-                        offered: false,
-                    },
+                    OrchardBed { tile, cycle_started: self.tick, watered: raining, last_fruit: None, offered: false },
                 );
                 Ok(OrchardReceipt::Sown)
             }
@@ -569,9 +432,7 @@ impl HeadlessWorld {
             (OrchardGesture::Watch, Ok(_)) => Ok(OrchardReceipt::Watching),
             (OrchardGesture::Pick, Ok(i)) => {
                 // A loose fruit sits alongside the bush rather than hiding its selectable soil.
-                let position = self
-                    .harvest_space(tile, court)
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+                let position = self.harvest_space(tile, court).ok_or(ScaffoldContractError::InvalidId)?;
                 let fruit = self.spawn_player_food(position, crate::FoodVariety::Fruit)?;
                 self.ecology.orchard_beds[i] = OrchardBed {
                     tile,
@@ -584,94 +445,5 @@ impl HeadlessWorld {
             }
             _ => Err(ScaffoldContractError::InvalidId),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::orchard::OrchardStage;
-    fn advance(w: &mut HeadlessWorld, n: u64) {
-        for _ in 0..n {
-            w.try_advance_tick().unwrap();
-        }
-    }
-
-    #[test]
-    fn same_tick_and_save_reload_cannot_double_water_or_harvest() {
-        let tile = VoxelTileCoord::new(3, -2);
-        let mut world = HeadlessWorld::new(99);
-        assert_eq!(world.orchard_gesture(tile), Some(OrchardGesture::Sow));
-        assert_eq!(world.tend_orchard(tile).unwrap(), OrchardReceipt::Sown);
-        assert_eq!(world.tend_orchard(tile).unwrap(), OrchardReceipt::Watching);
-        advance(&mut world, 80);
-        assert_eq!(world.tend_orchard(tile).unwrap(), OrchardReceipt::Watered);
-        assert_eq!(
-            world.ecology.orchard_beds[0].stage(world.tick),
-            OrchardStage::Bloom
-        );
-        assert_eq!(world.tend_orchard(tile).unwrap(), OrchardReceipt::Watching);
-        advance(&mut world, 219);
-        let bytes = serde_json::to_vec(&world.save_state()).unwrap();
-        let mut restored =
-            HeadlessWorld::from_save_state(&serde_json::from_slice(&bytes).unwrap()).unwrap();
-        assert_eq!(
-            world.canonical_signature_digest().unwrap(),
-            restored.canonical_signature_digest().unwrap()
-        );
-        for w in [&mut world, &mut restored] {
-            assert_eq!(w.orchard_gesture(tile), Some(OrchardGesture::Watch));
-            advance(w, 1);
-            let OrchardReceipt::Picked(id) = w.tend_orchard(tile).unwrap() else {
-                panic!("expected real produce")
-            };
-            let fruit = w.entity(id).unwrap();
-            assert_eq!(fruit.kind, WorldObjectKind::Food);
-            assert!(!fruit.consumed && fruit.carried_by.is_none());
-            assert_eq!(fruit.nutrition, crate::FoodVariety::Fruit.nutrition());
-            assert_eq!(w.ecology.orchard_beds[0].last_fruit, Some(id));
-            assert_eq!(w.object_count(), 1);
-            assert_eq!(w.tend_orchard(tile).unwrap(), OrchardReceipt::Watching);
-            assert_eq!(w.object_count(), 1);
-            advance(w, 440); // A later crop also ripens without watering.
-            assert_eq!(w.orchard_gesture(tile), Some(OrchardGesture::Pick));
-        }
-        assert_eq!(
-            world.canonical_signature_digest().unwrap(),
-            restored.canonical_signature_digest().unwrap()
-        );
-    }
-    #[test]
-    fn garden_is_bounded_and_does_not_pollute_old_saves_or_unsafe_ground() {
-        let mut w = HeadlessWorld::new(72);
-        let mut clean = serde_json::to_value(w.save_state()).unwrap();
-        assert!(clean["ecology"].get("orchard_beds").is_none());
-        assert!(w.tend_orchard(VoxelTileCoord::new(i32::MAX, 0)).is_err());
-        let blocked = VoxelTileCoord::new(5, 3);
-        w.editor_spawn_object(WorldEditorSpawnSpec {
-            label: "stone".into(),
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position: Vec3f::new(5.5, 3.5, 0.),
-            nutrition: 0.,
-            hazard_pain: 0.,
-            radius: 0.5,
-            token_id: None,
-        })
-        .unwrap();
-        assert!(w.tend_orchard(blocked).is_err());
-        for x in (0..MAX_ORCHARD_BEDS as i32).rev() {
-            w.tend_orchard(VoxelTileCoord::new(x, -1)).unwrap();
-        }
-        assert!(w.tend_orchard(VoxelTileCoord::new(42, 42)).is_err());
-        let mut saved = w.save_state();
-        saved.ecology.orchard_beds[0].cycle_started = Tick::new(23);
-        assert!(HeadlessWorld::from_save_state(&saved).is_err());
-        saved.ecology.orchard_beds[0] = saved.ecology.orchard_beds[1];
-        assert!(HeadlessWorld::from_save_state(&saved).is_err());
-        clean["ecology"]["orchard_beds"] = serde_json::json!([]);
-        let legacy =
-            HeadlessWorld::from_save_state(&serde_json::from_value(clean).unwrap()).unwrap();
-        assert!(legacy.ecology.orchard_beds.is_empty());
     }
 }

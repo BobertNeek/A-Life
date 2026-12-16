@@ -1,15 +1,15 @@
 //! Read-only, evidence-backed world projections for presentation consumers.
 
 use alife_core::{
-    ActionId, ActionKind, BiochemistryState, BodyState, CreatureGenome, CreaturePhenotype,
-    LanguageTokenId, NormalizedScalar, OrganismId, PhysicalContactKind, ReferenceActionFailure,
-    SignedValence, SleepPhase, Tick, WorldEntityId,
+    ActionId, ActionKind, BiochemistryState, BodyState, CreatureGenome, CreaturePhenotype, LanguageTokenId,
+    NormalizedScalar, OrganismId, PhysicalContactKind, ReferenceActionFailure, SignedValence, SleepPhase, Tick,
+    WorldEntityId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    HabitatId, HabitatMode, HeadlessWorld, OrganismLifecycle, PlayerCareReceipt, PlayerFamiliarity,
-    WorldObject, WorldObjectKind,
+    HabitatId, HabitatMode, HeadlessWorld, OrganismLifecycle, PlayerCareReceipt, PlayerFamiliarity, WorldObject,
+    WorldObjectKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,11 +115,7 @@ pub(crate) fn life_stage(
         .find(|milestone| milestone.begins_at.raw() <= age)?
         .stage;
     let silvering = PassiveBodyUpkeepPolicy::reference_lifespan_ticks(phenotype) * 3 / 4;
-    Some(if stage == DevelopmentStage::Adult && age >= silvering {
-        DevelopmentStage::Elder
-    } else {
-        stage
-    })
+    Some(if stage == DevelopmentStage::Adult && age >= silvering { DevelopmentStage::Elder } else { stage })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,9 +126,7 @@ pub struct WorldPresentationSnapshot {
 
 impl WorldPresentationSnapshot {
     pub fn organism(&self, stable_id: WorldEntityId) -> Option<&WorldOrganismPresentationRow> {
-        self.organisms
-            .iter()
-            .find(|row| row.world_entity_id == stable_id)
+        self.organisms.iter().find(|row| row.world_entity_id == stable_id)
     }
 }
 
@@ -143,12 +137,9 @@ impl HeadlessWorld {
             .iter()
             .filter_map(|record| {
                 let object = self.entity(record.world_entity_id())?.clone();
-                if object.kind != WorldObjectKind::Agent
-                    || object.organism_id != Some(record.organism_id())
-                {
+                if object.kind != WorldObjectKind::Agent || object.organism_id != Some(record.organism_id()) {
                     return None;
                 }
-
                 let biochemistry = *record.biochemistry();
                 Some(WorldOrganismPresentationRow {
                     organism_id: record.organism_id(),
@@ -170,10 +161,7 @@ impl HeadlessWorld {
                     outcome: None,
                     last_player_care: self.last_player_care(record.organism_id()).map_or(
                         PresentationEvidence::Unknown,
-                        |receipt| PresentationEvidence::Observed {
-                            value: receipt,
-                            tick: receipt.applied_tick,
-                        },
+                        |receipt| PresentationEvidence::Observed { value: receipt, tick: receipt.applied_tick },
                     ),
                     familiarity: self.last_player_familiarity(record.organism_id()).map_or(
                         PresentationEvidence::Unknown,
@@ -186,9 +174,6 @@ impl HeadlessWorld {
             })
             .collect::<Vec<_>>();
         organisms.sort_by_key(|row| (row.world_entity_id.raw(), row.organism_id.raw()));
-        WorldPresentationSnapshot {
-            tick: self.tick(),
-            organisms,
-        }
+        WorldPresentationSnapshot { tick: self.tick(), organisms }
     }
 }

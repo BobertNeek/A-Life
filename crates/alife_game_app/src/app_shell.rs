@@ -24,9 +24,7 @@ pub enum GameAppShellError {
     InvalidGraphicalLaunch { message: &'static str },
     #[error("required neural GPU backend unavailable: {message}")]
     NeuralBackendUnavailable { message: String },
-    #[error(
-        "GPU checkpoint manifest compare-and-swap conflict: expected {expected}, found {actual}"
-    )]
+    #[error("GPU checkpoint manifest compare-and-swap conflict: expected {expected}, found {actual}")]
     GpuCheckpointManifestConflict { expected: String, actual: String },
     #[error("invalid production voxel frontend launch: {message}")]
     InvalidProductionFrontend { message: String },
@@ -68,9 +66,7 @@ impl AppShellLaunchConfig {
 pub fn validate_app_shell_config(launch: &AppShellLaunchConfig) -> Result<(), GameAppShellError> {
     if launch.brain_policy == PolicyBackend::NeuralClosedLoopCpu {
         return Err(GameAppShellError::NeuralBackendUnavailable {
-            message:
-                "CPU neural execution is available only through explicit offline training hosts"
-                    .into(),
+            message: "CPU neural execution is available only through explicit offline training hosts".into(),
         });
     }
     let config = RuntimeConfig::from_json_file(&launch.config_path)?;

@@ -8,13 +8,13 @@ use std::{
 
 use alife_core::{
     BrainCapacityClass, BrainDispatchIdentity, BrainPhenotype, BrainWorkReceipt, GpuPressureSample,
-    GpuPressureSampleInput, NeuralThrottleDecision, OrganismId, PhenotypeGrowthMigration,
-    ScaffoldContractError, BRAIN_ATP_Q16_MAX,
+    GpuPressureSampleInput, NeuralThrottleDecision, OrganismId, PhenotypeGrowthMigration, ScaffoldContractError,
+    BRAIN_ATP_Q16_MAX,
 };
 use alife_gpu_backend::{
-    GpuActivityRestoreInput, GpuActivityRuntimeSnapshot, GpuBrainCheckpointParts,
-    GpuBrainCheckpointSnapshot, GpuBrainHandle, GpuBrainRestoreRequest, GpuClosedLoopBackend,
-    GpuPortableActivityRestoreRecord, GpuRuntimeProfile, GpuV11Checkpoint,
+    GpuActivityRestoreInput, GpuActivityRuntimeSnapshot, GpuBrainCheckpointParts, GpuBrainCheckpointSnapshot,
+    GpuBrainHandle, GpuBrainRestoreRequest, GpuClosedLoopBackend, GpuPortableActivityRestoreRecord, GpuRuntimeProfile,
+    GpuV11Checkpoint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,9 +32,7 @@ struct GrowthNeuralAsset {
 }
 
 fn growth_failure(step: &'static str, error: impl std::fmt::Display) -> GameAppShellError {
-    GameAppShellError::InvalidProductionFrontend {
-        message: format!("N4096 growth {step}: {error}"),
-    }
+    GameAppShellError::InvalidProductionFrontend { message: format!("N4096 growth {step}: {error}") }
 }
 
 fn restore_growth_activity(
@@ -73,36 +71,16 @@ fn restore_growth_activity(
                 },
             )?;
             let capacity = BrainCapacityClass::n4096_research();
-            let throttle = NeuralThrottleDecision::derive(
-                &policy,
-                phenotype,
-                capacity.execution(),
-                identity,
-                pressure,
-            )?;
-            if (
-                throttle.level,
-                throttle.microsteps,
-                &throttle.enabled_route_ids,
-            ) != (
-                old_throttle.level,
-                old_throttle.microsteps,
-                &old_throttle.enabled_route_ids,
-            ) {
+            let throttle =
+                NeuralThrottleDecision::derive(&policy, phenotype, capacity.execution(), identity, pressure)?;
+            if (throttle.level, throttle.microsteps, &throttle.enabled_route_ids)
+                != (old_throttle.level, old_throttle.microsteps, &old_throttle.enabled_route_ids)
+            {
                 return Err(fail());
             }
-            let work = BrainWorkReceipt::try_new(
-                &policy,
-                &throttle,
-                old_work.counters,
-                old_work.atp_before_q16,
-            )?;
+            let work = BrainWorkReceipt::try_new(&policy, &throttle, old_work.counters, old_work.atp_before_q16)?;
             if (work.neural_cost_q24, work.atp_debit_q16, work.atp_after_q16)
-                != (
-                    old_work.neural_cost_q24,
-                    old_work.atp_debit_q16,
-                    old_work.atp_after_q16,
-                )
+                != (old_work.neural_cost_q24, old_work.atp_debit_q16, old_work.atp_after_q16)
             {
                 return Err(fail());
             }
@@ -154,15 +132,8 @@ impl GpuLiveBrainRuntime {
         organism: OrganismId,
     ) -> Result<Vec<u32>, GameAppShellError> {
         let handle = self.evidence_handle(organism)?;
-        let state = self
-            .backend
-            .snapshot_brain(handle, self.world.tick())?
-            .into_parts();
-        Ok(if state.active_activation_side == 0 {
-            state.activation_a_bits
-        } else {
-            state.activation_b_bits
-        })
+        let state = self.backend.snapshot_brain(handle, self.world.tick())?.into_parts();
+        Ok(if state.active_activation_side == 0 { state.activation_a_bits } else { state.activation_b_bits })
     }
 
     pub(crate) fn verify_qualia_growth_anchors(
@@ -172,21 +143,13 @@ impl GpuLiveBrainRuntime {
         reopen: Option<&Path>,
         activate: bool,
     ) -> Result<Value, GameAppShellError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_secs();
         self.quiesce_live_foundation_checkpoint(now.saturating_add(120))?;
         let tick = self.world.tick();
-        let resident = self
-            .residents
-            .get(&organism.raw())
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = self.residents.get(&organism.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let prior = self.evidence_handle(organism)?;
-        let migration = PhenotypeGrowthMigration::compile_n2048_to_n4096(
-            &resident.phenotype,
-            &resident.compiler_inputs,
-        )?;
+        let migration =
+            PhenotypeGrowthMigration::compile_n2048_to_n4096(&resident.phenotype, &resident.compiler_inputs)?;
         let source_topology = self.backend.checkpoint_live_topology(prior)?;
         let topology = source_topology.v11_checkpoint.transport_growth_topology(
             &migration.receipt.source_to_target_neurons,
@@ -198,15 +161,11 @@ impl GpuLiveBrainRuntime {
         let scratch = target
             .insert_research_brain(organism, migration.phenotype.clone())
             .map_err(|error| growth_failure("slot admission", error))?;
-        target
-            .restore_v11(scratch, topology.clone())
-            .map_err(|error| growth_failure("topology install", error))?;
-        let target_topology = target
-            .checkpoint_live_topology(scratch)
-            .map_err(|error| growth_failure("topology readback", error))?;
-        let template = target
-            .snapshot_brain(scratch, tick)
-            .map_err(|error| growth_failure("template readback", error))?;
+        target.restore_v11(scratch, topology.clone()).map_err(|error| growth_failure("topology install", error))?;
+        let target_topology =
+            target.checkpoint_live_topology(scratch).map_err(|error| growth_failure("topology readback", error))?;
+        let template =
+            target.snapshot_brain(scratch, tick).map_err(|error| growth_failure("template readback", error))?;
         let migrated = source
             .transport_growth_anchors(
                 &template,
@@ -289,19 +248,14 @@ impl GpuLiveBrainRuntime {
             "activity_cursor":resumed_activity.next_sequence_cursor,
             "locked_atp_q16":resumed_activity.brain_atp_q16,
         });
-        alife_storage::write(
-            evidence_dir.join("growth-anchors.json"),
-            serde_json::to_vec_pretty(&evidence)?,
-        )?;
+        alife_storage::write(evidence_dir.join("growth-anchors.json"), serde_json::to_vec_pretty(&evidence)?)?;
         if activate {
             if self.handles.len() != 1 || !self.retained_learning.is_empty() {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
             }
             let neural_receptors = ResidentNeuralReceptors::compile(&migration.phenotype)?;
-            let resident = self
-                .residents
-                .get_mut(&organism.raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let resident =
+                self.residents.get_mut(&organism.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let consumer = self.backend.authority().consumer();
             // Only neural residence changes. The fetched world, owner, host
             // state, memory, predictor, sleep cursor and archived input remain.

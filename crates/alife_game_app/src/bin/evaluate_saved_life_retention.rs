@@ -1,18 +1,11 @@
 //! Frozen-head saved-life evaluation. Publishes only its advanced copy endpoint, never the source store.
-use std::{ffi::OsString, path::PathBuf};
 
-type Error = Box<dyn std::error::Error>;
+use std::{ffi::OsString, io::Read, path::PathBuf};
+
 const USAGE: &str = "usage: evaluate_saved_life_retention CURRENT OUTPUT REQUEST.json";
 
-fn arguments(args: Vec<OsString>) -> Result<(PathBuf, PathBuf, PathBuf), Error> {
-    if args.len() != 3 || args.iter().any(|s| s.is_empty()) {
-        return Err(USAGE.into());
-    }
-    Ok(((&args[0]).into(), (&args[1]).into(), (&args[2]).into()))
-}
-
-fn main() -> Result<(), Error> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--capabilities" {
         println!(
             "{}",
@@ -31,13 +24,12 @@ fn main() -> Result<(), Error> {
         );
         return Ok(());
     }
-    let (source, output, request_path) = arguments(args)?;
+    let [source, output, req_path]: [OsString; 3] =
+        args.try_into().ok().filter(|a: &[OsString; 3]| !a.iter().any(|s| s.is_empty())).ok_or(USAGE)?;
+    let (source, output) = (PathBuf::from(source), PathBuf::from(output));
     // Bound request parsing too, before any checkpoint read or output creation.
-    use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(request_path)?
-        .take(262145)
-        .read_to_end(&mut bytes)?;
+    std::fs::File::open(req_path)?.take(262145).read_to_end(&mut bytes)?;
     if bytes.len() > 262144 {
         return Err("retention request exceeds 262144 bytes".into());
     }
@@ -46,8 +38,7 @@ fn main() -> Result<(), Error> {
         .name("saved-life-retention".into())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
-            alife_game_app::evaluate_saved_life_retention(&source, &output, request)
-                .map_err(|e| e.to_string())
+            alife_game_app::evaluate_saved_life_retention(&source, &output, request).map_err(|e| e.to_string())
         })?
         .join()
         .map_err(|_| "saved-life retention worker panicked")??;

@@ -14,17 +14,15 @@ use std::{
 };
 
 use alife_core::{
-    BrainCapacityClass, BrainWorkCounters, BrainWorkReceipt, CanonicalDigestBuilder,
-    GlobalPhenotypeBudgetReceipt, GpuPressureSample, MemoryCompactionReceipt, MemoryUpdateReceipt,
-    NeuralThrottleDecision, PhenotypeEvidenceManifest, PolicyBackend, RouteBudgetReceipt,
-    SensorProfile, SensorProfileIdentity, SleepPhase, TopologyCounts, TopologyObservationReceipt,
-    Validate,
+    BrainCapacityClass, BrainWorkCounters, BrainWorkReceipt, CanonicalDigestBuilder, GlobalPhenotypeBudgetReceipt,
+    GpuPressureSample, MemoryCompactionReceipt, MemoryUpdateReceipt, NeuralThrottleDecision, PhenotypeEvidenceManifest,
+    PolicyBackend, RouteBudgetReceipt, SensorProfile, SensorProfileIdentity, SleepPhase, TopologyCounts,
+    TopologyObservationReceipt, Validate,
 };
 #[cfg(feature = "gpu-tests")]
 use alife_core::{
-    BrainClassId, BrainScaleTier, CandidateActionFamily, DriveSnapshot, EndocrineSnapshot,
-    MemoryRecallReceipt, NeuralThrottleLevel, OrganismId, SensoryAbiVersion, Tick,
-    TopologyDegradationKind, Vec3f,
+    BrainClassId, BrainScaleTier, CandidateActionFamily, DriveSnapshot, EndocrineSnapshot, MemoryRecallReceipt,
+    NeuralThrottleLevel, OrganismId, SensoryAbiVersion, Tick, TopologyDegradationKind, Vec3f,
 };
 use alife_gpu_backend::GpuAllocationEventReceipt;
 #[cfg(feature = "gpu-tests")]
@@ -34,27 +32,21 @@ use alife_runtime::current_backend_provenance;
 use alife_world::persistence::{GpuBackendProvenanceSave, NeuralGpuBackendApi};
 #[cfg(feature = "gpu-tests")]
 use alife_world::{
-    persistence::{
-        AssetManifest, ProductionNeuralAvailability, GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
-    },
+    persistence::{AssetManifest, ProductionNeuralAvailability, GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION},
     HeadlessScenarioBuilder, HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "gpu-tests")]
 use crate::{
-    compile_gpu_birth_components, merge_gpu_checkpoint_manifest_entries, GpuCheckpointAssetStore,
-    GpuLiveBrainRuntime,
+    compile_gpu_birth_components, merge_gpu_checkpoint_manifest_entries, GpuCheckpointAssetStore, GpuLiveBrainRuntime,
 };
 
 use super::{
-    canonical::{
-        encode_header_without_artifact_digest, encode_manifest_with_digest, write_digest4,
-    },
-    capacity_slug, is_lower_hex_oid, sensor_profile_slug, GpuEvidenceError,
-    ProfiledBehaviorReceiptHeader, TopologyCapacityReceipt, GPU_EVIDENCE_BACKEND_API_SLUG,
-    GPU_EVIDENCE_BACKEND_API_VERSION, GPU_EVIDENCE_PASSING_STATUS_RAW,
-    GPU_SLICE_EVIDENCE_ARTIFACT_SCHEMA,
+    canonical::{encode_header_without_artifact_digest, encode_manifest_with_digest, write_digest4},
+    capacity_slug, is_lower_hex_oid, sensor_profile_slug, GpuEvidenceError, ProfiledBehaviorReceiptHeader,
+    TopologyCapacityReceipt, GPU_EVIDENCE_BACKEND_API_SLUG, GPU_EVIDENCE_BACKEND_API_VERSION,
+    GPU_EVIDENCE_PASSING_STATUS_RAW, GPU_SLICE_EVIDENCE_ARTIFACT_SCHEMA,
 };
 #[cfg(feature = "gpu-tests")]
 use super::{read_git_provenance, tier_for_capacity, GitProvenance, GpuSliceEvidenceHeader};
@@ -101,9 +93,7 @@ impl GpuClosedLoopSoakOptions {
     fn validate(self) -> Result<Self, GpuEvidenceError> {
         self.capacity.validate_contract()?;
         if self.completed_ticks != GPU_SLICE_D_TICKS || self.deterministic_seed == 0 {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D soak requires exactly 10,240 ticks and a nonzero seed",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D soak requires exactly 10,240 ticks and a nonzero seed"));
         }
         capacity_slug(self.capacity.id())?;
         Ok(self)
@@ -119,9 +109,7 @@ impl GpuClosedLoopSoakOptions {
     }
 
     pub fn artifact_path(self) -> Result<PathBuf, GpuEvidenceError> {
-        Ok(PathBuf::from("target")
-            .join("artifacts")
-            .join(format!("{}.json", self.artifact_slug()?)))
+        Ok(PathBuf::from("target").join("artifacts").join(format!("{}.json", self.artifact_slug()?)))
     }
 }
 
@@ -427,11 +415,10 @@ impl GpuClosedLoopSoakReceipt {
     pub fn validate_in_memory(&self) -> Result<(), GpuEvidenceError> {
         self.capacity.validate_contract()?;
         self.sensor_profile.validate_contract()?;
-        self.adapter.validate().map_err(|error| {
-            GpuEvidenceError::ContractDetail(format!("invalid Slice D adapter: {error}"))
-        })?;
-        self.phenotype_manifest
-            .validate_for_capacity(&self.capacity)?;
+        self.adapter
+            .validate()
+            .map_err(|error| GpuEvidenceError::ContractDetail(format!("invalid Slice D adapter: {error}")))?;
+        self.phenotype_manifest.validate_for_capacity(&self.capacity)?;
         let profile = self.sensor_profile.profile()?;
         let backend = NeuralGpuBackendApi::try_from_raw(self.adapter.backend_api_raw)?;
         if self.header.common.artifact_schema != GPU_SLICE_EVIDENCE_ARTIFACT_SCHEMA
@@ -441,8 +428,7 @@ impl GpuClosedLoopSoakReceipt {
             || self.header.common.profile_id_raw != self.sensor_profile.profile_id.raw()
             || self.header.common.profile_schema != self.sensor_profile.profile_schema_version
             || self.header.common.phenotype_hash != self.phenotype_manifest.phenotype_hash
-            || self.header.common.phenotype_manifest_digest
-                != self.phenotype_manifest.manifest_digest
+            || self.header.common.phenotype_manifest_digest != self.phenotype_manifest.manifest_digest
             || self.header.common.capacity_digest != self.capacity.canonical_digest()
             || !is_lower_hex_oid(&self.header.common.git_commit)
             || !is_lower_hex_oid(&self.header.common.source_tree_digest)
@@ -456,25 +442,21 @@ impl GpuClosedLoopSoakReceipt {
             || self.header.backend_api_slug != GPU_EVIDENCE_BACKEND_API_SLUG
             || self.header.adapter_backend != backend.slug()
             || self.header.adapter_name
-                != self.adapter.adapter_name().map_err(|error| {
-                    GpuEvidenceError::ContractDetail(format!("invalid adapter name: {error}"))
-                })?
+                != self
+                    .adapter
+                    .adapter_name()
+                    .map_err(|error| GpuEvidenceError::ContractDetail(format!("invalid adapter name: {error}")))?
             || self.capacity_class_slug != capacity_slug(self.capacity.id())?
             || self.policy_backend != PolicyBackend::NeuralClosedLoopGpu
             || self.completed_ticks != GPU_SLICE_D_TICKS
             || self.route_budgets.is_empty()
-            || self
-                .route_budgets
-                .iter()
-                .any(|route| !route.within_ceiling())
+            || self.route_budgets.iter().any(|route| !route.within_ceiling())
             || !self.global_budget.within(self.capacity.execution())
             || self.gpu_selections == 0
             || self.gpu_selections != self.authoritative_gpu_dispatches
             || self.terminal_capacity_errors != 0
         {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D top-level identity or authority is inconsistent",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D top-level identity or authority is inconsistent"));
         }
         validate_admission(&self.admission)?;
         validate_process_memory(&self.process_memory)?;
@@ -488,9 +470,7 @@ impl GpuClosedLoopSoakReceipt {
         if self.header.common.artifact_digest == [0; 4]
             || self.header.common.artifact_digest != self.recompute_artifact_digest()?
         {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D artifact digest is inconsistent",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D artifact digest is inconsistent"));
         }
         Ok(())
     }
@@ -530,10 +510,7 @@ impl TemporarySoakCheckpointRoot {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| GpuEvidenceError::Contract("system clock predates the Unix epoch"))?
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "alife-gpu-soak-{label}-{}-{nonce}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("alife-gpu-soak-{label}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -565,45 +542,32 @@ pub fn run_and_write_gpu_closed_loop_soak(
 ) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
     let options = options.validate()?;
     let output = output.as_ref();
-    if output.file_name().and_then(|name| name.to_str())
-        != Some(format!("{}.json", options.artifact_slug()?).as_str())
+    if output.file_name().and_then(|name| name.to_str()) != Some(format!("{}.json", options.artifact_slug()?).as_str())
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D output filename must match its profile/class slug",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D output filename must match its profile/class slug"));
     }
     let before = read_git_provenance()?;
     if !before.clean {
-        return Err(GpuEvidenceError::Git(
-            "persistent Slice D evidence requires a clean committed tree".to_string(),
-        ));
+        return Err(GpuEvidenceError::Git("persistent Slice D evidence requires a clean committed tree".to_string()));
     }
     let receipt = run_gpu_closed_loop_soak_with_provenance(options, before.clone())?;
     let after = read_git_provenance()?;
     if before != after || !after.clean {
-        return Err(GpuEvidenceError::Git(
-            "source commit or tree changed during Slice D evidence capture".to_string(),
-        ));
+        return Err(GpuEvidenceError::Git("source commit or tree changed during Slice D evidence capture".to_string()));
     }
     write_soak_receipt(output, &receipt)?;
     let loaded = load_gpu_slice_d_evidence(output)?;
     if loaded != receipt {
-        return Err(GpuEvidenceError::Contract(
-            "persisted Slice D evidence changed during round trip",
-        ));
+        return Err(GpuEvidenceError::Contract("persisted Slice D evidence changed during round trip"));
     }
     Ok(loaded)
 }
 
-pub fn load_gpu_slice_d_evidence(
-    input: impl AsRef<Path>,
-) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
+pub fn load_gpu_slice_d_evidence(input: impl AsRef<Path>) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
     let input = input.as_ref();
     let metadata = fs::metadata(input)?;
     if metadata.len() == 0 || metadata.len() > SOAK_ARTIFACT_MAX_BYTES {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D evidence artifact size is outside its bound",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D evidence artifact size is outside its bound"));
     }
     let receipt: GpuClosedLoopSoakReceipt = serde_json::from_slice(&fs::read(input)?)?;
     receipt.validate_in_memory()?;
@@ -624,8 +588,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
         options.sensor_profile,
     )?;
     phenotype.validate_against(&options.capacity)?;
-    let phenotype_manifest =
-        PhenotypeEvidenceManifest::from_learning_phenotype(&phenotype, &options.capacity)?;
+    let phenotype_manifest = PhenotypeEvidenceManifest::from_learning_phenotype(&phenotype, &options.capacity)?;
     let route_budgets = phenotype.budgets().routes.clone();
     let global_budget = phenotype.budgets().global;
     let backend = GpuClosedLoopBackend::new_required(Default::default())?;
@@ -639,22 +602,15 @@ fn run_gpu_closed_loop_soak_with_provenance(
         tier,
         options.sensor_profile,
     )?;
-    let checkpoint_root = TemporarySoakCheckpointRoot::new(&format!(
-        "{}-{}",
-        options.artifact_slug()?,
-        options.deterministic_seed
-    ))?;
+    let checkpoint_root =
+        TemporarySoakCheckpointRoot::new(&format!("{}-{}", options.artifact_slug()?, options.deterministic_seed))?;
     let store = GpuCheckpointAssetStore::new(checkpoint_root.path())?;
 
     let mut allocation_samples = Vec::with_capacity(GPU_SLICE_D_SAMPLE_COUNT);
     let mut rss_samples = Vec::with_capacity(GPU_SLICE_D_SAMPLE_COUNT);
     let mut allocation_events = Vec::with_capacity(4);
     let mut allocation_event_digests = BTreeSet::new();
-    collect_allocation_event(
-        runtime.admission_receipt(),
-        &mut allocation_events,
-        &mut allocation_event_digests,
-    );
+    collect_allocation_event(runtime.admission_receipt(), &mut allocation_events, &mut allocation_event_digests);
     let mut activity_samples = Vec::with_capacity(options.completed_ticks as usize);
     let mut memory_updates = Vec::with_capacity(options.completed_ticks as usize);
     let mut memory_compactions = Vec::with_capacity(64);
@@ -696,16 +652,9 @@ fn run_gpu_closed_loop_soak_with_provenance(
             install_topology_pressure_stimulus(runtime.evidence_world_mut(), &mut active_stimuli)?;
         }
         if completed_tick <= TOPOLOGY_BINDING_PRESSURE_TICKS {
-            move_observer_for_topology_binding_pressure(
-                runtime.evidence_world_mut(),
-                completed_tick,
-            )?;
+            move_observer_for_topology_binding_pressure(runtime.evidence_world_mut(), completed_tick)?;
         } else if (completed_tick - TOPOLOGY_BINDING_PRESSURE_TICKS - 1).is_multiple_of(32) {
-            rotate_stimuli(
-                runtime.evidence_world_mut(),
-                &mut active_stimuli,
-                completed_tick,
-            )?;
+            rotate_stimuli(runtime.evidence_world_mut(), &mut active_stimuli, completed_tick)?;
         }
         let sleep_before = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
         if sleep_before.phase == SleepPhase::Awake {
@@ -720,9 +669,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
                 if periodic_sleep_started {
                     next_periodic_sleep_tick = completed_tick
                         .checked_add(sleep_interval_ticks)
-                        .ok_or(GpuEvidenceError::Contract(
-                            "Slice D memory-pressure sleep schedule overflow",
-                        ))?;
+                        .ok_or(GpuEvidenceError::Contract("Slice D memory-pressure sleep schedule overflow"))?;
                 } else {
                     periodic_sleep_started = true;
                     next_periodic_sleep_tick = completed_tick + sleep_interval_ticks;
@@ -732,19 +679,12 @@ fn run_gpu_closed_loop_soak_with_provenance(
             }
         }
         let sleep_before = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
-        let pre_truncation = if sleep_before.phase == SleepPhase::Awake {
-            Some(pre_tick_truncation(&runtime)?)
-        } else {
-            None
-        };
+        let pre_truncation =
+            if sleep_before.phase == SleepPhase::Awake { Some(pre_tick_truncation(&runtime)?) } else { None };
         let summaries = match runtime.tick() {
             Ok(value) => value,
-            Err(crate::GameAppShellError::Core(
-                alife_core::ScaffoldContractError::TopologyCapacityExceeded,
-            )) => {
-                return Err(GpuEvidenceError::Contract(
-                    "ordinary topology saturation terminated the GPU brain tick",
-                ));
+            Err(crate::GameAppShellError::Core(alife_core::ScaffoldContractError::TopologyCapacityExceeded)) => {
+                return Err(GpuEvidenceError::Contract("ordinary topology saturation terminated the GPU brain tick"));
             }
             Err(error) => {
                 return Err(GpuEvidenceError::ContractDetail(format!(
@@ -755,9 +695,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
             }
         };
         if summaries.len() != 1 {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D soak lost its one-organism runtime binding",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D soak lost its one-organism runtime binding"));
         }
         if !runtime.last_memory_preparation_errors().is_empty() {
             return Err(GpuEvidenceError::ContractDetail(format!(
@@ -774,30 +712,23 @@ fn run_gpu_closed_loop_soak_with_provenance(
             let patch = runtime
                 .last_sealed_patches()
                 .last()
-                .ok_or(GpuEvidenceError::Contract(
-                    "waking Slice D tick did not seal a patch",
-                ))?;
+                .ok_or(GpuEvidenceError::Contract("waking Slice D tick did not seal a patch"))?;
             let neural = patch.decision().neural_evidence()?;
             gpu_selections = gpu_selections.saturating_add(1);
-            learning_commits =
-                learning_commits.saturating_add(runtime.last_learning_receipts().len() as u64);
+            learning_commits = learning_commits.saturating_add(runtime.last_learning_receipts().len() as u64);
             let snapshot = runtime.evidence_activity_snapshot(SOAK_ORGANISM)?;
             let sample = DispatchAccountingSample {
                 tick: patch.pre_action().tick.raw(),
-                pressure: snapshot.pressure.ok_or(GpuEvidenceError::Contract(
-                    "waking dispatch omitted its pressure receipt",
-                ))?,
-                throttle: snapshot.throttle.ok_or(GpuEvidenceError::Contract(
-                    "waking dispatch omitted its throttle receipt",
-                ))?,
-                work: snapshot.work.ok_or(GpuEvidenceError::Contract(
-                    "waking dispatch omitted its work receipt",
-                ))?,
+                pressure: snapshot
+                    .pressure
+                    .ok_or(GpuEvidenceError::Contract("waking dispatch omitted its pressure receipt"))?,
+                throttle: snapshot
+                    .throttle
+                    .ok_or(GpuEvidenceError::Contract("waking dispatch omitted its throttle receipt"))?,
+                work: snapshot.work.ok_or(GpuEvidenceError::Contract("waking dispatch omitted its work receipt"))?,
             };
             if !sample.bindings_match() || neural.frame_digest.0 != sample.work.frame_digest {
-                return Err(GpuEvidenceError::Contract(
-                    "Slice D activity receipt detached from neural evidence",
-                ));
+                return Err(GpuEvidenceError::Contract("Slice D activity receipt detached from neural evidence"));
             }
             activity_samples.push(sample);
             record_frame_truncations(
@@ -810,12 +741,8 @@ fn run_gpu_closed_loop_soak_with_provenance(
                 &mut truncation_events,
                 &mut seen_truncation_kinds,
             )?;
-        } else if !runtime.last_activity_work_receipts().is_empty()
-            || !runtime.last_sealed_patches().is_empty()
-        {
-            return Err(GpuEvidenceError::Contract(
-                "non-awake Slice D tick emitted neural dispatch evidence",
-            ));
+        } else if !runtime.last_activity_work_receipts().is_empty() || !runtime.last_sealed_patches().is_empty() {
+            return Err(GpuEvidenceError::Contract("non-awake Slice D tick emitted neural dispatch evidence"));
         }
         memory_updates.extend_from_slice(runtime.last_memory_update_receipts());
         memory_compactions.extend_from_slice(runtime.last_memory_compaction_receipts());
@@ -872,9 +799,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
             let backend = GpuClosedLoopBackend::new_required(Default::default())?;
             let restored_adapter = current_backend_provenance(&backend, &options.capacity)?;
             if restored_adapter.same_adapter_digest()? != adapter.same_adapter_digest()? {
-                return Err(GpuEvidenceError::Contract(
-                    "Slice D sleep restore changed GPU adapter identity",
-                ));
+                return Err(GpuEvidenceError::Contract("Slice D sleep restore changed GPU adapter identity"));
             }
             let mut restored = GpuLiveBrainRuntime::restore_soak_with_checkpoints(
                 backend,
@@ -912,9 +837,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
                     .active_weight_generation
                     .checked_sub(pending.input_generation)
                     .and_then(|value| u16::try_from(value).ok())
-                    .ok_or(GpuEvidenceError::Contract(
-                        "Slice D restore weight generation moved backwards",
-                    ))?;
+                    .ok_or(GpuEvidenceError::Contract("Slice D restore weight generation moved backwards"))?;
                 let mut receipt = SaveRestoreReceipt {
                     save_tick: pending.save_tick,
                     restore_tick: pending.save_tick,
@@ -925,41 +848,26 @@ fn run_gpu_closed_loop_soak_with_provenance(
                     pre_save_state_digest: pending.pre_digest,
                     post_restore_state_digest: pending.post_digest,
                     receipt_digest: [0; 4],
-                    passed: pending.pre_digest == pending.post_digest
-                        && observed == pending.expected_remaining_swaps,
+                    passed: pending.pre_digest == pending.post_digest && observed == pending.expected_remaining_swaps,
                 };
                 receipt.receipt_digest = save_restore_digest(&receipt)?;
                 save_restore_receipts.push(receipt);
                 pending_restore = None;
             }
         }
-        collect_allocation_event(
-            runtime.admission_receipt(),
-            &mut allocation_events,
-            &mut allocation_event_digests,
-        );
+        collect_allocation_event(runtime.admission_receipt(), &mut allocation_events, &mut allocation_event_digests);
         if is_sample_tick(completed_tick) {
-            allocation_samples.push(allocation_sample(
-                completed_tick,
-                runtime.admission_receipt(),
-            ));
-            rss_samples.push(ProcessRssSample {
-                tick: completed_tick,
-                rss_bytes: process_rss_bytes()?,
-            });
+            allocation_samples.push(allocation_sample(completed_tick, runtime.admission_receipt()));
+            rss_samples.push(ProcessRssSample { tick: completed_tick, rss_bytes: process_rss_bytes()? });
         }
     }
     if pending_restore.is_some() || save_restore_receipts.len() != 1 {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D did not complete its one non-awake save/restore transaction",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D did not complete its one non-awake save/restore transaction"));
     }
 
     let memory_asset = runtime
         .evidence_memory_sidecar(SOAK_ORGANISM)
-        .ok_or(GpuEvidenceError::Contract(
-            "Slice D memory sidecar is missing",
-        ))?
+        .ok_or(GpuEvidenceError::Contract("Slice D memory sidecar is missing"))?
         .export_active_bank()?;
     if memory_context_truncations == 0 {
         let max_family_population = memory_asset
@@ -992,33 +900,19 @@ fn run_gpu_closed_loop_soak_with_provenance(
             max_family_population,
         )));
     }
-    let topology_sidecar =
-        runtime
-            .evidence_topology_sidecar(SOAK_ORGANISM)
-            .ok_or(GpuEvidenceError::Contract(
-                "Slice D topology sidecar is missing",
-            ))?;
+    let topology_sidecar = runtime
+        .evidence_topology_sidecar(SOAK_ORGANISM)
+        .ok_or(GpuEvidenceError::Contract("Slice D topology sidecar is missing"))?;
     let topology_capacity = topology_capacity(topology_sidecar.config())?;
     let max_observed_bindings = max_topology_bindings(topology_sidecar);
-    let topology_degradations = topology_observations
-        .iter()
-        .map(|receipt| receipt.degradations.len() as u64)
-        .sum();
+    let topology_degradations = topology_observations.iter().map(|receipt| receipt.degradations.len() as u64).sum();
     let topology_counts = topology_sidecar.counts();
     let migration_receipts = migration_receipts(options)?;
     let replay = run_same_adapter_replay(&mut runtime, &store, options, tier, &adapter)?;
 
-    let admission = build_admission_receipt(
-        runtime.admission_receipt(),
-        allocation_events,
-        allocation_samples,
-    )?;
+    let admission = build_admission_receipt(runtime.admission_receipt(), allocation_events, allocation_samples)?;
     let process_memory = build_process_memory_receipt(rss_samples)?;
-    let activity = build_activity_receipt(
-        runtime.activity_policy_digest(),
-        learning_commits,
-        activity_samples,
-    )?;
+    let activity = build_activity_receipt(runtime.activity_policy_digest(), learning_commits, activity_samples)?;
     let mut memory = MemorySoakReceipt {
         schema_version: SOAK_SCHEMA_VERSION,
         capacity: memory_asset.capacity,
@@ -1169,9 +1063,7 @@ struct MemoryShortlistDiagnostic {
 }
 
 #[cfg(feature = "gpu-tests")]
-fn pre_tick_truncation(
-    runtime: &GpuLiveBrainRuntime,
-) -> Result<PreTickTruncation, GpuEvidenceError> {
+fn pre_tick_truncation(runtime: &GpuLiveBrainRuntime) -> Result<PreTickTruncation, GpuEvidenceError> {
     let objects = runtime.evidence_world().object_snapshots();
     let observer = objects
         .iter()
@@ -1184,19 +1076,13 @@ fn pre_tick_truncation(
         .map(|object| object.id.raw())
         .collect::<Vec<_>>();
     visible.sort_unstable();
-    let visible_requested = u32::try_from(visible.len())
-        .map_err(|_| GpuEvidenceError::Contract("visible-object count exceeds u32"))?;
+    let visible_requested =
+        u32::try_from(visible.len()).map_err(|_| GpuEvidenceError::Contract("visible-object count exceeds u32"))?;
     let candidate_requested = visible_requested
         .checked_mul(5)
         .and_then(|value| value.checked_add(1))
-        .ok_or(GpuEvidenceError::Contract(
-            "candidate request count overflow",
-        ))?;
-    Ok(PreTickTruncation {
-        visible_requested,
-        candidate_requested,
-        input_digest: digest_json(&visible)?,
-    })
+        .ok_or(GpuEvidenceError::Contract("candidate request count overflow"))?;
+    Ok(PreTickTruncation { visible_requested, candidate_requested, input_digest: digest_json(&visible)? })
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -1214,10 +1100,8 @@ fn record_frame_truncations(
     let retained_objects = match frame.sensor_profile() {
         SensorProfile::GroundedObjectSlotsV1
         | SensorProfile::GroundedTerrainVisionV1
-        | SensorProfile::GroundedTerrainObjectPortsV2 => {
-            u32::try_from(frame.grounded_object_slots().len())
-                .map_err(|_| GpuEvidenceError::Contract("object-slot count exceeds u32"))?
-        }
+        | SensorProfile::GroundedTerrainObjectPortsV2 => u32::try_from(frame.grounded_object_slots().len())
+            .map_err(|_| GpuEvidenceError::Contract("object-slot count exceeds u32"))?,
         SensorProfile::PrivilegedAffordanceV1 => pre.visible_requested.min(16),
     };
     if pre.candidate_requested > retained_candidates {
@@ -1266,14 +1150,10 @@ fn record_memory_truncation(
 ) -> Result<(), GpuEvidenceError> {
     for recall in recalls {
         for row in &recall.candidates {
-            diagnostic.max_target_eligible =
-                diagnostic.max_target_eligible.max(row.target_eligible);
-            diagnostic.max_target_searched =
-                diagnostic.max_target_searched.max(row.target_searched);
-            diagnostic.max_family_eligible =
-                diagnostic.max_family_eligible.max(row.family_eligible);
-            diagnostic.max_family_searched =
-                diagnostic.max_family_searched.max(row.family_searched);
+            diagnostic.max_target_eligible = diagnostic.max_target_eligible.max(row.target_eligible);
+            diagnostic.max_target_searched = diagnostic.max_target_searched.max(row.target_searched);
+            diagnostic.max_family_eligible = diagnostic.max_family_eligible.max(row.family_eligible);
+            diagnostic.max_family_searched = diagnostic.max_family_searched.max(row.family_searched);
         }
         let requested = recall
             .candidates
@@ -1339,9 +1219,10 @@ fn rotate_stimuli(
         let token_id = if kind == WorldObjectKind::Token {
             let max_token_id = u64::from(alife_core::LanguageCodebookV1::CODE_COUNT - 1);
             let raw = 1 + (tick % max_token_id + u64::from(index)) % max_token_id;
-            Some(u32::try_from(raw).map_err(|_| {
-                GpuEvidenceError::Contract("Slice D token ID exceeds the language ABI")
-            })?)
+            Some(
+                u32::try_from(raw)
+                    .map_err(|_| GpuEvidenceError::Contract("Slice D token ID exceeds the language ABI"))?,
+            )
         } else {
             None
         };
@@ -1350,16 +1231,8 @@ fn rotate_stimuli(
             kind,
             organism_id: None,
             position,
-            nutrition: if kind == WorldObjectKind::Food {
-                0.4
-            } else {
-                0.0
-            },
-            hazard_pain: if kind == WorldObjectKind::Hazard {
-                0.5
-            } else {
-                0.0
-            },
+            nutrition: if kind == WorldObjectKind::Food { 0.4 } else { 0.0 },
+            hazard_pain: if kind == WorldObjectKind::Hazard { 0.5 } else { 0.0 },
             radius: 0.2,
             token_id,
         })?);
@@ -1402,30 +1275,20 @@ fn soak_sleep_interval_ticks(capacity: BrainCapacityClass) -> Result<u64, GpuEvi
         BrainCapacityClass::N512_ID => Ok(32),
         BrainCapacityClass::N1024_ID => Ok(24),
         BrainCapacityClass::N2048_ID => Ok(16),
-        _ => Err(GpuEvidenceError::Contract(
-            "Slice D sleep cadence requires a promoted capacity class",
-        )),
+        _ => Err(GpuEvidenceError::Contract("Slice D sleep cadence requires a promoted capacity class")),
     }
 }
 
 #[cfg(feature = "gpu-tests")]
-fn move_observer_for_topology_binding_pressure(
-    world: &mut HeadlessWorld,
-    tick: u64,
-) -> Result<(), GpuEvidenceError> {
+fn move_observer_for_topology_binding_pressure(world: &mut HeadlessWorld, tick: u64) -> Result<(), GpuEvidenceError> {
     let observer = world
         .object_snapshots()
         .into_iter()
         .find(|object| object.organism_id == Some(SOAK_ORGANISM))
-        .ok_or(GpuEvidenceError::Contract(
-            "Slice D topology-pressure observer is missing",
-        ))?;
+        .ok_or(GpuEvidenceError::Contract("Slice D topology-pressure observer is missing"))?;
     let angle = tick as f32 * 2.399_963_1;
     let radius = 0.2 + (tick % 17) as f32 * 0.01;
-    world.editor_move_object(
-        observer.id,
-        Vec3f::new(angle.cos() * radius, 0.0, angle.sin() * radius),
-    )?;
+    world.editor_move_object(observer.id, Vec3f::new(angle.cos() * radius, 0.0, angle.sin() * radius))?;
     Ok(())
 }
 
@@ -1436,10 +1299,7 @@ fn force_sleep_pressure(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GpuEvid
     drives.fatigue = 1.0;
     let mut hormones = EndocrineSnapshot::baseline();
     hormones.sleep_pressure = 1.0;
-    runtime.evidence_set_homeostasis(
-        SOAK_ORGANISM,
-        alife_core::HomeostaticSnapshot::new(tick, drives, hormones)?,
-    )?;
+    runtime.evidence_set_homeostasis(SOAK_ORGANISM, alife_core::HomeostaticSnapshot::new(tick, drives, hormones)?)?;
     Ok(())
 }
 
@@ -1473,24 +1333,18 @@ fn set_memory_pressure_homeostasis(
     hormones.learning_modulator = value(15);
     hormones.developmental_hormone = value(16);
     hormones.extension = [value(17), value(18)];
-    runtime.evidence_set_homeostasis(
-        SOAK_ORGANISM,
-        alife_core::HomeostaticSnapshot::new(tick, drives, hormones)?,
-    )?;
+    runtime.evidence_set_homeostasis(SOAK_ORGANISM, alife_core::HomeostaticSnapshot::new(tick, drives, hormones)?)?;
     Ok(())
 }
 
 #[cfg(feature = "gpu-tests")]
 fn memory_pressure_lane_mask(curriculum_tick: u64) -> [bool; 19] {
-    let mut lane_order = [
-        0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-    ];
+    let mut lane_order = [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
     let mut state = curriculum_tick ^ 0x6a09_e667_f3bc_c909;
     for selected in 0..9 {
         state = splitmix64(state);
         let remaining = lane_order.len() - selected;
-        let swap_offset = usize::try_from(state % remaining as u64)
-            .expect("memory-pressure lane index is bounded");
+        let swap_offset = usize::try_from(state % remaining as u64).expect("memory-pressure lane index is bounded");
         lane_order.swap(selected, selected + swap_offset);
     }
     let mut mask = [false; 19];
@@ -1510,8 +1364,7 @@ fn splitmix64(mut value: u64) -> u64 {
 
 #[cfg(feature = "gpu-tests")]
 fn soak_world(seed: u64) -> Result<HeadlessWorld, GpuEvidenceError> {
-    let mut builder =
-        HeadlessScenarioBuilder::new(seed).agent("slice-d-agent", SOAK_ORGANISM, Vec3f::ZERO);
+    let mut builder = HeadlessScenarioBuilder::new(seed).agent("slice-d-agent", SOAK_ORGANISM, Vec3f::ZERO);
     for index in 0..24_u32 {
         let angle = index as f32 * std::f32::consts::TAU / 24.0;
         let position = Vec3f::new(angle.cos() * 1.5, 0.0, angle.sin() * 1.5);
@@ -1538,44 +1391,22 @@ fn run_same_adapter_replay(
             break;
         }
         runtime.tick().map_err(|error| {
-            GpuEvidenceError::ContractDetail(format!(
-                "Slice D replay-boundary sleep progression failed: {error}"
-            ))
+            GpuEvidenceError::ContractDetail(format!("Slice D replay-boundary sleep progression failed: {error}"))
         })?;
     }
     if runtime.evidence_sleep_state(SOAK_ORGANISM)?.phase != SleepPhase::Awake {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D replay checkpoint did not reach an awake boundary",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D replay checkpoint did not reach an awake boundary"));
     }
     let write = runtime.checkpoint_brain(SOAK_ORGANISM, store)?;
     let checkpoint_digest = digest_json(&write.save_state)?;
     let mut manifest = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut manifest, write.manifest_entries)?;
     let world = runtime.world_snapshot();
-    let source = replay_branch(
-        world.clone(),
-        store,
-        &manifest,
-        &write.save_state,
-        options,
-        tier,
-        None,
-    )?;
+    let source = replay_branch(world.clone(), store, &manifest, &write.save_state, options, tier, None)?;
     let pressures = source.iter().map(|row| row.pressure).collect::<Vec<_>>();
-    let replay = replay_branch(
-        world,
-        store,
-        &manifest,
-        &write.save_state,
-        options,
-        tier,
-        Some(pressures.clone()),
-    )?;
+    let replay = replay_branch(world, store, &manifest, &write.save_state, options, tier, Some(pressures.clone()))?;
     if source.len() != replay.len() || source.is_empty() {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D replay produced a different dispatch count",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D replay produced a different dispatch count"));
     }
     let tolerance = f32::from_bits(GPU_SLICE_D_REPLAY_TOLERANCE_BITS);
     let mut comparisons = Vec::with_capacity(source.len());
@@ -1587,8 +1418,8 @@ fn run_same_adapter_replay(
         let replay_logit = f32::from_bits(replay.logit_bits);
         let delta = (source_logit - replay_logit).abs();
         max_delta = max_delta.max(delta);
-        selection_mismatches = selection_mismatches
-            .saturating_add(u32::from(source.candidate_index != replay.candidate_index));
+        selection_mismatches =
+            selection_mismatches.saturating_add(u32::from(source.candidate_index != replay.candidate_index));
         tolerance_violations = tolerance_violations.saturating_add(u32::from(delta > tolerance));
         comparisons.push(ReplayComparisonSample {
             sequence_cursor: source.work.sequence_cursor,
@@ -1599,14 +1430,8 @@ fn run_same_adapter_replay(
             passed: source.candidate_index == replay.candidate_index && delta <= tolerance,
         });
     }
-    let source_selections = source
-        .iter()
-        .map(|row| (row.candidate_index, row.logit_bits))
-        .collect::<Vec<_>>();
-    let replay_selections = replay
-        .iter()
-        .map(|row| (row.candidate_index, row.logit_bits))
-        .collect::<Vec<_>>();
+    let source_selections = source.iter().map(|row| (row.candidate_index, row.logit_bits)).collect::<Vec<_>>();
+    let replay_selections = replay.iter().map(|row| (row.candidate_index, row.logit_bits)).collect::<Vec<_>>();
     let source_work = source.iter().map(|row| &row.work).collect::<Vec<_>>();
     let replay_work = replay.iter().map(|row| &row.work).collect::<Vec<_>>();
     let mut receipt = SameAdapterReplayReceipt {
@@ -1630,9 +1455,7 @@ fn run_same_adapter_replay(
         logit_tolerance_violations: tolerance_violations,
         raw_comparisons: comparisons,
         comparisons_digest: [0; 4],
-        passed: selection_mismatches == 0
-            && tolerance_violations == 0
-            && source_work == replay_work,
+        passed: selection_mismatches == 0 && tolerance_violations == 0 && source_work == replay_work,
     };
     receipt.comparisons_digest = digest_json(&receipt.raw_comparisons)?;
     Ok(receipt)
@@ -1672,9 +1495,7 @@ fn replay_branch(
             ))
         })?;
         if summaries.len() != 1 {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D replay lost its one-organism binding",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D replay lost its one-organism binding"));
         }
         if !summaries[0].patch_sealed {
             continue;
@@ -1682,37 +1503,27 @@ fn replay_branch(
         let patch = runtime
             .last_sealed_patches()
             .last()
-            .ok_or(GpuEvidenceError::Contract(
-                "replay waking tick omitted patch",
-            ))?;
+            .ok_or(GpuEvidenceError::Contract("replay waking tick omitted patch"))?;
         let neural = patch.decision().neural_evidence()?;
         let activity = runtime.evidence_activity_snapshot(SOAK_ORGANISM)?;
         trace.push(ReplayTrace {
             candidate_index: neural.candidate_index,
             logit_bits: neural.logit.to_bits(),
-            pressure: activity
-                .pressure
-                .ok_or(GpuEvidenceError::Contract("replay pressure is missing"))?,
-            work: activity
-                .work
-                .ok_or(GpuEvidenceError::Contract("replay work is missing"))?,
+            pressure: activity.pressure.ok_or(GpuEvidenceError::Contract("replay pressure is missing"))?,
+            work: activity.work.ok_or(GpuEvidenceError::Contract("replay work is missing"))?,
         });
         if trace.len() == REPLAY_DISPATCH_LIMIT {
             break;
         }
     }
     if runtime.recorded_pressure_replay_remaining() != 0 {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D replay did not consume its exact pressure sequence",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D replay did not consume its exact pressure sequence"));
     }
     Ok(trace)
 }
 
 #[cfg(feature = "gpu-tests")]
-fn migration_receipts(
-    options: GpuClosedLoopSoakOptions,
-) -> Result<Vec<SaveMigrationReceipt>, GpuEvidenceError> {
+fn migration_receipts(options: GpuClosedLoopSoakOptions) -> Result<Vec<SaveMigrationReceipt>, GpuEvidenceError> {
     let mut backend = GpuClosedLoopBackend::new_required(Default::default())?;
     let mut receipts = Vec::with_capacity(8);
     for class_raw in 1..=3_u16 {
@@ -1748,9 +1559,7 @@ fn migration_receipts(
             ProductionNeuralAvailability::for_saved_class(BrainClassId(class_raw), [1; 4], [1; 4])?,
             ProductionNeuralAvailability::InspectionOnly { .. }
         ) {
-            return Err(GpuEvidenceError::Contract(
-                "legacy large tier did not remain inspection-only",
-            ));
+            return Err(GpuEvidenceError::Contract("legacy large tier did not remain inspection-only"));
         }
         let mut receipt = SaveMigrationReceipt {
             source_schema: 1,
@@ -1775,26 +1584,10 @@ fn build_admission_receipt(
     raw_events: Vec<GpuAllocationEventReceipt>,
     raw_samples: Vec<GpuAllocationSample>,
 ) -> Result<AdmissionSoakReceipt, GpuEvidenceError> {
-    let logical_min = raw_samples
-        .iter()
-        .map(|sample| sample.logical_committed_bytes)
-        .min()
-        .unwrap_or(0);
-    let logical_max = raw_samples
-        .iter()
-        .map(|sample| sample.logical_committed_bytes)
-        .max()
-        .unwrap_or(0);
-    let physical_min = raw_samples
-        .iter()
-        .map(|sample| sample.physical_allocated_bytes)
-        .min()
-        .unwrap_or(0);
-    let physical_max = raw_samples
-        .iter()
-        .map(|sample| sample.physical_allocated_bytes)
-        .max()
-        .unwrap_or(0);
+    let logical_min = raw_samples.iter().map(|sample| sample.logical_committed_bytes).min().unwrap_or(0);
+    let logical_max = raw_samples.iter().map(|sample| sample.logical_committed_bytes).max().unwrap_or(0);
+    let physical_min = raw_samples.iter().map(|sample| sample.physical_allocated_bytes).min().unwrap_or(0);
+    let physical_max = raw_samples.iter().map(|sample| sample.physical_allocated_bytes).max().unwrap_or(0);
     Ok(AdmissionSoakReceipt {
         schema_version: SOAK_SCHEMA_VERSION,
         logical_budget_bytes: final_admission.runtime.logical_neural_heap_budget_bytes,
@@ -1823,16 +1616,8 @@ fn build_admission_receipt(
 fn build_process_memory_receipt(
     raw_samples: Vec<ProcessRssSample>,
 ) -> Result<ProcessMemorySoakReceipt, GpuEvidenceError> {
-    let low = raw_samples
-        .iter()
-        .map(|sample| sample.rss_bytes)
-        .min()
-        .unwrap_or(0);
-    let high = raw_samples
-        .iter()
-        .map(|sample| sample.rss_bytes)
-        .max()
-        .unwrap_or(0);
+    let low = raw_samples.iter().map(|sample| sample.rss_bytes).min().unwrap_or(0);
+    let high = raw_samples.iter().map(|sample| sample.rss_bytes).max().unwrap_or(0);
     let warmup = raw_samples.first().map_or(0, |sample| sample.rss_bytes);
     let growth_envelope = SOAK_RSS_MIN_GROWTH_ENVELOPE.max(warmup / 20);
     let first = mean_rss(&raw_samples[..39])?;
@@ -1863,24 +1648,13 @@ fn build_activity_receipt(
     let mut reduced = 0_u64;
     let mut essential = 0_u64;
     for sample in &samples {
-        total.microsteps = total
-            .microsteps
-            .saturating_add(sample.work.counters.microsteps);
-        total.neuron_updates = total
-            .neuron_updates
-            .saturating_add(sample.work.counters.neuron_updates);
-        total.tile_visits = total
-            .tile_visits
-            .saturating_add(sample.work.counters.tile_visits);
-        total.synapse_ops = total
-            .synapse_ops
-            .saturating_add(sample.work.counters.synapse_ops);
-        total.decoder_candidate_ops = total
-            .decoder_candidate_ops
-            .saturating_add(sample.work.counters.decoder_candidate_ops);
-        total.memory_context_ops = total
-            .memory_context_ops
-            .saturating_add(sample.work.counters.memory_context_ops);
+        total.microsteps = total.microsteps.saturating_add(sample.work.counters.microsteps);
+        total.neuron_updates = total.neuron_updates.saturating_add(sample.work.counters.neuron_updates);
+        total.tile_visits = total.tile_visits.saturating_add(sample.work.counters.tile_visits);
+        total.synapse_ops = total.synapse_ops.saturating_add(sample.work.counters.synapse_ops);
+        total.decoder_candidate_ops =
+            total.decoder_candidate_ops.saturating_add(sample.work.counters.decoder_candidate_ops);
+        total.memory_context_ops = total.memory_context_ops.saturating_add(sample.work.counters.memory_context_ops);
         total_cost = total_cost.saturating_add(sample.work.neural_cost_q24);
         total_debit = total_debit.saturating_add(u64::from(sample.work.atp_debit_q16));
         match sample.throttle.level {
@@ -1891,9 +1665,7 @@ fn build_activity_receipt(
     }
     Ok(ActivitySoakReceipt {
         schema_version: SOAK_SCHEMA_VERSION,
-        activity_policy_version: samples
-            .first()
-            .map_or(1, |sample| sample.throttle.policy_version),
+        activity_policy_version: samples.first().map_or(1, |sample| sample.throttle.policy_version),
         activity_policy_digest: policy_digest,
         total_work: total,
         total_neural_cost_q24: total_cost,
@@ -1936,9 +1708,7 @@ fn collect_allocation_event(
 }
 
 #[cfg(feature = "gpu-tests")]
-fn topology_capacity(
-    config: &alife_core::TopologicalMapConfig,
-) -> Result<TopologyCapacityReceipt, GpuEvidenceError> {
+fn topology_capacity(config: &alife_core::TopologicalMapConfig) -> Result<TopologyCapacityReceipt, GpuEvidenceError> {
     Ok(TopologyCapacityReceipt {
         max_concepts: u32::try_from(config.max_concepts)
             .map_err(|_| GpuEvidenceError::Contract("topology concept cap exceeds u32"))?,
@@ -1990,9 +1760,7 @@ fn validate_admission(value: &AdmissionSoakReceipt) -> Result<(), GpuEvidenceErr
         || value.post_warmup_logical_min_bytes != value.post_warmup_logical_max_bytes
         || value.post_warmup_physical_min_bytes != value.post_warmup_physical_max_bytes
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D admission bound is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D admission bound is inconsistent"));
     }
     Ok(())
 }
@@ -2033,25 +1801,17 @@ fn validate_activity(value: &ActivitySoakReceipt, dispatches: u64) -> Result<(),
         || value.activity_policy_digest == [0; 4]
         || value.raw_dispatch_samples.len() as u64 != dispatches
         || value.raw_dispatch_samples.is_empty()
-        || value
-            .raw_dispatch_samples
-            .iter()
-            .any(|sample| !sample.bindings_match())
+        || value.raw_dispatch_samples.iter().any(|sample| !sample.bindings_match())
         || value.sequence_digest != digest_json(&value.raw_dispatch_samples)?
-        || value.full_dispatches + value.reduced_dispatches + value.essential_only_dispatches
-            != dispatches
+        || value.full_dispatches + value.reduced_dispatches + value.essential_only_dispatches != dispatches
         || value.learning_commits == 0
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D activity accounting is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D activity accounting is inconsistent"));
     }
     let mut previous = None;
     for sample in &value.raw_dispatch_samples {
         if previous.is_some_and(|cursor| sample.work.sequence_cursor <= cursor) {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D activity sequence is not strictly increasing",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D activity sequence is not strictly increasing"));
         }
         previous = Some(sample.work.sequence_cursor);
     }
@@ -2075,18 +1835,14 @@ fn validate_memory(value: &MemorySoakReceipt) -> Result<(), GpuEvidenceError> {
                 value.compactions,
             ))?
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D memory saturation is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D memory saturation is inconsistent"));
     }
     Ok(())
 }
 
 fn validate_topology(value: &TopologySoakReceipt) -> Result<(), GpuEvidenceError> {
     if value.schema_version != SOAK_SCHEMA_VERSION
-        || !value
-            .capacity
-            .contains(value.final_counts, value.max_observed_bindings_per_kind)
+        || !value.capacity.contains(value.final_counts, value.max_observed_bindings_per_kind)
         || value.degradations == 0
         || value.raw_observations.is_empty()
         || value.receipts_digest
@@ -2098,17 +1854,12 @@ fn validate_topology(value: &TopologySoakReceipt) -> Result<(), GpuEvidenceError
                 value.degradations,
             ))?
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D topology saturation is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D topology saturation is inconsistent"));
     }
     Ok(())
 }
 
-fn validate_truncation(
-    value: &TruncationSoakReceipt,
-    capacity: &BrainCapacityClass,
-) -> Result<(), GpuEvidenceError> {
+fn validate_truncation(value: &TruncationSoakReceipt, capacity: &BrainCapacityClass) -> Result<(), GpuEvidenceError> {
     if value.schema_version != SOAK_SCHEMA_VERSION
         || value.max_candidates > capacity.execution().max_candidates()
         || value.max_object_slots > capacity.execution().max_object_slots()
@@ -2146,9 +1897,7 @@ fn validate_truncation(
             || event.output_digest == [0; 4]
             || !kinds.insert(event.kind_raw)
         {
-            return Err(GpuEvidenceError::Contract(
-                "Slice D truncation event is malformed",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice D truncation event is malformed"));
         }
     }
     Ok(())
@@ -2192,9 +1941,7 @@ fn validate_save_restore(value: &SaveRestoreSoakReceipt) -> Result<(), GpuEviden
                 value.restore_count,
             ))?
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D save/restore or migration evidence is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D save/restore or migration evidence is inconsistent"));
     }
     Ok(())
 }
@@ -2207,9 +1954,7 @@ fn validate_policy_switch(value: &PolicySwitchSoakReceipt) -> Result<(), GpuEvid
         || !value.raw_events.is_empty()
         || value.events_digest != digest_json(&value.raw_events)?
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D policy-switch evidence is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D policy-switch evidence is inconsistent"));
     }
     Ok(())
 }
@@ -2233,41 +1978,32 @@ fn validate_replay(
         || value.raw_comparisons.len() as u64 != value.compared_dispatches
         || value.selection_mismatches != 0
         || value.logit_tolerance_f32_bits != GPU_SLICE_D_REPLAY_TOLERANCE_BITS
-        || f32::from_bits(value.max_abs_logit_delta_f32_bits)
-            > f32::from_bits(value.logit_tolerance_f32_bits)
+        || f32::from_bits(value.max_abs_logit_delta_f32_bits) > f32::from_bits(value.logit_tolerance_f32_bits)
         || value.logit_tolerance_violations != 0
         || value.raw_comparisons.iter().any(|sample| !sample.passed)
         || value.comparisons_digest != digest_json(&value.raw_comparisons)?
         || !value.passed
     {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D same-adapter replay is inconsistent",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D same-adapter replay is inconsistent"));
     }
     Ok(())
 }
 
 fn validate_sample_ticks(ticks: impl Iterator<Item = u64>) -> Result<(), GpuEvidenceError> {
-    let expected = (GPU_SLICE_D_WARMUP_TICKS..=GPU_SLICE_D_TICKS)
-        .step_by(GPU_SLICE_D_SAMPLE_INTERVAL as usize);
+    let expected = (GPU_SLICE_D_WARMUP_TICKS..=GPU_SLICE_D_TICKS).step_by(GPU_SLICE_D_SAMPLE_INTERVAL as usize);
     if !ticks.eq(expected) {
-        return Err(GpuEvidenceError::Contract(
-            "Slice D allocation/RSS sample ticks are not exact",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice D allocation/RSS sample ticks are not exact"));
     }
     Ok(())
 }
 
 #[cfg(feature = "gpu-tests")]
 fn is_sample_tick(tick: u64) -> bool {
-    tick >= GPU_SLICE_D_WARMUP_TICKS
-        && (tick - GPU_SLICE_D_WARMUP_TICKS).is_multiple_of(GPU_SLICE_D_SAMPLE_INTERVAL)
+    tick >= GPU_SLICE_D_WARMUP_TICKS && (tick - GPU_SLICE_D_WARMUP_TICKS).is_multiple_of(GPU_SLICE_D_SAMPLE_INTERVAL)
 }
 
 fn mean_rss(samples: &[ProcessRssSample]) -> Result<u64, GpuEvidenceError> {
-    let sum = samples.iter().try_fold(0_u128, |sum, sample| {
-        sum.checked_add(u128::from(sample.rss_bytes))
-    });
+    let sum = samples.iter().try_fold(0_u128, |sum, sample| sum.checked_add(u128::from(sample.rss_bytes)));
     let mean = sum
         .and_then(|sum| sum.checked_div(samples.len() as u128))
         .and_then(|value| u64::try_from(value).ok())
@@ -2326,32 +2062,20 @@ fn distance(left: Vec3f, right: Vec3f) -> f32 {
 }
 
 #[cfg(feature = "gpu-tests")]
-fn write_soak_receipt(
-    path: &Path,
-    receipt: &GpuClosedLoopSoakReceipt,
-) -> Result<(), GpuEvidenceError> {
-    let parent = path.parent().ok_or(GpuEvidenceError::Contract(
-        "Slice D output has no parent directory",
-    ))?;
+fn write_soak_receipt(path: &Path, receipt: &GpuClosedLoopSoakReceipt) -> Result<(), GpuEvidenceError> {
+    let parent = path.parent().ok_or(GpuEvidenceError::Contract("Slice D output has no parent directory"))?;
     fs::create_dir_all(parent)?;
-    let filename =
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(GpuEvidenceError::Contract(
-                "Slice D output filename is not UTF-8",
-            ))?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(GpuEvidenceError::Contract("Slice D output filename is not UTF-8"))?;
     let temporary = parent.join(format!(".{filename}.{}.tmp", std::process::id()));
     let mut bytes = serde_json::to_vec_pretty(receipt)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > SOAK_ARTIFACT_MAX_BYTES {
-        return Err(GpuEvidenceError::Contract(
-            "serialized Slice D evidence exceeds 128 MiB",
-        ));
+        return Err(GpuEvidenceError::Contract("serialized Slice D evidence exceeds 128 MiB"));
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
     let result = (|| -> Result<(), GpuEvidenceError> {
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -2387,20 +2111,14 @@ fn process_rss_bytes() -> Result<u64, GpuEvidenceError> {
     };
     // SAFETY: GetCurrentProcess returns a process pseudo-handle valid in this
     // process, and the writable counters pointer/size match the Windows ABI.
-    let succeeded =
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let succeeded = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if succeeded == 0 {
-        return Err(GpuEvidenceError::Contract(
-            "Windows process RSS query failed",
-        ));
+        return Err(GpuEvidenceError::Contract("Windows process RSS query failed"));
     }
-    u64::try_from(counters.WorkingSetSize)
-        .map_err(|_| GpuEvidenceError::Contract("process RSS exceeds u64"))
+    u64::try_from(counters.WorkingSetSize).map_err(|_| GpuEvidenceError::Contract("process RSS exceeds u64"))
 }
 
 #[cfg(all(feature = "gpu-tests", not(windows)))]
 fn process_rss_bytes() -> Result<u64, GpuEvidenceError> {
-    Err(GpuEvidenceError::Contract(
-        "Slice D process RSS evidence currently requires Windows",
-    ))
+    Err(GpuEvidenceError::Contract("Slice D process RSS evidence currently requires Windows"))
 }

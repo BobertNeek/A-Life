@@ -3,21 +3,19 @@
 use std::mem::size_of;
 
 use alife_core::{
-    compute_gpu_sleep_output_weight_digest, ActionId, BoundedReplayBatch, BrainCapacityClass,
-    BrainPhenotype, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder,
-    ConsolidationIntent, ConsolidationStagedOutput, GpuConsolidationRequest, LearningSequenceGuard,
-    OrganismId, OutcomeCreditReplayKey, PerceptionFrameDigest, PhenotypeHash,
-    ScaffoldContractError, SchemaVersions, Tick, Validate,
+    compute_gpu_sleep_output_weight_digest, ActionId, BoundedReplayBatch, BrainCapacityClass, BrainPhenotype,
+    CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, ConsolidationIntent,
+    ConsolidationStagedOutput, GpuConsolidationRequest, LearningSequenceGuard, OrganismId, OutcomeCreditReplayKey,
+    PerceptionFrameDigest, PhenotypeHash, ScaffoldContractError, SchemaVersions, Tick, Validate,
 };
 use bytemuck::Zeroable;
 
 use crate::{
-    build_sleep_upload, eligibility_reset_digest, map_gpu_contract_error,
-    pack_candidate_index_and_family, replay_reset_digest, reset_word_count, sleep_commit_key,
-    GpuBrainHandle, GpuClosedLoopBackend, GpuExactPopulationCaptureRowV1,
-    GpuLiveTopologyCheckpointV1, GpuPendingEligibilityRecord, GpuReplayEventRecord,
-    GpuReplaySynapseSpanRecord, GpuSleepCompletionRecord, GpuSleepJobState, GpuSleepStagingReceipt,
-    GpuSlotLearningStateRecord, GpuV11Checkpoint, PendingEligibilityIdentity,
+    build_sleep_upload, eligibility_reset_digest, map_gpu_contract_error, pack_candidate_index_and_family,
+    replay_reset_digest, reset_word_count, sleep_commit_key, GpuBrainHandle, GpuBrainSlot, GpuClosedLoopBackend,
+    GpuExactPopulationCaptureRowV1, GpuFixedSlotRanges, GpuLiveTopologyCheckpointV1, GpuPendingEligibilityRecord,
+    GpuReplayEventRecord, GpuReplaySynapseSpanRecord, GpuSleepCompletionRecord, GpuSleepJobState,
+    GpuSleepStagingReceipt, GpuSlotLearningStateRecord, GpuV11Checkpoint, PendingEligibilityIdentity,
     PendingEligibilityReceipt,
 };
 
@@ -47,83 +45,55 @@ fn learning_state_identity_matches(
     state: &GpuSlotLearningStateRecord,
     expected: ResidentLearningStateIdentity,
 ) -> bool {
-    join_pair([
-        state.active_weight_generation_lo,
-        state.active_weight_generation_hi,
-    ]) == expected.active_weight_generation
+    join_pair([state.active_weight_generation_lo, state.active_weight_generation_hi])
+        == expected.active_weight_generation
         && state.active_weight_bank == u32::from(expected.active_weight_bank)
-        && join_pair([
-            state.active_eligibility_generation_lo,
-            state.active_eligibility_generation_hi,
-        ]) == expected.active_eligibility_generation
-        && join_pair([
-            state.inactive_eligibility_generation_lo,
-            state.inactive_eligibility_generation_hi,
-        ]) == expected.inactive_eligibility_generation
+        && join_pair([state.active_eligibility_generation_lo, state.active_eligibility_generation_hi])
+            == expected.active_eligibility_generation
+        && join_pair([state.inactive_eligibility_generation_lo, state.inactive_eligibility_generation_hi])
+            == expected.inactive_eligibility_generation
         && state.active_eligibility_bank == u32::from(expected.active_eligibility_bank)
-        && join_pair([state.replay_generation_lo, state.replay_generation_hi])
-            == expected.replay_journal_generation
+        && join_pair([state.replay_generation_lo, state.replay_generation_hi]) == expected.replay_journal_generation
         && state.replay_cursor == expected.replay_journal_cursor
         && state.replay_event_count == expected.replay_journal_event_count
-        && join_pair([
-            state.transaction_generation_lo,
-            state.transaction_generation_hi,
-        ]) == expected.transaction_generation
+        && join_pair([state.transaction_generation_lo, state.transaction_generation_hi])
+            == expected.transaction_generation
 }
 
 /// Decodes one immutable row produced by the nonblocking population capture.
 /// No live backend state is consulted after submission.
-pub fn decode_exact_population_capture_row(
-    row: &GpuExactPopulationCaptureRowV1,
+struct CheckpointExtractMeta {
+    organism_id: OrganismId,
+    phenotype_hash: PhenotypeHash,
+    slot: u32,
     checkpoint_tick: Tick,
-    capacity: &BrainCapacityClass,
-) -> Result<(GpuLiveTopologyCheckpointV1, GpuBrainCheckpointSnapshot), ScaffoldContractError> {
-    let identity = row.identity();
-    if row.brain_slot.record().slot != identity.slot
-        || row.brain_slot.record().slot_generation != identity.slot_generation
-        || row.brain_slot.record().class_id != u32::from(identity.class_id.raw())
-        || row.brain_slot.identity().phenotype_hash
-            != split_checkpoint_digest(identity.phenotype_hash.0)
-    {
-        return Err(ScaffoldContractError::BrainOwnershipMismatch);
-    }
-    let upload = row.fixed_slot_upload()?;
-    let topology = upload
-        .live_topology_checkpoint(identity.phenotype_hash, identity.v11.clone())
-        .map_err(map_gpu_contract_error)?;
-    topology.validate_for_capacity(capacity)?;
-    let words = bytemuck::try_cast_slice::<u8, u32>(row.mutable_state_bytes())
-        .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
-    let base = row.ranges.mutable_state_words.start;
-    let state: GpuSlotLearningStateRecord =
-        record_from_range(words, base, &row.ranges.layout.learning_state_words)?;
-    let active_weight_generation = join_pair([
-        state.active_weight_generation_lo,
-        state.active_weight_generation_hi,
-    ]);
-    let active_eligibility_generation = join_pair([
-        state.active_eligibility_generation_lo,
-        state.active_eligibility_generation_hi,
-    ]);
-    let inactive_eligibility_generation = join_pair([
-        state.inactive_eligibility_generation_lo,
-        state.inactive_eligibility_generation_hi,
-    ]);
+    active_activation_side: u8,
+    logical_dispatch_generation: u64,
+    last_learning_replay_key: Option<OutcomeCreditReplayKey>,
+    pending_eligibility: Option<PendingEligibilityReceipt>,
+    pending_eligibility_record: Option<GpuPendingEligibilityRecord>,
+    learning_identity: ResidentLearningStateIdentity,
+}
+
+fn extract_checkpoint_snapshot(
+    words: &[u32],
+    brain_slot: &GpuBrainSlot,
+    ranges: &GpuFixedSlotRanges,
+    meta: CheckpointExtractMeta,
+) -> Result<GpuBrainCheckpointSnapshot, ScaffoldContractError> {
+    let base = ranges.mutable_state_words.start;
+    let state: GpuSlotLearningStateRecord = record_from_range(words, base, &ranges.layout.learning_state_words)?;
+    let active_weight_generation = join_pair([state.active_weight_generation_lo, state.active_weight_generation_hi]);
+    let active_eligibility_generation =
+        join_pair([state.active_eligibility_generation_lo, state.active_eligibility_generation_hi]);
+    let inactive_eligibility_generation =
+        join_pair([state.inactive_eligibility_generation_lo, state.inactive_eligibility_generation_hi]);
     let replay_generation = join_pair([state.replay_generation_lo, state.replay_generation_hi]);
-    let transaction_generation = join_pair([
-        state.transaction_generation_lo,
-        state.transaction_generation_hi,
-    ]);
+    let transaction_generation = join_pair([state.transaction_generation_lo, state.transaction_generation_hi]);
     if state.schema_version != u32::from(SchemaVersions::CURRENT.learning.raw())
-        || state.active_weight_bank != u32::from(identity.active_weight_bank)
-        || state.active_eligibility_bank != u32::from(identity.active_eligibility_bank)
-        || active_weight_generation != identity.active_weight_generation
-        || active_eligibility_generation != identity.active_eligibility_generation
-        || inactive_eligibility_generation != identity.inactive_eligibility_generation
-        || replay_generation != identity.replay_journal_generation
-        || state.replay_cursor != identity.replay_journal_cursor
-        || state.replay_event_count != identity.replay_journal_event_count
-        || transaction_generation != identity.transaction_generation
+        || state.active_weight_bank > 1
+        || state.active_eligibility_bank > 1
+        || !learning_state_identity_matches(&state, meta.learning_identity)
         || state.replay_event_capacity == 0
         || state.replay_event_capacity > 65_536
         || state.replay_span_count == 0
@@ -135,147 +105,126 @@ pub fn decode_exact_population_capture_row(
     {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
-    let pending = match (
-        row.pending_eligibility,
-        row.pending_eligibility_record,
-        state.pending_valid,
-    ) {
+    let pending = match (meta.pending_eligibility, meta.pending_eligibility_record, state.pending_valid) {
         (Some(receipt), Some(record), 1) => {
             let gpu_record: GpuPendingEligibilityRecord =
-                record_from_range(words, base, &row.ranges.layout.pending_eligibility_words)?;
+                record_from_range(words, base, &ranges.layout.pending_eligibility_words)?;
             if gpu_record != record
                 || PendingEligibilityReceipt::from_gpu_record(
                     gpu_record,
-                    identity.slot,
-                    identity.organism_id,
-                    identity.phenotype_hash,
+                    meta.slot,
+                    meta.organism_id,
+                    meta.phenotype_hash,
                 )?
                 .with_joint_selection(receipt.identity().joint_selection())?
                     != receipt
             {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
-            validate_pending_joint_payload(
-                receipt,
-                words,
-                base,
-                &row.ranges.layout.speech_payload_words,
-            )?;
+            validate_pending_joint_payload(receipt, words, base, &ranges.layout.speech_payload_words)?;
             Some(pending_parts_from_receipt(receipt)?)
         }
         (None, None, 0) => None,
         _ => return Err(ScaffoldContractError::LearningEvidenceMismatch),
     };
-    let neuron_count = row.brain_slot.record().neuron_count as usize;
-    let recurrent_count = row.brain_slot.record().recurrent_synapse_count as usize;
-    let synapse_count = row.brain_slot.record().synapse_count as usize;
-    let decoder_count = synapse_count
-        .checked_sub(recurrent_count)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let neuron_count = brain_slot.record().neuron_count as usize;
+    let recurrent_count = brain_slot.record().recurrent_synapse_count as usize;
+    let synapse_count = brain_slot.record().synapse_count as usize;
+    let decoder_count =
+        synapse_count.checked_sub(recurrent_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let bits = |range: &std::ops::Range<u32>, count: usize| exact_bits(words, base, range, count);
+    let layout = &ranges.layout;
     let parts = GpuBrainCheckpointParts {
         schema_version: GPU_BRAIN_CHECKPOINT_SCHEMA_VERSION,
-        organism_id: identity.organism_id,
-        phenotype_hash: identity.phenotype_hash,
-        checkpoint_tick,
-        active_activation_side: identity.active_activation_side,
-        logical_dispatch_generation: identity.logical_dispatch_generation,
-        activation_a_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.activation_a_words,
-            neuron_count,
-        )?,
-        activation_b_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.activation_b_words,
-            neuron_count,
-        )?,
-        neuron_homeostasis_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.homeostasis_words,
-            neuron_count * 2,
-        )?,
+        organism_id: meta.organism_id,
+        phenotype_hash: meta.phenotype_hash,
+        checkpoint_tick: meta.checkpoint_tick,
+        active_activation_side: meta.active_activation_side,
+        logical_dispatch_generation: meta.logical_dispatch_generation,
+        activation_a_bits: bits(&layout.activation_a_words, neuron_count)?,
+        activation_b_bits: bits(&layout.activation_b_words, neuron_count)?,
+        neuron_homeostasis_bits: bits(&layout.homeostasis_words, neuron_count * 2)?,
         active_weight_generation,
         active_weight_bank: state.active_weight_bank as u8,
-        lifetime_bank_0_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.lifetime_weight_words,
-            synapse_count,
-        )?,
-        lifetime_bank_1_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.lifetime_weight_bank_1_words,
-            synapse_count,
-        )?,
-        fast_bank_0_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.fast_weight_words,
-            synapse_count,
-        )?,
-        fast_bank_1_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.fast_weight_bank_1_words,
-            synapse_count,
-        )?,
+        lifetime_bank_0_bits: bits(&layout.lifetime_weight_words, synapse_count)?,
+        lifetime_bank_1_bits: bits(&layout.lifetime_weight_bank_1_words, synapse_count)?,
+        fast_bank_0_bits: bits(&layout.fast_weight_words, synapse_count)?,
+        fast_bank_1_bits: bits(&layout.fast_weight_bank_1_words, synapse_count)?,
         active_eligibility_generation,
         inactive_eligibility_generation,
         active_eligibility_bank: state.active_eligibility_bank as u8,
         learning_transaction_generation: transaction_generation,
-        recurrent_eligibility_bank_0_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.recurrent_eligibility_words,
-            recurrent_count,
-        )?,
-        recurrent_eligibility_bank_1_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.recurrent_eligibility_bank_1_words,
-            recurrent_count,
-        )?,
-        decoder_eligibility_bank_0_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.decoder_eligibility_words,
-            decoder_count,
-        )?,
-        decoder_eligibility_bank_1_bits: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.decoder_eligibility_bank_1_words,
-            decoder_count,
-        )?,
+        recurrent_eligibility_bank_0_bits: bits(&layout.recurrent_eligibility_words, recurrent_count)?,
+        recurrent_eligibility_bank_1_bits: bits(&layout.recurrent_eligibility_bank_1_words, recurrent_count)?,
+        decoder_eligibility_bank_0_bits: bits(&layout.decoder_eligibility_words, decoder_count)?,
+        decoder_eligibility_bank_1_bits: bits(&layout.decoder_eligibility_bank_1_words, decoder_count)?,
         replay_journal_generation: replay_generation,
         replay_journal_cursor: state.replay_cursor,
         replay_journal_event_count: state.replay_event_count,
         replay_events: records_from_range(
             words,
             base,
-            &row.ranges.layout.replay_event_words,
+            &layout.replay_event_words,
             state.replay_event_capacity as usize,
         )?,
-        replay_spans: records_from_range(
-            words,
-            base,
-            &row.ranges.layout.replay_span_words,
-            state.replay_span_count as usize,
-        )?,
-        replay_samples: exact_bits(
-            words,
-            base,
-            &row.ranges.layout.replay_sample_words,
-            state.replay_sample_capacity as usize,
-        )?,
-        last_learning_replay_key: row.last_learning_replay_key,
+        replay_spans: records_from_range(words, base, &layout.replay_span_words, state.replay_span_count as usize)?,
+        replay_samples: bits(&layout.replay_sample_words, state.replay_sample_capacity as usize)?,
+        last_learning_replay_key: meta.last_learning_replay_key,
         pending_eligibility: pending,
     };
-    Ok((topology, GpuBrainCheckpointSnapshot::try_from_parts(parts)?))
+    GpuBrainCheckpointSnapshot::try_from_parts(parts)
+}
+
+/// Decodes a single captured row into its live topology checkpoint and exact
+/// brain checkpoint snapshot without consulting live backend state.
+pub fn decode_exact_population_capture_row(
+    row: &GpuExactPopulationCaptureRowV1,
+    checkpoint_tick: Tick,
+    capacity: &BrainCapacityClass,
+) -> Result<(GpuLiveTopologyCheckpointV1, GpuBrainCheckpointSnapshot), ScaffoldContractError> {
+    let identity = row.identity();
+    if row.brain_slot.record().slot != identity.slot
+        || row.brain_slot.record().slot_generation != identity.slot_generation
+        || row.brain_slot.record().class_id != u32::from(identity.class_id.raw())
+        || row.brain_slot.identity().phenotype_hash != split_checkpoint_digest(identity.phenotype_hash.0)
+    {
+        return Err(ScaffoldContractError::BrainOwnershipMismatch);
+    }
+    let upload = row.fixed_slot_upload()?;
+    let topology = upload
+        .live_topology_checkpoint(identity.phenotype_hash, identity.v11.clone())
+        .map_err(map_gpu_contract_error)?;
+    topology.validate_for_capacity(capacity)?;
+    let words = bytemuck::try_cast_slice::<u8, u32>(row.mutable_state_bytes())
+        .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let snapshot = extract_checkpoint_snapshot(
+        words,
+        &row.brain_slot,
+        &row.ranges,
+        CheckpointExtractMeta {
+            organism_id: identity.organism_id,
+            phenotype_hash: identity.phenotype_hash,
+            slot: identity.slot,
+            checkpoint_tick,
+            active_activation_side: identity.active_activation_side,
+            logical_dispatch_generation: identity.logical_dispatch_generation,
+            last_learning_replay_key: row.last_learning_replay_key,
+            pending_eligibility: row.pending_eligibility,
+            pending_eligibility_record: row.pending_eligibility_record,
+            learning_identity: ResidentLearningStateIdentity {
+                active_weight_generation: identity.active_weight_generation,
+                active_weight_bank: identity.active_weight_bank,
+                active_eligibility_generation: identity.active_eligibility_generation,
+                inactive_eligibility_generation: identity.inactive_eligibility_generation,
+                active_eligibility_bank: identity.active_eligibility_bank,
+                replay_journal_generation: identity.replay_journal_generation,
+                replay_journal_cursor: identity.replay_journal_cursor,
+                replay_journal_event_count: identity.replay_journal_event_count,
+                transaction_generation: identity.transaction_generation,
+            },
+        },
+    )?;
+    Ok((topology, snapshot))
 }
 
 pub fn decode_exact_population_sleep_replay(
@@ -285,10 +234,7 @@ pub fn decode_exact_population_sleep_replay(
 ) -> Result<BoundedReplayBatch, ScaffoldContractError> {
     let (_, snapshot) = decode_exact_population_capture_row(row, checkpoint_tick, capacity)?;
     let parts = snapshot.into_parts();
-    crate::closed_loop_sleep::replay_batch_from_checkpoint_parts(
-        &parts,
-        row.brain_slot.record().synapse_count,
-    )
+    crate::closed_loop_sleep::replay_batch_from_checkpoint_parts(&parts, row.brain_slot.record().synapse_count)
 }
 
 pub fn decode_exact_population_completed_sleep_staging(
@@ -299,9 +245,7 @@ pub fn decode_exact_population_completed_sleep_staging(
     staged: &ConsolidationStagedOutput,
 ) -> Result<GpuCompletedSleepStagingParts, ScaffoldContractError> {
     request.validate_contract()?;
-    let captured_job = row
-        .completed_sleep()
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let captured_job = row.completed_sleep().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
     if captured_job.request != *request
         || captured_job.receipt.handle.organism_id() != row.identity().organism_id
         || captured_job.receipt.staged != *staged
@@ -314,8 +258,7 @@ pub fn decode_exact_population_completed_sleep_staging(
     let words = bytemuck::try_cast_slice::<u8, u32>(row.mutable_state_bytes())
         .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
     let base = row.ranges.mutable_state_words.start;
-    let state: GpuSlotLearningStateRecord =
-        record_from_range(words, base, &row.ranges.layout.learning_state_words)?;
+    let state: GpuSlotLearningStateRecord = record_from_range(words, base, &row.ranges.layout.learning_state_words)?;
     let completion: GpuSleepCompletionRecord =
         record_from_absolute_start(words, base, row.ranges.layout.diagnostic_words.start)?;
     if completion.schema_version != 1
@@ -368,8 +311,7 @@ pub fn decode_exact_population_completed_sleep_staging(
         &staging,
         row.brain_slot.record().synapse_count as usize,
         row.brain_slot.record().recurrent_synapse_count as usize,
-        (row.brain_slot.record().synapse_count - row.brain_slot.record().recurrent_synapse_count)
-            as usize,
+        (row.brain_slot.record().synapse_count - row.brain_slot.record().recurrent_synapse_count) as usize,
     )?;
     GpuCompletedSleepStagingParts::try_from_parts(staging)
 }
@@ -459,8 +401,7 @@ impl GpuCompactCheckpointAuthorityV1 {
             || active_weight_bank > 1
             || active_eligibility_generation == 0
             || (inactive_eligibility_generation != 0
-                && active_eligibility_generation.checked_add(1)
-                    != Some(inactive_eligibility_generation))
+                && active_eligibility_generation.checked_add(1) != Some(inactive_eligibility_generation))
             || active_eligibility_bank > 1
             || replay_journal_generation == 0
             || transaction_generation == 0
@@ -498,10 +439,7 @@ impl PendingEligibilityRestoreParts {
         if let Some(proof) = joint {
             proof.validate()?;
             if !proof.candidate_slots().contains(
-                &(self
-                    .candidate_index
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?),
+                &(self.candidate_index.checked_add(1).ok_or(ScaffoldContractError::LearningEvidenceMismatch)?),
             ) {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
@@ -651,10 +589,7 @@ impl GpuBrainCheckpointSnapshot {
     pub fn try_from_parts(parts: GpuBrainCheckpointParts) -> Result<Self, ScaffoldContractError> {
         validate_checkpoint_parts(&parts)?;
         let canonical_digest = checkpoint_digest(&parts)?;
-        Ok(Self {
-            parts,
-            canonical_digest,
-        })
+        Ok(Self { parts, canonical_digest })
     }
 
     pub const fn canonical_digest(&self) -> [u64; 4] {
@@ -701,13 +636,8 @@ impl GpuBrainCheckpointSnapshot {
             return Err(fail());
         }
         let neurons = &growth.source_to_target_neurons;
-        let synapses = gpu_growth_synapse_anchors(
-            growth,
-            source_phenotype,
-            target_phenotype,
-            source_topology,
-            target_topology,
-        )?;
+        let synapses =
+            gpu_growth_synapse_anchors(growth, source_phenotype, target_phenotype, source_topology, target_topology)?;
         let old_recurrent = old.recurrent_eligibility_bank_0_bits.len();
         let next_recurrent = template.recurrent_eligibility_bank_0_bits.len();
         let (recurrent, decoder) = synapses.split_at_checked(old_recurrent).ok_or_else(fail)?;
@@ -752,9 +682,7 @@ impl GpuBrainCheckpointSnapshot {
         remap!(decoder_eligibility_bank_0_bits, &next_decoder);
         remap!(decoder_eligibility_bank_1_bits, &next_decoder);
         for span in &mut parts.replay_spans {
-            span.local_synapse_id = *synapses
-                .get(span.local_synapse_id as usize)
-                .ok_or_else(fail)?;
+            span.local_synapse_id = *synapses.get(span.local_synapse_id as usize).ok_or_else(fail)?;
         }
         parts.replay_spans.sort_by_key(|span| span.local_synapse_id);
         let span_len = old.replay_events.len();
@@ -778,11 +706,7 @@ impl GpuBrainCheckpointSnapshot {
 }
 
 #[cfg(feature = "hot-weight-workbench")]
-fn growth_plane(
-    old: &[u32],
-    template: &[u32],
-    map: &[u32],
-) -> Result<Vec<u32>, ScaffoldContractError> {
+fn growth_plane(old: &[u32], template: &[u32], map: &[u32]) -> Result<Vec<u32>, ScaffoldContractError> {
     let fail = || ScaffoldContractError::ConsolidationGenerationMismatch;
     if old.len() != map.len() || old.len() > template.len() {
         return Err(fail());
@@ -822,13 +746,7 @@ fn gpu_growth_synapse_anchors(
     {
         return Err(invalid());
     }
-    let anchor = |index: u32| {
-        growth
-            .source_to_target_neurons
-            .get(index as usize)
-            .copied()
-            .ok_or_else(invalid)
-    };
+    let anchor = |index: u32| growth.source_to_target_neurons.get(index as usize).copied().ok_or_else(invalid);
     let mut target_edges = BTreeMap::<_, VecDeque<u32>>::new();
     for (neuron, bounds) in target.target_offsets.windows(2).enumerate() {
         for index in bounds[0]..bounds[1] {
@@ -861,32 +779,18 @@ fn gpu_growth_synapse_anchors(
                 .ok_or_else(invalid)?;
         }
     }
-    let old_upload =
-        GpuPhenotypeUpload::try_from(source_phenotype).map_err(map_gpu_contract_error)?;
-    let new_upload =
-        GpuPhenotypeUpload::try_from(target_phenotype).map_err(map_gpu_contract_error)?;
+    let old_upload = GpuPhenotypeUpload::try_from(source_phenotype).map_err(map_gpu_contract_error)?;
+    let new_upload = GpuPhenotypeUpload::try_from(target_phenotype).map_err(map_gpu_contract_error)?;
     let old_base = old_upload.source_indices.len() as u32;
     let new_base = new_upload.source_indices.len() as u32;
-    let old_shift = source
-        .recurrent_synapse_count
-        .checked_sub(old_base)
-        .ok_or_else(invalid)?;
-    let new_shift = target
-        .recurrent_synapse_count
-        .checked_sub(new_base)
-        .ok_or_else(invalid)?;
+    let old_shift = source.recurrent_synapse_count.checked_sub(old_base).ok_or_else(invalid)?;
+    let new_shift = target.recurrent_synapse_count.checked_sub(new_base).ok_or_else(invalid)?;
     for (canonical, &old_local) in old_upload.canonical_to_local_synapse.iter().enumerate() {
         if old_local < old_base {
             continue;
         }
-        let target_canonical = *growth
-            .source_to_target_synapses
-            .get(canonical)
-            .ok_or_else(invalid)?;
-        let new_local = *new_upload
-            .canonical_to_local_synapse
-            .get(target_canonical as usize)
-            .ok_or_else(invalid)?;
+        let target_canonical = *growth.source_to_target_synapses.get(canonical).ok_or_else(invalid)?;
+        let new_local = *new_upload.canonical_to_local_synapse.get(target_canonical as usize).ok_or_else(invalid)?;
         if new_local < new_base {
             return Err(invalid());
         }
@@ -965,15 +869,10 @@ pub struct GpuCompletedSleepStagingParts {
 }
 
 impl GpuCompletedSleepStagingParts {
-    pub fn try_from_parts(
-        parts: GpuCompletedSleepStagingInputParts,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_parts(parts: GpuCompletedSleepStagingInputParts) -> Result<Self, ScaffoldContractError> {
         validate_completed_staging_parts(&parts)?;
         let canonical_digest = completed_staging_digest(&parts);
-        Ok(Self {
-            parts,
-            canonical_digest,
-        })
+        Ok(Self { parts, canonical_digest })
     }
 
     pub const fn canonical_digest(&self) -> [u64; 4] {
@@ -993,9 +892,7 @@ impl GpuCompletedSleepStagingParts {
     }
 }
 
-fn validate_completed_staging_parts(
-    parts: &GpuCompletedSleepStagingInputParts,
-) -> Result<(), ScaffoldContractError> {
+fn validate_completed_staging_parts(parts: &GpuCompletedSleepStagingInputParts) -> Result<(), ScaffoldContractError> {
     let synapse_count = parts.lifetime_bank_0_bits.len();
     let recurrent_count = parts.recurrent_eligibility_bank_0_bits.len();
     let decoder_count = parts.decoder_eligibility_bank_0_bits.len();
@@ -1047,9 +944,7 @@ fn validate_completed_staging_parts(
         || parts
             .replay_events
             .iter()
-            .flat_map(|event| {
-                bytemuck::cast_slice::<GpuReplayEventRecord, u32>(std::slice::from_ref(event))
-            })
+            .flat_map(|event| bytemuck::cast_slice::<GpuReplayEventRecord, u32>(std::slice::from_ref(event)))
             .any(|word| *word != 0)
         || parts.replay_samples.iter().any(|word| *word != 0)
     {
@@ -1064,9 +959,7 @@ fn validate_completed_staging_parts(
         if span.sample_start != expected_start
             || span.sample_count != 0
             || span.reserved != 0
-            || usize::try_from(span.local_synapse_id)
-                .ok()
-                .is_none_or(|synapse| synapse >= synapse_count)
+            || usize::try_from(span.local_synapse_id).ok().is_none_or(|synapse| synapse >= synapse_count)
             || previous_synapse.is_some_and(|previous| previous >= span.local_synapse_id)
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -1080,12 +973,9 @@ fn completed_staging_digest(parts: &GpuCompletedSleepStagingInputParts) -> [u64;
     let mut digest = CanonicalDigestBuilder::new(COMPLETED_STAGING_DIGEST_DOMAIN);
     digest.write_u64(parts.output_weight_generation);
     digest.write_u8(parts.output_weight_bank);
-    for words in [
-        &parts.lifetime_bank_0_bits,
-        &parts.lifetime_bank_1_bits,
-        &parts.fast_bank_0_bits,
-        &parts.fast_bank_1_bits,
-    ] {
+    for words in
+        [&parts.lifetime_bank_0_bits, &parts.lifetime_bank_1_bits, &parts.fast_bank_0_bits, &parts.fast_bank_1_bits]
+    {
         write_word_sequence(&mut digest, words);
     }
     digest.write_u64(parts.eligibility_reset_generation);
@@ -1103,10 +993,7 @@ fn completed_staging_digest(parts: &GpuCompletedSleepStagingInputParts) -> [u64;
     digest.write_u32(parts.replay_journal_event_count);
     digest.write_sequence_len(parts.replay_events.len());
     for event in &parts.replay_events {
-        write_word_sequence(
-            &mut digest,
-            bytemuck::cast_slice(std::slice::from_ref(event)),
-        );
+        write_word_sequence(&mut digest, bytemuck::cast_slice(std::slice::from_ref(event)));
     }
     digest.write_sequence_len(parts.replay_spans.len());
     for span in &parts.replay_spans {
@@ -1124,9 +1011,8 @@ fn validate_checkpoint_parts(parts: &GpuBrainCheckpointParts) -> Result<(), Scaf
     let decoder_count = parts.decoder_eligibility_bank_0_bits.len();
     let event_capacity = parts.replay_events.len();
     let span_count = parts.replay_spans.len();
-    let expected_sample_capacity = event_capacity
-        .checked_mul(span_count)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let expected_sample_capacity =
+        event_capacity.checked_mul(span_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
     if parts.schema_version != GPU_BRAIN_CHECKPOINT_SCHEMA_VERSION
         || parts.phenotype_hash == PhenotypeHash([0; 4])
         || neuron_count == 0
@@ -1148,20 +1034,15 @@ fn validate_checkpoint_parts(parts: &GpuBrainCheckpointParts) -> Result<(), Scaf
         || parts.active_eligibility_generation == 0
         || parts.active_eligibility_bank > 1
         || (parts.inactive_eligibility_generation != 0
-            && parts.active_eligibility_generation.checked_add(1)
-                != Some(parts.inactive_eligibility_generation))
+            && parts.active_eligibility_generation.checked_add(1) != Some(parts.inactive_eligibility_generation))
         || parts.learning_transaction_generation == 0
         || parts.replay_journal_generation == 0
         || event_capacity == 0
         || event_capacity > 65_536
         || span_count == 0
         || parts.replay_samples.len() != expected_sample_capacity
-        || usize::try_from(parts.replay_journal_event_count)
-            .ok()
-            .is_none_or(|count| count > event_capacity)
-        || usize::try_from(parts.replay_journal_cursor)
-            .ok()
-            .is_none_or(|cursor| cursor >= event_capacity)
+        || usize::try_from(parts.replay_journal_event_count).ok().is_none_or(|count| count > event_capacity)
+        || usize::try_from(parts.replay_journal_cursor).ok().is_none_or(|cursor| cursor >= event_capacity)
         || (usize::try_from(parts.replay_journal_event_count).ok() != Some(event_capacity)
             && parts.replay_journal_cursor != parts.replay_journal_event_count)
     {
@@ -1184,30 +1065,18 @@ fn validate_checkpoint_parts(parts: &GpuBrainCheckpointParts) -> Result<(), Scaf
     }
     validate_physical_replay(parts, synapse_count)?;
     let (active_recurrent, active_decoder) = if parts.active_eligibility_bank == 0 {
-        (
-            &parts.recurrent_eligibility_bank_0_bits,
-            &parts.decoder_eligibility_bank_0_bits,
-        )
+        (&parts.recurrent_eligibility_bank_0_bits, &parts.decoder_eligibility_bank_0_bits)
     } else {
-        (
-            &parts.recurrent_eligibility_bank_1_bits,
-            &parts.decoder_eligibility_bank_1_bits,
-        )
+        (&parts.recurrent_eligibility_bank_1_bits, &parts.decoder_eligibility_bank_1_bits)
     };
     // Admission/sleep may have no clock anchor only because their active traces
     // are zero. A pending or discarded inactive bank need not be zero.
     if parts.replay_journal_event_count == 0
-        && active_recurrent
-            .iter()
-            .chain(active_decoder)
-            .any(|bits| f32::from_bits(*bits) != 0.0)
+        && active_recurrent.iter().chain(active_decoder).any(|bits| f32::from_bits(*bits) != 0.0)
     {
         return Err(ScaffoldContractError::LearningEvidenceMismatch);
     }
-    if parts
-        .pending_eligibility
-        .is_some_and(|pending| pending.originating_tick() > parts.checkpoint_tick)
-    {
+    if parts.pending_eligibility.is_some_and(|pending| pending.originating_tick() > parts.checkpoint_tick) {
         return Err(ScaffoldContractError::NonMonotonicTick);
     }
     if let Some(key) = parts.last_learning_replay_key {
@@ -1231,10 +1100,8 @@ fn validate_checkpoint_parts(parts: &GpuBrainCheckpointParts) -> Result<(), Scaf
         Some(pending)
             if pending.dispatch_generation() == parts.logical_dispatch_generation
                 && pending.active_activation_side() == parts.active_activation_side
-                && pending.active_eligibility_generation()
-                    == parts.active_eligibility_generation
-                && pending.staging_eligibility_generation()
-                    == parts.inactive_eligibility_generation => {}
+                && pending.active_eligibility_generation() == parts.active_eligibility_generation
+                && pending.staging_eligibility_generation() == parts.inactive_eligibility_generation => {}
         Some(_) => return Err(ScaffoldContractError::LearningEvidenceMismatch),
         None if parts.inactive_eligibility_generation == 0 => {}
         None => return Err(ScaffoldContractError::LearningEvidenceMismatch),
@@ -1252,16 +1119,11 @@ fn validate_physical_replay(
     let cursor = usize::try_from(parts.replay_journal_cursor)
         .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
     let oldest = if event_count == capacity { cursor } else { 0 };
-    let physical_order = (0..event_count)
-        .map(|offset| (oldest + offset) % capacity)
-        .collect::<Vec<_>>();
+    let physical_order = (0..event_count).map(|offset| (oldest + offset) % capacity).collect::<Vec<_>>();
     let mut previous_sequence = None;
     let mut previous_tick = None;
     for physical in &physical_order {
-        let event = parts
-            .replay_events
-            .get(*physical)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let event = parts.replay_events.get(*physical).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         let sequence = validate_replay_event(event)?;
         if previous_sequence.is_some_and(|previous| previous >= sequence) {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -1269,9 +1131,7 @@ fn validate_physical_replay(
         let tick = Tick::new(join_pair(event.originating_tick));
         if previous_tick.is_some_and(|previous| previous > tick)
             || tick > parts.checkpoint_tick
-            || parts
-                .pending_eligibility
-                .is_some_and(|pending| tick > pending.originating_tick())
+            || parts.pending_eligibility.is_some_and(|pending| tick > pending.originating_tick())
         {
             return Err(ScaffoldContractError::NonMonotonicTick);
         }
@@ -1299,9 +1159,7 @@ fn validate_physical_replay(
         if span.reserved != 0
             || span.sample_start != expected_start
             || usize::try_from(span.sample_count).ok() != Some(event_count)
-            || usize::try_from(span.local_synapse_id)
-                .ok()
-                .is_none_or(|synapse| synapse >= synapse_count)
+            || usize::try_from(span.local_synapse_id).ok().is_none_or(|synapse| synapse >= synapse_count)
             || previous_synapse.is_some_and(|previous| previous >= span.local_synapse_id)
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -1330,9 +1188,7 @@ fn validate_replay_event(event: &GpuReplayEventRecord) -> Result<u64, ScaffoldCo
     let frame_digest = join_u32x8(event.frame_digest);
     let feature_digest = join_u32x4(event.candidate_feature_digest);
     ActionId(event.action_id).validate()?;
-    let family = u8::try_from(event.family)
-        .ok()
-        .and_then(|raw| CandidateActionFamily::try_from_raw(raw).ok());
+    let family = u8::try_from(event.family).ok().and_then(|raw| CandidateActionFamily::try_from_raw(raw).ok());
     validate_float_values(&[
         event.prediction_residual,
         event.pain,
@@ -1373,21 +1229,14 @@ fn checkpoint_digest(parts: &GpuBrainCheckpointParts) -> Result<[u64; 4], Scaffo
     digest.write_u64(parts.checkpoint_tick.raw());
     digest.write_u8(parts.active_activation_side);
     digest.write_u64(parts.logical_dispatch_generation);
-    for bits in [
-        &parts.activation_a_bits,
-        &parts.activation_b_bits,
-        &parts.neuron_homeostasis_bits,
-    ] {
+    for bits in [&parts.activation_a_bits, &parts.activation_b_bits, &parts.neuron_homeostasis_bits] {
         write_word_sequence(&mut digest, bits);
     }
     digest.write_u64(parts.active_weight_generation);
     digest.write_u8(parts.active_weight_bank);
-    for bits in [
-        &parts.lifetime_bank_0_bits,
-        &parts.lifetime_bank_1_bits,
-        &parts.fast_bank_0_bits,
-        &parts.fast_bank_1_bits,
-    ] {
+    for bits in
+        [&parts.lifetime_bank_0_bits, &parts.lifetime_bank_1_bits, &parts.fast_bank_0_bits, &parts.fast_bank_1_bits]
+    {
         write_word_sequence(&mut digest, bits);
     }
     digest.write_u64(parts.active_eligibility_generation);
@@ -1407,10 +1256,7 @@ fn checkpoint_digest(parts: &GpuBrainCheckpointParts) -> Result<[u64; 4], Scaffo
     digest.write_u32(parts.replay_journal_event_count);
     digest.write_sequence_len(parts.replay_events.len());
     for event in &parts.replay_events {
-        write_word_sequence(
-            &mut digest,
-            bytemuck::cast_slice(std::slice::from_ref(event)),
-        );
+        write_word_sequence(&mut digest, bytemuck::cast_slice(std::slice::from_ref(event)));
     }
     digest.write_sequence_len(parts.replay_spans.len());
     for span in &parts.replay_spans {
@@ -1437,20 +1283,14 @@ fn checkpoint_digest(parts: &GpuBrainCheckpointParts) -> Result<[u64; 4], Scaffo
 }
 
 fn validate_float_bits(bits: &[u32]) -> Result<(), ScaffoldContractError> {
-    if bits
-        .iter()
-        .any(|bits| *bits == 0x8000_0000 || !f32::from_bits(*bits).is_finite())
-    {
+    if bits.iter().any(|bits| *bits == 0x8000_0000 || !f32::from_bits(*bits).is_finite()) {
         return Err(ScaffoldContractError::NonFiniteFloat);
     }
     Ok(())
 }
 
 fn validate_float_values(values: &[f32]) -> Result<(), ScaffoldContractError> {
-    if values
-        .iter()
-        .any(|value| !value.is_finite() || value.to_bits() == 0x8000_0000)
-    {
+    if values.iter().any(|value| !value.is_finite() || value.to_bits() == 0x8000_0000) {
         return Err(ScaffoldContractError::NonFiniteFloat);
     }
     Ok(())
@@ -1493,10 +1333,7 @@ const fn join_u32x8(value: [u32; 8]) -> [u64; 4] {
 }
 
 const fn join_u32x4(value: [u32; 4]) -> [u64; 2] {
-    [
-        join_pair([value[0], value[1]]),
-        join_pair([value[2], value[3]]),
-    ]
+    [join_pair([value[0], value[1]]), join_pair([value[2], value[3]])]
 }
 
 const fn split_u64x2(value: [u64; 2]) -> [u32; 4] {
@@ -1520,9 +1357,7 @@ fn local_slice<'a>(
         .checked_sub(base)
         .and_then(|value| usize::try_from(value).ok())
         .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-    words
-        .get(start..end)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)
+    words.get(start..end).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)
 }
 
 fn exact_bits(
@@ -1558,12 +1393,8 @@ fn record_from_absolute_start<T: bytemuck::Pod + Copy>(
         .checked_sub(base)
         .and_then(|value| usize::try_from(value).ok())
         .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-    let end = start
-        .checked_add(size_of::<T>() / 4)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-    let slice = words
-        .get(start..end)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let end = start.checked_add(size_of::<T>() / 4).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let slice = words.get(start..end).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
     Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(slice)))
 }
 
@@ -1573,9 +1404,8 @@ fn records_from_range<T: bytemuck::Pod + Copy>(
     range: &std::ops::Range<u32>,
     count: usize,
 ) -> Result<Vec<T>, ScaffoldContractError> {
-    let word_count = count
-        .checked_mul(size_of::<T>() / 4)
-        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let word_count =
+        count.checked_mul(size_of::<T>() / 4).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
     let slice = local_slice(words, base, range)?
         .get(..word_count)
         .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
@@ -1645,17 +1475,11 @@ impl GpuClosedLoopBackend {
             .get(&handle.class_id().raw())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
             .bucket_for_handle(handle)?;
-        let resident = bucket.slots[handle.slot() as usize]
-            .as_ref()
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let active_activation_side = bucket
-            .pipelines
-            .slot_active_side(handle.slot(), handle.generation())
-            .map_err(map_gpu_contract_error)?;
-        let pending_eligibility = resident
-            .pending_eligibility
-            .map(pending_parts_from_receipt)
-            .transpose()?;
+        let resident =
+            bucket.slots[handle.slot() as usize].as_ref().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let active_activation_side =
+            bucket.pipelines.slot_active_side(handle.slot(), handle.generation()).map_err(map_gpu_contract_error)?;
+        let pending_eligibility = resident.pending_eligibility.map(pending_parts_from_receipt).transpose()?;
         GpuCompactCheckpointAuthorityV1::try_new(
             active_activation_side,
             resident.logical_dispatch_generation,
@@ -1688,12 +1512,10 @@ impl GpuClosedLoopBackend {
             .get(&handle.class_id().raw())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
             .bucket_for_handle(handle)?;
-        let resident = bucket.slots[handle.slot() as usize]
-            .as_ref()
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident =
+            bucket.slots[handle.slot() as usize].as_ref().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         if current != *expected
-            || resident.pending_eligibility.is_some()
-                != resident.pending_eligibility_record.is_some()
+            || resident.pending_eligibility.is_some() != resident.pending_eligibility_record.is_some()
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
@@ -1719,12 +1541,10 @@ impl GpuClosedLoopBackend {
                 .get(&handle.class_id().raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                 .bucket_for_handle(handle)?;
-            let resident = bucket.slots[handle.slot() as usize]
-                .as_ref()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            let resident_pending = resident
-                .pending_eligibility
-                .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+            let resident =
+                bucket.slots[handle.slot() as usize].as_ref().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let resident_pending =
+                resident.pending_eligibility.ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
             if resident_pending.identity() != pending {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
@@ -1750,24 +1570,16 @@ impl GpuClosedLoopBackend {
         }
         let candidate_count = frame.candidates().len();
         let available = usize::try_from(
-            ranges
-                .layout
-                .candidate_logit_words
-                .end
-                .saturating_sub(ranges.layout.candidate_logit_words.start),
+            ranges.layout.candidate_logit_words.end.saturating_sub(ranges.layout.candidate_logit_words.start),
         )
         .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
         if candidate_count == 0 || candidate_count > available {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         let words = self.read_slot_mutable_words(handle, &ranges)?;
-        let raw = local_slice(
-            &words,
-            ranges.mutable_state_words.start,
-            &ranges.layout.candidate_logit_words,
-        )?
-        .get(..candidate_count)
-        .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let raw = local_slice(&words, ranges.mutable_state_words.start, &ranges.layout.candidate_logit_words)?
+            .get(..candidate_count)
+            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         let logits = raw
             .iter()
             .map(|bits| {
@@ -1810,9 +1622,8 @@ impl GpuClosedLoopBackend {
                 .get(&handle.class_id().raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                 .bucket_for_handle(handle)?;
-            let resident = bucket.slots[handle.slot() as usize]
-                .as_ref()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let resident =
+                bucket.slots[handle.slot() as usize].as_ref().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let side = bucket
                 .pipelines
                 .slot_active_side(handle.slot(), handle.generation())
@@ -1841,178 +1652,23 @@ impl GpuClosedLoopBackend {
             )
         };
         let words = self.read_slot_mutable_words(handle, &ranges)?;
-        let base = ranges.mutable_state_words.start;
-        let state: GpuSlotLearningStateRecord =
-            record_from_range(&words, base, &ranges.layout.learning_state_words)?;
-        let active_weight_generation = join_pair([
-            state.active_weight_generation_lo,
-            state.active_weight_generation_hi,
-        ]);
-        let active_eligibility_generation = join_pair([
-            state.active_eligibility_generation_lo,
-            state.active_eligibility_generation_hi,
-        ]);
-        let inactive_eligibility_generation = join_pair([
-            state.inactive_eligibility_generation_lo,
-            state.inactive_eligibility_generation_hi,
-        ]);
-        let replay_generation = join_pair([state.replay_generation_lo, state.replay_generation_hi]);
-        let transaction_generation = join_pair([
-            state.transaction_generation_lo,
-            state.transaction_generation_hi,
-        ]);
-        if state.schema_version != u32::from(SchemaVersions::CURRENT.learning.raw())
-            || state.active_weight_bank > 1
-            || state.active_eligibility_bank > 1
-            || !learning_state_identity_matches(&state, learning_identity)
-            || state.replay_event_capacity == 0
-            || state.replay_event_capacity > 65_536
-            || state.replay_span_count == 0
-            || state.replay_sample_capacity
-                != state
-                    .replay_event_capacity
-                    .checked_mul(state.replay_span_count)
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        let pending = match (resident_state.2, resident_state.3, state.pending_valid) {
-            (Some(receipt), Some(record), 1) => {
-                let gpu_record: GpuPendingEligibilityRecord =
-                    record_from_range(&words, base, &ranges.layout.pending_eligibility_words)?;
-                if gpu_record != record
-                    || PendingEligibilityReceipt::from_gpu_record(
-                        gpu_record,
-                        handle.slot(),
-                        handle.organism_id(),
-                        handle.phenotype_hash(),
-                    )?
-                    .with_joint_selection(receipt.identity().joint_selection())?
-                        != receipt
-                {
-                    return Err(ScaffoldContractError::LearningEvidenceMismatch);
-                }
-                validate_pending_joint_payload(
-                    receipt,
-                    &words,
-                    base,
-                    &ranges.layout.speech_payload_words,
-                )?;
-                Some(pending_parts_from_receipt(receipt)?)
-            }
-            (None, None, 0) => None,
-            _ => return Err(ScaffoldContractError::LearningEvidenceMismatch),
-        };
-        let neuron_count = brain_slot.record().neuron_count as usize;
-        let recurrent_count = brain_slot.record().recurrent_synapse_count as usize;
-        let synapse_count = brain_slot.record().synapse_count as usize;
-        let decoder_count = synapse_count
-            .checked_sub(recurrent_count)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-        let parts = GpuBrainCheckpointParts {
-            schema_version: GPU_BRAIN_CHECKPOINT_SCHEMA_VERSION,
-            organism_id: handle.organism_id(),
-            phenotype_hash: handle.phenotype_hash(),
-            checkpoint_tick,
-            active_activation_side: active_side,
-            logical_dispatch_generation: resident_state.0,
-            activation_a_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.activation_a_words,
-                neuron_count,
-            )?,
-            activation_b_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.activation_b_words,
-                neuron_count,
-            )?,
-            neuron_homeostasis_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.homeostasis_words,
-                neuron_count * 2,
-            )?,
-            active_weight_generation,
-            active_weight_bank: state.active_weight_bank as u8,
-            lifetime_bank_0_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.lifetime_weight_words,
-                synapse_count,
-            )?,
-            lifetime_bank_1_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.lifetime_weight_bank_1_words,
-                synapse_count,
-            )?,
-            fast_bank_0_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.fast_weight_words,
-                synapse_count,
-            )?,
-            fast_bank_1_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.fast_weight_bank_1_words,
-                synapse_count,
-            )?,
-            active_eligibility_generation,
-            inactive_eligibility_generation,
-            active_eligibility_bank: state.active_eligibility_bank as u8,
-            learning_transaction_generation: transaction_generation,
-            recurrent_eligibility_bank_0_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.recurrent_eligibility_words,
-                recurrent_count,
-            )?,
-            recurrent_eligibility_bank_1_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.recurrent_eligibility_bank_1_words,
-                recurrent_count,
-            )?,
-            decoder_eligibility_bank_0_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.decoder_eligibility_words,
-                decoder_count,
-            )?,
-            decoder_eligibility_bank_1_bits: exact_bits(
-                &words,
-                base,
-                &ranges.layout.decoder_eligibility_bank_1_words,
-                decoder_count,
-            )?,
-            replay_journal_generation: replay_generation,
-            replay_journal_cursor: state.replay_cursor,
-            replay_journal_event_count: state.replay_event_count,
-            replay_events: records_from_range(
-                &words,
-                base,
-                &ranges.layout.replay_event_words,
-                state.replay_event_capacity as usize,
-            )?,
-            replay_spans: records_from_range(
-                &words,
-                base,
-                &ranges.layout.replay_span_words,
-                state.replay_span_count as usize,
-            )?,
-            replay_samples: exact_bits(
-                &words,
-                base,
-                &ranges.layout.replay_sample_words,
-                state.replay_sample_capacity as usize,
-            )?,
-            last_learning_replay_key: resident_state.1,
-            pending_eligibility: pending,
-        };
-        GpuBrainCheckpointSnapshot::try_from_parts(parts)
+        extract_checkpoint_snapshot(
+            &words,
+            &brain_slot,
+            &ranges,
+            CheckpointExtractMeta {
+                organism_id: handle.organism_id(),
+                phenotype_hash: handle.phenotype_hash(),
+                slot: handle.slot(),
+                checkpoint_tick,
+                active_activation_side: active_side,
+                logical_dispatch_generation: resident_state.0,
+                last_learning_replay_key: resident_state.1,
+                pending_eligibility: resident_state.2,
+                pending_eligibility_record: resident_state.3,
+                learning_identity,
+            },
+        )
     }
 
     pub fn restore_brain(
@@ -2135,9 +1791,8 @@ impl GpuClosedLoopBackend {
         let neuron_count = brain_slot.record().neuron_count as usize;
         let recurrent_count = brain_slot.record().recurrent_synapse_count as usize;
         let synapse_count = brain_slot.record().synapse_count as usize;
-        let decoder_count = synapse_count
-            .checked_sub(recurrent_count)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let decoder_count =
+            synapse_count.checked_sub(recurrent_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         if parts.activation_a_bits.len() != neuron_count
             || parts.neuron_homeostasis_bits.len() != neuron_count * 2
             || parts.lifetime_bank_0_bits.len() != synapse_count
@@ -2176,26 +1831,17 @@ impl GpuClosedLoopBackend {
         state.active_weight_bank = u32::from(parts.active_weight_bank);
         state.active_eligibility_bank = u32::from(parts.active_eligibility_bank);
         state.pending_valid = u32::from(pending_receipt.is_some());
-        [
-            state.active_weight_generation_lo,
-            state.active_weight_generation_hi,
-        ] = split_pair(parts.active_weight_generation);
-        [
-            state.active_eligibility_generation_lo,
-            state.active_eligibility_generation_hi,
-        ] = split_pair(parts.active_eligibility_generation);
-        [
-            state.inactive_eligibility_generation_lo,
-            state.inactive_eligibility_generation_hi,
-        ] = split_pair(parts.inactive_eligibility_generation);
-        [state.replay_generation_lo, state.replay_generation_hi] =
-            split_pair(parts.replay_journal_generation);
+        [state.active_weight_generation_lo, state.active_weight_generation_hi] =
+            split_pair(parts.active_weight_generation);
+        [state.active_eligibility_generation_lo, state.active_eligibility_generation_hi] =
+            split_pair(parts.active_eligibility_generation);
+        [state.inactive_eligibility_generation_lo, state.inactive_eligibility_generation_hi] =
+            split_pair(parts.inactive_eligibility_generation);
+        [state.replay_generation_lo, state.replay_generation_hi] = split_pair(parts.replay_journal_generation);
         state.replay_cursor = parts.replay_journal_cursor;
         state.replay_event_count = parts.replay_journal_event_count;
-        [
-            state.transaction_generation_lo,
-            state.transaction_generation_hi,
-        ] = split_pair(parts.learning_transaction_generation);
+        [state.transaction_generation_lo, state.transaction_generation_hi] =
+            split_pair(parts.learning_transaction_generation);
         let buffer = self
             .class_buckets
             .get(&handle.class_id().raw())
@@ -2204,83 +1850,28 @@ impl GpuClosedLoopBackend {
             .buffers
             .neural_buffers()[6];
         for (range, words) in [
-            (
-                &ranges.layout.activation_a_words,
-                parts.activation_a_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.activation_b_words,
-                parts.activation_b_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.homeostasis_words,
-                parts.neuron_homeostasis_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.lifetime_weight_words,
-                parts.lifetime_bank_0_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.lifetime_weight_bank_1_words,
-                parts.lifetime_bank_1_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.fast_weight_words,
-                parts.fast_bank_0_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.fast_weight_bank_1_words,
-                parts.fast_bank_1_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.recurrent_eligibility_words,
-                parts.recurrent_eligibility_bank_0_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.recurrent_eligibility_bank_1_words,
-                parts.recurrent_eligibility_bank_1_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.decoder_eligibility_words,
-                parts.decoder_eligibility_bank_0_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.decoder_eligibility_bank_1_words,
-                parts.decoder_eligibility_bank_1_bits.as_slice(),
-            ),
-            (
-                &ranges.layout.replay_event_words,
-                bytemuck::cast_slice(parts.replay_events.as_slice()),
-            ),
-            (
-                &ranges.layout.replay_span_words,
-                bytemuck::cast_slice(parts.replay_spans.as_slice()),
-            ),
-            (
-                &ranges.layout.replay_sample_words,
-                parts.replay_samples.as_slice(),
-            ),
-            (
-                &ranges.layout.speech_payload_words,
-                restored_speech_words.as_slice(),
-            ),
+            (&ranges.layout.activation_a_words, parts.activation_a_bits.as_slice()),
+            (&ranges.layout.activation_b_words, parts.activation_b_bits.as_slice()),
+            (&ranges.layout.homeostasis_words, parts.neuron_homeostasis_bits.as_slice()),
+            (&ranges.layout.lifetime_weight_words, parts.lifetime_bank_0_bits.as_slice()),
+            (&ranges.layout.lifetime_weight_bank_1_words, parts.lifetime_bank_1_bits.as_slice()),
+            (&ranges.layout.fast_weight_words, parts.fast_bank_0_bits.as_slice()),
+            (&ranges.layout.fast_weight_bank_1_words, parts.fast_bank_1_bits.as_slice()),
+            (&ranges.layout.recurrent_eligibility_words, parts.recurrent_eligibility_bank_0_bits.as_slice()),
+            (&ranges.layout.recurrent_eligibility_bank_1_words, parts.recurrent_eligibility_bank_1_bits.as_slice()),
+            (&ranges.layout.decoder_eligibility_words, parts.decoder_eligibility_bank_0_bits.as_slice()),
+            (&ranges.layout.decoder_eligibility_bank_1_words, parts.decoder_eligibility_bank_1_bits.as_slice()),
+            (&ranges.layout.replay_event_words, bytemuck::cast_slice(parts.replay_events.as_slice())),
+            (&ranges.layout.replay_span_words, bytemuck::cast_slice(parts.replay_spans.as_slice())),
+            (&ranges.layout.replay_sample_words, parts.replay_samples.as_slice()),
+            (&ranges.layout.speech_payload_words, restored_speech_words.as_slice()),
             (&ranges.layout.learning_state_words, state.words()),
-            (
-                &ranges.layout.pending_eligibility_words,
-                pending_record.words(),
-            ),
+            (&ranges.layout.pending_eligibility_words, pending_record.words()),
         ] {
             write_exact_prefix(&self.queue, buffer, range, words)?;
         }
         let submission = self.queue.submit(std::iter::empty());
-        if self
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .is_err()
-        {
+        if self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err() {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
@@ -2292,15 +1883,10 @@ impl GpuClosedLoopBackend {
                 .bucket_for_handle_mut(handle)?;
             bucket
                 .pipelines
-                .restore_slot_active_side(
-                    handle.slot(),
-                    handle.generation(),
-                    parts.active_activation_side,
-                )
+                .restore_slot_active_side(handle.slot(), handle.generation(), parts.active_activation_side)
                 .map_err(map_gpu_contract_error)?;
-            let resident = bucket.slots[handle.slot() as usize]
-                .as_mut()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let resident =
+                bucket.slots[handle.slot() as usize].as_mut().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             resident.active_weight_generation = parts.active_weight_generation;
             resident.active_weight_bank = parts.active_weight_bank;
             resident.active_eligibility_generation = parts.active_eligibility_generation;
@@ -2345,11 +1931,7 @@ impl GpuClosedLoopBackend {
             .get(&staged.job_id.raw())
             .cloned()
             .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-        if job.handle != handle
-            || job.request != *request
-            || job.receipt.staged != *staged
-            || job.restored_completed
-        {
+        if job.handle != handle || job.request != *request || job.receipt.staged != *staged || job.restored_completed {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let snapshot = self.sleep_slot_snapshot(handle)?;
@@ -2362,16 +1944,11 @@ impl GpuClosedLoopBackend {
         let base = snapshot.ranges.mutable_state_words.start;
         let state: GpuSlotLearningStateRecord =
             record_from_range(&words, base, &snapshot.ranges.layout.learning_state_words)?;
-        let completion: GpuSleepCompletionRecord = record_from_absolute_start(
-            &words,
-            base,
-            snapshot.ranges.layout.diagnostic_words.start,
-        )?;
+        let completion: GpuSleepCompletionRecord =
+            record_from_absolute_start(&words, base, snapshot.ranges.layout.diagnostic_words.start)?;
         if state.active_weight_bank != u32::from(snapshot.active_weight_bank)
-            || join_pair([
-                state.active_weight_generation_lo,
-                state.active_weight_generation_hi,
-            ]) != snapshot.active_weight_generation
+            || join_pair([state.active_weight_generation_lo, state.active_weight_generation_hi])
+                != snapshot.active_weight_generation
             || state.replay_event_capacity != request.max_replay_events
             || state.replay_sample_capacity != request.max_replay_eligibility_samples
             || completion.schema_version != 1
@@ -2389,9 +1966,8 @@ impl GpuClosedLoopBackend {
         }
         let synapse_count = snapshot.brain_slot.record().synapse_count as usize;
         let recurrent_count = snapshot.brain_slot.record().recurrent_synapse_count as usize;
-        let decoder_count = synapse_count
-            .checked_sub(recurrent_count)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let decoder_count =
+            synapse_count.checked_sub(recurrent_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         let event_capacity = state.replay_event_capacity as usize;
         let sample_capacity = state.replay_sample_capacity as usize;
         let physical_spans = records_from_range::<GpuReplaySynapseSpanRecord>(
@@ -2434,12 +2010,7 @@ impl GpuClosedLoopBackend {
                 &snapshot.ranges.layout.lifetime_weight_bank_1_words,
                 synapse_count,
             )?,
-            fast_bank_0_bits: exact_bits(
-                &words,
-                base,
-                &snapshot.ranges.layout.fast_weight_words,
-                synapse_count,
-            )?,
+            fast_bank_0_bits: exact_bits(&words, base, &snapshot.ranges.layout.fast_weight_words, synapse_count)?,
             fast_bank_1_bits: exact_bits(
                 &words,
                 base,
@@ -2485,9 +2056,7 @@ impl GpuClosedLoopBackend {
         request.validate_contract()?;
         parts.validate()?;
         if self.sleep_jobs.contains_key(&staged.job_id.raw())
-            || self
-                .committed_sleep
-                .contains_key(&sleep_commit_key(handle, request.cycle_id))
+            || self.committed_sleep.contains_key(&sleep_commit_key(handle, request.cycle_id))
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
@@ -2504,22 +2073,16 @@ impl GpuClosedLoopBackend {
         )?;
         if replay.canonical_digest != request.replay_digest
             || self.build_sleep_replay_batch(handle)? != *replay
-            || self.prepare_sleep_consolidation(
-                handle,
-                ConsolidationIntent {
-                    cycle_id: request.cycle_id,
-                },
-                replay,
-            )? != *request
+            || self.prepare_sleep_consolidation(handle, ConsolidationIntent { cycle_id: request.cycle_id }, replay)?
+                != *request
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let parts = parts.into_parts();
         let synapse_count = snapshot.brain_slot.record().synapse_count as usize;
         let recurrent_count = snapshot.brain_slot.record().recurrent_synapse_count as usize;
-        let decoder_count = synapse_count
-            .checked_sub(recurrent_count)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let decoder_count =
+            synapse_count.checked_sub(recurrent_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         validate_completed_staging_against(
             handle,
             request,
@@ -2531,11 +2094,8 @@ impl GpuClosedLoopBackend {
         )?;
         let before_words = self.read_slot_mutable_words(handle, &snapshot.ranges)?;
         let base = snapshot.ranges.mutable_state_words.start;
-        let state: GpuSlotLearningStateRecord = record_from_range(
-            &before_words,
-            base,
-            &snapshot.ranges.layout.learning_state_words,
-        )?;
+        let state: GpuSlotLearningStateRecord =
+            record_from_range(&before_words, base, &snapshot.ranges.layout.learning_state_words)?;
         let (saved_active_lifetime, saved_active_fast) = if snapshot.active_weight_bank == 0 {
             (&parts.lifetime_bank_0_bits, &parts.fast_bank_0_bits)
         } else {
@@ -2543,38 +2103,16 @@ impl GpuClosedLoopBackend {
         };
         let (current_active_lifetime, current_active_fast) = if snapshot.active_weight_bank == 0 {
             (
-                exact_bits(
-                    &before_words,
-                    base,
-                    &snapshot.ranges.layout.lifetime_weight_words,
-                    synapse_count,
-                )?,
-                exact_bits(
-                    &before_words,
-                    base,
-                    &snapshot.ranges.layout.fast_weight_words,
-                    synapse_count,
-                )?,
+                exact_bits(&before_words, base, &snapshot.ranges.layout.lifetime_weight_words, synapse_count)?,
+                exact_bits(&before_words, base, &snapshot.ranges.layout.fast_weight_words, synapse_count)?,
             )
         } else {
             (
-                exact_bits(
-                    &before_words,
-                    base,
-                    &snapshot.ranges.layout.lifetime_weight_bank_1_words,
-                    synapse_count,
-                )?,
-                exact_bits(
-                    &before_words,
-                    base,
-                    &snapshot.ranges.layout.fast_weight_bank_1_words,
-                    synapse_count,
-                )?,
+                exact_bits(&before_words, base, &snapshot.ranges.layout.lifetime_weight_bank_1_words, synapse_count)?,
+                exact_bits(&before_words, base, &snapshot.ranges.layout.fast_weight_bank_1_words, synapse_count)?,
             )
         };
-        if current_active_lifetime != *saved_active_lifetime
-            || current_active_fast != *saved_active_fast
-        {
+        if current_active_lifetime != *saved_active_lifetime || current_active_fast != *saved_active_fast {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let buffer = self
@@ -2584,29 +2122,26 @@ impl GpuClosedLoopBackend {
             .bucket_for_handle(handle)?
             .buffers
             .neural_buffers()[6];
-        let (output_lifetime_range, output_fast_range, output_lifetime, output_fast) =
-            if staged.output_weight_bank == 0 {
-                (
-                    &snapshot.ranges.layout.lifetime_weight_words,
-                    &snapshot.ranges.layout.fast_weight_words,
-                    parts.lifetime_bank_0_bits.as_slice(),
-                    parts.fast_bank_0_bits.as_slice(),
-                )
-            } else {
-                (
-                    &snapshot.ranges.layout.lifetime_weight_bank_1_words,
-                    &snapshot.ranges.layout.fast_weight_bank_1_words,
-                    parts.lifetime_bank_1_bits.as_slice(),
-                    parts.fast_bank_1_bits.as_slice(),
-                )
-            };
+        let (output_lifetime_range, output_fast_range, output_lifetime, output_fast) = if staged.output_weight_bank == 0
+        {
+            (
+                &snapshot.ranges.layout.lifetime_weight_words,
+                &snapshot.ranges.layout.fast_weight_words,
+                parts.lifetime_bank_0_bits.as_slice(),
+                parts.fast_bank_0_bits.as_slice(),
+            )
+        } else {
+            (
+                &snapshot.ranges.layout.lifetime_weight_bank_1_words,
+                &snapshot.ranges.layout.fast_weight_bank_1_words,
+                parts.lifetime_bank_1_bits.as_slice(),
+                parts.fast_bank_1_bits.as_slice(),
+            )
+        };
         // Stage the inactive weights while retaining the exact input replay
         // and eligibility. The commit kernel applies their validated reset
         // only after the durable Completed permit has been admitted.
-        for (range, words) in [
-            (output_lifetime_range, output_lifetime),
-            (output_fast_range, output_fast),
-        ] {
+        for (range, words) in [(output_lifetime_range, output_lifetime), (output_fast_range, output_fast)] {
             write_exact_prefix(&self.queue, buffer, range, words)?;
         }
         let completion = GpuSleepCompletionRecord {
@@ -2630,8 +2165,7 @@ impl GpuClosedLoopBackend {
             snapshot.ranges.mutable_state_words.end,
             bytemuck::cast_slice(std::slice::from_ref(&completion)),
         )?;
-        let (header, payload_words) =
-            build_sleep_upload(handle, &snapshot, request, replay, staged.job_id)?;
+        let (header, payload_words) = build_sleep_upload(handle, &snapshot, request, replay, staged.job_id)?;
         let reset_word_count = reset_word_count(&snapshot, &state)?;
         let receipt = GpuSleepStagingReceipt {
             handle,
@@ -2644,24 +2178,13 @@ impl GpuClosedLoopBackend {
             hardware_receipt_generation: self.hardware.generation,
         };
         let submission = self.queue.submit(std::iter::empty());
-        if self
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .is_err()
-        {
+        if self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err() {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
-        self.next_sleep_job_id = self.next_sleep_job_id.max(
-            staged
-                .job_id
-                .raw()
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
-        );
+        self.next_sleep_job_id = self
+            .next_sleep_job_id
+            .max(staged.job_id.raw().checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?);
         self.sleep_jobs.insert(
             staged.job_id.raw(),
             GpuSleepJobState {
@@ -2707,15 +2230,9 @@ fn validate_completed_staging_against(
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
     let (lifetime, fast) = if staged.output_weight_bank == 0 {
-        (
-            f32_from_bits(&parts.lifetime_bank_0_bits)?,
-            f32_from_bits(&parts.fast_bank_0_bits)?,
-        )
+        (f32_from_bits(&parts.lifetime_bank_0_bits)?, f32_from_bits(&parts.fast_bank_0_bits)?)
     } else {
-        (
-            f32_from_bits(&parts.lifetime_bank_1_bits)?,
-            f32_from_bits(&parts.fast_bank_1_bits)?,
-        )
+        (f32_from_bits(&parts.lifetime_bank_1_bits)?, f32_from_bits(&parts.fast_bank_1_bits)?)
     };
     let output_digest = compute_gpu_sleep_output_weight_digest(
         handle.phenotype_hash(),
@@ -2762,10 +2279,7 @@ fn f32_from_bits(bits: &[u32]) -> Result<&[f32], ScaffoldContractError> {
 }
 
 fn diagnostic_q12(value: f32) -> Result<u32, ScaffoldContractError> {
-    if !value.is_finite()
-        || value.is_sign_negative()
-        || value > u32::MAX as f32 / SLEEP_DIAGNOSTIC_Q12
-    {
+    if !value.is_finite() || value.is_sign_negative() || value > u32::MAX as f32 / SLEEP_DIAGNOSTIC_Q12 {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
     Ok((value * SLEEP_DIAGNOSTIC_Q12).round() as u32)
@@ -2785,11 +2299,7 @@ fn write_exact_prefix(
     if words.is_empty() || words.len() > capacity {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
-    queue.write_buffer(
-        buffer,
-        u64::from(range.start) * 4,
-        bytemuck::cast_slice(words),
-    );
+    queue.write_buffer(buffer, u64::from(range.start) * 4, bytemuck::cast_slice(words));
     Ok(())
 }
 
@@ -2800,13 +2310,8 @@ fn write_words_at_offset(
     heap_end: u32,
     words: &[u32],
 ) -> Result<(), ScaffoldContractError> {
-    let word_count = u32::try_from(words.len())
-        .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
-    if words.is_empty()
-        || start
-            .checked_add(word_count)
-            .is_none_or(|end| end > heap_end)
-    {
+    let word_count = u32::try_from(words.len()).map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    if words.is_empty() || start.checked_add(word_count).is_none_or(|end| end > heap_end) {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
     queue.write_buffer(buffer, u64::from(start) * 4, bytemuck::cast_slice(words));
@@ -2823,9 +2328,7 @@ fn validate_pending_joint_payload(
     range: &std::ops::Range<u32>,
 ) -> Result<(), ScaffoldContractError> {
     let payload = local_slice(words, base, range)?;
-    let packed = payload
-        .get(2..4)
-        .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+    let packed = payload.get(2..4).ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
     if let Some(joint) = receipt.identity().joint_selection() {
         if packed != crate::pack_joint_motor_candidates(joint.candidate_slots()) {
             return Err(ScaffoldContractError::LearningEvidenceMismatch);
@@ -2904,7 +2407,7 @@ mod tests {
     }
 
     #[test]
-    fn simulation_clock_empty_journal_rejects_unanchored_active_traces_on_either_bank() {
+    fn simulation_clock_empty_journal_and_exact_restore_preserve_anchor_and_digest() {
         for bank in [0, 1] {
             for decoder in [false, true] {
                 let mut parts = clock_checkpoint();
@@ -2922,10 +2425,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn simulation_clock_exact_restore_preserves_high_tick_anchor_and_digest_binding() {
         let mut parts = clock_checkpoint();
         let tick = (1_u64 << 32) + 900;
         parts.checkpoint_tick = Tick::new(tick + 1);
@@ -2935,18 +2434,8 @@ mod tests {
         let digest = snapshot.canonical_digest();
         let mut restored = snapshot.into_parts();
         assert_eq!(join_pair(restored.replay_events[0].originating_tick), tick);
-        assert_eq!(
-            GpuBrainCheckpointSnapshot::try_from_parts(restored.clone())
-                .unwrap()
-                .canonical_digest(),
-            digest
-        );
+        assert_eq!(GpuBrainCheckpointSnapshot::try_from_parts(restored.clone()).unwrap().canonical_digest(), digest);
         restored.replay_events[0].originating_tick = split_pair(tick - 1);
-        assert_ne!(
-            GpuBrainCheckpointSnapshot::try_from_parts(restored)
-                .unwrap()
-                .canonical_digest(),
-            digest
-        );
+        assert_ne!(GpuBrainCheckpointSnapshot::try_from_parts(restored).unwrap().canonical_digest(), digest);
     }
 }

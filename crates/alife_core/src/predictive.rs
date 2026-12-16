@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionCandidate, ActionId, ActionKind, ActionTarget, CanonicalDigestBuilder, ChannelCommand,
-    ExperienceSequenceId, MotorChannel, MotorCommandBundle, NormalizedScalar, OrganismId,
-    ScaffoldContractError, Tick, Validate, Vec3f, MAX_MOTOR_CHANNELS, MAX_MOTOR_PAYLOAD_VALUES,
+    ActionCandidate, ActionId, ActionKind, ActionTarget, CanonicalDigestBuilder, ChannelCommand, ExperienceSequenceId,
+    MotorChannel, MotorCommandBundle, NormalizedScalar, OrganismId, ScaffoldContractError, Tick, Validate, Vec3f,
+    MAX_MOTOR_CHANNELS, MAX_MOTOR_PAYLOAD_VALUES,
 };
 
 pub const PREDICTION_TARGET_SCHEMA_VERSION: u16 = 3;
@@ -23,10 +23,8 @@ pub const DEFAULT_PREDICTOR_LEARNING_RATE: f32 = 0.25;
 
 const MOTOR_CONTINUOUS_COMPONENTS: usize = 14;
 const MOTOR_CHANNEL_IDENTITIES: usize = 5 + 256;
-const MAX_PREDICTOR_ROWS: usize = MAX_PREDICTOR_CATEGORIES
-    + MOTOR_CHANNEL_IDENTITIES * MOTOR_CONTINUOUS_COMPONENTS
-    + MAX_SEMANTIC_STATE_VALUES
-    + 1;
+const MAX_PREDICTOR_ROWS: usize =
+    MAX_PREDICTOR_CATEGORIES + MOTOR_CHANNEL_IDENTITIES * MOTOR_CONTINUOUS_COMPONENTS + MAX_SEMANTIC_STATE_VALUES + 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,36 +58,26 @@ impl SemanticStateVector {
         state.validate_contract()?;
         Ok(state)
     }
-
     pub fn from_slice(values: &[f32]) -> Result<Self, ScaffoldContractError> {
         Self::new(values.to_vec())
     }
-
     pub const fn len(&self) -> usize {
         self.values.len()
     }
-
     pub const fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
-
     pub fn variance(&self) -> Result<f32, ScaffoldContractError> {
         self.validate_contract()?;
         feature_variance(&self.values)
     }
-
     pub fn mean_absolute_distance(&self, other: &Self) -> Result<f32, ScaffoldContractError> {
         self.validate_contract()?;
         other.validate_contract()?;
         if self.abi_version != other.abi_version || self.values.len() != other.values.len() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        let distance = self
-            .values
-            .iter()
-            .zip(&other.values)
-            .map(|(left, right)| (*left - *right).abs())
-            .sum::<f32>()
+        let distance = self.values.iter().zip(&other.values).map(|(left, right)| (*left - *right).abs()).sum::<f32>()
             / self.values.len() as f32;
         if distance.is_finite() {
             Ok(distance.clamp(0.0, 1.0))
@@ -97,7 +85,6 @@ impl SemanticStateVector {
             Err(ScaffoldContractError::NonFiniteFloat)
         }
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-SEMANTIC-STATE-V1");
@@ -161,7 +148,6 @@ impl MotorChannelFactor {
         factor.validate_contract()?;
         Ok(factor)
     }
-
     fn for_each_continuous_feature(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
         use MotorContinuousComponent::*;
         let channel = self.channel.canonical_key();
@@ -169,62 +155,30 @@ impl MotorChannelFactor {
         let values = [
             (Presence, 1.0),
             (Intensity, self.intensity),
-            (
-                Duration,
-                self.duration_ticks as f32 / (self.duration_ticks as f32 + 1.0),
-            ),
+            (Duration, self.duration_ticks as f32 / (self.duration_ticks as f32 + 1.0)),
             (DirectionX, signed_unit(self.direction.x)),
             (DirectionY, signed_unit(self.direction.y)),
             (DirectionZ, signed_unit(self.direction.z)),
             (StandOff, bounded_unit(self.stand_off_distance)),
             (Confidence, self.confidence),
             (TargetPresent, if self.target.is_some() { 1.0 } else { 0.0 }),
-            (
-                TargetPositionPresent,
-                if position.is_some() { 1.0 } else { 0.0 },
-            ),
-            (
-                TargetPositionX,
-                position.map_or(0.0, |position| signed_unit(position.x)),
-            ),
-            (
-                TargetPositionY,
-                position.map_or(0.0, |position| signed_unit(position.y)),
-            ),
-            (
-                TargetPositionZ,
-                position.map_or(0.0, |position| signed_unit(position.z)),
-            ),
-            (
-                PayloadLength,
-                self.payload.len() as f32 / MAX_MOTOR_PAYLOAD_VALUES as f32,
-            ),
+            (TargetPositionPresent, if position.is_some() { 1.0 } else { 0.0 }),
+            (TargetPositionX, position.map_or(0.0, |position| signed_unit(position.x))),
+            (TargetPositionY, position.map_or(0.0, |position| signed_unit(position.y))),
+            (TargetPositionZ, position.map_or(0.0, |position| signed_unit(position.z))),
+            (PayloadLength, self.payload.len() as f32 / MAX_MOTOR_PAYLOAD_VALUES as f32),
         ];
         for (component, value) in values {
-            f(
-                PredictionFeatureKey::Continuous { channel, component },
-                value,
-            );
+            f(PredictionFeatureKey::Continuous { channel, component }, value);
         }
     }
-
     fn for_each_category_feature(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
         let channel = self.channel.canonical_key();
+        f(PredictionFeatureKey::Category { channel, category: MotorCategory::Primitive(self.primitive.raw()) }, 1.0);
         f(
             PredictionFeatureKey::Category {
                 channel,
-                category: MotorCategory::Primitive(self.primitive.raw()),
-            },
-            1.0,
-        );
-        f(
-            PredictionFeatureKey::Category {
-                channel,
-                category: MotorCategory::TargetEntity(
-                    self.target
-                        .and_then(|target| target.entity)
-                        .map(|id| id.raw()),
-                ),
+                category: MotorCategory::TargetEntity(self.target.and_then(|target| target.entity).map(|id| id.raw())),
             },
             1.0,
         );
@@ -232,10 +186,7 @@ impl MotorChannelFactor {
             f(
                 PredictionFeatureKey::Category {
                     channel,
-                    category: MotorCategory::Payload {
-                        position: position as u8,
-                        value: *value,
-                    },
+                    category: MotorCategory::Payload { position: position as u8, value: *value },
                 },
                 1.0,
             );
@@ -248,7 +199,6 @@ impl MotorChannelFactor {
             1.0,
         );
     }
-
     #[cfg(test)]
     fn features(&self) -> Vec<(PredictionFeatureKey, f32)> {
         let mut features = Vec::with_capacity(MOTOR_CONTINUOUS_COMPONENTS + 3 + self.payload.len());
@@ -299,43 +249,30 @@ impl JointMotorCondition {
         condition.validate_contract()?;
         Ok(condition)
     }
-
     pub fn from_bundle(bundle: &MotorCommandBundle) -> Result<Self, ScaffoldContractError> {
         bundle.validate_contract()?;
         Self::from_validated_bundle(bundle)
     }
-
-    pub fn from_validated_bundle(
-        bundle: &MotorCommandBundle,
-    ) -> Result<Self, ScaffoldContractError> {
-        bundle
-            .channels
-            .iter()
-            .map(MotorChannelFactor::from_command)
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(Self::new)
+    pub fn from_validated_bundle(bundle: &MotorCommandBundle) -> Result<Self, ScaffoldContractError> {
+        bundle.channels.iter().map(MotorChannelFactor::from_command).collect::<Result<Vec<_>, _>>().and_then(Self::new)
     }
 
     /// Constructs the exact single-channel `JointMotorCondition` corresponding to
     /// `candidate.to_command(...)` followed by
     /// `arbitrate_gpu_selected_command_into_factorized_bundle(...)`, without
     /// allocating intermediate command or bundle structs.
-    pub fn from_single_candidate_direct(
-        candidate: &ActionCandidate,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_single_candidate_direct(candidate: &ActionCandidate) -> Result<Self, ScaffoldContractError> {
         let channel = match candidate.kind {
-            ActionKind::Idle
-            | ActionKind::Hold
-            | ActionKind::Rest
-            | ActionKind::Inspect
-            | ActionKind::Gesture => MotorChannel::Posture,
+            ActionKind::Idle | ActionKind::Hold | ActionKind::Rest | ActionKind::Inspect | ActionKind::Gesture => {
+                MotorChannel::Posture
+            }
             ActionKind::Move => MotorChannel::Locomotion,
             ActionKind::Look => MotorChannel::Orientation,
             ActionKind::Interact | ActionKind::Write => MotorChannel::Manipulation,
             ActionKind::Vocalize => MotorChannel::Vocal,
         };
-        let target = (candidate.target.entity.is_some() || candidate.target.position.is_some())
-            .then_some(candidate.target);
+        let target =
+            (candidate.target.entity.is_some() || candidate.target.position.is_some()).then_some(candidate.target);
         let factor = MotorChannelFactor {
             channel,
             primitive: candidate.action_id,
@@ -355,7 +292,6 @@ impl JointMotorCondition {
             channels: vec![factor],
         })
     }
-
     fn for_each_feature_sorted(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
         // `self.channels` is strictly ascending by `channel.canonical_key()`.
         // `PredictionFeatureKey` orders all `Continuous { channel, component }`
@@ -368,21 +304,12 @@ impl JointMotorCondition {
             factor.for_each_category_feature(&mut f);
         }
     }
-
     fn category_count(&self) -> usize {
-        self.channels
-            .iter()
-            .map(|factor| 3 + factor.payload.len())
-            .sum()
+        self.channels.iter().map(|factor| 3 + factor.payload.len()).sum()
     }
-
     #[cfg(test)]
     fn features(&self) -> Vec<(PredictionFeatureKey, f32)> {
-        let mut features = self
-            .channels
-            .iter()
-            .flat_map(MotorChannelFactor::features)
-            .collect::<Vec<_>>();
+        let mut features = self.channels.iter().flat_map(MotorChannelFactor::features).collect::<Vec<_>>();
         features.sort_by(|left, right| left.0.cmp(&right.0));
         features
     }
@@ -404,7 +331,6 @@ impl JointMotorCondition {
             Err(ScaffoldContractError::NonFiniteFloat)
         }
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-JOINT-MOTOR-CONDITION-V2");
@@ -459,10 +385,7 @@ impl Validate for JointMotorCondition {
             || self.abi_version != JOINT_MOTOR_CONDITION_ABI_V2
             || self.channels.is_empty()
             || self.channels.len() > MAX_MOTOR_CHANNELS
-            || self
-                .channels
-                .windows(2)
-                .any(|pair| pair[0].channel.canonical_key() >= pair[1].channel.canonical_key())
+            || self.channels.windows(2).any(|pair| pair[0].channel.canonical_key() >= pair[1].channel.canonical_key())
         {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
@@ -503,21 +426,14 @@ enum MotorCategory {
 enum PredictionFeatureKey {
     Bias,
     Semantic(u8),
-    Continuous {
-        channel: u16,
-        component: MotorContinuousComponent,
-    },
-    Category {
-        channel: u16,
-        category: MotorCategory,
-    },
+    Continuous { channel: u16, component: MotorContinuousComponent },
+    Category { channel: u16, category: MotorCategory },
 }
 
 impl PredictionFeatureKey {
     fn is_category(&self) -> bool {
         matches!(self, Self::Category { .. })
     }
-
     fn validate(&self, semantic_count: usize) -> Result<(), ScaffoldContractError> {
         let channel = match self {
             Self::Bias => return Ok(()),
@@ -532,9 +448,7 @@ impl PredictionFeatureKey {
                     MotorCategory::TargetEntity(Some(id)) if *id == 0 => {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence)
                     }
-                    MotorCategory::Payload { position, .. }
-                        if usize::from(*position) >= MAX_MOTOR_PAYLOAD_VALUES =>
-                    {
+                    MotorCategory::Payload { position, .. } if usize::from(*position) >= MAX_MOTOR_PAYLOAD_VALUES => {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence)
                     }
                     _ => {}
@@ -558,9 +472,7 @@ struct PredictorWeightRow {
     weights: Vec<f32>,
 }
 
-fn deserialize_bounded_vec<'de, D, T, const LIMIT: usize>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error>
+fn deserialize_bounded_vec<'de, D, T, const LIMIT: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -571,10 +483,7 @@ where
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
             write!(formatter, "at most {LIMIT} predictor entries")
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
             if sequence.size_hint().is_some_and(|size| size > LIMIT) {
                 return Err(serde::de::Error::custom("predictor entry limit exceeded"));
             }
@@ -591,15 +500,11 @@ where
     deserializer.deserialize_seq(Visitor::<T, LIMIT>(std::marker::PhantomData))
 }
 
-fn deserialize_prediction_weights<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<f32>, D::Error> {
+fn deserialize_prediction_weights<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<f32>, D::Error> {
     deserialize_bounded_vec::<D, f32, MAX_SEMANTIC_STATE_VALUES>(deserializer)
 }
 
-fn deserialize_motor_payload<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<u32>, D::Error> {
+fn deserialize_motor_payload<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
     deserialize_bounded_vec::<D, u32, MAX_MOTOR_PAYLOAD_VALUES>(deserializer)
 }
 
@@ -610,9 +515,7 @@ fn deserialize_motor_channels<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct BoundedPredictorRows(
-    #[serde(deserialize_with = "deserialize_prediction_rows")] Vec<PredictorWeightRow>,
-);
+struct BoundedPredictorRows(#[serde(deserialize_with = "deserialize_prediction_rows")] Vec<PredictorWeightRow>);
 
 fn deserialize_prediction_rows<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -696,9 +599,7 @@ pub struct GroundedSuccessorPredictor {
 }
 
 #[derive(Deserialize)]
-struct EmptyLegacyWeights(
-    #[serde(deserialize_with = "deserialize_empty_legacy_weights")] Vec<serde::de::IgnoredAny>,
-);
+struct EmptyLegacyWeights(#[serde(deserialize_with = "deserialize_empty_legacy_weights")] Vec<serde::de::IgnoredAny>);
 
 fn deserialize_empty_legacy_weights<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -724,8 +625,12 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = match wire.schema_version {
-            Some(version) if version == GROUNDED_PREDICTOR_ABI_VERSION
-                && wire.weights.is_none() && wire.input_feature_count.is_none() => Self {
+            Some(version)
+                if version == GROUNDED_PREDICTOR_ABI_VERSION
+                    && wire.weights.is_none()
+                    && wire.input_feature_count.is_none() =>
+            {
+                Self {
                     schema_version: version,
                     semantic_state_abi: wire.semantic_state_abi,
                     semantic_state_count: wire.semantic_state_count,
@@ -733,21 +638,25 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
                     learning_rate: wire.learning_rate,
                     rows: wire.rows.ok_or_else(|| serde::de::Error::custom("missing predictor rows"))?.0,
                     last_update: wire.last_update,
-                },
-            None if wire.semantic_state_abi == 0 && wire.semantic_state_count == 0
-                && wire.motor_condition_abi == 0 && wire.input_feature_count == Some(0)
-                && wire.rows.is_none() && wire.weights.as_ref().is_some_and(|weights| weights.0.is_empty())
-                && wire.last_update.is_none() => Self {
-                    learning_rate: wire.learning_rate,
-                    ..Self::default()
-                },
-            _ => return Err(serde::de::Error::custom(
-                "unsupported predictor ABI: acquired legacy weights cannot be reset or reinterpreted",
-            )),
+                }
+            }
+            None if wire.semantic_state_abi == 0
+                && wire.semantic_state_count == 0
+                && wire.motor_condition_abi == 0
+                && wire.input_feature_count == Some(0)
+                && wire.rows.is_none()
+                && wire.weights.as_ref().is_some_and(|weights| weights.0.is_empty())
+                && wire.last_update.is_none() =>
+            {
+                Self { learning_rate: wire.learning_rate, ..Self::default() }
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "unsupported predictor ABI: acquired legacy weights cannot be reset or reinterpreted",
+                ))
+            }
         };
-        value
-            .validate_contract()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_contract().map_err(serde::de::Error::custom)?;
         Ok(value)
     }
 }
@@ -786,14 +695,10 @@ pub struct PreparedSuccessorSource {
 
 impl GroundedSuccessorPredictor {
     pub fn with_learning_rate(learning_rate: f32) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            learning_rate,
-            ..Self::default()
-        };
+        let value = Self { learning_rate, ..Self::default() };
         value.validate_contract()?;
         Ok(value)
     }
-
     pub fn prepare_source_state(
         &self,
         source_state: &SemanticStateVector,
@@ -811,8 +716,7 @@ impl GroundedSuccessorPredictor {
         let mut row_cursor = 0;
         if let Some(first) = self.rows.first() {
             if first.key == PredictionFeatureKey::Bias {
-                for (prediction, weight) in base_predicted_successor.iter_mut().zip(&first.weights)
-                {
+                for (prediction, weight) in base_predicted_successor.iter_mut().zip(&first.weights) {
                     *prediction += weight * source_scale;
                 }
                 row_cursor = 1;
@@ -823,21 +727,15 @@ impl GroundedSuccessorPredictor {
             if let Ok(offset) = self.rows[row_cursor..].binary_search_by(|row| row.key.cmp(&key)) {
                 let row_idx = row_cursor + offset;
                 let scaled = *value * source_scale;
-                for (prediction, weight) in base_predicted_successor
-                    .iter_mut()
-                    .zip(&self.rows[row_idx].weights)
-                {
+                for (prediction, weight) in base_predicted_successor.iter_mut().zip(&self.rows[row_idx].weights) {
                     *prediction += weight * scaled;
                 }
                 row_cursor = row_idx + 1;
             }
         }
-        let motor_row_start = self.rows.partition_point(|row| {
-            matches!(
-                row.key,
-                PredictionFeatureKey::Bias | PredictionFeatureKey::Semantic(_)
-            )
-        });
+        let motor_row_start = self
+            .rows
+            .partition_point(|row| matches!(row.key, PredictionFeatureKey::Bias | PredictionFeatureKey::Semantic(_)));
         let stored_categorical_keys = self.stored_category_count() as u16;
         Ok(PreparedSuccessorSource {
             semantic_state_abi: source_state.abi_version,
@@ -847,7 +745,6 @@ impl GroundedSuccessorPredictor {
             motor_row_start,
         })
     }
-
     pub fn predict_prepared(
         &self,
         prepared: &PreparedSuccessorSource,
@@ -879,10 +776,7 @@ impl GroundedSuccessorPredictor {
                     if key.is_category() {
                         modelled_categories += 1;
                     }
-                    for (prediction, weight) in predicted_successor
-                        .iter_mut()
-                        .zip(&motor_rows[row_idx].weights)
-                    {
+                    for (prediction, weight) in predicted_successor.iter_mut().zip(&motor_rows[row_idx].weights) {
                         *prediction += weight * value;
                     }
                     search_from = row_idx;
@@ -915,7 +809,6 @@ impl GroundedSuccessorPredictor {
             },
         })
     }
-
     pub fn predict(
         &self,
         source_state: &SemanticStateVector,
@@ -934,10 +827,7 @@ impl GroundedSuccessorPredictor {
                     if key.is_category() {
                         modelled_categories += 1;
                     }
-                    for (prediction, weight) in predicted_successor
-                        .iter_mut()
-                        .zip(&self.rows[index].weights)
-                    {
+                    for (prediction, weight) in predicted_successor.iter_mut().zip(&self.rows[index].weights) {
                         *prediction += weight * value;
                     }
                 }
@@ -972,11 +862,7 @@ impl GroundedSuccessorPredictor {
     pub const fn has_acquired_state(&self) -> bool {
         self.semantic_state_abi != 0 && self.last_update.is_some()
     }
-
-    pub fn observe(
-        &mut self,
-        receipt: &PredictionTargetReceipt,
-    ) -> Result<PredictionUpdate, ScaffoldContractError> {
+    pub fn observe(&mut self, receipt: &PredictionTargetReceipt) -> Result<PredictionUpdate, ScaffoldContractError> {
         receipt.validate_contract()?;
         self.validate_contract()?;
         let mut prediction = self.predict(&receipt.source_state, &receipt.motor_condition)?;
@@ -993,10 +879,7 @@ impl GroundedSuccessorPredictor {
         frozen: &SuccessorPrediction,
     ) -> Result<PredictionUpdate, ScaffoldContractError> {
         receipt.validate_contract()?;
-        if !self.learning_rate.is_finite()
-            || !(0.0..=1.0).contains(&self.learning_rate)
-            || self.learning_rate == 0.0
-        {
+        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) || self.learning_rate == 0.0 {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.validate_runtime_shape(&receipt.source_state, &receipt.motor_condition)?;
@@ -1014,11 +897,8 @@ impl GroundedSuccessorPredictor {
         let mut prediction = frozen.clone();
         prediction.source_digest = receipt.source_digest;
         let features = predictor_inputs(&receipt.source_state, &receipt.motor_condition);
-        let semantic_state_count = if self.semantic_state_abi == 0 {
-            receipt.source_state.len()
-        } else {
-            self.semantic_state_count
-        };
+        let semantic_state_count =
+            if self.semantic_state_abi == 0 { receipt.source_state.len() } else { self.semantic_state_count };
         // Stage only touched and newly admitted weight rows so invalid input or
         // overflow cannot partly allocate categories, change coefficients, or
         // replace the last forecast — without cloning untouched predictor rows.
@@ -1050,10 +930,7 @@ impl GroundedSuccessorPredictor {
                     }
                     key.validate(semantic_state_count)?;
                     let slot = staged_new.len();
-                    staged_new.push(PredictorWeightRow {
-                        key,
-                        weights: vec![0.0; semantic_state_count],
-                    });
+                    staged_new.push(PredictorWeightRow { key, weights: vec![0.0; semantic_state_count] });
                     active.push((ActiveRow::New(slot), value));
                 }
             }
@@ -1066,11 +943,8 @@ impl GroundedSuccessorPredictor {
         let mut error = Vec::with_capacity(receipt.target_state.len());
         let mut squared_error = 0.0;
         let mut absolute_error = 0.0;
-        for (output, (predicted, target)) in prediction
-            .predicted_successor
-            .iter()
-            .zip(&receipt.target_state.values)
-            .enumerate()
+        for (output, (predicted, target)) in
+            prediction.predicted_successor.iter().zip(&receipt.target_state.values).enumerate()
         {
             let difference = *target - *predicted;
             error.push(difference);
@@ -1117,15 +991,12 @@ impl GroundedSuccessorPredictor {
         self.validate_contract()?;
         Ok(update)
     }
-
     pub fn last_update(&self) -> Option<&PredictionUpdate> {
         self.last_update.as_ref()
     }
-
     pub fn stored_category_count(&self) -> usize {
         self.rows.len() - self.rows.partition_point(|row| !row.key.is_category())
     }
-
     fn validate_runtime_shape(
         &self,
         source_state: &SemanticStateVector,
@@ -1153,15 +1024,11 @@ impl Validate for GroundedSuccessorPredictor {
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        if !self.learning_rate.is_finite()
-            || !(0.0..=1.0).contains(&self.learning_rate)
-            || self.learning_rate == 0.0
-        {
+        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) || self.learning_rate == 0.0 {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         if self.semantic_state_abi == 0 {
-            if self.semantic_state_count != 0 || !self.rows.is_empty() || self.last_update.is_some()
-            {
+            if self.semantic_state_count != 0 || !self.rows.is_empty() || self.last_update.is_some() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
             return Ok(());
@@ -1170,10 +1037,7 @@ impl Validate for GroundedSuccessorPredictor {
             || !(2..=MAX_SEMANTIC_STATE_VALUES).contains(&self.semantic_state_count)
             || self.rows.windows(2).any(|rows| rows[0].key >= rows[1].key)
             || self.last_update.is_none()
-            || self
-                .rows
-                .first()
-                .is_none_or(|row| row.key != PredictionFeatureKey::Bias)
+            || self.rows.first().is_none_or(|row| row.key != PredictionFeatureKey::Bias)
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -1185,17 +1049,13 @@ impl Validate for GroundedSuccessorPredictor {
         }
         for row in &self.rows {
             row.key.validate(self.semantic_state_count)?;
-            if row.weights.len() != self.semantic_state_count
-                || row.weights.iter().any(|weight| !weight.is_finite())
-            {
+            if row.weights.len() != self.semantic_state_count || row.weights.iter().any(|weight| !weight.is_finite()) {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
         }
         if let Some(update) = &self.last_update {
             validate_prediction_update(update, self.semantic_state_count)?;
-            if usize::from(update.prediction.category_coverage.stored_categorical_keys)
-                > self.stored_category_count()
-            {
+            if usize::from(update.prediction.category_coverage.stored_categorical_keys) > self.stored_category_count() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
         }
@@ -1263,7 +1123,6 @@ impl PredictionTargetReceipt {
         receipt.validate_contract()?;
         Ok(receipt)
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-PREDICTION-TARGET-V3");
@@ -1288,19 +1147,15 @@ impl PredictionTargetReceipt {
         builder.write_f32(self.successor_observed_distance)?;
         Ok(builder.finish256())
     }
-
     pub const fn target_digest(&self) -> [u64; 4] {
         self.target_digest
     }
-
     pub const fn source_state(&self) -> &SemanticStateVector {
         &self.source_state
     }
-
     pub const fn motor_condition(&self) -> &JointMotorCondition {
         &self.motor_condition
     }
-
     pub const fn target_state(&self) -> &SemanticStateVector {
         &self.target_state
     }
@@ -1331,10 +1186,7 @@ impl Validate for PredictionTargetReceipt {
             || self.target_state.canonical_digest()? != self.target_digest
             || self.target_component_variance != self.target_state.variance()?
             || self.motor_condition_magnitude != self.motor_condition.mean_feature_magnitude()?
-            || self.successor_observed_distance
-                != self
-                    .source_state
-                    .mean_absolute_distance(&self.target_state)?
+            || self.successor_observed_distance != self.source_state.mean_absolute_distance(&self.target_state)?
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -1352,22 +1204,15 @@ fn predictor_inputs(
     // unit indicators rather than acquiring a geometry from their logical IDs.
     let source_scale = ((1 + source_state.len()) as f32).sqrt().recip();
     let channel_scale = (MOTOR_CONTINUOUS_COMPONENTS as f32).sqrt().recip();
-    let motor_feature_count = motor_condition.channels.len() * MOTOR_CONTINUOUS_COMPONENTS
-        + motor_condition.category_count();
+    let motor_feature_count =
+        motor_condition.channels.len() * MOTOR_CONTINUOUS_COMPONENTS + motor_condition.category_count();
     let mut inputs = Vec::with_capacity(1 + source_state.len() + motor_feature_count);
     inputs.push((PredictionFeatureKey::Bias, source_scale));
     for (index, value) in source_state.values.iter().enumerate() {
-        inputs.push((
-            PredictionFeatureKey::Semantic(index as u8),
-            *value * source_scale,
-        ));
+        inputs.push((PredictionFeatureKey::Semantic(index as u8), *value * source_scale));
     }
     motor_condition.for_each_feature_sorted(|key, value| {
-        let scale = if matches!(key, PredictionFeatureKey::Continuous { .. }) {
-            channel_scale
-        } else {
-            1.0
-        };
+        let scale = if matches!(key, PredictionFeatureKey::Continuous { .. }) { channel_scale } else { 1.0 };
         inputs.push((key, value * scale));
     });
     inputs
@@ -1381,16 +1226,9 @@ fn validate_prediction_update(
         || update.error.len() != semantic_state_count
         || !(0.0..=1.0).contains(&update.mean_squared_error)
         || !(0.0..=1.0).contains(&update.mean_absolute_error)
-        || update
-            .error
-            .iter()
-            .any(|value| !(-1.0..=1.0).contains(value))
+        || update.error.iter().any(|value| !(-1.0..=1.0).contains(value))
         || update.prediction.predicted_successor.len() != semantic_state_count
-        || update
-            .prediction
-            .predicted_successor
-            .iter()
-            .any(|value| !(0.0..=1.0).contains(value))
+        || update.prediction.predicted_successor.iter().any(|value| !(0.0..=1.0).contains(value))
     {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
@@ -1449,9 +1287,8 @@ fn write_words(builder: &mut CanonicalDigestBuilder, words: [u64; 4]) {
 mod tests {
     use super::*;
     use crate::{
-        arbitrate_gpu_selected_command_into_factorized_bundle, BoundedMotorPayload,
-        CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef, Confidence,
-        DurationTicks, Intensity, WorldEntityId,
+        arbitrate_gpu_selected_command_into_factorized_bundle, BoundedMotorPayload, CandidateActionFamily,
+        CandidateFeatureVector, CandidateObservationRef, Confidence, DurationTicks, Intensity, WorldEntityId,
     };
 
     #[test]
@@ -1459,10 +1296,7 @@ mod tests {
         let mut vocal = ChannelCommand::new(
             MotorChannel::Vocal,
             ActionId(12),
-            Some(ActionTarget::new(
-                Some(WorldEntityId(77)),
-                Some(Vec3f::new(1.5, 0.25, -2.0)),
-            )),
+            Some(ActionTarget::new(Some(WorldEntityId(77)), Some(Vec3f::new(1.5, 0.25, -2.0)))),
             Vec3f::new(0.5, 0.0, -0.5),
             Intensity::new(0.75).unwrap(),
             DurationTicks::new(3),
@@ -1484,13 +1318,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let bundle = MotorCommandBundle::new(
-            OrganismId(1),
-            ExperienceSequenceId(1),
-            Tick(1),
-            vec![loco, vocal],
-        )
-        .unwrap();
+        let bundle =
+            MotorCommandBundle::new(OrganismId(1), ExperienceSequenceId(1), Tick(1), vec![loco, vocal]).unwrap();
         let condition = JointMotorCondition::from_bundle(&bundle).unwrap();
         let expected = condition.features();
         let mut streamed = Vec::new();
@@ -1530,9 +1359,7 @@ mod tests {
                 DurationTicks::new(2),
             )
             .unwrap();
-            let command = candidate
-                .to_command(OrganismId(1), candidate.sensor_confidence)
-                .unwrap();
+            let command = candidate.to_command(OrganismId(1), candidate.sensor_confidence).unwrap();
             let bundle = arbitrate_gpu_selected_command_into_factorized_bundle(
                 OrganismId(1),
                 ExperienceSequenceId(1),
@@ -1581,14 +1408,11 @@ mod tests {
         )
         .unwrap();
         let prepared = predictor.prepare_source_state(&source).unwrap();
-        let mut forecast = predictor
-            .predict_prepared(&prepared, &source, &condition)
-            .unwrap();
+        let mut forecast = predictor.predict_prepared(&prepared, &source, &condition).unwrap();
         forecast.source_digest = receipt.source_digest;
         let first = predictor.observe_frozen(&receipt, &forecast).unwrap();
         assert!(predictor.has_acquired_state());
         assert_eq!(predictor.last_update(), Some(&first));
-
         // Corrupted frozen forecast must leave predictor state completely unchanged.
         let snapshot = predictor.clone();
         let mut bad_forecast = forecast.clone();

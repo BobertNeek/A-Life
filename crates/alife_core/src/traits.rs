@@ -22,11 +22,7 @@ impl SemanticPriorRequest {
     ) -> Result<Self, crate::ScaffoldContractError> {
         organism_id.validate()?;
         sequence_id.validate()?;
-        Ok(Self {
-            organism_id,
-            sequence_id,
-            private_to_organism: true,
-        })
+        Ok(Self { organism_id, sequence_id, private_to_organism: true })
     }
 }
 
@@ -60,11 +56,7 @@ impl Validate for SemanticPriorPacket {
             || !self.plasticity_modulation.is_finite()
             || !(0.0..=SEMANTIC_PRIOR_MAX_GAIN).contains(&self.plasticity_modulation)
             || self.expires_at_tick.raw() < self.issued_at_tick.raw()
-            || self
-                .expires_at_tick
-                .raw()
-                .saturating_sub(self.issued_at_tick.raw())
-                > SEMANTIC_PRIOR_MAX_PACKET_TICKS
+            || self.expires_at_tick.raw().saturating_sub(self.issued_at_tick.raw()) > SEMANTIC_PRIOR_MAX_PACKET_TICKS
         {
             return Err(crate::ScaffoldContractError::ScalarOutOfRange);
         }

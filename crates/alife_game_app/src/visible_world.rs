@@ -64,10 +64,7 @@ impl VisibleWorldPresentation {
     }
 
     pub fn kind_count(&self, kind: WorldObjectKind) -> usize {
-        self.objects
-            .iter()
-            .filter(|object| object.kind == kind)
-            .count()
+        self.objects.iter().filter(|object| object.kind == kind).count()
     }
 }
 
@@ -90,16 +87,10 @@ pub fn load_visible_world_from_p34_save(
     visible_world_from_save(&save)
 }
 
-pub fn visible_world_from_save(
-    save: &PortableSaveFile,
-) -> Result<VisibleWorldPresentation, GameAppShellError> {
+pub fn visible_world_from_save(save: &PortableSaveFile) -> Result<VisibleWorldPresentation, GameAppShellError> {
     let restored = save.restore_headless_world()?;
-    let mut objects = save
-        .world
-        .objects
-        .iter()
-        .map(VisibleWorldObjectPresentation::from_save_object)
-        .collect::<Vec<_>>();
+    let mut objects =
+        save.world.objects.iter().map(VisibleWorldObjectPresentation::from_save_object).collect::<Vec<_>>();
     objects.sort_by_key(|object| object.stable_id.raw());
     if objects.len() != restored.object_count() {
         return Err(GameAppShellError::VisibleWorldMismatch {

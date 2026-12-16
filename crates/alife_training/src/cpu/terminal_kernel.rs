@@ -47,17 +47,11 @@ pub enum Error {
 /// Requires an explicitly chosen appearance-only policy at the adapter boundary.
 /// This is a bounded aggregate over already-qualified actual consumption records.
 /// No-match returns None, not a fabricated measured-neutral experience.
-pub fn summarize(
-    appearance: [f32; 9],
-    hunger: f32,
-    records: &[Source],
-) -> Result<Option<Context>, Error> {
+pub fn summarize(appearance: [f32; 9], hunger: f32, records: &[Source]) -> Result<Option<Context>, Error> {
     if records.len() > MAX_RECORDS {
         return Err(Error::BudgetExceeded);
     }
-    if !appearance
-        .iter()
-        .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+    if !appearance.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
         || !hunger.is_finite()
         || !(0.0..=1.0).contains(&hunger)
     {
@@ -79,18 +73,11 @@ pub fn summarize(
             || !(0.0..=1.0).contains(&r.observed_danger)
             || !r.confidence.is_finite()
             || !(0.0..=1.0).contains(&r.confidence)
-            || !r
-                .appearance
-                .iter()
-                .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+            || !r.appearance.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
         {
             return Err(Error::InvalidInput);
         }
-        if appearance
-            .iter()
-            .zip(r.appearance)
-            .all(|(a, b)| (a - b).abs() <= 0.05)
-        {
+        if appearance.iter().zip(r.appearance).all(|(a, b)| (a - b).abs() <= 0.05) {
             selected.push(*r);
         }
     }
@@ -104,16 +91,8 @@ pub fn summarize(
     if total <= 0.0 {
         return Ok(None);
     }
-    let delta = selected
-        .iter()
-        .map(|r| r.observed_hunger_delta * r.confidence)
-        .sum::<f32>()
-        / total;
-    let danger = selected
-        .iter()
-        .map(|r| r.observed_danger * r.confidence)
-        .sum::<f32>()
-        / total;
+    let delta = selected.iter().map(|r| r.observed_hunger_delta * r.confidence).sum::<f32>() / total;
+    let danger = selected.iter().map(|r| r.observed_danger * r.confidence).sum::<f32>() / total;
     // Fixed uncertainty discount, not reconstructed availability metadata.
     let confidence = 0.5 * total / selected.len() as f32;
     let relief = -delta;

@@ -3,10 +3,7 @@ use alife_core::*;
 use alife_world::*;
 
 fn digest<T: serde::Serialize>(value: &T) -> String {
-    format!(
-        "{:?}",
-        PortableAssetDigest::for_bytes(&serde_json::to_vec(value).unwrap())
-    )
+    format!("{:?}", PortableAssetDigest::for_bytes(&serde_json::to_vec(value).unwrap()))
 }
 fn main() {
     let output = std::env::args_os().nth(1).map(std::path::PathBuf::from);
@@ -39,24 +36,14 @@ fn main() {
             )
             .unwrap();
             let bytes = serde_json::to_vec(&save).unwrap();
-            let restored =
-                PortableSaveFile::from_json_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            let restored = PortableSaveFile::from_json_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
             assert_eq!(bytes, serde_json::to_vec(&restored).unwrap());
             assert_eq!(
                 record,
-                restored
-                    .restore_headless_world()
-                    .unwrap()
-                    .organism_registry()
-                    .get(OrganismId(1))
-                    .unwrap()
+                restored.restore_headless_world().unwrap().organism_registry().get(OrganismId(1)).unwrap()
             );
             if let Some(path) = &output {
-                std::fs::write(
-                    path.join(format!("awake-rest-{awake_rest}-age-{age}.json")),
-                    &bytes,
-                )
-                .unwrap();
+                std::fs::write(path.join(format!("awake-rest-{awake_rest}-age-{age}.json")), &bytes).unwrap();
             }
             println!("LEGACY_WIRE awake_rest={awake_rest} age={age} portable={} genome={} phenotype={} biology={} brain={} memory={} canonical_foundation={:?}",
                 digest(&save),digest(record.genome()),digest(record.phenotype()),digest(record.biochemistry()),

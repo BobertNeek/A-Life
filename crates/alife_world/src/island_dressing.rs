@@ -21,7 +21,6 @@ impl IslandPlacement {
         let [x, y, z] = self.position;
         Vec3f::new(x, y, z)
     }
-
     pub fn food(&self) -> Option<FoodVariety> {
         match self.kind.as_str() {
             "golden_chantrelle" => Some(FoodVariety::GoldenChantrelle),
@@ -33,7 +32,6 @@ impl IslandPlacement {
             _ => None,
         }
     }
-
     pub fn growing_food(&self) -> Option<FoodVariety> {
         match self.kind.as_str() {
             "sunberry_bush" => Some(FoodVariety::Sunberry),
@@ -41,11 +39,9 @@ impl IslandPlacement {
             _ => None,
         }
     }
-
     pub fn care(&self) -> Option<IslandCareKind> {
         IslandCareKind::from_asset(&self.kind)
     }
-
     pub fn garden(&self) -> bool {
         self.kind == "garden_bed_wood" || self.kind.starts_with("crop_")
     }
@@ -54,26 +50,15 @@ impl IslandPlacement {
 pub fn island_dressing() -> &'static [IslandPlacement] {
     static DRESSING: OnceLock<Vec<IslandPlacement>> = OnceLock::new();
     DRESSING.get_or_init(|| {
-        let mut rows: Vec<IslandPlacement> = serde_json::from_str(include_str!(
-            "../../alife_game_app/assets/landscape/island-v2/props-v2.json"
-        ))
-        .expect("bundled island dressing manifest");
-        let pavilion = rows
-            .iter()
-            .find(|row| row.kind == "hearth_pavilion")
-            .unwrap()
-            .position;
+        let mut rows: Vec<IslandPlacement> =
+            serde_json::from_str(include_str!("../../alife_game_app/assets/landscape/island-v2/props-v2.json"))
+                .expect("bundled island dressing manifest");
+        let pavilion = rows.iter().find(|row| row.kind == "hearth_pavilion").unwrap().position;
         let [x, z] = crate::sanctuary::PAVILION_XZ;
-        let y = crate::island_v2_terrain()
-            .surface()
-            .bed_height(x, z)
-            .unwrap_or(pavilion[1])
-            - 0.10;
+        let y = crate::island_v2_terrain().surface().bed_height(x, z).unwrap_or(pavilion[1]) - 0.10;
         // The existing world-owned shelter and founder spawn share this anchor.
         for row in &mut rows {
-            if row.kind == "hearth_pavilion"
-                || row.parent_site.as_deref() == Some("hearth_pavilion")
-            {
+            if row.kind == "hearth_pavilion" || row.parent_site.as_deref() == Some("hearth_pavilion") {
                 row.position[0] += x - pavilion[0];
                 row.position[1] += y - pavilion[1];
                 row.position[2] += z - pavilion[2];
@@ -118,7 +103,6 @@ impl IslandCareKind {
         Self::Egg,
         Self::Memorial,
     ];
-
     pub const fn asset(self) -> &'static str {
         match self {
             Self::Ball => "stitched_ball",
@@ -137,21 +121,13 @@ impl IslandCareKind {
             Self::Memorial => "memorial_blossom_stone",
         }
     }
-
     fn from_asset(asset: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.asset() == asset)
     }
-
     pub const fn portable(self) -> bool {
         matches!(
             self,
-            Self::Ball
-                | Self::BellWheel
-                | Self::Doll
-                | Self::LeafBoat
-                | Self::Nest
-                | Self::Lantern
-                | Self::Egg
+            Self::Ball | Self::BellWheel | Self::Doll | Self::LeafBoat | Self::Nest | Self::Lantern | Self::Egg
         )
     }
 }

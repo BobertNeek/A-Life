@@ -65,18 +65,6 @@ name = "hot_weight_workbench"
 path = "src/bin/hot_weight_workbench.rs"
 required-features = ["hot-weight-workbench"]
 
-[[example]]
-name = "inspect_saved_policy"
-required-features = ["foundation-training"]
-
-[[example]]
-name = "norn_panda"
-required-features = ["bevy-app"]
-
-[[test]]
-name = "automatic_gpu_sleep"
-required-features = ["gpu-tests"]
-
 [[test]]
 name = "bevy_texture_decode"
 required-features = ["bevy-app"]
@@ -86,53 +74,28 @@ name = "fvr03_voxel_renderer"
 required-features = ["bevy-app"]
 
 [[test]]
-name = "gpu_closed_loop_acceptance"
-required-features = ["gpu-tests"]
-
-[[test]]
-name = "gpu_closed_loop_soak"
-required-features = ["gpu-tests"]
-
-[[test]]
-name = "gpu_memory_loop"
-required-features = ["gpu-tests"]
-
-[[test]]
-name = "gpu_sleep_restore"
-required-features = ["gpu-tests"]
-
-[[test]]
-name = "phase31_hot_path_repairs"
-required-features = ["gpu-tests"]
-
-[[test]]
-name = "phase3_grounded_survival"
+name = "gpu_integration"
 required-features = ["gpu-tests"]
 
 [[test]]
 name = "phase3_save_load_continuity"
 required-features = ["gpu-tests", "production-voxel-frontend"]
 
-[[test]]
-name = "v11_player_loop"
-required-features = ["gpu-tests"]
-
 [dependencies]
 alife_storage.workspace = true
+rayon = { version = "1.11", optional = true }
 accesskit = { version = "=0.21.1", optional = true }
 alife_core = { path = "../alife_core" }
 alife_archive = { path = "../alife_archive", optional = true }
 alife_gpu_backend = { path = "../alife_gpu_backend", optional = true }
 alife_runtime = { path = "../alife_runtime", optional = true }
-alife_school = { path = "../alife_school" }
-alife_semantic = { path = "../alife_semantic", features = ["fake-semantic-provider", "local-llamacpp"] }
+alife_semantic = { path = "../alife_semantic", features = ["local-llamacpp"] }
 alife_training = { path = "../alife_training", optional = true }
 alife_world = { path = "../alife_world" }
 blake3.workspace = true
 bincode.workspace = true
 bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
-norn_fur = { path = "../norn_fur", optional = true }
 bevy_anti_alias = { version = "=0.18.1", default-features = false, optional = true }
 bevy_hanabi = { version = "=0.18.0", default-features = false, optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
@@ -159,9 +122,9 @@ default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
 qualia-village-review = ["alife_world/qualia-village-review"]
 bevy-app = [
-    "dep:norn_fur",
     "dep:accesskit",
     "dep:bevy",
+    "bevy/bevy_scene",
     "bevy/default_app",
     "bevy/default_platform",
     "bevy/bevy_audio",
@@ -190,7 +153,7 @@ bevy-app = [
     "bevy/zstd_c",
     "dep:wgpu",
 ]
-gpu-runtime = ["dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime"]
+gpu-runtime = ["dep:rayon", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime"]
 foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bytemuck", "dep:tempfile"]
 cpu-training = ["foundation-training", "alife_training/cpu-backend"]
 gpu-tests = [
@@ -207,3 +170,5 @@ production-voxel-frontend = [
     "gpu-runtime",
     "vfx-hanabi",
 ]
+hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
+dev-fast = ["bevy/dynamic_linking", "hot-reload"]

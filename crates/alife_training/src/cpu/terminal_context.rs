@@ -5,28 +5,17 @@ pub mod head;
 #[path = "native_terminal.rs"]
 pub mod reader;
 use super::{
-    admit_terminal_observation2135, TerminalChannelSource2135, TerminalChannelState2135,
-    TerminalObservationReceipt2135,
+    admit_terminal_observation2135, TerminalChannelSource2135, TerminalChannelState2135, TerminalObservationReceipt2135,
 };
 use alife_core::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub const TERMINAL_PARENT_SHA256: &str =
-    "ec710f2176ae4cfccdd342953c7778385f1880efc7a0216ca5412aad68d6628c";
-pub const TERMINAL_GENOME_SHA256: &str =
-    "5c63a675c89be9195de6b2bdedfc51a0f6f95fa11917ef8db6b75492bba025f7";
-const PARENT_PHENOTYPE: [u64; 4] = [
-    8227526484390048264,
-    5321359027925582130,
-    15675904855675944572,
-    6368561322487548543,
-];
-const PARENT_COMPILER_INPUTS: [u64; 4] = [
-    14503636050429498377,
-    16782976114342650278,
-    15437838106123747822,
-    12386633400297544944,
-];
+pub const TERMINAL_PARENT_SHA256: &str = "ec710f2176ae4cfccdd342953c7778385f1880efc7a0216ca5412aad68d6628c";
+pub const TERMINAL_GENOME_SHA256: &str = "5c63a675c89be9195de6b2bdedfc51a0f6f95fa11917ef8db6b75492bba025f7";
+const PARENT_PHENOTYPE: [u64; 4] =
+    [8227526484390048264, 5321359027925582130, 15675904855675944572, 6368561322487548543];
+const PARENT_COMPILER_INPUTS: [u64; 4] =
+    [14503636050429498377, 16782976114342650278, 15437838106123747822, 12386633400297544944];
 
 /// Host wire version, not the independent terminal recipe version.
 /// Default-off stays byte-compatible; enabled heads must not be discarded by old readers.
@@ -38,15 +27,10 @@ pub(crate) fn terminal_host_checkpoint_schema2135(has_head: bool) -> u16 {
     }
 }
 
-pub(crate) fn validate_terminal_host_checkpoint_schema2135(
-    version: u16,
-    has_head: bool,
-) -> Result<(), &'static str> {
+pub(crate) fn validate_terminal_host_checkpoint_schema2135(version: u16, has_head: bool) -> Result<(), &'static str> {
     match (version, has_head) {
         (2, false) | (3, true) => Ok(()),
-        (2, true) => Err(
-            "prototype version2 terminal checkpoint is ambiguous; automatic migration is unsupported",
-        ),
+        (2, true) => Err("prototype version2 terminal checkpoint is ambiguous; automatic migration is unsupported"),
         (3, false) => Err("version3 CPU checkpoint is missing its terminal head"),
         _ => Err("unsupported CPU checkpoint schema"),
     }
@@ -71,8 +55,8 @@ impl TerminalContextConfig2135 {
         let mut config = Self::legacy_v2(gain)?;
         config.schema_version = 3;
         config.parent_native_digest = Some(Blake3Digest::from_bytes([
-            224, 252, 172, 202, 37, 120, 184, 145, 35, 70, 23, 108, 246, 112, 221, 152, 69, 131,
-            49, 17, 45, 92, 183, 43, 52, 64, 61, 151, 61, 176, 43, 91,
+            224, 252, 172, 202, 37, 120, 184, 145, 35, 70, 23, 108, 246, 112, 221, 152, 69, 131, 49, 17, 45, 92, 183,
+            43, 52, 64, 61, 151, 61, 176, 43, 91,
         ]));
         Ok(config)
     }
@@ -84,14 +68,9 @@ impl TerminalContextConfig2135 {
         gain: f32,
     ) -> Result<Self, String> {
         let mut config = Self::new(gain)?;
-        config.parent_sha256 = format!(
-            "{:x}",
-            Sha256::digest(asset.encode_canonical().map_err(|e| e.to_string())?)
-        );
-        config.construction_genome_sha256 = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(genome).map_err(|e| e.to_string())?)
-        );
+        config.parent_sha256 = format!("{:x}", Sha256::digest(asset.encode_canonical().map_err(|e| e.to_string())?));
+        config.construction_genome_sha256 =
+            format!("{:x}", Sha256::digest(serde_json::to_vec(genome).map_err(|e| e.to_string())?));
         config.compiled_phenotype_hash = phenotype.phenotype_hash().0;
         config.compiler_inputs_digest = phenotype.compiler_inputs_digest();
         config.parent_native_digest = Some(asset.digest());
@@ -119,14 +98,10 @@ impl TerminalContextConfig2135 {
             && self.construction_genome_sha256 == TERMINAL_GENOME_SHA256
             && self.compiled_phenotype_hash == PARENT_PHENOTYPE
             && self.compiler_inputs_digest == PARENT_COMPILER_INPUTS;
-        let digest_text = |s: &str| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        };
+        let digest_text =
+            |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
         if !matches!(self.schema_version, 2 | 3)
-            || (self.schema_version == 2
-                && (!legacy_identity || self.parent_native_digest.is_some()))
+            || (self.schema_version == 2 && (!legacy_identity || self.parent_native_digest.is_some()))
             || (self.schema_version == 3 && self.parent_native_digest.is_none())
             || !digest_text(&self.parent_sha256)
             || !digest_text(&self.construction_genome_sha256)
@@ -136,18 +111,13 @@ impl TerminalContextConfig2135 {
         {
             return Err("terminal context recipe identity mismatch".into());
         }
-        let h = head::Head::from_bytes(&self.head_recipe)
-            .map_err(|_| "invalid terminal head recipe")?;
+        let h = head::Head::from_bytes(&self.head_recipe).map_err(|_| "invalid terminal head recipe")?;
         if !h.enabled() {
             return Err("off is None, not an enabled research recipe".into());
         }
         Ok(())
     }
-    pub fn validate_parent(
-        &self,
-        asset: &FoundationWeightAsset,
-        p: &BrainPhenotype,
-    ) -> Result<(), String> {
+    pub fn validate_parent(&self, asset: &FoundationWeightAsset, p: &BrainPhenotype) -> Result<(), String> {
         self.validate()?;
         if self.schema_version == 2 {
             return verify_terminal_parent2135(asset, p);
@@ -158,9 +128,7 @@ impl TerminalContextConfig2135 {
             || self.compiled_phenotype_hash != p.phenotype_hash().0
             || self.compiler_inputs_digest != p.compiler_inputs_digest()
             || p.sensor_profile() != SensorProfile::GroundedObjectSlotsV1
-            || p.candidate_decoder()
-                .factorized_motor_channels(p)
-                .map_err(|e| e.to_string())?
+            || p.candidate_decoder().factorized_motor_channels(p).map_err(|e| e.to_string())?
                 != [MotorChannel::Locomotion, MotorChannel::Manipulation]
         {
             return Err("terminal recipe parent/compiled construction mismatch".into());
@@ -173,33 +141,14 @@ impl TerminalContextConfig2135 {
             return verify_terminal_genome2135(genome);
         }
         genome.validate_contract().map_err(|e| e.to_string())?;
-        let asset = genome
-            .n2048_foundation_candidate
-            .as_ref()
-            .ok_or("terminal genome lacks foundation")?;
+        let asset = genome.n2048_foundation_candidate.as_ref().ok_or("terminal genome lacks foundation")?;
         if self.construction_genome_sha256
-            != format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(genome).map_err(|e| e.to_string())?)
-            )
+            != format!("{:x}", Sha256::digest(serde_json::to_vec(genome).map_err(|e| e.to_string())?))
             || self.parent_sha256
-                != format!(
-                    "{:x}",
-                    Sha256::digest(asset.encode_canonical().map_err(|e| e.to_string())?)
-                )
+                != format!("{:x}", Sha256::digest(asset.encode_canonical().map_err(|e| e.to_string())?))
             || self.parent_native_digest != Some(asset.digest())
-            || genome
-                .brain
-                .construction
-                .maternal_architecture
-                .motor_head_count()
-                != 2
-            || genome
-                .brain
-                .construction
-                .paternal_architecture
-                .motor_head_count()
-                != 2
+            || genome.brain.construction.maternal_architecture.motor_head_count() != 2
+            || genome.brain.construction.paternal_architecture.motor_head_count() != 2
         {
             return Err("terminal recipe construction genome mismatch".into());
         }
@@ -223,14 +172,8 @@ pub struct TerminalCandidateReceipt2135 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TerminalAdmission2135 {
     Admitted,
-    InsufficientAtp {
-        required_atp_q16: u32,
-        available_atp_q16: u32,
-    },
-    BankCapacityExceeded {
-        records: usize,
-        limit: usize,
-    },
+    InsufficientAtp { required_atp_q16: u32, available_atp_q16: u32 },
+    BankCapacityExceeded { records: usize, limit: usize },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalAdmissionPlan2135 {
@@ -266,13 +209,10 @@ pub struct TerminalContextReceipt2135 {
 }
 /// Cheap ongoing check of the actual compiled construction, not weights alone.
 /// These digests were obtained by native compilation of the exact exported pair.
-pub fn verify_terminal_parent2135(
-    asset: &FoundationWeightAsset,
-    p: &BrainPhenotype,
-) -> Result<(), String> {
+pub fn verify_terminal_parent2135(asset: &FoundationWeightAsset, p: &BrainPhenotype) -> Result<(), String> {
     let expected = Blake3Digest::from_bytes([
-        224, 252, 172, 202, 37, 120, 184, 145, 35, 70, 23, 108, 246, 112, 221, 152, 69, 131, 49,
-        17, 45, 92, 183, 43, 52, 64, 61, 151, 61, 176, 43, 91,
+        224, 252, 172, 202, 37, 120, 184, 145, 35, 70, 23, 108, 246, 112, 221, 152, 69, 131, 49, 17, 45, 92, 183, 43,
+        52, 64, 61, 151, 61, 176, 43, 91,
     ]);
     if asset.digest() != expected
         || p.phenotype_hash().0 != PARENT_PHENOTYPE
@@ -280,15 +220,9 @@ pub fn verify_terminal_parent2135(
         || p.cognitive_architecture().motor_head_count() != 2
         || p.sensor_profile() != SensorProfile::GroundedObjectSlotsV1
     {
-        return Err(
-            "terminal context requires exact two-head bearing4 asset and compiled construction"
-                .into(),
-        );
+        return Err("terminal context requires exact two-head bearing4 asset and compiled construction".into());
     }
-    let channels = p
-        .candidate_decoder()
-        .factorized_motor_channels(p)
-        .map_err(|e| e.to_string())?;
+    let channels = p.candidate_decoder().factorized_motor_channels(p).map_err(|e| e.to_string())?;
     if channels != [MotorChannel::Locomotion, MotorChannel::Manipulation] {
         return Err("terminal parent motor layout differs".into());
     }
@@ -299,18 +233,8 @@ pub fn verify_terminal_parent2135(
 pub fn verify_terminal_genome2135(genome: &CreatureGenome) -> Result<(), String> {
     let bytes = serde_json::to_vec(genome).map_err(|e| e.to_string())?;
     if format!("{:x}", Sha256::digest(&bytes)) != TERMINAL_GENOME_SHA256
-        || genome
-            .brain
-            .construction
-            .maternal_architecture
-            .motor_head_count()
-            != 2
-        || genome
-            .brain
-            .construction
-            .paternal_architecture
-            .motor_head_count()
-            != 2
+        || genome.brain.construction.maternal_architecture.motor_head_count() != 2
+        || genome.brain.construction.paternal_architecture.motor_head_count() != 2
     {
         return Err("terminal parent construction genome differs".into());
     }
@@ -325,8 +249,7 @@ pub fn reserve_terminal_work2135(records: usize, candidates: usize) -> Result<(u
     } else {
         128 + (records as u64) * 4096 + (candidates as u64) * (4096 + (records as u64) * 4096)
     };
-    let debit = u32::try_from((units * 65535).div_ceil(1_000_000))
-        .map_err(|_| "terminal debit overflow")?;
+    let debit = u32::try_from((units * 65535).div_ceil(1_000_000)).map_err(|_| "terminal debit overflow")?;
     Ok((units, debit))
 }
 /// Same unchanged read/head tariff for Active, ZeroHead and post-read Mask.
@@ -348,20 +271,14 @@ pub fn admit_terminal_work2135(
     let admission = if records > 64 {
         TerminalAdmission2135::BankCapacityExceeded { records, limit: 64 }
     } else if requested_atp_q16 > available {
-        TerminalAdmission2135::InsufficientAtp {
-            required_atp_q16: requested_atp_q16,
-            available_atp_q16: available,
-        }
+        TerminalAdmission2135::InsufficientAtp { required_atp_q16: requested_atp_q16, available_atp_q16: available }
     } else {
         TerminalAdmission2135::Admitted
     };
-    let charged_work_units = if admission == TerminalAdmission2135::Admitted {
-        requested_work_units
-    } else {
-        check_work_units
-    };
-    let check_debit = u32::try_from((charged_work_units * 65535).div_ceil(1_000_000))
-        .map_err(|_| "terminal check debit overflow")?;
+    let charged_work_units =
+        if admission == TerminalAdmission2135::Admitted { requested_work_units } else { check_work_units };
+    let check_debit =
+        u32::try_from((charged_work_units * 65535).div_ceil(1_000_000)).map_err(|_| "terminal check debit overflow")?;
     let charged_atp_q16 = check_debit.min(available);
     Ok(TerminalAdmissionPlan2135 {
         admission,
@@ -400,30 +317,21 @@ fn prepare_terminal_inner2135(
     if (config.schema_version == 3) != channels.is_some() {
         return Err("terminal observation policy/state mismatch".into());
     }
-    let observation = channels
-        .map(|state| admit_terminal_observation2135(state.observations.len(), available_atp_q16));
+    let observation = channels.map(|state| admit_terminal_observation2135(state.observations.len(), available_atp_q16));
     let observation_debit = observation.as_ref().map_or(0, |r| r.reserved_atp_q16);
     let observation_work = observation.as_ref().map_or(0, |r| r.reserved_work_units);
     let observation_requested_work = observation.as_ref().map_or(0, |r| r.requested_work_units);
     let observation_requested_atp = observation.as_ref().map_or(0, |r| r.requested_atp_q16);
-    let observation_unfunded = observation
-        .as_ref()
-        .map_or(0, |r| r.admission_check_unfunded_atp_q16);
+    let observation_unfunded = observation.as_ref().map_or(0, |r| r.admission_check_unfunded_atp_q16);
     let records = memory.bank().len() + channels.map_or(0, |s| s.observations.len());
     let keys = recall.candidate_keys();
     let approach_count = keys
         .iter()
         .filter(|k| {
-            k.query().action_family() == CandidateActionFamily::Approach
-                && k.query().tracked_object_id().is_some()
+            k.query().action_family() == CandidateActionFamily::Approach && k.query().tracked_object_id().is_some()
         })
         .count();
-    let plan = admit_terminal_work2135(
-        records,
-        keys.len(),
-        approach_count,
-        available_atp_q16 - observation_debit,
-    )?;
+    let plan = admit_terminal_work2135(records, keys.len(), approach_count, available_atp_q16 - observation_debit)?;
     let mut result = TerminalContextReceipt2135 {
         observation,
         schema_version: config.schema_version,
@@ -438,8 +346,7 @@ fn prepare_terminal_inner2135(
         admission: plan.admission,
         requested_work_units: plan.requested_work_units + observation_requested_work,
         requested_atp_q16: plan.requested_atp_q16 + observation_requested_atp,
-        admission_check_unfunded_atp_q16: plan.admission_check_unfunded_atp_q16
-            + observation_unfunded,
+        admission_check_unfunded_atp_q16: plan.admission_check_unfunded_atp_q16 + observation_unfunded,
     };
     if result.admission != TerminalAdmission2135::Admitted {
         // No bank export, record validation, appearance search or head execution.
@@ -452,9 +359,7 @@ fn prepare_terminal_inner2135(
     let h = head::Head::from_bytes(&config.head_recipe).map_err(|_| "invalid terminal recipe")?;
     for key in keys {
         let query = key.query();
-        if query.action_family() != CandidateActionFamily::Approach
-            || query.tracked_object_id().is_none()
-        {
+        if query.action_family() != CandidateActionFamily::Approach || query.tracked_object_id().is_none() {
             continue;
         }
         let read = if let Some(channels) = channels {
@@ -465,35 +370,16 @@ fn prepare_terminal_inner2135(
         .ok_or("missing terminal read")?;
         result.bank_digest = read.bank_digest;
         let desirability = read.context.as_ref().map(|c| c.desirability);
-        let work = head::Work::reader(
-            read.records_examined as u32,
-            read.appearance_comparisons as u32,
-        )
-        .map_err(|_| "invalid terminal work")?;
+        let work = head::Work::reader(read.records_examined as u32, read.appearance_comparisons as u32)
+            .map_err(|_| "invalid terminal work")?;
         let score = h
-            .evaluate(
-                true,
-                if config.mask_new_context {
-                    desirability.map(|_| 0.0)
-                } else {
-                    desirability
-                },
-                work,
-            )
+            .evaluate(true, if config.mask_new_context { desirability.map(|_| 0.0) } else { desirability }, work)
             .map_err(|_| "invalid terminal score")?;
-        let sources = read
-            .context
-            .as_ref()
-            .map(|c| c.sources.as_slice())
-            .unwrap_or(&[]);
+        let sources = read.context.as_ref().map(|c| c.sources.as_slice()).unwrap_or(&[]);
         result.candidates.push(TerminalCandidateReceipt2135 {
             candidate_index: query.candidate_index(),
             query_digest: query.canonical_digest(),
-            source_memory_ids: sources
-                .iter()
-                .filter(|s| s.channel.is_none())
-                .map(|s| s.memory_id)
-                .collect(),
+            source_memory_ids: sources.iter().filter(|s| s.channel.is_none()).map(|s| s.memory_id).collect(),
             source_sequence_ids: sources.iter().map(|s| s.sequence_id).collect(),
             source_action_ids: sources.iter().map(|s| s.action_id).collect(),
             source_channel_observations: sources
@@ -516,14 +402,9 @@ fn prepare_terminal_inner2135(
     }
     Ok(result)
 }
-pub fn apply_terminal2135(
-    receipt: &TerminalContextReceipt2135,
-    scores: &mut [f32],
-) -> Result<(), String> {
+pub fn apply_terminal2135(receipt: &TerminalContextReceipt2135, scores: &mut [f32]) -> Result<(), String> {
     for c in &receipt.candidates {
-        let score = scores
-            .get_mut(usize::from(c.candidate_index))
-            .ok_or("terminal candidate absent")?;
+        let score = scores.get_mut(usize::from(c.candidate_index)).ok_or("terminal candidate absent")?;
         if c.delta != 0.0 {
             *score += c.delta;
         }

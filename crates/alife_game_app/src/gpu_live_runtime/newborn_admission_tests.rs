@@ -2,8 +2,6 @@
 use super::*;
 use alife_core::{ContinuousLocus, CreatureGenome};
 use alife_world::HeadlessScenarioBuilder;
-#[cfg(feature = "gpu-tests")]
-use std::fs;
 
 const PARENTS: [OrganismId; 2] = [OrganismId(1), OrganismId(2)];
 const CHILD: OrganismId = OrganismId(3);
@@ -25,27 +23,15 @@ fn ready_parent_world() -> HeadlessWorld {
     let mut puberty = 0;
     for (parent, seed) in PARENTS.into_iter().zip([0xE10_43A1, 0xE10_43B3]) {
         let mut genome = CreatureGenome::early_mammal_founder(seed, identity).unwrap();
-        // A deterministic test pair; every other inherited parameter is retained.
         genome.reproduction.fertility = ContinuousLocus::mean(1.0, 1.0).unwrap();
         let phenotype = genome.express().unwrap();
         puberty = puberty.max(phenotype.development.puberty_tick.raw());
-        let body = world
-            .organism_entity_ids()
-            .into_iter()
-            .find_map(|(id, body)| (id == parent).then_some(body))
-            .unwrap();
-        let sex = if parent == PARENTS[0] {
-            alife_world::AppearanceSex::Female
-        } else {
-            alife_world::AppearanceSex::Male
-        };
+        let body =
+            world.organism_entity_ids().into_iter().find_map(|(id, body)| (id == parent).then_some(body)).unwrap();
+        let sex =
+            if parent == PARENTS[0] { alife_world::AppearanceSex::Female } else { alife_world::AppearanceSex::Male };
         let appearance = (1..100)
-            .map(|n| {
-                CreatureAppearanceGenome::founder_for_species(
-                    (parent.raw() - 1) as u8,
-                    0xA11F_7100 + n,
-                )
-            })
+            .map(|n| CreatureAppearanceGenome::founder_for_species((parent.raw() - 1) as u8, 0xA11F_7100 + n))
             .find(|a| a.sex() == sex)
             .unwrap()
             .with_body_phenotype(&phenotype.body);
@@ -59,25 +45,17 @@ fn ready_parent_world() -> HeadlessWorld {
     }
     let mut habitats = world.habitat_authority().clone();
     for parent in PARENTS {
-        habitats
-            .register_creature(parent, HabitatId::DEFAULT_WILD, Tick::ZERO)
-            .unwrap();
+        habitats.register_creature(parent, HabitatId::DEFAULT_WILD, Tick::ZERO).unwrap();
     }
     world.replace_habitat_authority(habitats).unwrap();
     let period = u64::from(alife_core::BiochemistryCadence::early_mammal().reproduction_ticks);
     let boundary = puberty.div_ceil(period) * period;
-    // Mature through the inherited body/chemistry step with ordinary rest input.
-    // Without recovery, neural ATP drops below the real reproduction threshold.
-    let rest = parent_rest_events();
+    let rest =
+        BTreeMap::from(PARENTS.map(|id| (id.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })));
     while world.tick().raw() + 2 < boundary {
         world.try_advance_tick_with_body_events(&rest).unwrap();
-        assert_eq!(
-            world.organism_registry().iter().count(),
-            2,
-            "premature birth"
-        );
+        assert_eq!(world.organism_registry().iter().count(), 2, "premature birth");
     }
-    // Wake one interval before the reproduction boundary without changing drives.
     world.try_advance_tick().unwrap();
     assert_eq!(world.tick().raw() + 1, boundary);
     for record in parent_records(&world) {
@@ -85,16 +63,15 @@ fn ready_parent_world() -> HeadlessWorld {
         assert!(record.biochemistry().homeostasis.drives.brain_atp >= 0.25);
     }
     let partner = world.entity_id("parent-b").unwrap();
-    let push = alife_world::HeadlessWorldCommand::push(PARENTS[0], partner).unwrap();
-    assert!(world.apply_command(&push).unwrap().execution.succeeded);
+    assert!(
+        world
+            .apply_command(&alife_world::HeadlessWorldCommand::push(PARENTS[0], partner).unwrap())
+            .unwrap()
+            .execution
+            .succeeded
+    );
     world.try_advance_tick().unwrap();
-    let due = world
-        .organism_registry()
-        .get(PARENTS[0])
-        .unwrap()
-        .pregnancy()
-        .unwrap()
-        .due_at;
+    let due = world.organism_registry().get(PARENTS[0]).unwrap().pregnancy().unwrap().due_at;
     while world.tick().raw() + 1 < due.raw() {
         world.try_advance_tick_with_body_events(&rest).unwrap();
     }
@@ -102,53 +79,8 @@ fn ready_parent_world() -> HeadlessWorld {
     world
 }
 
-fn parent_rest_events() -> BTreeMap<u64, BodyEventDelta> {
-    BTreeMap::from(PARENTS.map(|id| {
-        (
-            id.raw(),
-            BodyEventDelta {
-                sleep_recovery: 1.0,
-                ..BodyEventDelta::zero()
-            },
-        )
-    }))
-}
-
 fn parent_records(world: &HeadlessWorld) -> Vec<WorldOrganismRecord> {
-    PARENTS
-        .into_iter()
-        .map(|id| world.organism_registry().get(id).unwrap().clone())
-        .collect()
-}
-
-#[cfg(feature = "gpu-tests")]
-fn assert_newborn(world: &HeadlessWorld, birth_tick: Tick) {
-    assert_eq!(world.tick(), birth_tick);
-    assert_eq!(
-        world.organism_registry().iter().count(),
-        3,
-        "parent readiness: {:?}",
-        parent_records(world)
-            .iter()
-            .map(|r| (
-                r.organism_id(),
-                r.biochemistry().body.energy,
-                r.biochemistry().reproduction,
-                r.biochemistry().homeostasis.drives.reproductive_drive,
-                r.biochemistry().homeostasis.hormones.developmental_hormone,
-                r.phenotype().chemistry.reproductive_threshold
-            ))
-            .collect::<Vec<_>>()
-    );
-    let child = world.organism_registry().get(CHILD).unwrap();
-    assert!(child.lifecycle().is_alive());
-    assert_eq!(child.age_at(birth_tick).unwrap(), Tick::ZERO);
-    assert_eq!(child.biochemistry().tick, birth_tick);
-    child.validate_contract().unwrap();
-    assert!(world
-        .organism_entity_ids()
-        .contains(&(CHILD, child.world_entity_id())));
-    assert!(world.habitat_authority().membership(CHILD).is_some());
+    PARENTS.into_iter().map(|id| world.organism_registry().get(id).unwrap().clone()).collect()
 }
 
 #[test]
@@ -165,16 +97,15 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
             record.organism_id(),
         )
         .unwrap();
-        let saved = checkpoint_creature_save_state(
-            appearances
-                .get(record.organism_id(), record.genome().id)
-                .unwrap(),
-            record,
-            &resident,
-            BrainScaleTier::Nano512,
-        )
-        .unwrap();
-        summaries.push(saved);
+        summaries.push(
+            checkpoint_creature_save_state(
+                appearances.get(record.organism_id(), record.genome().id).unwrap(),
+                record,
+                &resident,
+                BrainScaleTier::Nano512,
+            )
+            .unwrap(),
+        );
     }
     appearances.seed_saved(&summaries).unwrap();
     world.try_advance_tick().unwrap();
@@ -196,17 +127,13 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
         CHILD,
     )
     .unwrap();
-    summaries.push(
-        checkpoint_creature_save_state(live_appearance, child, &resident, BrainScaleTier::Nano512)
-            .unwrap(),
-    );
+    summaries.push(checkpoint_creature_save_state(live_appearance, child, &resident, BrainScaleTier::Nano512).unwrap());
     assert_eq!(serde_json::to_vec(child).unwrap(), record_before);
-    // Parent chemistry advanced through a real birth; keep summaries at the same boundary.
     for saved in &mut summaries {
-        let record = world.organism_registry().get(saved.organism_id).unwrap();
-        saved.development_tick = record.biochemistry().development.last_update_tick;
-        saved.mind.tick = record.biochemistry().tick;
-        saved.mind.homeostasis = record.biochemistry().homeostasis;
+        let r = world.organism_registry().get(saved.organism_id).unwrap();
+        saved.development_tick = r.biochemistry().development.last_update_tick;
+        saved.mind.tick = r.biochemistry().tick;
+        saved.mind.homeostasis = r.biochemistry().homeostasis;
     }
     let save = PortableSaveFile::from_headless_world(
         "hearthling-natural-birth-appearance",
@@ -217,60 +144,38 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
     )
     .unwrap();
     let bytes = serde_json::to_vec(&save).unwrap();
-    let path = std::env::temp_dir().join(format!(
-        "alife-natural-birth-appearance-{}.json",
-        std::process::id(),
-    ));
+    let path = std::env::temp_dir().join(format!("alife-natural-birth-appearance-{}.json", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
     let reopened = PortableSaveFile::from_json_file(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     let restored_world = reopened.restore_headless_world().unwrap();
     let mut restored_appearances = CreatureAppearanceCache::default();
-    restored_appearances
-        .seed_saved(&reopened.creatures)
-        .unwrap();
+    restored_appearances.seed_saved(&reopened.creatures).unwrap();
     let restored_child = restored_world.organism_registry().get(CHILD).unwrap();
     restored_appearances.admit(restored_child).unwrap();
-    assert_eq!(
-        restored_appearances.get(CHILD, restored_child.genome().id),
-        Some(live_appearance)
-    );
+    assert_eq!(restored_appearances.get(CHILD, restored_child.genome().id), Some(live_appearance));
     assert_eq!(serde_json::to_vec(restored_child).unwrap(), record_before);
     assert_eq!(serde_json::to_vec(&reopened).unwrap(), bytes);
 }
 
 #[cfg(feature = "gpu-tests")]
 struct PassiveSleepDriver;
-
 #[cfg(feature = "gpu-tests")]
 impl GpuSleepConsolidationDriver for PassiveSleepDriver {
-    fn progress(
-        &mut self,
-        _: OrganismId,
-        _: SleepState,
-        _: Option<ConsolidationIntent>,
-    ) -> SleepProgressResult {
+    fn progress(&mut self, _: OrganismId, _: SleepState, _: Option<ConsolidationIntent>) -> SleepProgressResult {
         Ok(None)
     }
 }
 
 #[cfg(feature = "gpu-tests")]
 fn archived_newborn_runtime(label: &str) -> (GpuLiveBrainRuntime, PathBuf) {
-    let world = ready_parent_world();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let archive_root = std::env::temp_dir().join(format!(
-        "alife-gpu-newborn-{label}-{}-{nonce}",
-        std::process::id()
-    ));
-    let backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("in-process GPU backend");
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let archive_root = std::env::temp_dir().join(format!("alife-gpu-newborn-{label}-{}-{nonce}", std::process::id()));
+    let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
+        .expect("in-process GPU backend");
     let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
         backend,
-        world,
+        ready_parent_world(),
         SEED,
         BrainScaleTier::Nano512,
         SensorProfile::PrivilegedAffordanceV1,
@@ -279,8 +184,6 @@ fn archived_newborn_runtime(label: &str) -> (GpuLiveBrainRuntime, PathBuf) {
         ArchiveLearnedCapturePolicy::GeneticOnly,
     )
     .unwrap();
-    // Keep parent geometry/readiness independent of a neural action winner.
-    // The normal staged tick still advances canonical passive biology and admits birth.
     for parent in PARENTS {
         runtime.request_recovery_sleep(parent).unwrap();
     }
@@ -289,22 +192,21 @@ fn archived_newborn_runtime(label: &str) -> (GpuLiveBrainRuntime, PathBuf) {
 
 #[cfg(feature = "gpu-tests")]
 fn assert_admitted_newborn(runtime: &GpuLiveBrainRuntime, birth_tick: Tick) -> Blake3Digest {
-    assert_newborn(&runtime.world, birth_tick);
+    assert_eq!(runtime.world.tick(), birth_tick);
+    assert_eq!(runtime.world.organism_registry().iter().count(), 3);
     let record = runtime.world.organism_registry().get(CHILD).unwrap();
-    let digest = runtime
-        .archive_birth_manifest(CHILD)
-        .expect("newborn archive manifest");
+    assert!(record.lifecycle().is_alive());
+    assert_eq!(record.age_at(birth_tick).unwrap(), Tick::ZERO);
+    assert_eq!(record.biochemistry().tick, birth_tick);
+    record.validate_contract().unwrap();
+    assert!(runtime.world.organism_entity_ids().contains(&(CHILD, record.world_entity_id())));
+    assert!(runtime.world.habitat_authority().membership(CHILD).is_some());
+    let digest = runtime.archive_birth_manifest(CHILD).expect("newborn archive manifest");
     assert_eq!(record.archive().birth_manifest_digest(), Some(digest));
     let handle = runtime.handle_for(CHILD).expect("newborn GPU handle");
     assert_eq!(handle.organism_id(), CHILD);
-    assert_eq!(
-        runtime.residents[&CHILD.raw()].phenotype.phenotype_hash(),
-        handle.phenotype_hash()
-    );
-    assert_eq!(
-        runtime.residents[&CHILD.raw()].homeostasis,
-        record.biochemistry().homeostasis
-    );
+    assert_eq!(runtime.residents[&CHILD.raw()].phenotype.phenotype_hash(), handle.phenotype_hash());
+    assert_eq!(runtime.residents[&CHILD.raw()].homeostasis, record.biochemistry().homeostasis);
     assert_eq!(runtime.memories[&CHILD.raw()].bank().lifetime_len(), 0);
     assert_eq!(runtime.topologies[&CHILD.raw()].organism_id(), CHILD);
     assert_eq!(runtime.backend.admission_receipt().live_brains, 3);
@@ -324,12 +226,10 @@ fn assert_admitted_newborn(runtime: &GpuLiveBrainRuntime, birth_tick: Tick) -> B
 fn newborn_is_archived_linked_and_admitted_before_tick_returns() {
     let (mut runtime, archive_root) = archived_newborn_runtime("success");
     let birth_tick = Tick(runtime.world.tick().raw() + 1);
-    runtime
-        .tick_with_sleep_driver(&mut PassiveSleepDriver)
-        .unwrap();
+    runtime.tick_with_sleep_driver(&mut PassiveSleepDriver).unwrap();
     assert_admitted_newborn(&runtime, birth_tick);
     drop(runtime);
-    fs::remove_dir_all(archive_root).unwrap();
+    std::fs::remove_dir_all(archive_root).unwrap();
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -346,44 +246,28 @@ fn failed_newborn_admission_publishes_nothing_and_retry_reuses_manifest() {
     let before_manifests = runtime.archive_birth_manifests.clone();
     let archive_count_before = runtime.lineage_archive_manifest_count().unwrap().unwrap();
     runtime.backend.force_admission_failures_for_test(1);
-    assert!(runtime
-        .tick_with_sleep_driver(&mut PassiveSleepDriver)
-        .is_err());
+    assert!(runtime.tick_with_sleep_driver(&mut PassiveSleepDriver).is_err());
     assert_eq!(runtime.world.canonical_signature_digest().unwrap(), before);
     assert_eq!(parent_records(&runtime.world), before_parents);
-    assert_eq!(
-        serde_json::to_vec(&runtime.residents).unwrap(),
-        before_residents
-    );
+    assert_eq!(serde_json::to_vec(&runtime.residents).unwrap(), before_residents);
     assert_eq!(runtime.memories, before_memories);
     assert_eq!(runtime.topologies, before_topologies);
     assert_eq!(runtime.handles, before_handles);
     assert_eq!(runtime.archive_birth_manifests, before_manifests);
     assert_eq!(runtime.backend.admission_receipt().live_brains, 2);
     assert!(runtime.world.organism_registry().get(CHILD).is_none());
-    assert!(runtime
-        .world
-        .organism_entity_ids()
-        .iter()
-        .all(|(id, _)| *id != CHILD));
-    let library = runtime.lineage_library.as_ref().unwrap();
-    let retained = library
+    assert!(runtime.world.organism_entity_ids().iter().all(|(id, _)| *id != CHILD));
+    let retained = runtime
+        .lineage_library
+        .as_ref()
+        .unwrap()
         .latest_manifest_for(runtime.lineage_run_id.as_deref().unwrap(), CHILD)
         .unwrap()
         .expect("birth was archived before injected GPU admission failure");
-    assert_eq!(
-        runtime.lineage_archive_manifest_count().unwrap(),
-        Some(archive_count_before + 1)
-    );
-    // Reconcile alone cannot recreate a rolled-back birth; retry the whole tick.
-    runtime
-        .tick_with_sleep_driver(&mut PassiveSleepDriver)
-        .unwrap();
+    assert_eq!(runtime.lineage_archive_manifest_count().unwrap(), Some(archive_count_before + 1));
+    runtime.tick_with_sleep_driver(&mut PassiveSleepDriver).unwrap();
     assert_eq!(assert_admitted_newborn(&runtime, birth_tick), retained);
-    assert_eq!(
-        runtime.lineage_archive_manifest_count().unwrap(),
-        Some(archive_count_before + 1)
-    );
+    assert_eq!(runtime.lineage_archive_manifest_count().unwrap(), Some(archive_count_before + 1));
     drop(runtime);
-    fs::remove_dir_all(archive_root).unwrap();
+    std::fs::remove_dir_all(archive_root).unwrap();
 }

@@ -9,22 +9,16 @@ use std::fs;
 use std::path::Path;
 
 use alife_core::{
-    BrainCapacityClass, BrainClassId, BrainScaleTier, GpuPressureSample, HomeostaticSnapshot,
-    PhenotypeHash, PolicyBackend, ScaffoldContractError, SensorProfile, Tick, TopologyCounts,
-    Validate, Vec3f,
+    BrainCapacityClass, BrainClassId, BrainScaleTier, GpuPressureSample, HomeostaticSnapshot, PhenotypeHash,
+    PolicyBackend, ScaffoldContractError, SensorProfile, Tick, TopologyCounts, Validate, Vec3f,
 };
 pub use alife_core::{PhenotypeEvidenceManifest, GPU_PHENOTYPE_EVIDENCE_MANIFEST_SCHEMA};
-use alife_gpu_backend::{
-    GpuClosedLoopBackend, GpuHardwareReceipt, GPU_HARDWARE_RECEIPT_SCHEMA_VERSION,
-};
+use alife_gpu_backend::{GpuClosedLoopBackend, GpuHardwareReceipt, GPU_HARDWARE_RECEIPT_SCHEMA_VERSION};
 use alife_world::HeadlessScenarioBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{
-    compile_gpu_birth_components, GameAppShellError, GpuLiveBrainEvidenceMetrics,
-    GpuLiveBrainRuntime,
-};
+use crate::{compile_gpu_birth_components, GameAppShellError, GpuLiveBrainEvidenceMetrics, GpuLiveBrainRuntime};
 
 mod canonical;
 use canonical::*;
@@ -113,16 +107,8 @@ pub struct ProfiledBehaviorReceiptHeader {
 
 impl ProfiledBehaviorReceiptHeader {
     pub fn aggregate_key(&self) -> String {
-        let phenotype = self
-            .common
-            .phenotype_hash
-            .0
-            .map(|word| format!("{word:016x}"))
-            .join("");
-        format!(
-            "{}:{phenotype}:{}",
-            self.artifact_slug, self.common.source_tree_digest
-        )
+        let phenotype = self.common.phenotype_hash.0.map(|word| format!("{word:016x}")).join("");
+        format!("{}:{phenotype}:{}", self.artifact_slug, self.common.source_tree_digest)
     }
 }
 
@@ -242,19 +228,13 @@ impl GpuClosedLoopAcceptanceOptions {
     fn validate(self) -> Result<Self, GpuEvidenceError> {
         self.capacity.validate_contract()?;
         if self.requested_ticks == 0 || self.requested_ticks > GPU_SLICE_A_MAX_TICKS {
-            return Err(GpuEvidenceError::Contract(
-                "requested tick count is outside the Slice A evidence bound",
-            ));
+            return Err(GpuEvidenceError::Contract("requested tick count is outside the Slice A evidence bound"));
         }
         if self.deterministic_seed == 0 {
-            return Err(GpuEvidenceError::Contract(
-                "deterministic evidence seed must be nonzero",
-            ));
+            return Err(GpuEvidenceError::Contract("deterministic evidence seed must be nonzero"));
         }
         if self.sensor_profile != SensorProfile::PrivilegedAffordanceV1 {
-            return Err(GpuEvidenceError::Contract(
-                "Slice A evidence requires privileged-affordance-v1",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice A evidence requires privileged-affordance-v1"));
         }
         Ok(self)
     }
@@ -297,8 +277,7 @@ impl GpuSliceAAcceptanceReceipt {
 
     fn validate(&self, require_clean_source: bool) -> Result<(), GpuEvidenceError> {
         self.capacity.validate_contract()?;
-        self.phenotype_manifest
-            .validate_for_capacity(&self.capacity)?;
+        self.phenotype_manifest.validate_for_capacity(&self.capacity)?;
         let expected_slug = capacity_slug(self.capacity.id())?;
         let (max_executed_tiles, max_executed_synapses) = max_executed_work_counts(&self.capacity)?;
         if self.header.artifact_schema != GPU_SLICE_EVIDENCE_ARTIFACT_SCHEMA
@@ -340,9 +319,7 @@ impl GpuSliceAAcceptanceReceipt {
             || self.active_tiles > max_executed_tiles
             || self.active_synapses == 0
             || self.active_synapses > max_executed_synapses
-            || hardware_digests(&self.hardware)
-                .into_iter()
-                .any(|digest| digest == [0; 4])
+            || hardware_digests(&self.hardware).into_iter().any(|digest| digest == [0; 4])
         {
             return Err(GpuEvidenceError::ContractDetail(format!(
                 "Slice A evidence header or body is inconsistent: class={}/{} header_class={} manifest_class={} clean={}/{} dispatches={}/{} selections={}/{} patches={}/{} trace={} readback={} tiles={}/{} synapses={}/{} hardware_digest_missing={}",
@@ -373,9 +350,7 @@ impl GpuSliceAAcceptanceReceipt {
         validate_selection_trace(self)?;
         validate_replay(self)?;
         if self.header.artifact_digest != self.recompute_artifact_digest()? {
-            return Err(GpuEvidenceError::Contract(
-                "Slice A artifact digest does not match its body",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice A artifact digest does not match its body"));
         }
         Ok(())
     }
@@ -397,37 +372,27 @@ pub fn run_and_write_gpu_closed_loop_acceptance(
     validate_output_filename(output, options.capacity.id())?;
     let before = read_git_provenance()?;
     if !before.clean {
-        return Err(GpuEvidenceError::Git(
-            "persistent evidence requires a clean committed worktree".to_string(),
-        ));
+        return Err(GpuEvidenceError::Git("persistent evidence requires a clean committed worktree".to_string()));
     }
     let receipt = run_gpu_closed_loop_acceptance_with_provenance(options, before.clone())?;
     let after = read_git_provenance()?;
     if before != after || !after.clean {
-        return Err(GpuEvidenceError::Git(
-            "source commit or tree changed during evidence capture".to_string(),
-        ));
+        return Err(GpuEvidenceError::Git("source commit or tree changed during evidence capture".to_string()));
     }
     receipt.validate(true)?;
     atomic_write_receipt(output, &receipt)?;
     let loaded = load_gpu_slice_a_evidence(output)?;
     if loaded != receipt {
-        return Err(GpuEvidenceError::Contract(
-            "persisted Slice A evidence changed during round trip",
-        ));
+        return Err(GpuEvidenceError::Contract("persisted Slice A evidence changed during round trip"));
     }
     Ok(loaded)
 }
 
-pub fn load_gpu_slice_a_evidence(
-    input: impl AsRef<Path>,
-) -> Result<GpuSliceAAcceptanceReceipt, GpuEvidenceError> {
+pub fn load_gpu_slice_a_evidence(input: impl AsRef<Path>) -> Result<GpuSliceAAcceptanceReceipt, GpuEvidenceError> {
     let input = input.as_ref();
     let metadata = fs::metadata(input)?;
     if metadata.len() == 0 || metadata.len() > GPU_EVIDENCE_MAX_ARTIFACT_BYTES {
-        return Err(GpuEvidenceError::Contract(
-            "GPU evidence artifact size is outside its bound",
-        ));
+        return Err(GpuEvidenceError::Contract("GPU evidence artifact size is outside its bound"));
     }
     let receipt: GpuSliceAAcceptanceReceipt = serde_json::from_slice(&fs::read(input)?)?;
     receipt.validate(true)?;
@@ -482,12 +447,8 @@ pub fn validate_gpu_evidence_file(
     input: impl AsRef<Path>,
 ) -> Result<ValidatedGpuEvidence, GpuEvidenceError> {
     match slice_raw {
-        GPU_SLICE_A_RAW => load_gpu_slice_a_evidence(input)
-            .map(Box::new)
-            .map(ValidatedGpuEvidence::SliceA),
-        GPU_SLICE_D_RAW => load_gpu_slice_d_evidence(input)
-            .map(Box::new)
-            .map(ValidatedGpuEvidence::SliceD),
+        GPU_SLICE_A_RAW => load_gpu_slice_a_evidence(input).map(Box::new).map(ValidatedGpuEvidence::SliceA),
+        GPU_SLICE_D_RAW => load_gpu_slice_d_evidence(input).map(Box::new).map(ValidatedGpuEvidence::SliceD),
         other => Err(GpuEvidenceError::UnsupportedSlice(other)),
     }
 }
@@ -505,17 +466,11 @@ fn run_gpu_closed_loop_acceptance_with_provenance(
         options.sensor_profile,
     )?;
     phenotype.validate_against(&options.capacity)?;
-    let phenotype_manifest =
-        PhenotypeEvidenceManifest::from_phenotype(&phenotype, &options.capacity)?;
+    let phenotype_manifest = PhenotypeEvidenceManifest::from_phenotype(&phenotype, &options.capacity)?;
     let initial_state_digest = initial_state_digest(&options, &phenotype, &genome, &development)?;
 
     let first = run_trial(&options, tier, phenotype.phenotype_hash(), None)?;
-    let second = run_trial(
-        &options,
-        tier,
-        phenotype.phenotype_hash(),
-        Some(&first.pressure_trace),
-    )?;
+    let second = run_trial(&options, tier, phenotype.phenotype_hash(), Some(&first.pressure_trace))?;
     let first_adapter_digest = adapter_identity_digest(&first.hardware);
     let second_adapter_digest = adapter_identity_digest(&second.hardware);
     if first.hardware.backend_api != "vulkan"
@@ -524,9 +479,7 @@ fn run_gpu_closed_loop_acceptance_with_provenance(
         || first.trace.len() != second.trace.len()
         || first.pressure_trace != second.pressure_trace
     {
-        return Err(GpuEvidenceError::Contract(
-            "same-adapter Vulkan replay precondition failed",
-        ));
+        return Err(GpuEvidenceError::Contract("same-adapter Vulkan replay precondition failed"));
     }
 
     let frame_digest = frame_sequence_digest(&first.trace);
@@ -534,9 +487,7 @@ fn run_gpu_closed_loop_acceptance_with_provenance(
     if frame_digest != frame_sequence_digest(&second.trace)
         || selected_candidate_digest != candidate_sequence_digest(&second.trace)
     {
-        return Err(GpuEvidenceError::Contract(
-            "same-adapter replay selected a different frame or candidate sequence",
-        ));
+        return Err(GpuEvidenceError::Contract("same-adapter replay selected a different frame or candidate sequence"));
     }
     let first_logit_digest = logit_sequence_digest(&first.trace)?;
     let second_logit_digest = logit_sequence_digest(&second.trace)?;
@@ -650,8 +601,7 @@ fn run_trial(
     expected_phenotype_hash: PhenotypeHash,
     pressure_replay: Option<&[GpuPressureSample]>,
 ) -> Result<TrialEvidence, GpuEvidenceError> {
-    let backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())?;
+    let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())?;
     let world = acceptance_world(options.deterministic_seed)?;
     let mut runtime = GpuLiveBrainRuntime::new_causal_acceptance_profiled(
         backend,
@@ -669,14 +619,9 @@ fn run_trial(
     for expected_tick in 0..options.requested_ticks {
         let world_tick = runtime.evidence_world().tick();
         if world_tick != Tick::new(u64::from(expected_tick)) {
-            return Err(GpuEvidenceError::Contract(
-                "Slice A evidence world tick diverged from its fixed waking probe",
-            ));
+            return Err(GpuEvidenceError::Contract("Slice A evidence world tick diverged from its fixed waking probe"));
         }
-        runtime.evidence_set_homeostasis(
-            GPU_EVIDENCE_ORGANISM_ID,
-            HomeostaticSnapshot::baseline(world_tick),
-        )?;
+        runtime.evidence_set_homeostasis(GPU_EVIDENCE_ORGANISM_ID, HomeostaticSnapshot::baseline(world_tick))?;
         let patch_count_before = runtime.sealed_patches().len();
         let summaries = runtime.tick()?;
         if summaries.len() != 1
@@ -692,17 +637,14 @@ fn run_trial(
                 runtime.last_sealed_patches().len(),
             )));
         }
-        let patch = runtime
-            .sealed_patches()
-            .last()
-            .ok_or(GpuEvidenceError::Contract("sealed patch is missing"))?;
+        let patch = runtime.sealed_patches().last().ok_or(GpuEvidenceError::Contract("sealed patch is missing"))?;
         patch.validate_contract()?;
         let neural = patch.decision().neural_evidence()?;
         let metrics = runtime.evidence_metrics();
         let activity = runtime.evidence_activity_snapshot(GPU_EVIDENCE_ORGANISM_ID)?;
-        let pressure = activity.pressure.ok_or(GpuEvidenceError::Contract(
-            "completed GPU tick did not retain its pressure sample",
-        ))?;
+        let pressure = activity
+            .pressure
+            .ok_or(GpuEvidenceError::Contract("completed GPU tick did not retain its pressure sample"))?;
         if neural.phenotype_hash != expected_phenotype_hash
             || patch.pre_action().tick != Tick::new(u64::from(expected_tick))
             || patch.pre_action().policy_backend() != PolicyBackend::NeuralClosedLoopGpu
@@ -710,9 +652,7 @@ fn run_trial(
             || metrics.completed_dispatch_count != u64::from(expected_tick) + 1
             || metrics.completed_selection_count != u64::from(expected_tick) + 1
         {
-            return Err(GpuEvidenceError::Contract(
-                "production GPU runtime evidence diverged from its compiled birth",
-            ));
+            return Err(GpuEvidenceError::Contract("production GPU runtime evidence diverged from its compiled birth"));
         }
         trace.push(GpuSelectionEvidence {
             tick: patch.pre_action().tick.raw(),
@@ -732,16 +672,9 @@ fn run_trial(
         pressure_trace.push(pressure);
     }
     if pressure_replay.is_some() && runtime.recorded_pressure_replay_remaining() != 0 {
-        return Err(GpuEvidenceError::Contract(
-            "same-adapter replay did not consume its exact pressure sequence",
-        ));
+        return Err(GpuEvidenceError::Contract("same-adapter replay did not consume its exact pressure sequence"));
     }
-    Ok(TrialEvidence {
-        hardware,
-        metrics: runtime.evidence_metrics(),
-        trace,
-        pressure_trace,
-    })
+    Ok(TrialEvidence { hardware, metrics: runtime.evidence_metrics(), trace, pressure_trace })
 }
 
 fn acceptance_world(seed: u64) -> Result<alife_world::HeadlessWorld, ScaffoldContractError> {
@@ -759,9 +692,7 @@ fn tier_for_capacity(class_id: BrainClassId) -> Result<BrainScaleTier, GpuEviden
         1 => Ok(BrainScaleTier::Nano512),
         2 => Ok(BrainScaleTier::Small1024),
         3 => Ok(BrainScaleTier::Standard2048),
-        _ => Err(GpuEvidenceError::Contract(
-            "evidence class is not a promoted GPU capacity",
-        )),
+        _ => Err(GpuEvidenceError::Contract("evidence class is not a promoted GPU capacity")),
     }
 }
 
@@ -770,9 +701,7 @@ pub fn capacity_slug(class_id: BrainClassId) -> Result<&'static str, GpuEvidence
         1 => Ok("n512"),
         2 => Ok("n1024"),
         3 => Ok("n2048"),
-        _ => Err(GpuEvidenceError::Contract(
-            "capacity class has no production evidence slug",
-        )),
+        _ => Err(GpuEvidenceError::Contract("capacity class has no production evidence slug")),
     }
 }
 
@@ -781,8 +710,7 @@ fn validate_selection_trace(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), 
     for (index, selection) in receipt.selection_trace.iter().enumerate() {
         if selection.tick != index as u64
             || selection.frame_digest == [0; 4]
-            || usize::from(selection.candidate_index)
-                >= usize::from(receipt.capacity.execution().max_candidates())
+            || usize::from(selection.candidate_index) >= usize::from(receipt.capacity.execution().max_candidates())
             || selection.action_id_raw == 0
             || selection.action_family_raw > 7
             || selection.candidate_feature_digest == [0; 2]
@@ -795,21 +723,14 @@ fn validate_selection_trace(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), 
             || selection.compact_readback_bytes == 0
             || selection.compact_readback_bytes > 64
         {
-            return Err(GpuEvidenceError::Contract(
-                "selection trace contains invalid compact GPU evidence",
-            ));
+            return Err(GpuEvidenceError::Contract("selection trace contains invalid compact GPU evidence"));
         }
     }
-    if trace_max(&receipt.selection_trace, |entry| {
-        entry.compact_readback_bytes
-    }) != receipt.compact_readback_bytes
+    if trace_max(&receipt.selection_trace, |entry| entry.compact_readback_bytes) != receipt.compact_readback_bytes
         || trace_max(&receipt.selection_trace, |entry| entry.active_tiles) != receipt.active_tiles
-        || trace_max(&receipt.selection_trace, |entry| entry.active_synapses)
-            != receipt.active_synapses
+        || trace_max(&receipt.selection_trace, |entry| entry.active_synapses) != receipt.active_synapses
     {
-        return Err(GpuEvidenceError::Contract(
-            "selection trace maxima disagree with the receipt",
-        ));
+        return Err(GpuEvidenceError::Contract("selection trace maxima disagree with the receipt"));
     }
     Ok(())
 }
@@ -821,16 +742,12 @@ fn max_executed_work_counts(capacity: &BrainCapacityClass) -> Result<(u32, u32),
         .execution()
         .max_active_tiles()
         .checked_mul(multiplier)
-        .ok_or(GpuEvidenceError::Contract(
-            "Slice A executed tile ceiling overflowed",
-        ))?;
+        .ok_or(GpuEvidenceError::Contract("Slice A executed tile ceiling overflowed"))?;
     let max_synapses = capacity
         .execution()
         .max_total_synapses()
         .checked_mul(multiplier)
-        .ok_or(GpuEvidenceError::Contract(
-            "Slice A executed synapse ceiling overflowed",
-        ))?;
+        .ok_or(GpuEvidenceError::Contract("Slice A executed synapse ceiling overflowed"))?;
     Ok((max_tiles, max_synapses))
 }
 
@@ -851,20 +768,11 @@ fn validate_replay(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), GpuEviden
         || replay.max_abs_error > replay.tolerance
         || !replay.passed
     {
-        return Err(GpuEvidenceError::Contract(
-            "same-adapter replay evidence is invalid",
-        ));
+        return Err(GpuEvidenceError::Contract("same-adapter replay evidence is invalid"));
     }
     Ok(())
 }
 
-fn trace_max<T: Ord + Copy>(
-    trace: &[GpuSelectionEvidence],
-    field: impl Fn(&GpuSelectionEvidence) -> T,
-) -> T {
-    trace
-        .iter()
-        .map(field)
-        .max()
-        .expect("validated evidence traces are nonempty")
+fn trace_max<T: Ord + Copy>(trace: &[GpuSelectionEvidence], field: impl Fn(&GpuSelectionEvidence) -> T) -> T {
+    trace.iter().map(field).max().expect("validated evidence traces are nonempty")
 }

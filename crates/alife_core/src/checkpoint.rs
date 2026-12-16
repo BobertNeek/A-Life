@@ -26,7 +26,6 @@ impl BrainCheckpointMode {
             Self::ExactResume => "exact-resume",
         }
     }
-
     pub fn try_from_slug(value: &str) -> Result<Self, ScaffoldContractError> {
         match value {
             "genetic-rebuild" => Ok(Self::GeneticRebuild),

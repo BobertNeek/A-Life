@@ -1,17 +1,15 @@
 //! Typed canonical encoders for Slice A evidence identities.
 
 use alife_core::{
-    BrainGenome, BrainPhenotype, CanonicalDigestBuilder, DevelopmentState, PhenotypeHash,
-    PolicyBackend, Tick,
+    BrainGenome, BrainPhenotype, CanonicalDigestBuilder, DevelopmentState, PhenotypeHash, PolicyBackend, Tick,
 };
 use alife_gpu_backend::GpuHardwareReceipt;
 
 use super::{
-    GpuClosedLoopAcceptanceOptions, GpuEvidenceError, GpuSameAdapterReplayEvidence,
-    GpuSelectionEvidence, GpuSliceAAcceptanceReceipt, GpuSliceEvidenceHeader,
-    PhenotypeEvidenceManifest, ADAPTER_IDENTITY_DOMAIN, ARTIFACT_DOMAIN, CANDIDATE_SEQUENCE_DOMAIN,
-    FRAME_SEQUENCE_DOMAIN, GPU_EVIDENCE_ORGANISM_ID, GPU_SLICE_A_FIXTURE_SCHEMA,
-    INITIAL_STATE_DOMAIN, LOGIT_SEQUENCE_DOMAIN,
+    GpuClosedLoopAcceptanceOptions, GpuEvidenceError, GpuSameAdapterReplayEvidence, GpuSelectionEvidence,
+    GpuSliceAAcceptanceReceipt, GpuSliceEvidenceHeader, PhenotypeEvidenceManifest, ADAPTER_IDENTITY_DOMAIN,
+    ARTIFACT_DOMAIN, CANDIDATE_SEQUENCE_DOMAIN, FRAME_SEQUENCE_DOMAIN, GPU_EVIDENCE_ORGANISM_ID,
+    GPU_SLICE_A_FIXTURE_SCHEMA, INITIAL_STATE_DOMAIN, LOGIT_SEQUENCE_DOMAIN,
 };
 
 pub(super) fn new_artifact_digest() -> CanonicalDigestBuilder {
@@ -39,9 +37,7 @@ pub(super) fn initial_state_digest(
     development: &DevelopmentState,
 ) -> Result<[u64; 4], GpuEvidenceError> {
     if development.genome_id != genome.id || development.age_ticks != Tick::ZERO {
-        return Err(GpuEvidenceError::Contract(
-            "initial development state is not a fresh genetic birth",
-        ));
+        return Err(GpuEvidenceError::Contract("initial development state is not a fresh genetic birth"));
     }
     let mut digest = CanonicalDigestBuilder::new(INITIAL_STATE_DOMAIN);
     digest.write_u16(GPU_SLICE_A_FIXTURE_SCHEMA);
@@ -75,9 +71,7 @@ pub(super) fn initial_state_digest_from_receipt(
     digest.write_u64(genome.id.0);
     digest.write_u16(genome.schema_version);
     digest.write_u64(Tick::ZERO.raw());
-    digest
-        .write_f32(0.35)
-        .expect("the canonical genetic-birth maturation is finite");
+    digest.write_f32(0.35).expect("the canonical genetic-birth maturation is finite");
     digest.finish256()
 }
 
@@ -105,9 +99,7 @@ pub(super) fn candidate_sequence_digest(trace: &[GpuSelectionEvidence]) -> [u64;
     digest.finish256()
 }
 
-pub(super) fn logit_sequence_digest(
-    trace: &[GpuSelectionEvidence],
-) -> Result<[u64; 4], GpuEvidenceError> {
+pub(super) fn logit_sequence_digest(trace: &[GpuSelectionEvidence]) -> Result<[u64; 4], GpuEvidenceError> {
     let mut digest = CanonicalDigestBuilder::new(LOGIT_SEQUENCE_DOMAIN);
     digest.write_sequence_len(trace.len());
     for entry in trace {
@@ -122,26 +114,19 @@ pub(super) fn max_logit_error(
     second: &[GpuSelectionEvidence],
 ) -> Result<f32, GpuEvidenceError> {
     if first.len() != second.len() {
-        return Err(GpuEvidenceError::Contract(
-            "replay traces have different lengths",
-        ));
+        return Err(GpuEvidenceError::Contract("replay traces have different lengths"));
     }
     let mut max_error = 0.0_f32;
     for (left, right) in first.iter().zip(second) {
         if !left.logit.is_finite() || !right.logit.is_finite() {
-            return Err(GpuEvidenceError::Contract(
-                "replay trace contains a non-finite logit",
-            ));
+            return Err(GpuEvidenceError::Contract("replay trace contains a non-finite logit"));
         }
         max_error = max_error.max((left.logit - right.logit).abs());
     }
     Ok(max_error)
 }
 
-pub(super) fn encode_manifest_with_digest(
-    digest: &mut CanonicalDigestBuilder,
-    manifest: &PhenotypeEvidenceManifest,
-) {
+pub(super) fn encode_manifest_with_digest(digest: &mut CanonicalDigestBuilder, manifest: &PhenotypeEvidenceManifest) {
     manifest.encode_with_digest(digest);
 }
 
@@ -219,11 +204,7 @@ pub(super) fn write_digest4(digest: &mut CanonicalDigestBuilder, words: [u64; 4]
 }
 
 pub(super) fn hardware_digests(hardware: &GpuHardwareReceipt) -> [[u64; 4]; 3] {
-    [
-        hardware.driver_digest,
-        hardware.feature_digest,
-        hardware.limits_digest,
-    ]
+    [hardware.driver_digest, hardware.feature_digest, hardware.limits_digest]
 }
 
 pub(super) fn policy_raw(policy: PolicyBackend) -> u8 {

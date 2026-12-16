@@ -30,47 +30,29 @@ impl MotionClock {
         // Never play a journey across snapshots we didn't observe.
         let reset = changed
             && (paused
-                || self.last.is_none_or(|last| {
-                    tick < last || tick - last > u64::from(alife_world::WORLD_TICKS_PER_SECOND)
-                }));
+                || self
+                    .last
+                    .is_none_or(|last| tick < last || tick - last > u64::from(alife_world::WORLD_TICKS_PER_SECOND)));
         let committed_seconds = if changed && !reset {
             (tick - self.last.unwrap()) as f32 / alife_world::WORLD_TICKS_PER_SECOND as f32
         } else {
             0.0
         };
         if changed {
-            self.from_tick = if reset {
-                tick as f32
-            } else {
-                self.sample(self.last.unwrap()).tick
-            };
+            self.from_tick = if reset { tick as f32 } else { self.sample(self.last.unwrap()).tick };
             // Bound catch-up after a long stall. Keep the last interval's
             // pace through small variations in worker completion time.
-            self.duration = if reset {
-                0.0
-            } else {
-                self.since_commit.max(self.duration * 0.85).min(0.5)
-            };
+            self.duration = if reset { 0.0 } else { self.since_commit.max(self.duration * 0.85).min(0.5) };
             self.last = Some(tick);
             self.since_commit = 0.0;
             self.elapsed = 0.0;
         }
         self.elapsed += dt;
-        MotionStep {
-            frame_seconds: dt,
-            changed,
-            reset,
-            committed_seconds,
-            ..self.sample(tick)
-        }
+        MotionStep { frame_seconds: dt, changed, reset, committed_seconds, ..self.sample(tick) }
     }
 
     fn sample(&self, tick: u64) -> MotionStep {
-        let fraction = if self.duration > 0.0 {
-            (self.elapsed / self.duration).min(1.0)
-        } else {
-            1.0
-        };
+        let fraction = if self.duration > 0.0 { (self.elapsed / self.duration).min(1.0) } else { 1.0 };
         MotionStep {
             frame_seconds: 0.,
             committed_seconds: 0.0,

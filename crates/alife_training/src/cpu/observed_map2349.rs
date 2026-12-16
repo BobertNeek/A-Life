@@ -1,9 +1,6 @@
 //! Research-only experienced landmark graph. No World access, object kinds, goal oracle,
 //! policy action, or host integration. Coordinates are self-odometric, not world coordinates.
-use alife_core::{
-    ExperienceSequenceId, GroundedObjectSlotV1, TrackedObjectId, Validate,
-    MAX_GROUNDED_OBJECT_SLOTS,
-};
+use alife_core::{ExperienceSequenceId, GroundedObjectSlotV1, TrackedObjectId, Validate, MAX_GROUNDED_OBJECT_SLOTS};
 use serde::{Deserialize, Serialize};
 pub const NODE_CAP: usize = 32;
 pub const EDGE_CAP: usize = 64;
@@ -28,11 +25,7 @@ pub struct Traversal {
 }
 impl Traversal {
     pub fn confidence(&self) -> f32 {
-        self.successes as f32
-            / (self
-                .successes
-                .saturating_add(self.blocked)
-                .saturating_add(1)) as f32
+        self.successes as f32 / (self.successes.saturating_add(self.blocked).saturating_add(1)) as f32
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,14 +163,7 @@ impl ObservedMap {
         motion: MeasuredMotion,
         selected_approach: Option<TrackedObjectId>,
     ) -> Result<(ValidatedObservedMap, MapWork), String> {
-        let (map, mut work) = self.observe(
-            sequence,
-            slots,
-            range_scale,
-            gaze_yaw,
-            motion,
-            selected_approach,
-        )?;
+        let (map, mut work) = self.observe(sequence, slots, range_scale, gaze_yaw, motion, selected_approach)?;
         // One bounded wrapper creation/move, no second map copy or validation.
         work.record_copies += 1;
         Ok((ValidatedObservedMap(map), work))
@@ -187,11 +173,7 @@ impl ObservedMap {
         1 + self.nodes.len() as u64
             + self.edges.len() as u64
             + self.visit_nodes.len() as u64
-            + self
-                .visit_nodes
-                .iter()
-                .map(|n| n.observed_signature.len() as u64)
-                .sum::<u64>()
+            + self.visit_nodes.iter().map(|n| n.observed_signature.len() as u64).sum::<u64>()
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -225,10 +207,7 @@ impl ObservedMap {
         slots: &[GroundedObjectSlotV1],
         target: TrackedObjectId,
     ) -> Result<(Self, MapWork), String> {
-        let mut work = MapWork {
-            validation_checks: self.validate_counted()?,
-            ..Default::default()
-        };
+        let mut work = MapWork { validation_checks: self.validate_counted()?, ..Default::default() };
         if sequence.raw() != self.sequence || slots.len() > MAX_GROUNDED_OBJECT_SLOTS {
             return Err("approach nomination chronology".into());
         }
@@ -265,10 +244,7 @@ impl ObservedMap {
         sequence: ExperienceSequenceId,
         consumed: TrackedObjectId,
     ) -> Result<(Self, MapWork), String> {
-        let mut work = MapWork {
-            validation_checks: self.validate_counted()?,
-            ..Default::default()
-        };
+        let mut work = MapWork { validation_checks: self.validate_counted()?, ..Default::default() };
         if sequence.raw() != self.sequence {
             return Err("consumption chronology".into());
         }
@@ -440,10 +416,7 @@ impl ObservedMap {
         {
             return Err("invalid observation chronology/geometry".into());
         }
-        let mut work = MapWork {
-            validation_checks: initial_checks,
-            ..Default::default()
-        };
+        let mut work = MapWork { validation_checks: initial_checks, ..Default::default() };
         for (i, s) in slots.iter().enumerate() {
             work.observed_validations += 1;
             s.validate_contract().map_err(|e| format!("{e:?}"))?;
@@ -495,14 +468,9 @@ impl ObservedMap {
                 work.node_visits += 1;
                 work.comparisons += 1;
                 if n.id == id {
-                    if (motion.executed_traversal && d[0] * d[0] + d[1] * d[1] > 1e-12)
-                        || motion.zero_step_blocked
-                    {
-                        let bin = heading_bin(if d[0] * d[0] + d[1] * d[1] > 1e-12 {
-                            d[1].atan2(d[0])
-                        } else {
-                            prior_yaw
-                        });
+                    if (motion.executed_traversal && d[0] * d[0] + d[1] * d[1] > 1e-12) || motion.zero_step_blocked {
+                        let bin =
+                            heading_bin(if d[0] * d[0] + d[1] * d[1] > 1e-12 { d[1].atan2(d[0]) } else { prior_yaw });
                         n.exit_attempts[bin] = n.exit_attempts[bin].saturating_add(1);
                         if motion.blocked {
                             n.exit_blocks[bin] = n.exit_blocks[bin].saturating_add(1)
@@ -538,10 +506,7 @@ impl ObservedMap {
             let r = s.distance * range_scale;
             let relative = rotate([s.bearing[1] * r, s.bearing[0] * r], next.yaw + gaze_yaw);
             work.transforms += 1;
-            let position = [
-                next.position[0] + relative[0],
-                next.position[1] + relative[1],
-            ];
+            let position = [next.position[0] + relative[0], next.position[1] + relative[1]];
             let mut index = None;
             for (i, n) in next.nodes.iter().enumerate() {
                 work.node_visits += 1;
@@ -624,27 +589,19 @@ impl ObservedMap {
                 })
             })
             .cloned();
-        let delta = previous.as_ref().map_or([0.; 2], |n| {
-            [
-                next.position[0] - n.position[0],
-                next.position[1] - n.position[1],
-            ]
-        });
+        let delta =
+            previous.as_ref().map_or([0.; 2], |n| [next.position[0] - n.position[0], next.position[1] - n.position[1]]);
         let moved = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
         // Initial observed place, actual 0.4m traversal, or new blocked endpoint anchors a
         // visited pose. Zero-distance blocking updates the current node's self attempt below.
-        let anchor =
-            previous.is_none() || moved >= ANCHOR_SPACING || (motion.blocked && moved > 1e-6);
+        let anchor = previous.is_none() || moved >= ANCHOR_SPACING || (motion.blocked && moved > 1e-6);
         if anchor {
             let mut existing = None;
             if !break_traversal {
                 for n in &next.visit_nodes {
                     work.node_visits += 1;
                     work.comparisons += 1;
-                    let d = [
-                        n.position[0] - next.position[0],
-                        n.position[1] - next.position[1],
-                    ];
+                    let d = [n.position[0] - next.position[0], n.position[1] - next.position[1]];
                     let close = d[0] * d[0] + d[1] * d[1] <= LOOP_RADIUS * LOOP_RADIUS;
                     let mut shared = false;
                     for a in &signature {
@@ -653,11 +610,7 @@ impl ObservedMap {
                             shared |= a == b;
                         }
                     }
-                    if close
-                        && shared
-                        && Some(n.id) != next.last_visit
-                        && existing.is_none_or(|id| n.id < id)
-                    {
+                    if close && shared && Some(n.id) != next.last_visit && existing.is_none_or(|id| n.id < id) {
                         existing = Some(n.id)
                     }
                 }
@@ -666,13 +619,8 @@ impl ObservedMap {
                 id
             } else {
                 if next.visit_nodes.len() == NODE_CAP {
-                    let victim = next
-                        .visit_nodes
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, n)| (n.last_sequence, n.id))
-                        .unwrap()
-                        .0;
+                    let victim =
+                        next.visit_nodes.iter().enumerate().min_by_key(|(_, n)| (n.last_sequence, n.id)).unwrap().0;
                     work.node_visits += next.visit_nodes.len() as u64;
                     work.record_copies += (next.visit_nodes.len() - victim - 1) as u64;
                     let old = next.visit_nodes.remove(victim).id;

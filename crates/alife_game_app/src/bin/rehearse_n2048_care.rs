@@ -14,11 +14,7 @@ struct Request {
 fn parse_request(args: &[String]) -> Result<Request> {
     if args.len() < 4
         || args.len() > 5
-        || (args.len() == 5
-            && !matches!(
-                args[4].as_str(),
-                "--control-fresh" | "--compare" | "--qualify"
-            ))
+        || (args.len() == 5 && !matches!(args[4].as_str(), "--control-fresh" | "--compare" | "--qualify"))
     {
         return Err("usage: rehearse_n2048_care SOURCE_CYCLE NEW_OUTPUT EXPECTED_SOURCE_POLICY SEED [--control-fresh|--compare|--qualify]".into());
     }
@@ -43,27 +39,18 @@ fn parse_request(args: &[String]) -> Result<Request> {
 }
 
 fn main() -> Result<()> {
-    let Request {
-        source,
-        output,
-        config,
-        compare,
-    } = parse_request(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let Request { source, output, config, compare } = parse_request(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let receipt = std::thread::Builder::new()
         .name("simulator-rehearsal".into())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             if compare {
-                alife_game_app::simulator_rehearsal::compare_simulator_rehearsal(
-                    &source, &output, config,
-                )
-                .map_err(|error| error.to_string())
+                alife_game_app::simulator_rehearsal::compare_simulator_rehearsal(&source, &output, config)
+                    .map_err(|error| error.to_string())
             } else {
-                alife_game_app::simulator_rehearsal::run_simulator_rehearsal(
-                    &source, &output, config,
-                )
-                .and_then(|receipt| Ok(serde_json::to_value(receipt)?))
-                .map_err(|error| error.to_string())
+                alife_game_app::simulator_rehearsal::run_simulator_rehearsal(&source, &output, config)
+                    .and_then(|receipt| Ok(serde_json::to_value(receipt)?))
+                    .map_err(|error| error.to_string())
             }
         })?
         .join()

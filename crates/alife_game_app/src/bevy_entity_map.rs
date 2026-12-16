@@ -16,15 +16,9 @@ impl BevyEntityMap {
         self.by_world_id.get(&world_id).copied()
     }
 
-    pub fn bind(
-        &mut self,
-        entity: Entity,
-        world_id: WorldEntityId,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn bind(&mut self, entity: Entity, world_id: WorldEntityId) -> Result<(), ScaffoldContractError> {
         world_id.validate()?;
-        if self.by_entity.get(&entity) == Some(&world_id)
-            && self.by_world_id.get(&world_id) == Some(&entity)
-        {
+        if self.by_entity.get(&entity) == Some(&world_id) && self.by_world_id.get(&world_id) == Some(&entity) {
             return Ok(());
         }
         if let Some(previous_id) = self.by_entity.insert(entity, world_id) {

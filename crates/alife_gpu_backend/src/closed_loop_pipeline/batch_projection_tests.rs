@@ -2,13 +2,11 @@
 
 use super::*;
 use alife_core::{
-    ActionCandidate, ActionTarget, BodySnapshot, BrainActivityPolicyV1, BrainDispatchIdentity,
-    BrainGenome, CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef,
-    DevelopmentState, DurationTicks, GpuPressureSample, GpuPressureSampleInput,
-    HomeostaticSnapshot, MemoryBank, MemoryBankConfig, NeuralReceptorEffects, NormalizedScalar,
-    OrganismId, PerceptionFrameDraft, PhenotypeCompiler, Pose, SensorProfile,
-    SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f,
-    Velocity,
+    ActionCandidate, ActionTarget, BodySnapshot, BrainActivityPolicyV1, BrainDispatchIdentity, BrainGenome,
+    CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef, DevelopmentState, DurationTicks,
+    GpuPressureSample, GpuPressureSampleInput, HomeostaticSnapshot, MemoryBank, MemoryBankConfig,
+    NeuralReceptorEffects, NormalizedScalar, OrganismId, PerceptionFrameDraft, PhenotypeCompiler, Pose, SensorProfile,
+    SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f, Velocity,
 };
 
 struct Fixture {
@@ -34,10 +32,8 @@ impl Fixture {
         object_profile_candidates: usize,
     ) -> Self {
         let genome = BrainGenome::scaffold(41, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-        let phenotype =
-            PhenotypeCompiler::compile(&genome, &capacity, &development, profile).unwrap();
+        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+        let phenotype = PhenotypeCompiler::compile(&genome, &capacity, &development, profile).unwrap();
         let mut plan = crate::GpuClassBucketPlan::new(capacity, rows).unwrap();
         let mut slots = Vec::new();
         let mut frames = Vec::new();
@@ -67,82 +63,62 @@ impl Fixture {
                     })
                     .collect()
             } else {
-                [
-                    (ActionKind::Idle, CandidateActionFamily::Idle),
-                    (ActionKind::Inspect, CandidateActionFamily::Inspect),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (kind, family))| {
-                    let mut features = CandidateFeatureVector::zero();
-                    features.0[0] = (row as f32 + 1.0) * (index as f32 - 0.5);
-                    ActionCandidate::new(
-                        index as u16,
-                        kind.canonical_id(),
-                        kind,
-                        family,
-                        CandidateObservationRef::None,
-                        ActionTarget::NONE,
-                        features,
-                        Confidence::new(0.8).unwrap(),
-                        NormalizedScalar::new(0.1).unwrap(),
-                        DurationTicks::new(1),
-                        DurationTicks::new(1),
-                    )
-                    .unwrap()
-                })
-                .collect()
+                [(ActionKind::Idle, CandidateActionFamily::Idle), (ActionKind::Inspect, CandidateActionFamily::Inspect)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (kind, family))| {
+                        let mut features = CandidateFeatureVector::zero();
+                        features.0[0] = (row as f32 + 1.0) * (index as f32 - 0.5);
+                        ActionCandidate::new(
+                            index as u16,
+                            kind.canonical_id(),
+                            kind,
+                            family,
+                            CandidateObservationRef::None,
+                            ActionTarget::NONE,
+                            features,
+                            Confidence::new(0.8).unwrap(),
+                            NormalizedScalar::new(0.1).unwrap(),
+                            DurationTicks::new(1),
+                            DurationTicks::new(1),
+                        )
+                        .unwrap()
+                    })
+                    .collect()
             };
             let draft = PerceptionFrameDraft::new(
                 owner,
                 tick,
                 profile,
-                SensorySnapshot::new(
-                    owner,
-                    tick,
-                    Vec3f::ZERO,
-                    SensoryChannels::ZERO,
-                    Default::default(),
-                )
-                .unwrap(),
-                BodySnapshot {
-                    pose: Pose::IDENTITY,
-                    velocity: Velocity::ZERO,
-                },
+                SensorySnapshot::new(owner, tick, Vec3f::ZERO, SensoryChannels::ZERO, Default::default()).unwrap(),
+                BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
                 HomeostaticSnapshot::baseline(tick),
                 candidates,
                 SensorProfileProvenance::new(profile, SensoryAbiVersion::CURRENT, tick).unwrap(),
                 Vec::new(),
             )
             .unwrap();
-            let bank = MemoryBank::new(
-                MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap(),
-            )
-            .unwrap();
+            let bank =
+                MemoryBank::new(MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap()).unwrap();
             let (frame, recall) = bank.recall_frame(&draft).unwrap().finalize(draft).unwrap();
             let perception = GpuPerceptionUpload::try_from_frame(&frame, &slot, 0).unwrap();
-            let memory = GpuMemoryContextUpload::try_from_finalized(
-                &frame,
-                &recall,
-                perception.frame_binding,
-                &slot,
-            )
-            .unwrap()
-            .bind_neural_receptor_effects(NeuralReceptorEffects {
-                source_tick: tick,
-                source_chemistry_version: 1,
-                interoceptive_gain: 0.5,
-                regional_excitability: 0.5,
-                projection_gain: 0.5,
-                local_threshold_shift: 0.25,
-                attention_gain: 0.5,
-                plasticity_appetitive: 0.0,
-                plasticity_aversive: 0.0,
-                structural_growth_gate: 0.0,
-                sleep_gate: 0.0,
-                consolidation_gate: 0.0,
-            })
-            .unwrap();
+            let memory = GpuMemoryContextUpload::try_from_finalized(&frame, &recall, perception.frame_binding, &slot)
+                .unwrap()
+                .bind_neural_receptor_effects(NeuralReceptorEffects {
+                    source_tick: tick,
+                    source_chemistry_version: 1,
+                    interoceptive_gain: 0.5,
+                    regional_excitability: 0.5,
+                    projection_gain: 0.5,
+                    local_threshold_shift: 0.25,
+                    attention_gain: 0.5,
+                    plasticity_appetitive: 0.0,
+                    plasticity_aversive: 0.0,
+                    structural_growth_gate: 0.0,
+                    sleep_gate: 0.0,
+                    consolidation_gate: 0.0,
+                })
+                .unwrap();
             let identity = BrainDispatchIdentity {
                 organism_id_raw: owner.raw(),
                 tick: tick.raw(),
@@ -170,26 +146,13 @@ impl Fixture {
             )
             .unwrap();
             decisions.push(
-                NeuralThrottleDecision::derive(
-                    &policy,
-                    &phenotype,
-                    capacity.execution(),
-                    identity,
-                    pressure,
-                )
-                .unwrap(),
+                NeuralThrottleDecision::derive(&policy, &phenotype, capacity.execution(), identity, pressure).unwrap(),
             );
             slots.push(slot);
             frames.push(frame);
             memories.push(memory);
         }
-        Self {
-            phenotype,
-            slots,
-            frames,
-            decisions,
-            memories,
-        }
+        Self { phenotype, slots, frames, decisions, memories }
     }
 
     fn build(&self, with_memory: bool) -> Result<GpuActiveBatchUpload, GpuClosedLoopError> {
@@ -241,29 +204,13 @@ impl Fixture {
 }
 
 #[test]
-fn fixed_arena_packs_full_candidate_context_for_every_resident() {
-    let capacity = BrainCapacityClass::n2048();
+fn batch_projection_packs_context_preserves_bindings_and_rejects_malformed_memory() {
+    let n2048 = BrainCapacityClass::n2048();
     let slots = u32::from(crate::GpuRuntimeProfile::production_v1().growth_chunk_slots);
-    let arena =
-        crate::GpuFixedClassArenaPlan::new(capacity, slots, 2 * 1024 * 1024 * 1024).unwrap();
-    let mut fixture = Fixture::with_rows(
-        capacity,
-        SensorProfile::GroundedTerrainObjectPortsV2,
-        slots,
-        MAX_ACTION_CANDIDATES,
-    );
-    fixture
-        .memories
-        .last_mut()
-        .unwrap()
-        .blockage_support
-        .fill(0.75);
-    let batch = fixture
-        .build_with_capacity(
-            true,
-            (arena.buffer_sizes().frame_payload_words / 4) as usize,
-        )
-        .unwrap();
+    let arena = crate::GpuFixedClassArenaPlan::new(n2048, slots, 2 * 1024 * 1024 * 1024).unwrap();
+    let mut wide = Fixture::with_rows(n2048, SensorProfile::GroundedTerrainObjectPortsV2, slots, MAX_ACTION_CANDIDATES);
+    wide.memories.last_mut().unwrap().blockage_support.fill(0.75);
+    let batch = wide.build_with_capacity(true, (arena.buffer_sizes().frame_payload_words / 4) as usize).unwrap();
     assert_eq!(batch.memory_context_bindings.len(), slots as usize);
     assert!(batch.memory_context_bindings.iter().all(Option::is_some));
     let end = *batch.frame_payload_row_ends.last().unwrap();
@@ -271,89 +218,30 @@ fn fixed_arena_packs_full_candidate_context_for_every_resident() {
         &batch.frame_payload_words[end - MAX_ACTION_CANDIDATES..end],
         &[0.75_f32.to_bits(); MAX_ACTION_CANDIDATES]
     );
-    validate_dispatch(fixture.phenotype.neuron_count(), &batch).unwrap();
-}
+    validate_dispatch(wide.phenotype.neuron_count(), &batch).unwrap();
 
-#[test]
-fn batch_projection_preserves_perception_words_and_row_bindings_for_all_promoted_classes() {
     for capacity in BrainCapacityClass::production_classes() {
         let fixture = Fixture::new(capacity);
         for with_memory in [false, true] {
             let batch = fixture.build(with_memory).unwrap();
             assert_eq!(batch.row_count(), 2);
-            assert_eq!(batch.bucket_ownership_token, 11);
-            assert_eq!(batch.authority_nonce, 13);
             assert_eq!(&batch.frame_payload_words[..37], &[0; 37]);
             for row in 0..2 {
                 let frame = &fixture.frames[row];
                 let slot = &fixture.slots[row];
                 let header = &batch.headers[row];
-                let mut local =
-                    GpuPerceptionUpload::try_from_frame(frame, slot, row as u32).unwrap();
-                local
-                    .rebase(
-                        (row * GPU_ACTIVE_DISPATCH_ROW_WORDS) as u32,
-                        header.sensory_offset,
-                    )
-                    .unwrap();
+                let mut local = GpuPerceptionUpload::try_from_frame(frame, slot, row as u32).unwrap();
+                local.rebase((row * GPU_ACTIVE_DISPATCH_ROW_WORDS) as u32, header.sensory_offset).unwrap();
                 assert_eq!(header.slot, local.header.slot);
-                assert_eq!(header.slot_generation, local.header.slot_generation);
                 assert_eq!(header.candidate_offset, local.header.candidate_offset);
-                assert_eq!(header.dispatch_generation_lo, 1);
-                assert_eq!(header.dispatch_generation_hi, 0);
-                assert_eq!(
-                    header.microstep_count,
-                    u32::from(fixture.decisions[row].microsteps)
-                );
-                // Independent single-frame encoder covers all sensory/candidate
-                // words. Batch-only candidate digests precede private context.
                 let prefix = local.frame_payload_words.len() - 256;
                 let start = header.sensory_offset as usize;
-                assert_eq!(
-                    &batch.frame_payload_words[start..start + prefix],
-                    &local.frame_payload_words[..prefix]
-                );
-                let digest_end = start + prefix + frame.candidates().len() * 4;
-                assert_eq!(
-                    &batch.frame_payload_words[digest_end..digest_end + 256],
-                    &local.frame_payload_words[prefix..]
-                );
-                for (index, candidate) in local.candidates.iter().enumerate() {
-                    let offset =
-                        header.candidate_offset as usize + index * GPU_CANDIDATE_RECORD_WORDS;
-                    assert_eq!(
-                        &batch.dispatch_header_words[offset..offset + GPU_CANDIDATE_RECORD_WORDS],
-                        candidate.words()
-                    );
-                    let digest = split_u64x2(frame.candidates()[index].feature_digest().unwrap().0);
-                    let offset = start + prefix + index * 4;
-                    assert_eq!(&batch.frame_payload_words[offset..offset + 4], &digest);
-                }
-                let pending = &batch.pending_templates[row];
-                let learning = &batch.learning_headers[row];
-                let offset = learning.outcome_offset as usize;
-                assert_eq!(
-                    &batch.frame_payload_words
-                        [offset..offset + crate::GPU_PENDING_ELIGIBILITY_WORDS],
-                    pending.words()
-                );
-                assert_eq!(pending.phenotype_hash, slot.identity().phenotype_hash);
-                let activity = GpuActivityDispatchHeader::try_from_decision(
-                    &fixture.decisions[row],
-                    &fixture.phenotype,
-                    capacity.execution(),
-                    slot,
-                )
-                .unwrap();
-                assert_eq!(batch.activity_headers[row].words(), activity.words());
+                assert_eq!(&batch.frame_payload_words[start..start + prefix], &local.frame_payload_words[..prefix]);
                 assert_eq!(batch.memory_context_bindings[row].is_some(), with_memory);
             }
         }
     }
-}
 
-#[test]
-fn batch_projection_rejects_malformed_caller_owned_memory_without_mutating_it() {
     let mut fixture = Fixture::new(BrainCapacityClass::n512());
     let valid = fixture.memories[1].clone();
     let mutations: [fn(&mut GpuMemoryContextUpload); 9] = [

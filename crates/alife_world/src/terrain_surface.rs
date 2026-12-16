@@ -27,10 +27,7 @@ pub struct TerrainBinding {
 mod tests {
     use super::*;
     use crate::{HeadlessScenarioBuilder, HeadlessWorld};
-    use alife_core::{
-        ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, OrganismId,
-    };
-
+    use alife_core::{ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, OrganismId};
     fn command(target: Vec3f) -> ActionCommand {
         ActionCommand::structured(
             OrganismId(1),
@@ -48,10 +45,7 @@ mod tests {
         .unwrap()
     }
     fn world() -> HeadlessWorld {
-        let mut world = HeadlessScenarioBuilder::new(17)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let mut world = HeadlessScenarioBuilder::new(17).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
         world.enable_island_for_new_game().unwrap();
         world
     }
@@ -76,9 +70,7 @@ mod tests {
         assert_eq!(fixture.height(0.25, 0.75), Some(4.5));
         for (x, z) in [(32.0, 70.0), (-200.3, -301.7), (190.8, -410.1)] {
             let h = s.height(x, z).unwrap();
-            let hit = s
-                .ray_hit(Vec3f::new(x, 200.0, z), Vec3f::new(0.0, -1.0, 0.0), 300.0)
-                .unwrap();
+            let hit = s.ray_hit(Vec3f::new(x, 200.0, z), Vec3f::new(0.0, -1.0, 0.0), 300.0).unwrap();
             assert!((hit.y - h).abs() < 0.001);
         }
         assert!(s.height(-501.0, 0.0).is_none());
@@ -95,8 +87,7 @@ mod tests {
             .find_map(|(x, z)| {
                 let a = Vec3f::new(x, s.height(x, z)?, z);
                 let b = Vec3f::new(x + 0.3, s.height(x + 0.3, z)?, z);
-                (s.walkable(x, z) && s.resolve_move(a, b).is_some() && (a.y - b.y).abs() > 0.01)
-                    .then_some((a, b))
+                (s.walkable(x, z) && s.resolve_move(a, b).is_some() && (a.y - b.y).abs() > 0.01).then_some((a, b))
             })
             .expect("walkable hillside");
         w.editor_move_object(id, start).unwrap();
@@ -122,9 +113,7 @@ mod tests {
             cells: HashMap::from([((0, 0), vec![0])]),
         };
         assert!(s.walkable(1.0, 1.0) && s.walkable(9.0, 1.0));
-        assert!(s
-            .resolve_move(Vec3f::new(1.0, 1.0, 1.0), Vec3f::new(9.0, 1.0, 1.0))
-            .is_none());
+        assert!(s.resolve_move(Vec3f::new(1.0, 1.0, 1.0), Vec3f::new(9.0, 1.0, 1.0)).is_none());
         s.obstacles.clear();
         s.cells.clear();
         s.heights.fill(-1.0);
@@ -165,18 +154,13 @@ impl TerrainSurface {
     /// Height and surface gradient on the exact near-mesh triangle diagonal.
     pub fn sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let ground = self.bed_sample(x, z)?;
-        Some(
-            self.bridge_deck(x, z)
-                .filter(|(y, _)| *y > ground.0)
-                .unwrap_or(ground),
-        )
+        Some(self.bridge_deck(x, z).filter(|(y, _)| *y > ground.0).unwrap_or(ground))
     }
 
     /// Bare heightfield, including the river bed under the authored deck.
     pub fn bed_height(&self, x: f32, z: f32) -> Option<f32> {
         self.bed_sample(x, z).map(|p| p.0)
     }
-
     fn bed_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let max_u = (self.width - 1) as f32;
         let max_v = (self.depth - 1) as f32;
@@ -194,11 +178,9 @@ impl TerrainSurface {
         let v = ((z - self.origin_z) / self.spacing).clamp(0.0, max_v);
         Some(self.sample_grid(u, v))
     }
-
     fn has_sanctuary_bridge(&self) -> bool {
         self.digest == crate::island::ISLAND_V2_DIGEST
     }
-
     fn bridge_deck(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let [cx, cz] = crate::sanctuary::BRIDGE_XZ;
         if !self.has_sanctuary_bridge() || (x - cx).abs() > 11.0001 || (z - cz).abs() > 1.1501 {
@@ -210,10 +192,7 @@ impl TerrainSurface {
         // The GLB deck is pegged to both banks and rises along this same arch.
         Some((
             (1. - t) * west + t * east + 0.055 + 2.78 * t * (1. - t),
-            [
-                (east - west + 2.78 * (1. - 2. * t)) / 22.,
-                (1. - t) * gw[1] + t * ge[1],
-            ],
+            [(east - west + 2.78 * (1. - 2. * t)) / 22., (1. - t) * gw[1] + t * ge[1]],
         ))
     }
     fn sample_grid(&self, u: f32, v: f32) -> (f32, [f32; 2]) {
@@ -221,22 +200,12 @@ impl TerrainSurface {
         let j = (v.floor() as usize).min(self.depth - 2);
         let (u, v) = (u - i as f32, v - j as f32);
         let k = j * self.width + i;
-        let (a, b, c, d) = (
-            self.heights[k],
-            self.heights[k + 1],
-            self.heights[k + self.width + 1],
-            self.heights[k + self.width],
-        );
+        let (a, b, c, d) =
+            (self.heights[k], self.heights[k + 1], self.heights[k + self.width + 1], self.heights[k + self.width]);
         if v >= u {
-            (
-                a * (1.0 - v) + d * (v - u) + c * u,
-                [(c - d) / self.spacing, (d - a) / self.spacing],
-            )
+            (a * (1.0 - v) + d * (v - u) + c * u, [(c - d) / self.spacing, (d - a) / self.spacing])
         } else {
-            (
-                a * (1.0 - u) + b * (u - v) + c * v,
-                [(b - a) / self.spacing, (c - b) / self.spacing],
-            )
+            (a * (1.0 - u) + b * (u - v) + c * v, [(b - a) / self.spacing, (c - b) / self.spacing])
         }
     }
     pub fn obstacle_at(&self, x: f32, z: f32, radius: f32) -> bool {
@@ -266,8 +235,7 @@ impl TerrainSurface {
             return false;
         }
         self.sample(x, z).is_some_and(|(h, g)| {
-            self.water_level
-                .is_none_or(|water| h >= water - limits.max_wading_depth)
+            self.water_level.is_none_or(|water| h >= water - limits.max_wading_depth)
                 && g[0].hypot(g[1]) <= limits.max_slope
                 && !self.obstacle_at(x, z, limits.body_radius)
         })
@@ -276,12 +244,7 @@ impl TerrainSurface {
     pub fn resolve_move(&self, start: Vec3f, end: Vec3f) -> Option<Vec3f> {
         self.resolve_move_with(start, end, crate::LocomotionLimits::default())
     }
-    pub fn resolve_move_with(
-        &self,
-        start: Vec3f,
-        end: Vec3f,
-        limits: crate::LocomotionLimits,
-    ) -> Option<Vec3f> {
+    pub fn resolve_move_with(&self, start: Vec3f, end: Vec3f, limits: crate::LocomotionLimits) -> Option<Vec3f> {
         let distance = (end.x - start.x).hypot(end.z - start.z);
         if !distance.is_finite() || distance > 64.0 || limits.validate().is_err() {
             return None;
@@ -291,30 +254,17 @@ impl TerrainSurface {
         let steps = (distance / step).ceil().max(1.0) as usize;
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            if !self.walkable_with(
-                start.x + (end.x - start.x) * t,
-                start.z + (end.z - start.z) * t,
-                limits,
-            ) {
+            if !self.walkable_with(start.x + (end.x - start.x) * t, start.z + (end.z - start.z) * t, limits) {
                 return None;
             }
         }
         Some(Vec3f::new(end.x, self.height(end.x, end.z)?, end.z))
     }
-    fn validate_terrain_sweep(
-        &self,
-        start: Vec3f,
-        end: Vec3f,
-        limits: crate::LocomotionLimits,
-    ) -> Option<()> {
-        let water_floor = self
-            .water_level
-            .map(|water| f64::from(water - limits.max_wading_depth));
+    fn validate_terrain_sweep(&self, start: Vec3f, end: Vec3f, limits: crate::LocomotionLimits) -> Option<()> {
+        let water_floor = self.water_level.map(|water| f64::from(water - limits.max_wading_depth));
         let mut last_y: Option<f64> = None;
         for segment in self.grounded_sweep_segments(start, end)? {
-            if self.has_sanctuary_bridge()
-                && last_y.is_some_and(|y| (y - segment.start[1]).abs() > 0.30)
-            {
+            if self.has_sanctuary_bridge() && last_y.is_some_and(|y| (y - segment.start[1]).abs() > 0.30) {
                 return None;
             }
             last_y = Some(segment.end[1]);
@@ -330,11 +280,7 @@ impl TerrainSurface {
 
     /// Exact X/Z/diagonal cuts and f32 grid ownership used by terrain validation.
     /// This supplies geometry; callers must retain full physical legality checks.
-    pub(crate) fn grounded_sweep_segments(
-        &self,
-        start: Vec3f,
-        end: Vec3f,
-    ) -> Option<Vec<GroundedSweepSegment>> {
+    pub(crate) fn grounded_sweep_segments(&self, start: Vec3f, end: Vec3f) -> Option<Vec<GroundedSweepSegment>> {
         // Public surface dimensions can be changed independently of the baked
         // samples. Fail closed before indexing malformed geometry.
         if self.width < 2
@@ -358,12 +304,8 @@ impl TerrainSurface {
         // (for example, x=0.5 on a 0.1-spaced grid).
         let grid = |p: Vec3f| {
             [
-                f64::from(
-                    ((p.x - self.origin_x) / self.spacing).clamp(0.0, (self.width - 1) as f32),
-                ),
-                f64::from(
-                    ((p.z - self.origin_z) / self.spacing).clamp(0.0, (self.depth - 1) as f32),
-                ),
+                f64::from(((p.x - self.origin_x) / self.spacing).clamp(0.0, (self.width - 1) as f32)),
+                f64::from(((p.z - self.origin_z) / self.spacing).clamp(0.0, (self.depth - 1) as f32)),
             ]
         };
         let a = grid(start);
@@ -422,12 +364,8 @@ impl TerrainSurface {
             let i = (u.floor() as usize).min(self.width - 2);
             let j = (v.floor() as usize).min(self.depth - 2);
             let k = j * self.width + i;
-            let (h0, h1, h2, h3) = (
-                self.heights[k],
-                self.heights[k + 1],
-                self.heights[k + self.width + 1],
-                self.heights[k + self.width],
-            );
+            let (h0, h1, h2, h3) =
+                (self.heights[k], self.heights[k + 1], self.heights[k + self.width + 1], self.heights[k + self.width]);
             // sample_grid's v >= u diagonal, with its exact f32 slope rule.
             // Interpolate u-v directly so a path on a translated diagonal
             // stays on it even when u and v round differently at the midpoint.
@@ -457,14 +395,11 @@ impl TerrainSurface {
             let mut from = position(interval[0]);
             let mut to = position(interval[1]);
             let mid = position(middle);
-            let gradient = if let Some((_, grade)) = self
-                .bridge_deck(mid[0] as f32, mid[2] as f32)
-                .filter(|(y, _)| f64::from(*y) > mid[1])
+            let gradient = if let Some((_, grade)) =
+                self.bridge_deck(mid[0] as f32, mid[2] as f32).filter(|(y, _)| f64::from(*y) > mid[1])
             {
                 for endpoint in [&mut from, &mut to] {
-                    if let Some((height, _)) =
-                        self.bridge_deck(endpoint[0] as f32, endpoint[2] as f32)
-                    {
+                    if let Some((height, _)) = self.bridge_deck(endpoint[0] as f32, endpoint[2] as f32) {
                         endpoint[1] = endpoint[1].max(f64::from(height));
                     }
                 }
@@ -472,13 +407,7 @@ impl TerrainSurface {
             } else {
                 gradient
             };
-            segments.push(GroundedSweepSegment {
-                from: interval[0],
-                to: interval[1],
-                start: from,
-                end: to,
-                gradient,
-            });
+            segments.push(GroundedSweepSegment { from: interval[0], to: interval[1], start: from, end: to, gradient });
         }
         Some(segments)
     }
@@ -496,10 +425,9 @@ impl TerrainSurface {
         let mut exit = max_distance;
         let max_x = self.origin_x + (self.width - 1) as f32 * self.spacing;
         let max_z = self.origin_z + (self.depth - 1) as f32 * self.spacing;
-        for (o, d, lo, hi) in [
-            (origin.x, direction.x, self.origin_x, max_x),
-            (origin.z, direction.z, self.origin_z, max_z),
-        ] {
+        for (o, d, lo, hi) in
+            [(origin.x, direction.x, self.origin_x, max_x), (origin.z, direction.z, self.origin_z, max_z)]
+        {
             if d == 0.0 {
                 if o < lo || o > hi {
                     return None;
@@ -557,9 +485,7 @@ impl TerrainSurface {
             let gap = f64::from(p.y) - f64::from(h);
             if gap <= 0.0 {
                 if let Some((before, above)) = previous {
-                    return Some(point(
-                        before + (t - before) * (above / (above - gap)) as f32,
-                    ));
+                    return Some(point(before + (t - before) * (above / (above - gap)) as f32));
                 }
                 return Some(Vec3f::new(p.x, h, p.z));
             }

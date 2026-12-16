@@ -1,11 +1,8 @@
 use std::ops::{Deref, DerefMut};
 
 use alife_core::{BrainPhenotype, OrganismId, ScaffoldContractError, Tick};
-use alife_gpu_backend::{
-    GpuBrainHandle, GpuClosedLoopBackend, GpuCuratedResidencyCohort, GpuCuratedResidencyOutcome,
-};
+use alife_gpu_backend::{GpuBrainHandle, GpuClosedLoopBackend, GpuCuratedResidencyCohort, GpuCuratedResidencyOutcome};
 
-/// Consumer of the shared neural session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuSessionConsumerKind {
     Gameplay,
@@ -13,7 +10,6 @@ pub enum GpuSessionConsumerKind {
     Challenge,
 }
 
-/// Stable reason that neural authority was revoked for the rest of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuSessionFailStopCause {
     DeviceLost,
@@ -21,7 +17,6 @@ pub enum GpuSessionFailStopCause {
     CheckpointRestoreFailed,
 }
 
-/// Reference to the last durable exact-resume point that survived publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableGpuCheckpointRef {
     pub checkpoint_tick: Tick,
@@ -29,7 +24,6 @@ pub struct DurableGpuCheckpointRef {
     pub neural_state_digest: [u64; 4],
 }
 
-/// Validated checkpoint update for the session's monotonic durable cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableGpuCheckpointMonotonicityPermit {
     checkpoint: DurableGpuCheckpointRef,
@@ -41,20 +35,13 @@ impl DurableGpuCheckpointRef {
         manifest_digest: String,
         neural_state_digest: [u64; 4],
     ) -> Result<Self, ScaffoldContractError> {
-        let valid_manifest_digest =
-            manifest_digest
-                .strip_prefix("fnv1a64:")
-                .is_some_and(|suffix| {
-                    suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                });
-        if !valid_manifest_digest || neural_state_digest == [0; 4] {
+        let valid = manifest_digest
+            .strip_prefix("fnv1a64:")
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid || neural_state_digest == [0; 4] {
             return Err(ScaffoldContractError::InvalidId);
         }
-        Ok(Self {
-            checkpoint_tick,
-            manifest_digest,
-            neural_state_digest,
-        })
+        Ok(Self { checkpoint_tick, manifest_digest, neural_state_digest })
     }
 }
 
@@ -64,7 +51,6 @@ pub enum GpuSessionAuthorityState {
     FailedStop { cause: GpuSessionFailStopCause },
 }
 
-/// Small durable authority ledger kept outside GPU-resident mutable state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuSessionAuthority {
     consumer: GpuSessionConsumerKind,
@@ -74,21 +60,14 @@ pub struct GpuSessionAuthority {
 
 impl GpuSessionAuthority {
     pub const fn new(consumer: GpuSessionConsumerKind) -> Self {
-        Self {
-            consumer,
-            state: GpuSessionAuthorityState::Ready,
-            latest_durable_checkpoint: None,
-        }
+        Self { consumer, state: GpuSessionAuthorityState::Ready, latest_durable_checkpoint: None }
     }
-
     pub const fn consumer(&self) -> GpuSessionConsumerKind {
         self.consumer
     }
-
     pub const fn state(&self) -> &GpuSessionAuthorityState {
         &self.state
     }
-
     pub fn latest_durable_checkpoint(&self) -> Option<&DurableGpuCheckpointRef> {
         self.latest_durable_checkpoint.as_ref()
     }
@@ -109,22 +88,19 @@ impl GpuSessionAuthority {
         if self
             .latest_durable_checkpoint
             .as_ref()
-            .is_some_and(|current| checkpoint.checkpoint_tick.raw() < current.checkpoint_tick.raw())
+            .is_some_and(|c| checkpoint.checkpoint_tick.raw() < c.checkpoint_tick.raw())
         {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
         Ok(DurableGpuCheckpointMonotonicityPermit { checkpoint })
     }
 
-    pub fn install_prevalidated_durable_checkpoint(
-        &mut self,
-        permit: DurableGpuCheckpointMonotonicityPermit,
-    ) {
+    pub fn install_prevalidated_durable_checkpoint(&mut self, permit: DurableGpuCheckpointMonotonicityPermit) {
         self.latest_durable_checkpoint = Some(permit.checkpoint);
     }
 
     pub fn fail_stop(&mut self, cause: GpuSessionFailStopCause) {
-        if matches!(&self.state, GpuSessionAuthorityState::Ready) {
+        if matches!(self.state, GpuSessionAuthorityState::Ready) {
             self.state = GpuSessionAuthorityState::FailedStop { cause };
         }
     }
@@ -132,18 +108,11 @@ impl GpuSessionAuthority {
     pub fn ensure_neural_actions_available(&self) -> Result<(), ScaffoldContractError> {
         match self.state {
             GpuSessionAuthorityState::Ready => Ok(()),
-            GpuSessionAuthorityState::FailedStop { .. } => {
-                Err(ScaffoldContractError::NeuralBackendUnavailable)
-            }
+            GpuSessionAuthorityState::FailedStop { .. } => Err(ScaffoldContractError::NeuralBackendUnavailable),
         }
     }
 }
 
-/// Sole owner of one production GPU neural backend and its fail-stop ledger.
-///
-/// Gameplay, training and diagnostic worlds use this same type.
-/// Bulk checkpoint codecs operate only at sealed boundaries and report the
-/// resulting durable reference back through this session.
 pub struct GpuAuthoritativeSession {
     backend: GpuClosedLoopBackend,
     authority: GpuSessionAuthority,
@@ -152,8 +121,6 @@ pub struct GpuAuthoritativeSession {
 }
 
 impl GpuAuthoritativeSession {
-    /// Explicit software Vulkan for offline training tests only. The backend
-    /// retains its real CPU adapter identity and denies live neural actions.
     #[cfg(feature = "gpu-tests")]
     pub fn new_software_vulkan_training_test() -> Result<Self, ScaffoldContractError> {
         let backend = GpuClosedLoopBackend::new_software_vulkan_training_test(
@@ -174,7 +141,6 @@ impl GpuAuthoritativeSession {
     pub const fn authority(&self) -> &GpuSessionAuthority {
         &self.authority
     }
-
     pub const fn backend(&self) -> &GpuClosedLoopBackend {
         &self.backend
     }
@@ -190,8 +156,8 @@ impl GpuAuthoritativeSession {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         let result = self.backend.tick_memory_batch_training(batch, sampling);
-        if let Err(error) = &result {
-            self.record_contract_failure(error);
+        if let Err(e) = &result {
+            self.record_contract_failure(e);
         }
         result
     }
@@ -204,32 +170,21 @@ impl GpuAuthoritativeSession {
         self.authority.ensure_neural_actions_available()
     }
 
-    pub fn note_durable_checkpoint(
-        &mut self,
-        checkpoint: DurableGpuCheckpointRef,
-    ) -> Result<(), ScaffoldContractError> {
-        self.authority.note_durable_checkpoint(checkpoint)
+    pub fn note_durable_checkpoint(&mut self, cp: DurableGpuCheckpointRef) -> Result<(), ScaffoldContractError> {
+        self.authority.note_durable_checkpoint(cp)
     }
-
     pub fn prevalidate_durable_checkpoint(
         &self,
-        checkpoint: DurableGpuCheckpointRef,
+        cp: DurableGpuCheckpointRef,
     ) -> Result<DurableGpuCheckpointMonotonicityPermit, ScaffoldContractError> {
-        self.authority.prevalidate_durable_checkpoint(checkpoint)
+        self.authority.prevalidate_durable_checkpoint(cp)
     }
-
-    pub fn install_prevalidated_durable_checkpoint(
-        &mut self,
-        permit: DurableGpuCheckpointMonotonicityPermit,
-    ) {
-        self.authority
-            .install_prevalidated_durable_checkpoint(permit);
+    pub fn install_prevalidated_durable_checkpoint(&mut self, permit: DurableGpuCheckpointMonotonicityPermit) {
+        self.authority.install_prevalidated_durable_checkpoint(permit);
     }
-
     pub fn fail_stop(&mut self, cause: GpuSessionFailStopCause) {
         self.authority.fail_stop(cause);
     }
-
     pub fn record_contract_failure(&mut self, error: &ScaffoldContractError) {
         if *error == ScaffoldContractError::NeuralBackendUnavailable {
             self.fail_stop(GpuSessionFailStopCause::BackendUnavailable);
@@ -248,8 +203,8 @@ impl GpuAuthoritativeSession {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
         let result = self.backend.insert_brain(organism_id, phenotype);
-        if let Err(error) = &result {
-            self.record_contract_failure(error);
+        if let Err(e) = &result {
+            self.record_contract_failure(e);
         }
         result
     }
@@ -259,16 +214,10 @@ impl GpuAuthoritativeSession {
         self.forced_admission_failures_remaining = failure_count;
     }
 
-    pub fn replace_curated_cohort(
-        &mut self,
-        cohort: &GpuCuratedResidencyCohort,
-    ) -> GpuCuratedResidencyOutcome {
+    pub fn replace_curated_cohort(&mut self, cohort: &GpuCuratedResidencyCohort) -> GpuCuratedResidencyOutcome {
         if let Err(error) = self.ensure_neural_actions_available() {
             self.fail_stop(GpuSessionFailStopCause::DeviceLost);
-            return GpuCuratedResidencyOutcome::Unknown {
-                error,
-                fail_stop: true,
-            };
+            return GpuCuratedResidencyOutcome::Unknown { error, fail_stop: true };
         }
         let result = self.backend.replace_curated_cohort(cohort);
         if matches!(result, GpuCuratedResidencyOutcome::Unknown { .. }) {
@@ -280,7 +229,6 @@ impl GpuAuthoritativeSession {
 
 impl Deref for GpuAuthoritativeSession {
     type Target = GpuClosedLoopBackend;
-
     fn deref(&self) -> &Self::Target {
         &self.backend
     }

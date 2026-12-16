@@ -1,7 +1,7 @@
 //! Admission-bound neural expression; biochemical activations remain tick-fresh.
 use alife_core::{
-    BrainPhenotype, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype,
-    PhenotypeHash, ScaffoldContractError,
+    BrainPhenotype, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype, PhenotypeHash,
+    ScaffoldContractError,
 };
 
 /// The neural phenotype is an immutable compiler record. Learning, structural
@@ -17,10 +17,7 @@ impl ResidentNeuralReceptors {
     pub(super) fn compile(phenotype: &BrainPhenotype) -> Result<Self, ScaffoldContractError> {
         // Keep the full canonical phenotype-hash check at every admission and
         // restore. Neither the expression nor its source binding is persisted.
-        Ok(Self {
-            source: phenotype.phenotype_hash(),
-            expression: NeuralReceptorPhenotype::compile(phenotype)?,
-        })
+        Ok(Self { source: phenotype.phenotype_hash(), expression: NeuralReceptorPhenotype::compile(phenotype)? })
     }
 
     pub(super) fn effects_for(

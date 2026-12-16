@@ -9,9 +9,7 @@ struct HostAuthority {
     residents: BTreeMap<u64, ResidentCognition>,
 }
 impl LiveAuthorityOwner for HostAuthority {
-    fn world_and_residents(
-        &mut self,
-    ) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
+    fn world_and_residents(&mut self) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
         (&mut self.world, &mut self.residents)
     }
 }
@@ -19,11 +17,7 @@ impl LiveAuthorityOwner for HostAuthority {
 /// Fixed scalar transaction identities, no neural data or real GPU job.
 struct ScalarDriver;
 impl GpuSleepConsolidationDriver for ScalarDriver {
-    fn has_bounded_sleep_phase_data(
-        &mut self,
-        _: OrganismId,
-        _: SleepState,
-    ) -> Result<bool, ScaffoldContractError> {
+    fn has_bounded_sleep_phase_data(&mut self, _: OrganismId, _: SleepState) -> Result<bool, ScaffoldContractError> {
         Ok(false)
     }
     fn progress(
@@ -41,11 +35,7 @@ impl GpuSleepConsolidationDriver for ScalarDriver {
             }));
         }
         Ok(Some(match state.consolidation {
-            ConsolidationState::Pending {
-                intent,
-                replay_digest,
-                ..
-            } => {
+            ConsolidationState::Pending { intent, replay_digest, .. } => {
                 let mut request = GpuConsolidationRequest {
                     schema_version: GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
                     request_flags: 0,
@@ -62,10 +52,9 @@ impl GpuSleepConsolidationDriver for ScalarDriver {
                 request.request_digest = request.recompute_request_digest()?;
                 ConsolidationDriverEvent::Prepared { request }
             }
-            ConsolidationState::Prepared { request } => ConsolidationDriverEvent::Submitted {
-                request,
-                job_id: ConsolidationJobId::try_from_raw(1)?,
-            },
+            ConsolidationState::Prepared { request } => {
+                ConsolidationDriverEvent::Submitted { request, job_id: ConsolidationJobId::try_from_raw(1)? }
+            }
             ConsolidationState::Submitted { request, job_id } => {
                 let mut staged = ConsolidationStagedOutput {
                     job_id,
@@ -111,21 +100,10 @@ fn fixture() -> HostAuthority {
             (raw, resident)
         })
         .collect();
-    residents
-        .get_mut(&1)
-        .unwrap()
-        .sleep_scheduler
-        .force_recovery_sleep(Tick::ZERO)
-        .unwrap();
+    residents.get_mut(&1).unwrap().sleep_scheduler.force_recovery_sleep(Tick::ZERO).unwrap();
     HostAuthority { world, residents }
 }
-fn object(
-    world: &mut HeadlessWorld,
-    label: &str,
-    position: Vec3f,
-    kind: WorldObjectKind,
-    pain: f32,
-) {
+fn object(world: &mut HeadlessWorld, label: &str, position: Vec3f, kind: WorldObjectKind, pain: f32) {
     world
         .editor_spawn_object(WorldEditorSpawnSpec {
             label: label.into(),
@@ -140,11 +118,7 @@ fn object(
         .unwrap();
 }
 fn body(world: &HeadlessWorld, raw: u64) -> &alife_world::WorldObject {
-    let entity = world
-        .organism_registry()
-        .get(OrganismId(raw))
-        .unwrap()
-        .world_entity_id();
+    let entity = world.organism_registry().get(OrganismId(raw)).unwrap().world_entity_id();
     world.entity(entity).unwrap()
 }
 fn schedule(owner: &mut HostAuthority) -> (BTreeMap<u64, BodyEventDelta>, BTreeSet<u64>) {
@@ -154,12 +128,7 @@ fn schedule(owner: &mut HostAuthority) -> (BTreeMap<u64, BodyEventDelta>, BTreeS
         let before = resident.sleep_scheduler.state();
         let held = matches!(before.consolidation, ConsolidationState::Completed { .. });
         if !held {
-            let mut record = owner
-                .world
-                .organism_registry()
-                .get(OrganismId(raw))
-                .unwrap()
-                .clone();
+            let mut record = owner.world.organism_registry().get(OrganismId(raw)).unwrap().clone();
             let event = resident
                 .sleep_scheduler
                 .scheduled_tick_with_organism(
@@ -178,13 +147,7 @@ fn schedule(owner: &mut HostAuthority) -> (BTreeMap<u64, BodyEventDelta>, BTreeS
             selected.insert(raw);
         }
         if sleep_recovery_body_event_due(before.phase, held) {
-            events.insert(
-                raw,
-                BodyEventDelta {
-                    sleep_recovery: 1.0,
-                    ..BodyEventDelta::zero()
-                },
-            );
+            events.insert(raw, BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() });
         }
     }
     (events, selected)
@@ -195,23 +158,14 @@ fn advance(
     selected: &BTreeSet<u64>,
 ) -> Result<(), ScaffoldContractError> {
     let next = Tick(owner.world.tick().raw() + 1);
-    advance_and_synchronize_authority(
-        &mut owner.world,
-        &mut owner.residents,
-        next,
-        events,
-        selected,
-    )?;
+    advance_and_synchronize_authority(&mut owner.world, &mut owner.residents, next, events, selected)?;
     Ok(())
 }
 fn assert_round_trip(owner: &HostAuthority) {
     let save = PortableSaveFile::from_headless_world(
         "sleeping-body-host",
         &owner.world,
-        alife_world::RuntimeConfig::deterministic_default(
-            owner.world.seed(),
-            BrainScaleTier::Nano512,
-        ),
+        alife_world::RuntimeConfig::deterministic_default(owner.world.seed(), BrainScaleTier::Nano512),
         AssetManifest::empty(),
         vec![],
     )
@@ -219,34 +173,15 @@ fn assert_round_trip(owner: &HostAuthority) {
     let encoded = serde_json::to_vec(&save).unwrap();
     let reopened: PortableSaveFile = serde_json::from_slice(&encoded).unwrap();
     let restored = reopened.restore_headless_world().unwrap();
-    assert_eq!(
-        restored.canonical_signature_digest().unwrap(),
-        owner.world.canonical_signature_digest().unwrap()
-    );
+    assert_eq!(restored.canonical_signature_digest().unwrap(), owner.world.canonical_signature_digest().unwrap());
     for (&raw, resident) in &owner.residents {
         let bytes = serde_json::to_vec(&resident.sleep_scheduler).unwrap();
         let restored: GpuSleepScheduler = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, resident.sleep_scheduler);
-        assert_eq!(
-            restored.state().consolidation,
-            resident.sleep_scheduler.state().consolidation
-        );
-        let record = reopened
-            .restore_headless_world()
-            .unwrap()
-            .organism_registry()
-            .get(OrganismId(raw))
-            .unwrap()
-            .clone();
-        assert_eq!(
-            record.sleep_seal(),
-            owner
-                .world
-                .organism_registry()
-                .get(OrganismId(raw))
-                .unwrap()
-                .sleep_seal()
-        );
+        assert_eq!(restored.state().consolidation, resident.sleep_scheduler.state().consolidation);
+        let record =
+            reopened.restore_headless_world().unwrap().organism_registry().get(OrganismId(raw)).unwrap().clone();
+        assert_eq!(record.sleep_seal(), owner.world.organism_registry().get(OrganismId(raw)).unwrap().sleep_seal());
     }
 }
 
@@ -254,66 +189,27 @@ fn assert_round_trip(owner: &HostAuthority) {
 fn sleeping_body_host_actual_scheduler_contact_mixed_awake_and_exact_biology() {
     for blocked in [false, true] {
         let mut owner = fixture();
-        object(
-            &mut owner.world,
-            "sleep-pain",
-            Vec3f::new(0.2, 0.0, 0.0),
-            WorldObjectKind::Hazard,
-            0.4,
-        );
-        object(
-            &mut owner.world,
-            "awake-pain",
-            Vec3f::new(4.2, 0.0, 0.0),
-            WorldObjectKind::Hazard,
-            0.4,
-        );
+        object(&mut owner.world, "sleep-pain", Vec3f::new(0.2, 0.0, 0.0), WorldObjectKind::Hazard, 0.4);
+        object(&mut owner.world, "awake-pain", Vec3f::new(4.2, 0.0, 0.0), WorldObjectKind::Hazard, 0.4);
         if blocked {
-            object(
-                &mut owner.world,
-                "wall",
-                Vec3f::new(-0.2, 0.0, 0.0),
-                WorldObjectKind::Obstacle,
-                0.0,
-            );
+            object(&mut owner.world, "wall", Vec3f::new(-0.2, 0.0, 0.0), WorldObjectKind::Obstacle, 0.0);
         }
         let (events, selected) = schedule(&mut owner);
         assert_eq!(selected, BTreeSet::from([1]));
         let before = owner.residents.clone();
-        let record = owner
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .unwrap()
-            .clone();
+        let record = owner.world.organism_registry().get(OrganismId(1)).unwrap().clone();
         let before_yaw = body(&owner.world, 1).body_yaw;
         let mut oracle = owner.world.clone();
-        let receipt = oracle
-            .try_advance_tick_with_selected_body_contacts_in_staged_tick(&events, &selected)
-            .unwrap();
+        let receipt = oracle.try_advance_tick_with_selected_body_contacts_in_staged_tick(&events, &selected).unwrap();
         assert_eq!(receipt.responses.len(), 1);
         let response = &receipt.responses[0];
         assert!(response.sleep_recovery_interrupted);
         assert_eq!(response.withdrawal.as_ref().unwrap().blocked, blocked);
         assert_eq!(response.applied_body_event.sleep_recovery, 0.0);
-        let expected = record
-            .biochemistry()
-            .advance(Tick(1), response.applied_body_event, record.phenotype())
-            .unwrap();
+        let expected = record.biochemistry().advance(Tick(1), response.applied_body_event, record.phenotype()).unwrap();
         advance(&mut owner, &events, &selected).unwrap();
-        assert_eq!(
-            owner.world.canonical_signature_digest().unwrap(),
-            oracle.canonical_signature_digest().unwrap()
-        );
-        assert_eq!(
-            *owner
-                .world
-                .organism_registry()
-                .get(OrganismId(1))
-                .unwrap()
-                .biochemistry(),
-            expected
-        );
+        assert_eq!(owner.world.canonical_signature_digest().unwrap(), oracle.canonical_signature_digest().unwrap());
+        assert_eq!(*owner.world.organism_registry().get(OrganismId(1)).unwrap().biochemistry(), expected);
         assert_eq!(body(&owner.world, 1).body_yaw, before_yaw);
         assert_eq!(body(&owner.world, 2).position, Vec3f::new(4.0, 0.0, 0.0));
         if blocked {
@@ -325,11 +221,7 @@ fn sleeping_body_host_actual_scheduler_contact_mixed_awake_and_exact_biology() {
             let mut expected_resident = before[&raw].clone();
             synchronize_resident_from_record(
                 &mut expected_resident,
-                owner
-                    .world
-                    .organism_registry()
-                    .get(OrganismId(raw))
-                    .unwrap(),
+                owner.world.organism_registry().get(OrganismId(raw)).unwrap(),
                 Tick(1),
             )
             .unwrap();
@@ -345,19 +237,10 @@ fn sleeping_body_host_actual_scheduler_contact_mixed_awake_and_exact_biology() {
 #[test]
 fn sleeping_body_host_late_failure_restores_scheduler_body_seals_then_retry_once() {
     let mut owner = fixture();
-    object(
-        &mut owner.world,
-        "pain",
-        Vec3f::new(0.2, 0.0, 0.0),
-        WorldObjectKind::Hazard,
-        0.4,
-    );
+    object(&mut owner.world, "pain", Vec3f::new(0.2, 0.0, 0.0), WorldObjectKind::Hazard, 0.4);
     let before_world = owner.world.canonical_signature_digest().unwrap();
     let before_residents = serde_json::to_value(&owner.residents).unwrap();
-    let mut expected = HostAuthority {
-        world: owner.world.clone(),
-        residents: owner.residents.clone(),
-    };
+    let mut expected = HostAuthority { world: owner.world.clone(), residents: owner.residents.clone() };
     let (events, selected) = schedule(&mut expected);
     advance(&mut expected, &events, &selected).unwrap();
     let (result, _) = tick_with_sleep_progress_inner(&mut owner, false, |staged| {
@@ -367,27 +250,15 @@ fn sleeping_body_host_late_failure_restores_scheduler_body_seals_then_retry_once
         Err::<(), _>(ScaffoldContractError::InvalidDecisionEvidence)
     });
     assert_eq!(result, Err(ScaffoldContractError::InvalidDecisionEvidence));
-    assert_eq!(
-        owner.world.canonical_signature_digest().unwrap(),
-        before_world
-    );
-    assert_eq!(
-        serde_json::to_value(&owner.residents).unwrap(),
-        before_residents
-    );
+    assert_eq!(owner.world.canonical_signature_digest().unwrap(), before_world);
+    assert_eq!(serde_json::to_value(&owner.residents).unwrap(), before_residents);
     let (result, _) = tick_with_sleep_progress_inner(&mut owner, false, |staged| {
         let (events, selected) = schedule(staged);
         advance(staged, &events, &selected)
     });
     result.unwrap();
-    assert_eq!(
-        owner.world.canonical_signature_digest().unwrap(),
-        expected.world.canonical_signature_digest().unwrap()
-    );
-    assert_eq!(
-        serde_json::to_value(&owner.residents).unwrap(),
-        serde_json::to_value(&expected.residents).unwrap()
-    );
+    assert_eq!(owner.world.canonical_signature_digest().unwrap(), expected.world.canonical_signature_digest().unwrap());
+    assert_eq!(serde_json::to_value(&owner.residents).unwrap(), serde_json::to_value(&expected.residents).unwrap());
     assert_round_trip(&owner);
 }
 
@@ -396,12 +267,10 @@ mod device {
     use super::*;
 
     fn fixture(label: &str) -> (PathBuf, GpuLiveBrainRuntime) {
-        let root =
-            std::env::temp_dir().join(format!("alife-sleep-body-{}-{label}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("alife-sleep-body-{}-{label}", std::process::id()));
         assert!(!root.exists(), "preserve fixed-fixture evidence");
         std::fs::create_dir_all(root.join("assets")).unwrap();
-        let mut config =
-            alife_world::RuntimeConfig::deterministic_default(31_117, BrainScaleTier::Nano512);
+        let mut config = alife_world::RuntimeConfig::deterministic_default(31_117, BrainScaleTier::Nano512);
         config.features.gpu_backend_enabled = true;
         let runtime = crate::new_game_lifecycle::create_canonical_new_game_software_runtime_test(
             crate::CanonicalNewGameLaunchRequest {
@@ -418,20 +287,12 @@ mod device {
         .runtime;
         assert!(runtime.backend.backend().is_software_runtime_test());
         assert!(!runtime.backend.backend().is_software_training_test());
-        let info = runtime
-            .backend
-            .backend()
-            .software_runtime_test_adapter_info()
-            .unwrap();
+        let info = runtime.backend.backend().software_runtime_test_adapter_info().unwrap();
         assert_eq!(format!("{:?}", info.device_type), "Cpu");
         assert_eq!(format!("{:?}", info.backend), "Vulkan");
         println!(
             "SLEEP_BODY_EXPLICIT_OFFLINE_SOFTWARE_ADAPTER={:?}",
-            runtime
-                .backend
-                .backend()
-                .software_runtime_test_adapter_info()
-                .unwrap()
+            runtime.backend.backend().software_runtime_test_adapter_info().unwrap()
         );
         (root, runtime)
     }
@@ -441,21 +302,14 @@ mod device {
         // a world tick or manufacturing a Completed -> Committed scheduler edge.
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         while !runtime.persistence_idle_for_shutdown() {
-            assert!(
-                Instant::now() < deadline,
-                "{}",
-                runtime.persistence_shutdown_diagnostics()
-            );
+            assert!(Instant::now() < deadline, "{}", runtime.persistence_shutdown_diagnostics());
             runtime.poll_persistence_for_shutdown().unwrap();
             assert!(!runtime.persistence_failed_for_shutdown());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let expected_world = runtime.world.canonical_signature_digest().unwrap();
-        let expected_sleep: Vec<_> = runtime
-            .residents
-            .iter()
-            .map(|(raw, r)| (*raw, r.sleep_scheduler.state()))
-            .collect();
+        let expected_sleep: Vec<_> =
+            runtime.residents.iter().map(|(raw, r)| (*raw, r.sleep_scheduler.state())).collect();
         let save = runtime.capture_portable_checkpoint().unwrap();
         assert_eq!(save.world.tick, runtime.world.tick());
         let path = root.join(format!("{label}.json"));
@@ -470,16 +324,10 @@ mod device {
             BrainScaleTier::Nano512,
         )
         .unwrap();
-        assert_eq!(
-            restored.world.canonical_signature_digest().unwrap(),
-            expected_world
-        );
+        assert_eq!(restored.world.canonical_signature_digest().unwrap(), expected_world);
         for (raw, sleep) in expected_sleep {
             assert_eq!(restored.residents[&raw].sleep_scheduler.state(), sleep);
-            assert_eq!(
-                restored.residents[&raw].next_sequence,
-                runtime.residents[&raw].next_sequence
-            );
+            assert_eq!(restored.residents[&raw].next_sequence, runtime.residents[&raw].next_sequence);
         }
         restored.world.validate_organism_bindings().unwrap();
         restored.backend.ensure_neural_actions_available().unwrap();
@@ -518,20 +366,14 @@ mod device {
         let before = sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime);
         runtime.force_late_advance_failure_for_test();
         assert!(runtime.tick_outcome().is_err());
-        assert_eq!(
-            sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime),
-            before
-        );
+        assert_eq!(sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime), before);
         runtime.backend.ensure_neural_actions_available().unwrap();
         let handle = runtime.handle_for(OrganismId(1)).unwrap();
         let charged = runtime.backend.snapshot_activity_state(handle).unwrap();
         // Fault-injection selectors are intentionally one-shot, so repeat only
         // the awake control's preparation failure for the ordinary retry.
         runtime.force_memory_preparation_failure_for_test(OrganismId(2));
-        assert!(matches!(
-            runtime.tick_outcome().unwrap(),
-            GpuLiveTickOutcome::Progressed(_)
-        ));
+        assert!(matches!(runtime.tick_outcome().unwrap(), GpuLiveTickOutcome::Progressed(_)));
         assert_eq!(runtime.world.tick(), Tick(1));
         let retried = runtime.backend.snapshot_activity_state(handle).unwrap();
         assert_eq!(retried.last_world_atp_tick, charged.last_world_atp_tick);
@@ -543,17 +385,7 @@ mod device {
         assert_eq!(runtime.sealed_patch_count, patch_count);
         assert!(runtime.last_learning_receipts.is_empty());
         assert!(runtime.last_gpu_authority_receipts.is_empty());
-        assert!(
-            runtime
-                .world
-                .organism_registry()
-                .get(OrganismId(1))
-                .unwrap()
-                .biochemistry()
-                .body
-                .injury
-                > 0.0
-        );
+        assert!(runtime.world.organism_registry().get(OrganismId(1)).unwrap().biochemistry().body.injury > 0.0);
         restore_capture(&mut runtime, &root, "withdrawn");
         println!("SLEEP_BODY_OFFLINE_SOFTWARE_MIXED_PASS tick=1 sleeping_withdrawal=1 awake_no_selection_withdrawal=0 voluntary_patches=0 learning_receipts=0 post_body_rollback_retry=1 restore=1");
     }

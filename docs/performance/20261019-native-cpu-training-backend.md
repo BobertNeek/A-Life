@@ -569,7 +569,7 @@ trajectory produced six real training rows, advancing actor 16684→16685 and cr
 The earlier executable 12-tick fixture at integration commit b21d266d collected 12 valid canonical decisions
 and 11 rows in 0.991735 s (update 0.292100 s); its continuation collected another
 12 decisions in 0.952347 s (update 0.276023 s), preserving ages 2→4.
-[Structured fixture results](20261020-native-cpu-fixture-results.json) pin the
+[Structured fixture results](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261020-native-cpu-fixture-results.json) pin the
 earlier receipts and native outputs. These executable timings precede the current
 founder corrections; current-main throughput is not inferred from them.
 These bounded fixture measurements do not establish a production speedup or

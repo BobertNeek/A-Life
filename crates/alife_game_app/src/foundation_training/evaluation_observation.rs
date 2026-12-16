@@ -1,5 +1,6 @@
 //! Reporting only: a bounded waking trace cannot establish what happens after sleep.
-use alife_core::SleepPhase;
+use alife_core::{OrganismId, SleepPhase, Tick};
+use alife_world::HeadlessWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,19 +16,15 @@ pub enum FoundationEvaluationStopReason {
 #[serde(rename_all = "snake_case")]
 pub enum FoundationEvaluationOutcome {
     Completed,
-    /// The measured criterion was false within this observation window only.
     NotCompleted,
-    /// No post-sleep waking decision was observed; inability to wake is unproven.
     SleepCensored,
     TerminalDeath,
     MissingWakingCapture,
 }
 
-/// Additional evidence beside the unchanged `lesson_completed` acceptance flag.
-/// Historical receipts have no observation and must remain unknown.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FoundationEvaluationObservation {
-    pub organism_id: alife_core::OrganismId,
+    pub organism_id: OrganismId,
     pub stop_reason: FoundationEvaluationStopReason,
     pub lesson_outcome: Option<FoundationEvaluationOutcome>,
     pub requested_ticks: usize,
@@ -37,13 +34,12 @@ pub struct FoundationEvaluationObservation {
     pub final_world_tick: u64,
     pub neural_phase_before_last_tick: Option<SleepPhase>,
     pub final_neural_phase: Option<SleepPhase>,
-    /// Ordinary Rest may set this while the neural scheduler is still Awake.
     pub final_body_sleeping: Option<bool>,
     pub terminal_death_tick: Option<u64>,
 }
 
 impl FoundationEvaluationObservation {
-    pub(super) fn new(requested_ticks: usize, organism_id: alife_core::OrganismId) -> Self {
+    pub(super) fn new(requested_ticks: usize, organism_id: OrganismId) -> Self {
         Self {
             organism_id,
             stop_reason: FoundationEvaluationStopReason::TickBudgetExhausted,
@@ -60,36 +56,31 @@ impl FoundationEvaluationObservation {
         }
     }
 
-    pub(super) fn before_tick(&mut self, world: &alife_world::HeadlessWorld) {
+    pub(super) fn before_tick(&mut self, world: &HeadlessWorld) {
         self.tick_calls += 1;
         self.last_tick_world_before = world.tick().raw();
-        self.neural_phase_before_last_tick = world
-            .organism_registry()
-            .get(self.organism_id)
-            .map(|record| record.sleep_phase());
+        self.neural_phase_before_last_tick = world.organism_registry().get(self.organism_id).map(|r| r.sleep_phase());
     }
 
     pub(super) fn finish(
         &mut self,
-        world: &alife_world::HeadlessWorld,
+        world: &HeadlessWorld,
         retirement_death_tick: Option<u64>,
         captured_waking_steps: usize,
         lesson_completed: Option<bool>,
     ) {
-        let record = world.organism_registry().get(self.organism_id);
+        let rec = world.organism_registry().get(self.organism_id);
         self.captured_waking_steps = captured_waking_steps;
         self.final_world_tick = world.tick().raw();
-        self.final_neural_phase = record.map(|record| record.sleep_phase());
-        self.final_body_sleeping = record.map(|record| record.biochemistry().body.sleeping);
-        self.terminal_death_tick = record
-            .and_then(|record| record.lifecycle().death_tick())
-            .map(alife_core::Tick::raw)
-            .or(retirement_death_tick);
+        self.final_neural_phase = rec.map(|r| r.sleep_phase());
+        self.final_body_sleeping = rec.map(|r| r.biochemistry().body.sleeping);
+        self.terminal_death_tick =
+            rec.and_then(|r| r.lifecycle().death_tick()).map(Tick::raw).or(retirement_death_tick);
         self.classify(lesson_completed);
     }
 
     pub(super) fn classify(&mut self, lesson_completed: Option<bool>) {
-        use FoundationEvaluationOutcome as Outcome;
+        use FoundationEvaluationOutcome as Out;
         use FoundationEvaluationStopReason as Stop;
         if self.terminal_death_tick.is_some() {
             self.stop_reason = Stop::TerminalDeath;
@@ -98,18 +89,16 @@ impl FoundationEvaluationObservation {
             && [self.neural_phase_before_last_tick, self.final_neural_phase]
                 .into_iter()
                 .flatten()
-                .any(|phase| phase != SleepPhase::Awake)
+                .any(|p| p != SleepPhase::Awake)
         {
-            // Also covers a Waking -> Awake tick, which is not dispatchable.
-            // Body sleep alone, absent state, or no world progress is insufficient.
             self.stop_reason = Stop::NeuralSleep;
         }
-        self.lesson_outcome = lesson_completed.map(|completed| match self.stop_reason {
-            Stop::TerminalDeath => Outcome::TerminalDeath,
-            Stop::MissingWakingCapture => Outcome::MissingWakingCapture,
-            _ if completed => Outcome::Completed,
-            Stop::NeuralSleep => Outcome::SleepCensored,
-            Stop::TickBudgetExhausted | Stop::LessonBoundary => Outcome::NotCompleted,
+        self.lesson_outcome = lesson_completed.map(|done| match self.stop_reason {
+            Stop::TerminalDeath => Out::TerminalDeath,
+            Stop::MissingWakingCapture => Out::MissingWakingCapture,
+            _ if done => Out::Completed,
+            Stop::NeuralSleep => Out::SleepCensored,
+            Stop::TickBudgetExhausted | Stop::LessonBoundary => Out::NotCompleted,
         });
     }
 }
@@ -119,12 +108,11 @@ pub(super) fn write_lesson_receipt(
     observation: &FoundationEvaluationObservation,
     mut document: serde_json::Value,
 ) -> super::Result<()> {
-    let filename =
-        if document["lesson_completed"] == false || observation.captured_waking_steps == 0 {
-            "lesson-diagnostic.json"
-        } else {
-            "lesson-trace.json"
-        };
+    let filename = if document["lesson_completed"] == false || observation.captured_waking_steps == 0 {
+        "lesson-diagnostic.json"
+    } else {
+        "lesson-trace.json"
+    };
     document["evaluation_observation"] = serde_json::to_value(observation)?;
     alife_storage::write(output.join(filename), serde_json::to_vec_pretty(&document)?)?;
     Ok(())

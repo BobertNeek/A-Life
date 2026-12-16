@@ -95,7 +95,7 @@ jobs:
       - name: Cooperative round central learner CPU contracts
         env:
           RUST_MIN_STACK: '33554432'
-        run: cargo test --locked -p alife_training --features cpu-backend --test cpu_cooperative_round -- --test-threads=1
+        run: cargo test --locked -p alife_training --features cpu-backend --test cpu_suite cpu_cooperative_round -- --test-threads=1
   foundation-contracts:
     name: Windows foundation CPU contracts
     runs-on: windows-latest
@@ -155,7 +155,7 @@ jobs:
         with:
           toolchain: stable
       - name: Canonical world identity CPU regressions
-        run: cargo test --locked -p alife_world --test headless_world_signature -- --test-threads=1
+        run: 'cargo test --locked -p alife_world --test integration headless_world_signature:: -- --test-threads=1'
       - name: Build matching training and checkpoint inspection executables
         run: cargo build --locked -p alife_game_app --features foundation-training --bin train_n2048_care --bin inspect_archived_success --bin export_native_training_handoff
       - name: Single-current compiler Adam private recovery and legacy migration contracts

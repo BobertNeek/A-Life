@@ -30,23 +30,18 @@ pub(super) fn saved_original_player_chime(
     object: &crate::persistence::WorldObjectSaveState,
     objects: &[crate::persistence::WorldObjectSaveState],
 ) -> bool {
-    if !CHIME_PLACEMENT_REVIEW
-        || object.kind != WorldObjectKind::ActivityToy
-        || object.label != ORIGINAL_CHIME
-    {
+    if !CHIME_PLACEMENT_REVIEW || object.kind != WorldObjectKind::ActivityToy || object.label != ORIGINAL_CHIME {
         return false;
     }
     let mut named = objects.iter().filter(|o| o.label == ORIGINAL_CHIME);
     let registered_id = named.next().map(|o| o.id);
-    named.next().is_none()
-        && is_original_player_chime(&WorldObject::from(object.clone()), registered_id)
+    named.next().is_none() && is_original_player_chime(&WorldObject::from(object.clone()), registered_id)
 }
 
 impl HeadlessWorld {
     pub fn player_held_object(&self) -> Option<WorldEntityId> {
         self.player_hold.as_ref().map(|hold| hold.object_id)
     }
-
     pub(super) fn original_player_chime(&self, object: &WorldObject) -> bool {
         is_original_player_chime(object, self.entity_id(ORIGINAL_CHIME))
     }
@@ -60,7 +55,6 @@ impl HeadlessWorld {
                 .and_then(|id| self.entity(id))
                 .is_some_and(|object| self.original_player_chime(object))
     }
-
     fn chime_terrain_foot(&self, at: Vec3f) -> Option<Vec3f> {
         let t = self.terrain()?;
         let surface = t.surface();
@@ -73,17 +67,7 @@ impl HeadlessWorld {
         }
         let r = CHIME_RADIUS;
         let d = r * std::f32::consts::FRAC_1_SQRT_2;
-        for (dx, dz) in [
-            (0., 0.),
-            (r, 0.),
-            (-r, 0.),
-            (0., r),
-            (0., -r),
-            (d, d),
-            (d, -d),
-            (-d, d),
-            (-d, -d),
-        ] {
+        for (dx, dz) in [(0., 0.), (r, 0.), (-r, 0.), (0., r), (0., -r), (d, d), (d, -d), (-d, d), (-d, -d)] {
             let y = surface.height(at.x + dx, at.z + dz)?;
             if (y - h).abs() > 0.18 || surface.water_level.is_some_and(|level| y <= level + 0.035) {
                 return None;
@@ -91,25 +75,21 @@ impl HeadlessWorld {
         }
         Some(Vec3f::new(at.x, h, at.z))
     }
-
     fn chime_clear_foot(&self, id: WorldEntityId, at: Vec3f) -> Option<Vec3f> {
         let ground = self.chime_terrain_foot(at)?;
         // Give already planted ground the native orchard's .42m spacing,
         // in addition to the actual table radius. Never replace any plant.
         let overlaps_bed = self.ecology.orchard_beds.iter().any(|bed| {
-            (bed.tile.x as f32 + 0.5 - ground.x).hypot(bed.tile.z as f32 + 0.5 - ground.z)
-                < CHIME_RADIUS + 0.42
+            (bed.tile.x as f32 + 0.5 - ground.x).hypot(bed.tile.z as f32 + 0.5 - ground.z) < CHIME_RADIUS + 0.42
         });
         let occupied = self.objects.values().any(|o| {
             o.id != id
                 && !o.consumed
                 && o.carried_by.is_none()
-                && (o.position.x - ground.x).hypot(o.position.z - ground.z)
-                    < CHIME_RADIUS + o.radius
+                && (o.position.x - ground.x).hypot(o.position.z - ground.z) < CHIME_RADIUS + o.radius
         });
         (!overlaps_bed && !occupied).then_some(ground)
     }
-
     fn chime_clear_transfer(&self, id: WorldEntityId, from: Vec3f, ground: Vec3f) -> bool {
         let Some(t) = self.terrain() else {
             return false;
@@ -122,33 +102,22 @@ impl HeadlessWorld {
             return false;
         };
         let v = |p: [f64; 3]| Vec3f::new(p[0] as f32, p[1] as f32, p[2] as f32);
-        surface
-            .grounded_sweep_segments(from, end)
-            .is_some_and(|pieces| {
-                pieces.into_iter().all(|p| {
-                    self.objects.values().all(|o| {
-                        o.id == id
-                            || o.consumed
-                            || o.carried_by.is_some()
-                            || motion_sphere_entry(
-                                v(p.start),
-                                v(p.end),
-                                o.position,
-                                CHIME_RADIUS + o.radius,
-                            )
-                            .is_none()
-                    })
+        surface.grounded_sweep_segments(from, end).is_some_and(|pieces| {
+            pieces.into_iter().all(|p| {
+                self.objects.values().all(|o| {
+                    o.id == id
+                        || o.consumed
+                        || o.carried_by.is_some()
+                        || motion_sphere_entry(v(p.start), v(p.end), o.position, CHIME_RADIUS + o.radius).is_none()
                 })
             })
+        })
     }
-
     fn can_lift_original_chime(&self, o: &WorldObject) -> bool {
         CHIME_PLACEMENT_REVIEW
             && self.original_player_chime(o)
             && self.toy_rolls.is_empty()
-            && self
-                .chime_clear_foot(o.id, o.position)
-                .is_some_and(|p| (p.y - o.position.y).abs() <= 0.012)
+            && self.chime_clear_foot(o.id, o.position).is_some_and(|p| (p.y - o.position.y).abs() <= 0.012)
     }
 
     /// Whether this object is available for the player's pending pickup gesture.
@@ -156,48 +125,33 @@ impl HeadlessWorld {
     pub fn can_begin_player_hold(&self, id: WorldEntityId) -> bool {
         self.player_hold_target(id).is_ok()
     }
-
     fn player_hold_target(&self, id: WorldEntityId) -> Result<&WorldObject, ScaffoldContractError> {
         if self.player_hold.is_some() {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
-        if self
-            .island_care(id)
-            .is_some_and(|care| !care.kind.portable())
+        if self.island_care(id).is_some_and(|care| !care.kind.portable())
             || object.consumed
             || object.carried_by.is_some()
             || !(matches!(
                 object.kind,
-                WorldObjectKind::Agent
-                    | WorldObjectKind::Food
-                    | WorldObjectKind::Ball
-                    | WorldObjectKind::Token
+                WorldObjectKind::Agent | WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::Token
             ) || self.can_lift_original_chime(object))
-            || object.organism_id.is_some_and(|organism| {
-                self.organism_registry
-                    .get(organism)
-                    .is_some_and(|r| !r.lifecycle().is_alive())
-            })
+            || object
+                .organism_id
+                .is_some_and(|organism| self.organism_registry.get(organism).is_some_and(|r| !r.lifecycle().is_alive()))
         {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         Ok(object)
     }
-
     pub fn begin_player_hold(&mut self, id: WorldEntityId) -> Result<Vec3f, ScaffoldContractError> {
         let ground = self.player_hold_target(id)?.position;
-        self.player_hold = Some(PlayerHold {
-            object_id: id,
-            last_ground: ground,
-        });
+        self.player_hold = Some(PlayerHold { object_id: id, last_ground: ground });
         match self.move_player_hold_to(ground, true) {
             Ok(position) => {
                 self.toy_rolls.remove(&id.raw());
-                if self.player_holds_original_chime()
-                    && self
-                        .last_chime_strike
-                        .is_some_and(|(_, struck)| struck == id)
+                if self.player_holds_original_chime() && self.last_chime_strike.is_some_and(|(_, struck)| struck == id)
                 {
                     // The real old strike belongs to its old support.
                     self.last_chime_strike = None;
@@ -210,25 +164,17 @@ impl HeadlessWorld {
             }
         }
     }
-
     pub fn move_player_hold(&mut self, ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
         self.move_player_hold_to(ground, false)
     }
-
-    fn canonical_player_hold_ground(
-        &self,
-        mut ground: Vec3f,
-    ) -> Result<Vec3f, ScaffoldContractError> {
+    fn canonical_player_hold_ground(&self, mut ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
         if let Some(terrain) = &self.terrain {
             // A release location must support the object. Moving through the air
             // may cross rocks/rivers, but dropping into them is not silently allowed.
             if !terrain.walkable(ground.x, ground.z) {
                 return Err(ScaffoldContractError::InvalidId);
             }
-            ground.y = terrain
-                .surface()
-                .height(ground.x, ground.z)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            ground.y = terrain.surface().height(ground.x, ground.z).ok_or(ScaffoldContractError::InvalidId)?;
         } else {
             ground.z = 0.0;
         }
@@ -239,11 +185,7 @@ impl HeadlessWorld {
     /// must be genuinely liftable and the route from its native origin must fit.
     /// For a held Chime, only the exact aim already accepted by the World Hand
     /// can witness release. This never provisionally accepts a different ray.
-    pub(super) fn surveyed_original_chime_ground(
-        &self,
-        id: WorldEntityId,
-        aim: Vec3f,
-    ) -> Option<Vec3f> {
+    pub(super) fn surveyed_original_chime_ground(&self, id: WorldEntityId, aim: Vec3f) -> Option<Vec3f> {
         if !CHIME_PLACEMENT_REVIEW || !self.original_player_chime(self.entity(id)?) {
             return None;
         }
@@ -252,24 +194,20 @@ impl HeadlessWorld {
         match &self.player_hold {
             Some(hold) if hold.object_id == id && hold.last_ground == ground => {
                 // Recheck the same late footprint as a real release.
-                self.revalidate_original_chime_seat(id, ground, ground, false)
-                    .ok()?;
+                self.revalidate_original_chime_seat(id, ground, ground, false).ok()?;
             }
             None => {
                 let object = self.player_hold_target(id).ok()?;
                 let origin = self.canonical_player_hold_ground(object.position).ok()?;
                 // An initial lift has its own exact endpoint check; make no
                 // preview from a pose at which native pickup would fail.
-                self.revalidate_original_chime_seat(id, origin, origin, false)
-                    .ok()?;
-                self.revalidate_original_chime_seat(id, origin, ground, true)
-                    .ok()?;
+                self.revalidate_original_chime_seat(id, origin, origin, false).ok()?;
+                self.revalidate_original_chime_seat(id, origin, ground, true).ok()?;
             }
             _ => return None,
         }
         Some(ground)
     }
-
     fn revalidate_original_chime_seat(
         &self,
         id: WorldEntityId,
@@ -285,17 +223,9 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-
-    fn move_player_hold_to(
-        &mut self,
-        ground: Vec3f,
-        initial_pickup: bool,
-    ) -> Result<Vec3f, ScaffoldContractError> {
+    fn move_player_hold_to(&mut self, ground: Vec3f, initial_pickup: bool) -> Result<Vec3f, ScaffoldContractError> {
         ground.validate()?;
-        let hold = self
-            .player_hold
-            .as_ref()
-            .ok_or(ScaffoldContractError::InvalidActionDecision)?;
+        let hold = self.player_hold.as_ref().ok_or(ScaffoldContractError::InvalidActionDecision)?;
         let id = hold.object_id;
         let ground = self.canonical_player_hold_ground(ground)?;
         let chime = self.player_holds_original_chime();
@@ -321,23 +251,16 @@ impl HeadlessWorld {
                     next <= radius_squared && (previous > radius_squared || next < previous)
                 })
             } else {
-                self.objects
-                    .values()
-                    .any(|obstacle| obstacle.blocks_position(ground))
+                self.objects.values().any(|obstacle| obstacle.blocks_position(ground))
             };
             if blocked {
                 return Err(ScaffoldContractError::InvalidId);
             }
             if let Some(owner) = object.organism_id {
-                let carries = self
-                    .objects
-                    .values()
-                    .any(|item| item.carried_by == Some(owner));
+                let carries = self.objects.values().any(|item| item.carried_by == Some(owner));
                 // Match the static reach used by carried_pose_reachable without
                 // sweeping from the old grip, which belongs to the air carry.
-                if carries
-                    && !self.solid_segment_clear(ground, Self::carry_grip(ground, object.body_yaw))
-                {
+                if carries && !self.solid_segment_clear(ground, Self::carry_grip(ground, object.body_yaw)) {
                     return Err(ScaffoldContractError::InvalidId);
                 }
             }
@@ -352,7 +275,6 @@ impl HeadlessWorld {
         self.player_hold.as_mut().unwrap().last_ground = ground;
         Ok(raised)
     }
-
     pub fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, ScaffoldContractError> {
         let Some(hold) = self.player_hold.clone() else {
             return Ok(None);
@@ -360,12 +282,7 @@ impl HeadlessWorld {
         if self.player_holds_original_chime() {
             // A living body may enter after the last approved position.
             // Preserve the same hold: no set-down into it or onto new ground.
-            self.revalidate_original_chime_seat(
-                hold.object_id,
-                hold.last_ground,
-                hold.last_ground,
-                false,
-            )?;
+            self.revalidate_original_chime_seat(hold.object_id, hold.last_ground, hold.last_ground, false)?;
         }
         if self.entity(hold.object_id).is_some() {
             self.set_player_object_position(hold.object_id, hold.last_ground)?;
@@ -373,19 +290,15 @@ impl HeadlessWorld {
         self.player_hold = None;
         Ok(Some(hold.object_id))
     }
-
     pub(super) fn validate_player_hold(&self) -> Result<(), ScaffoldContractError> {
         let Some(hold) = &self.player_hold else {
             return Ok(());
         };
-        let object = self
-            .entity(hold.object_id)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let object = self.entity(hold.object_id).ok_or(ScaffoldContractError::InvalidId)?;
         let ground = hold.last_ground;
         if CHIME_PLACEMENT_REVIEW
             && object.kind == WorldObjectKind::ActivityToy
-            && (!self.original_player_chime(object)
-                || self.chime_terrain_foot(ground) != Some(ground))
+            && (!self.original_player_chime(object) || self.chime_terrain_foot(ground) != Some(ground))
         {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -394,10 +307,7 @@ impl HeadlessWorld {
         let mut expected = ground;
         if let Some(terrain) = &self.terrain {
             if !terrain.walkable(ground.x, ground.z)
-                || terrain
-                    .surface()
-                    .height(ground.x, ground.z)
-                    .is_none_or(|h| (h - ground.y).abs() > 0.001)
+                || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001)
             {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -414,20 +324,10 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-
-    fn set_player_object_position(
-        &mut self,
-        id: WorldEntityId,
-        position: Vec3f,
-    ) -> Result<(), ScaffoldContractError> {
-        let object = self
-            .objects
-            .get_mut(&id.raw())
-            .ok_or(ScaffoldContractError::InvalidId)?;
+    fn set_player_object_position(&mut self, id: WorldEntityId, position: Vec3f) -> Result<(), ScaffoldContractError> {
+        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         let displacement = subtract(position, object.position);
-        if displacement.x * displacement.x
-            + displacement.y * displacement.y
-            + displacement.z * displacement.z
+        if displacement.x * displacement.x + displacement.y * displacement.y + displacement.z * displacement.z
             < 0.000001
         {
             return Ok(());
@@ -440,73 +340,5 @@ impl HeadlessWorld {
         }
         self.rebuild_ecology_metrics();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn player_can_pick_move_persist_and_release_creatures_and_movable_objects() {
-        let mut world = HeadlessScenarioBuilder::new(17)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .food("food", Vec3f::new(2.0, 0.0, 0.0), 0.5)
-            .toy("ball", Vec3f::new(4.0, 0.0, 0.0), true)
-            .token("token", Vec3f::new(6.0, 0.0, 0.0), 1)
-            .build()
-            .unwrap();
-        for label in ["walker", "food", "ball", "token"] {
-            let id = world.entity_id(label).unwrap();
-            assert!(world.can_begin_player_hold(id), "{label}");
-            let original = world.entity(id).unwrap().position;
-            let raised = world.begin_player_hold(id).unwrap();
-            assert_eq!(raised, Vec3f::new(original.x, original.y, 1.3));
-            assert!(!world.can_begin_player_hold(id));
-            let destination = Vec3f::new(original.x + 1.0, original.y + 2.0, 0.0);
-            world.move_player_hold(destination).unwrap();
-            assert_eq!(world.entity(id).unwrap().position.z, 1.3);
-            assert_eq!(
-                world.entity(id).unwrap().grounded_physical.velocity,
-                Vec3f::ZERO
-            );
-            let mut restored = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
-            assert_eq!(restored.player_held_object(), Some(id));
-            assert_eq!(
-                restored.entity(id).unwrap().position,
-                world.entity(id).unwrap().position
-            );
-            assert_eq!(restored.release_player_hold().unwrap(), Some(id));
-            assert_eq!(restored.entity(id).unwrap().position, destination);
-            assert_eq!(world.release_player_hold().unwrap(), Some(id));
-            assert_eq!(world.entity(id).unwrap().position, destination);
-        }
-    }
-
-    #[test]
-    fn player_carry_blocks_self_movement_and_releases_on_selected_terrain() {
-        let mut world = HeadlessScenarioBuilder::new(17)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
-        world
-            .enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
-            .unwrap();
-        let id = world.entity_id("walker").unwrap();
-        let original = world.entity(id).unwrap().position;
-        let before = world.canonical_signature_digest().unwrap();
-        world.begin_player_hold(id).unwrap();
-        assert_eq!(world.player_held_object(), Some(id));
-        assert_eq!(world.entity(id).unwrap().position.y, original.y + 1.3);
-        assert_ne!(before, world.canonical_signature_digest().unwrap());
-        let command = HeadlessWorldCommand::approach(OrganismId(1), id).unwrap();
-        assert!(!world.apply_command(&command).unwrap().execution.succeeded);
-        assert!(world
-            .move_player_hold(Vec3f::new(-500.0, 0.0, -600.0))
-            .is_err());
-        let restored = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
-        assert_eq!(restored.player_held_object(), Some(id));
-        world.release_player_hold().unwrap();
-        assert_eq!(world.entity(id).unwrap().position, original);
     }
 }

@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+type JointCandidate = ([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, MemoryId);
+
 /// Application policy only: all policies query the same membership bank.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JointApplicationScope2278 {
@@ -40,16 +42,12 @@ impl CheckedJointEvent {
         if bytes.len() > 131_072 {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let event: Event = serde_json::from_slice(&bytes)
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        let event: Event = serde_json::from_slice(&bytes).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         if event.schema_version != 1
             || event.sealed_causal_digest == [0; 4]
             || !event.event_confidence.is_finite()
             || !(0.0..=1.0).contains(&event.event_confidence)
-            || event
-                .shared_family_value
-                .iter()
-                .any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v))
+            || event.shared_family_value.iter().any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v))
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -80,15 +78,9 @@ impl CheckedJointEvent {
             shared_family_value: record.family_value,
             event_confidence: record.confidence,
         };
-        Self::from_bytes(
-            serde_json::to_vec(&event).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        )
-        .map(Some)
+        Self::from_bytes(serde_json::to_vec(&event).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?).map(Some)
     }
-    pub(super) fn validate_portable(
-        &self,
-        record: &PortableMemoryRecordV2,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_portable(&self, record: &PortableMemoryRecordV2) -> Result<(), ScaffoldContractError> {
         for f in self.event.members.facts() {
             let q = &f.query;
             if q.organism_id().raw() != record.organism_id_raw
@@ -116,10 +108,7 @@ impl CheckedJointEvent {
     pub(super) fn sequence(&self) -> u64 {
         self.event.members.facts()[0].source_sequence_id.raw()
     }
-    pub(super) fn validate_owner(
-        &self,
-        record: &CandidateMemoryRecordV2,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_owner(&self, record: &CandidateMemoryRecordV2) -> Result<(), ScaffoldContractError> {
         for f in self.event.members.facts() {
             let q = &f.query;
             if q.organism_id().raw() != record.organism_id_raw
@@ -187,9 +176,7 @@ impl MemoryBank {
     ) -> Result<(u64, u64), ScaffoldContractError> {
         let n = self.candidate_store.records.len() as u64;
         let comparisons = u64::from((n + 1).ilog2()) + 2;
-        let Some(facts) =
-            executed_action::from_execution(frame, bundle, joint, sequence, event_tick)?
-        else {
+        let Some(facts) = executed_action::from_execution(frame, bundle, joint, sequence, event_tick)? else {
             // An unknown new event may still merge into a record retaining an
             // earlier event, so reserve removal/reinsertion of that old index.
             return Ok((
@@ -197,20 +184,15 @@ impl MemoryBank {
                 crate::motor::MAX_MOTOR_CHANNELS as u64 * (2 * n + comparisons + 5),
             ));
         };
-        let members =
-            serde_json::to_vec(&facts).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        let members = serde_json::to_vec(&facts).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         // Exact serialized member bytes, plus a ceiling for fixed JSON keys,
         // four u64 digest limbs and five finite f32 scalars. 512 exceeds their
         // maximum JSON text length and does not depend on the eventual values.
-        let event_bytes = members
-            .len()
-            .checked_add(512)
-            .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+        let event_bytes = members.len().checked_add(512).ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
         let count = facts.facts().len() as u64;
         // At most one old record removed and one new/merged record inserted.
         // An old event can have at most MAX_MOTOR_CHANNELS members.
-        let index_bound =
-            crate::motor::MAX_MOTOR_CHANNELS as u64 * (n + 2) + count * (n + comparisons + 3);
+        let index_bound = crate::motor::MAX_MOTOR_CHANNELS as u64 * (n + 2) + count * (n + comparisons + 3);
         let admission = 2 * event_bytes.div_ceil(32) as u64 + count + index_bound;
         let planning = 2 * members.len().div_ceil(32) as u64
             + count
@@ -267,12 +249,7 @@ impl MemoryBank {
         apply: bool,
     ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>), ScaffoldContractError> {
         let ordinary = self.recall_frame(draft)?;
-        self.joint_comparison_with_scope2278(
-            ordinary,
-            draft,
-            apply,
-            JointApplicationScope2278::NonIngest,
-        )
+        self.joint_comparison_with_scope2278(ordinary, draft, apply, JointApplicationScope2278::NonIngest)
     }
 
     /// Full global joint application plus a bounded same-lookup Ingest basis.
@@ -281,17 +258,12 @@ impl MemoryBank {
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            OrdinaryIngestOutcomeBasis2286,
-        ),
+        (PreparedMemoryRecall, Vec<JointMembershipSourceV1>, OrdinaryIngestOutcomeBasis2286),
         ScaffoldContractError,
     > {
         let (ordinary, basis) = self.recall_frame_impl_with_ingest_basis2286(draft, false, true)?;
         let basis = basis.ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-        let (mut joint, queried) =
-            self.joint_comparison_from_prepared2275(ordinary, draft, true, false)?;
+        let (mut joint, queried) = self.joint_comparison_from_prepared2275(ordinary, draft, true, false)?;
         joint.receipt.execution_evidence_work = joint
             .receipt
             .execution_evidence_work
@@ -306,11 +278,7 @@ impl MemoryBank {
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            OrdinaryIngestOutcomeBasis2286,
-        ),
+        (PreparedMemoryRecall, Vec<JointMembershipSourceV1>, OrdinaryIngestOutcomeBasis2286),
         ScaffoldContractError,
     > {
         let (ordinary, basis) = self.recall_frame_impl_with_ingest_basis2286(draft, false, true)?;
@@ -323,14 +291,10 @@ impl MemoryBank {
             .total()?
             .checked_add(queried.len() as u64)
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-        joint.receipt.execution_evidence_work = joint
-            .receipt
-            .execution_evidence_work
-            .checked_add(work)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        joint.receipt.execution_evidence_work =
+            joint.receipt.execution_evidence_work.checked_add(work).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         Ok((joint, queried, basis))
     }
-
     fn recall_frame_joint_comparison_impl(
         &self,
         draft: &PerceptionFrameDraft,
@@ -346,38 +310,25 @@ impl MemoryBank {
     pub fn recall_frame_joint_contact_success_basis2275(
         &self,
         draft: &PerceptionFrameDraft,
-    ) -> Result<
-        (
-            PreparedMemoryRecall,
-            Vec<JointMembershipSourceV1>,
-            PreparedMemoryRecall,
-        ),
-        ScaffoldContractError,
-    > {
+    ) -> Result<(PreparedMemoryRecall, Vec<JointMembershipSourceV1>, PreparedMemoryRecall), ScaffoldContractError> {
         let ordinary = self.recall_frame_with_family_sources(draft)?;
         let mut input = ordinary.clone();
         // These sources describe ordinary aggregation, not joint estimates.
         input.family_sources = None;
-        let (mut joint, queried) =
-            self.joint_comparison_from_prepared2275(input, draft, true, true)?;
+        let (mut joint, queried) = self.joint_comparison_from_prepared2275(input, draft, true, true)?;
         // Logical transient-basis tariff: copy context/receipt and provenance,
         // finalize/hash and validate its own frame. No second bank lookup.
-        let source_count = ordinary.family_sources.as_ref().map_or(0, |rows| {
-            rows.iter()
-                .map(|r| r.sources.iter().flatten().count() as u64)
-                .sum::<u64>()
-        });
+        let source_count = ordinary
+            .family_sources
+            .as_ref()
+            .map_or(0, |rows| rows.iter().map(|r| r.sources.iter().flatten().count() as u64).sum::<u64>());
         let work = 4 * ordinary.encoded_context.values().len() as u64
             + 16 * source_count
             + 16 * ordinary.context.candidates.len() as u64;
-        joint.receipt.execution_evidence_work = joint
-            .receipt
-            .execution_evidence_work
-            .checked_add(work)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        joint.receipt.execution_evidence_work =
+            joint.receipt.execution_evidence_work.checked_add(work).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         Ok((joint, queried, ordinary))
     }
-
     fn joint_comparison_from_prepared2275(
         &self,
         ordinary: PreparedMemoryRecall,
@@ -389,14 +340,9 @@ impl MemoryBank {
             ordinary,
             draft,
             apply,
-            if contact_only {
-                JointApplicationScope2278::Contact
-            } else {
-                JointApplicationScope2278::All
-            },
+            if contact_only { JointApplicationScope2278::Contact } else { JointApplicationScope2278::All },
         )
     }
-
     fn joint_comparison_with_scope2278(
         &self,
         ordinary: PreparedMemoryRecall,
@@ -408,31 +354,13 @@ impl MemoryBank {
             .context
             .candidates
             .iter()
-            .map(|c| {
-                (
-                    c.family_value,
-                    c.family_confidence,
-                    c.family_source_count,
-                    c.best_family_source,
-                )
-            })
+            .map(|c| (c.family_value, c.family_confidence, c.family_source_count, c.best_family_source))
             .collect();
         let mut p = self.apply_joint_membership(ordinary, draft)?;
         let queried = p.receipt.joint_membership_sources.clone();
-        for ((c, q), old) in p
-            .context
-            .candidates
-            .iter_mut()
-            .zip(&p.candidate_queries)
-            .zip(families)
-        {
+        for ((c, q), old) in p.context.candidates.iter_mut().zip(&p.candidate_queries).zip(families) {
             let chosen = if apply && scope.includes(q.action_family()) {
-                (
-                    c.family_value,
-                    c.family_confidence,
-                    c.family_source_count,
-                    c.best_family_source,
-                )
+                (c.family_value, c.family_confidence, c.family_source_count, c.best_family_source)
             } else {
                 old
             };
@@ -444,9 +372,8 @@ impl MemoryBank {
         // Equal declared comparison tariff: save and assign seven family scalar
         // fields per candidate, plus copy each queried source receipt and re-encode/hash the context. This is a
         // logical work metric, not measured machine instructions or wall time.
-        let comparison_work = 14 * p.context.candidates.len() as u64
-            + queried.len() as u64
-            + 2 * p.encoded_context.values().len() as u64;
+        let comparison_work =
+            14 * p.context.candidates.len() as u64 + queried.len() as u64 + 2 * p.encoded_context.values().len() as u64;
         p.receipt.execution_evidence_work = p
             .receipt
             .execution_evidence_work
@@ -455,10 +382,9 @@ impl MemoryBank {
         if scope != JointApplicationScope2278::All {
             p.receipt.joint_membership_sources.retain(|source| {
                 apply
-                    && p.candidate_queries.iter().any(|q| {
-                        q.candidate_index() == source.candidate_index
-                            && scope.includes(q.action_family())
-                    })
+                    && p.candidate_queries
+                        .iter()
+                        .any(|q| q.candidate_index() == source.candidate_index && scope.includes(q.action_family()))
             });
         } else if !apply {
             p.receipt.joint_membership_sources.clear();
@@ -468,7 +394,6 @@ impl MemoryBank {
         p.validate_for_draft(draft)?;
         Ok((p, queried))
     }
-
     fn apply_joint_membership(
         &self,
         p: PreparedMemoryRecall,
@@ -476,7 +401,87 @@ impl MemoryBank {
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
         self.apply_joint_membership_impl2295(p, draft, false)
     }
-
+    fn query_joint_member_candidate(
+        &self,
+        q: &CandidateMemoryQueryV2,
+        sources_out: &mut Vec<JointMembershipSourceV1>,
+        work: &mut u64,
+    ) -> Result<Option<JointCandidate>, ScaffoldContractError> {
+        let mut seen = BTreeSet::new();
+        let mut selected = Vec::new();
+        let Some(key) = executed_action::key(q) else {
+            return Ok(None);
+        };
+        if self.candidate_store.joint_membership_index.is_empty() {
+            return Ok(None);
+        }
+        *work += 1;
+        for (_, _, id) in candidate_index::key_slice(&self.candidate_store.joint_membership_index, &key)
+            .iter()
+            .rev()
+            .take(MEMORY_FAMILY_SEARCH_CAP)
+        {
+            *work += 1;
+            let record = &self.candidate_store.records[&id.raw()];
+            let Some(e) = &record.joint_event else {
+                continue;
+            };
+            let first = &e.event.members.facts()[0];
+            if first.event_tick > q.tick() {
+                continue;
+            }
+            for f in e.event.members.facts() {
+                *work += 1;
+                if !matches(&f.query, q) {
+                    continue;
+                }
+                let similarity = family_similarity(q.features(), f.query.features());
+                if similarity < MEMORY_MIN_SIMILARITY {
+                    continue;
+                }
+                let age = q.tick().raw().saturating_sub(first.event_tick.raw()) as f32;
+                let retention = (1.0 / (1.0 + age / 16384.0)).max(0.05);
+                let support = f64::from(e.event.event_confidence) * f64::from(similarity) * f64::from(retention);
+                if support as f32 <= 0.0 {
+                    continue;
+                }
+                if seen.insert((f.query.organism_id().raw(), f.source_sequence_id.raw())) {
+                    selected.push((record.memory_id, e, similarity, support));
+                }
+            }
+        }
+        selected.sort_by(|a, b| {
+            *work += 1;
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.1.sequence().cmp(&a.1.sequence()))
+                .then_with(|| a.0.raw().cmp(&b.0.raw()))
+        });
+        selected.truncate(MEMORY_RECALL_TOP_K);
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let total: f32 = selected.iter().map(|x| x.2).sum();
+        let mut values = [0.0; MEMORY_VALUE_V1_COUNT];
+        let confidence = (selected.iter().map(|x| x.3).sum::<f64>() / selected.len() as f64) as f32;
+        if confidence <= 0.0 {
+            return Ok(None);
+        }
+        let family_confidence = Confidence::new(confidence.clamp(0.0, 1.0))?;
+        for (id, e, score, _) in &selected {
+            let f = &e.event.members.facts()[0];
+            for (v, source) in values.iter_mut().zip(e.event.shared_family_value) {
+                *v += source * (*score / total);
+            }
+            sources_out.push(JointMembershipSourceV1 {
+                candidate_index: q.candidate_index(),
+                memory_id: *id,
+                source_sequence_id: f.source_sequence_id,
+                bundle_digest: f.bundle_digest,
+            });
+            *work += 1;
+        }
+        Ok(Some((values.map(|v| v.clamp(-1.0, 1.0)), family_confidence, selected.len() as u16, selected[0].0)))
+    }
     fn apply_joint_membership_impl2295(
         &self,
         mut p: PreparedMemoryRecall,
@@ -486,113 +491,21 @@ impl MemoryBank {
         p.receipt.schema_version = RECORD_SCHEMA;
         let mut work = 0u64;
         for (i, q) in p.candidate_queries.iter().enumerate() {
-            let mut seen = BTreeSet::new();
-            let mut selected = Vec::new();
-            let Some(key) = executed_action::key(q) else {
-                continue;
-            };
-            if self.candidate_store.joint_membership_index.is_empty() {
-                continue;
-            }
-            work += 1; // Exact member namespace index lookup.
-                       // Latest matching event sequences, not record IDs (merged IDs stay old).
-            for (_, id) in self
-                .candidate_store
-                .joint_membership_index
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .rev()
-                .take(MEMORY_FAMILY_SEARCH_CAP)
+            if let Some((values, family_confidence, count, best)) =
+                self.query_joint_member_candidate(q, &mut p.receipt.joint_membership_sources, &mut work)?
             {
-                work += 1;
-                let record = &self.candidate_store.records[&id.raw()];
-                let Some(e) = &record.joint_event else {
-                    continue;
-                };
-                let first = &e.event.members.facts()[0];
-                if first.event_tick > q.tick() {
-                    continue;
-                }
-                for f in e.event.members.facts() {
-                    work += 1;
-                    if !matches(&f.query, q) {
-                        continue;
-                    }
-                    let similarity = family_similarity(q.features(), f.query.features());
-                    if similarity < MEMORY_MIN_SIMILARITY {
-                        continue;
-                    }
-                    let age = q.tick().raw().saturating_sub(first.event_tick.raw()) as f32;
-                    let retention = (1.0 / (1.0 + age / 16384.0)).max(0.05);
-                    // Confidence is ultimately a f32. Compute its unnormalized
-                    // support in f64 so intermediate weighting cannot erase a
-                    // usable subnormal. This is representability, not a biological
-                    // confidence floor. Unusable events must not occupy top-K.
-                    let support = f64::from(e.event.event_confidence)
-                        * f64::from(similarity)
-                        * f64::from(retention);
-                    if support as f32 <= 0.0 {
-                        continue;
-                    }
-                    let key = (f.query.organism_id().raw(), f.source_sequence_id.raw());
-                    if seen.insert(key) {
-                        selected.push((record.memory_id, e, similarity, support));
-                    }
+                let c = &mut p.context.candidates[i];
+                c.family_value = values;
+                c.family_confidence = family_confidence;
+                c.family_source_count = count;
+                c.best_family_source = Some(best);
+                if direct {
+                    work += 7;
                 }
             }
-            selected.sort_by(|a, b| {
-                work += 1; // Actual comparison in deterministic ranking.
-                b.2.total_cmp(&a.2)
-                    .then_with(|| b.1.sequence().cmp(&a.1.sequence()))
-                    .then_with(|| a.0.raw().cmp(&b.0.raw()))
-            });
-            selected.truncate(MEMORY_RECALL_TOP_K);
-            if selected.is_empty() {
-                continue;
-            }
-            let total: f32 = selected.iter().map(|x| x.2).sum();
-            let mut values = [0.0; MEMORY_VALUE_V1_COUNT];
-            // Algebraically the old normalized confidence is the mean of
-            // confidence * similarity * retention. Delay rounding until after
-            // that mean; dividing each f32 subnormal by K can round it to zero.
-            let confidence =
-                (selected.iter().map(|x| x.3).sum::<f64>() / selected.len() as f64) as f32;
-            if confidence <= 0.0 {
-                continue;
-            }
-            let family_confidence = Confidence::new(confidence.clamp(0.0, 1.0))?;
-            for (id, e, score, _) in &selected {
-                let f = &e.event.members.facts()[0];
-                for (v, source) in values.iter_mut().zip(e.event.shared_family_value) {
-                    *v += source * (*score / total);
-                }
-                p.receipt
-                    .joint_membership_sources
-                    .push(JointMembershipSourceV1 {
-                        candidate_index: q.candidate_index(),
-                        memory_id: *id,
-                        source_sequence_id: f.source_sequence_id,
-                        bundle_digest: f.bundle_digest,
-                    });
-                work += 1;
-            }
-            let c = &mut p.context.candidates[i];
-            c.family_value = values.map(|v| v.clamp(-1.0, 1.0));
-            c.family_confidence = family_confidence;
-            c.family_source_count = selected.len() as u16;
-            c.best_family_source = Some(selected[0].0);
-            if direct {
-                work += 7;
-            } // Four values, confidence, count, best-source assignments.
         }
-        p.receipt.execution_evidence_work = p
-            .receipt
-            .execution_evidence_work
-            .checked_add(work)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-        // With no usable replacement, ordinary context/encoding/digest are already valid.
-        // Legacy modes intentionally retain their original work and encode path.
+        p.receipt.execution_evidence_work =
+            p.receipt.execution_evidence_work.checked_add(work).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         if !direct || !p.receipt.joint_membership_sources.is_empty() {
             p.encoded_context = p.context.to_perception_context_block()?;
             p.receipt.context_digest = p.encoded_context.canonical_digest();
@@ -607,9 +520,6 @@ impl MemoryBank {
         }
         Ok(p)
     }
-    /// Contact-query-only comparison. Ordinary recall executes once; only Contact
-    /// candidates enter membership lookup. Capture/admission are unchanged.
-    /// Applied and withheld routes execute equal logical work on an identical bank.
     pub fn recall_frame_joint_contact_query_comparison2273(
         &self,
         draft: &PerceptionFrameDraft,
@@ -623,123 +533,19 @@ impl MemoryBank {
             if q.action_family() != CandidateActionFamily::Contact {
                 continue;
             }
-            let mut seen = BTreeSet::new();
-            let mut selected = Vec::new();
-            let Some(key) = executed_action::key(q) else {
-                continue;
-            };
-            if self.candidate_store.joint_membership_index.is_empty() {
-                continue;
-            }
-            work += 1; // Exact member namespace index lookup.
-                       // Latest matching event sequences, not record IDs (merged IDs stay old).
-            for (_, id) in self
-                .candidate_store
-                .joint_membership_index
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .rev()
-                .take(MEMORY_FAMILY_SEARCH_CAP)
+            if let Some((values, family_confidence, count, best)) =
+                self.query_joint_member_candidate(q, &mut queried, &mut work)?
             {
-                work += 1;
-                let record = &self.candidate_store.records[&id.raw()];
-                let Some(e) = &record.joint_event else {
-                    continue;
-                };
-                let first = &e.event.members.facts()[0];
-                if first.event_tick > q.tick() {
-                    continue;
-                }
-                for f in e.event.members.facts() {
-                    work += 1;
-                    if !matches(&f.query, q) {
-                        continue;
-                    }
-                    let similarity = family_similarity(q.features(), f.query.features());
-                    if similarity < MEMORY_MIN_SIMILARITY {
-                        continue;
-                    }
-                    let age = q.tick().raw().saturating_sub(first.event_tick.raw()) as f32;
-                    let retention = (1.0 / (1.0 + age / 16384.0)).max(0.05);
-                    // Confidence is ultimately a f32. Compute its unnormalized
-                    // support in f64 so intermediate weighting cannot erase a
-                    // usable subnormal. This is representability, not a biological
-                    // confidence floor. Unusable events must not occupy top-K.
-                    let support = f64::from(e.event.event_confidence)
-                        * f64::from(similarity)
-                        * f64::from(retention);
-                    if support as f32 <= 0.0 {
-                        continue;
-                    }
-                    let key = (f.query.organism_id().raw(), f.source_sequence_id.raw());
-                    if seen.insert(key) {
-                        selected.push((record.memory_id, e, similarity, support));
-                    }
-                }
+                let c = &mut p.context.candidates[i];
+                let old = (c.family_value, c.family_confidence, c.family_source_count, c.best_family_source);
+                let next = (values, family_confidence, count, Some(best));
+                let chosen = if apply { next } else { old };
+                c.family_value = chosen.0;
+                c.family_confidence = chosen.1;
+                c.family_source_count = chosen.2;
+                c.best_family_source = chosen.3;
+                work += 21;
             }
-            selected.sort_by(|a, b| {
-                work += 1; // Actual comparison in deterministic ranking.
-                b.2.total_cmp(&a.2)
-                    .then_with(|| b.1.sequence().cmp(&a.1.sequence()))
-                    .then_with(|| a.0.raw().cmp(&b.0.raw()))
-            });
-            selected.truncate(MEMORY_RECALL_TOP_K);
-            if selected.is_empty() {
-                continue;
-            }
-            let total: f32 = selected.iter().map(|x| x.2).sum();
-            let mut values = [0.0; MEMORY_VALUE_V1_COUNT];
-            // Algebraically the old normalized confidence is the mean of
-            // confidence * similarity * retention. Delay rounding until after
-            // that mean; dividing each f32 subnormal by K can round it to zero.
-            let confidence =
-                (selected.iter().map(|x| x.3).sum::<f64>() / selected.len() as f64) as f32;
-            if confidence <= 0.0 {
-                continue;
-            }
-            let family_confidence = Confidence::new(confidence.clamp(0.0, 1.0))?;
-            for (id, e, score, _) in &selected {
-                let f = &e.event.members.facts()[0];
-                for (v, source) in values.iter_mut().zip(e.event.shared_family_value) {
-                    *v += source * (*score / total);
-                }
-                queried.push(JointMembershipSourceV1 {
-                    candidate_index: q.candidate_index(),
-                    memory_id: *id,
-                    source_sequence_id: f.source_sequence_id,
-                    bundle_digest: f.bundle_digest,
-                });
-                work += 1;
-            }
-            let c = &mut p.context.candidates[i];
-            // Save/select/assign seven scalar fields for both routes. No
-            // non-Contact save/restore and no second ordinary lookup.
-            let old = (
-                c.family_value,
-                c.family_confidence,
-                c.family_source_count,
-                c.best_family_source,
-            );
-            c.family_value = values.map(|v| v.clamp(-1.0, 1.0));
-            c.family_confidence = family_confidence;
-            c.family_source_count = selected.len() as u16;
-            c.best_family_source = Some(selected[0].0);
-            let chosen = if apply {
-                (
-                    c.family_value,
-                    c.family_confidence,
-                    c.family_source_count,
-                    c.best_family_source,
-                )
-            } else {
-                old
-            };
-            c.family_value = chosen.0;
-            c.family_confidence = chosen.1;
-            c.family_source_count = chosen.2;
-            c.best_family_source = chosen.3;
-            work += 21; // Save seven, construct seven, select/assign seven.
         }
         // Both routes copy query provenance and encode/hash once only if a
         // usable Contact estimate exists. A frame without Contact queries does
@@ -754,11 +560,8 @@ impl MemoryBank {
             p.receipt.context_digest = p.encoded_context.canonical_digest();
             work += 2 * p.encoded_context.values().len() as u64;
         }
-        p.receipt.execution_evidence_work = p
-            .receipt
-            .execution_evidence_work
-            .checked_add(work)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        p.receipt.execution_evidence_work =
+            p.receipt.execution_evidence_work.checked_add(work).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         if queried.is_empty() {
             // Ordinary recall already validated the unchanged context and draft.
             // Only the receipt schema/work changed; avoid a redundant full hash.
@@ -771,7 +574,7 @@ impl MemoryBank {
 }
 
 pub(super) fn index_insert(
-    index: &mut std::collections::BTreeMap<executed_action::ExecutionKey, Vec<(u64, MemoryId)>>,
+    index: &mut Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
     record: &CandidateMemoryRecordV2,
 ) -> u64 {
     let mut work = 0;
@@ -780,15 +583,16 @@ pub(super) fn index_insert(
             work += 1;
             if let Some(key) = executed_action::key(&fact.query) {
                 work += 1;
-                let entries = index.entry(key).or_default();
-                let entry = (event.sequence(), record.memory_id);
-                let location = entries.binary_search_by(|e| {
+                let start = index.partition_point(|(k, _, _)| k < &key);
+                let end = start + index[start..].partition_point(|(k, _, _)| k == &key);
+                let target = (event.sequence(), record.memory_id.raw());
+                let location = index[start..end].binary_search_by(|(_, s, id)| {
                     work += 1;
-                    (e.0, e.1.raw()).cmp(&(entry.0, entry.1.raw()))
+                    (*s, id.raw()).cmp(&target)
                 });
-                if let Err(position) = location {
-                    work += (entries.len() - position + 1) as u64;
-                    entries.insert(position, entry);
+                if let Err(offset) = location {
+                    work += ((end - start) - offset + 1) as u64;
+                    index.insert(start + offset, (key, event.sequence(), record.memory_id));
                 }
             }
         }
@@ -796,7 +600,7 @@ pub(super) fn index_insert(
     work
 }
 pub(super) fn index_remove(
-    index: &mut std::collections::BTreeMap<executed_action::ExecutionKey, Vec<(u64, MemoryId)>>,
+    index: &mut Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
     record: &CandidateMemoryRecordV2,
 ) -> u64 {
     let mut work = 0;
@@ -805,13 +609,17 @@ pub(super) fn index_remove(
             work += 1;
             if let Some(key) = executed_action::key(&fact.query) {
                 work += 1;
-                if let Some(entries) = index.get_mut(&key) {
-                    entries.retain(|e| {
-                        work += 1;
-                        e.1 != record.memory_id
-                    });
-                    if entries.is_empty() {
-                        index.remove(&key);
+                let start = index.partition_point(|(k, _, _)| k < &key);
+                let end = start + index[start..].partition_point(|(k, _, _)| k == &key);
+                let mut i = start;
+                let mut cur_end = end;
+                while i < cur_end {
+                    work += 1;
+                    if index[i].2 == record.memory_id {
+                        index.remove(i);
+                        cur_end -= 1;
+                    } else {
+                        i += 1;
                     }
                 }
             }

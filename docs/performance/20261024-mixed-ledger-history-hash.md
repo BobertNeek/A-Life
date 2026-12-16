@@ -22,12 +22,12 @@ allocation and N-1 immutable segments. It contains no native checkpoint bytes
 and does not exercise the scheduler's typed plan, lineage or source-file checks.
 No training was run. These are neither native RTX results nor gameplay evidence.
 
-[The utility](../../scripts/benchmark_mixed_care_ledger.py) creates and removes
+[The utility](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/scripts/benchmark_mixed_care_ledger.py) creates and removes
 disposable fixtures, excludes construction and warming, and compares the old
 hash with production on otherwise identical code. Wall/CPU times are medians of
 five untraced calls. Memory comes from a separate `tracemalloc` invocation with
 the result retained; existing input graphs are excluded. Traced allocation peak
-is not resident RAM. Live block counts in the [raw results](20261024-mixed-ledger-history-hash.json)
+is not resident RAM. Live block counts in the [raw results](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261024-mixed-ledger-history-hash.json)
 are retained allocations, not total allocation churn.
 
 | Allocations | Logical JSON MiB | Prefix hash peak MiB, old → new | Full read peak MiB, old → new | Unchanged write peak MiB, old → new |

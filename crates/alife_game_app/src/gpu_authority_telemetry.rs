@@ -80,13 +80,9 @@ impl GpuBrainAuthorityTelemetry {
         } else {
             "initializing"
         };
-        let unavailable = self
-            .unavailable_reason
-            .as_deref()
-            .map_or_else(String::new, |reason| format!("Unavailable: {reason}\n"));
-        let checkpoint_tick = self
-            .checkpoint_tick
-            .map_or_else(|| "pending".to_string(), |tick| tick.to_string());
+        let unavailable =
+            self.unavailable_reason.as_deref().map_or_else(String::new, |reason| format!("Unavailable: {reason}\n"));
+        let checkpoint_tick = self.checkpoint_tick.map_or_else(|| "pending".to_string(), |tick| tick.to_string());
         format!(
             concat!(
                 "GPU neural: {}\n",

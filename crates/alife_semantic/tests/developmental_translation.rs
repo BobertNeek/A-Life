@@ -1,6 +1,5 @@
 use alife_core::{
-    LanguageTokenId, OrganismId, SpeechTranslationInput, SpeechTranslationRequest,
-    SurfaceTokenBinding, UtteranceId,
+    LanguageTokenId, OrganismId, SpeechTranslationInput, SpeechTranslationRequest, SurfaceTokenBinding, UtteranceId,
 };
 use alife_semantic::{BoundedSpeechTranslator, TranslationAssistance};
 #[cfg(feature = "local-llamacpp")]
@@ -18,27 +17,15 @@ fn player_translation_is_bounded_preserves_addressee_and_marks_unknowns() {
         vec![known],
     )
     .unwrap();
-    let translator =
-        BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)
-            .unwrap();
+    let translator = BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled).unwrap();
     let receipt = translator.translate(&request).unwrap();
 
     assert_eq!(receipt.addressee, Some(OrganismId(42)));
     assert_eq!(receipt.literal_tokens.len(), 16);
     assert_eq!(receipt.literal_tokens[0], LanguageTokenId::new(1).unwrap());
     assert_eq!(receipt.literal_tokens[1], receipt.literal_tokens[2]);
-    assert_eq!(
-        receipt
-            .novel_tokens
-            .iter()
-            .filter(|token| token.surface == "glimmer")
-            .count(),
-        1
-    );
-    assert!(receipt
-        .novel_tokens
-        .iter()
-        .any(|token| token.surface == "glimmer"));
+    assert_eq!(receipt.novel_tokens.iter().filter(|token| token.surface == "glimmer").count(), 1);
+    assert!(receipt.novel_tokens.iter().any(|token| token.surface == "glimmer"));
     assert!(!receipt.assisted);
     assert_eq!(receipt.model_identity, "alife-bounded-unaided-v1");
 }
@@ -49,17 +36,12 @@ fn creature_translation_renders_only_supplied_raw_tokens_and_exposes_uncertainty
         UtteranceId::new(100).unwrap(),
         None,
         SpeechTranslationInput::CreatureTokens {
-            tokens: vec![
-                LanguageTokenId::new(8).unwrap(),
-                LanguageTokenId::new(77).unwrap(),
-            ],
+            tokens: vec![LanguageTokenId::new(8).unwrap(), LanguageTokenId::new(77).unwrap()],
         },
         vec![SurfaceTokenBinding::try_new("rest", LanguageTokenId::new(8).unwrap()).unwrap()],
     )
     .unwrap();
-    let translator =
-        BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)
-            .unwrap();
+    let translator = BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled).unwrap();
     let receipt = translator.translate(&request).unwrap();
 
     assert_eq!(receipt.literal_tokens, request.raw_tokens());
@@ -102,9 +84,7 @@ fn slm_assistance_requires_a_successful_local_model_response() {
     let request = SpeechTranslationRequest::try_new(
         UtteranceId::new(101).unwrap(),
         Some(OrganismId(42)),
-        SpeechTranslationInput::PlayerText {
-            text: "come glimmer".to_string(),
-        },
+        SpeechTranslationInput::PlayerText { text: "come glimmer".to_string() },
         vec![SurfaceTokenBinding::try_new("come", LanguageTokenId::new(1).unwrap()).unwrap()],
     )
     .unwrap();
@@ -122,10 +102,7 @@ fn slm_assistance_requires_a_successful_local_model_response() {
     assert!(receipt.assisted);
     assert_eq!(receipt.model_identity, "local-test-model");
     assert_eq!(receipt.literal_tokens[0], LanguageTokenId::new(1).unwrap());
-    assert!(receipt
-        .novel_tokens
-        .iter()
-        .any(|token| token.surface == "glimmer"));
+    assert!(receipt.novel_tokens.iter().any(|token| token.surface == "glimmer"));
 }
 
 #[test]
@@ -135,9 +112,7 @@ fn creature_english_natural_player_text_normalizes_to_canonical_and_novel_tokens
 
     let bindings = creature_english_vocabulary_bindings();
     assert_eq!(bindings.len(), 191);
-    assert!(bindings
-        .iter()
-        .all(|b| !(129..=192).contains(&b.token.raw())));
+    assert!(bindings.iter().all(|b| !(129..=192).contains(&b.token.raw())));
 
     let norm = normalize_creature_english_words("Hey buddy, please grab those berries!");
     assert_eq!(norm, vec!["friend", "get", "berry"]);
@@ -146,14 +121,11 @@ fn creature_english_natural_player_text_normalizes_to_canonical_and_novel_tokens
     assert_eq!(neg, vec!["no", "touch", "hot", "fire"]);
 
     let translator =
-        BoundedSpeechTranslator::new("alife-creature-english-v2", TranslationAssistance::Disabled)
-            .unwrap();
+        BoundedSpeechTranslator::new("alife-creature-english-v2", TranslationAssistance::Disabled).unwrap();
     let req = SpeechTranslationRequest::try_new(
         UtteranceId::new(201).unwrap(),
         Some(OrganismId(7)),
-        SpeechTranslationInput::PlayerText {
-            text: "Please pick up the glimmer berries!".to_string(),
-        },
+        SpeechTranslationInput::PlayerText { text: "Please pick up the glimmer berries!".to_string() },
         bindings.clone(),
     )
     .unwrap();
@@ -182,10 +154,7 @@ fn creature_english_natural_player_text_normalizes_to_canonical_and_novel_tokens
         alife_core::Confidence::new(0.85).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        render_creature_english_payload(&query, &bindings),
-        "what food?"
-    );
+    assert_eq!(render_creature_english_payload(&query, &bindings), "what food?");
 
     let refuse = SpeechMotorPayload::try_new(
         SpeechActKind::Refuse,
@@ -196,10 +165,7 @@ fn creature_english_natural_player_text_normalizes_to_canonical_and_novel_tokens
         alife_core::Confidence::new(0.9).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        render_creature_english_payload(&refuse, &bindings),
-        "no hot!"
-    );
+    assert_eq!(render_creature_english_payload(&refuse, &bindings), "no hot!");
 }
 
 #[test]
@@ -233,8 +199,5 @@ fn creature_english_semantic_role_summary_is_shift_invariant_and_zero_when_silen
     // "no hot" (123, 52): negation veto + hazard lane
     let s_neg = compute_semantic_role_summary_32(&pack(&[123, 52]));
     assert!(s_neg[1] > 0.7, "hot must activate hazard lane 1");
-    assert!(
-        (s_neg[28] - 1.0).abs() < 1e-5,
-        "no must activate ROLE_NEGATION_VETO lane 28"
-    );
+    assert!((s_neg[28] - 1.0).abs() < 1e-5, "no must activate ROLE_NEGATION_VETO lane 28");
 }

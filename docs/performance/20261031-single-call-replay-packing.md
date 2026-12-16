@@ -16,7 +16,7 @@ overlapping validation/packing/header subset took 38.857 versus 34.901 ms (10.2%
 lower). Both implementations requested the same single zeroed allocation and
 had the same tracked packet-allocation peak.
 
-[Raw trials, exclusive-stage samples, memory observations, commands and source/binary hashes](20261031-single-call-replay-packing.json)
+[Raw trials, exclusive-stage samples, memory observations, commands and source/binary hashes](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261031-single-call-replay-packing.json)
 retain checked and release-like runs separately, including the original actual
 production measurements made before implementation. Base source is
 `1d58e143b1b35128bedd7f15724147b325e4421c`. The fixture comes from the eligible

@@ -52,7 +52,6 @@ impl BrainPhenotype {
         kind: CompiledSynapseKind,
         projection: ProjectionType,
     ) -> GeneticWeightSignPolicy {
-        self.foundation_abi()
-            .genetic_weight_sign_policy(kind, projection)
+        self.foundation_abi().genetic_weight_sign_policy(kind, projection)
     }
 }

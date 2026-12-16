@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, CandidateFeatureVector, Confidence, ScaffoldContractError, SchemaKind,
-    SensorProfile, SensoryAbiVersion, Tick, TrackedObjectId, Validate,
+    ensure_current_version, CandidateFeatureVector, Confidence, ScaffoldContractError, SchemaKind, SensorProfile,
+    SensoryAbiVersion, Tick, TrackedObjectId, Validate,
 };
 
 pub const MAX_GROUNDED_OBJECT_SLOTS: usize = 16;
@@ -28,7 +28,6 @@ impl From<SensorProfile> for SensorProfileId {
 
 impl TryFrom<SensorProfileId> for SensorProfile {
     type Error = ScaffoldContractError;
-
     fn try_from(value: SensorProfileId) -> Result<Self, Self::Error> {
         Self::try_from_raw(value.raw())
     }
@@ -73,16 +72,11 @@ impl SensorProfileProvenance {
         sensory_abi_version: SensoryAbiVersion,
         source_tick: Tick,
     ) -> Result<Self, ScaffoldContractError> {
-        let provenance = Self {
-            schema_version: GROUNDED_OBJECT_SLOT_SCHEMA_VERSION,
-            profile,
-            sensory_abi_version,
-            source_tick,
-        };
+        let provenance =
+            Self { schema_version: GROUNDED_OBJECT_SLOT_SCHEMA_VERSION, profile, sensory_abi_version, source_tick };
         provenance.validate_contract()?;
         Ok(provenance)
     }
-
     pub fn identity(self) -> SensorProfileIdentity {
         SensorProfileIdentity {
             profile_id: self.profile.into(),
@@ -152,9 +146,7 @@ impl GroundedObjectSlotV1 {
 
 impl Validate for GroundedObjectSlotV1 {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.tracked_object_id
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+        self.tracked_object_id.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
         if usize::from(self.slot_index) >= MAX_GROUNDED_OBJECT_SLOTS
             || !signed_values_valid(&self.bearing)
             || !signed_values_valid(&self.relative_velocity)
@@ -170,8 +162,7 @@ impl Validate for GroundedObjectSlotV1 {
         {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
-        Confidence::new(self.confidence.raw())
-            .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+        Confidence::new(self.confidence.raw()).map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
         Ok(())
     }
 }

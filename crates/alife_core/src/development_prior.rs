@@ -23,10 +23,7 @@ impl CompactDevelopmentPriorV1 {
         patches: impl IntoIterator<Item = &'a ExperiencePatch>,
     ) -> Result<Option<Self>, ScaffoldContractError> {
         let mut examples = BTreeSet::new();
-        for patch in patches
-            .into_iter()
-            .filter(|p| p.header().organism_id == owner)
-        {
+        for patch in patches.into_iter().filter(|p| p.header().organism_id == owner) {
             let Some(joint) = patch.outcome().joint.as_ref() else {
                 continue;
             };
@@ -49,24 +46,15 @@ impl CompactDevelopmentPriorV1 {
         if examples.len() < 3 {
             return Ok(None);
         }
-        Ok(Some(Self {
-            schema_version: 1,
-            foraging_q8: (examples.len().min(8) as u8 * 3),
-        }))
+        Ok(Some(Self { schema_version: 1, foraging_q8: (examples.len().min(8) as u8 * 3) }))
     }
-
     pub(crate) fn blend(maternal: Option<Self>, paternal: Option<Self>) -> Option<Self> {
         let sum = maternal.map_or(0, |p| p.foraging_q8) + paternal.map_or(0, |p| p.foraging_q8);
-        (sum > 0).then(|| Self {
-            schema_version: 1,
-            foraging_q8: sum.div_ceil(2),
-        })
+        (sum > 0).then(|| Self { schema_version: 1, foraging_q8: sum.div_ceil(2) })
     }
-
     pub fn canonical_bytes(self) -> [u8; Self::ENCODED_BYTES] {
         [self.schema_version, self.foraging_q8]
     }
-
     pub(crate) fn foraging_gain(self) -> f32 {
         f32::from(self.foraging_q8) / 256.0
     }

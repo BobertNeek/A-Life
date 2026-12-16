@@ -1,67 +1,19 @@
 //! CPU/ECS coverage of live care truth, identity, display following and cleanup.
-//!
-//! The glyph and the nod both fire from the world-owned receipt and only
-//! from the receipt. A creature with no receipt shows nothing — unknown is
-//! never rendered as a "nothing felt" bubble.
 use super::*;
-use alife_core::{
-    BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, FoundationWeightAsset,
-    SensorProfile,
-};
+use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, FoundationWeightAsset, SensorProfile};
 use alife_world::{
-    create_canonical_new_game, CanonicalNewGameConfig, HeadlessScenarioBuilder, HeadlessWorld,
-    OrganismLifecycle, WorldOrganismRecord,
+    create_canonical_new_game, CanonicalNewGameConfig, HeadlessScenarioBuilder, HeadlessWorld, OrganismLifecycle,
+    WorldOrganismRecord,
 };
 use std::time::Duration;
 
 fn cared_game() -> HeadlessWorld {
-    cared_population(1)
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    create_canonical_new_game(&CanonicalNewGameConfig::phase3(240_824, 1).unwrap(), &foundation).unwrap().world
 }
 
-fn cared_population(population: u16) -> HeadlessWorld {
-    if population > alife_world::PHASE3_MAX_POPULATION {
-        let mut builder = HeadlessScenarioBuilder::new(240_824);
-        for i in 1..=population {
-            builder = builder.agent(
-                &format!("agent-{i}"),
-                OrganismId(u64::from(i)),
-                Vec3f::new(f32::from(i) * 3.0, 0.0, 0.0),
-            );
-        }
-        let mut world = builder.build().unwrap();
-        for (id, entity) in world.organism_entity_ids() {
-            let genome = CreatureGenome::early_mammal_founder(
-                240_824 + id.raw(),
-                FoundationGeneticIdentity::new(10 + id.raw(), 1, 7, BrainCapacityClass::N512_ID)
-                    .unwrap(),
-            )
-            .unwrap();
-            let phenotype = genome.express().unwrap();
-            let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-            world
-                .register_organism_record(
-                    WorldOrganismRecord::new(id, entity, genome, phenotype, chemistry, Tick::ZERO)
-                        .unwrap(),
-                )
-                .unwrap();
-        }
-        return world;
-    }
-    let foundation =
-        FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-    create_canonical_new_game(
-        &CanonicalNewGameConfig::phase3(240_824, population).unwrap(),
-        &foundation,
-    )
-    .unwrap()
-    .world
-}
-
-fn quiet_world() -> HeadlessWorld {
-    let mut world = HeadlessScenarioBuilder::new(21)
-        .agent("agent", OrganismId(1), Vec3f::ZERO)
-        .build()
-        .unwrap();
+fn receipt_row(kind: PlayerCareKind, tick: u64) -> WorldOrganismPresentationRow {
+    let mut world = HeadlessScenarioBuilder::new(21).agent("agent", OrganismId(1), Vec3f::ZERO).build().unwrap();
     let entity = world.entity_id("agent").unwrap();
     let genome = CreatureGenome::early_mammal_founder(
         21,
@@ -70,21 +22,12 @@ fn quiet_world() -> HeadlessWorld {
     .unwrap();
     let phenotype = genome.express().unwrap();
     let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-    let record = WorldOrganismRecord::new(
-        OrganismId(1),
-        entity,
-        genome,
-        phenotype,
-        chemistry,
-        Tick::ZERO,
-    )
-    .unwrap();
-    world.register_organism_record(record).unwrap();
     world
-}
-
-fn receipt_row(kind: alife_world::PlayerCareKind, tick: u64) -> WorldOrganismPresentationRow {
-    let mut row = quiet_world().presentation_snapshot().organisms.remove(0);
+        .register_organism_record(
+            WorldOrganismRecord::new(OrganismId(1), entity, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
+        )
+        .unwrap();
+    let mut row = world.presentation_snapshot().organisms.remove(0);
     row.last_player_care = alife_world::PresentationEvidence::Observed {
         value: alife_world::PlayerCareReceipt {
             kinds: alife_world::PlayerCareKindSet::single(kind),
@@ -101,10 +44,7 @@ fn receipt_row(kind: alife_world::PlayerCareKind, tick: u64) -> WorldOrganismPre
 
 fn root_and_visual(
     row: &WorldOrganismPresentationRow,
-) -> (
-    ProductionCreatureAssemblyRoot,
-    Fvr04ProductionCreatureVisualMarker,
-) {
+) -> (ProductionCreatureAssemblyRoot, Fvr04ProductionCreatureVisualMarker) {
     (
         ProductionCreatureAssemblyRoot {
             stable_id: row.world_entity_id,
@@ -130,222 +70,115 @@ fn root_and_visual(
     )
 }
 
-fn spawn_root(app: &mut App, row: &WorldOrganismPresentationRow, pose: Transform) -> Entity {
-    let (root, visual) = root_and_visual(row);
-    app.world_mut()
-        .spawn((root, visual, pose, Fvr04ProductionRuntimeSceneRoot))
-        .id()
-}
-
-fn fixture(world: &HeadlessWorld) -> App {
-    let mut app = App::new();
-    app.insert_resource(Time::<()>::default())
-        .insert_resource(ux())
-        .insert_resource(
-            LiveBrainPresentationFrameResource::from_authoritative_world(world).unwrap(),
-        )
-        .add_systems(Update, sync);
-    app
-}
-
-fn advance(app: &mut App, millis: u64) {
-    app.world_mut()
-        .resource_mut::<Time>()
-        .advance_by(Duration::from_millis(millis));
-    app.update();
-}
-
-fn cue_entities(app: &mut App) -> Vec<Entity> {
-    app.world_mut()
-        .query_filtered::<Entity, With<CareCue>>()
-        .iter(app.world())
-        .collect()
-}
-
-fn cue_icon(app: &App, cue: Entity) -> &'static str {
-    let child = app.world().get::<Children>(cue).unwrap()[0];
-    assert!(app.world().get::<bevy::prelude::Text2d>(child).is_none());
-    app.world().get::<CareGlyph>(child).unwrap().icon()
-}
-
-fn reseed(app: &mut App, world: &HeadlessWorld) {
-    app.world_mut()
-        .resource_mut::<LiveBrainPresentationFrameResource>()
-        .reseed_from_loaded_world(world)
-        .unwrap();
-}
-
-fn ux() -> Fvr05ProductionUxStateResource {
-    let profile = ProductionFrontendProfileId::MinimumSettings30x30;
-    Fvr05ProductionUxStateResource {
-        settings: Fvr05ProductionUxSettings {
-            schema: "alife.fvr05.production_ux.v1".into(), schema_version: 1,
-            selected_profile: profile, preferred_profile_for_next_launch: profile,
-            active_inspector_tab: Fvr05ProductionInspectorTab::Creature, enabled_overlays: vec![],
-            camera_mode: "orbit".into(), paused: false, run_mode: None, simulation_speed: 1.0,
-            follow_selection: false, show_menu: false, show_settings: false, show_overlays: false,
-            pause_on_focus_loss: true, preferences: Default::default(), selected_stable_id: None, source_save_path: String::new(),
-            runtime_save_path: String::new(), created_world_save_path: String::new(),
-            asset_manifest_path: String::new(), backend_descriptor: "CPU care fixture".into(),
-            validation_receipt: String::new(),
-        },
-        animation_speed: 1.0, debug_mode: false, show_help: false, ui_settings_path: PathBuf::new(),
-        source_save_path: PathBuf::new(), asset_root: PathBuf::new(), profile_id: profile,
-        profile_budget: profile.budget(), population: 0, resolution: (1280, 720),
-        save_metadata: ProductionSaveMetadata {
-            save_id: "CPU care fixture".into(), deterministic_seed: 21, selected_profile: profile.label().into(),
-            profile_budget_version: 1, save_schema: String::new(), save_schema_version: 1,
-            config_schema: String::new(), config_schema_version: 1, object_count: 0, creature_count: 0,
-            asset_count: 0, voxel_backend_schema: None, voxel_visible_chunk_signatures: 0,
-            voxel_materialized_chunks: 0, voxel_resource_hazard_refs: 0, voxel_stable_selection_refs: 0,
-            voxel_dirty_region_count: 0, gpu_runtime_schema: None,
-            gpu_runtime_selected_backend: "Unavailable".into(),
-            gpu_runtime_unavailable_reason: Some("CPU care fixture".into()),
-            gpu_runtime_no_active_bulk_readback: true, gpu_runtime_compact_action_readback_bytes: 0,
-            gpu_runtime_checkpoint_label: String::new(),
-        },
-        selected_backend: "Unavailable".into(), adapter_name: String::new(), backend_api: String::new(),
-        graphics_backend: String::new(), unavailable_reason: "CPU care fixture".into(),
-        renderer_profile: String::new(), state_trace: String::new(),
-        gpu_runtime_state: serde_json::from_value(serde_json::json!({
-            "schema":"CPU care fixture","schema_version":1,"requested_backend_mode":"GpuAuthoritative",
-            "selected_backend_mode":"Unavailable","adapter_identity":{"adapter_name":null,
-                "backend_api":null,"adapter_type":null,"driver":null,"driver_info":null},
-            "validation_profile":"CPU care fixture","brain_residency_slots":{"hot_slots":0,
-                "warm_slots":0,"cold_slots":0},"class_bucket_allocations":[],
-            "active_profile_caps":{"target_fps":0,"target_frame_ms":0.0,"renderer_reserve_ms":0.0,
-                "gpu_neural_budget_ms":0.0,"neural_heap_mb":0,"staging_readback_budget_kib":0,
-                "chunk_activation_radius":0,"active_chunk_cap":0,"vfx_budget":"none",
-                "adaptive_throttling_order":[]},
-            "shader_abi_versions":{"shader_manifest":[],"abi_manifest":[]},
-            "authority":{"authoritative":false,"failure_stops_learned_actions":true,"finite_rejections":0},
-            "last_safe_checkpoint":{"save_id":"CPU care fixture","world_tick":0,
-                "sealed_patch_boundary":true,"checkpoint_label":"CPU care fixture"},
-            "unavailable_reason":"CPU care fixture","selected_scale_profile":"CPU care fixture",
-            "compact_action_readback_bytes_per_creature":0,"no_active_bulk_readback":true
-        })).unwrap(),
-        last_action: String::new(), last_error: None, pending_food_move: None,
-        #[cfg(feature = "gpu-runtime")]
-        last_manual_checkpoint_status: None,
-    }
-}
-
 #[test]
-fn cared_row_fails_closed_on_every_identity_or_lifecycle_mismatch_and_on_unknown() {
-    use alife_world::PlayerCareKind;
+fn care_receipt_validation_display_expiry_and_replacement_work() {
     let row = receipt_row(PlayerCareKind::Pet, 3);
     let (root, visual) = root_and_visual(&row);
     assert_eq!(
-        cared_row(&root, &visual, Some(&row.object), Some(&row))
-            .map(|receipt| receipt.display_kind()),
+        cared_row(&root, &visual, Some(&row.object), Some(&row)).map(|r| r.display_kind()),
         Some(Some(PlayerCareKind::Pet))
     );
-    assert!(cared_row(&root, &visual, None, Some(&row)).is_none());
-    assert!(cared_row(&root, &visual, Some(&row.object), None).is_none());
+    assert!(
+        cared_row(&root, &visual, None, Some(&row)).is_none()
+            && cared_row(&root, &visual, Some(&row.object), None).is_none()
+    );
 
-    let mut bad_rows = Vec::new();
-    let mut changed = row.clone();
-    changed.world_entity_id = WorldEntityId(root.stable_id.raw() + 1);
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.organism_id = OrganismId(root.organism_id.raw() + 1);
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.object.id = WorldEntityId(root.stable_id.raw() + 1);
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.object.kind = WorldObjectKind::Food;
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.object.organism_id = None;
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.object.organism_id = Some(OrganismId(root.organism_id.raw() + 1));
-    bad_rows.push(changed);
-    let mut changed = row.clone();
-    changed.lifecycle = OrganismLifecycle::Dead {
-        death_tick: Tick::ZERO,
-    };
-    bad_rows.push(changed);
-    // Unknown is not a receipt: the same creature, same tick, no glyph.
-    let mut changed = row.clone();
-    changed.last_player_care = alife_world::PresentationEvidence::Unknown;
-    bad_rows.push(changed);
-    for changed in bad_rows {
-        assert!(cared_row(&root, &visual, Some(&row.object), Some(&changed)).is_none());
+    let bad_row_cases: [fn(&mut WorldOrganismPresentationRow, &ProductionCreatureAssemblyRoot); 8] = [
+        |r, rt| r.world_entity_id = WorldEntityId(rt.stable_id.raw() + 1),
+        |r, rt| r.organism_id = OrganismId(rt.organism_id.raw() + 1),
+        |r, rt| r.object.id = WorldEntityId(rt.stable_id.raw() + 1),
+        |r, _| r.object.kind = WorldObjectKind::Food,
+        |r, _| r.object.organism_id = None,
+        |r, rt| r.object.organism_id = Some(OrganismId(rt.organism_id.raw() + 1)),
+        |r, _| r.lifecycle = OrganismLifecycle::Dead { death_tick: Tick::ZERO },
+        |r, _| r.last_player_care = alife_world::PresentationEvidence::Unknown,
+    ];
+    for mutate in bad_row_cases {
+        let mut bad = row.clone();
+        mutate(&mut bad, &root);
+        assert!(cared_row(&root, &visual, Some(&row.object), Some(&bad)).is_none());
     }
-    let mut object = row.object.clone();
-    object.id = WorldEntityId(root.stable_id.raw() + 1);
-    assert!(cared_row(&root, &visual, Some(&object), Some(&row)).is_none());
-    object = row.object.clone();
-    object.kind = WorldObjectKind::Food;
-    assert!(cared_row(&root, &visual, Some(&object), Some(&row)).is_none());
-    object = row.object.clone();
-    object.organism_id = None;
-    assert!(cared_row(&root, &visual, Some(&object), Some(&row)).is_none());
-    object = row.object.clone();
-    object.organism_id = Some(OrganismId(root.organism_id.raw() + 1));
-    assert!(cared_row(&root, &visual, Some(&object), Some(&row)).is_none());
-    let mut bad_visual = visual;
-    bad_visual.stable_id = WorldEntityId(root.stable_id.raw() + 1);
-    assert!(cared_row(&root, &bad_visual, Some(&row.object), Some(&row)).is_none());
-    bad_visual = visual;
-    bad_visual.organism_id = OrganismId(root.organism_id.raw() + 1);
-    assert!(cared_row(&root, &bad_visual, Some(&row.object), Some(&row)).is_none());
-    let wrong_root = ProductionCreatureAssemblyRoot {
-        organism_id: OrganismId(2),
-        ..root
-    };
-    assert!(cared_row(&wrong_root, &visual, Some(&row.object), Some(&row)).is_none());
-
-    // The frame-level helper reads the same rule. The frame has to be built
-    // from a world that actually holds the receipt: try_new takes tick
-    // summaries, not presentation rows, and builds an empty organism map,
-    // so a row handed to it would never be found.
-    let mut world = cared_game();
-    let (organism, entity) = world.organism_entity_ids()[0];
-    let position = world.entity(entity).unwrap().position;
-    world.queue_player_care(organism, position, false).unwrap();
-    world.try_advance_tick().unwrap();
-    let frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world).unwrap();
-    let frame_row = frame.organism_snapshots().remove(0);
-    let (frame_root, frame_visual) = root_and_visual(&frame_row);
-    assert_eq!(
-        cared_receipt(&frame, &frame_root, &frame_visual).map(|receipt| receipt.display_kind()),
-        Some(Some(PlayerCareKind::Pet))
-    );
+    let bad_obj_cases: [fn(&mut alife_world::WorldObject, &ProductionCreatureAssemblyRoot); 4] = [
+        |o, rt| o.id = WorldEntityId(rt.stable_id.raw() + 1),
+        |o, _| o.kind = WorldObjectKind::Food,
+        |o, _| o.organism_id = None,
+        |o, rt| o.organism_id = Some(OrganismId(rt.organism_id.raw() + 1)),
+    ];
+    for mutate in bad_obj_cases {
+        let mut obj = row.object.clone();
+        mutate(&mut obj, &root);
+        assert!(cared_row(&root, &visual, Some(&obj), Some(&row)).is_none());
+    }
+    assert!(cared_row(
+        &root,
+        &Fvr04ProductionCreatureVisualMarker { stable_id: WorldEntityId(root.stable_id.raw() + 1), ..visual },
+        Some(&row.object),
+        Some(&row)
+    )
+    .is_none());
+    assert!(cared_row(
+        &root,
+        &Fvr04ProductionCreatureVisualMarker { organism_id: OrganismId(root.organism_id.raw() + 1), ..visual },
+        Some(&row.object),
+        Some(&row)
+    )
+    .is_none());
+    assert!(cared_row(
+        &ProductionCreatureAssemblyRoot { organism_id: OrganismId(2), ..root },
+        &visual,
+        Some(&row.object),
+        Some(&row)
+    )
+    .is_none());
     let empty = LiveBrainPresentationFrame::try_new(Vec::new(), Tick::ZERO, Vec::new()).unwrap();
     assert!(cared_receipt(&empty, &root, &visual).is_none());
-}
 
-#[test]
-fn glyph_appears_for_a_fresh_receipt_clears_after_its_moment_and_never_reappears() {
+    // End-to-end receipt -> glyph spawn -> expiry -> no replay -> fresh receipt replacement
     let mut world = cared_game();
     let (organism, entity) = world.organism_entity_ids()[0];
-    let position = world.entity(entity).unwrap().position;
-    world.queue_player_care(organism, position, false).unwrap();
+    let pos = world.entity(entity).unwrap().position;
+    world.queue_player_care(organism, pos, false).unwrap();
     let tick = world.try_advance_tick().unwrap();
     assert_eq!(world.last_player_care(organism).unwrap().applied_tick, tick);
-    let row = world.presentation_snapshot().organisms.remove(0);
-    let mut app = fixture(&world);
-    let root = spawn_root(&mut app, &row, Transform::default());
+    let frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world).unwrap();
+    let frame_row = frame.organism_snapshots().remove(0);
+    let (fr, fv) = root_and_visual(&frame_row);
+    assert_eq!(cared_receipt(&frame, &fr, &fv).map(|r| r.display_kind()), Some(Some(PlayerCareKind::Pet)));
+
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default())
+        .insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap())
+        .add_systems(Update, sync);
+    let spawned_root = app.world_mut().spawn((fr, fv, Transform::default(), Fvr04ProductionRuntimeSceneRoot)).id();
+    let advance = |app: &mut App, ms: u64| {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(ms));
+        app.update();
+    };
+    let cues = |app: &mut App| -> Vec<Entity> {
+        app.world_mut().query_filtered::<Entity, With<CareCue>>().iter(app.world()).collect()
+    };
+    let icon = |app: &App, cue: Entity| -> &'static str {
+        let child = app.world().get::<Children>(cue).unwrap()[0];
+        assert!(app.world().get::<bevy::prelude::Text2d>(child).is_none());
+        app.world().get::<CareGlyph>(child).unwrap().icon()
+    };
+
     advance(&mut app, 0);
-    let cues = cue_entities(&mut app);
-    assert_eq!(cues.len(), 1);
-    assert_eq!(app.world().get::<ChildOf>(cues[0]).unwrap().parent(), root);
-    assert_eq!(cue_icon(&app, cues[0]), "touch");
-    // The moment passes: the glyph clears and never comes back for the
-    // same receipt, however long the creature sits there.
+    let c = cues(&mut app);
+    assert!(
+        c.len() == 1
+            && app.world().get::<ChildOf>(c[0]).unwrap().parent() == spawned_root
+            && icon(&app, c[0]) == "touch"
+    );
     advance(&mut app, 4_000);
-    assert!(cue_entities(&mut app).is_empty());
+    assert!(cues(&mut app).is_empty());
     advance(&mut app, 5_000);
-    assert!(cue_entities(&mut app).is_empty());
-    // A newer receipt is a new moment: the glyph returns, with the new kind.
-    world.queue_player_care(organism, position, true).unwrap();
+    assert!(cues(&mut app).is_empty());
+
+    world.queue_player_care(organism, pos, true).unwrap();
     world.try_advance_tick().unwrap();
-    reseed(&mut app, &world);
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&world).unwrap();
     advance(&mut app, 0);
-    let cues = cue_entities(&mut app);
-    assert_eq!(cues.len(), 1);
-    assert_eq!(cue_icon(&app, cues[0]), "praise");
+    let c = cues(&mut app);
+    assert!(c.len() == 1 && icon(&app, c[0]) == "praise");
 }

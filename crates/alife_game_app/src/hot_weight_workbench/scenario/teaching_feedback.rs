@@ -3,14 +3,8 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeedbackRule {
-    FoodProgress {
-        target: String,
-    },
-    MovementCommand {
-        target: String,
-        cue_offset_ticks: u16,
-        intent: MovementIntent,
-    },
+    FoodProgress { target: String },
+    MovementCommand { target: String, cue_offset_ticks: u16, intent: MovementIntent },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -37,13 +31,7 @@ struct CommandTimer {
 }
 
 impl CommandTimer {
-    fn should_prompt(
-        &mut self,
-        tick: u64,
-        just_heard: bool,
-        actionable: bool,
-        moved: bool,
-    ) -> bool {
+    fn should_prompt(&mut self, tick: u64, just_heard: bool, actionable: bool, moved: bool) -> bool {
         if tick < u64::from(self.offset) || self.done {
             return false;
         }
@@ -69,31 +57,15 @@ impl CommandTimer {
 }
 
 impl TeachingFeedback {
-    pub(super) fn new(
-        rule: &FeedbackRule,
-        resolver: &RoomTargetResolver,
-        cues: &[Utterance],
-    ) -> Result<Self> {
+    pub(super) fn new(rule: &FeedbackRule, resolver: &RoomTargetResolver, cues: &[Utterance]) -> Result<Self> {
         let (target, command) = match rule {
             FeedbackRule::FoodProgress { target } => (target, None),
-            FeedbackRule::MovementCommand {
-                target,
-                cue_offset_ticks,
-                intent,
-            } => {
-                let mut matching = cues
-                    .iter()
-                    .filter(|cue| cue.spec.offset_ticks == *cue_offset_ticks);
-                let cue = matching.next().ok_or_else(|| {
-                    Error::request(
-                        "movement feedback requires a scheduled command at its cue offset",
-                    )
+            FeedbackRule::MovementCommand { target, cue_offset_ticks, intent } => {
+                let mut m = cues.iter().filter(|c| c.spec.offset_ticks == *cue_offset_ticks);
+                let cue = m.next().ok_or_else(|| {
+                    Error::request("movement feedback requires a scheduled command at its cue offset")
                 })?;
-                if matching.next().is_some() {
-                    return Err(Error::request(
-                        "movement feedback requires a unique command at its cue offset",
-                    ));
-                }
+                ensure(m.next().is_none(), "movement feedback requires a unique command at its cue offset")?;
                 (
                     target,
                     Some(CommandTimer {
@@ -107,103 +79,74 @@ impl TeachingFeedback {
                 )
             }
         };
-        Ok(Self {
-            target: resolver.resolve(target)?,
-            command,
-        })
+        Ok(Self { target: resolver.resolve(target)?, command })
     }
 }
 
 impl RoomRun {
-    pub(super) fn apply_teaching_feedback(
-        &mut self,
-        evidence: &DecisionEvidenceRow,
-    ) -> Result<f32> {
+    pub(super) fn apply_teaching_feedback(&mut self, ev: &DecisionEvidenceRow) -> Result<f32> {
         let (Some(before), Some(after)) = (self.pose_before, self.actor_position()) else {
             return Ok(0.0);
         };
-        let Some(feedback) = self.teaching_feedback.as_mut() else {
+        let Some(fb) = self.teaching_feedback.as_mut() else {
             return Ok(0.0);
         };
-        let world = &mut self.room.world;
-        let actor = self.room.actor;
-        let Some(object) = world.entity(feedback.target) else {
+        let (world, actor) = (&mut self.room.world, self.room.actor);
+        let Some(obj) = world.entity(fb.target) else {
             return Ok(0.0);
         };
-        if object.consumed || object.carried_by.is_some() {
-            if object.consumed || object.carried_by == Some(actor) {
-                if let Some(command) = &mut feedback.command {
-                    command.done = true;
+        if obj.consumed || obj.carried_by.is_some() {
+            if obj.consumed || obj.carried_by == Some(actor) {
+                if let Some(cmd) = &mut fb.command {
+                    cmd.done = true;
                 }
             }
             return Ok(0.0);
         }
-        let goal = object.position;
-        let Some(record) = world.organism_registry().get(actor) else {
+        let goal = obj.position;
+        let Some(rec) = world.organism_registry().get(actor) else {
             return Ok(0.0);
         };
-        let drives = &record.biochemistry().homeostasis.drives;
-        let pain = drives.pain;
-        let d = distance_change(goal, before, after);
-        let dx = goal.x - before.x;
-        let dz = goal.z - before.z;
+        let pain = rec.biochemistry().homeostasis.drives.pain;
+        let (dx, dz) = (goal.x - before.x, goal.z - before.z);
         let dist = dx.hypot(dz);
         let moved = (after.x - before.x).hypot(after.z - before.z) > 0.001;
-        let dose = if let Some(command) = &mut feedback.command {
-            let wanted = match command.intent {
+        let dose = if let Some(cmd) = &mut fb.command {
+            let wanted = match cmd.intent {
                 MovementIntent::Approach => 101,
                 MovementIntent::Retreat => 102,
             };
-            let offered = evidence
-                .candidates
-                .iter()
-                .any(|c| c.target.entity == Some(feedback.target) && c.action_id.raw() == wanted);
-            let end = match command.intent {
+            let offered =
+                ev.candidates.iter().any(|c| c.target.entity == Some(fb.target) && c.action_id.raw() == wanted);
+            let end = match cmd.intent {
                 MovementIntent::Approach => goal,
-                MovementIntent::Retreat if dist > 0.0001 => Vec3f {
-                    x: before.x - 0.12 * dx / dist,
-                    y: before.y,
-                    z: before.z - 0.12 * dz / dist,
-                },
+                MovementIntent::Retreat if dist > 0.0001 => {
+                    Vec3f::new(before.x - 0.12 * dx / dist, before.y, before.z - 0.12 * dz / dist)
+                }
                 MovementIntent::Retreat => before,
             };
-            let clear = offered && world.route_segment_is_clear(before, end);
-            let heard = evidence
-                .patch
-                .pre_action()
-                .sensory()
-                .language_context
-                .heard_tokens
-                .iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            let match_cue = heard.windows(command.tokens.len()).any(|w| {
-                w.iter()
-                    .zip(&command.tokens)
-                    .enumerate()
-                    .all(|(i, (h, t))| {
-                        h.utterance_id == w[0].utterance_id
-                            && h.source_kind == UtteranceSourceKind::Player
-                            && h.addressee.is_none_or(|to| to == actor)
-                            && h.sequence_position as usize == i
-                            && h.token_id == u32::from(t.raw())
-                    })
+            let heard: Vec<_> =
+                ev.patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().collect();
+            let match_cue = heard.windows(cmd.tokens.len()).any(|w| {
+                w.iter().zip(&cmd.tokens).enumerate().all(|(i, (h, t))| {
+                    h.utterance_id == w[0].utterance_id
+                        && h.source_kind == UtteranceSourceKind::Player
+                        && h.addressee.is_none_or(|to| to == actor)
+                        && h.sequence_position as usize == i
+                        && h.token_id == u32::from(t.raw())
+                })
             });
-            if !command.should_prompt(
-                evidence.tick.saturating_sub(self.cut_tick),
-                match_cue,
-                clear,
-                moved,
-            ) {
+            let clear = offered && world.route_segment_is_clear(before, end);
+            if !cmd.should_prompt(ev.tick.saturating_sub(self.cut_tick), match_cue, clear, moved) {
                 return Ok(0.0);
             }
             0.02
         } else {
             // Feedback must be independent of optional observation logging.
-            let appetite = f64::from(evidence.patch.pre_action().homeostasis().drives.hunger);
-            if object.kind != WorldObjectKind::Food
+            let appetite = f64::from(ev.patch.pre_action().homeostasis().drives.hunger);
+            if obj.kind != WorldObjectKind::Food
                 || appetite <= 0.15
-                || d <= 0.001
+                || distance_change(goal, before, after) <= 0.001
                 || !world.route_segment_is_clear(before, goal)
             {
                 return Ok(0.0);
@@ -211,15 +154,8 @@ impl RoomRun {
             (0.02 * ((appetite - 0.15) / 0.85).clamp(0.0, 1.0)) as f32
         };
         let new_pain = (pain + dose).min(1.0);
-        world
-            .apply_organism_chemical_overrides(
-                actor,
-                &alife_core::ChemicalOverrides {
-                    pain: Some(new_pain),
-                    ..Default::default()
-                },
-            )
-            .map_err(Error::request)?;
+        let ov = alife_core::ChemicalOverrides { pain: Some(new_pain), ..Default::default() };
+        req(world.apply_organism_chemical_overrides(actor, &ov))?;
         Ok(new_pain - pain)
     }
 }
@@ -240,11 +176,7 @@ mod tests {
         let cue = Utterance {
             spec: ScheduledUtteranceSpec {
                 offset_ticks: 6,
-                source_position: Vec3f {
-                    x: 0.,
-                    y: 0.,
-                    z: 0.,
-                },
+                source_position: Vec3f { x: 0., y: 0., z: 0. },
                 addressee_organism: false,
                 address_peer: false,
                 words: vec!["come".into()],

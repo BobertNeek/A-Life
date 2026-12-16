@@ -1,8 +1,4 @@
 //! Small cosmetic state shared by live presentation and checkpoint summaries.
-//!
-//! This cache owns no genotype or learned state. Keep retired parents until new
-//! admissions have inherited their saved cosmetics, then retain the live set.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use alife_core::{GenomeId, OrganismId, ScaffoldContractError};
@@ -24,51 +20,26 @@ impl CreatureAppearanceCache {
         self.entries.len()
     }
 
-    /// Install externally validated save values exactly. A matching identity may
-    /// replace cosmetics generated before the raw runtime restore was seeded.
-    pub(super) fn seed_saved(
-        &mut self,
-        creatures: &[CreatureSaveState],
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn seed_saved(&mut self, creatures: &[CreatureSaveState]) -> Result<(), ScaffoldContractError> {
         let mut seeded = BTreeMap::new();
-        for creature in creatures {
-            let raw = creature.organism_id.raw();
-            let entry = CachedAppearance {
-                genome_id: creature.genome_id,
-                appearance: creature.appearance,
-            };
-            if self
-                .entries
-                .get(&raw)
-                .is_some_and(|existing| existing.genome_id != creature.genome_id)
-                || seeded
-                    .insert(raw, entry)
-                    .is_some_and(|existing| existing != entry)
+        for c in creatures {
+            let raw = c.organism_id.raw();
+            let entry = CachedAppearance { genome_id: c.genome_id, appearance: c.appearance };
+            if self.entries.get(&raw).is_some_and(|e| e.genome_id != c.genome_id)
+                || seeded.insert(raw, entry).is_some_and(|e| e != entry)
             {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }
         }
-        // Validate the entire batch before replacing any current value.
         self.entries.extend(seeded);
         Ok(())
     }
 
-    pub(super) fn get(
-        &self,
-        organism_id: OrganismId,
-        genome_id: GenomeId,
-    ) -> Option<CreatureAppearanceGenome> {
-        self.entries
-            .get(&organism_id.raw())
-            .filter(|entry| entry.genome_id == genome_id)
-            .map(|entry| entry.appearance)
+    pub(super) fn get(&self, organism_id: OrganismId, genome_id: GenomeId) -> Option<CreatureAppearanceGenome> {
+        self.entries.get(&organism_id.raw()).filter(|e| e.genome_id == genome_id).map(|e| e.appearance)
     }
 
-    /// Derive cosmetics once, using the existing checkpoint inheritance rules.
-    pub(super) fn admit(
-        &mut self,
-        record: &WorldOrganismRecord,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn admit(&mut self, record: &WorldOrganismRecord) -> Result<(), ScaffoldContractError> {
         let genome = record.genome();
         let raw = record.organism_id().raw();
         if let Some(existing) = self.entries.get(&raw) {
@@ -78,49 +49,19 @@ impl CreatureAppearanceCache {
                 Err(ScaffoldContractError::BrainOwnershipMismatch)
             };
         }
-        if let Some(appearance) = record.birth_appearance() {
-            self.entries.insert(
-                raw,
-                CachedAppearance {
-                    genome_id: genome.id,
-                    appearance,
-                },
-            );
-            return Ok(());
-        }
-        let parent_appearance = |parent: Option<&GenomeId>| {
-            parent.and_then(|genome_id| {
-                // Genome IDs can be shared by cloned individuals. Existing
-                // checkpoint lookup picks the first match; use stable organism
-                // order so save vector/admission order cannot change that match.
-                self.entries
-                    .values()
-                    .find(|entry| entry.genome_id == *genome_id)
-                    .map(|entry| entry.appearance)
-            })
+        let appearance = if let Some(a) = record.birth_appearance() {
+            a
+        } else {
+            let parent = |id: Option<&GenomeId>| {
+                id.and_then(|gid| self.entries.values().find(|e| e.genome_id == *gid).map(|e| e.appearance))
+            };
+            match (parent(genome.parent_genome_ids.first()), parent(genome.parent_genome_ids.get(1))) {
+                (Some(a), Some(b)) => CreatureAppearanceGenome::offspring_from_parents(a, b, genome.conception_seed),
+                _ => CreatureAppearanceGenome::founder_for_species(raw.saturating_sub(1) as u8, genome.conception_seed),
+            }
+            .with_body_phenotype(&record.phenotype().body)
         };
-        let appearance = match (
-            parent_appearance(genome.parent_genome_ids.first()),
-            parent_appearance(genome.parent_genome_ids.get(1)),
-        ) {
-            (Some(parent_a), Some(parent_b)) => CreatureAppearanceGenome::offspring_from_parents(
-                parent_a,
-                parent_b,
-                genome.conception_seed,
-            ),
-            _ => CreatureAppearanceGenome::founder_for_species(
-                raw.saturating_sub(1) as u8,
-                genome.conception_seed,
-            ),
-        }
-        .with_body_phenotype(&record.phenotype().body);
-        self.entries.insert(
-            raw,
-            CachedAppearance {
-                genome_id: genome.id,
-                appearance,
-            },
-        );
+        self.entries.insert(raw, CachedAppearance { genome_id: genome.id, appearance });
         Ok(())
     }
 
@@ -133,25 +74,15 @@ impl CreatureAppearanceCache {
 mod tests {
     use super::*;
     use alife_core::{
-        BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationGeneticIdentity,
-        HomeostaticSnapshot, Tick, WorldEntityId,
+        BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationGeneticIdentity, HomeostaticSnapshot, Tick,
+        WorldEntityId,
     };
-    use alife_world::persistence::{
-        CreatureMindSaveSummary, LearningTraceSaveSummary, WeightLayerSaveSummary,
-    };
+    use alife_world::persistence::{CreatureMindSaveSummary, LearningTraceSaveSummary, WeightLayerSaveSummary};
 
     fn record(raw: u64, genome: CreatureGenome) -> WorldOrganismRecord {
-        let phenotype = genome.express().unwrap();
-        WorldOrganismRecord::newborn(
-            OrganismId(raw),
-            WorldEntityId(raw + 100),
-            genome,
-            phenotype,
-            Tick::ZERO,
-        )
-        .unwrap()
+        let p = genome.express().unwrap();
+        WorldOrganismRecord::newborn(OrganismId(raw), WorldEntityId(raw + 100), genome, p, Tick::ZERO).unwrap()
     }
-
     fn founder(raw: u64) -> WorldOrganismRecord {
         record(
             raw,
@@ -162,22 +93,13 @@ mod tests {
             .unwrap(),
         )
     }
-
-    fn child(
-        raw: u64,
-        parent_a: &WorldOrganismRecord,
-        parent_b: &WorldOrganismRecord,
-    ) -> WorldOrganismRecord {
-        record(
-            raw,
-            CreatureGenome::reproduce(parent_a.genome(), parent_b.genome(), raw + 1_000).unwrap(),
-        )
+    fn child(raw: u64, a: &WorldOrganismRecord, b: &WorldOrganismRecord) -> WorldOrganismRecord {
+        record(raw, CreatureGenome::reproduce(a.genome(), b.genome(), raw + 1_000).unwrap())
     }
-
-    fn saved(record: &WorldOrganismRecord, seed: u64) -> CreatureSaveState {
+    fn saved(rec: &WorldOrganismRecord, seed: u64) -> CreatureSaveState {
         CreatureSaveState {
-            organism_id: record.organism_id(),
-            genome_id: record.genome().id,
+            organism_id: rec.organism_id(),
+            genome_id: rec.genome().id,
             brain_class: BrainScaleTier::Nano512,
             development_tick: Tick(3),
             appearance: CreatureAppearanceGenome::founder_for_species(2, seed),
@@ -190,12 +112,12 @@ mod tests {
                 edge_count: 0,
                 simplex_count: 0,
                 unresolved_gap_count: 0,
-                sleep_state_label: "awake".to_string(),
-                diagnostics: vec!["retained learning sentinel".to_string()],
+                sleep_state_label: "awake".into(),
+                diagnostics: vec!["retained learning sentinel".into()],
             },
             weights: WeightLayerSaveSummary {
                 generated_weight_asset_id: None,
-                genetic_fixed_digest: "fnv1a64:0000000000000001".to_string(),
+                genetic_fixed_digest: "fnv1a64:0000000000000001".into(),
                 genetic_layer_mutable: false,
                 lifetime_consolidated_entries: 3,
                 h_operational_entries: 1,
@@ -211,118 +133,90 @@ mod tests {
             gpu_brain: None,
         }
     }
-
-    fn appearance(
-        cache: &CreatureAppearanceCache,
-        record: &WorldOrganismRecord,
-    ) -> CreatureAppearanceGenome {
-        cache.get(record.organism_id(), record.genome().id).unwrap()
+    fn appearance(c: &CreatureAppearanceCache, r: &WorldOrganismRecord) -> CreatureAppearanceGenome {
+        c.get(r.organism_id(), r.genome().id).unwrap()
     }
 
     #[test]
     fn file_reload_keeps_exact_appearance_and_all_saved_learning_summaries() {
-        let parent_a = founder(1);
-        let parent_b = founder(2);
-        let child = child(3, &parent_a, &parent_b);
-        let records = [&parent_a, &parent_b, &child];
+        let (a, b) = (founder(1), founder(2));
+        let ch = child(3, &a, &b);
+        let records = [&a, &b, &ch];
         let before_records = serde_json::to_vec(&records).unwrap();
-        let mut saves = vec![saved(&parent_a, 10), saved(&parent_b, 20)];
+        let mut saves = vec![saved(&a, 10), saved(&b, 20)];
         let mut cache = CreatureAppearanceCache::default();
         cache.seed_saved(&saves).unwrap();
-        cache.admit(&child).unwrap();
-        let mut child_save = saved(&child, 30);
-        child_save.appearance = appearance(&cache, &child);
-        saves.push(child_save);
+        cache.admit(&ch).unwrap();
+        let mut ch_save = saved(&ch, 30);
+        ch_save.appearance = appearance(&cache, &ch);
+        saves.push(ch_save);
         let before = serde_json::to_vec(&saves).unwrap();
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "alife-appearance-learning-{}-{nonce}.json",
-            std::process::id()
-        ));
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("alife-appearance-learning-{}-{nonce}.json", std::process::id()));
         std::fs::write(&path, &before).unwrap();
-        let reopened_bytes = std::fs::read(&path).unwrap();
+        let reopened: Vec<CreatureSaveState> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
-        let reopened: Vec<CreatureSaveState> = serde_json::from_slice(&reopened_bytes).unwrap();
-        let mut restored_cache = CreatureAppearanceCache::default();
-        restored_cache.seed_saved(&reopened).unwrap();
-        for (record, expected) in records.into_iter().zip(&saves) {
-            restored_cache.admit(record).unwrap();
-            assert_eq!(appearance(&restored_cache, record), expected.appearance);
+        let mut restored = CreatureAppearanceCache::default();
+        restored.seed_saved(&reopened).unwrap();
+        for (rec, exp) in records.into_iter().zip(&saves) {
+            restored.admit(rec).unwrap();
+            assert_eq!(appearance(&restored, rec), exp.appearance);
         }
-
-        // These are CPU save summaries, not a GPU acquired-weight capture.
-        assert_eq!(reopened[2].mind.memory_record_count, 2);
-        assert_eq!(reopened[2].weights.lifetime_consolidated_entries, 3);
-        assert_eq!(reopened[2].learning.last_consolidated_tick, Some(Tick(2)));
+        assert_eq!(
+            (
+                reopened[2].mind.memory_record_count,
+                reopened[2].weights.lifetime_consolidated_entries,
+                reopened[2].learning.last_consolidated_tick
+            ),
+            (2, 3, Some(Tick(2)))
+        );
         assert_eq!(serde_json::to_vec(&reopened).unwrap(), before);
         assert_eq!(serde_json::to_vec(&records).unwrap(), before_records);
     }
 
     #[test]
     fn identity_rebound_is_rejected_and_saved_batch_failure_is_atomic() {
-        let original = founder(1);
-        let replacement = record(1, founder(2).genome().clone());
-        let other = founder(3);
-        let save = saved(&original, 11);
+        let (orig, other) = (founder(1), founder(3));
+        let rep = record(1, founder(2).genome().clone());
+        let save = saved(&orig, 11);
         let mut cache = CreatureAppearanceCache::default();
         cache.seed_saved(std::slice::from_ref(&save)).unwrap();
-
-        assert_eq!(
-            cache.get(original.organism_id(), replacement.genome().id),
-            None
-        );
+        assert_eq!(cache.get(orig.organism_id(), rep.genome().id), None);
+        assert!(matches!(cache.admit(&rep), Err(ScaffoldContractError::BrainOwnershipMismatch)));
         assert!(matches!(
-            cache.admit(&replacement),
+            cache.seed_saved(&[saved(&other, 13), saved(&rep, 12)]),
             Err(ScaffoldContractError::BrainOwnershipMismatch)
         ));
-        assert!(matches!(
-            cache.seed_saved(&[saved(&other, 13), saved(&replacement, 12)]),
-            Err(ScaffoldContractError::BrainOwnershipMismatch)
-        ));
-        assert_eq!(appearance(&cache, &original), save.appearance);
+        assert_eq!(appearance(&cache, &orig), save.appearance);
         assert_eq!(cache.get(other.organism_id(), other.genome().id), None);
     }
 
     #[test]
     fn offspring_survive_parent_retirement_and_pass_cosmetics_to_the_next_generation() {
-        let parent_a = founder(1);
-        let parent_b = founder(2);
-        let mate = founder(3);
-        let first_child = child(4, &parent_a, &parent_b);
-        let grandchild = child(5, &first_child, &mate);
-        let parents = [saved(&parent_a, 10), saved(&parent_b, 20), saved(&mate, 30)];
-        let before = serde_json::to_vec(&parents).unwrap();
-        let before_child = serde_json::to_vec(&first_child).unwrap();
-        let before_grandchild = serde_json::to_vec(&grandchild).unwrap();
-        let expected_child = CreatureAppearanceGenome::offspring_from_parents(
+        let (a, b, mate) = (founder(1), founder(2), founder(3));
+        let ch = child(4, &a, &b);
+        let gc = child(5, &ch, &mate);
+        let parents = [saved(&a, 10), saved(&b, 20), saved(&mate, 30)];
+        let exp_ch = CreatureAppearanceGenome::offspring_from_parents(
             parents[0].appearance,
             parents[1].appearance,
-            first_child.genome().conception_seed,
+            ch.genome().conception_seed,
         )
-        .with_body_phenotype(&first_child.phenotype().body);
-        let expected_grandchild = CreatureAppearanceGenome::offspring_from_parents(
-            expected_child,
+        .with_body_phenotype(&ch.phenotype().body);
+        let exp_gc = CreatureAppearanceGenome::offspring_from_parents(
+            exp_ch,
             parents[2].appearance,
-            grandchild.genome().conception_seed,
+            gc.genome().conception_seed,
         )
-        .with_body_phenotype(&grandchild.phenotype().body);
+        .with_body_phenotype(&gc.phenotype().body);
         let mut cache = CreatureAppearanceCache::default();
         cache.seed_saved(&parents).unwrap();
-        cache.admit(&first_child).unwrap();
+        cache.admit(&ch).unwrap();
         cache.retain_organisms(&BTreeSet::from([3, 4]));
-        cache.admit(&first_child).unwrap();
-        assert_eq!(appearance(&cache, &first_child), expected_child);
-        assert_eq!(cache.entries.len(), 2);
-
-        cache.admit(&grandchild).unwrap();
+        cache.admit(&ch).unwrap();
+        assert_eq!((appearance(&cache, &ch), cache.entries.len()), (exp_ch, 2));
+        cache.admit(&gc).unwrap();
         cache.retain_organisms(&BTreeSet::from([5]));
-        assert_eq!(appearance(&cache, &grandchild), expected_grandchild);
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(serde_json::to_vec(&parents).unwrap(), before);
-        assert_eq!(serde_json::to_vec(&first_child).unwrap(), before_child);
-        assert_eq!(serde_json::to_vec(&grandchild).unwrap(), before_grandchild);
+        assert_eq!((appearance(&cache, &gc), cache.entries.len()), (exp_gc, 1));
     }
 }

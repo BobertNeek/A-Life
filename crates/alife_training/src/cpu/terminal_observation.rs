@@ -13,12 +13,7 @@ pub struct TerminalChannelState2135 {
 }
 impl TerminalChannelState2135 {
     pub fn new(organism_id: OrganismId) -> Self {
-        Self {
-            schema_version: 1,
-            organism_id,
-            last_processed_sequence: 0,
-            observations: Vec::new(),
-        }
+        Self { schema_version: 1, organism_id, last_processed_sequence: 0, observations: Vec::new() }
     }
     pub fn validate(&self, next_sequence: u64) -> Result<(), String> {
         if self.schema_version != 1
@@ -57,45 +52,29 @@ impl TerminalChannelState2135 {
         if receipt.admission == TerminalObservationAdmission2135::Admitted {
             // The actual committed bundle chooses the key. No replacement decision
             // or channel-specific reward is manufactured.
-            let bundle = patch
-                .decision()
-                .selected_bundle
-                .as_ref()
-                .ok_or("missing committed bundle")?;
-            if let Some(command) = bundle
-                .channels
-                .iter()
-                .find(|c| c.channel == MotorChannel::Manipulation)
-            {
+            let bundle = patch.decision().selected_bundle.as_ref().ok_or("missing committed bundle")?;
+            if let Some(command) = bundle.channels.iter().find(|c| c.channel == MotorChannel::Manipulation) {
                 let mut keys = recall.candidate_keys().iter().filter(|key| {
                     let q = key.query();
-                    patch
-                        .pre_action()
-                        .perception()
-                        .candidates()
-                        .get(q.candidate_index() as usize)
-                        .is_some_and(|candidate| {
+                    patch.pre_action().perception().candidates().get(q.candidate_index() as usize).is_some_and(
+                        |candidate| {
                             q.action_id() == command.primitive
                                 && candidate.target.entity == command.target.and_then(|t| t.entity)
-                        })
+                        },
+                    )
                 });
                 let key = keys.next().ok_or("committed manipulation query missing")?;
                 if keys.next().is_some() {
                     return Err("ambiguous committed manipulation query".into());
                 }
-                if let Some(observation) = ChannelTerminalObservationV1::try_from_sealed_patch(
-                    patch,
-                    recall,
-                    key,
-                    MotorChannel::Manipulation,
-                )
-                .map_err(|e| e.to_string())?
+                if let Some(observation) =
+                    ChannelTerminalObservationV1::try_from_sealed_patch(patch, recall, key, MotorChannel::Manipulation)
+                        .map_err(|e| e.to_string())?
                 {
                     if self.observations.len() >= TERMINAL_CHANNEL_CAPACITY2135 {
                         return Err("terminal observation admission exceeded capacity".into());
                     }
-                    receipt.recorded =
-                        Some(TerminalChannelSource2135::from_observation(&observation));
+                    receipt.recorded = Some(TerminalChannelSource2135::from_observation(&observation));
                     self.observations.push(observation);
                 }
             }
@@ -127,14 +106,8 @@ impl TerminalChannelSource2135 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TerminalObservationAdmission2135 {
     Admitted,
-    InsufficientAtp {
-        required_atp_q16: u32,
-        available_atp_q16: u32,
-    },
-    CapacityExceeded {
-        records: usize,
-        limit: usize,
-    },
+    InsufficientAtp { required_atp_q16: u32, available_atp_q16: u32 },
+    CapacityExceeded { records: usize, limit: usize },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalObservationReceipt2135 {
@@ -146,19 +119,13 @@ pub struct TerminalObservationReceipt2135 {
     pub admission_check_unfunded_atp_q16: u32,
     pub recorded: Option<TerminalChannelSource2135>,
 }
-pub fn admit_terminal_observation2135(
-    records: usize,
-    available: u32,
-) -> TerminalObservationReceipt2135 {
+pub fn admit_terminal_observation2135(records: usize, available: u32) -> TerminalObservationReceipt2135 {
     // Version1 logical tariff: bounded sealed frame/query/bundle validation,
     // source construction, duplicate scan, hashing and copying. Not hardware FLOPs.
     let requested_work = 32768 + records.min(TERMINAL_CHANNEL_CAPACITY2135) as u64 * 256;
     let requested_atp = (requested_work * 65535).div_ceil(1_000_000) as u32;
     let admission = if records >= TERMINAL_CHANNEL_CAPACITY2135 {
-        TerminalObservationAdmission2135::CapacityExceeded {
-            records,
-            limit: TERMINAL_CHANNEL_CAPACITY2135,
-        }
+        TerminalObservationAdmission2135::CapacityExceeded { records, limit: TERMINAL_CHANNEL_CAPACITY2135 }
     } else if requested_atp > available {
         TerminalObservationAdmission2135::InsufficientAtp {
             required_atp_q16: requested_atp,
@@ -167,11 +134,7 @@ pub fn admit_terminal_observation2135(
     } else {
         TerminalObservationAdmission2135::Admitted
     };
-    let work = if admission == TerminalObservationAdmission2135::Admitted {
-        requested_work
-    } else {
-        128
-    };
+    let work = if admission == TerminalObservationAdmission2135::Admitted { requested_work } else { 128 };
     let debit = (work * 65535).div_ceil(1_000_000) as u32;
     TerminalObservationReceipt2135 {
         admission,

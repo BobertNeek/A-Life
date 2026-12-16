@@ -6,8 +6,7 @@ use crate::{GroundedObjectSlotV1, ScaffoldContractError, SensorProfile, Validate
 
 pub const NEURAL_VISIBLE_OBJECT_COUNT: usize = 4;
 pub const NEURAL_VISIBLE_OBJECT_WIDTH: usize = 12;
-pub const NEURAL_VISIBLE_OBJECT_LANES: usize =
-    NEURAL_VISIBLE_OBJECT_COUNT * NEURAL_VISIBLE_OBJECT_WIDTH;
+pub const NEURAL_VISIBLE_OBJECT_LANES: usize = NEURAL_VISIBLE_OBJECT_COUNT * NEURAL_VISIBLE_OBJECT_WIDTH;
 
 /// The four nearest observed slots, in deterministic distance/index order.
 /// Each block is presence, positive/negative bearing sine, bearing cosine,
@@ -17,26 +16,16 @@ pub fn visible_object_neural_lanes(
     profile: SensorProfile,
     slots: &[GroundedObjectSlotV1],
 ) -> Result<[f32; NEURAL_VISIBLE_OBJECT_LANES], ScaffoldContractError> {
-    if profile != SensorProfile::GroundedTerrainVisionV1
-        && profile != SensorProfile::GroundedTerrainObjectPortsV2
-    {
+    if profile != SensorProfile::GroundedTerrainVisionV1 && profile != SensorProfile::GroundedTerrainObjectPortsV2 {
         return Err(ScaffoldContractError::SensorProfileMismatch);
     }
     let mut ordered = slots.iter().collect::<Vec<_>>();
     for slot in &ordered {
         slot.validate_contract()?;
     }
-    ordered.sort_by(|a, b| {
-        a.distance
-            .total_cmp(&b.distance)
-            .then(a.slot_index.cmp(&b.slot_index))
-    });
+    ordered.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.slot_index.cmp(&b.slot_index)));
     let mut lanes = [0.0; NEURAL_VISIBLE_OBJECT_LANES];
-    for (index, slot) in ordered
-        .into_iter()
-        .take(NEURAL_VISIBLE_OBJECT_COUNT)
-        .enumerate()
-    {
+    for (index, slot) in ordered.into_iter().take(NEURAL_VISIBLE_OBJECT_COUNT).enumerate() {
         let start = index * NEURAL_VISIBLE_OBJECT_WIDTH;
         let confidence = slot.confidence.raw();
         lanes[start..start + NEURAL_VISIBLE_OBJECT_WIDTH].copy_from_slice(&[
@@ -83,24 +72,16 @@ mod tests {
     fn nearest_slots_are_deterministic_bounded_and_never_encode_identity() {
         let first = slot(2, 0.2, -0.6, 5);
         let second = slot(1, 0.8, 0.4, 6);
-        let a =
-            visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[second, first])
-                .unwrap();
+        let a = visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[second, first]).unwrap();
         let mut first_other_id = first;
         first_other_id.tracked_object_id = TrackedObjectId(999);
-        let b = visible_object_neural_lanes(
-            SensorProfile::GroundedTerrainVisionV1,
-            &[first_other_id, second],
-        )
-        .unwrap();
+        let b = visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[first_other_id, second]).unwrap();
         assert_eq!(a, b);
         assert_eq!(a[0], 0.8);
         assert_eq!(a[1], 0.);
         assert!((a[2] - 0.48).abs() < 1e-6);
         assert!((a[4] - 0.64).abs() < 1e-6);
         assert_eq!(a[NEURAL_VISIBLE_OBJECT_WIDTH], 0.8);
-        assert!(a[2 * NEURAL_VISIBLE_OBJECT_WIDTH..]
-            .iter()
-            .all(|x| *x == 0.));
+        assert!(a[2 * NEURAL_VISIBLE_OBJECT_WIDTH..].iter().all(|x| *x == 0.));
     }
 }

@@ -11,16 +11,13 @@ use alife_core::{NormalizedScalar, ScaffoldContractError, Tick, Vec3f, WorldEnti
 pub const G07_ECOLOGY_SCHEMA: &str = "alife.g07.world_ecology.v1";
 pub const G07_ECOLOGY_SCHEMA_VERSION: u16 = 1;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct EcologyZoneId(pub u32);
 
 impl EcologyZoneId {
     pub const fn raw(self) -> u32 {
         self.0
     }
-
     pub fn validate(self) -> Result<(), ScaffoldContractError> {
         if self.0 == 0 {
             Err(ScaffoldContractError::InvalidId)
@@ -30,9 +27,7 @@ impl EcologyZoneId {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum TerrainZoneKind {
     Meadow,
     Grove,
@@ -78,29 +73,18 @@ impl TerrainZone {
         resource_bias: f32,
         hazard_pressure: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let zone = Self {
-            id,
-            label: label.into(),
-            kind,
-            center,
-            radius,
-            resource_bias,
-            hazard_pressure,
-            microclimate: None,
-        };
+        let zone =
+            Self { id, label: label.into(), kind, center, radius, resource_bias, hazard_pressure, microclimate: None };
         zone.validate()?;
         Ok(zone)
     }
-
     pub fn contains(&self, position: Vec3f) -> bool {
         if self.microclimate.is_some() {
-            crate::island_climate::horizontal_distance(self.center, position.x, position.z)
-                <= self.radius
+            crate::island_climate::horizontal_distance(self.center, position.x, position.z) <= self.radius
         } else {
             distance(self.center, position) <= self.radius
         }
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.id.validate()?;
         if self.label.is_empty() {
@@ -112,10 +96,7 @@ impl TerrainZone {
                 return Err(ScaffoldContractError::NonFiniteFloat);
             }
         }
-        if self
-            .microclimate
-            .as_ref()
-            .is_some_and(|climate| !climate.valid())
+        if self.microclimate.as_ref().is_some_and(|climate| !climate.valid())
             || self.radius <= 0.0
             || !(0.0..=1.0).contains(&self.resource_bias)
             || !(0.0..=1.0).contains(&self.hazard_pressure)
@@ -337,9 +318,7 @@ impl EcologyState {
         let mut object_ids = BTreeSet::new();
         for resource in &self.resources {
             resource.validate()?;
-            if !zone_ids.contains(&resource.home_zone.raw())
-                || !object_ids.insert(resource.object_id.raw())
-            {
+            if !zone_ids.contains(&resource.home_zone.raw()) || !object_ids.insert(resource.object_id.raw()) {
                 return Err(ScaffoldContractError::InvalidId);
             }
         }
@@ -352,93 +331,60 @@ impl EcologyState {
         }
         Ok(())
     }
-
     pub fn with_config(mut self, config: EcologyConfig) -> Result<Self, ScaffoldContractError> {
         config.validate()?;
         self.config = config;
         self.validate()?;
         Ok(self)
     }
-
     pub fn add_zone(&mut self, zone: TerrainZone) -> Result<(), ScaffoldContractError> {
         zone.validate()?;
-        if self.zones.len() >= self.config.max_zones
-            || self.zones.iter().any(|existing| existing.id == zone.id)
-        {
+        if self.zones.len() >= self.config.max_zones || self.zones.iter().any(|existing| existing.id == zone.id) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.zones.push(zone);
         self.zones.sort_by_key(|zone| zone.id.raw());
         Ok(())
     }
-
-    pub fn add_resource(
-        &mut self,
-        resource: ResourceLifecycle,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn add_resource(&mut self, resource: ResourceLifecycle) -> Result<(), ScaffoldContractError> {
         resource.validate()?;
         if self.resources.len() >= self.config.max_resource_records
-            || self
-                .resources
-                .iter()
-                .any(|existing| existing.object_id == resource.object_id)
+            || self.resources.iter().any(|existing| existing.object_id == resource.object_id)
         {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.resources.push(resource);
-        self.resources
-            .sort_by_key(|resource| resource.object_id.raw());
+        self.resources.sort_by_key(|resource| resource.object_id.raw());
         Ok(())
     }
-
-    pub fn add_spawn_policy(
-        &mut self,
-        policy: ResourceSpawnPolicy,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn add_spawn_policy(&mut self, policy: ResourceSpawnPolicy) -> Result<(), ScaffoldContractError> {
         policy.validate()?;
         if self.spawn_policies.len() >= self.config.max_resource_records {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         if !self.zones.iter().any(|zone| zone.id == policy.zone_id)
-            || self
-                .spawn_policies
-                .iter()
-                .any(|existing| existing.label_prefix == policy.label_prefix)
+            || self.spawn_policies.iter().any(|existing| existing.label_prefix == policy.label_prefix)
         {
             return Err(ScaffoldContractError::InvalidId);
         }
         self.spawn_policies.push(policy);
-        self.spawn_policies.sort_by(|a, b| {
-            a.zone_id
-                .cmp(&b.zone_id)
-                .then(a.label_prefix.cmp(&b.label_prefix))
-        });
+        self.spawn_policies.sort_by(|a, b| a.zone_id.cmp(&b.zone_id).then(a.label_prefix.cmp(&b.label_prefix)));
         Ok(())
     }
-
     pub fn record_consumed(&mut self, object_id: WorldEntityId, tick: Tick) {
-        if let Some(resource) = self
-            .resources
-            .iter_mut()
-            .find(|resource| resource.object_id == object_id)
-        {
+        if let Some(resource) = self.resources.iter_mut().find(|resource| resource.object_id == object_id) {
             resource.consumed_at_tick = Some(tick);
             resource.low_salience_marker = true;
         }
     }
-
     pub fn zone_at(&self, position: Vec3f) -> Option<&TerrainZone> {
-        self.zones
-            .iter()
-            .filter(|zone| zone.contains(position))
-            .max_by(|a, b| {
-                a.hazard_pressure
-                    .total_cmp(&b.hazard_pressure)
-                    .then(a.resource_bias.total_cmp(&b.resource_bias))
-                    .then_with(|| b.id.raw().cmp(&a.id.raw()))
-            })
+        self.zones.iter().filter(|zone| zone.contains(position)).max_by(|a, b| {
+            a.hazard_pressure
+                .total_cmp(&b.hazard_pressure)
+                .then(a.resource_bias.total_cmp(&b.resource_bias))
+                .then_with(|| b.id.raw().cmp(&a.id.raw()))
+        })
     }
-
     pub fn sensory_summary(
         &self,
         position: Vec3f,
@@ -459,11 +405,9 @@ impl EcologyState {
             active_hazards,
         }
     }
-
     pub fn metrics(&self) -> EcologyMetrics {
         self.metrics.clone()
     }
-
     pub(crate) fn rebuild_metrics(&mut self, object_kinds: impl IntoIterator<Item = (bool, bool)>) {
         self.metrics.active_resources = 0;
         self.metrics.consumed_resources = 0;
@@ -478,16 +422,9 @@ impl EcologyState {
         }
         self.metrics.zones = self.zones.len();
     }
-
-    pub(crate) fn resource_by_object_mut(
-        &mut self,
-        object_id: WorldEntityId,
-    ) -> Option<&mut ResourceLifecycle> {
-        self.resources
-            .iter_mut()
-            .find(|resource| resource.object_id == object_id)
+    pub(crate) fn resource_by_object_mut(&mut self, object_id: WorldEntityId) -> Option<&mut ResourceLifecycle> {
+        self.resources.iter_mut().find(|resource| resource.object_id == object_id)
     }
-
     pub(crate) fn zone(&self, id: EcologyZoneId) -> Option<&TerrainZone> {
         self.zones.iter().find(|zone| zone.id == id)
     }

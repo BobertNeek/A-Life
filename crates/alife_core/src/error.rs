@@ -55,11 +55,7 @@ pub enum ScaffoldContractError {
     #[error("drive or hormone value is outside its allowed range")]
     OutOfRangeDriveHormone,
     #[error("incompatible {kind:?} version: expected {expected}, got {actual}")]
-    IncompatibleAbi {
-        kind: SchemaKind,
-        expected: u16,
-        actual: u16,
-    },
+    IncompatibleAbi { kind: SchemaKind, expected: u16, actual: u16 },
     #[error("packed log schema mismatch: expected {expected}, got {actual}")]
     PackedLogSchemaMismatch { expected: u16, actual: u16 },
     #[error("packed log side buffer capacity exceeded")]

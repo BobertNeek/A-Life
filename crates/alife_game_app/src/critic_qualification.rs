@@ -1,17 +1,15 @@
 //! Bounded, explicitly historical/off-policy, frozen-feature GPU experiment.
 //! Its output is not a campaign cycle or an admission to a live learner.
 use crate::{
-    load_foundation_replay_window, FoundationCycleReceipt, FoundationReplayBudget,
-    FoundationReplayRecord, FoundationReplayRecordRef,
+    load_foundation_replay_window, FoundationCycleReceipt, FoundationReplayBudget, FoundationReplayRecord,
+    FoundationReplayRecordRef,
 };
-use alife_core::{
-    BrainCapacityClass, BrainScaleTier, FoundationWeightAsset, PhenotypeCompiler, Tick,
-};
+use alife_core::{BrainCapacityClass, BrainScaleTier, FoundationWeightAsset, PhenotypeCompiler, Tick};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
 use alife_training::{
-    AdamWConfig, CriticResidualRow, FoundationTrainer, FoundationTrainerCheckpoint,
-    FrozenCriticResidualExperiment, PpoTrainingState, PpoValueHeadCheckpoint,
+    AdamWConfig, CriticResidualRow, FoundationTrainer, FoundationTrainerCheckpoint, FrozenCriticResidualExperiment,
+    PpoTrainingState, PpoValueHeadCheckpoint,
 };
 use std::{
     io::Read,
@@ -41,12 +39,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 fn params_digest(values: &[f32]) -> String {
-    hash(
-        &values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
+    hash(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
 }
 
 fn metric_slice(rows: &[[f32; 4]]) -> serde_json::Value {
@@ -59,19 +52,11 @@ fn metrics(values: &[[f32; 4]], fit: usize) -> serde_json::Value {
     serde_json::json!({"fit":metric_slice(&values[..fit]),"heldout":metric_slice(&values[fit..])})
 }
 
-fn finite_fixture_close(
-    actual: &[f32],
-    expected: &[f32],
-    tolerance: f32,
-    label: &str,
-) -> Result<()> {
+fn finite_fixture_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) -> Result<()> {
     if actual.len() != expected.len()
         || !tolerance.is_finite()
         || tolerance < 0.0
-        || actual
-            .iter()
-            .zip(expected)
-            .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() > tolerance)
+        || actual.iter().zip(expected).any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() > tolerance)
     {
         return Err(format!("{label}: nonfinite or mismatched fixture values").into());
     }
@@ -89,9 +74,7 @@ fn stress_state_contract(
     let step = probe.step(session, AdamWConfig::default());
     // Always read state, including after unexpected acceptance. This validates
     // every stored word as finite and every second moment as nonnegative.
-    let after = probe
-        .checkpoint(session)
-        .map_err(|error| format!("{label}: step={step:?}; checkpoint={error:?}"))?;
+    let after = probe.checkpoint(session).map_err(|error| format!("{label}: step={step:?}; checkpoint={error:?}"))?;
     let before_bits: Vec<_> = before.parameters.iter().map(|v| v.to_bits()).collect();
     let after_bits: Vec<_> = after.parameters.iter().map(|v| v.to_bits()).collect();
     let accepted = step.is_ok();
@@ -101,10 +84,7 @@ fn stress_state_contract(
         || after.optimizer_step != expected_age
         || (!accepted && before_bits != after_bits)
     {
-        return Err(format!(
-            "{label}: extreme-input transaction violated checkpoint state contract"
-        )
-        .into());
+        return Err(format!("{label}: extreme-input transaction violated checkpoint state contract").into());
     }
     Ok(
         serde_json::json!({"case":label,"outcome":if accepted {"accepted_finite_state"} else {"rejected_unchanged_state"},
@@ -125,35 +105,16 @@ fn gpu_gradient_regression(session: &GpuAuthoritativeSession) -> Result<serde_js
     };
     let features = vec![vec![1., 2.], vec![4., -1.]];
     for discount in [0.99942255_f32, 0.5, 0.0] {
-        let rows = vec![CriticResidualRow {
-            current: 0,
-            next: 1,
-            reward: 0.25,
-            discount,
-        }];
+        let rows = vec![CriticResidualRow { current: 0, next: 1, reward: 0.25, discount }];
         let probe = FrozenCriticResidualExperiment::new(session, &checkpoint, &features, &rows, 1)?;
         let v = probe.evaluate(session)?;
         let e = 3.0 - 0.25 - discount * 12.0;
-        let expected = [
-            e * (1.0 - discount * 4.0),
-            e * (2.0 + discount),
-            e * (1.0 - discount),
-        ];
+        let expected = [e * (1.0 - discount * 4.0), e * (2.0 + discount), e * (1.0 - discount)];
         let actual = probe.gradient_snapshot(session)?;
         finite_fixture_close(&actual, &expected, 0.0001, "GPU full-residual gradient")?;
-        finite_fixture_close(
-            &v[0],
-            &[3.0, 12.0, e, discount],
-            0.0001,
-            "GPU residual forward",
-        )?;
+        finite_fixture_close(&v[0], &[3.0, 12.0, e, discount], 0.0001, "GPU residual forward")?;
         let restored = probe.checkpoint(session)?;
-        finite_fixture_close(
-            &restored.parameters,
-            &checkpoint.parameters,
-            0.0,
-            "GPU weights and Adam",
-        )?;
+        finite_fixture_close(&restored.parameters, &checkpoint.parameters, 0.0, "GPU weights and Adam")?;
         if restored != checkpoint {
             return Err("gradient evaluation changed critic/Adam".into());
         }
@@ -173,48 +134,27 @@ fn gpu_gradient_regression(session: &GpuAuthoritativeSession) -> Result<serde_js
             let m = config.beta1 * checkpoint.parameters[3 + p] + (1.0 - config.beta1) * g;
             let v = config.beta2 * checkpoint.parameters[6 + p] + (1.0 - config.beta2) * g * g;
             expected_state[p] -= config.learning_rate
-                * (m / (1.0 - config.beta1.powi(8))
-                    / ((v / (1.0 - config.beta2.powi(8))).sqrt() + config.epsilon)
+                * (m / (1.0 - config.beta1.powi(8)) / ((v / (1.0 - config.beta2.powi(8))).sqrt() + config.epsilon)
                     + config.weight_decay * checkpoint.parameters[p]);
             expected_state[3 + p] = m;
             expected_state[6 + p] = v;
         }
-        finite_fixture_close(
-            &actual.parameters,
-            &expected_state,
-            0.00003,
-            "continued residual AdamW weights/m/v",
-        )?;
+        finite_fixture_close(&actual.parameters, &expected_state, 0.00003, "continued residual AdamW weights/m/v")?;
         if actual.optimizer_step != 8 {
             return Err("residual Adam age did not advance once".into());
         }
     }
     let overflow_features = vec![vec![f32::MAX, 2.0], vec![4.0, -1.0]];
-    let overflow_rows = [CriticResidualRow {
-        current: 0,
-        next: 1,
-        reward: 0.25,
-        discount: 0.99942255,
-    }];
+    let overflow_rows = [CriticResidualRow { current: 0, next: 1, reward: 0.25, discount: 0.99942255 }];
     // WGSL permits reassociation and indeterminate runtime-overflow results.
     // Extreme finite input is not proof that the adapter produced nonfinite
     // stored state. Require valid accepted state or bit-exact rejected state.
-    let prediction_stress = stress_state_contract(
-        "prediction_overflow",
-        session,
-        &checkpoint,
-        &overflow_features,
-        &overflow_rows,
-    )?;
+    let prediction_stress =
+        stress_state_contract("prediction_overflow", session, &checkpoint, &overflow_features, &overflow_rows)?;
     let mut late_extreme = checkpoint.clone();
     late_extreme.parameters[5] = f32::MAX;
-    let moment_stress = stress_state_contract(
-        "late_moment_overflow",
-        session,
-        &late_extreme,
-        &features,
-        &overflow_rows,
-    )?;
+    let moment_stress =
+        stress_state_contract("late_moment_overflow", session, &late_extreme, &features, &overflow_rows)?;
     Ok(
         serde_json::json!({"passed":true,"discounts":[0.99942255,0.5,0.0],"checked":"current and next predictions; full feature gradient; bias e*(1-gamma); coefficient before clipping; AdamW weights/m/v and age; terminal gamma0; no-update checkpoint exact; extreme inputs accept only validated finite state with one optimizer step or reject with every state bit unchanged", "stress_cases":[prediction_stress,moment_stress]}),
     )
@@ -241,21 +181,15 @@ pub fn evaluate_critic_capture(
     if receipt["purpose"] != "critic_capture_only"
         || receipt["actor_optimizer_updates"] != 0
         || receipt["value_optimizer_updates"] != 0
-        || receipt["actor_policy"]
-            .as_u64()
-            .is_none_or(|policy| policy == 0)
+        || receipt["actor_policy"].as_u64().is_none_or(|policy| policy == 0)
         || receipt["actor_and_Adam_unchanged"] != true
         || receipt["critic_and_Adam_unchanged"] != true
         || receipt["feature_file"] != "critic-features.f32le"
     {
         return Err("heldout capture identity invalid".into());
     }
-    let n = receipt["feature_count"]
-        .as_u64()
-        .ok_or("feature count missing")? as usize;
-    let states = receipt["feature_states"]
-        .as_u64()
-        .ok_or("feature states missing")? as usize;
+    let n = receipt["feature_count"].as_u64().ok_or("feature count missing")? as usize;
+    let states = receipt["feature_states"].as_u64().ok_or("feature states missing")? as usize;
     let bytes = std::fs::read(directory.join("critic-features.f32le"))?;
     if n == 0
         || n > 16384
@@ -265,17 +199,8 @@ pub fn evaluate_critic_capture(
     {
         return Err("heldout feature file identity invalid".into());
     }
-    let floats = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect::<Vec<_>>();
-    let features = floats
-        .chunks_exact(n)
-        .map(|r| r.to_vec())
-        .collect::<Vec<_>>();
+    let floats = bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect::<Vec<_>>();
+    let features = floats.chunks_exact(n).map(|r| r.to_vec()).collect::<Vec<_>>();
     let rows: Vec<CriticResidualRow> = serde_json::from_value(receipt["transitions"].clone())?;
     if rows.len() < 16 {
         return Err("heldout trajectory shorter than16 transitions".into());
@@ -287,49 +212,31 @@ pub fn evaluate_critic_capture(
     }
     let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
     let session = GpuAuthoritativeSession::new(backend, GpuSessionConsumerKind::Training);
-    let original =
-        FrozenCriticResidualExperiment::new(&session, &baseline, &features, &rows, rows.len())?;
-    let corrected =
-        FrozenCriticResidualExperiment::new(&session, &candidate, &features, &rows, rows.len())?;
+    let original = FrozenCriticResidualExperiment::new(&session, &baseline, &features, &rows, rows.len())?;
+    let corrected = FrozenCriticResidualExperiment::new(&session, &candidate, &features, &rows, rows.len())?;
     let before = original.evaluate(&session)?;
     let after = corrected.evaluate(&session)?;
     if original.checkpoint(&session)? != baseline || corrected.checkpoint(&session)? != candidate {
         return Err("heldout evaluation mutated critic/Adam".into());
     }
     let mut parity = 0.0_f32;
-    for (row, values) in receipt["transitions"]
-        .as_array()
-        .ok_or("transition array absent")?
-        .iter()
-        .zip(&before)
-    {
-        let current = row["current_value"]
-            .as_f64()
-            .ok_or("captured current value absent")? as f32;
+    for (row, values) in receipt["transitions"].as_array().ok_or("transition array absent")?.iter().zip(&before) {
+        let current = row["current_value"].as_f64().ok_or("captured current value absent")? as f32;
         let next = if row["boundary"] == "Terminated" {
             values[1]
         } else {
-            row["next_value"]
-                .as_f64()
-                .ok_or("captured next value absent")? as f32
+            row["next_value"].as_f64().ok_or("captured next value absent")? as f32
         };
-        parity = parity
-            .max((values[0] - current).abs())
-            .max((values[1] - next).abs());
+        parity = parity.max((values[0] - current).abs()).max((values[1] - next).abs());
     }
     if parity > 0.01 {
-        return Err(format!(
-            "production captured features and existing GPU replay head differ by {parity}"
-        )
-        .into());
+        return Err(format!("production captured features and existing GPU replay head differ by {parity}").into());
     }
     let gae = |values: &[[f32; 4]]| -> Vec<f32> {
         let mut result = vec![0.; rows.len()];
         let mut tail = 0.0_f32;
         for i in (0..rows.len()).rev() {
-            let elapsed = receipt["transitions"][i]["elapsed_seconds"]
-                .as_f64()
-                .unwrap() as f32;
+            let elapsed = receipt["transitions"][i]["elapsed_seconds"].as_f64().unwrap() as f32;
             let lambda = (-std::f64::consts::LN_2 * f64::from(elapsed) / 10.0).exp() as f32;
             tail = -values[i][2] + rows[i].discount * lambda * tail;
             result[i] = tail;
@@ -361,8 +268,7 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
         return Err("qualification output must be new".into());
     }
     std::fs::create_dir_all(output)?;
-    let original: PpoValueHeadCheckpoint =
-        read_json(&manifest.checkpoint.join("value-checkpoint.json"))?;
+    let original: PpoValueHeadCheckpoint = read_json(&manifest.checkpoint.join("value-checkpoint.json"))?;
     let actor_bytes = std::fs::read(manifest.checkpoint.join("actor-checkpoint.json"))?;
     let actor: FoundationTrainerCheckpoint = serde_json::from_slice(&actor_bytes)?;
     let source_cycle: FoundationCycleReceipt = read_json(&manifest.checkpoint.join("cycle.json"))?;
@@ -391,13 +297,8 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
         {
             return Err("corpus requires distinct sealed contiguous 16+1 Grab trajectories".into());
         }
-        let refs: Vec<FoundationReplayRecordRef> =
-            read_json(&item.directory.join("replay-manifest.json"))?;
-        if refs.len() != 17
-            || refs
-                .windows(2)
-                .any(|r| r[0].tick + 1 != r[1].tick || r[0].segment != r[1].segment)
-        {
+        let refs: Vec<FoundationReplayRecordRef> = read_json(&item.directory.join("replay-manifest.json"))?;
+        if refs.len() != 17 || refs.windows(2).any(|r| r[0].tick + 1 != r[1].tick || r[0].segment != r[1].segment) {
             return Err("corpus crosses actual gap".into());
         }
         let raw = std::fs::read(item.directory.join("replay").join(refs[0].file_name()))?;
@@ -405,10 +306,8 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
             return Err("first replay digest mismatch".into());
         }
         let mut decoder = zstd::stream::read::Decoder::new(raw.as_slice())?.take(268435457);
-        let first: FoundationReplayRecord = bincode::serde::decode_from_std_read(
-            &mut decoder,
-            bincode::config::standard().with_limit::<268435456>(),
-        )?;
+        let first: FoundationReplayRecord =
+            bincode::serde::decode_from_std_read(&mut decoder, bincode::config::standard().with_limit::<268435456>())?;
         let asset_bytes = std::fs::read(item.directory.join("initial.alife-foundation"))?;
         let asset = FoundationWeightAsset::decode_canonical(&asset_bytes)?;
         let previous_bytes = std::fs::read(item.previous.join("actor-checkpoint.json"))?;
@@ -423,23 +322,14 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
         config.founder_seed_base = cycle.founder_seed_base;
         config.sensor_profile = asset.manifest().sensor_profile();
         let game = alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?;
-        let record = game
-            .world
-            .organism_registry()
-            .iter()
-            .next()
-            .ok_or("missing founder")?;
+        let record = game.world.organism_registry().iter().next().ok_or("missing founder")?;
         let genome = record.phenotype().brain_genome.clone();
         let development = crate::gpu_live_runtime::foundation_construction_development(
             &genome,
             &BrainCapacityClass::n2048(),
             &record.phenotype().development_state_at(Tick::ZERO)?,
         )?;
-        let (phenotype, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(
-            genome,
-            development,
-            asset.clone(),
-        )?;
+        let (phenotype, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, asset.clone())?;
         let window = load_foundation_replay_window(
             &item.directory.join("replay"),
             &refs,
@@ -448,12 +338,8 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
             &phenotype,
             FoundationReplayBudget::default(),
         )?;
-        let mut trainer = FoundationTrainer::new_required(
-            phenotype,
-            asset,
-            previous.stage_mask.clone(),
-            previous.config,
-        )?;
+        let mut trainer =
+            FoundationTrainer::new_required(phenotype, asset, previous.stage_mask.clone(), previous.config)?;
         trainer.restore_checkpoint(&previous)?;
         let actor_before = trainer.checkpoint()?;
         let mut old_value = PpoTrainingState::from_checkpoint(original.clone())?;
@@ -500,17 +386,12 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
     let fit_count = fit_rows.len();
     let mut rows = fit_rows;
     rows.extend(held_rows);
-    let feature_bytes = features
-        .iter()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
-        .collect::<Vec<_>>();
+    let feature_bytes = features.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
     std::fs::write(output.join("actual-GPU-features.f32le"), &feature_bytes)?;
     let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
     let session = GpuAuthoritativeSession::new(backend, GpuSessionConsumerKind::Training);
     let gpu_regression = gpu_gradient_regression(&session)?;
-    let mut experiment =
-        FrozenCriticResidualExperiment::new(&session, &original, &features, &rows, fit_count)?;
+    let mut experiment = FrozenCriticResidualExperiment::new(&session, &original, &features, &rows, fit_count)?;
     if experiment.checkpoint(&session)? != original {
         return Err("initial critic/Adam restore not exact".into());
     }
@@ -522,34 +403,23 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
             .max((values[1] - reference_values[row.next as usize]).abs());
     }
     if max_prediction_difference > 0.01 {
-        return Err(
-            "cached feature value predictions differ from existing GPU PPO value path".into(),
-        );
+        return Err("cached feature value predictions differ from existing GPU PPO value path".into());
     }
     let before = metrics(&before_values, fit_count);
-    let config = AdamWConfig {
-        learning_rate: manifest.learning_rate,
-        ..AdamWConfig::default()
-    };
+    let config = AdamWConfig { learning_rate: manifest.learning_rate, ..AdamWConfig::default() };
     let mut curve = vec![serde_json::json!({"critic_updates":0,"metrics":before})];
     for step in 1..=manifest.steps {
         experiment.step(&session, config)?;
         if step % 50 == 0 || step == manifest.steps {
             let scores = experiment.evaluate(&session)?;
-            curve.push(
-                serde_json::json!({"critic_updates":step,"metrics":metrics(&scores,fit_count)}),
-            );
-            std::fs::write(
-                output.join("fit-progress.json"),
-                serde_json::to_vec_pretty(&curve.last())?,
-            )?;
+            curve.push(serde_json::json!({"critic_updates":step,"metrics":metrics(&scores,fit_count)}));
+            std::fs::write(output.join("fit-progress.json"), serde_json::to_vec_pretty(&curve.last())?)?;
         }
     }
     let after_values = experiment.evaluate(&session)?;
     let after = metrics(&after_values, fit_count);
     let candidate = experiment.checkpoint(&session)?;
-    let cold =
-        FrozenCriticResidualExperiment::new(&session, &candidate, &features, &rows, fit_count)?;
+    let cold = FrozenCriticResidualExperiment::new(&session, &candidate, &features, &rows, fit_count)?;
     if cold.checkpoint(&session)? != candidate || cold.evaluate(&session)? != after_values {
         return Err("critic cold restore changed values/Adam".into());
     }
@@ -560,26 +430,11 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
     }
     let width = original.feature_count as usize + 1;
     let report = serde_json::json!({"schema":1,"status":"historical_experiment_complete_not_live_qualified","candidate":"GPU full sampled one-step Bellman residual with frozen actual replay features","target_semantics":"V(s)-r-gamma(dt)*V(actual-next); continuing and truncated bootstrap retained; no artificial terminals or Monte Carlo labels","objective_support":[-1731.7340972020208,1731.9840972020208],"scope_limit":"Historical actor features from each sealed corpus, not fresh source-policy trajectories. Short all-truncated residual improvement cannot establish constant-offset calibration or justify live adoption.","live_qualified":false,"source_checkpoint":manifest.checkpoint,"actor_policy":source_cycle.policy_version,"actor_optimizer_step":actor.optimizer_step,"actor_checkpoint_sha256":hash(&actor_bytes),"foundation_sha256":hash(&foundation_bytes),"actor_and_actor_Adam_byte_unchanged":true,"critic_before_age":original.optimizer_step,"critic_after_age":candidate.optimizer_step,"critic_only_updates":manifest.steps,"critic_Adam_reset":false,"initial_critic_weights_digest":params_digest(&original.parameters[..width]),"initial_critic_m_digest":params_digest(&original.parameters[width..width*2]),"initial_critic_v_digest":params_digest(&original.parameters[width*2..]),"final_critic_weights_digest":params_digest(&candidate.parameters[..width]),"final_critic_m_digest":params_digest(&candidate.parameters[width..width*2]),"final_critic_v_digest":params_digest(&candidate.parameters[width*2..]),"optimizer":config,"gpu_gradient_regression":gpu_regression,"before":before,"after":after,"curve":curve,"corpus":evidence,"feature_cache_sha256":hash(&feature_bytes),"feature_count":original.feature_count,"feature_states":features.len(),"fit_rows":fit_count,"heldout_rows":rows.len()-fit_count,"feature_rows_authority":"One exact production-graph GPU replay per historical saved window; source actor weights and full optimizer verified unchanged around extraction. No CPU neural execution.","wall_seconds":started.elapsed().as_secs_f64()});
-    std::fs::write(
-        output.join("candidate-value-checkpoint.json"),
-        serde_json::to_vec(&candidate)?,
-    )?;
-    std::fs::write(
-        output.join("gpu-row-values-before.json"),
-        serde_json::to_vec(&before_values)?,
-    )?;
-    std::fs::write(
-        output.join("gpu-row-values-after.json"),
-        serde_json::to_vec(&after_values)?,
-    )?;
-    std::fs::write(
-        output.join("transition-rows.json"),
-        serde_json::to_vec(&rows)?,
-    )?;
-    std::fs::write(
-        output.join("QUALIFICATION.json"),
-        serde_json::to_vec_pretty(&report)?,
-    )?;
+    std::fs::write(output.join("candidate-value-checkpoint.json"), serde_json::to_vec(&candidate)?)?;
+    std::fs::write(output.join("gpu-row-values-before.json"), serde_json::to_vec(&before_values)?)?;
+    std::fs::write(output.join("gpu-row-values-after.json"), serde_json::to_vec(&after_values)?)?;
+    std::fs::write(output.join("transition-rows.json"), serde_json::to_vec(&rows)?)?;
+    std::fs::write(output.join("QUALIFICATION.json"), serde_json::to_vec_pretty(&report)?)?;
     Ok(
         serde_json::json!({"report":output.join("QUALIFICATION.json"),"live_qualified":false,"before":report["before"],"after":report["after"],"wall_seconds":report["wall_seconds"]}),
     )

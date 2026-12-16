@@ -24,19 +24,13 @@ impl MemoryChannelPlan {
     pub const TARGET_LATENT_WIDTH: u32 = 8;
     pub const FAMILY_VALUE_WIDTH: u32 = 4;
     pub const FAMILY_COUNT: u32 = 8;
-    pub const MINIMUM_SYNAPSE_COUNT: u32 =
-        Self::FAMILY_COUNT * (Self::TARGET_LATENT_WIDTH + Self::FAMILY_VALUE_WIDTH);
-
-    pub(super) fn try_new_v1(
-        memory_decoder_synapse_count: u32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub const MINIMUM_SYNAPSE_COUNT: u32 = Self::FAMILY_COUNT * (Self::TARGET_LATENT_WIDTH + Self::FAMILY_VALUE_WIDTH);
+    pub(super) fn try_new_v1(memory_decoder_synapse_count: u32) -> Result<Self, ScaffoldContractError> {
         let mut value = Self {
             schema_version: MEMORY_CHANNEL_SCHEMA_VERSION,
             target_latent_lane_start: CANDIDATE_FEATURE_COUNT as u32,
             family_value_lane_start: CANDIDATE_FEATURE_COUNT as u32 + Self::TARGET_LATENT_WIDTH,
-            decoder_input_stride: CANDIDATE_FEATURE_COUNT as u32
-                + Self::TARGET_LATENT_WIDTH
-                + Self::FAMILY_VALUE_WIDTH,
+            decoder_input_stride: CANDIDATE_FEATURE_COUNT as u32 + Self::TARGET_LATENT_WIDTH + Self::FAMILY_VALUE_WIDTH,
             max_candidate_gain: 0.5,
             memory_decoder_synapse_count,
             canonical_digest: [0; 4],
@@ -45,7 +39,6 @@ impl MemoryChannelPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-
     pub(super) fn try_new_v2(count: u32, bound: f32) -> Result<Self, ScaffoldContractError> {
         let mut value = Self::try_new_v1(count)?;
         value.schema_version = 2;
@@ -54,7 +47,6 @@ impl MemoryChannelPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
@@ -79,7 +71,6 @@ impl MemoryChannelPlan {
     pub const fn synapses_per_family(&self) -> u32 {
         self.memory_decoder_synapse_count / Self::FAMILY_COUNT
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_shape()?;
         if self.canonical_digest != self.recompute_digest()? {
@@ -87,28 +78,23 @@ impl MemoryChannelPlan {
         }
         Ok(())
     }
-
     fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
         let lane_width = Self::TARGET_LATENT_WIDTH + Self::FAMILY_VALUE_WIDTH;
         if !matches!(self.schema_version, 1 | 2)
             || self.target_latent_lane_start != CANDIDATE_FEATURE_COUNT as u32
-            || self.family_value_lane_start
-                != self.target_latent_lane_start + Self::TARGET_LATENT_WIDTH
+            || self.family_value_lane_start != self.target_latent_lane_start + Self::TARGET_LATENT_WIDTH
             || self.decoder_input_stride != self.target_latent_lane_start + lane_width
             || !self.max_candidate_gain.is_finite()
             || self.max_candidate_gain < 0.0
             || (self.schema_version == 1 && self.max_candidate_gain.to_bits() != 0.5_f32.to_bits())
             || self.memory_decoder_synapse_count < Self::MINIMUM_SYNAPSE_COUNT
-            || !self
-                .memory_decoder_synapse_count
-                .is_multiple_of(Self::FAMILY_COUNT)
+            || !self.memory_decoder_synapse_count.is_multiple_of(Self::FAMILY_COUNT)
             || self.synapses_per_family() < lane_width
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let mut digest = CanonicalDigestBuilder::new(MEMORY_CHANNEL_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -136,7 +122,6 @@ impl<'de> Deserialize<'de> for MemoryChannelPlan {
             memory_decoder_synapse_count: u32,
             canonical_digest: [u64; 4],
         }
-
         let wire = Wire::deserialize(deserializer)?;
         let expected = match wire.schema_version {
             1 => Self::try_new_v1(wire.memory_decoder_synapse_count),
@@ -151,9 +136,7 @@ impl<'de> Deserialize<'de> for MemoryChannelPlan {
             || wire.max_candidate_gain.to_bits() != expected.max_candidate_gain.to_bits()
             || wire.canonical_digest != expected.canonical_digest
         {
-            return Err(D::Error::custom(
-                "memory-channel ABI does not match its declared version",
-            ));
+            return Err(D::Error::custom("memory-channel ABI does not match its declared version"));
         }
         Ok(expected)
     }

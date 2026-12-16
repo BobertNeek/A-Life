@@ -16,7 +16,6 @@ impl ScopedDialogueAcousticV1 {
     pub const WHO: u32 = 230;
     pub const HOW_MUCH: u32 = 231;
     pub const CLARIFY: u32 = 232;
-
     pub fn apply(context: &LanguageContextSnapshot, channels: &mut SensoryChannels) {
         let strongest = context
             .heard_tokens
@@ -29,12 +28,7 @@ impl ScopedDialogueAcousticV1 {
         };
         let confidence = marker.confidence.raw();
         let mut words: [Option<&HeardToken>; 5] = [None; 5];
-        for heard in context
-            .heard_tokens
-            .iter()
-            .flatten()
-            .filter(|h| h.utterance_id == marker.utterance_id)
-        {
+        for heard in context.heard_tokens.iter().flatten().filter(|h| h.utterance_id == marker.utterance_id) {
             if let Some(index) = usize::from(heard.sequence_position).checked_sub(1) {
                 if let Some(slot) = words.get_mut(index) {
                     *slot = Some(heard);
@@ -45,12 +39,8 @@ impl ScopedDialogueAcousticV1 {
             return;
         };
         let leading_operand = words[1].map_or(0.0, |w| w.token_id as f32 / 255.0);
-        let last_operand = words
-            .iter()
-            .rev()
-            .flatten()
-            .find(|w| w.token_id < Self::NOT)
-            .map_or(0.0, |w| w.token_id as f32 / 255.0);
+        let last_operand =
+            words.iter().rev().flatten().find(|w| w.token_id < Self::NOT).map_or(0.0, |w| w.token_id as f32 / 255.0);
         let scoped = words
             .iter()
             .enumerate()
@@ -75,7 +65,6 @@ impl ScopedDialogueAcousticV1 {
 mod tests {
     use super::*;
     use crate::{Confidence, UtteranceId, UtteranceSourceKind, Vec3f};
-
     fn heard(id: u64, position: u8, code: u32) -> HeardToken {
         HeardToken {
             utterance_id: UtteranceId::new(id).unwrap(),
@@ -98,7 +87,6 @@ mod tests {
         context.heard_tokens[0] = Some(heard(2, 2, 36));
         ScopedDialogueAcousticV1::apply(&context, &mut channels);
         assert_eq!(channels.auditory_acoustic, [0.0; 8]);
-
         for (i, code) in [239, 5, 36, 225, 5, 43].into_iter().enumerate() {
             context.heard_tokens[i + 1] = Some(heard(1, i as u8, code));
         }

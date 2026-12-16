@@ -84,10 +84,7 @@ impl EnvironmentManifest {
         }
         if !ids.contains(self.default_scenario_id.as_str()) {
             return Err(GameAppShellError::EnvironmentManifest {
-                message: format!(
-                    "default environment scenario '{}' is not listed",
-                    self.default_scenario_id
-                ),
+                message: format!("default environment scenario '{}' is not listed", self.default_scenario_id),
             });
         }
         Ok(())
@@ -123,18 +120,11 @@ impl EnvironmentManifest {
             brain_policy: PolicyBackend::HeuristicBaseline,
         };
         validate_app_shell_config(&launch)?;
-        Ok(EnvironmentScenarioSelection {
-            manifest_path: manifest_path.to_path_buf(),
-            entry,
-            launch,
-        })
+        Ok(EnvironmentScenarioSelection { manifest_path: manifest_path.to_path_buf(), entry, launch })
     }
 
     pub fn scenario_ids(&self) -> Vec<String> {
-        self.scenarios
-            .iter()
-            .map(|scenario| scenario.id.clone())
-            .collect()
+        self.scenarios.iter().map(|scenario| scenario.id.clone()).collect()
     }
 }
 
@@ -166,11 +156,8 @@ impl EnvironmentScenarioEntry {
             }
         }
         let root = self.absolute_fixture_root(manifest_path);
-        for required in [
-            root.join(&self.config_file),
-            root.join(&self.asset_manifest_file),
-            root.join(&self.save_file),
-        ] {
+        for required in [root.join(&self.config_file), root.join(&self.asset_manifest_file), root.join(&self.save_file)]
+        {
             if !required.exists() {
                 return Err(GameAppShellError::EnvironmentManifest {
                     message: format!(
@@ -188,10 +175,7 @@ impl EnvironmentScenarioEntry {
         let root = if self.fixture_root.is_absolute() {
             self.fixture_root.clone()
         } else {
-            manifest_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&self.fixture_root)
+            manifest_path.parent().unwrap_or_else(|| Path::new(".")).join(&self.fixture_root)
         };
         normalize_path(root)
     }
@@ -216,16 +200,12 @@ pub fn select_environment_scenario(
 fn validate_scenario_id(id: &str) -> Result<(), GameAppShellError> {
     let valid = !id.is_empty()
         && id.len() <= 48
-        && id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if valid {
         Ok(())
     } else {
         Err(GameAppShellError::EnvironmentManifest {
-            message: format!(
-                "invalid environment scenario id '{id}'; use lowercase letters, digits, and '-'"
-            ),
+            message: format!("invalid environment scenario id '{id}'; use lowercase letters, digits, and '-'"),
         })
     }
 }

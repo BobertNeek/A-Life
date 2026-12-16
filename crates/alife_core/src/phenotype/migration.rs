@@ -3,17 +3,16 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    ActivationFunction, BrainGenome, CandidateActionFamily, LobeKind, LobeLayout, LobeRegion,
-    ScaffoldContractError, CANDIDATE_FEATURE_COUNT,
+    ActivationFunction, BrainGenome, CandidateActionFamily, LobeKind, LobeLayout, LobeRegion, ScaffoldContractError,
+    CANDIDATE_FEATURE_COUNT,
 };
 
 use super::learning::compute_plasticity_plan_digest;
 use super::{
-    AuxiliaryDecoderPlan, BrainCapacityClass, BrainPhenotype, CandidateDecoderFamilyPlan,
-    CandidateDecoderPlan, CompiledBudgets, CompiledProjection, CompiledSynapse,
-    CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate, GlobalPhenotypeBudgetReceipt,
-    MemoryChannelPlan, NeuronDynamics, PhenotypeCompilerInputs, ReplayCapturePlan,
-    RouteBudgetReceipt, SensorEncoderAssignment, SensorEncoderPlan,
+    AuxiliaryDecoderPlan, BrainCapacityClass, BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan,
+    CompiledBudgets, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
+    DecoderSynapseCoordinate, GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, NeuronDynamics, PhenotypeCompilerInputs,
+    ReplayCapturePlan, RouteBudgetReceipt, SensorEncoderAssignment, SensorEncoderPlan,
 };
 
 /// Frozen research layout, outside the production-class registry.
@@ -26,7 +25,6 @@ impl N4096ResearchLayoutV1 {
     pub const CANDIDATE_DECODER_SYNAPSE_COUNT: u32 = 7_168;
     pub const SPEECH_DECODER_SYNAPSE_COUNT: u32 = 1_024;
     pub const MEMORY_DECODER_SYNAPSE_COUNT: u32 = 8_192;
-
     pub fn lobe_layout() -> Result<LobeLayout, ScaffoldContractError> {
         // Growth doubles each frozen N2048 v2 lobe. This preserves every
         // persistent source address and gives each old neuron one dormant peer.
@@ -95,13 +93,10 @@ impl PhenotypeGrowthMigration {
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-
         let target_capacity = BrainCapacityClass::n4096_research();
         let target_layout = N4096ResearchLayoutV1::lobe_layout()?;
-        let mut target_genome = BrainGenome::scaffold(
-            source_inputs.genome().species_seed,
-            BrainCapacityClass::N4096_RESEARCH_ID,
-        );
+        let mut target_genome =
+            BrainGenome::scaffold(source_inputs.genome().species_seed, BrainCapacityClass::N4096_RESEARCH_ID);
         target_genome.parent_genome_ids = vec![source_inputs.genome().id];
         target_genome.lineage_id = source_inputs.genome().lineage_id;
         let mut target_development = source_inputs.development().clone();
@@ -112,21 +107,15 @@ impl PhenotypeGrowthMigration {
             target_development,
             source.sensor_profile(),
         )?;
-
         // Persistent-address entries are ordered canonically by address, not
         // by packed neuron index. Build the receipt as an actual packed-index
         // lookup table so physical lobe order cannot silently rebind neurons.
         let mut source_to_target_neurons = vec![u32::MAX; source.neuron_count() as usize];
         for entry in source.persistent_address_map().neurons() {
             let source_index = entry.packed_index() as usize;
-            let target_index = packed_neuron_for_address(
-                &target_layout,
-                entry.address().lobe,
-                entry.address().ordinal,
-            )?;
-            let mapped = source_to_target_neurons
-                .get_mut(source_index)
-                .ok_or_else(compile_error)?;
+            let target_index =
+                packed_neuron_for_address(&target_layout, entry.address().lobe, entry.address().ordinal)?;
+            let mapped = source_to_target_neurons.get_mut(source_index).ok_or_else(compile_error)?;
             if *mapped != u32::MAX {
                 return Err(compile_error());
             }
@@ -139,41 +128,21 @@ impl PhenotypeGrowthMigration {
         let mut projections = Vec::with_capacity(source.projections().len());
         let mut synapses = Vec::with_capacity(65_536);
         let mut receipts = Vec::with_capacity(source.projections().len());
-
         let recurrent_route_count = crate::N2048FoundationLayoutV1::route_specs().len();
         for projection in source.projections().iter().take(recurrent_route_count) {
             let route = projection.route_index();
             let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
             let (source_start, source_len) = projection.synapse_range();
-            let source_slice =
-                &source.synapses()[source_start as usize..(source_start + source_len) as usize];
-            let source_lobe_len = source
-                .lobe_layout()
-                .region(projection.source_lobe())
-                .ok_or_else(compile_error)?
-                .len;
-            let target_lobe_len = source
-                .lobe_layout()
-                .region(projection.target_lobe())
-                .ok_or_else(compile_error)?
-                .len;
+            let source_slice = &source.synapses()[source_start as usize..(source_start + source_len) as usize];
+            let source_lobe_len = source.lobe_layout().region(projection.source_lobe()).ok_or_else(compile_error)?.len;
+            let target_lobe_len = source.lobe_layout().region(projection.target_lobe()).ok_or_else(compile_error)?.len;
             let mut rows = Vec::with_capacity(source_slice.len() * 2);
             for (local, old) in source_slice.iter().enumerate() {
                 let mapped = remap_synapse(old, source.lobe_layout(), &target_layout, route)?;
                 rows.push((Some(source_start + local as u32), mapped));
                 let mut dormant = CompiledSynapse::new(
-                    offset_packed_neuron(
-                        old.source(),
-                        source.lobe_layout(),
-                        &target_layout,
-                        source_lobe_len,
-                    )?,
-                    offset_packed_neuron(
-                        old.target(),
-                        source.lobe_layout(),
-                        &target_layout,
-                        target_lobe_len,
-                    )?,
+                    offset_packed_neuron(old.source(), source.lobe_layout(), &target_layout, source_lobe_len)?,
+                    offset_packed_neuron(old.target(), source.lobe_layout(), &target_layout, target_lobe_len)?,
                     if projection.projection_type() == crate::ProjectionType::LateralInhibition {
                         -0.000_1
                     } else {
@@ -211,21 +180,11 @@ impl PhenotypeGrowthMigration {
             ));
             receipts.push(route_receipt(route, active_tiles, len, 0, 0));
         }
-
-        let action_projection = source
-            .projections()
-            .get(recurrent_route_count)
-            .ok_or_else(compile_error)?;
+        let action_projection = source.projections().get(recurrent_route_count).ok_or_else(compile_error)?;
         let action_route = action_projection.route_index();
         let action_start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
-        let target_motor = target_layout
-            .region(LobeKind::ActionPlanning)
-            .ok_or_else(compile_error)?;
-        let old_motor_len = source
-            .lobe_layout()
-            .region(LobeKind::ActionPlanning)
-            .ok_or_else(compile_error)?
-            .len;
+        let target_motor = target_layout.region(LobeKind::ActionPlanning).ok_or_else(compile_error)?;
+        let old_motor_len = source.lobe_layout().region(LobeKind::ActionPlanning).ok_or_else(compile_error)?.len;
         let mut families = Vec::with_capacity(8);
         for raw in 0_u8..8 {
             let family = CandidateActionFamily::try_from_raw(raw)?;
@@ -241,9 +200,7 @@ impl PhenotypeGrowthMigration {
                 let CompiledSynapseKind::Decoder(coordinate) = old.kind() else {
                     continue;
                 };
-                if coordinate.head() == DecoderHeadKind::ActionCandidate
-                    && coordinate.family() == family
-                {
+                if coordinate.head() == DecoderHeadKind::ActionCandidate && coordinate.family() == family {
                     rows.push((
                         Some(u32::try_from(old_index).map_err(|_| compile_error())?),
                         remap_synapse(old, source.lobe_layout(), &target_layout, action_route)?,
@@ -276,12 +233,9 @@ impl PhenotypeGrowthMigration {
                 }
             }
             rows.sort_by_key(|(_, row)| match row.kind() {
-                CompiledSynapseKind::Decoder(coordinate) => (
-                    coordinate.input_lane(),
-                    coordinate.motor_index(),
-                    row.source(),
-                    row.target(),
-                ),
+                CompiledSynapseKind::Decoder(coordinate) => {
+                    (coordinate.input_lane(), coordinate.motor_index(), row.source(), row.target())
+                }
                 CompiledSynapseKind::Recurrent => unreachable!(),
             });
             for (old_index, row) in rows {
@@ -325,12 +279,7 @@ impl PhenotypeGrowthMigration {
             ) {
                 let new_index = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
                 source_to_target_synapses[old_index] = new_index;
-                synapses.push(remap_synapse(
-                    old,
-                    source.lobe_layout(),
-                    &target_layout,
-                    action_route,
-                )?);
+                synapses.push(remap_synapse(old, source.lobe_layout(), &target_layout, action_route)?);
             }
         }
         let speech = AuxiliaryDecoderPlan::try_new(
@@ -355,22 +304,13 @@ impl PhenotypeGrowthMigration {
             0,
         ));
         receipts.push(route_receipt(action_route, 0, 0, action_len, 0));
-
         let memory_projection = source
             .projections()
-            .get(
-                recurrent_route_count
-                    .checked_add(1)
-                    .ok_or_else(compile_error)?,
-            )
+            .get(recurrent_route_count.checked_add(1).ok_or_else(compile_error)?)
             .ok_or_else(compile_error)?;
         let memory_route = memory_projection.route_index();
         let memory_start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
-        let source_episodic_len = source
-            .lobe_layout()
-            .region(LobeKind::MemoryInterface)
-            .ok_or_else(compile_error)?
-            .len;
+        let source_episodic_len = source.lobe_layout().region(LobeKind::MemoryInterface).ok_or_else(compile_error)?.len;
         let mut memory_rows = Vec::with_capacity(8_192);
         for (old_index, old) in source.synapses().iter().enumerate() {
             let CompiledSynapseKind::Decoder(coordinate) = old.kind() else {
@@ -384,12 +324,7 @@ impl PhenotypeGrowthMigration {
                 remap_synapse(old, source.lobe_layout(), &target_layout, memory_route)?,
             ));
             let mut dormant = CompiledSynapse::new(
-                offset_packed_neuron(
-                    old.source(),
-                    source.lobe_layout(),
-                    &target_layout,
-                    source_episodic_len,
-                )?,
+                offset_packed_neuron(old.source(), source.lobe_layout(), &target_layout, source_episodic_len)?,
                 remap_packed_neuron(old.target(), source.lobe_layout(), &target_layout)?,
                 0.0,
                 0.0,
@@ -417,13 +352,7 @@ impl PhenotypeGrowthMigration {
             synapses.push(row);
         }
         let memory_len = u32::try_from(synapses.len()).map_err(|_| compile_error())? - memory_start;
-        let memory = AuxiliaryDecoderPlan::try_new(
-            DecoderHeadKind::MemoryContext,
-            128,
-            64,
-            memory_start,
-            memory_len,
-        )?;
+        let memory = AuxiliaryDecoderPlan::try_new(DecoderHeadKind::MemoryContext, 128, 64, memory_start, memory_len)?;
         projections.push(CompiledProjection::new(
             memory_route,
             memory_projection.source_lobe(),
@@ -438,7 +367,6 @@ impl PhenotypeGrowthMigration {
             0,
         ));
         receipts.push(route_receipt(memory_route, 0, 0, 0, memory_len));
-
         if source_to_target_synapses.contains(&u32::MAX) {
             return Err(compile_error());
         }
@@ -453,11 +381,7 @@ impl PhenotypeGrowthMigration {
                     Ok(SensorEncoderAssignment::new(
                         assignment.source_group(),
                         assignment.source_index(),
-                        remap_packed_neuron(
-                            assignment.target_neuron(),
-                            source.lobe_layout(),
-                            &target_layout,
-                        )?,
+                        remap_packed_neuron(assignment.target_neuron(), source.lobe_layout(), &target_layout)?,
                         assignment.scale(),
                         assignment.bias(),
                         min,
@@ -479,11 +403,8 @@ impl PhenotypeGrowthMigration {
             source.replay_capture_plan().event_capacity(),
             source.replay_capture_plan().sample_capacity(),
         )?;
-        let plasticity_digest = compute_plasticity_plan_digest(
-            source.plasticity_receptors(),
-            &replay,
-            source.sleep_consolidation_plan(),
-        )?;
+        let plasticity_digest =
+            compute_plasticity_plan_digest(source.plasticity_receptors(), &replay, source.sleep_consolidation_plan())?;
         let active_tiles = receipts.iter().map(|row| row.active_tiles).sum();
         let budgets = CompiledBudgets {
             capacity_class_id: target_capacity.id(),
@@ -536,15 +457,10 @@ impl PhenotypeGrowthMigration {
             source_to_target_synapses,
             expansion_neurons_dormant: 2_048,
             expansion_synapses_dormant: 32_768,
-            language_codebook_preserved: source.language_codebook()
-                == phenotype.language_codebook(),
+            language_codebook_preserved: source.language_codebook() == phenotype.language_codebook(),
             promoted: false,
         };
-        Ok(Self {
-            compiler_inputs: target_inputs,
-            phenotype,
-            receipt,
-        })
+        Ok(Self { compiler_inputs: target_inputs, phenotype, receipt })
     }
 }
 
@@ -571,14 +487,8 @@ pub(super) fn remap_packed_neuron(
     source_layout: &LobeLayout,
     target_layout: &LobeLayout,
 ) -> Result<u32, ScaffoldContractError> {
-    let source_region = source_layout
-        .lobe_by_neuron_index(packed)
-        .ok_or_else(compile_error)?;
-    packed_neuron_for_address(
-        target_layout,
-        source_region.kind,
-        packed - source_region.start,
-    )
+    let source_region = source_layout.lobe_by_neuron_index(packed).ok_or_else(compile_error)?;
+    packed_neuron_for_address(target_layout, source_region.kind, packed - source_region.start)
 }
 
 fn offset_packed_neuron(
@@ -587,42 +497,20 @@ fn offset_packed_neuron(
     target_layout: &LobeLayout,
     ordinal_offset: u32,
 ) -> Result<u32, ScaffoldContractError> {
-    let source_region = source_layout
-        .lobe_by_neuron_index(packed)
-        .ok_or_else(compile_error)?;
-    packed_neuron_for_address(
-        target_layout,
-        source_region.kind,
-        packed - source_region.start + ordinal_offset,
-    )
+    let source_region = source_layout.lobe_by_neuron_index(packed).ok_or_else(compile_error)?;
+    packed_neuron_for_address(target_layout, source_region.kind, packed - source_region.start + ordinal_offset)
 }
 
-fn packed_neuron_for_address(
-    layout: &LobeLayout,
-    lobe: LobeKind,
-    ordinal: u32,
-) -> Result<u32, ScaffoldContractError> {
-    let region = layout
-        .region(lobe)
-        .filter(|region| ordinal < region.len)
-        .ok_or_else(compile_error)?;
+fn packed_neuron_for_address(layout: &LobeLayout, lobe: LobeKind, ordinal: u32) -> Result<u32, ScaffoldContractError> {
+    let region = layout.region(lobe).filter(|region| ordinal < region.len).ok_or_else(compile_error)?;
     Ok(region.start + ordinal)
 }
 
 fn active_tile_count(rows: &[CompiledSynapse]) -> u32 {
-    rows.iter()
-        .map(|row| (row.source() / 16, row.target() / 16))
-        .collect::<BTreeSet<_>>()
-        .len() as u32
+    rows.iter().map(|row| (row.source() / 16, row.target() / 16)).collect::<BTreeSet<_>>().len() as u32
 }
 
-fn route_receipt(
-    route_index: u16,
-    active_tiles: u32,
-    recurrent: u32,
-    action: u32,
-    memory: u32,
-) -> RouteBudgetReceipt {
+fn route_receipt(route_index: u16, active_tiles: u32, recurrent: u32, action: u32, memory: u32) -> RouteBudgetReceipt {
     let total = recurrent + action + memory;
     RouteBudgetReceipt {
         route_index,
@@ -643,25 +531,13 @@ fn compile_dynamics(
 ) -> Result<Vec<NeuronDynamics>, ScaffoldContractError> {
     let mut rows = Vec::with_capacity(N4096ResearchLayoutV1::NEURON_COUNT as usize);
     for target in 0..N4096ResearchLayoutV1::NEURON_COUNT {
-        let region = target_layout
-            .lobe_by_neuron_index(target)
-            .ok_or_else(compile_error)?;
+        let region = target_layout.lobe_by_neuron_index(target).ok_or_else(compile_error)?;
         let ordinal = target - region.start;
-        let source_region = source
-            .lobe_layout()
-            .region(region.kind)
-            .ok_or_else(compile_error)?;
+        let source_region = source.lobe_layout().region(region.kind).ok_or_else(compile_error)?;
         if ordinal < source_region.len {
             rows.push(source.neuron_dynamics()[(source_region.start + ordinal) as usize]);
         } else {
-            rows.push(NeuronDynamics::new(
-                0.0,
-                1.0,
-                ActivationFunction::Tanh,
-                1.0,
-                0.0,
-                0.0,
-            ));
+            rows.push(NeuronDynamics::new(0.0, 1.0, ActivationFunction::Tanh, 1.0, 0.0, 0.0));
         }
     }
     Ok(rows)

@@ -27,12 +27,11 @@ world perception + unscored legal candidates  (alife_world)
 | Crate | Responsibility |
 | --- | --- |
 | `alife_core` | Engine-neutral ABI, genomes, phenotypes, foundations, brain classes, memory, language, chemistry |
-| `alife_world` | Authoritative world, ecology, perception, candidates, actions, outcomes, speech, persistence |
+| `alife_world` | Authoritative world, ecology, perception, candidates, actions, outcomes, spatial speech and nursery, persistence |
 | `alife_gpu_backend` | GPU buffers, WGSL neural execution, plasticity, sleep consolidation, state capture |
 | `alife_runtime` | Shared GPU session, lifecycle ordering, and durable checkpoint authority |
 | `alife_archive` | Immutable birth/life manifests, SQLite index, content-addressed assets, lineage, checkpoints |
 | `alife_storage` | Optional process-local logical-byte quotas for exclusively owned output trees |
-| `alife_school` | In-world language nursery and grounded speech exposure |
 | `alife_semantic` | Private local SLM prior and bounded speech translation |
 | `alife_training` | Offline foundation training, replay, cooperative CPU shards, CPU/GPU handoff |
 | `alife_tools` | Asset builders, persistence validators, and GPU diagnostics (`benchmark_tiers`) |

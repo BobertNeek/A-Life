@@ -62,9 +62,7 @@ impl GpuClosedLoopBackend {
         self.ensure_ready()?;
         let mut identities = BTreeSet::new();
         for (handle, tick) in requests {
-            if !identities.insert(handle.organism_id().raw())
-                || requests.first().is_some_and(|r| r.1 != *tick)
-            {
+            if !identities.insert(handle.organism_id().raw()) || requests.first().is_some_and(|r| r.1 != *tick) {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }
             self.validate_handle_backend(*handle)?;
@@ -78,26 +76,20 @@ impl GpuClosedLoopBackend {
         for &(handle, tick) in requests {
             let (mut snapshot, ranges) = self.training_snapshot_metadata(handle, tick)?;
             let mutable = copies.len();
-            copies.push(CopyRow {
-                handle,
-                buffer: 6,
-                words: ranges.mutable_state_words.clone(),
-            });
+            copies.push(CopyRow { handle, buffer: 6, words: ranges.mutable_state_words.clone() });
             let structural = if self.training_structural_needed(&mut snapshot) {
                 let start = copies.len();
                 copies.push(CopyRow {
                     handle,
                     buffer: 2,
                     words: ranges.layout.target_offset_words.start
-                        ..ranges.layout.route_index_words.start
-                            + snapshot.brain_slot.record().recurrent_synapse_count,
+                        ..ranges.layout.route_index_words.start + snapshot.brain_slot.record().recurrent_synapse_count,
                 });
                 copies.push(CopyRow {
                     handle,
                     buffer: 3,
                     words: ranges.layout.genetic_weight_words.start
-                        ..ranges.layout.alpha_words.start
-                            + snapshot.brain_slot.record().synapse_count,
+                        ..ranges.layout.alpha_words.start + snapshot.brain_slot.record().synapse_count,
                 });
                 Some(start)
             } else {
@@ -105,17 +97,8 @@ impl GpuClosedLoopBackend {
             };
             rows.push((snapshot, ranges, mutable, structural));
         }
-        let sizes = copies
-            .iter()
-            .map(|c| u64::from(c.words.end - c.words.start) * 4)
-            .collect::<Vec<_>>();
-        let packets = packets(
-            &sizes,
-            self.device
-                .limits()
-                .max_buffer_size
-                .min(TRAINING_CAPTURE_STAGING_BYTES),
-        )?;
+        let sizes = copies.iter().map(|c| u64::from(c.words.end - c.words.start) * 4).collect::<Vec<_>>();
+        let packets = packets(&sizes, self.device.limits().max_buffer_size.min(TRAINING_CAPTURE_STAGING_BYTES))?;
         let mut words = vec![None; copies.len()];
         let before = self.mutable_slot_readback_counters.snapshot();
         for packet in packets {
@@ -127,10 +110,7 @@ impl GpuClosedLoopBackend {
                         .get(&copy.handle.class_id.raw())
                         .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                         .bucket_for_handle(copy.handle)?;
-                    Ok((
-                        bucket.buffers.neural_buffers()[copy.buffer],
-                        copy.words.clone(),
-                    ))
+                    Ok((bucket.buffers.neural_buffers()[copy.buffer], copy.words.clone()))
                 })
                 .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
             let captured = crate::closed_loop_sleep::read_gpu_word_ranges(
@@ -139,6 +119,7 @@ impl GpuClosedLoopBackend {
                 &sources,
                 "training-population-readback",
                 Some(&self.mutable_slot_readback_counters),
+                &self.readback_staging_pool,
             )?;
             for (index, row) in packet.zip(captured) {
                 words[index] = Some(row);
@@ -146,19 +127,13 @@ impl GpuClosedLoopBackend {
         }
         let mut result = Vec::with_capacity(rows.len());
         for (mut snapshot, ranges, mutable, structural) in rows {
-            snapshot.mutable_words = words[mutable]
-                .take()
-                .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+            snapshot.mutable_words = words[mutable].take().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
             if let Some(index) = structural {
                 self.attach_training_structural(
                     &mut snapshot,
                     &ranges,
-                    words[index]
-                        .as_ref()
-                        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?,
-                    words[index + 1]
-                        .as_ref()
-                        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?,
+                    words[index].as_ref().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?,
+                    words[index + 1].as_ref().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?,
                 )?;
             }
             result.push(snapshot);
@@ -184,25 +159,28 @@ impl GpuClosedLoopBackend {
                 .get(&handle.class_id.raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                 .bucket_for_handle(handle)?;
-            let plan = crate::closed_loop_sleep::read_gpu_words(
+            let mut captured = crate::closed_loop_sleep::read_gpu_word_ranges(
                 &self.device,
                 &self.queue,
-                bucket.buffers.neural_buffers()[2],
-                ranges.layout.target_offset_words.start
-                    ..ranges.layout.route_index_words.start
-                        + snapshot.brain_slot.record().recurrent_synapse_count,
-                "training-structural-plan-readback",
+                &[
+                    (
+                        bucket.buffers.neural_buffers()[2],
+                        ranges.layout.target_offset_words.start
+                            ..ranges.layout.route_index_words.start
+                                + snapshot.brain_slot.record().recurrent_synapse_count,
+                    ),
+                    (
+                        bucket.buffers.neural_buffers()[3],
+                        ranges.layout.genetic_weight_words.start
+                            ..ranges.layout.alpha_words.start + snapshot.brain_slot.record().synapse_count,
+                    ),
+                ],
+                "training-structural-readback",
                 None,
+                &self.readback_staging_pool,
             )?;
-            let weights = crate::closed_loop_sleep::read_gpu_words(
-                &self.device,
-                &self.queue,
-                bucket.buffers.neural_buffers()[3],
-                ranges.layout.genetic_weight_words.start
-                    ..ranges.layout.alpha_words.start + snapshot.brain_slot.record().synapse_count,
-                "training-structural-weight-readback",
-                None,
-            )?;
+            let weights = captured.pop().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+            let plan = captured.pop().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
             self.attach_training_structural(&mut snapshot, &ranges, &plan, &weights)?;
         }
         Ok(snapshot)
@@ -220,13 +198,10 @@ impl GpuClosedLoopBackend {
                 .get_mut(&handle.class_id.raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                 .bucket_for_handle_mut(handle)?;
-            let side = bucket
-                .pipelines
-                .slot_active_side(handle.slot, handle.generation)
-                .map_err(map_gpu_contract_error)?;
-            let resident = bucket.slots[handle.slot as usize]
-                .as_mut()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let side =
+                bucket.pipelines.slot_active_side(handle.slot, handle.generation).map_err(map_gpu_contract_error)?;
+            let resident =
+                bucket.slots[handle.slot as usize].as_mut().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             (
                 crate::training_rollout::GpuTrainingStateSnapshot {
                     handle,
@@ -235,11 +210,7 @@ impl GpuClosedLoopBackend {
                     active_activation_side: side,
                     active_weight_generation: resident.active_weight_generation,
                     active_weight_bank: resident.active_weight_bank,
-                    phenotype: shared_training_phenotype(
-                        &mut resident.training_phenotype,
-                        handle,
-                        &resident.phenotype,
-                    ),
+                    phenotype: shared_training_phenotype(&mut resident.training_phenotype, handle, &resident.phenotype),
                     brain_slot: resident.brain_slot.clone(),
                     v11: resident.v11.checkpoint(),
                     mutable_word_base: resident.ranges.mutable_state_words.start,
@@ -252,18 +223,11 @@ impl GpuClosedLoopBackend {
         Ok((snapshot, ranges))
     }
     fn training_structural_needed(&self, snapshot: &mut Snapshot) -> bool {
-        if snapshot.brain_slot.record().synapse_count as usize
-            <= snapshot.phenotype.synapses().len()
-        {
+        if snapshot.brain_slot.record().synapse_count as usize <= snapshot.phenotype.synapses().len() {
             return false;
         }
         let handle = snapshot.handle;
-        let key = (
-            handle.class_id.raw(),
-            handle.slot,
-            handle.generation,
-            handle.organism_id.raw(),
-        );
+        let key = (handle.class_id.raw(), handle.slot, handle.generation, handle.organism_id.raw());
         if let Some(cached) = self.training_structural_cache.get(&key) {
             if cached.slot == snapshot.brain_slot && cached.structural == snapshot.v11.structural {
                 snapshot.structural_synapses = cached.synapses.clone();
@@ -282,27 +246,19 @@ impl GpuClosedLoopBackend {
         let handle = snapshot.handle;
         let inherited = snapshot.phenotype.synapses().len();
         let live = snapshot.brain_slot.record().synapse_count as usize;
-        let key = (
-            handle.class_id.raw(),
-            handle.slot,
-            handle.generation,
-            handle.organism_id.raw(),
-        );
+        let key = (handle.class_id.raw(), handle.slot, handle.generation, handle.organism_id.raw());
         let plan_base = ranges.layout.target_offset_words.start;
         let weight_base = ranges.layout.genetic_weight_words.start;
         let recurrent = snapshot.brain_slot.record().recurrent_synapse_count;
         for target in 0..snapshot.brain_slot.record().neuron_count {
             let offset = |word: u32| -> Result<usize, ScaffoldContractError> {
-                usize::try_from(word - plan_base)
-                    .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)
+                usize::try_from(word - plan_base).map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)
             };
             let begin = *plan
                 .get(offset(ranges.layout.target_offset_words.start + target)?)
                 .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
             let end = *plan
-                .get(offset(
-                    ranges.layout.target_offset_words.start + target + 1,
-                )?)
+                .get(offset(ranges.layout.target_offset_words.start + target + 1)?)
                 .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
             if end > recurrent || begin > end {
                 return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -323,16 +279,14 @@ impl GpuClosedLoopBackend {
                 let genetic = *weights
                     .get((ranges.layout.genetic_weight_words.start + cursor - weight_base) as usize)
                     .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-                snapshot.structural_synapses.push(
-                    crate::training_rollout::GpuTrainingStructuralSynapse {
-                        slot_index: cursor,
-                        source,
-                        target,
-                        route,
-                        genetic_weight: f32::from_bits(genetic),
-                        alpha: f32::from_bits(alpha),
-                    },
-                );
+                snapshot.structural_synapses.push(crate::training_rollout::GpuTrainingStructuralSynapse {
+                    slot_index: cursor,
+                    source,
+                    target,
+                    route,
+                    genetic_weight: f32::from_bits(genetic),
+                    alpha: f32::from_bits(alpha),
+                });
             }
         }
         if snapshot.structural_synapses.len() != live - inherited {

@@ -3,9 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionId, ActionTarget, CanonicalDigestBuilder, Confidence, DurationTicks,
-    ExperienceSequenceId, Intensity, NormalizedScalar, OrganismId, ScaffoldContractError, Tick,
-    Validate, Vec3f,
+    ActionId, ActionTarget, CanonicalDigestBuilder, Confidence, DurationTicks, ExperienceSequenceId, Intensity,
+    NormalizedScalar, OrganismId, ScaffoldContractError, Tick, Validate, Vec3f,
 };
 
 pub const MOTOR_COMMAND_SCHEMA_VERSION: u16 = 1;
@@ -103,11 +102,7 @@ impl ChannelCommand {
         command.validate_contract()?;
         Ok(command)
     }
-
-    pub fn with_payload(
-        mut self,
-        payload: BoundedMotorPayload,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_payload(mut self, payload: BoundedMotorPayload) -> Result<Self, ScaffoldContractError> {
         self.payload = payload;
         self.validate_contract()?;
         Ok(self)
@@ -123,10 +118,7 @@ impl Validate for ChannelCommand {
         self.direction.validate()?;
         Intensity::new(self.intensity.raw())?;
         Confidence::new(self.confidence.raw())?;
-        if self.duration_ticks.raw() == 0
-            || !self.stand_off_distance.is_finite()
-            || self.stand_off_distance < 0.0
-        {
+        if self.duration_ticks.raw() == 0 || !self.stand_off_distance.is_finite() || self.stand_off_distance < 0.0 {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         self.payload.validate_contract()?;
@@ -145,11 +137,7 @@ impl Validate for CoordinationGroup {
         if self.channels.is_empty() || self.channels.len() > MAX_MOTOR_CHANNELS {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
-        let mut keys = self
-            .channels
-            .iter()
-            .map(|channel| channel.canonical_key())
-            .collect::<Vec<_>>();
+        let mut keys = self.channels.iter().map(|channel| channel.canonical_key()).collect::<Vec<_>>();
         keys.sort_unstable();
         if keys.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(ScaffoldContractError::InvalidActionDecision);
@@ -203,7 +191,6 @@ impl MotorCommandBundle {
         bundle.validate_contract()?;
         Ok(bundle)
     }
-
     pub fn with_coordination(
         mut self,
         coordination: BoundedCoordinationSummary,
@@ -212,7 +199,6 @@ impl MotorCommandBundle {
         self.validate_contract()?;
         Ok(self)
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-MOTOR-BUNDLE");
@@ -256,9 +242,7 @@ impl MotorCommandBundle {
 
 impl Validate for MotorCommandBundle {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != MOTOR_COMMAND_SCHEMA_VERSION
-            || self.channels.len() > MAX_MOTOR_CHANNELS
-        {
+        if self.schema_version != MOTOR_COMMAND_SCHEMA_VERSION || self.channels.len() > MAX_MOTOR_CHANNELS {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         self.organism_id.validate()?;
@@ -292,12 +276,7 @@ impl MeasuredChannelObservation {
         measured_intensity: NormalizedScalar,
         displacement: Vec3f,
     ) -> Result<Self, ScaffoldContractError> {
-        let observation = Self {
-            channel,
-            executed,
-            measured_intensity,
-            displacement,
-        };
+        let observation = Self { channel, executed, measured_intensity, displacement };
         observation.validate_contract()?;
         Ok(observation)
     }
@@ -311,10 +290,7 @@ impl Validate for MeasuredChannelObservation {
     }
 }
 
-fn write_target(
-    builder: &mut CanonicalDigestBuilder,
-    target: TargetBinding,
-) -> Result<(), ScaffoldContractError> {
+fn write_target(builder: &mut CanonicalDigestBuilder, target: TargetBinding) -> Result<(), ScaffoldContractError> {
     match target.entity {
         Some(entity) => {
             builder.write_some();
@@ -332,10 +308,7 @@ fn write_target(
     Ok(())
 }
 
-fn write_vec3(
-    builder: &mut CanonicalDigestBuilder,
-    value: Vec3f,
-) -> Result<(), ScaffoldContractError> {
+fn write_vec3(builder: &mut CanonicalDigestBuilder, value: Vec3f) -> Result<(), ScaffoldContractError> {
     builder.write_f32(value.x)?;
     builder.write_f32(value.y)?;
     builder.write_f32(value.z)

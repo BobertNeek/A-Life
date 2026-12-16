@@ -2,13 +2,14 @@ use super::*;
 mod teaching_feedback;
 mod thermal_shelter;
 use crate::foundation_training::food_outcome::{
-    ownership, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
+    ownership, FoodAcquisitionKind, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
 };
 use crate::foundation_training_cycle::{continuous_world, retained_navigation_tasks as navigation};
 use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
-use alife_core::{LanguageTokenId, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
-use alife_world::{WorldEditorSpawnSpec, WorldObjectKind};
+use alife_core::{LanguageTokenId, MotorChannel, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
+use alife_world::{HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
 pub use navigation::TaskSpec as NavigationTaskSpec;
+use serde_json::{json, Value};
 use teaching_feedback::{FeedbackRule, TeachingFeedback};
 use thermal_shelter::{ThermalShelter, ThermalShelterSpec};
 
@@ -99,54 +100,36 @@ pub struct PressureGateRoomSpec {
 }
 
 impl PressureGateRoomSpec {
-    fn configure(
-        &self,
-        world: &mut alife_world::HeadlessWorld,
-        props: &[(String, WorldEntityId)],
-    ) -> Result<serde_json::Value> {
-        let id = |label: &str| {
+    fn configure(&self, world: &mut HeadlessWorld, props: &[(String, WorldEntityId)]) -> Result<Value> {
+        let find = |lbl: &str| {
             props
                 .iter()
-                .find(|(name, _)| name == label)
+                .find(|(n, _)| n == lbl)
                 .map(|(_, id)| *id)
                 .ok_or_else(|| Error::request("pressure mechanism needs observed plate and gate"))
         };
-        let plate = id(&self.plate)?;
-        let gate = id(&self.gate)?;
+        let (plate, gate) = (find(&self.plate)?, find(&self.gate)?);
         let [before, after] = self.corridor;
-        if world.grounded_unladen_endpoint(before, after).is_some() {
-            return Err(Error::request(
-                "closed pressure gate does not obstruct the witnessed corridor",
-            ));
-        }
+        ensure(
+            world.grounded_unladen_endpoint(before, after).is_none(),
+            "closed pressure gate does not obstruct the witnessed corridor",
+        )?;
         let mut preview = world.clone();
-        preview
-            .editor_link_pressure_gate(plate, gate, self.open_position, self.minimum_load_radius)
-            .map_err(Error::request)?;
+        req(preview.editor_link_pressure_gate(plate, gate, self.open_position, self.minimum_load_radius))?;
         let link = preview
             .pressure_gates()
-            .find(|link| link.plate == plate)
+            .find(|l| l.plate == plate)
             .copied()
             .ok_or_else(|| Error::request("missing native pressure gate link"))?;
-        preview
-            .editor_move_object(gate, link.open_position)
-            .map_err(Error::request)?;
-        if preview.grounded_unladen_endpoint(before, after).is_none() {
-            return Err(Error::request(
-                "open pressure gate does not clear the witnessed corridor",
-            ));
-        }
+        req(preview.editor_move_object(gate, link.open_position))?;
+        ensure(
+            preview.grounded_unladen_endpoint(before, after).is_some(),
+            "open pressure gate does not clear the witnessed corridor",
+        )?;
         if self.connected {
-            world
-                .editor_link_pressure_gate(
-                    plate,
-                    gate,
-                    self.open_position,
-                    self.minimum_load_radius,
-                )
-                .map_err(Error::request)?;
+            req(world.editor_link_pressure_gate(plate, gate, self.open_position, self.minimum_load_radius))?;
         }
-        Ok(serde_json::json!({"link":link,"connected":self.connected,"corridor":self.corridor}))
+        Ok(json!({"link":link,"connected":self.connected,"corridor":self.corridor}))
     }
 }
 
@@ -169,21 +152,31 @@ pub struct AfterMoveRoute {
     pub alternate: Vec<Vec3f>,
 }
 
+fn trace_route(
+    world: &HeadlessWorld,
+    mut at: Vec3f,
+    pts: &[Vec3f],
+    cargo: Option<f32>,
+    err: &'static str,
+) -> Result<Vec<Vec3f>> {
+    let mut path = vec![at];
+    for &pt in pts {
+        at = cargo
+            .map_or_else(|| world.grounded_unladen_endpoint(at, pt), |r| world.grounded_carry_endpoint(at, pt, r))
+            .ok_or_else(|| Error::request(err))?;
+        path.push(at);
+    }
+    Ok(path)
+}
+
 impl TerrainRoomSpec {
-    fn attach(&self, world: &mut alife_world::HeadlessWorld) -> Result<()> {
-        if self.surface.heights.len() > 262_144
-            || self.surface.obstacles.len() > 128
-            || !(1..=32).contains(&self.route_witness.len())
-        {
-            return Err(Error::request(
-                "terrain room exceeds the grid, obstacle or route limit",
-            ));
-        }
-        let terrain = alife_world::WorldTerrain::new(self.surface.clone(), Default::default())
-            .map_err(Error::request)?;
-        world
-            .attach_terrain_in_place(terrain)
-            .map_err(Error::request)
+    fn attach(&self, world: &mut HeadlessWorld) -> Result<()> {
+        let ok = self.surface.heights.len() <= 262_144
+            && self.surface.obstacles.len() <= 128
+            && (1..=32).contains(&self.route_witness.len());
+        ensure(ok, "terrain room exceeds the grid, obstacle or route limit")?;
+        let terrain = req(alife_world::WorldTerrain::new(self.surface.clone(), Default::default()))?;
+        req(world.attach_terrain_in_place(terrain))
     }
 
     fn inspect(
@@ -191,120 +184,67 @@ impl TerrainRoomSpec {
         room: &WorkbenchRoom,
         props: &[(String, WorldEntityId)],
         events: &[(usize, RoomEvent, WorldEntityId)],
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Value> {
         let world = &room.world;
-        let actor = world
-            .organism_registry()
-            .get(room.actor)
-            .ok_or_else(|| Error::request("missing terrain actor"))?;
-        let mut at = world
-            .entity(actor.world_entity_id())
-            .ok_or_else(|| Error::request("missing terrain body"))?
-            .position;
-        if world
-            .object_snapshots()
-            .iter()
-            .any(|o| o.carried_by == Some(room.actor))
-        {
-            return Err(Error::request(
-                "unladen terrain witness requires an unladen actor",
-            ));
-        }
-        let mut grounded = vec![at];
-        let cargo_radius = self
+        let actor = world.organism_registry().get(room.actor).ok_or_else(|| Error::request("missing terrain actor"))?;
+        let start =
+            world.entity(actor.world_entity_id()).ok_or_else(|| Error::request("missing terrain body"))?.position;
+        ensure(
+            !world.object_snapshots().iter().any(|o| o.carried_by == Some(room.actor)),
+            "unladen terrain witness requires an unladen actor",
+        )?;
+        let cargo = self
             .carry_prop
             .as_ref()
-            .map(|label| {
+            .map(|lbl| {
                 props
                     .iter()
-                    .find(|(name, _)| name == label)
+                    .find(|(n, _)| n == lbl)
                     .and_then(|(_, id)| world.entity(*id))
-                    .filter(|o| {
-                        matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
-                    })
+                    .filter(|o| matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy))
                     .map(|o| o.radius)
                     .ok_or_else(|| Error::request("missing carry route cargo"))
             })
             .transpose()?;
-        for &point in &self.route_witness {
-            at = match cargo_radius {
-                Some(radius) => world.grounded_carry_endpoint(at, point, radius),
-                None => world.grounded_unladen_endpoint(at, point),
-            }
-            .ok_or_else(|| Error::request("terrain witness crosses impassable geometry"))?;
-            grounded.push(at);
-        }
-        let mut opening = serde_json::json!({
-            "kind":"retained_terrain_room_v1", "binding":world.terrain_binding(),
-            "route_witness":grounded,
-            "opening_body_observation":super::flat_fixture::observe(world, room.actor, false, props).map_err(Error::request)?
-        });
-        if let Some(radius) = cargo_radius {
-            opening["carried_prop_radius"] = serde_json::json!(radius);
+        let grounded =
+            trace_route(world, start, &self.route_witness, cargo, "terrain witness crosses impassable geometry")?;
+        let obs = req(super::flat_fixture::observe(world, room.actor, false, props))?;
+        let mut opening = json!({"kind":"retained_terrain_room_v1","binding":world.terrain_binding(),"route_witness":grounded,"opening_body_observation":obs});
+        if let Some(radius) = cargo {
+            opening["carried_prop_radius"] = json!(radius);
         }
         if let Some(change) = &self.after_move_route {
             let [(ordinal, event, entity)] = events else {
-                return Err(Error::request(
-                    "route change needs one observed native event",
-                ));
+                return Err(Error::request("route change needs one observed native event"));
             };
             let EventTrigger::NearWaypoint { position, .. } = event.when else {
-                return Err(Error::request(
-                    "route change must follow reaching the waypoint",
-                ));
+                return Err(Error::request("route change must follow reaching the waypoint"));
             };
-            if self.route_witness.first() != Some(&position)
-                || self.route_witness.len() < 2
-                || cargo_radius.is_some()
-                || !(2..=16).contains(&change.alternate.len())
-                || change.alternate.last() != self.route_witness.last()
-                || world
-                    .entity(*entity)
-                    .is_none_or(|gate| gate.kind != WorldObjectKind::Obstacle)
-            {
-                return Err(Error::request(
-                    "route evidence needs matched physical start, gate and exit",
-                ));
-            }
-            // Use the same ordinary editor move on an isolated world copy. The
-            // actual room still receives the event only after its actor arrives.
+            let ok = self.route_witness.first() == Some(&position)
+                && self.route_witness.len() >= 2
+                && cargo.is_none()
+                && (2..=16).contains(&change.alternate.len())
+                && change.alternate.last() == self.route_witness.last()
+                && world.entity(*entity).is_some_and(|g| g.kind == WorldObjectKind::Obstacle);
+            ensure(ok, "route evidence needs matched physical start, gate and exit")?;
             let mut moved = world.clone();
-            moved
-                .editor_move_object(*entity, event.move_prop.position)
-                .map_err(Error::request)?;
-            let waypoint = grounded[1];
-            let original = self.route_witness[1..]
-                .iter()
-                .try_fold(waypoint, |start, &end| {
-                    moved.grounded_unladen_endpoint(start, end)
-                });
-            if original.is_none() != change.closes_original {
-                return Err(Error::request(
-                    "native gate move does not produce the declared closure",
-                ));
-            }
-            let mut alternative = vec![waypoint];
-            for &end in &change.alternate {
-                let next = moved
-                    .grounded_unladen_endpoint(*alternative.last().unwrap(), end)
-                    .ok_or_else(|| {
-                        Error::request("alternate route is impassable after the native gate move")
-                    })?;
-                alternative.push(next);
-            }
-            opening["after_move_route"] = serde_json::json!({
-                "event": ordinal, "gate":entity,
-                "original_blocked":original.is_none(),
-                "alternate":alternative,
-            });
+            req(moved.editor_move_object(*entity, event.move_prop.position))?;
+            let wp = grounded[1];
+            let orig = self.route_witness[1..].iter().try_fold(wp, |s, &e| moved.grounded_unladen_endpoint(s, e));
+            ensure(orig.is_none() == change.closes_original, "native gate move does not produce the declared closure")?;
+            let alt = trace_route(
+                &moved,
+                wp,
+                &change.alternate,
+                None,
+                "alternate route is impassable after the native gate move",
+            )?;
+            opening["after_move_route"] =
+                json!({"event":ordinal,"gate":entity,"original_blocked":orig.is_none(),"alternate":alt});
         }
         for (name, id) in props {
-            if let Some(o) = world
-                .entity(*id)
-                .filter(|o| o.kind == WorldObjectKind::Hazard)
-            {
-                opening["hazard_properties"][name] =
-                    serde_json::json!([o.hazard_pain, o.grounded_physical.surface_temperature]);
+            if let Some(o) = world.entity(*id).filter(|o| o.kind == WorldObjectKind::Hazard) {
+                opening["hazard_properties"][name] = json!([o.hazard_pain, o.grounded_physical.surface_temperature]);
             }
         }
         Ok(opening)
@@ -325,16 +265,17 @@ pub enum WorldObjectKindDto {
 }
 
 impl From<WorldObjectKindDto> for WorldObjectKind {
-    fn from(kind: WorldObjectKindDto) -> Self {
-        match kind {
-            WorldObjectKindDto::Agent => Self::Agent,
-            WorldObjectKindDto::Food => Self::Food,
-            WorldObjectKindDto::Hazard => Self::Hazard,
-            WorldObjectKindDto::Obstacle => Self::Obstacle,
-            WorldObjectKindDto::Token => Self::Token,
-            WorldObjectKindDto::Ball => Self::Ball,
-            WorldObjectKindDto::ActivityToy => Self::ActivityToy,
-            WorldObjectKindDto::PressurePlate => Self::PressurePlate,
+    fn from(k: WorldObjectKindDto) -> Self {
+        use WorldObjectKindDto as D;
+        match k {
+            D::Agent => Self::Agent,
+            D::Food => Self::Food,
+            D::Hazard => Self::Hazard,
+            D::Obstacle => Self::Obstacle,
+            D::Token => Self::Token,
+            D::Ball => Self::Ball,
+            D::ActivityToy => Self::ActivityToy,
+            D::PressurePlate => Self::PressurePlate,
         }
     }
 }
@@ -369,7 +310,7 @@ pub struct ScenarioSpawnPropSpec {
 impl ScenarioSpawnPropSpec {
     pub(crate) fn apply_surface_properties(
         &self,
-        world: &mut alife_world::HeadlessWorld,
+        world: &mut HeadlessWorld,
         id: WorldEntityId,
     ) -> std::result::Result<(), String> {
         if self.surface_temperature.is_none()
@@ -379,34 +320,26 @@ impl ScenarioSpawnPropSpec {
         {
             return Ok(());
         }
-        let mut physical = world
-            .entity(id)
-            .ok_or("missing fixture object")?
-            .grounded_physical;
-        if let Some(temperature) = self.surface_temperature {
-            if !(-0.9..=0.9).contains(&temperature) {
+        let mut p = world.entity(id).ok_or("missing fixture object")?.grounded_physical;
+        if let Some(t) = self.surface_temperature {
+            if !(-0.9..=0.9).contains(&t) {
                 return Err("surface temperature outside fixture bounds".into());
             }
-            physical.surface_temperature = temperature;
+            p.surface_temperature = t;
         }
-        if let Some(material) = self.surface_material {
-            physical.material = material;
+        if let Some(m) = self.surface_material {
+            p.material = m;
         }
-        if let Some(color) = self.surface_color {
-            physical.color = color;
+        if let Some(c) = self.surface_color {
+            p.color = c;
         }
-        if let Some(chemical) = self.surface_chemical {
-            if !chemical
-                .into_iter()
-                .all(|value| value.is_finite() && (-1.0..=1.0).contains(&value))
-            {
+        if let Some(ch) = self.surface_chemical {
+            if !ch.into_iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(&v)) {
                 return Err("surface chemical outside [-1.0, 1.0] bounds".into());
             }
-            physical.chemical = chemical;
+            p.chemical = ch;
         }
-        world
-            .set_grounded_physical_properties(id, physical)
-            .map_err(|e| e.to_string())
+        world.set_grounded_physical_properties(id, p).map_err(|e| e.to_string())
     }
 }
 
@@ -511,10 +444,22 @@ struct RoomTargetResolver {
 }
 
 impl RoomTargetResolver {
+    fn from_world(world: &HeadlessWorld) -> Self {
+        let mut r = Self::default();
+        for o in world.object_snapshots() {
+            if o.kind != WorldObjectKind::Agent {
+                r.insert_entity(o.label, o.id);
+            }
+        }
+        r
+    }
     fn insert(&mut self, label: String, id: WorldEntityId) {
         self.labels.entry(label).or_default().insert(id.raw());
     }
-
+    fn insert_entity(&mut self, label: String, id: WorldEntityId) {
+        self.insert(label, id);
+        self.insert(format!("entity_{}", id.raw()), id);
+    }
     fn resolve(&self, label: &str) -> Result<WorldEntityId> {
         match self.labels.get(label) {
             None => Err(Error::request(format!("unknown target label {label:?}"))),
@@ -522,19 +467,14 @@ impl RoomTargetResolver {
             _ => Err(Error::request(format!("ambiguous target label {label:?}"))),
         }
     }
-
     fn remove(&mut self, id: WorldEntityId) {
         self.labels.retain(|_, ids| {
             ids.remove(&id.raw());
             !ids.is_empty()
         });
     }
-
     fn optional(&self, label: &Option<String>) -> Result<Option<WorldEntityId>> {
-        label
-            .as_deref()
-            .map(|label| self.resolve(label))
-            .transpose()
+        label.as_deref().map(|l| self.resolve(l)).transpose()
     }
 }
 
@@ -545,483 +485,345 @@ struct Utterance {
     tokens: Vec<LanguageTokenId>,
 }
 
-pub(super) struct RoomCut {
-    teaching_feedback: Option<TeachingFeedback>,
-    thermal_shelter: Option<ThermalShelter>,
-    pub spec: RoomScenarioSpec,
-    pub opening: Option<serde_json::Value>,
+#[derive(Default)]
+struct RoomConfig {
     flat: Option<super::flat_fixture::Opened>,
     observed_props: Vec<(String, WorldEntityId)>,
-    pub room: WorkbenchRoom,
-    pub(super) gpu: Arc<GpuTypedCutSnapshot>,
+    record_visibility: bool,
+    record_pressure_gates: bool,
     resolver: RoomTargetResolver,
-    navigation: Option<navigation::TaskState>,
+    assertions: Vec<ScenarioAssertion>,
     scheduled: Vec<Utterance>,
-    events: Vec<(usize, RoomEvent, WorldEntityId)>,
-    chemical_clamp: Option<alife_core::ChemicalOverrides>,
     chemical_events: Vec<ScheduledChemicalEvent>,
+    thermal_shelter: Option<ThermalShelter>,
     record_homeostasis: bool,
     teacher_free: bool,
     silence: bool,
     lexicon: BTreeMap<String, LanguageTokenId>,
 }
 
+pub(super) struct RoomCut {
+    pub spec: RoomScenarioSpec,
+    pub opening: Option<Value>,
+    pub room: WorkbenchRoom,
+    pub(super) gpu: Arc<GpuTypedCutSnapshot>,
+    cfg: Arc<RoomConfig>,
+    navigation: Option<navigation::TaskState>,
+    events: Vec<(usize, RoomEvent, WorldEntityId)>,
+    chemical_clamp: Option<alife_core::ChemicalOverrides>,
+    teaching_feedback: Option<TeachingFeedback>,
+}
+
+struct RoomBuilder {
+    room: WorkbenchRoom,
+    cfg: RoomConfig,
+    opening: Option<Value>,
+    navigation: Option<navigation::TaskState>,
+    events: Vec<(usize, RoomEvent, WorldEntityId)>,
+    chemical_clamp: Option<alife_core::ChemicalOverrides>,
+    teaching_feedback: Option<TeachingFeedback>,
+}
+
+impl RoomBuilder {
+    fn apply_chemicals(&mut self, chem: &alife_core::ChemicalOverrides) -> Result<()> {
+        req(self.room.world.apply_organism_chemical_overrides(self.room.actor, chem))?;
+        self.cfg.record_homeostasis = true;
+        Ok(())
+    }
+
+    fn setup_custom(&mut self, setup: &ScenarioSetup) -> Result<()> {
+        let ScenarioSetup::CustomWorld {
+            terrain,
+            remove_labels,
+            observe_labels,
+            record_visibility,
+            social_peer_position,
+            pressure_gate,
+            move_props,
+            events,
+            spawn_props,
+            utterances,
+            require_teacher_free,
+            require_true_silence,
+            initial_chemicals,
+            chemical_clamp,
+            chemical_events,
+            teaching_feedback,
+            thermal_shelter,
+        } = setup
+        else {
+            return Ok(());
+        };
+        if let Some(t) = terrain {
+            t.attach(&mut self.room.world)?;
+        }
+        self.cfg.teacher_free = *require_teacher_free;
+        self.cfg.silence = *require_true_silence;
+        self.cfg.record_visibility = *record_visibility;
+        self.cfg.record_pressure_gates = pressure_gate.is_some();
+        ensure(
+            !self.cfg.silence || (self.cfg.teacher_free && utterances.is_empty()),
+            "true silence requires teacher-free and no scripted speech",
+        )?;
+        for label in remove_labels {
+            let id = self.cfg.resolver.resolve(label)?;
+            req(self.room.world.editor_remove_object(id))?;
+            self.cfg.resolver.remove(id);
+        }
+        for prop in move_props {
+            let id = self.cfg.resolver.resolve(&prop.label)?;
+            req(self.room.world.editor_move_object(id, prop.position))?;
+        }
+        for p in spawn_props {
+            let kind = WorldObjectKind::from(p.kind);
+            let bad = kind == WorldObjectKind::Agent
+                || p.label.is_empty()
+                || p.label.starts_with("entity_")
+                || self.cfg.resolver.labels.contains_key(&p.label);
+            ensure(!bad, "spawned prop has an invalid kind or conflicting label")?;
+            let id = req(self.room.world.editor_spawn_object(WorldEditorSpawnSpec {
+                label: p.label.clone(),
+                kind,
+                organism_id: None,
+                position: p.position,
+                nutrition: p.nutrition,
+                hazard_pain: p.hazard_pain,
+                radius: p.radius,
+                token_id: p.token_id,
+            }))?;
+            req(p.apply_surface_properties(&mut self.room.world, id))?;
+            self.cfg.resolver.insert_entity(p.label.clone(), id);
+        }
+        ensure(
+            observe_labels.len() <= if pressure_gate.is_some() { 6 } else { 4 },
+            "observe_labels accepts at most four objects",
+        )?;
+        for label in observe_labels {
+            let id = self.cfg.resolver.resolve(label)?;
+            ensure(!self.cfg.observed_props.iter().any(|(_, o)| *o == id), "repeated observed object")?;
+            self.cfg.observed_props.push((label.clone(), id));
+        }
+        ensure(events.len() <= 16, "room supports at most sixteen world events")?;
+        for (ord, ev) in events.iter().enumerate() {
+            req(ev.move_prop.position.validate())?;
+            if let EventTrigger::NearWaypoint { position, radius } = ev.when {
+                req(position.validate())?;
+                ensure(radius.is_finite() && radius > 0.0, "waypoint needs a positive finite radius")?;
+            }
+            let id = self.cfg.resolver.resolve(&ev.move_prop.label)?;
+            ensure(
+                spawn_props.iter().any(|p| p.label == ev.move_prop.label),
+                "world events may move only fixture props",
+            )?;
+            ensure(self.cfg.observed_props.iter().any(|(_, o)| *o == id), "event target must be an observed prop")?;
+            self.events.push((ord, ev.clone(), id));
+        }
+        let peer = if let Some(pos) = social_peer_position {
+            let next = self
+                .room
+                .world
+                .organism_entity_ids()
+                .iter()
+                .map(|(id, _)| id.raw())
+                .max()
+                .unwrap_or(self.room.actor.raw())
+                .checked_add(1)
+                .ok_or_else(|| Error::request("peer ID exhausted"))?;
+            let id = alife_core::OrganismId(next);
+            let ent = req(self.room.world.spawn_social_agent("qualia-social-peer", id, *pos, 0.0))?;
+            self.cfg.observed_props.push(("social_peer".to_owned(), ent));
+            self.opening = Some(json!({"social_peer":id,"social_entity":ent,"position":pos}));
+            Some(id)
+        } else {
+            None
+        };
+        for u in utterances {
+            ensure((1..=6).contains(&u.words.len()), "scripted speech needs one to six tokens")?;
+            req(u.source_position.validate())?;
+            let tokens = u
+                .words
+                .iter()
+                .map(|w| self.cfg.lexicon.get(w).copied().ok_or_else(|| Error::request(format!("unknown word {w:?}"))))
+                .collect::<Result<_>>()?;
+            let addressee = if u.address_peer {
+                ensure(!u.addressee_organism, "cue has two addressees")?;
+                Some(peer.ok_or_else(|| Error::request("peer cue requires a native peer"))?)
+            } else {
+                u.addressee_organism.then_some(self.room.actor)
+            };
+            self.cfg.scheduled.push(Utterance { spec: u.clone(), addressee, tokens });
+        }
+        for chem in [initial_chemicals.as_ref(), chemical_clamp.as_ref()].into_iter().flatten() {
+            self.apply_chemicals(chem)?;
+        }
+        self.chemical_clamp = *chemical_clamp;
+        if let Some(rule) = teaching_feedback {
+            let clamped = chemical_clamp.as_ref().and_then(|c| c.pain).is_some()
+                || chemical_events.iter().any(|e| e.update_clamp && e.set_chemicals.pain.is_some());
+            ensure(!clamped, "teaching feedback requires unconstrained pain")?;
+            self.teaching_feedback = Some(TeachingFeedback::new(rule, &self.cfg.resolver, &self.cfg.scheduled)?);
+        }
+        if let Some(s) = thermal_shelter {
+            self.cfg.thermal_shelter = Some(ThermalShelter::resolve(s, &self.cfg.resolver)?);
+            self.cfg.record_homeostasis = true;
+        }
+        if !chemical_events.is_empty() {
+            ensure(chemical_events.len() <= 16, "room supports at most sixteen chemical events")?;
+            for ev in chemical_events {
+                req(alife_core::Validate::validate_contract(&ev.set_chemicals))?;
+            }
+            self.cfg.chemical_events = chemical_events.clone();
+            self.cfg.record_homeostasis = true;
+        }
+        if let Some(t) = terrain {
+            self.opening = Some(t.inspect(&self.room, &self.cfg.observed_props, &self.events)?);
+        }
+        if let Some(gate) = pressure_gate {
+            let val =
+                self.opening.as_mut().ok_or_else(|| Error::request("pressure gate requires a terrain witness"))?;
+            val["pressure_gate"] = gate.configure(&mut self.room.world, &self.cfg.observed_props)?;
+        }
+        Ok(())
+    }
+}
+
+fn build_lexicon(phenotype: &BrainPhenotype) -> BTreeMap<String, LanguageTokenId> {
+    let cb = phenotype.language_codebook();
+    let mut lex: BTreeMap<_, _> = (1..cb.code_count())
+        .map(|raw| {
+            let tok = LanguageTokenId::new(raw).expect("bounded codebook token");
+            (cb.pronounceable_symbol(tok), tok)
+        })
+        .collect();
+    for &(w, raw) in alife_core::BASIC_VOCABULARY_V1 {
+        lex.insert(w.to_string(), LanguageTokenId::new(raw).expect("bounded codebook token"));
+    }
+    lex
+}
+
 impl RoomCut {
     pub fn new(
         spec: RoomScenarioSpec,
-        mut room: WorkbenchRoom,
+        room: WorkbenchRoom,
         gpu: Arc<GpuTypedCutSnapshot>,
         phenotype: &BrainPhenotype,
         pre_step_ticks: usize,
     ) -> Result<Self> {
-        let result = (|| {
-            let codebook = phenotype.language_codebook();
-            let mut lexicon: BTreeMap<_, _> = (1..codebook.code_count())
-                .map(|raw| {
-                    let token = LanguageTokenId::new(raw).expect("bounded codebook token");
-                    (codebook.pronounceable_symbol(token), token)
-                })
-                .collect();
-            for &(word, raw) in alife_core::BASIC_VOCABULARY_V1 {
-                lexicon.insert(
-                    word.to_string(),
-                    LanguageTokenId::new(raw).expect("bounded codebook token"),
-                );
-            }
-            let mut resolver = RoomTargetResolver::default();
-            for object in room.world.object_snapshots() {
-                if object.kind != WorldObjectKind::Agent {
-                    resolver.insert(object.label, object.id);
-                    resolver.insert(format!("entity_{}", object.id.raw()), object.id);
-                }
-            }
-            let flat = if let ScenarioSetup::FlatPhysical { fixture } = &spec.setup {
-                Some(
-                    super::flat_fixture::configure(&mut room.world, room.actor, fixture)
-                        .map_err(Error::request)?,
-                )
-            } else {
-                None
+        let room_id = spec.room_id.clone();
+        let build = || -> Result<Self> {
+            let mut b = RoomBuilder {
+                cfg: RoomConfig {
+                    resolver: RoomTargetResolver::from_world(&room.world),
+                    lexicon: build_lexicon(phenotype),
+                    assertions: spec.assertions.clone(),
+                    ..Default::default()
+                },
+                room,
+                opening: None,
+                navigation: None,
+                events: Vec::new(),
+                chemical_clamp: None,
+                teaching_feedback: None,
             };
-            let mut opening = if let ScenarioSetup::PublishedOpening { case, .. } = &spec.setup {
-                Some(
-                    super::published_rooms::configure(&mut room.world, room.actor, case)
-                        .map_err(Error::request)?,
-                )
-            } else {
-                flat.as_ref().map(|f| f.setup.clone())
-            };
-            if opening.is_some() {
-                resolver = RoomTargetResolver::default();
-                for object in room.world.object_snapshots() {
-                    if object.kind != WorldObjectKind::Agent {
-                        resolver.insert(object.label, object.id);
-                        resolver.insert(format!("entity_{}", object.id.raw()), object.id);
-                    }
-                }
-            }
-            let mut observed_props = Vec::new();
-            let mut navigation = None;
-            let mut scheduled = Vec::new();
-            let mut pending_events = Vec::new();
-            let mut room_chemical_clamp: Option<alife_core::ChemicalOverrides> = None;
-            let mut room_chemical_events: Vec<ScheduledChemicalEvent> = Vec::new();
-            let mut record_homeostasis = false;
-            let mut feedback = None;
-            let mut shelter = None;
-            let (mut teacher_free, mut silence) = (false, false);
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
-                ScenarioSetup::FlatPhysical { .. } => {
-                    teacher_free = true;
-                    silence = true;
+                ScenarioSetup::FlatPhysical { fixture } => {
+                    let f = req(super::flat_fixture::configure(&mut b.room.world, b.room.actor, fixture))?;
+                    b.opening = Some(f.setup.clone());
+                    b.cfg.flat = Some(f);
+                    b.cfg.resolver = RoomTargetResolver::from_world(&b.room.world);
+                    (b.cfg.teacher_free, b.cfg.silence) = (true, true);
                 }
-                ScenarioSetup::PublishedOpening {
-                    initial_chemicals, ..
-                } => {
-                    teacher_free = true;
-                    if let (Some(initial), Some(scene)) = (initial_chemicals, &opening) {
-                        room.world
-                            .apply_organism_chemical_overrides(room.actor, initial)
-                            .map_err(Error::request)?;
-                        record_homeostasis = true;
+                ScenarioSetup::PublishedOpening { case, initial_chemicals } => {
+                    let scene = req(super::published_rooms::configure(&mut b.room.world, b.room.actor, case))?;
+                    b.cfg.resolver = RoomTargetResolver::from_world(&b.room.world);
+                    b.cfg.teacher_free = true;
+                    if let Some(chem) = initial_chemicals {
+                        b.apply_chemicals(chem)?;
                         for role in ["food", "toy", "obstacle", "hazard"] {
                             if let Some(id) = scene[role]["id"].as_u64() {
-                                observed_props.push((role.to_owned(), WorldEntityId(id)));
+                                b.cfg.observed_props.push((role.to_owned(), WorldEntityId(id)));
                             }
                         }
                     }
+                    b.opening = Some(scene);
                 }
                 ScenarioSetup::CueFreeFood => {
-                    let food =
-                        continuous_world::workbench_cue_free_food(&mut room.world, room.actor)
-                            .map_err(Error::request)?;
-                    resolver.insert("cue_free_food".into(), food);
+                    let food = req(continuous_world::workbench_cue_free_food(&mut b.room.world, b.room.actor))?;
+                    b.cfg.resolver.insert("cue_free_food".into(), food);
                 }
-                ScenarioSetup::NavigationTask {
-                    task,
-                    initial_chemicals,
-                } => {
-                    let state = navigation::configure(&mut room.world, room.actor, *task)
-                        .map_err(Error::request)?;
-                    if let Some(initial) = initial_chemicals {
-                        room.world
-                            .apply_organism_chemical_overrides(room.actor, initial)
-                            .map_err(Error::request)?;
-                        record_homeostasis = true;
-                        observed_props.push(("navigation_target".to_owned(), state.target));
-                        let obstacles: Vec<_> = state
+                ScenarioSetup::NavigationTask { task, initial_chemicals } => {
+                    let st = req(navigation::configure(&mut b.room.world, b.room.actor, *task))?;
+                    if let Some(chem) = initial_chemicals {
+                        b.apply_chemicals(chem)?;
+                        b.cfg.observed_props.push(("navigation_target".to_owned(), st.target));
+                        let obs: Vec<_> = st
                             .walls
                             .iter()
                             .filter_map(|id| {
-                                let wall = room.world.entity(*id)?;
-                                let (p, r) = (wall.position, wall.radius);
+                                let w = b.room.world.entity(*id)?;
+                                let (p, r) = (w.position, w.radius);
                                 Some([p.x - r, p.z - r, p.x + r, p.z + r])
                             })
                             .collect();
-                        opening = Some(serde_json::json!({ "navigation_obstacles": obstacles }));
+                        b.opening = Some(json!({ "navigation_obstacles": obs }));
                     }
-                    resolver.insert("navigation_target".into(), state.target);
-                    navigation = Some(state);
+                    b.cfg.resolver.insert("navigation_target".into(), st.target);
+                    b.navigation = Some(st);
                 }
-                ScenarioSetup::CustomWorld {
-                    terrain,
-                    remove_labels,
-                    observe_labels,
-                    record_visibility: _,
-                    social_peer_position,
-                    pressure_gate,
-                    move_props,
-                    events,
-                    spawn_props,
-                    utterances,
-                    require_teacher_free,
-                    require_true_silence,
-                    initial_chemicals,
-                    chemical_clamp,
-                    chemical_events,
-                    teaching_feedback,
-                    thermal_shelter,
-                } => {
-                    if let Some(terrain) = terrain {
-                        terrain.attach(&mut room.world)?;
-                    }
-                    teacher_free = *require_teacher_free;
-                    silence = *require_true_silence;
-                    if silence && (!teacher_free || !utterances.is_empty()) {
-                        return Err(Error::request(
-                            "true silence requires teacher-free and no scripted speech",
-                        ));
-                    }
-                    for label in remove_labels {
-                        let id = resolver.resolve(label)?;
-                        room.world
-                            .editor_remove_object(id)
-                            .map_err(Error::request)?;
-                        resolver.remove(id);
-                    }
-                    for prop in move_props {
-                        room.world
-                            .editor_move_object(resolver.resolve(&prop.label)?, prop.position)
-                            .map_err(Error::request)?;
-                    }
-                    for prop in spawn_props {
-                        let kind = WorldObjectKind::from(prop.kind);
-                        if kind == WorldObjectKind::Agent
-                            || prop.label.is_empty()
-                            || prop.label.starts_with("entity_")
-                            || resolver.labels.contains_key(&prop.label)
-                        {
-                            return Err(Error::request(
-                                "spawned prop has an invalid kind or conflicting label",
-                            ));
-                        }
-                        let id = room
-                            .world
-                            .editor_spawn_object(WorldEditorSpawnSpec {
-                                label: prop.label.clone(),
-                                kind,
-                                organism_id: None,
-                                position: prop.position,
-                                nutrition: prop.nutrition,
-                                hazard_pain: prop.hazard_pain,
-                                radius: prop.radius,
-                                token_id: prop.token_id,
-                            })
-                            .map_err(Error::request)?;
-                        prop.apply_surface_properties(&mut room.world, id)
-                            .map_err(Error::request)?;
-                        resolver.insert(prop.label.clone(), id);
-                        resolver.insert(format!("entity_{}", id.raw()), id);
-                    }
-                    if observe_labels.len() > if pressure_gate.is_some() { 6 } else { 4 } {
-                        return Err(Error::request(
-                            "observe_labels accepts at most four objects",
-                        ));
-                    }
-                    for label in observe_labels {
-                        let id = resolver.resolve(label)?;
-                        if observed_props.iter().any(|(_, other)| *other == id) {
-                            return Err(Error::request("repeated observed object"));
-                        }
-                        observed_props.push((label.clone(), id));
-                    }
-                    if events.len() > 16 {
-                        return Err(Error::request("room supports at most sixteen world events"));
-                    }
-                    for (ordinal, event) in events.iter().enumerate() {
-                        event
-                            .move_prop
-                            .position
-                            .validate()
-                            .map_err(Error::request)?;
-                        if let EventTrigger::NearWaypoint { position, radius } = event.when {
-                            position.validate().map_err(Error::request)?;
-                            if !radius.is_finite() || radius <= 0.0 {
-                                return Err(Error::request(
-                                    "waypoint needs a positive finite radius",
-                                ));
-                            }
-                        }
-                        let id = resolver.resolve(&event.move_prop.label)?;
-                        if !spawn_props.iter().any(|p| p.label == event.move_prop.label) {
-                            return Err(Error::request("world events may move only fixture props"));
-                        }
-                        if !observed_props.iter().any(|(_, observed)| *observed == id) {
-                            return Err(Error::request("event target must be an observed prop"));
-                        }
-                        pending_events.push((ordinal, event.clone(), id));
-                    }
-                    let peer = if let Some(position) = social_peer_position {
-                        let next = room
-                            .world
-                            .organism_entity_ids()
-                            .iter()
-                            .map(|(id, _)| id.raw())
-                            .max()
-                            .unwrap_or(room.actor.raw())
-                            .checked_add(1)
-                            .ok_or_else(|| Error::request("peer ID exhausted"))?;
-                        let id = alife_core::OrganismId(next);
-                        let entity = room
-                            .world
-                            .spawn_social_agent("qualia-social-peer", id, *position, 0.0)
-                            .map_err(Error::request)?;
-                        observed_props.push(("social_peer".to_owned(), entity));
-                        opening = Some(
-                            serde_json::json!({"social_peer":id,"social_entity":entity,"position":position}),
-                        );
-                        Some(id)
-                    } else {
-                        None
-                    };
-                    for utterance in utterances {
-                        if !(1..=6).contains(&utterance.words.len()) {
-                            return Err(Error::request("scripted speech needs one to six tokens"));
-                        }
-                        utterance
-                            .source_position
-                            .validate()
-                            .map_err(Error::request)?;
-                        let tokens = utterance
-                            .words
-                            .iter()
-                            .map(|word| {
-                                lexicon
-                                    .get(word)
-                                    .copied()
-                                    .ok_or_else(|| Error::request(format!("unknown word {word:?}")))
-                            })
-                            .collect::<Result<_>>()?;
-                        scheduled.push(Utterance {
-                            spec: utterance.clone(),
-                            addressee: if utterance.address_peer {
-                                if utterance.addressee_organism {
-                                    return Err(Error::request("cue has two addressees"));
-                                }
-                                Some(peer.ok_or_else(|| {
-                                    Error::request("peer cue requires a native peer")
-                                })?)
-                            } else {
-                                utterance.addressee_organism.then_some(room.actor)
-                            },
-                            tokens,
-                        });
-                    }
-                    if let Some(chem) = initial_chemicals {
-                        room.world
-                            .apply_organism_chemical_overrides(room.actor, chem)
-                            .map_err(Error::request)?;
-                        record_homeostasis = true;
-                    }
-                    if let Some(clamp) = chemical_clamp {
-                        room.world
-                            .apply_organism_chemical_overrides(room.actor, clamp)
-                            .map_err(Error::request)?;
-                        room_chemical_clamp = Some(*clamp);
-                        record_homeostasis = true;
-                    }
-                    if let Some(rule) = teaching_feedback {
-                        if chemical_clamp.as_ref().and_then(|c| c.pain).is_some()
-                            || chemical_events
-                                .iter()
-                                .any(|e| e.update_clamp && e.set_chemicals.pain.is_some())
-                        {
-                            return Err(Error::request(
-                                "teaching feedback requires unconstrained pain",
-                            ));
-                        }
-                        feedback = Some(TeachingFeedback::new(rule, &resolver, &scheduled)?);
-                    }
-                    if let Some(spec) = thermal_shelter {
-                        shelter = Some(ThermalShelter::resolve(spec, &resolver)?);
-                        record_homeostasis = true;
-                    }
-                    if !chemical_events.is_empty() {
-                        if chemical_events.len() > 16 {
-                            return Err(Error::request(
-                                "room supports at most sixteen chemical events",
-                            ));
-                        }
-                        for ev in chemical_events {
-                            alife_core::Validate::validate_contract(&ev.set_chemicals)
-                                .map_err(Error::request)?;
-                        }
-                        room_chemical_events = chemical_events.clone();
-                        record_homeostasis = true;
-                    }
-                    if let Some(terrain) = terrain {
-                        opening = Some(terrain.inspect(&room, &observed_props, &pending_events)?);
-                    }
-                    if let Some(gate) = pressure_gate {
-                        let value = opening.as_mut().ok_or_else(|| {
-                            Error::request("pressure gate requires a terrain witness")
-                        })?;
-                        value["pressure_gate"] =
-                            gate.configure(&mut room.world, &observed_props)?;
-                    }
-                }
+                ScenarioSetup::CustomWorld { .. } => b.setup_custom(&spec.setup)?,
             }
-            if !room.alive() {
-                return Err(Error::request("cut actor is dead"));
-            }
-            for assertion in &spec.assertions {
-                assertion.validate(&resolver, &lexicon, navigation.is_some())?;
+            ensure(b.room.alive(), "cut actor is dead")?;
+            for a in &spec.assertions {
+                a.validate(&b.cfg.resolver, &b.cfg.lexicon, b.navigation.is_some())?;
             }
             let cut = Self {
-                teaching_feedback: feedback,
-                thermal_shelter: shelter,
-                spec: spec.clone(),
-                opening,
-                flat,
-                observed_props,
-                room,
+                spec,
+                opening: b.opening,
+                room: b.room,
                 gpu,
-                resolver,
-                navigation,
-                scheduled,
-                events: pending_events,
-                chemical_clamp: room_chemical_clamp,
-                chemical_events: room_chemical_events,
-                record_homeostasis,
-                teacher_free,
-                silence,
-                lexicon,
+                cfg: Arc::new(b.cfg),
+                navigation: b.navigation,
+                events: b.events,
+                chemical_clamp: b.chemical_clamp,
+                teaching_feedback: b.teaching_feedback,
             };
             if pre_step_ticks == 0 {
                 cut.run().validate_teaching(true)?;
             }
             Ok(cut)
-        })();
-        result.map_err(|error: Error| error.room(&spec.room_id))
+        };
+        build().map_err(|e| e.room(&room_id))
     }
 
     pub fn run(&self) -> RoomRun {
         let mut run = RoomRun {
             id: self.spec.room_id.clone(),
-            flat: self.flat.clone(),
-            observed_props: self.observed_props.clone(),
-            observed_pre: None,
-            record_pressure_gates: matches!(
-                &self.spec.setup,
-                ScenarioSetup::CustomWorld {
-                    pressure_gate: Some(_),
-                    ..
-                }
-            ),
-            record_visibility: matches!(
-                &self.spec.setup,
-                ScenarioSetup::CustomWorld {
-                    record_visibility: true,
-                    ..
-                }
-            ),
-            interval_observations: Vec::new(),
+            cfg: Arc::clone(&self.cfg),
             room: self.room.clone(),
-            gpu: self.gpu.clone(),
-            resolver: self.resolver.clone(),
-            assertions: self.spec.assertions.clone(),
+            gpu: Arc::clone(&self.gpu),
+            replay_rows: Vec::new(),
             navigation: self.navigation.clone(),
-            navigation_outcome: None,
-            scheduled: self.scheduled.clone(),
             events: self.events.clone(),
             chemical_clamp: self.chemical_clamp,
-            chemical_events: self.chemical_events.clone(),
             teaching_feedback: self.teaching_feedback.clone(),
-            thermal_shelter: self.thermal_shelter,
-            record_homeostasis: self.record_homeostasis,
-            teacher_free: self.teacher_free,
-            silence: self.silence,
-            lexicon: self.lexicon.clone(),
             cut_tick: self.room.world.tick().raw(),
-            records: Vec::new(),
-            activations: Vec::new(),
-            replay_rows: Vec::new(),
-            utterances: Vec::new(),
-            seen_speech: self
-                .room
-                .world
-                .audible_utterances()
-                .iter()
-                .map(|u| u.utterance_id.raw())
-                .collect(),
-            initial_distances: BTreeMap::new(),
-            minimum_distances: BTreeMap::new(),
-            food: BTreeMap::new(),
-            first_ownership: BTreeMap::new(),
-            meal_ticks: BTreeMap::new(),
-            ownership: BTreeMap::new(),
-            pickups: Vec::new(),
+            seen_speech: self.room.world.audible_utterances().iter().map(|u| u.utterance_id.raw()).collect(),
             pose_before: None,
+            acc: RunAcc::default(),
         };
-        for object in self.room.world.object_snapshots() {
-            if matches!(
-                object.kind,
-                WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy
-            ) {
-                run.food.insert(
-                    object.id.raw(),
-                    (
-                        object.label,
-                        object.kind,
-                        FoundationFoodOutcome::new(self.room.actor, object.id),
-                    ),
-                );
+        for o in self.room.world.object_snapshots() {
+            if matches!(o.kind, WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy) {
+                run.acc.food.insert(o.id.raw(), (o.label, o.kind, FoundationFoodOutcome::new(self.room.actor, o.id)));
             }
         }
         run.observe_distances();
-        run.initial_distances = run.minimum_distances.clone();
+        run.acc.initial_distances = run.acc.minimum_distances.clone();
         run
     }
 
-    pub fn install_cut_policy(
-        &mut self,
-        policy: &Policy,
-        gpu: Arc<GpuTypedCutSnapshot>,
-    ) -> Result<()> {
-        self.room
-            .install_policy(&policy.inputs, &policy.phenotype)
-            .map_err(|error| Error::request(error).room(&self.spec.room_id))?;
+    pub fn install_cut_policy(&mut self, policy: &Policy, gpu: Arc<GpuTypedCutSnapshot>) -> Result<()> {
+        req(self.room.install_policy(&policy.inputs, &policy.phenotype)).map_err(|e| e.room(&self.spec.room_id))?;
         self.gpu = gpu;
         Ok(())
     }
@@ -1039,6 +841,7 @@ struct PaidPickup {
     target_entity: DecimalU64,
     energy_cost: f32,
 }
+
 #[derive(Debug, Serialize, Clone)]
 struct CandidateInput {
     action_id: u32,
@@ -1046,6 +849,7 @@ struct CandidateInput {
     family: u8,
     features: alife_core::CandidateFeatureVector,
 }
+
 #[derive(Clone, Debug, Serialize)]
 struct MovementEvidence {
     primitive: u32,
@@ -1053,17 +857,14 @@ struct MovementEvidence {
     range_change: f64,
     energy_cost: f32,
 }
+
 struct DecisionRecord {
     movement: Option<MovementEvidence>,
     inputs: Option<Vec<CandidateInput>>,
     heard_player_tokens: Vec<u32>,
     tick: u64,
     candidates: Vec<(u32, Option<WorldEntityId>)>,
-    logits: Vec<f32>,
-    representative: u16,
-    motors: [u16; 6],
-    representative_mask: u32,
-    motor_masks: [u32; 6],
+    b: alife_gpu_backend::GpuTrainingRolloutReceipt,
 }
 
 #[derive(Debug, Serialize)]
@@ -1131,34 +932,34 @@ struct NavigationOutcome {
     consumption_events: usize,
     nourished_meal_events: usize,
 }
+
 impl From<navigation::TaskObservation> for NavigationOutcome {
-    fn from(value: navigation::TaskObservation) -> Self {
+    fn from(v: navigation::TaskObservation) -> Self {
+        let opt = |t: Option<Tick>| t.map(|t| DecimalU64(t.raw()));
         Self {
-            kind: value.kind,
-            actor_position: value.actor_position,
-            target_position: value.target_position,
-            distance: value.distance,
-            goal_distance: value.goal_distance,
-            minimum_distance: value.minimum_distance,
-            path_length: value.path_length,
-            captured: value.captured,
-            native_target_consumed: value.native_target_consumed,
-            traversed: value.traversed,
-            maze_gates_completed: value.maze_gates_completed,
-            maze_route_invalid: value.maze_route_invalid,
-            tick: DecimalU64(value.tick.raw()),
-            elapsed_ticks: DecimalU64(value.elapsed_ticks),
-            target_entity_id: DecimalU64(value.target.raw()),
-            held_ticks: DecimalU64(value.held_ticks),
-            longest_held_ticks: DecimalU64(value.longest_held_ticks),
-            release_count: DecimalU64(value.release_count),
-            first_capture_tick: value.first_capture_tick.map(|tick| DecimalU64(tick.raw())),
-            first_meal_tick: value.first_meal_tick.map(|tick| DecimalU64(tick.raw())),
-            first_traversal_tick: value
-                .first_traversal_tick
-                .map(|tick| DecimalU64(tick.raw())),
-            consumption_events: value.food_outcome.consumption_events,
-            nourished_meal_events: value.food_outcome.nourished_meal_events,
+            kind: v.kind,
+            actor_position: v.actor_position,
+            target_position: v.target_position,
+            distance: v.distance,
+            goal_distance: v.goal_distance,
+            minimum_distance: v.minimum_distance,
+            path_length: v.path_length,
+            captured: v.captured,
+            native_target_consumed: v.native_target_consumed,
+            traversed: v.traversed,
+            maze_gates_completed: v.maze_gates_completed,
+            maze_route_invalid: v.maze_route_invalid,
+            tick: DecimalU64(v.tick.raw()),
+            elapsed_ticks: DecimalU64(v.elapsed_ticks),
+            target_entity_id: DecimalU64(v.target.raw()),
+            held_ticks: DecimalU64(v.held_ticks),
+            longest_held_ticks: DecimalU64(v.longest_held_ticks),
+            release_count: DecimalU64(v.release_count),
+            first_capture_tick: opt(v.first_capture_tick),
+            first_meal_tick: opt(v.first_meal_tick),
+            first_traversal_tick: opt(v.first_traversal_tick),
+            consumption_events: v.food_outcome.consumption_events,
+            nourished_meal_events: v.food_outcome.nourished_meal_events,
         }
     }
 }
@@ -1176,7 +977,7 @@ struct AssertionOutcome {
 #[derive(Debug, Serialize)]
 pub struct RoomEvaluationOutcome {
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    interval_observations: Vec<serde_json::Value>,
+    interval_observations: Vec<Value>,
     room_id: String,
     pub passed: bool,
     alive_at_end: bool,
@@ -1202,35 +1003,13 @@ pub(super) struct RoomReplayStep {
     pub capture: crate::gpu_live_runtime::workbench::WorkbenchReplayTickCapture,
 }
 
-pub(super) struct RoomRun {
-    teaching_feedback: Option<TeachingFeedback>,
-    observed_pre: Option<serde_json::Value>,
-    thermal_shelter: Option<ThermalShelter>,
-    record_visibility: bool,
-    record_pressure_gates: bool,
-    flat: Option<super::flat_fixture::Opened>,
-    observed_props: Vec<(String, WorldEntityId)>,
-    interval_observations: Vec<serde_json::Value>,
-    pub id: String,
-    pub room: WorkbenchRoom,
-    pub gpu: Arc<GpuTypedCutSnapshot>,
-    resolver: RoomTargetResolver,
-    assertions: Vec<ScenarioAssertion>,
-    navigation: Option<navigation::TaskState>,
+#[derive(Default)]
+struct RunAcc {
+    observed_pre: Option<Value>,
+    interval_observations: Vec<Value>,
     navigation_outcome: Option<navigation::TaskObservation>,
-    scheduled: Vec<Utterance>,
-    events: Vec<(usize, RoomEvent, WorldEntityId)>,
-    chemical_clamp: Option<alife_core::ChemicalOverrides>,
-    chemical_events: Vec<ScheduledChemicalEvent>,
-    record_homeostasis: bool,
-    teacher_free: bool,
-    silence: bool,
-    lexicon: BTreeMap<String, LanguageTokenId>,
-    cut_tick: u64,
     records: Vec<DecisionRecord>,
     activations: Vec<super::ActivationTrace>,
-    pub replay_rows: Vec<RoomReplayStep>,
-    seen_speech: BTreeSet<u64>,
     utterances: Vec<(usize, CreatureUtterance)>,
     initial_distances: BTreeMap<String, f32>,
     minimum_distances: BTreeMap<String, f32>,
@@ -1239,40 +1018,48 @@ pub(super) struct RoomRun {
     meal_ticks: BTreeMap<u64, Vec<DecimalU64>>,
     ownership: BTreeMap<u64, Option<FoodOwnershipSnapshot>>,
     pickups: Vec<PaidPickup>,
+}
+
+pub(super) struct RoomRun {
+    pub id: String,
+    pub room: WorkbenchRoom,
+    pub gpu: Arc<GpuTypedCutSnapshot>,
+    pub replay_rows: Vec<RoomReplayStep>,
+    cfg: Arc<RoomConfig>,
+    teaching_feedback: Option<TeachingFeedback>,
+    navigation: Option<navigation::TaskState>,
+    events: Vec<(usize, RoomEvent, WorldEntityId)>,
+    chemical_clamp: Option<alife_core::ChemicalOverrides>,
+    cut_tick: u64,
+    seen_speech: BTreeSet<u64>,
     pose_before: Option<Vec3f>,
+    acc: RunAcc,
 }
 
 fn distance_change(point: Vec3f, before: Vec3f, after: Vec3f) -> f64 {
-    let distance = |a: Vec3f| {
-        let dx = f64::from(point.x) - f64::from(a.x);
-        let dy = f64::from(point.y) - f64::from(a.y);
-        let dz = f64::from(point.z) - f64::from(a.z);
+    let d = |a: Vec3f| {
+        let (dx, dy, dz) = (
+            f64::from(point.x) - f64::from(a.x),
+            f64::from(point.y) - f64::from(a.y),
+            f64::from(point.z) - f64::from(a.z),
+        );
         (dx * dx + dy * dy + dz * dz).sqrt()
     };
-    distance(after) - distance(before)
+    d(after) - d(before)
 }
 
 impl RoomRun {
     pub fn validate_teaching(&self, at_cut: bool) -> Result<()> {
-        let world = &self.room.world;
-        let speech = world.audible_utterances();
-        if self.teacher_free
-            && (world
-                .object_snapshots()
-                .iter()
-                .any(|o| o.teacher_channel.is_some())
-                || speech
-                    .iter()
-                    .any(|u| u.source_kind == UtteranceSourceKind::Teacher))
-        {
+        let (world, speech) = (&self.room.world, self.room.world.audible_utterances());
+        let has_teacher = world.object_snapshots().iter().any(|o| o.teacher_channel.is_some())
+            || speech.iter().any(|u| u.source_kind == UtteranceSourceKind::Teacher);
+        if self.cfg.teacher_free && has_teacher {
             return Err(Error::request("teacher-free room contains a teacher cue").room(&self.id));
         }
-        if self.silence
+        if self.cfg.silence
             && at_cut
-            && (speech
-                .iter()
-                .any(|u| u.source_kind == UtteranceSourceKind::Player)
-                || self.room.has_heard_tokens().map_err(Error::request)?)
+            && (speech.iter().any(|u| u.source_kind == UtteranceSourceKind::Player)
+                || req(self.room.has_heard_tokens())?)
         {
             return Err(Error::request("true-silence cut contains heard tokens").room(&self.id));
         }
@@ -1283,53 +1070,31 @@ impl RoomRun {
         let tick = self.room.world.tick().raw();
         let mut applied = Vec::new();
         if emit {
-            let position = self.actor_position();
-            for (ordinal, event, id) in &self.events {
-                if event.when.matches(tick - self.cut_tick, position) {
-                    if self
-                        .room
-                        .world
-                        .entity(*id)
-                        .is_none_or(|o| o.carried_by.is_some() || o.consumed)
-                    {
-                        return Err(
-                            Error::request("world event target is no longer loose").room(&self.id)
-                        );
+            let pos = self.actor_position();
+            for (ord, ev, id) in &self.events {
+                if ev.when.matches(tick - self.cut_tick, pos) {
+                    if self.room.world.entity(*id).is_none_or(|o| o.carried_by.is_some() || o.consumed) {
+                        return Err(Error::request("world event target is no longer loose").room(&self.id));
                     }
-                    self.room
-                        .world
-                        .editor_move_object(*id, event.move_prop.position)
-                        .map_err(|e| Error::request(e).room(&self.id))?;
-                    applied.push(*ordinal);
+                    req(self.room.world.editor_move_object(*id, ev.move_prop.position))
+                        .map_err(|e| e.room(&self.id))?;
+                    applied.push(*ord);
                 }
             }
-            self.events
-                .retain(|(ordinal, _, _)| !applied.contains(ordinal));
-            for utterance in &self.scheduled {
-                if self
-                    .cut_tick
-                    .checked_add(u64::from(utterance.spec.offset_ticks))
-                    == Some(tick)
-                {
-                    self.room
-                        .world
-                        .emit_player_tokens(
-                            utterance.addressee,
-                            utterance.spec.source_position,
-                            utterance.tokens.clone(),
-                        )
-                        .map_err(|e| Error::request(e).room(&self.id))?;
+            self.events.retain(|(ord, _, _)| !applied.contains(ord));
+            for u in &self.cfg.scheduled {
+                if self.cut_tick.checked_add(u64::from(u.spec.offset_ticks)) == Some(tick) {
+                    req(self.room.world.emit_player_tokens(u.addressee, u.spec.source_position, u.tokens.clone()))
+                        .map_err(|e| e.room(&self.id))?;
                 }
             }
-            for ev in &self.chemical_events {
+            for ev in &self.cfg.chemical_events {
                 if self.cut_tick.checked_add(u64::from(ev.offset_ticks)) == Some(tick) {
-                    self.room
-                        .world
-                        .apply_organism_chemical_overrides(self.room.actor, &ev.set_chemicals)
-                        .map_err(|e| Error::request(e).room(&self.id))?;
+                    req(self.room.world.apply_organism_chemical_overrides(self.room.actor, &ev.set_chemicals))
+                        .map_err(|e| e.room(&self.id))?;
                     if ev.update_clamp {
                         match &mut self.chemical_clamp {
-                            Some(clamp) => clamp.merge_from(&ev.set_chemicals),
+                            Some(c) => c.merge_from(&ev.set_chemicals),
                             None => self.chemical_clamp = Some(ev.set_chemicals),
                         }
                     }
@@ -1338,282 +1103,94 @@ impl RoomRun {
             self.validate_teaching(false)?;
         }
         if let Some(clamp) = self.chemical_clamp {
-            self.room
-                .world
-                .apply_organism_chemical_overrides(self.room.actor, &clamp)
-                .map_err(|e| Error::request(e).room(&self.id))?;
+            req(self.room.world.apply_organism_chemical_overrides(self.room.actor, &clamp))
+                .map_err(|e| e.room(&self.id))?;
         }
-        if self.record_homeostasis || self.record_visibility || !self.observed_props.is_empty() {
+        if self.cfg.record_homeostasis || self.cfg.record_visibility || !self.cfg.observed_props.is_empty() {
             let world = &self.room.world;
-            let mut observation =
-                super::flat_fixture::observe(world, self.room.actor, false, &self.observed_props)
-                    .map_err(Error::request)?;
-            if self.record_visibility {
-                let report = world
-                    .sensory_report(self.room.actor, world.tick())
-                    .map_err(Error::request)?;
-                observation["visible"] = serde_json::json!(report
-                    .visible_entities
-                    .iter()
-                    .map(|v| v.id)
-                    .collect::<Vec<_>>());
+            let mut obs = req(super::flat_fixture::observe(world, self.room.actor, false, &self.cfg.observed_props))?;
+            if self.cfg.record_visibility {
+                let rep = req(world.sensory_report(self.room.actor, world.tick()))?;
+                obs["visible"] = json!(rep.visible_entities.iter().map(|v| v.id).collect::<Vec<_>>());
             }
             if !applied.is_empty() {
-                observation["world_events"] = serde_json::json!(applied);
+                obs["world_events"] = json!(applied);
             }
-            if self.record_pressure_gates {
-                observation["pressure_gates"] =
-                    serde_json::json!(world.pressure_gates().collect::<Vec<_>>());
+            if self.cfg.record_pressure_gates {
+                obs["pressure_gates"] = json!(world.pressure_gates().collect::<Vec<_>>());
             }
-            observation["player_utterances"] = serde_json::json!(world
+            obs["player_utterances"] = json!(world
                 .audible_utterances()
                 .iter()
                 .filter(|u| u.source_kind == UtteranceSourceKind::Player)
                 .collect::<Vec<_>>());
-            self.observed_pre = Some(observation);
+            self.acc.observed_pre = Some(obs);
         }
         self.pose_before = self.actor_position();
-        self.ownership = self
-            .food
-            .keys()
-            .map(|&id| (id, ownership(&self.room.world, WorldEntityId(id))))
-            .collect();
+        self.acc.ownership =
+            self.acc.food.keys().map(|&id| (id, ownership(&self.room.world, WorldEntityId(id)))).collect();
         Ok(())
     }
 
     fn actor_position(&self) -> Option<Vec3f> {
-        let record = self.room.world.organism_registry().get(self.room.actor)?;
-        self.room
-            .world
-            .entity(record.world_entity_id())
-            .map(|e| e.position)
+        let rec = self.room.world.organism_registry().get(self.room.actor)?;
+        self.room.world.entity(rec.world_entity_id()).map(|e| e.position)
     }
 
     pub fn after_tick(&mut self, evidence: DecisionEvidenceRow) -> Result<()> {
         let teaching_pain = self.apply_teaching_feedback(&evidence)?;
-        let shelter_relief = match self.thermal_shelter {
-            Some(shelter) => shelter.apply(&mut self.room)?,
-            None => 0.0,
-        };
-        if let Some(flat) = &self.flat {
-            let mut row = flat
-                .observe(&self.room.world, self.room.actor, true)
-                .map_err(Error::request)?;
-            if self.records.is_empty() {
-                row["opening_candidate_order"] = serde_json::json!(evidence
-                    .candidates
-                    .iter()
-                    .map(|c| (c.action_id.raw(), c.target.entity))
-                    .collect::<Vec<_>>());
+        let shelter_relief = self.cfg.thermal_shelter.map_or(Ok(0.0), |s| s.apply(&mut self.room))?;
+        let candidates: Vec<_> = evidence.candidates.iter().map(|c| (c.action_id.raw(), c.target.entity)).collect();
+        if let Some(flat) = &self.cfg.flat {
+            let mut row = req(flat.observe(&self.room.world, self.room.actor, true))?;
+            if self.acc.records.is_empty() {
+                row["opening_candidate_order"] = json!(candidates);
             }
-            self.interval_observations.push(row);
+            self.acc.interval_observations.push(row);
         }
-        let channels = evidence
-            .patch
-            .outcome()
-            .joint
-            .as_ref()
-            .map(|j| j.channel_outcomes.as_slice())
-            .unwrap_or(&[]);
-        if let Some(before) = self.observed_pre.take() {
+        let channels = evidence.patch.outcome().joint.as_ref().map_or(&[][..], |j| j.channel_outcomes.as_slice());
+        let heard_tokens = &evidence.patch.pre_action().sensory().language_context.heard_tokens;
+        if let Some(before) = self.acc.observed_pre.take() {
             let world = &self.room.world;
-            let mut after =
-                super::flat_fixture::observe(world, self.room.actor, true, &self.observed_props)
-                    .map_err(Error::request)?;
-            if self.record_pressure_gates {
-                after["pressure_gates"] =
-                    serde_json::json!(world.pressure_gates().collect::<Vec<_>>());
-                after["object_nutrition"] = serde_json::json!(self
+            let mut after = req(super::flat_fixture::observe(world, self.room.actor, true, &self.cfg.observed_props))?;
+            if self.cfg.record_pressure_gates {
+                after["pressure_gates"] = json!(world.pressure_gates().collect::<Vec<_>>());
+                after["object_nutrition"] = json!(self
+                    .cfg
                     .observed_props
                     .iter()
                     .filter_map(|(_, id)| world.entity(*id).map(|o| (o.id, o.nutrition)))
                     .collect::<Vec<_>>());
             }
-            let selection = evidence
-                .candidates
-                .iter()
-                .map(|c| (c.action_id.raw(), c.target.entity))
-                .collect::<Vec<_>>();
-            let heard = &evidence
-                .patch
-                .pre_action()
-                .sensory()
-                .language_context
-                .heard_tokens;
-            self.interval_observations.push(serde_json::json!({
-                "before":before, "after":after, "heard":heard, "candidates":selection, "teaching_pain":teaching_pain,
-                "shelter_relief":shelter_relief,
-                "channels":channels.iter().filter_map(|c| c.execution_evidence.map(|e| serde_json::json!({
-                    "channel":c.channel, "action":e.primitive, "target":e.command_target, "succeeded":e.succeeded,
-                    "energy":c.physical.energy_cost, "contact":c.physical.contact,
-                    "contact_entity":c.physical.target_entity, "nutrition":e.body_inputs.nutrition,
-                    "play_stimulation":e.body_inputs.play_stimulation
-                }))).collect::<Vec<_>>()
-            }));
+            let ch_json: Vec<_> = channels.iter().filter_map(|c| {
+                let e = c.execution_evidence?;
+                Some(json!({"channel":c.channel,"action":e.primitive,"target":e.command_target,"succeeded":e.succeeded,
+                    "energy":c.physical.energy_cost,"contact":c.physical.contact,"contact_entity":c.physical.target_entity,
+                    "nutrition":e.body_inputs.nutrition,"play_stimulation":e.body_inputs.play_stimulation}))
+            }).collect();
+            self.acc.interval_observations.push(json!({"before":before,"after":after,"heard":heard_tokens,
+                "candidates":candidates,"teaching_pain":teaching_pain,"shelter_relief":shelter_relief,"channels":ch_json}));
         }
-        let movement = channels
-            .iter()
-            .find(|r| r.channel == alife_core::MotorChannel::Locomotion)
-            .and_then(|r| {
-                let exec = r.execution_evidence?;
-                let entity = exec.command_target?;
-                if !exec.succeeded
-                    || r.physical.contact != alife_core::PhysicalContactKind::Moved
-                    || r.physical.target_entity != Some(entity)
-                    || r.physical.energy_cost.raw() <= 0.0
-                {
-                    return None;
-                }
-                let point = evidence
-                    .candidates
-                    .iter()
-                    .find(|c| c.target.entity == Some(entity) && c.action_id == exec.primitive)?
-                    .target
-                    .position?;
-                Some(MovementEvidence {
-                    primitive: exec.primitive.raw(),
-                    entity: DecimalU64(entity.raw()),
-                    range_change: distance_change(point, self.pose_before?, self.actor_position()?),
-                    energy_cost: r.physical.energy_cost.raw(),
-                })
-            });
+        let (movement, approaching_food) = self.locomotion_evidence(&evidence, channels);
         let paid_speech = channels.iter().any(|r| {
             r.physical.energy_cost.raw() > 0.0
-                && r.execution_evidence
-                    .is_some_and(|e| e.succeeded && e.primitive.raw() == 400)
+                && r.execution_evidence.is_some_and(|e| e.succeeded && e.primitive.raw() == 400)
         });
-        let approaching_food = channels.iter().find_map(|channel| {
-            if channel.channel != alife_core::MotorChannel::Locomotion {
-                return None;
-            }
-            let exec = channel.execution_evidence?;
-            let entity = exec.command_target?;
-            if exec.primitive.raw() != 101
-                || self.food.get(&entity.raw())?.1 != WorldObjectKind::Food
-                || self.ownership.get(&entity.raw())?.as_ref()?.consumed
-            {
-                return None;
-            }
-            let point = evidence
-                .candidates
-                .iter()
-                .find(|c| c.action_id.raw() == 101 && c.target.entity == Some(entity))?
-                .target
-                .position?;
-            (distance_change(point, self.pose_before?, self.actor_position()?) < 0.0)
-                .then_some(DecimalU64(entity.raw()))
-        });
-        let world = &mut self.room.world;
-        let outcome_tick = world.tick();
-        for (&id, (_, _, food)) in &mut self.food {
-            let after = ownership(world, WorldEntityId(id));
-            let before = self.ownership[&id];
-            if before.is_some_and(|o| o.owner != Some(self.room.actor))
-                && after.is_some_and(|o| o.owner == Some(self.room.actor))
-            {
-                self.first_ownership
-                    .entry(id)
-                    .or_insert(DecimalU64(outcome_tick.raw()));
-            }
-            let events = food.observe(
-                FoodOutcomeObservation {
-                    organism: self.room.actor,
-                    target: WorldEntityId(id),
-                    decision_tick: Tick(evidence.tick),
-                    outcome_tick,
-                    before,
-                    after,
-                },
-                &evidence.patch,
-            );
-            if events.nourished
-                && channels
-                    .iter()
-                    .filter_map(|ch| ch.execution_evidence)
-                    .any(|e| {
-                        e.succeeded
-                            && e.primitive.raw() == 210
-                            && e.command_target == Some(WorldEntityId(id))
-                            && e.body_inputs.nutrition > 0.0
-                    })
-            {
-                self.meal_ticks
-                    .entry(id)
-                    .or_default()
-                    .push(DecimalU64(outcome_tick.raw()));
-            }
-            if matches!(
-                events.acquisition,
-                Some(crate::foundation_training::food_outcome::FoodAcquisitionKind::Grab)
-            ) {
-                food.explicit_grab_acquisition_events += 1;
-                let outcome = evidence.patch.outcome();
-                let physical = outcome
-                    .joint
-                    .as_ref()
-                    .and_then(|joint| {
-                        joint
-                            .channel_outcomes
-                            .iter()
-                            .find(|ch| ch.channel == alife_core::MotorChannel::Manipulation)
-                            .map(|ch| &ch.physical)
-                    })
-                    .unwrap_or(&outcome.physical);
-                let cost = physical.energy_cost.raw();
-                if physical.target_entity == Some(WorldEntityId(id)) && cost > 0.0 {
-                    self.pickups.push(PaidPickup {
-                        decision_index: self.records.len(),
-                        target_entity: DecimalU64(id),
-                        energy_cost: cost,
-                    });
-                }
-            }
-        }
+        self.update_food_outcomes(&evidence, channels);
         if let Some(state) = &mut self.navigation {
             if self.room.alive() {
-                self.navigation_outcome = Some(
-                    navigation::advance_after_actual_tick(
+                self.acc.navigation_outcome = Some(
+                    req(navigation::advance_after_actual_tick(
                         &mut self.room.world,
                         self.room.actor,
                         state,
                         Some(&evidence.patch),
-                    )
-                    .map_err(|error| Error::request(error).room(&self.id))?,
+                    ))
+                    .map_err(|e| e.room(&self.id))?,
                 );
             }
         }
-        for u in self.room.world.audible_utterances() {
-            if u.source_kind == UtteranceSourceKind::Creature
-                && self.seen_speech.insert(u.utterance_id.raw())
-            {
-                let token_ids = u
-                    .tokens
-                    .iter()
-                    .map(|token| u32::from(token.raw()))
-                    .collect();
-                let words = u
-                    .tokens
-                    .iter()
-                    .map(|token| {
-                        self.lexicon
-                            .iter()
-                            .find(|(_, v)| *v == token)
-                            .map_or(String::new(), |(word, _)| word.clone())
-                    })
-                    .collect();
-                self.utterances.push((
-                    self.records.len(),
-                    CreatureUtterance {
-                        paid: paid_speech && u.speaker_id == Some(self.room.actor),
-                        approaching_food,
-                        utterance_id: DecimalU64(u.utterance_id.raw()),
-                        world_tick: DecimalU64(u.emitted_tick.raw()),
-                        token_ids,
-                        words,
-                    },
-                ));
-            }
-        }
+        self.record_utterances(paid_speech, approaching_food);
         self.observe_distances();
         let inputs = evidence.activation.is_some().then(|| {
             evidence
@@ -1627,12 +1204,7 @@ impl RoomRun {
                 })
                 .collect()
         });
-        let heard = evidence
-            .patch
-            .pre_action()
-            .sensory()
-            .language_context
-            .heard_tokens
+        let heard_player_tokens = heard_tokens
             .iter()
             .flatten()
             .filter(|t| t.source_kind == UtteranceSourceKind::Player)
@@ -1646,242 +1218,289 @@ impl RoomRun {
                 capture,
             });
         }
-        if let Some(activation) = evidence.activation {
-            self.activations.push(super::ActivationTrace {
-                decision_index: self.records.len(),
+        if let Some(act) = evidence.activation {
+            self.acc.activations.push(super::ActivationTrace {
+                decision_index: self.acc.records.len(),
                 world_tick: DecimalU64(evidence.tick),
-                active_activation_side: activation.active_side,
+                active_activation_side: act.active_side,
                 brain_atp_q16: evidence.brain_atp_q16,
                 microsteps: evidence.microsteps,
-                active_weight_bank: activation.weight_bank,
-                active_weight_generation: DecimalU64(activation.weight_generation),
-                transport_dispatch_generation: DecimalU64(activation.dispatch_generation),
-                activations: activation.values,
+                active_weight_bank: act.weight_bank,
+                active_weight_generation: DecimalU64(act.weight_generation),
+                transport_dispatch_generation: DecimalU64(act.dispatch_generation),
+                activations: act.values,
             });
         }
-        let b = evidence.behavior;
-        self.records.push(DecisionRecord {
+        self.acc.records.push(DecisionRecord {
             movement,
             inputs,
-            heard_player_tokens: heard,
+            heard_player_tokens,
             tick: evidence.tick,
-            candidates: evidence
-                .candidates
-                .iter()
-                .map(|c| (c.action_id.raw(), c.target.entity))
-                .collect(),
-            logits: b.logits,
-            representative: b.representative_index,
-            motors: b.motor_indices,
-            representative_mask: b.representative_mask,
-            motor_masks: b.motor_masks,
+            candidates,
+            b: evidence.behavior,
         });
         Ok(())
     }
 
-    fn observe_distances(&mut self) {
-        let world = &self.room.world;
-        let Some(actor) = world
-            .organism_registry()
-            .get(self.room.actor)
-            .and_then(|r| world.entity(r.world_entity_id()))
-        else {
-            return;
+    fn locomotion_evidence(
+        &self,
+        ev: &DecisionEvidenceRow,
+        channels: &[alife_core::experience::ChannelPhysicalOutcome],
+    ) -> (Option<MovementEvidence>, Option<DecimalU64>) {
+        let Some(r) = channels.iter().find(|r| r.channel == MotorChannel::Locomotion) else {
+            return (None, None);
         };
-        for (label, ids) in &self.resolver.labels {
-            if ids.len() == 1 {
-                if let Some(object) = ids.first().and_then(|id| world.entity(WorldEntityId(*id))) {
-                    let distance = (actor.position.x - object.position.x)
-                        .hypot(actor.position.z - object.position.z);
-                    self.minimum_distances
-                        .entry(label.clone())
-                        .and_modify(|d| *d = d.min(distance))
-                        .or_insert(distance);
+        let (Some(exec), Some(before), Some(after)) = (r.execution_evidence, self.pose_before, self.actor_position())
+        else {
+            return (None, None);
+        };
+        let Some(entity) = exec.command_target else {
+            return (None, None);
+        };
+        let cand_pos = |act_id: u32| {
+            ev.candidates
+                .iter()
+                .find(|c| c.action_id.raw() == act_id && c.target.entity == Some(entity))?
+                .target
+                .position
+        };
+        let movement = (exec.succeeded
+            && r.physical.contact == alife_core::PhysicalContactKind::Moved
+            && r.physical.target_entity == Some(entity)
+            && r.physical.energy_cost.raw() > 0.0)
+            .then(|| cand_pos(exec.primitive.raw()))
+            .flatten()
+            .map(|pt| MovementEvidence {
+                primitive: exec.primitive.raw(),
+                entity: DecimalU64(entity.raw()),
+                range_change: distance_change(pt, before, after),
+                energy_cost: r.physical.energy_cost.raw(),
+            });
+        let approaching = (exec.primitive.raw() == 101
+            && self.acc.food.get(&entity.raw()).is_some_and(|(_, k, _)| *k == WorldObjectKind::Food)
+            && self.acc.ownership.get(&entity.raw()).and_then(|o| o.as_ref()).is_some_and(|o| !o.consumed))
+        .then(|| cand_pos(101))
+        .flatten()
+        .filter(|&pt| distance_change(pt, before, after) < 0.0)
+        .map(|_| DecimalU64(entity.raw()));
+        (movement, approaching)
+    }
+
+    fn update_food_outcomes(
+        &mut self,
+        ev: &DecisionEvidenceRow,
+        channels: &[alife_core::experience::ChannelPhysicalOutcome],
+    ) {
+        let tick = self.room.world.tick();
+        for (&id, (_, _, food)) in &mut self.acc.food {
+            let (before, after) = (self.acc.ownership[&id], ownership(&self.room.world, WorldEntityId(id)));
+            if before.is_some_and(|o| o.owner != Some(self.room.actor))
+                && after.is_some_and(|o| o.owner == Some(self.room.actor))
+            {
+                self.acc.first_ownership.entry(id).or_insert(DecimalU64(tick.raw()));
+            }
+            let obs = FoodOutcomeObservation {
+                organism: self.room.actor,
+                target: WorldEntityId(id),
+                decision_tick: Tick(ev.tick),
+                outcome_tick: tick,
+                before,
+                after,
+            };
+            let events = food.observe(obs, &ev.patch);
+            if events.nourished
+                && channels.iter().filter_map(|c| c.execution_evidence).any(|e| {
+                    e.succeeded
+                        && e.primitive.raw() == 210
+                        && e.command_target == Some(WorldEntityId(id))
+                        && e.body_inputs.nutrition > 0.0
+                })
+            {
+                self.acc.meal_ticks.entry(id).or_default().push(DecimalU64(tick.raw()));
+            }
+            if matches!(events.acquisition, Some(FoodAcquisitionKind::Grab)) {
+                food.explicit_grab_acquisition_events += 1;
+                let phys = channels
+                    .iter()
+                    .find(|c| c.channel == MotorChannel::Manipulation)
+                    .map_or(&ev.patch.outcome().physical, |c| &c.physical);
+                let cost = phys.energy_cost.raw();
+                if phys.target_entity == Some(WorldEntityId(id)) && cost > 0.0 {
+                    self.acc.pickups.push(PaidPickup {
+                        decision_index: self.acc.records.len(),
+                        target_entity: DecimalU64(id),
+                        energy_cost: cost,
+                    });
                 }
             }
         }
     }
 
-    pub fn outcome(
-        mut self,
-        include_traces: bool,
-        include_activations: bool,
-    ) -> Result<RoomEvaluationOutcome> {
-        let assertions = self
-            .assertions
-            .iter()
-            .enumerate()
-            .map(|(index, assertion)| assertion.evaluate(index, &self))
-            .collect::<Result<Vec<_>>>()?;
+    fn record_utterances(&mut self, paid_speech: bool, approaching_food: Option<DecimalU64>) {
+        for u in self.room.world.audible_utterances() {
+            if u.source_kind == UtteranceSourceKind::Creature && self.seen_speech.insert(u.utterance_id.raw()) {
+                let token_ids = u.tokens.iter().map(|t| u32::from(t.raw())).collect();
+                let words = u
+                    .tokens
+                    .iter()
+                    .map(|tok| {
+                        self.cfg.lexicon.iter().find(|(_, v)| *v == tok).map_or(String::new(), |(w, _)| w.clone())
+                    })
+                    .collect();
+                self.acc.utterances.push((
+                    self.acc.records.len(),
+                    CreatureUtterance {
+                        paid: paid_speech && u.speaker_id == Some(self.room.actor),
+                        approaching_food,
+                        utterance_id: DecimalU64(u.utterance_id.raw()),
+                        world_tick: DecimalU64(u.emitted_tick.raw()),
+                        token_ids,
+                        words,
+                    },
+                ));
+            }
+        }
+    }
+
+    fn observe_distances(&mut self) {
+        let world = &self.room.world;
+        let Some(actor) =
+            world.organism_registry().get(self.room.actor).and_then(|r| world.entity(r.world_entity_id()))
+        else {
+            return;
+        };
+        for (label, ids) in &self.cfg.resolver.labels {
+            if ids.len() == 1 {
+                if let Some(obj) = ids.first().and_then(|id| world.entity(WorldEntityId(*id))) {
+                    let d = (actor.position.x - obj.position.x).hypot(actor.position.z - obj.position.z);
+                    self.acc.minimum_distances.entry(label.clone()).and_modify(|m| *m = m.min(d)).or_insert(d);
+                }
+            }
+        }
+    }
+
+    pub fn outcome(self, include_traces: bool, include_activations: bool) -> Result<RoomEvaluationOutcome> {
+        let assertions: Vec<_> =
+            self.cfg.assertions.iter().enumerate().map(|(i, a)| a.evaluate(i, &self)).collect::<Result<_>>()?;
+        let n = self.acc.records.len();
         let decision_traces = include_traces.then(|| {
-            self.records
-                .iter()
+            self.acc
+                .records
+                .into_iter()
                 .enumerate()
-                .map(|(index, record)| {
-                    let (action, target) = record.candidates[usize::from(record.representative)];
+                .map(|(index, r)| {
+                    let (action, target) = r.candidates[usize::from(r.b.representative_index)];
+                    let logits =
+                        r.b.logits
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, l)| (r.b.representative_mask & (1 << i) != 0 && l.is_finite()).then_some(l))
+                            .collect();
                     DecisionTrace {
-                        movement: record.movement.clone(),
-                        candidate_inputs: record.inputs.clone(),
-                        heard_player_tokens: record.heard_player_tokens.clone(),
+                        movement: r.movement,
+                        candidate_inputs: r.inputs,
+                        heard_player_tokens: r.heard_player_tokens,
                         decision_index: index,
-                        world_tick: DecimalU64(record.tick),
-                        representative_index: record.representative,
-                        motor_indices: record.motors,
+                        world_tick: DecimalU64(r.tick),
+                        representative_index: r.b.representative_index,
+                        motor_indices: r.b.motor_indices,
                         selected_action_id: action,
                         selected_target_entity_id: target.map(|v| DecimalU64(v.raw())),
-                        representative_mask: record.representative_mask,
-                        motor_masks: record.motor_masks,
-                        logits: record
-                            .logits
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &logit)| {
-                                (record.representative_mask & (1 << i) != 0 && logit.is_finite())
-                                    .then_some(logit)
-                            })
-                            .collect(),
+                        representative_mask: r.b.representative_mask,
+                        motor_masks: r.b.motor_masks,
+                        logits,
                     }
                 })
                 .collect()
         });
-        let alive = self.room.alive();
-        let final_tick = self.room.world.tick().raw();
+        let (alive, final_tick) = (self.room.alive(), self.room.world.tick().raw());
         let final_homeostasis = self
+            .cfg
             .record_homeostasis
-            .then(|| {
-                self.room
-                    .world
-                    .organism_registry()
-                    .get(self.room.actor)
-                    .map(|record| record.biochemistry().homeostasis)
-            })
+            .then(|| self.room.world.organism_registry().get(self.room.actor).map(|r| r.biochemistry().homeostasis))
             .flatten();
+        let mut meal_ticks = self.acc.meal_ticks;
+        let food_outcomes = self
+            .acc
+            .food
+            .into_iter()
+            .filter(|(_, (_, k, _))| *k == WorldObjectKind::Food)
+            .map(|(id, (label, _, f))| FoodOutcome {
+                target_entity_id: DecimalU64(id),
+                first_ownership_tick: self.acc.first_ownership.get(&id).copied(),
+                paid_meal_ticks: meal_ticks.remove(&id).unwrap_or_default(),
+                target_label: label,
+                explicit_grab_acquisition_events: f.explicit_grab_acquisition_events,
+                ordinary_acquisition_events: f.ordinary_acquisition_events,
+                consumption_events: f.consumption_events,
+                nourished_meal_events: f.nourished_meal_events,
+            })
+            .collect();
         Ok(RoomEvaluationOutcome {
-            interval_observations: self.interval_observations,
+            interval_observations: self.acc.interval_observations,
             room_id: self.id,
             passed: assertions.iter().all(|v| v.passed),
             alive_at_end: alive,
-            decisions_executed: self.records.len(),
-            world_ticks_executed: self.records.len(),
+            decisions_executed: n,
+            world_ticks_executed: n,
             final_world_tick: DecimalU64(final_tick),
             assertions,
-            min_target_distances: self.minimum_distances,
-            paid_pickups: self.pickups,
-            food_outcomes: self
-                .food
-                .into_iter()
-                .filter(|(_, (_, kind, _))| *kind == WorldObjectKind::Food)
-                .map(|(id, (label, _, food))| FoodOutcome {
-                    target_entity_id: DecimalU64(id),
-                    first_ownership_tick: self.first_ownership.get(&id).copied(),
-                    paid_meal_ticks: self.meal_ticks.remove(&id).unwrap_or_default(),
-                    target_label: label,
-                    explicit_grab_acquisition_events: food.explicit_grab_acquisition_events,
-                    ordinary_acquisition_events: food.ordinary_acquisition_events,
-                    consumption_events: food.consumption_events,
-                    nourished_meal_events: food.nourished_meal_events,
-                })
-                .collect(),
-            navigation_outcome: self.navigation_outcome.map(NavigationOutcome::from),
-            creature_utterances: self.utterances.into_iter().map(|(_, u)| u).collect(),
+            min_target_distances: self.acc.minimum_distances,
+            paid_pickups: self.acc.pickups,
+            food_outcomes,
+            navigation_outcome: self.acc.navigation_outcome.map(NavigationOutcome::from),
+            creature_utterances: self.acc.utterances.into_iter().map(|(_, u)| u).collect(),
             decision_traces,
-            activations: include_activations.then_some(self.activations),
+            activations: include_activations.then_some(self.acc.activations),
             final_homeostasis,
         })
     }
 }
 
 impl ScenarioAssertion {
-    fn validate(
-        &self,
-        r: &RoomTargetResolver,
-        lexicon: &BTreeMap<String, LanguageTokenId>,
-        navigation: bool,
-    ) -> Result<()> {
+    fn validate(&self, r: &RoomTargetResolver, lex: &BTreeMap<String, LanguageTokenId>, nav: bool) -> Result<()> {
         use ScenarioAssertion::*;
         let (target, channel, within) = match self {
-            RequireRepresentativeAction {
-                target_label,
-                within_decisions,
-                ..
+            RequireRepresentativeAction { target_label, within_decisions, .. }
+            | ForbidRepresentativeAction { target_label, within_decisions, .. } => {
+                (target_label.as_deref(), None, Some(*within_decisions))
             }
-            | ForbidRepresentativeAction {
-                target_label,
-                within_decisions,
-                ..
-            } => (target_label.as_deref(), None, Some(*within_decisions)),
-            RequireMotorChannelAction {
-                channel,
-                target_label,
-                within_decisions,
-                ..
+            RequireMotorChannelAction { channel, target_label, within_decisions, .. }
+            | ForbidMotorChannelAction { channel, target_label, within_decisions, .. } => {
+                (target_label.as_deref(), Some(*channel), Some(*within_decisions))
             }
-            | ForbidMotorChannelAction {
-                channel,
-                target_label,
-                within_decisions,
-                ..
-            } => (
-                target_label.as_deref(),
-                Some(*channel),
-                Some(*within_decisions),
-            ),
-            RequireMinLogitMargin {
-                mask,
-                min_margin,
-                preferred_target_label,
-                ..
-            } => {
-                if !min_margin.is_finite() {
-                    return Err(Error::request("margin must be finite"));
-                }
-                (
-                    preferred_target_label.as_deref(),
-                    match mask {
-                        MarginMask::Representative => None,
-                        MarginMask::MotorChannel { channel } => Some(*channel),
-                    },
-                    None,
-                )
+            RequireMinLogitMargin { mask, min_margin, preferred_target_label, .. } => {
+                ensure(min_margin.is_finite(), "margin must be finite")?;
+                let ch = match mask {
+                    MarginMask::Representative => None,
+                    MarginMask::MotorChannel { channel } => Some(*channel),
+                };
+                (preferred_target_label.as_deref(), ch, None)
             }
-            RequireApproachTarget {
-                target_label,
-                min_distance_reduction,
-            } => {
-                if !min_distance_reduction.is_finite() || *min_distance_reduction < 0.0 {
-                    return Err(Error::request("invalid distance reduction"));
-                }
+            RequireApproachTarget { target_label, min_distance_reduction } => {
+                ensure(
+                    min_distance_reduction.is_finite() && *min_distance_reduction >= 0.0,
+                    "invalid distance reduction",
+                )?;
                 (Some(target_label.as_str()), None, None)
             }
-            RequireFoodConsumed {
-                target_label,
-                min_meals,
-            } => {
-                if *min_meals == 0 {
-                    return Err(Error::request("meal threshold must be positive"));
-                }
+            RequireFoodConsumed { target_label, min_meals } => {
+                ensure(*min_meals > 0, "meal threshold must be positive")?;
                 (target_label.as_deref(), None, None)
             }
-            RequireSpokenWord {
-                word,
-                within_decisions,
-            } => {
-                if !lexicon.contains_key(word) {
+            RequireSpokenWord { word, within_decisions } => {
+                if !lex.contains_key(word) {
                     return Err(Error::request(format!("unknown word {word:?}")));
                 }
                 (None, None, Some(*within_decisions))
             }
             ForbidCreatureSpeech { within_decisions } => (None, None, Some(*within_decisions)),
-            RequireNavigationCaptured | RequireNavigationTraversed if !navigation => {
-                return Err(Error::request(
-                    "navigation assertion needs a navigation task",
-                ));
+            RequireNavigationCaptured | RequireNavigationTraversed if !nav => {
+                return Err(Error::request("navigation assertion needs a navigation task"));
             }
             _ => (None, None, None),
         };
-        if channel.is_some_and(|v| v >= 6) || within == Some(0) {
-            return Err(Error::request("invalid channel or decision window"));
-        }
+        ensure(channel.is_none_or(|v| v < 6) && within != Some(0), "invalid channel or decision window")?;
         if let Some(label) = target {
             r.resolve(label)?;
         }
@@ -1890,157 +1509,67 @@ impl ScenarioAssertion {
 
     fn evaluate(&self, index: usize, run: &RoomRun) -> Result<AssertionOutcome> {
         use ScenarioAssertion::*;
-        let action =
-            |id: u32, target: &Option<String>, within: usize, ch: Option<u8>| -> Result<bool> {
-                let target = run.resolver.optional(target)?;
-                Ok(run.records.iter().take(within).any(|row| {
-                    let selected = ch.map_or(row.representative, |channel| {
-                        row.motors[usize::from(channel)]
-                    });
-                    row.candidates.get(usize::from(selected)).is_some_and(
-                        |(candidate_id, entity)| {
-                            *candidate_id == id && target.is_none_or(|t| Some(t) == *entity)
-                        },
-                    )
-                }))
-            };
-        let mut margin = None;
-        let mut margin_status = None;
+        let (mut margin, mut margin_status) = (None, None);
         let (kind, passed) = match self {
-            RequireRepresentativeAction {
-                action_id,
-                target_label,
-                within_decisions,
-            } => (
-                "require_representative_action",
-                action(*action_id, target_label, *within_decisions, None)?,
-            ),
-            ForbidRepresentativeAction {
-                action_id,
-                target_label,
-                within_decisions,
-            } => (
-                "forbid_representative_action",
-                !action(*action_id, target_label, *within_decisions, None)?,
-            ),
-            RequireMotorChannelAction {
-                channel,
-                action_id,
-                target_label,
-                within_decisions,
-            } => (
-                "require_motor_channel_action",
-                action(*action_id, target_label, *within_decisions, Some(*channel))?,
-            ),
-            ForbidMotorChannelAction {
-                channel,
-                action_id,
-                target_label,
-                within_decisions,
-            } => (
-                "forbid_motor_channel_action",
-                !action(*action_id, target_label, *within_decisions, Some(*channel))?,
-            ),
-            RequireMinLogitMargin {
-                mask,
-                preferred_action_id,
-                preferred_target_label,
-                min_margin,
-                at_decision,
-            } => {
-                let target = run.resolver.optional(preferred_target_label)?;
-                let status = if let Some(row) = run.records.get(*at_decision) {
-                    let mask = match mask {
-                        MarginMask::Representative => row.representative_mask,
-                        MarginMask::MotorChannel { channel } => {
-                            row.motor_masks[usize::from(*channel)]
-                        }
-                    };
-                    let (mut preferred, mut competitor) = (None::<f32>, None::<f32>);
-                    for (i, (&logit, (id, entity))) in
-                        row.logits.iter().zip(&row.candidates).enumerate()
-                    {
-                        if !logit.is_finite() || mask & (1 << i) == 0 {
-                            continue;
-                        }
-                        let entry = if id == preferred_action_id
-                            && target.is_none_or(|t| Some(t) == *entity)
-                        {
-                            &mut preferred
-                        } else {
-                            &mut competitor
-                        };
-                        if entry.is_none_or(|v| logit.total_cmp(&v).is_gt()) {
-                            *entry = Some(logit);
-                        }
-                    }
-                    match (preferred, competitor) {
-                        (Some(p), Some(c)) => {
-                            let difference = f64::from(p) - f64::from(c);
-                            margin = Some(difference);
-                            if difference >= f64::from(*min_margin) {
-                                "passed"
-                            } else {
-                                "below_margin"
-                            }
-                        }
-                        (None, Some(_)) => "missing_preferred",
-                        (Some(_), None) => "missing_competitor",
-                        (None, None) => "both_missing",
-                    }
-                } else {
-                    "decision_not_reached"
-                };
+            RequireRepresentativeAction { action_id, target_label, within_decisions }
+            | ForbidRepresentativeAction { action_id, target_label, within_decisions } => {
+                let forbid = matches!(self, ForbidRepresentativeAction { .. });
+                let hit = eval_action(run, *action_id, target_label, *within_decisions, None)?;
+                (if forbid { "forbid_representative_action" } else { "require_representative_action" }, hit ^ forbid)
+            }
+            RequireMotorChannelAction { channel, action_id, target_label, within_decisions }
+            | ForbidMotorChannelAction { channel, action_id, target_label, within_decisions } => {
+                let forbid = matches!(self, ForbidMotorChannelAction { .. });
+                let hit = eval_action(run, *action_id, target_label, *within_decisions, Some(*channel))?;
+                (if forbid { "forbid_motor_channel_action" } else { "require_motor_channel_action" }, hit ^ forbid)
+            }
+            RequireMinLogitMargin { mask, preferred_action_id, preferred_target_label, min_margin, at_decision } => {
+                let target = run.cfg.resolver.optional(preferred_target_label)?;
+                let status = eval_logit_margin(
+                    run.acc.records.get(*at_decision),
+                    *mask,
+                    *preferred_action_id,
+                    target,
+                    *min_margin,
+                    &mut margin,
+                );
                 margin_status = Some(status);
                 ("require_min_logit_margin", status == "passed")
             }
-            RequireApproachTarget {
-                target_label,
-                min_distance_reduction,
-            } => (
+            RequireApproachTarget { target_label, min_distance_reduction } => (
                 "require_approach_target",
-                run.initial_distances
+                run.acc
+                    .initial_distances
                     .get(target_label)
-                    .zip(run.minimum_distances.get(target_label))
+                    .zip(run.acc.minimum_distances.get(target_label))
                     .is_some_and(|(a, b)| a - b >= *min_distance_reduction),
             ),
-            RequireFoodConsumed {
-                target_label,
-                min_meals,
-            } => {
-                let target = run.resolver.optional(target_label)?;
-                (
-                    "require_food_consumed",
-                    run.food
-                        .iter()
-                        .filter(|(id, _)| target.is_none_or(|t| t.raw() == **id))
-                        .map(|(_, (_, _, m))| m.nourished_meal_events)
-                        .sum::<usize>()
-                        >= *min_meals as usize,
-                )
+            RequireFoodConsumed { target_label, min_meals } => {
+                let target = run.cfg.resolver.optional(target_label)?;
+                let sum: usize = run
+                    .acc
+                    .food
+                    .iter()
+                    .filter(|(id, _)| target.is_none_or(|t| t.raw() == **id))
+                    .map(|(_, (_, _, m))| m.nourished_meal_events)
+                    .sum();
+                ("require_food_consumed", sum >= *min_meals as usize)
             }
-            RequireSpokenWord {
-                word,
-                within_decisions,
-            } => (
+            RequireSpokenWord { word, within_decisions } => (
                 "require_spoken_word",
-                run.utterances.iter().any(|(index, u)| {
-                    *index < *within_decisions
-                        && u.token_ids.contains(&u32::from(run.lexicon[word].raw()))
+                run.acc.utterances.iter().any(|(i, u)| {
+                    *i < *within_decisions && u.token_ids.contains(&u32::from(run.cfg.lexicon[word].raw()))
                 }),
             ),
-            ForbidCreatureSpeech { within_decisions } => (
-                "forbid_creature_speech",
-                run.utterances.iter().all(|(i, _)| i >= within_decisions),
-            ),
-            RequireNavigationCaptured => (
-                "require_navigation_captured",
-                run.navigation_outcome.as_ref().is_some_and(|n| n.captured),
-            ),
-            RequireNavigationTraversed => (
-                "require_navigation_traversed",
-                run.navigation_outcome.as_ref().is_some_and(|n| n.traversed),
-            ),
+            ForbidCreatureSpeech { within_decisions } => {
+                ("forbid_creature_speech", run.acc.utterances.iter().all(|(i, _)| i >= within_decisions))
+            }
+            RequireNavigationCaptured => {
+                ("require_navigation_captured", run.acc.navigation_outcome.as_ref().is_some_and(|n| n.captured))
+            }
+            RequireNavigationTraversed => {
+                ("require_navigation_traversed", run.acc.navigation_outcome.as_ref().is_some_and(|n| n.traversed))
+            }
             RequireAliveAtEnd => ("require_alive_at_end", run.room.alive()),
         };
         Ok(AssertionOutcome {
@@ -2054,41 +1583,81 @@ impl ScenarioAssertion {
     }
 }
 
+fn eval_action(run: &RoomRun, id: u32, target: &Option<String>, within: usize, ch: Option<u8>) -> Result<bool> {
+    let target = run.cfg.resolver.optional(target)?;
+    Ok(run.acc.records.iter().take(within).any(|row| {
+        let sel = ch.map_or(row.b.representative_index, |c| row.b.motor_indices[usize::from(c)]);
+        row.candidates
+            .get(usize::from(sel))
+            .is_some_and(|(cid, ent)| *cid == id && target.is_none_or(|t| Some(t) == *ent))
+    }))
+}
+
+fn eval_logit_margin(
+    row: Option<&DecisionRecord>,
+    mask: MarginMask,
+    preferred_action_id: u32,
+    target: Option<WorldEntityId>,
+    min_margin: f32,
+    margin: &mut Option<f64>,
+) -> &'static str {
+    let Some(row) = row else {
+        return "decision_not_reached";
+    };
+    let bits = match mask {
+        MarginMask::Representative => row.b.representative_mask,
+        MarginMask::MotorChannel { channel } => row.b.motor_masks[usize::from(channel)],
+    };
+    let (mut pref, mut comp) = (None::<f32>, None::<f32>);
+    for (i, (&logit, (id, ent))) in row.b.logits.iter().zip(&row.candidates).enumerate() {
+        if !logit.is_finite() || bits & (1 << i) == 0 {
+            continue;
+        }
+        let slot =
+            if *id == preferred_action_id && target.is_none_or(|t| Some(t) == *ent) { &mut pref } else { &mut comp };
+        if slot.is_none_or(|v| logit.total_cmp(&v).is_gt()) {
+            *slot = Some(logit);
+        }
+    }
+    match (pref, comp) {
+        (Some(p), Some(c)) => {
+            let diff = f64::from(p) - f64::from(c);
+            *margin = Some(diff);
+            if diff >= f64::from(min_margin) {
+                "passed"
+            } else {
+                "below_margin"
+            }
+        }
+        (None, Some(_)) => "missing_preferred",
+        (Some(_), None) => "missing_competitor",
+        (None, None) => "both_missing",
+    }
+}
+
 #[cfg(test)]
 mod surface_chemical_tests {
     use super::*;
 
     #[test]
     fn spawn_prop_surface_chemical_is_backward_compatible_and_validated() {
-        let legacy: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
-            "label": "legacy_prop",
-            "kind": "token",
-            "position": { "x": 1.0, "y": 0.0, "z": 0.0 },
-            "nutrition": 0.0,
-            "hazard_pain": 0.0,
-            "radius": 0.5,
-            "token_id": 1
+        let legacy: ScenarioSpawnPropSpec = serde_json::from_value(json!({
+            "label": "legacy_prop", "kind": "token", "position": { "x": 1.0, "y": 0.0, "z": 0.0 },
+            "nutrition": 0.0, "hazard_pain": 0.0, "radius": 0.5, "token_id": 1
         }))
         .unwrap();
         assert_eq!(legacy.surface_chemical, None);
 
-        let scented_prop: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
-            "label": "crucible_scented_prop",
-            "kind": "token",
-            "position": { "x": 2.0, "y": 0.0, "z": 0.0 },
-            "nutrition": 0.0,
-            "hazard_pain": 0.0,
-            "radius": 0.6,
-            "token_id": 1,
-            "surface_temperature": -0.15,
-            "surface_color": [0.22, 0.62, 0.88],
-            "surface_material": [0.20, 0.35, 0.85],
-            "surface_chemical": [0.0, -0.85, 0.0]
+        let scented_prop: ScenarioSpawnPropSpec = serde_json::from_value(json!({
+            "label": "crucible_scented_prop", "kind": "token", "position": { "x": 2.0, "y": 0.0, "z": 0.0 },
+            "nutrition": 0.0, "hazard_pain": 0.0, "radius": 0.6, "token_id": 1,
+            "surface_temperature": -0.15, "surface_color": [0.22, 0.62, 0.88],
+            "surface_material": [0.20, 0.35, 0.85], "surface_chemical": [0.0, -0.85, 0.0]
         }))
         .unwrap();
         assert_eq!(scented_prop.surface_chemical, Some([0.0, -0.85, 0.0]));
 
-        let mut world = alife_world::HeadlessWorld::new(77);
+        let mut world = HeadlessWorld::new(77);
         let id = world
             .editor_spawn_object(WorldEditorSpawnSpec {
                 label: scented_prop.label.clone(),
@@ -2101,19 +1670,12 @@ mod surface_chemical_tests {
                 token_id: scented_prop.token_id,
             })
             .unwrap();
-        scented_prop
-            .apply_surface_properties(&mut world, id)
-            .unwrap();
-        assert_eq!(
-            world.entity(id).unwrap().grounded_physical.chemical,
-            [0.0, -0.85, 0.0]
-        );
+        scented_prop.apply_surface_properties(&mut world, id).unwrap();
+        assert_eq!(world.entity(id).unwrap().grounded_physical.chemical, [0.0, -0.85, 0.0]);
 
         let mut out_of_range = scented_prop.clone();
         out_of_range.surface_chemical = Some([0.0, -1.5, 0.0]);
-        assert!(out_of_range
-            .apply_surface_properties(&mut world, id)
-            .is_err());
+        assert!(out_of_range.apply_surface_properties(&mut world, id).is_err());
 
         let mut non_finite = scented_prop;
         non_finite.surface_chemical = Some([f32::NAN, 0.0, 0.0]);

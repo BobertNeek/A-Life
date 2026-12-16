@@ -1,42 +1,180 @@
 //! CPU care episodes reuse the native lesson world, prior and outcome observer.
 use crate::foundation_training::{
-    care_meal_completed, close_foundation_navigation_gate_in_world,
-    configure_foundation_scenario_with_food_need, expose_foundation_teacher_cue,
+    care_meal_completed, close_foundation_navigation_gate_in_world, configure_foundation_scenario_with_food_need,
+    expose_foundation_teacher_cue,
     food_outcome::{ownership, FoodOutcomeObservation, FoodOwnershipSnapshot},
-    grounded_navigation_completed, heard_foundation_teacher_cue, outcome_consumed,
-    relocate_unheld_foundation_food, teacher_outcome_blocked, teacher_outcome_moved,
-    write_foundation_lesson_prior_readiness, FoundationScenarioSetup,
+    grounded_navigation_completed, heard_foundation_teacher_cue, outcome_consumed, relocate_unheld_foundation_food,
+    teacher_outcome_blocked, teacher_outcome_moved, write_foundation_lesson_prior_readiness, FoundationScenarioSetup,
 };
 use crate::gpu_live_runtime::semantic_prior::RuntimeSemanticPrior;
 use crate::{FoundationFoodNeedCondition, FoundationFoodOutcome, FoundationTeacherLesson};
 use alife_core::{
-    ExperienceSequenceId, PerceptionFrameDraft, ScaffoldContractError, SensorProfile, Validate,
+    ExperienceSequenceId, OrganismId, PerceptionFrameDraft, ScaffoldContractError, SensorProfile, Validate, Vec3f,
+    WorldEntityId,
 };
-use alife_training::cpu::*;
-use serde_json::{json, Value};
+use alife_training::{cpu::*, PpoConfig};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
 mod admission;
 mod evaluation;
 mod founder;
-pub use founder::initialize_cpu_care_founder;
 mod layout;
-pub use layout::CpuCareLayout;
 mod round;
 pub use evaluation::*;
+pub use founder::initialize_cpu_care_founder;
+pub use layout::CpuCareLayout;
 pub use round::*;
 type Result<T> = CpuContinuationResult<T>;
 
-pub const CPU_CARE_FRESHNESS_UNKNOWN_CLAIM_SCOPE: &str = "historical freshness unknown; disclosed exclusions only; no claim of unseen-seed generalization or synergy";
-const UNKNOWN_FRESHNESS_CONTEXT_FIELDS: [&str; 3] =
-    ["known_exclusions", "seed_admission", "claim_scope"];
+pub const CPU_CARE_FRESHNESS_UNKNOWN_CLAIM_SCOPE: &str =
+    "historical freshness unknown; disclosed exclusions only; no claim of unseen-seed generalization or synergy";
+const UNKNOWN_FRESHNESS_CONTEXT_FIELDS: [&str; 3] = ["known_exclusions", "seed_admission", "claim_scope"];
+const SOURCE_CORE_FILES: &str = "cpu-cycle.json trained.alife-foundation actor-checkpoint.json value-checkpoint.json";
+const CARE_BASE_ARTIFACTS: &str = "care-trace.json care-prior-lives.json care-episode.json collection-policy.alife-foundation collection-compiler-inputs.json collection-actor-checkpoint.json initial-value-checkpoint.json";
 
-fn add_unknown_freshness_context(value: &mut Value, known_exclusions: bool) {
+fn ok(c: bool, msg: &str) -> Result<()> {
+    if !c {
+        return Err(msg.into());
+    }
+    Ok(())
+}
+fn json_eq(a: &Value, e: Value) -> bool {
+    e.as_object().is_some_and(|m| m.iter().all(|(k, v)| a[k] == *v))
+}
+fn j_str<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().ok_or_else(|| format!("missing {k}").into())
+}
+fn j_u64(v: &Value, k: &str) -> Result<u64> {
+    v[k].as_u64().ok_or_else(|| format!("missing {k}").into())
+}
+fn j_arr<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>> {
+    v[k].as_array().ok_or_else(|| format!("missing {k}").into())
+}
+fn j_obj<'a>(v: &'a Value, k: &str) -> Result<&'a Map<String, Value>> {
+    v[k].as_object().ok_or_else(|| format!("missing {k}").into())
+}
+fn j_as<T: DeserializeOwned>(v: &Value) -> Result<T> {
+    Ok(serde_json::from_value(v.clone())?)
+}
+fn sha(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+fn sha_json(domain: &[u8], v: &impl Serialize) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(domain);
+    serde_json::to_writer(&mut h, v)?;
+    Ok(h.finalize().into())
+}
+fn sha_val(v: &impl Serialize) -> Result<String> {
+    let mut h = Sha256::new();
+    serde_json::to_writer(&mut h, v)?;
+    Ok(format!("{:x}", h.finalize()))
+}
+fn file_sha(p: &Path) -> Result<String> {
+    let m = fs::symlink_metadata(p)?;
+    ok(m.is_file() && !m.file_type().is_symlink(), "bad file")?;
+    let (mut f, mut h) = (fs::File::open(p)?, Sha256::new());
+    ok(io::copy(&mut f, &mut h)? == m.len(), "file changed")?;
+    Ok(format!("{:x}", h.finalize()))
+}
+fn check_hashes<K: AsRef<Path>>(base: Option<&Path>, map: &BTreeMap<K, String>, msg: &str) -> Result<()> {
+    for (k, exp) in map {
+        let p = base.map_or_else(|| k.as_ref().to_path_buf(), |b| b.join(k.as_ref()));
+        ok(file_sha(&p)? == *exp, msg)?;
+    }
+    Ok(())
+}
+fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn read_ev(p: &Path) -> Result<Value> {
+    Ok(crate::foundation_training_cycle::read_native_cpu_care_evidence(p)?.1)
+}
+fn ev_at(dir: &Path, name: &str) -> Result<Value> {
+    read_ev(&dir.join(name))
+}
+fn json_at<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
+    Ok(serde_json::from_slice(&fs::read(dir.join(name))?)?)
+}
+fn sha_at(dir: &Path, name: &str) -> Result<String> {
+    Ok(sha(&fs::read(dir.join(name))?))
+}
+fn ppo_cfg(temperature: f32) -> PpoConfig {
+    PpoConfig { temperature, ..Default::default() }
+}
+fn private_name(out: &Path) -> Result<String> {
+    let p = cpu_private_checkpoint_path(out)?;
+    Ok(p.file_name().and_then(|s| s.to_str()).ok_or("bad path")?.into())
+}
+fn merge_json(dst: &mut Value, patch: Value) {
+    if let (Some(d), Value::Object(s)) = (dst.as_object_mut(), patch) {
+        d.extend(s);
+    }
+}
+fn is_care_lesson(l: FoundationTeacherLesson) -> bool {
+    use FoundationTeacherLesson as L;
+    matches!(l, L::EatHeldFood | L::EatReachableFood | L::Feeding | L::ObstacleNavigation | L::RelocatedFood)
+}
+fn is_rich_lesson(l: FoundationTeacherLesson) -> bool {
+    matches!(l, FoundationTeacherLesson::EatHeldFood | FoundationTeacherLesson::EatReachableFood)
+}
+fn founder_entity(w: &alife_world::HeadlessWorld) -> Result<(OrganismId, WorldEntityId)> {
+    w.organism_entity_ids().first().copied().ok_or_else(|| "founder missing".into())
+}
+fn entity_pos(w: &alife_world::HeadlessWorld, id: WorldEntityId) -> Result<Vec3f> {
+    Ok(w.entity(id).ok_or("entity missing")?.position)
+}
+fn add_unknown_freshness_context(v: &mut Value, known_exclusions: bool) {
     if known_exclusions {
-        value["known_exclusions"] = json!(true);
-        value["seed_admission"] =
-            json!({"policy":"known-exclusions","historical_freshness":"unknown"});
-        value["claim_scope"] = json!(CPU_CARE_FRESHNESS_UNKNOWN_CLAIM_SCOPE);
+        let ctx = json!({"known_exclusions":true,
+            "seed_admission":{"policy":"known-exclusions","historical_freshness":"unknown"},
+            "claim_scope":CPU_CARE_FRESHNESS_UNKNOWN_CLAIM_SCOPE});
+        merge_json(v, ctx);
+    }
+}
+fn check_geometry(
+    l: FoundationTeacherLesson,
+    off: Option<[f32; 2]>,
+    lay: Option<&CpuCareLayout>,
+    need: FoundationFoodNeedCondition,
+) -> Result<()> {
+    validate_food_offset(l, off)?;
+    if let Some(layout) = lay {
+        layout.validate(l, off)?;
+    }
+    need.validate_lesson(Some(l))?;
+    Ok(())
+}
+fn care_req(
+    previous: Option<PathBuf>,
+    output: PathBuf,
+    seed_history: Option<PathBuf>,
+    seed: u64,
+    decisions: usize,
+    temperature: f32,
+    lesson: FoundationTeacherLesson,
+) -> CpuCareRequest {
+    CpuCareRequest {
+        previous,
+        output,
+        seed,
+        decisions,
+        temperature,
+        lesson,
+        food_need_condition: FoundationFoodNeedCondition::default(),
+        food_offset: None,
+        layout: None,
+        seed_history,
+        known_exclusions: false,
+        record_diagnostic_replay: false,
+        fixture: false,
     }
 }
 
@@ -59,120 +197,66 @@ pub struct CpuCareRequest {
     pub fixture: bool,
 }
 
-pub fn reconcile_cpu_care_attempt(lane: &std::path::Path) -> Result<Value> {
+pub fn reconcile_cpu_care_attempt(lane: &Path) -> Result<Value> {
     admission::reconcile(lane)
 }
-
-pub fn validate_cpu_care_output(output: &std::path::Path) -> Result<Value> {
-    let receipt = crate::foundation_training_cycle::read_native_cpu_care_evidence(
-        &output.join("cpu-cycle.json"),
-    )?
-    .1;
+pub fn validate_cpu_care_output(output: &Path) -> Result<Value> {
+    let receipt = ev_at(output, "cpu-cycle.json")?;
     admission::validate_care_output(output, &receipt)?;
     Ok(receipt)
 }
-
 pub(crate) fn trained_care_meal_completed(
     summary: &FoundationFoodOutcome,
     train_rows: usize,
     meal_rows: &[usize],
 ) -> bool {
-    meal_rows.iter().any(|row| *row < train_rows)
-        && care_meal_completed(Some(summary), summary.organism, summary.target)
+    meal_rows.iter().any(|r| *r < train_rows) && care_meal_completed(Some(summary), summary.organism, summary.target)
 }
-
 /// Keep authored geometry bounded and distinct from immediate held-food lessons.
-pub(crate) fn validate_food_offset(
-    lesson: FoundationTeacherLesson,
-    offset: Option<[f32; 2]>,
-) -> Result<()> {
+pub(crate) fn validate_food_offset(lesson: FoundationTeacherLesson, offset: Option<[f32; 2]>) -> Result<()> {
     if let Some([x, z]) = offset {
-        if lesson != FoundationTeacherLesson::Feeding
-            || !x.is_finite()
-            || !z.is_finite()
-            || !(0.5..=8.0).contains(&x.hypot(z))
-        {
-            return Err(
-                "food_offset requires feeding and finite X/Z distance in 0.5..=8 world units"
-                    .into(),
-            );
-        }
+        let valid = lesson == FoundationTeacherLesson::Feeding
+            && x.is_finite()
+            && z.is_finite()
+            && (0.5..=8.0).contains(&x.hypot(z));
+        ok(valid, "food_offset requires feeding and 0.5..=8m")?;
     }
     Ok(())
 }
-
-fn prepare_care_episode(request: CpuCareRequest) -> Result<(CpuContinuationConfig, CareEpisode)> {
-    if !matches!(
-        request.lesson,
-        FoundationTeacherLesson::EatHeldFood
-            | FoundationTeacherLesson::EatReachableFood
-            | FoundationTeacherLesson::Feeding
-            | FoundationTeacherLesson::ObstacleNavigation
-            | FoundationTeacherLesson::RelocatedFood
-    ) || !(1..=128).contains(&request.decisions)
-        || (!request.fixture && request.seed_history.is_none())
-        || request.fixture && (request.known_exclusions || request.seed_history.is_some())
-    {
-        return Err("CPU care requires an explicit supported care lesson, 1..=128 decisions and exact seed history (or an unreserved development fixture)".into());
-    }
-    validate_food_offset(request.lesson, request.food_offset)?;
-    if let Some(layout) = &request.layout {
-        layout.validate(request.lesson, request.food_offset)?;
-    }
-    request
-        .food_need_condition
-        .validate_lesson(Some(request.lesson))?;
-    let config = CpuContinuationConfig {
-        previous: request.previous.clone(),
-        output: request.output.clone(),
-        seed: request.seed,
-        ticks: request.decisions + 1,
-        temperature: request.temperature,
-        fixture: request.fixture,
+fn prepare_care_episode(req: CpuCareRequest) -> Result<(CpuContinuationConfig, CareEpisode)> {
+    let hist =
+        if req.fixture { !req.known_exclusions && req.seed_history.is_none() } else { req.seed_history.is_some() };
+    let valid = is_care_lesson(req.lesson) && (1..=128).contains(&req.decisions) && hist;
+    ok(valid, "invalid care lesson, dose, or seed history")?;
+    check_geometry(req.lesson, req.food_offset, req.layout.as_ref(), req.food_need_condition)?;
+    let cfg = CpuContinuationConfig {
+        previous: req.previous.clone(),
+        output: req.output.clone(),
+        seed: req.seed,
+        ticks: req.decisions + 1,
+        temperature: req.temperature,
+        fixture: req.fixture,
     };
-    let episode = CareEpisode {
-        request,
-        scenario: None,
-        prior: None,
-        summary: None,
-        ownership_before: None,
-        traces: Vec::new(),
-        meal_rows: Vec::new(),
-        navigation_rows: Vec::new(),
-        relocation_row: None,
-        relocation_target: None,
-        cue_frames: 0,
-        generic_consumed: 0,
-        reservation: None,
-        collection_binding: None,
-        explicit_deterministic_prior: false,
-        assessment: false,
-    };
-    Ok((config, episode))
+    Ok((cfg, CareEpisode { request: req, s: CareState::default() }))
 }
-
 pub fn run_cpu_care(request: CpuCareRequest) -> Result<Value> {
     run_cpu_care_with_replay_execution(request, CpuReplayExecution::Reference)
 }
-
 /// Explicit CPU training replay scheduling; collection and admission stay unchanged.
-pub fn run_cpu_care_with_replay_execution(
-    request: CpuCareRequest,
-    execution: CpuReplayExecution,
-) -> Result<Value> {
-    let (config, mut episode) = prepare_care_episode(request)?;
-    let result = run_cpu_continuation_with_replay_execution(config, &mut episode, execution);
-    if let Some(reservation) = episode.reservation.as_mut() {
-        match &result {
-            Ok(receipt) => reservation.accept(receipt)?,
-            Err(error) => reservation.fail(&error.to_string())?,
+pub fn run_cpu_care_with_replay_execution(request: CpuCareRequest, execution: CpuReplayExecution) -> Result<Value> {
+    let (config, mut ep) = prepare_care_episode(request)?;
+    let res = run_cpu_continuation_with_replay_execution(config, &mut ep, execution);
+    if let Some(r) = ep.s.reservation.as_mut() {
+        match &res {
+            Ok(receipt) => r.accept(receipt)?,
+            Err(error) => r.fail(&error.to_string())?,
         }
     }
-    result
+    res
 }
 
-struct CareEpisode {
-    request: CpuCareRequest,
+#[derive(Default)]
+struct CareState {
     scenario: Option<FoundationScenarioSetup>,
     prior: Option<RuntimeSemanticPrior>,
     summary: Option<FoundationFoodOutcome>,
@@ -181,7 +265,7 @@ struct CareEpisode {
     meal_rows: Vec<usize>,
     navigation_rows: Vec<(bool, bool, bool)>,
     relocation_row: Option<usize>,
-    relocation_target: Option<alife_core::Vec3f>,
+    relocation_target: Option<Vec3f>,
     cue_frames: usize,
     generic_consumed: usize,
     reservation: Option<admission::CareSeedReservation>,
@@ -189,30 +273,30 @@ struct CareEpisode {
     explicit_deterministic_prior: bool,
     assessment: bool,
 }
-
+struct CareEpisode {
+    request: CpuCareRequest,
+    s: CareState,
+}
 impl CareEpisode {
-    fn private_life_archive(
-        &self,
-        host: &CpuCanonicalHost,
-        output: &std::path::Path,
-    ) -> Result<(String, Value)> {
-        let policy_sha = format!(
-            "{:x}",
-            Sha256::digest(std::fs::read(
-                output.join("collection-policy.alife-foundation")
-            )?)
-        );
+    fn tag_row(row: &mut Value, i: usize, train_rows: usize, assessment: bool) {
+        row["loss_row"] = json!(!assessment && i < train_rows);
+        if assessment {
+            row["evaluation_row"] = json!(i < train_rows);
+            row["bootstrap_row"] = json!(i >= train_rows);
+            row["teacher_heard"] = json!(false);
+        }
+    }
+    fn private_life_archive(&self, host: &CpuCanonicalHost, out: &Path) -> Result<(String, Value)> {
+        let policy_sha = sha_at(out, "collection-policy.alife-foundation")?;
         let mut lives = BTreeMap::new();
-        if let Some(prior) = self.prior.as_ref() {
-            for record in host.world().organism_registry().iter() {
-                lives.insert(
-                    record.organism_id().raw(),
-                    prior.snapshot(record.organism_id().raw())?,
-                );
+        if let Some(prior) = self.s.prior.as_ref() {
+            for rec in host.world().organism_registry().iter() {
+                let id = rec.organism_id().raw();
+                lives.insert(id, prior.snapshot(id)?);
             }
         }
         let archive = json!({"schema":1,"collection_policy_sha256":policy_sha,
-            "provider_identity":self.prior.as_ref().map(|p| &p.metrics.provider_identity),
+            "provider_identity":self.s.prior.as_ref().map(|p| &p.metrics.provider_identity),
             "world_tick":host.world().tick(),"lives":lives,
             "restore_contract":"restore host checkpoint under collection policy and restore_life for the same organism before further dispatch"});
         Ok((policy_sha, archive))
@@ -224,38 +308,20 @@ impl CpuEpisodeHooks for CareEpisode {
         &mut self,
         host: &CpuCanonicalHost,
         _founder: &CpuFoundationTrainer,
-        output: &std::path::Path,
+        out: &Path,
     ) -> Result<()> {
-        let (_, archive) = self.private_life_archive(host, output)?;
-        admission::write_atomic(&output.join("care-prior-lives.json"), &archive).map_err(
-            |error| {
-                format!(
-                    "care prior recovery archive at {} could not be sealed: {error}",
-                    output.display()
-                )
-            },
-        )?;
-        if self.assessment {
-            let rows = self
-                .traces
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    let mut row = row.clone();
-                    row["loss_row"] = json!(false);
-                    row["evaluation_row"] = json!(i < self.request.decisions);
-                    row["bootstrap_row"] = json!(i >= self.request.decisions);
-                    row["teacher_heard"] = json!(false);
-                    row
-                })
-                .collect::<Vec<_>>();
-            admission::write_atomic(
-                &output.join("care-trace.json"),
-                &json!({
-                    "schema":1,"backend":"native-cpu","lesson":self.request.lesson,
-                    "complete":false,"recovery_prefix":true,"world_tick":host.world().tick(),"rows":rows
-                }),
-            )?;
+        let (_, archive) = self.private_life_archive(host, out)?;
+        admission::write_atomic(&out.join("care-prior-lives.json"), &archive)
+            .map_err(|e| format!("care prior recovery archive at {} failed: {e}", out.display()))?;
+        if self.s.assessment {
+            let (d, s) = (self.request.decisions, &self.s);
+            let mut rows = s.traces.clone();
+            for (i, r) in rows.iter_mut().enumerate() {
+                Self::tag_row(r, i, d, true);
+            }
+            let tr = json!({"schema":1,"backend":"native-cpu","lesson":self.request.lesson,
+                "complete":false,"recovery_prefix":true,"world_tick":host.world().tick(),"rows":rows});
+            admission::write_atomic(&out.join("care-trace.json"), &tr)?;
         }
         Ok(())
     }
@@ -267,164 +333,110 @@ impl CpuEpisodeHooks for CareEpisode {
     }
     fn admit(
         &mut self,
-        config: &CpuContinuationConfig,
+        cfg: &CpuContinuationConfig,
         _source: Option<&Value>,
         _hashes: &BTreeMap<String, String>,
     ) -> Result<Value> {
-        if config.fixture {
-            return Ok(
-                json!({"allocation":"development-fixture-only","historical_freshness":"unknown"}),
-            );
+        let req = &self.request;
+        if cfg.fixture {
+            return Ok(json!({"allocation":"development-fixture-only","historical_freshness":"unknown"}));
         }
-        if self.assessment {
-            let provenance =
-                crate::foundation_training_cycle::admit_native_cpu_care_assessment_seed(
-                    config
-                        .previous
-                        .as_deref()
-                        .ok_or("assessment source missing")?,
-                    self.request
-                        .seed_history
-                        .as_deref()
-                        .ok_or("assessment history missing")?,
-                    &config.output,
-                    config.seed,
-                    self.request.known_exclusions,
-                )?;
+        if self.s.assessment {
+            let prev = cfg.previous.as_deref().ok_or("source missing")?;
+            let hist = req.seed_history.as_deref().ok_or("history missing")?;
+            let p = crate::foundation_training_cycle::admit_native_cpu_care_assessment_seed(
+                prev,
+                hist,
+                &cfg.output,
+                cfg.seed,
+                req.known_exclusions,
+            )?;
             return Ok(json!({"allocation":"assessment-no-training",
-                "seed_admission":provenance["seed_admission"],"source_sha256":provenance["source_sha256"]}));
+                "seed_admission":p["seed_admission"],"source_sha256":p["source_sha256"]}));
         }
-        let reservation = match &self.collection_binding {
-            Some((assignment, plan)) => admission::CareSeedReservation::reserve_collection(
-                config,
-                &self.request,
-                assignment,
-                *plan,
-            )?,
-            None => admission::CareSeedReservation::reserve(config, &self.request)?,
+        let r = match &self.s.collection_binding {
+            Some((a, p)) => admission::CareSeedReservation::reserve_collection(cfg, req, a, *p)?,
+            None => admission::CareSeedReservation::reserve(cfg, req)?,
         };
-        let provenance = reservation.provenance["seed_admission"].clone();
-        self.reservation = Some(reservation);
-        Ok(provenance)
+        let prov = r.provenance["seed_admission"].clone();
+        self.s.reservation = Some(r);
+        Ok(prov)
     }
     fn validate_policy(&mut self, founder: &CpuFoundationTrainer) -> Result<()> {
-        if founder.phenotype().sensor_profile() != SensorProfile::GroundedTerrainVisionV1 {
-            return Err("CPU care requires the retained grounded natural-senses policy; sensor conversion is not continuation".into());
-        }
-        self.prior = if self.assessment {
+        let (req, s) = (&self.request, &mut self.s);
+        let grounded = founder.phenotype().sensor_profile() == SensorProfile::GroundedTerrainVisionV1;
+        ok(grounded, "CPU care requires grounded natural-senses")?;
+        s.prior = if s.assessment {
             None
-        } else if self.explicit_deterministic_prior {
-            Some(RuntimeSemanticPrior::deterministic_for_training(
-                self.request.seed,
-            ))
+        } else if s.explicit_deterministic_prior {
+            Some(RuntimeSemanticPrior::deterministic_for_training(req.seed))
         } else {
-            RuntimeSemanticPrior::from_environment(self.request.seed, true)?
+            RuntimeSemanticPrior::from_environment(req.seed, true)?
         };
-        if matches!(
-            self.request.lesson,
-            FoundationTeacherLesson::EatHeldFood | FoundationTeacherLesson::EatReachableFood
-        ) {
-            if let Some(prior) = self.prior.as_mut() {
-                prior.require_rich_information();
+        if is_rich_lesson(req.lesson) {
+            if let Some(p) = s.prior.as_mut() {
+                p.require_rich_information();
             }
         }
         Ok(())
     }
     fn prepare_world(&mut self, world: &mut alife_world::HeadlessWorld) -> Result<()> {
-        let food_position = if let Some(layout) = &self.request.layout {
+        let (req, s) = (&self.request, &mut self.s);
+        let food_pos = if let Some(layout) = &req.layout {
             Some(layout.prepare(world)?)
-        } else if let Some([x, z]) = self.request.food_offset {
-            // Resolve against the same grounded origin used by the constructor.
-            // Its second grounding call is a no-op once terrain exists.
+        } else if let Some([x, z]) = req.food_offset {
             crate::foundation_training::ground_foundation_training_world(world)?;
-            let founder = world
-                .organism_entity_ids()
-                .first()
-                .ok_or("care founder missing")?
-                .1;
-            let origin = world
-                .entity(founder)
-                .ok_or("care founder missing")?
-                .position;
-            Some([origin.x + x, origin.z + z])
+            let o = entity_pos(world, founder_entity(world)?.1)?;
+            Some([o.x + x, o.z + z])
         } else {
             None
         };
-        let mut scenario = configure_foundation_scenario_with_food_need(
+        let mut sc = configure_foundation_scenario_with_food_need(
             world,
-            self.request.seed,
-            Some(self.request.lesson),
-            food_position,
+            req.seed,
+            Some(req.lesson),
+            food_pos,
             true,
-            self.request.food_need_condition,
+            req.food_need_condition,
         )?;
-        if self.assessment {
+        if s.assessment {
             evaluation::ensure_no_teacher(world)?;
-            scenario.silent_request = true;
-            scenario.teacher_cue_tokens.clear();
+            sc.silent_request = true;
+            sc.teacher_cue_tokens.clear();
         }
-        let learner = world
-            .organism_entity_ids()
-            .first()
-            .ok_or("care learner missing")?
-            .0;
-        if self.request.lesson == FoundationTeacherLesson::RelocatedFood {
-            let body = world.organism_entity_ids()[0].1;
-            let origin = world.entity(body).ok_or("learner body missing")?.position;
-            let start = world.entity(scenario.food).ok_or("food missing")?.position;
-            // One sideways relocation, not continuous pursuit or an action hint.
-            let side = if self.request.seed & 1 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            self.relocation_target = Some(alife_core::Vec3f::new(
-                origin.x - side * (start.z - origin.z),
-                start.y,
-                origin.z + side * (start.x - origin.x),
-            ));
+        let (learner, body) = founder_entity(world)?;
+        if req.lesson == FoundationTeacherLesson::RelocatedFood {
+            let (o, st) = (entity_pos(world, body)?, entity_pos(world, sc.food)?);
+            let k = [-1.0, 1.0][usize::from(req.seed & 1 == 0)];
+            s.relocation_target = Some(Vec3f::new(o.x - k * (st.z - o.z), st.y, o.z + k * (st.x - o.x)));
         }
-        self.summary = Some(FoundationFoodOutcome::new(learner, scenario.food));
-        self.scenario = Some(scenario);
+        s.summary = Some(FoundationFoodOutcome::new(learner, sc.food));
+        s.scenario = Some(sc);
         Ok(())
     }
-    fn before_step(
-        &mut self,
-        host: &mut CpuCanonicalHost,
-        founder: &CpuFoundationTrainer,
-    ) -> Result<()> {
-        let scenario = self.scenario.as_ref().ok_or("care scene is not prepared")?;
-        close_foundation_navigation_gate_in_world(host.world_mut(), scenario)?;
-        if self.relocation_row.is_none()
-            && host
-                .world()
-                .tick()
-                .raw()
-                .saturating_sub(scenario.start_tick)
-                >= 2
-        {
-            if let Some(position) = self.relocation_target {
-                if relocate_unheld_foundation_food(host.world_mut(), scenario.food, position)? {
-                    self.relocation_row = Some(self.traces.len());
-                }
+    fn before_step(&mut self, host: &mut CpuCanonicalHost, founder: &CpuFoundationTrainer) -> Result<()> {
+        let (req, s) = (&self.request, &mut self.s);
+        let sc = s.scenario.as_ref().ok_or("care scene missing")?;
+        close_foundation_navigation_gate_in_world(host.world_mut(), sc)?;
+        let elapsed = host.world().tick().raw().saturating_sub(sc.start_tick);
+        if let Some(pos) = s.relocation_target.filter(|_| s.relocation_row.is_none() && elapsed >= 2) {
+            if relocate_unheld_foundation_food(host.world_mut(), sc.food, pos)? {
+                s.relocation_row = Some(s.traces.len());
             }
         }
-        if self.assessment {
+        if s.assessment {
             evaluation::ensure_no_teacher(host.world())?;
         } else {
-            expose_foundation_teacher_cue(host.world_mut(), scenario)?;
+            expose_foundation_teacher_cue(host.world_mut(), sc)?;
         }
-        if matches!(
-            self.request.lesson,
-            FoundationTeacherLesson::EatHeldFood | FoundationTeacherLesson::EatReachableFood
-        ) {
-            if let Some(prior) = self.prior.as_mut() {
-                for (draft, sequence) in host.semantic_prior_inputs(founder)? {
-                    prior.prime_with_receipt(draft, sequence)?;
+        if is_rich_lesson(req.lesson) {
+            if let Some(p) = s.prior.as_mut() {
+                for (draft, seq) in host.semantic_prior_inputs(founder)? {
+                    p.prime_with_receipt(draft, seq)?;
                 }
             }
         }
-        self.ownership_before = ownership(host.world(), scenario.food);
+        s.ownership_before = ownership(host.world(), sc.food);
         Ok(())
     }
     fn prepare_draft(
@@ -432,7 +444,7 @@ impl CpuEpisodeHooks for CareEpisode {
         draft: PerceptionFrameDraft,
         sequence: ExperienceSequenceId,
     ) -> std::result::Result<PerceptionFrameDraft, ScaffoldContractError> {
-        match self.prior.as_mut() {
+        match self.s.prior.as_mut() {
             Some(prior) => prior.prepare(draft, sequence),
             None => Ok(draft),
         }
@@ -443,97 +455,74 @@ impl CpuEpisodeHooks for CareEpisode {
         founder: &CpuFoundationTrainer,
         step: &CpuCanonicalStep,
     ) -> Result<()> {
-        if self.assessment {
+        let (req, s) = (&self.request, &mut self.s);
+        if s.assessment {
             evaluation::ensure_no_teacher(host.world())?;
         }
-        let scenario = self.scenario.as_ref().ok_or("care scene missing")?;
-        let summary = self
-            .summary
-            .as_mut()
-            .ok_or("care outcome identity missing")?;
+        let sc = s.scenario.as_ref().ok_or("care scene missing")?;
+        let sum = s.summary.as_mut().ok_or("care outcome missing")?;
         for row in &step.decisions {
             row.patch.validate_contract()?;
+            let (dec, outc) = (row.patch.decision(), row.patch.outcome());
             let frame = row.patch.pre_action().perception();
-            if self.assessment && evaluation::teacher_heard(frame) {
-                return Err("assessment heard a teacher; retain private recovery without qualifying results".into());
+            let heard_t = s.assessment && evaluation::teacher_heard(frame);
+            ok(!heard_t, "assessment heard a teacher")?;
+            let ev = dec.neural_evidence()?;
+            let id_ok = row.organism_id == sum.organism
+                && frame.organism_id() == row.organism_id
+                && dec.policy_backend() == alife_core::PolicyBackend::NeuralClosedLoopCpu
+                && ev.frame_digest == frame.frame_digest();
+            ok(id_ok, "inconsistent CPU learner identity")?;
+            if let Some(p) = s.prior.as_mut() {
+                let seq = row.patch.header().sequence_id.raw();
+                p.record_encoded_decision_input(frame, seq, ev.dispatch_generation, founder.phenotype());
             }
-            let evidence = row.patch.decision().neural_evidence()?;
-            if row.organism_id != summary.organism
-                || frame.organism_id() != row.organism_id
-                || row.patch.decision().policy_backend()
-                    != alife_core::PolicyBackend::NeuralClosedLoopCpu
-                || evidence.frame_digest != frame.frame_digest()
-            {
-                return Err("care replay has inconsistent CPU learner identity".into());
-            }
-            if let Some(prior) = self.prior.as_mut() {
-                prior.record_encoded_decision_input(
-                    frame,
-                    row.patch.header().sequence_id.raw(),
-                    evidence.dispatch_generation,
-                    founder.phenotype(),
-                );
-            }
-            self.cue_frames += usize::from(heard_foundation_teacher_cue(
-                frame,
-                &scenario.teacher_cue_tokens,
-            ));
-            self.generic_consumed += usize::from(outcome_consumed(row.patch.outcome()));
-            let observation = FoodOutcomeObservation {
-                organism: summary.organism,
-                target: summary.target,
+            s.cue_frames += usize::from(heard_foundation_teacher_cue(frame, &sc.teacher_cue_tokens));
+            s.generic_consumed += usize::from(outcome_consumed(outc));
+            let obs = FoodOutcomeObservation {
+                organism: sum.organism,
+                target: sum.target,
                 decision_tick: step.tick_before,
                 outcome_tick: step.tick_after,
-                before: self.ownership_before,
-                after: ownership(host.world(), summary.target),
+                before: s.ownership_before,
+                after: ownership(host.world(), sum.target),
             };
-            let before = summary.nourished_meal_events;
-            let before_acquisitions = summary.ordinary_acquisition_events;
-            let before_consumptions = summary.consumption_events;
-            summary.observe(observation, &row.patch);
-            let index = self.traces.len();
-            if summary.nourished_meal_events > before {
-                self.meal_rows.push(index);
+            let b = (sum.nourished_meal_events, sum.ordinary_acquisition_events, sum.consumption_events);
+            sum.observe(obs, &row.patch);
+            let (idx, meal) = (s.traces.len(), sum.nourished_meal_events > b.0);
+            if meal {
+                s.meal_rows.push(idx);
             }
-            let mut trace = json!({"row":index,"organism":row.organism_id,"sequence":row.patch.header().sequence_id,
+            let mut tr = json!({"row":idx,"organism":row.organism_id,"sequence":row.patch.header().sequence_id,
                 "decision_tick":step.tick_before,"outcome_tick":step.tick_after,
-                "frame_digest":frame.frame_digest(),"dispatch_generation":evidence.dispatch_generation,
-                "action":row.patch.decision().selected_action,"bundle":row.patch.selected_bundle(),
-                "outcome":row.patch.outcome(),"ppo_action":row.action,
-                "nourished_meal":summary.nourished_meal_events>before});
-            if self.assessment {
-                trace["acquisition_event"] =
-                    json!(summary.ordinary_acquisition_events > before_acquisitions);
-                trace["consumption_event"] =
-                    json!(summary.consumption_events > before_consumptions);
+                "frame_digest":frame.frame_digest(),"dispatch_generation":ev.dispatch_generation,
+                "action":dec.selected_action,"bundle":row.patch.selected_bundle(),
+                "outcome":outc,"ppo_action":row.action,"nourished_meal":meal});
+            if s.assessment {
+                tr["acquisition_event"] = json!(sum.ordinary_acquisition_events > b.1);
+                tr["consumption_event"] = json!(sum.consumption_events > b.2);
             }
-            if self.request.lesson == FoundationTeacherLesson::RelocatedFood {
-                trace["food_relocated"] = json!(self.relocation_row.is_some());
-                trace["food_position"] = json!(host
-                    .world()
-                    .entity(summary.target)
-                    .map(|food| food.position));
+            match req.lesson {
+                FoundationTeacherLesson::RelocatedFood => {
+                    tr["food_relocated"] = json!(s.relocation_row.is_some());
+                    tr["food_position"] = json!(host.world().entity(sum.target).map(|f| f.position));
+                }
+                FoundationTeacherLesson::ObstacleNavigation => {
+                    let vis = frame.candidates().iter().any(|c| c.target.entity == Some(sum.target));
+                    let (blk, mov) = (teacher_outcome_blocked(outc), teacher_outcome_moved(outc));
+                    s.navigation_rows.push((vis, blk, mov));
+                    tr["food_visible"] = json!(vis);
+                    tr["navigation_blocked"] = json!(blk);
+                    tr["navigation_moved"] = json!(mov);
+                }
+                _ => {}
             }
-            if self.request.lesson == FoundationTeacherLesson::ObstacleNavigation {
-                let visible = frame
-                    .candidates()
-                    .iter()
-                    .any(|candidate| candidate.target.entity == Some(summary.target));
-                let blocked = teacher_outcome_blocked(row.patch.outcome());
-                let moved = teacher_outcome_moved(row.patch.outcome());
-                self.navigation_rows.push((visible, blocked, moved));
-                trace["food_visible"] = json!(visible);
-                trace["navigation_blocked"] = json!(blocked);
-                trace["navigation_moved"] = json!(moved);
+            if let Some((gate, pos)) = sc.closing_gate {
+                let closed = host.world().entity(gate).is_some_and(|o| o.position == pos);
+                tr["navigation_gate_closed"] = json!(closed);
             }
-            if let Some((gate, position)) = scenario.closing_gate {
-                trace["navigation_gate_closed"] = json!(host
-                    .world()
-                    .entity(gate)
-                    .is_some_and(|object| object.position == position));
-            }
-            observation.decorate_trace(&mut trace);
-            self.traces.push(trace);
+            obs.decorate_trace(&mut tr);
+            s.traces.push(tr);
         }
         Ok(())
     }
@@ -543,147 +532,94 @@ impl CpuEpisodeHooks for CareEpisode {
         _founder: &CpuFoundationTrainer,
         rows: &BTreeMap<u64, Vec<CpuCollectedDecision>>,
         train_rows: usize,
-        output: &std::path::Path,
+        out: &Path,
     ) -> Result<CpuEpisodeReceipt> {
-        let scenario = self.scenario.as_ref().ok_or("care setup missing")?;
-        let summary = self.summary.as_ref().ok_or("care outcome missing")?;
-        let trained_meals = self.meal_rows.iter().filter(|i| **i < train_rows).count();
-        for (i, trace) in self.traces.iter_mut().enumerate() {
-            trace["loss_row"] = json!(!self.assessment && i < train_rows);
-            if self.assessment {
-                trace["evaluation_row"] = json!(i < train_rows);
-                trace["bootstrap_row"] = json!(i >= train_rows);
-                trace["teacher_heard"] = json!(false);
+        let (policy_sha, lives) = self.private_life_archive(host, out)?;
+        let (req, s) = (&self.request, &mut self.s);
+        let sc = s.scenario.as_ref().ok_or("care setup missing")?;
+        let sum = s.summary.as_ref().ok_or("care outcome missing")?;
+        let meals = s.meal_rows.iter().filter(|i| **i < train_rows).count();
+        for (i, t) in s.traces.iter_mut().enumerate() {
+            Self::tag_row(t, i, train_rows, s.assessment);
+        }
+        let write = |n: &str, v: &Value, atomic: bool| -> Result<()> {
+            if atomic {
+                admission::write_atomic(&out.join(n), v)
+            } else {
+                Ok(fs::write(out.join(n), serde_json::to_vec(v)?)?)
             }
-        }
-        let (policy_sha, private_lives) = self.private_life_archive(host, output)?;
-        let write = |name: &str, value: &Value| -> Result<()> {
-            Ok(std::fs::write(
-                output.join(name),
-                serde_json::to_vec(value)?,
-            )?)
         };
-        if self.request.record_diagnostic_replay {
-            write(
-                "care-replay.json",
-                &json!({"schema":1,"backend":"native-cpu","collection_policy_sha256":policy_sha,"rows":rows}),
-            )?;
+        if req.record_diagnostic_replay {
+            let r = json!({"schema":1,"backend":"native-cpu","collection_policy_sha256":policy_sha,"rows":rows});
+            write("care-replay.json", &r, false)?;
         }
-        let trace = json!({"schema":1,"backend":"native-cpu","lesson":self.request.lesson,"rows":self.traces});
-        if self.assessment {
-            admission::write_atomic(&output.join("care-trace.json"), &trace)?;
-        } else {
-            write("care-trace.json", &trace)?;
+        let trace = json!({"schema":1,"backend":"native-cpu","lesson":req.lesson,"rows":s.traces});
+        write("care-trace.json", &trace, s.assessment)?;
+        write("care-prior-lives.json", &lives, true)?;
+        if let Some(r) = s.reservation.as_ref() {
+            write("care-seed-admission.json", &r.provenance, false)?;
         }
-        admission::write_atomic(&output.join("care-prior-lives.json"), &private_lives)?;
-        if let Some(reservation) = self.reservation.as_ref() {
-            // Full history/provenance is retained once outside recursive native
-            // receipts. Only policy/freshness belongs in seed_admission.
-            write("care-seed-admission.json", &reservation.provenance)?;
-        }
-        write_foundation_lesson_prior_readiness(
-            self.prior.as_ref().map(|p| &p.metrics),
-            output,
-            Some(self.request.lesson),
-        )?;
-        let meal_completed = trained_care_meal_completed(summary, train_rows, &self.meal_rows);
-        let lesson_completed = if self.request.lesson == FoundationTeacherLesson::ObstacleNavigation
-        {
-            grounded_navigation_completed(
-                meal_completed,
-                self.navigation_rows.iter().take(train_rows).copied(),
-            )
-        } else if self.request.lesson == FoundationTeacherLesson::RelocatedFood {
-            meal_completed
-                && self.relocation_row.is_some_and(|relocated| {
-                    self.meal_rows
-                        .iter()
-                        .any(|row| *row >= relocated && *row < train_rows)
-                })
-        } else {
-            meal_completed
+        let pm = s.prior.as_ref().map(|p| &p.metrics);
+        write_foundation_lesson_prior_readiness(pm, out, Some(req.lesson))?;
+        let meal_done = trained_care_meal_completed(sum, train_rows, &s.meal_rows);
+        let done = match req.lesson {
+            FoundationTeacherLesson::ObstacleNavigation => {
+                grounded_navigation_completed(meal_done, s.navigation_rows.iter().take(train_rows).copied())
+            }
+            FoundationTeacherLesson::RelocatedFood => {
+                meal_done
+                    && s.relocation_row.is_some_and(|rel| s.meal_rows.iter().any(|r| *r >= rel && *r < train_rows))
+            }
+            _ => meal_done,
         };
-        let mut metadata = json!({"schema":1,"kind":"care-first-cpu-episode","lesson":self.request.lesson,
+        let mut metadata = json!({"schema":1,"kind":"care-first-cpu-episode","lesson":req.lesson,
             "episode_body":"new-prepared-cohort","persistent_learning":"native-founder-and-full-actor-value-optimizer",
-            "raw_replay_recorded":self.request.record_diagnostic_replay,
-            "setup_ticks_are_training_rows":false,"setup_tick":scenario.start_tick,
-            "food_need_initialization":scenario.food_need_initialization,
-            "navigation_gate":scenario.closing_gate,
-            "food_relocation_target":self.relocation_target,"food_relocation_row":self.relocation_row,
-            "held_food_setup":scenario.held_food_setup,"reachable_food_setup":scenario.reachable_food_setup,
-            "teacher_cue_tokens":scenario.teacher_cue_tokens,"teacher_cue_frames":self.cue_frames,
-            "food_outcome":summary,"generic_consumed_events":self.generic_consumed,
-            "captured_nourished_meals":summary.nourished_meal_events,"trained_nourished_meals":trained_meals,
-            "bootstrap_nourished_meals":summary.nourished_meal_events-trained_meals,
-            "lesson_completed":lesson_completed,
+            "raw_replay_recorded":req.record_diagnostic_replay,
+            "setup_ticks_are_training_rows":false,"setup_tick":sc.start_tick,
+            "food_need_initialization":sc.food_need_initialization,"navigation_gate":sc.closing_gate,
+            "food_relocation_target":s.relocation_target,"food_relocation_row":s.relocation_row,
+            "held_food_setup":sc.held_food_setup,"reachable_food_setup":sc.reachable_food_setup,
+            "teacher_cue_tokens":sc.teacher_cue_tokens,"teacher_cue_frames":s.cue_frames,
+            "food_outcome":sum,"generic_consumed_events":s.generic_consumed,
+            "captured_nourished_meals":sum.nourished_meal_events,"trained_nourished_meals":meals,
+            "bootstrap_nourished_meals":sum.nourished_meal_events-meals,"lesson_completed":done,
             "curriculum_progression":"none; explicit supported care schedule only",
-            "semantic_prior":self.prior.as_ref().map(|p| &p.metrics),
-            "prior_failure_policy":"log_and_continue_without_prior",
-            "critic_optimizer":alife_training::PpoConfig::default().value_optimizer});
-        if let Some(layout) = &self.request.layout {
-            metadata["layout"] = json!(layout);
+            "semantic_prior":pm,"prior_failure_policy":"log_and_continue_without_prior",
+            "critic_optimizer":PpoConfig::default().value_optimizer});
+        if let Some(l) = &req.layout {
+            metadata["layout"] = json!(l);
         }
-        if let Some(offset) = self.request.food_offset {
-            metadata["food_offset"] = json!(offset);
+        if let Some(o) = req.food_offset {
+            metadata["food_offset"] = json!(o);
         }
-        if let Some((_, plan)) = &self.collection_binding {
+        if let Some((_, plan)) = &s.collection_binding {
             metadata["care_round_plan_sha256"] = json!(plan);
             metadata["comparison_role"] = json!("serial-collection-parity-control");
         }
-        if self.assessment {
-            metadata["kind"] = json!("care-cpu-assessment");
-            metadata["teacher_present"] = json!(false);
-            metadata["teacher_cue_frames"] = json!(0);
-            metadata["semantic_prior_enabled"] = json!(false);
-            metadata["prior_failure_policy"] = json!("disabled-independent-of-environment");
-            metadata["evaluated_decisions"] = json!(train_rows);
-            metadata["evaluated_nourished_meals"] = json!(trained_meals);
-            metadata["evaluated_ordinary_acquisitions"] = json!(self
-                .traces
-                .iter()
-                .take(train_rows)
-                .filter(|r| r["acquisition_event"] == true)
-                .count());
-            metadata["evaluated_consumptions"] = json!(self
-                .traces
-                .iter()
-                .take(train_rows)
-                .filter(|r| r["consumption_event"] == true)
-                .count());
-            metadata["trained_nourished_meals"] = json!(0);
-            metadata["offline_actor_optimizer_updates"] = json!(0);
-            metadata["offline_value_optimizer_updates"] = json!(0);
-            metadata["persistent_learning"] = json!("fresh-private-life-with-ordinary-biology-waking-learning-and-sleep; frozen-founder-and-full-optimizers");
+        if s.assessment {
+            let cnt = |k: &str| s.traces.iter().take(train_rows).filter(|r| r[k] == true).count();
+            let assess = json!({"kind":"care-cpu-assessment","teacher_present":false,"teacher_cue_frames":0,
+                "semantic_prior_enabled":false,"prior_failure_policy":"disabled-independent-of-environment",
+                "evaluated_decisions":train_rows,"evaluated_nourished_meals":meals,
+                "evaluated_ordinary_acquisitions":cnt("acquisition_event"),"evaluated_consumptions":cnt("consumption_event"),
+                "trained_nourished_meals":0,"offline_actor_optimizer_updates":0,"offline_value_optimizer_updates":0,
+                "persistent_learning":"fresh-private-life-with-ordinary-biology-waking-learning-and-sleep; frozen-founder-and-full-optimizers"});
+            merge_json(&mut metadata, assess);
         }
-        add_unknown_freshness_context(&mut metadata, self.request.known_exclusions);
-        write("care-episode.json", &metadata)?;
-        let private_path = cpu_private_checkpoint_path(output)?;
-        let private_name = private_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid private checkpoint path")?;
-        let mut artifacts = vec![
-            "care-trace.json",
-            "care-prior-lives.json",
-            "care-episode.json",
-            private_name,
-            "collection-policy.alife-foundation",
-            "collection-compiler-inputs.json",
-            "collection-actor-checkpoint.json",
-            "initial-value-checkpoint.json",
-        ];
-        if self.request.record_diagnostic_replay {
-            artifacts.push("care-replay.json");
+        add_unknown_freshness_context(&mut metadata, req.known_exclusions);
+        write("care-episode.json", &metadata, false)?;
+        let mut artifacts: Vec<String> = CARE_BASE_ARTIFACTS.split(' ').map(str::to_owned).collect();
+        artifacts.insert(3, private_name(out)?);
+        let has_ready = out.join("semantic-prior-readiness.json").is_file();
+        for (on, name) in [
+            (req.record_diagnostic_replay, "care-replay.json"),
+            (s.reservation.is_some(), "care-seed-admission.json"),
+            (has_ready, "semantic-prior-readiness.json"),
+        ] {
+            if on {
+                artifacts.push(name.into());
+            }
         }
-        if self.reservation.is_some() {
-            artifacts.push("care-seed-admission.json");
-        }
-        if output.join("semantic-prior-readiness.json").is_file() {
-            artifacts.push("semantic-prior-readiness.json");
-        }
-        Ok(CpuEpisodeReceipt {
-            metadata,
-            artifacts: artifacts.into_iter().map(str::to_owned).collect(),
-        })
+        Ok(CpuEpisodeReceipt { metadata, artifacts })
     }
 }

@@ -2,13 +2,20 @@
 
 use alife_core::sleep::SleepWorkReceipt;
 use alife_core::{
-    BodyEventDelta, ConsolidationDriverEvent, ConsolidationIntent, ConsolidationState,
-    HomeostaticParameters, HomeostaticSnapshot, OrganismId, ScaffoldContractError,
-    SleepConsolidationConfig, SleepController, SleepPhase, SleepState, SleepTransition,
-    SleepTrigger, Tick, Validate,
+    BodyEventDelta, ConsolidationDriverEvent, ConsolidationIntent, ConsolidationState, HomeostaticParameters,
+    HomeostaticSnapshot, OrganismId, ScaffoldContractError, SleepConsolidationConfig, SleepController, SleepPhase,
+    SleepState, SleepTransition, SleepTrigger, Tick, Validate,
 };
 use alife_world::{OrganismSleepInput, WorldOrganismRecord};
 use serde::{Deserialize, Serialize};
+
+const SLEEP_WORK_FLAGS: [SleepWorkDue; 5] = [
+    SleepWorkDue::REPLAY,
+    SleepWorkDue::FAST_TO_LIFETIME,
+    SleepWorkDue::PREDICTOR,
+    SleepWorkDue::CONCEPT_GAP,
+    SleepWorkDue::STRUCTURAL_GROWTH_PRUNING,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SleepWorkDue(u8);
@@ -23,19 +30,15 @@ impl SleepWorkDue {
     pub const fn empty() -> Self {
         Self(0)
     }
-
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-
     pub const fn bits(self) -> u8 {
         self.0
     }
-
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
-
     const fn insert(&mut self, other: Self) {
         self.0 |= other.0;
     }
@@ -62,15 +65,21 @@ impl SleepSubsystemCadence {
     }
 
     pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if self.replay_ticks == 0
-            || self.fast_to_lifetime_ticks == 0
-            || self.predictor_ticks == 0
-            || self.concept_gap_ticks == 0
-            || self.structural_growth_pruning_ticks == 0
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+        if self.periods().contains(&0) {
+            Err(ScaffoldContractError::ScalarOutOfRange)
+        } else {
+            Ok(())
         }
-        Ok(())
+    }
+
+    const fn periods(self) -> [u64; 5] {
+        [
+            self.replay_ticks,
+            self.fast_to_lifetime_ticks,
+            self.predictor_ticks,
+            self.concept_gap_ticks,
+            self.structural_growth_pruning_ticks,
+        ]
     }
 }
 
@@ -93,10 +102,6 @@ pub trait GpuSleepConsolidationDriver {
         intent: Option<ConsolidationIntent>,
     ) -> Result<Option<ConsolidationDriverEvent>, ScaffoldContractError>;
 
-    /// Runs the due bounded core sleep transaction.
-    ///
-    /// Organism-aware scheduling requires the completed core transaction receipt.
-    /// The default reports no core work.
     fn run_bounded_sleep_transaction(
         &mut self,
         _organism_id: OrganismId,
@@ -108,11 +113,6 @@ pub trait GpuSleepConsolidationDriver {
         Ok(None)
     }
 
-    /// Reports whether this cycle has replay-backed phase data for bounded
-    /// memory, predictor, concept, and structural sleep work.
-    ///
-    /// Empty newborn replay is an explicit no-work state. Nonempty replay
-    /// still requires a validated transaction.
     fn has_bounded_sleep_phase_data(
         &mut self,
         _organism_id: OrganismId,
@@ -162,10 +162,7 @@ impl GpuSleepScheduler {
         })
     }
 
-    pub fn restore(
-        config: SleepConsolidationConfig,
-        state: SleepState,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn restore(config: SleepConsolidationConfig, state: SleepState) -> Result<Self, ScaffoldContractError> {
         Self::restore_with_cadence(config, state, SleepSubsystemCadence::reference())
     }
 
@@ -176,13 +173,9 @@ impl GpuSleepScheduler {
     ) -> Result<Self, ScaffoldContractError> {
         cadence.validate()?;
         let controller = SleepController::restore(config, state)?;
-        let last_emitted_intent_cycle = if state.phase == SleepPhase::Consolidating
-            && state.consolidation != ConsolidationState::None
-        {
-            Some(state.active_cycle_id)
-        } else {
-            None
-        };
+        let last_emitted_intent_cycle = (state.phase == SleepPhase::Consolidating
+            && state.consolidation != ConsolidationState::None)
+            .then_some(state.active_cycle_id);
         Ok(Self {
             controller,
             cadence,
@@ -195,17 +188,12 @@ impl GpuSleepScheduler {
     pub const fn state(&self) -> SleepState {
         self.controller.state()
     }
-
     pub const fn cadence(&self) -> SleepSubsystemCadence {
         self.cadence
     }
 
-    pub fn force_recovery_sleep(
-        &mut self,
-        tick: Tick,
-    ) -> Result<SleepTransition, ScaffoldContractError> {
-        self.controller
-            .force_sleep(tick, SleepTrigger::RecoveryProtocol)
+    pub fn force_recovery_sleep(&mut self, tick: Tick) -> Result<SleepTransition, ScaffoldContractError> {
+        self.controller.force_sleep(tick, SleepTrigger::RecoveryProtocol)
     }
 
     pub fn scheduled_tick<D: GpuSleepConsolidationDriver>(
@@ -216,40 +204,15 @@ impl GpuSleepScheduler {
         tick: Tick,
         driver: &mut D,
     ) -> Result<GpuSleepScheduleEvent, ScaffoldContractError> {
-        let phase_before = self.controller.state().phase;
-        let transition = if phase_before == SleepPhase::Awake {
-            self.controller
-                .evaluate_homeostasis(homeostasis, parameters, tick)?
+        let transition = if self.controller.state().phase == SleepPhase::Awake {
+            self.controller.evaluate_homeostasis(homeostasis, parameters, tick)?
         } else {
             self.controller.advance(tick)?
         };
-
-        self.progress_driver(organism_id, driver)?;
-
-        let state = self.controller.state();
-        if state.phase == SleepPhase::Awake {
-            self.last_emitted_intent_cycle = None;
-            self.reset_sleep_work_schedule();
-        }
-        Ok(self.event(
-            tick,
-            transition,
-            state,
-            state.phase == SleepPhase::Awake,
-            SleepWorkDue::empty(),
-            0,
-            0,
-            false,
-        ))
+        let state = self.progress_and_finalize(organism_id, driver)?;
+        Ok(Self::event(tick, transition, state, state.phase == SleepPhase::Awake, SleepWorkDue::empty(), 0, 0, false))
     }
 
-    /// Schedules sleep from the world-owned biological record.
-    ///
-    /// The world record advances biology once for the requested tick. The
-    /// first due bounded transaction runs before the consolidation driver binds
-    /// its replay identity. Later in-flight work cannot mutate structural replay
-    /// inputs. Each completed bounded transaction is consumed as one work
-    /// receipt and sealed back into the organism for persistence and presentation.
     pub fn scheduled_tick_with_organism<D: GpuSleepConsolidationDriver>(
         &mut self,
         organism: &mut WorldOrganismRecord,
@@ -262,18 +225,10 @@ impl GpuSleepScheduler {
         if !before.lifecycle.is_alive() {
             return Err(ScaffoldContractError::InvalidId);
         }
-
-        let phase_before = self.controller.state().phase;
+        let recovering = self.controller.state().phase != SleepPhase::Awake || before.body_sleeping;
         organism.advance_biology_once(
             tick,
-            BodyEventDelta {
-                sleep_recovery: if phase_before != SleepPhase::Awake || before.body_sleeping {
-                    1.0
-                } else {
-                    0.0
-                },
-                ..BodyEventDelta::zero()
-            },
+            BodyEventDelta { sleep_recovery: if recovering { 1.0 } else { 0.0 }, ..BodyEventDelta::zero() },
         )?;
         let input = organism.authoritative_sleep_input()?;
         if input.biological_tick != tick {
@@ -281,37 +236,21 @@ impl GpuSleepScheduler {
         }
 
         let transition = self.advance_authoritative(&input, parameters, tick)?;
-
-        let state_before_progress = self.controller.state();
-        let mut due_work = SleepWorkDue::empty();
-        let mut work_units = 0;
-        if state_before_progress.phase == SleepPhase::Consolidating
-            && state_before_progress.consolidation == ConsolidationState::None
-            && driver.has_bounded_sleep_phase_data(input.organism_id, state_before_progress)?
+        let st_before = self.controller.state();
+        let (mut due_work, mut work_units) = (SleepWorkDue::empty(), 0);
+        if st_before.phase == SleepPhase::Consolidating
+            && st_before.consolidation == ConsolidationState::None
+            && driver.has_bounded_sleep_phase_data(input.organism_id, st_before)?
         {
-            due_work = self.sleep_work_due_before_pending(state_before_progress, tick);
-            work_units = self.run_due_sleep_work(
-                driver,
-                input.organism_id,
-                state_before_progress,
-                &input.homeostasis,
-                tick,
-                due_work,
-            )?;
+            due_work = self.sleep_work_due_for_cycle(st_before.active_cycle_id, tick);
+            work_units =
+                self.run_due_sleep_work(driver, input.organism_id, st_before, &input.homeostasis, tick, due_work)?;
         }
 
-        self.progress_driver(input.organism_id, driver)?;
-
-        let state = self.controller.state();
-        if state.phase == SleepPhase::Awake {
-            self.last_emitted_intent_cycle = None;
-            self.reset_sleep_work_schedule();
-        }
-
-        let cycle_id = Self::cycle_id(state);
-        organism.seal_sleep_phase(state.phase, cycle_id, tick, work_units)?;
+        let state = self.progress_and_finalize(input.organism_id, driver)?;
+        organism.seal_sleep_phase(state.phase, Self::cycle_id(state), tick, work_units)?;
         let seal = organism.sleep_seal();
-        Ok(self.event(
+        Ok(Self::event(
             tick,
             transition,
             state,
@@ -321,19 +260,6 @@ impl GpuSleepScheduler {
             seal.work_units,
             true,
         ))
-    }
-
-    fn homeostasis_for_due_work(
-        homeostasis: &HomeostaticSnapshot,
-        config: SleepConsolidationConfig,
-    ) -> HomeostaticSnapshot {
-        let mut effective = *homeostasis;
-        effective.drives.fatigue = effective.drives.fatigue.max(config.fatigue_threshold.raw());
-        effective.hormones.sleep_pressure = effective
-            .hormones
-            .sleep_pressure
-            .max(config.sleep_pressure_threshold.raw());
-        effective
     }
 
     fn run_due_sleep_work<D: GpuSleepConsolidationDriver>(
@@ -348,16 +274,26 @@ impl GpuSleepScheduler {
         if due_work.is_empty() {
             return Ok(0);
         }
-        let work_homeostasis =
-            Self::homeostasis_for_due_work(homeostasis, self.controller.config());
+        let cfg = self.controller.config();
+        let mut eff = *homeostasis;
+        eff.drives.fatigue = eff.drives.fatigue.max(cfg.fatigue_threshold.raw());
+        eff.hormones.sleep_pressure = eff.hormones.sleep_pressure.max(cfg.sleep_pressure_threshold.raw());
         let receipt = driver
-            .run_bounded_sleep_transaction(organism_id, state, &work_homeostasis, tick, due_work)?
+            .run_bounded_sleep_transaction(organism_id, state, &eff, tick, due_work)?
             .ok_or(ScaffoldContractError::MissingPhaseData)?;
         receipt.validate_contract()?;
         if receipt.tick != tick {
             return Err(ScaffoldContractError::NonMonotonicTick);
         }
-        self.commit_sleep_work(state.active_cycle_id, tick, due_work);
+        if self.last_sleep_work_cycle != Some(state.active_cycle_id) {
+            self.last_sleep_work_cycle = Some(state.active_cycle_id);
+            self.last_sleep_work_ticks = [None; 5];
+        }
+        for (i, flag) in SLEEP_WORK_FLAGS.into_iter().enumerate() {
+            if due_work.contains(flag) {
+                self.last_sleep_work_ticks[i] = Some(tick);
+            }
+        }
         Ok(receipt.work_units)
     }
 
@@ -367,129 +303,67 @@ impl GpuSleepScheduler {
         parameters: HomeostaticParameters,
         tick: Tick,
     ) -> Result<Option<SleepTransition>, ScaffoldContractError> {
-        let phase = self.controller.state().phase;
-        if phase == SleepPhase::Awake {
-            // Food restores body reserves; sleep restores fatigue and neural readiness.
-            // A hungry organism must remain able to wake and seek food.
-            self.controller
-                .evaluate_homeostasis(&input.homeostasis, parameters, tick)
-        } else if phase == SleepPhase::Waking {
-            let config = self.controller.config();
-            let wake_ready = input.homeostasis.drives.fatigue < config.fatigue_threshold.raw()
-                && input.homeostasis.hormones.sleep_pressure
-                    < config.sleep_pressure_threshold.raw();
-            if wake_ready {
-                self.controller.advance(tick)
-            } else {
-                Ok(None)
+        match self.controller.state().phase {
+            SleepPhase::Awake => self.controller.evaluate_homeostasis(&input.homeostasis, parameters, tick),
+            SleepPhase::Waking => {
+                let cfg = self.controller.config();
+                if input.homeostasis.drives.fatigue < cfg.fatigue_threshold.raw()
+                    && input.homeostasis.hormones.sleep_pressure < cfg.sleep_pressure_threshold.raw()
+                {
+                    self.controller.advance(tick)
+                } else {
+                    Ok(None)
+                }
             }
-        } else {
-            self.controller.advance(tick)
+            _ => self.controller.advance(tick),
         }
     }
 
-    fn progress_driver<D: GpuSleepConsolidationDriver>(
+    fn progress_and_finalize<D: GpuSleepConsolidationDriver>(
         &mut self,
         organism_id: OrganismId,
         driver: &mut D,
-    ) -> Result<(), ScaffoldContractError> {
-        let state_before_driver = self.controller.state();
-        let intent = if state_before_driver.phase == SleepPhase::Consolidating
-            && state_before_driver.consolidation == ConsolidationState::None
-            && self.last_emitted_intent_cycle != Some(state_before_driver.active_cycle_id)
-        {
-            Some(ConsolidationIntent {
-                cycle_id: state_before_driver.active_cycle_id,
-            })
-        } else {
-            None
-        };
-
-        if state_before_driver.phase == SleepPhase::Consolidating {
-            let progress = driver.progress(organism_id, state_before_driver, intent)?;
+    ) -> Result<SleepState, ScaffoldContractError> {
+        let before = self.controller.state();
+        if before.phase == SleepPhase::Consolidating {
+            let intent = (before.consolidation == ConsolidationState::None
+                && self.last_emitted_intent_cycle != Some(before.active_cycle_id))
+            .then_some(ConsolidationIntent { cycle_id: before.active_cycle_id });
+            let progress = driver.progress(organism_id, before, intent)?;
             if intent.is_some() && progress.is_none() {
                 return Err(ScaffoldContractError::MissingPhaseData);
             }
-            if let Some(progress) = progress {
-                self.controller.apply_consolidation_driver_event(progress)?;
-                if let Some(intent) = intent {
-                    self.last_emitted_intent_cycle = Some(intent.cycle_id);
+            if let Some(p) = progress {
+                self.controller.apply_consolidation_driver_event(p)?;
+                if let Some(i) = intent {
+                    self.last_emitted_intent_cycle = Some(i.cycle_id);
                 }
             }
         }
-        Ok(())
-    }
-
-    fn sleep_work_due_before_pending(&self, state: SleepState, tick: Tick) -> SleepWorkDue {
-        if state.phase != SleepPhase::Consolidating
-            || state.consolidation != ConsolidationState::None
-        {
-            return SleepWorkDue::empty();
+        let state = self.controller.state();
+        if state.phase == SleepPhase::Awake {
+            self.last_emitted_intent_cycle = None;
+            self.last_sleep_work_cycle = None;
+            self.last_sleep_work_ticks = [None; 5];
         }
-        self.sleep_work_due_for_cycle(state.active_cycle_id, tick)
+        Ok(state)
     }
 
     fn sleep_work_due_for_cycle(&self, cycle_id: u64, tick: Tick) -> SleepWorkDue {
-        let previous = if self.last_sleep_work_cycle == Some(cycle_id) {
-            self.last_sleep_work_ticks
-        } else {
-            [None; 5]
-        };
-        let periods = [
-            self.cadence.replay_ticks,
-            self.cadence.fast_to_lifetime_ticks,
-            self.cadence.predictor_ticks,
-            self.cadence.concept_gap_ticks,
-            self.cadence.structural_growth_pruning_ticks,
-        ];
-        let flags = [
-            SleepWorkDue::REPLAY,
-            SleepWorkDue::FAST_TO_LIFETIME,
-            SleepWorkDue::PREDICTOR,
-            SleepWorkDue::CONCEPT_GAP,
-            SleepWorkDue::STRUCTURAL_GROWTH_PRUNING,
-        ];
+        let previous =
+            if self.last_sleep_work_cycle == Some(cycle_id) { self.last_sleep_work_ticks } else { [None; 5] };
+        let periods = self.cadence.periods();
         let mut due = SleepWorkDue::empty();
-        for index in 0..periods.len() {
-            if previous[index]
-                .is_none_or(|last| tick.raw().saturating_sub(last.raw()) >= periods[index])
-            {
-                due.insert(flags[index]);
+        for i in 0..5 {
+            if previous[i].is_none_or(|last| tick.raw().saturating_sub(last.raw()) >= periods[i]) {
+                due.insert(SLEEP_WORK_FLAGS[i]);
             }
         }
         due
     }
 
-    fn commit_sleep_work(&mut self, cycle_id: u64, tick: Tick, due: SleepWorkDue) {
-        if self.last_sleep_work_cycle != Some(cycle_id) {
-            self.last_sleep_work_cycle = Some(cycle_id);
-            self.last_sleep_work_ticks = [None; 5];
-        }
-        let flags = [
-            SleepWorkDue::REPLAY,
-            SleepWorkDue::FAST_TO_LIFETIME,
-            SleepWorkDue::PREDICTOR,
-            SleepWorkDue::CONCEPT_GAP,
-            SleepWorkDue::STRUCTURAL_GROWTH_PRUNING,
-        ];
-        for (index, flag) in flags.into_iter().enumerate() {
-            if due.contains(flag) {
-                self.last_sleep_work_ticks[index] = Some(tick);
-            }
-        }
-    }
-
-    fn reset_sleep_work_schedule(&mut self) {
-        self.last_sleep_work_cycle = None;
-        self.last_sleep_work_ticks = [None; 5];
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the event records the phase transition and exact scheduled work receipt fields"
-    )]
+    #[allow(clippy::too_many_arguments)]
     fn event(
-        &self,
         tick: Tick,
         transition: Option<SleepTransition>,
         state: SleepState,
@@ -520,11 +394,11 @@ impl GpuSleepScheduler {
         }
     }
 
-    const fn cycle_id(state: SleepState) -> u64 {
-        if state.active_cycle_id == 0 {
-            state.last_consolidated_cycle_id
+    const fn cycle_id(s: SleepState) -> u64 {
+        if s.active_cycle_id == 0 {
+            s.last_consolidated_cycle_id
         } else {
-            state.active_cycle_id
+            s.active_cycle_id
         }
     }
 }

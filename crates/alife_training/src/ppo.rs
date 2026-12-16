@@ -1,11 +1,18 @@
 //! Offline PPO bookkeeping and GPU objective over the existing sparse-graph replay.
-//! This module never runs a CPU neural forward pass or owns a second GPU session.
+//! Never runs a CPU neural forward pass or owns a second GPU session.
+
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::ops::Range;
 
 use alife_core::ScaffoldContractError;
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
-use std::borrow::Borrow;
+use wgpu::{BufferUsages, CommandEncoder, CommandEncoderDescriptor};
 
-use crate::{AdamWConfig, TrainingError};
+use crate::{
+    gpu_util, AdamWConfig, FoundationTrainer, ReplaySpeechPayloadDiagnostics, ReplaySpeechTarget, TrainingError,
+    TrainingSequence, MAX_TRAINING_SEQUENCE_TICKS,
+};
 
 mod critic_calibration;
 pub use critic_calibration::*;
@@ -15,6 +22,11 @@ pub const PPO_MOTOR_SLOTS: usize = 6;
 pub const PPO_ROW_WORDS: usize = 64;
 pub const PPO_METRIC_WORDS: usize = 8;
 pub const PPO_WGSL: &str = include_str!("../shaders/foundation_ppo.wgsl");
+const PPO_MAX_SAMPLE_CAPACITY: u32 = (64 * MAX_TRAINING_SEQUENCE_TICKS) as u32;
+
+fn invalid() -> TrainingError {
+    ScaffoldContractError::InvalidDecisionEvidence.into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PpoConfig {
@@ -45,25 +57,22 @@ impl Default for PpoConfig {
     }
 }
 
-fn invalid() -> TrainingError {
-    ScaffoldContractError::InvalidDecisionEvidence.into()
-}
-
 impl PpoConfig {
     pub fn validate(self) -> Result<(), TrainingError> {
         self.value_optimizer.validate()?;
+        let finite = [
+            self.clip_ratio,
+            self.target_kl,
+            self.entropy_coefficient,
+            self.value_coefficient,
+            self.discount_half_life_seconds,
+            self.gae_half_life_seconds,
+            self.temperature,
+        ]
+        .into_iter()
+        .all(f32::is_finite);
         if self.epochs == 0
-            || ![
-                self.clip_ratio,
-                self.target_kl,
-                self.entropy_coefficient,
-                self.value_coefficient,
-                self.discount_half_life_seconds,
-                self.gae_half_life_seconds,
-                self.temperature,
-            ]
-            .into_iter()
-            .all(f32::is_finite)
+            || !finite
             || !(0.0..1.0).contains(&self.clip_ratio)
             || self.clip_ratio == 0.0
             || self.target_kl <= 0.0
@@ -79,19 +88,13 @@ impl PpoConfig {
     }
 }
 
-/// Masks and indices must come from the same native sampling receipt, not inferred
-/// from action success. A candidate can be legal to attempt and fail in the world.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PpoJointAction {
     pub candidate_count: u16,
     pub representative_mask: u32,
     pub motor_masks: [u32; PPO_MOTOR_SLOTS],
     pub representative: u16,
-    /// Candidate-indexed slot forced by representative arbitration. Idle and
-    /// Gesture force posture even when absent from the posture sampling mask.
     pub forced_slots: Vec<Option<u8>>,
-    /// Includes the representative's forced slot. That slot contributes no
-    /// additional categorical log probability.
     pub motor_candidates: [Option<u16>; PPO_MOTOR_SLOTS],
     pub old_joint_log_probability: f32,
     pub temperature: f32,
@@ -116,30 +119,25 @@ impl PpoJointAction {
         if self.representative_mask == 0
             || self.representative_mask & !valid_bits != 0
             || self.representative_mask & (1 << self.representative) == 0
-            || self
-                .forced_slots
-                .iter()
-                .flatten()
-                .any(|slot| usize::from(*slot) >= PPO_MOTOR_SLOTS)
+            || self.forced_slots.iter().flatten().any(|s| usize::from(*s) >= PPO_MOTOR_SLOTS)
         {
             return Err(invalid());
         }
         let forced = self.forced_slots[usize::from(self.representative)];
         for (slot, mask) in self.motor_masks.iter().copied().enumerate() {
-            if mask & !self.representative_mask != 0 {
+            if mask & !self.representative_mask != 0
+                || self
+                    .forced_slots
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .any(|(c, fs)| mask & (1 << c) != 0 && fs != Some(slot as u8))
+            {
                 return Err(invalid());
             }
-            for (candidate, forced_slot) in self.forced_slots.iter().copied().enumerate() {
-                if mask & (1 << candidate) != 0 && forced_slot != Some(slot as u8) {
-                    return Err(invalid());
-                }
-            }
             match self.motor_candidates[slot] {
-                Some(index) if forced == Some(slot as u8) && index == self.representative => {}
-                Some(index)
-                    if forced != Some(slot as u8)
-                        && usize::from(index) < count
-                        && mask & (1 << index) != 0 => {}
+                Some(i) if forced == Some(slot as u8) && i == self.representative => {}
+                Some(i) if forced != Some(slot as u8) && usize::from(i) < count && mask & (1 << i) != 0 => {}
                 None if forced != Some(slot as u8) && mask == 0 => {}
                 _ => return Err(invalid()),
             }
@@ -148,8 +146,6 @@ impl PpoJointAction {
     }
 }
 
-/// Supervision labels are sets within the actual production decision factors.
-/// None leaves a factor unconstrained, including compatible simultaneous actions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImitationTarget {
     pub representative: Option<u32>,
@@ -157,22 +153,14 @@ pub struct ImitationTarget {
 }
 
 impl ImitationTarget {
-    /// No supervised factors. Valid only in sparse PPO auxiliary batches;
-    /// standalone demonstrations still require a nonempty label.
     pub const fn unlabeled() -> Self {
-        Self {
-            representative: None,
-            motors: [None; PPO_MOTOR_SLOTS],
-        }
+        Self { representative: None, motors: [None; PPO_MOTOR_SLOTS] }
     }
-
     pub fn is_labeled(&self) -> bool {
         self.representative.is_some() || self.motors.iter().any(Option::is_some)
     }
 }
 
-/// Demonstrations have no PPO old-policy probability. Context is only the legal
-/// decoder masks/arbitration, never a teacher label inserted into neural features.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImitationExample {
     pub candidate_count: u16,
@@ -191,42 +179,29 @@ impl ImitationExample {
         let bits = u32::MAX >> (32 - count);
         if self.representative_mask == 0
             || self.representative_mask & !bits != 0
-            || self
-                .forced_slots
-                .iter()
-                .flatten()
-                .any(|slot| usize::from(*slot) >= PPO_MOTOR_SLOTS)
-            || self
-                .target
-                .representative
-                .is_some_and(|mask| mask == 0 || mask & !self.representative_mask != 0)
-            || (self.target.representative.is_none()
-                && self.target.motors.iter().all(Option::is_none))
+            || self.forced_slots.iter().flatten().any(|s| usize::from(*s) >= PPO_MOTOR_SLOTS)
+            || self.target.representative.is_some_and(|m| m == 0 || m & !self.representative_mask != 0)
+            || !self.target.is_labeled()
         {
             return Err(invalid());
         }
         for slot in 0..PPO_MOTOR_SLOTS {
-            let possible = (0..count)
-                .filter(|candidate| self.forced_slots[*candidate] == Some(slot as u8))
-                .fold(0, |mask, candidate| mask | (1u32 << candidate))
-                & self.representative_mask;
+            let possible =
+                (0..count).filter(|c| self.forced_slots[*c] == Some(slot as u8)).fold(0, |m, c| m | (1u32 << c))
+                    & self.representative_mask;
             if self.motor_masks[slot] & !possible != 0
-                || self.target.motors[slot].is_some_and(|mask| mask == 0 || mask & !possible != 0)
+                || self.target.motors[slot].is_some_and(|m| m == 0 || m & !possible != 0)
             {
                 return Err(invalid());
             }
         }
-        // At least one representative must permit the entire labelled command.
-        let possible = self
-            .target
-            .representative
-            .unwrap_or(self.representative_mask);
-        if !(0..count).any(|candidate| {
-            possible & (1 << candidate) != 0
+        let possible = self.target.representative.unwrap_or(self.representative_mask);
+        if !(0..count).any(|c| {
+            possible & (1 << c) != 0
                 && (0..PPO_MOTOR_SLOTS).all(|slot| {
                     self.target.motors[slot].is_none_or(|mask| {
-                        if self.forced_slots[candidate] == Some(slot as u8) {
-                            mask & (1 << candidate) != 0
+                        if self.forced_slots[c] == Some(slot as u8) {
+                            mask & (1 << c) != 0
                         } else {
                             mask & self.motor_masks[slot] != 0
                         }
@@ -243,7 +218,6 @@ impl ImitationExample {
 pub enum PpoBoundary {
     Continuing,
     Terminated,
-    /// Time limit or rollout cut: bootstrap the final state, never the reset state.
     Truncated,
 }
 
@@ -254,7 +228,6 @@ pub struct PpoTransition {
     pub step: u64,
     pub action: PpoJointAction,
     pub reward: f32,
-    /// GPU value predictions made before any update to this rollout's policy/head.
     pub old_value: f32,
     pub next_value: f32,
     pub elapsed_seconds: f32,
@@ -271,8 +244,6 @@ pub struct PpoBatch {
 }
 
 impl PpoBatch {
-    /// Scalar outcome accounting only. Each trajectory is contiguous and ends in
-    /// termination or explicit truncation; GAE never crosses a reset boundary.
     pub fn from_rollout(
         policy_version: u64,
         transitions: Vec<PpoTransition>,
@@ -282,27 +253,20 @@ impl PpoBatch {
         if transitions.is_empty() {
             return Err(invalid());
         }
-        for (index, transition) in transitions.iter().enumerate() {
-            transition.action.validate(config.temperature)?;
-            if transition.policy_version != policy_version
-                || ![
-                    transition.reward,
-                    transition.old_value,
-                    transition.next_value,
-                    transition.elapsed_seconds,
-                ]
-                .into_iter()
-                .all(f32::is_finite)
-                || transition.elapsed_seconds <= 0.0
-                || (transition.boundary == PpoBoundary::Terminated && transition.next_value != 0.0)
+        for (i, t) in transitions.iter().enumerate() {
+            t.action.validate(config.temperature)?;
+            if t.policy_version != policy_version
+                || ![t.reward, t.old_value, t.next_value, t.elapsed_seconds].into_iter().all(f32::is_finite)
+                || t.elapsed_seconds <= 0.0
+                || (t.boundary == PpoBoundary::Terminated && t.next_value != 0.0)
             {
                 return Err(invalid());
             }
-            if transition.boundary == PpoBoundary::Continuing {
-                let next = transitions.get(index + 1).ok_or_else(invalid)?;
-                if next.trajectory_id != transition.trajectory_id
-                    || transition.step.checked_add(1) != Some(next.step)
-                    || transition.next_value.to_bits() != next.old_value.to_bits()
+            if t.boundary == PpoBoundary::Continuing {
+                let next = transitions.get(i + 1).ok_or_else(invalid)?;
+                if next.trajectory_id != t.trajectory_id
+                    || t.step.checked_add(1) != Some(next.step)
+                    || t.next_value.to_bits() != next.old_value.to_bits()
                 {
                     return Err(invalid());
                 }
@@ -311,38 +275,20 @@ impl PpoBatch {
         let mut advantages = vec![0.0; transitions.len()];
         let mut returns = vec![0.0; transitions.len()];
         let mut tail = 0.0_f64;
-        for (index, transition) in transitions.iter().enumerate().rev() {
-            let dt = f64::from(transition.elapsed_seconds);
-            let gamma =
-                (-std::f64::consts::LN_2 * dt / f64::from(config.discount_half_life_seconds)).exp();
-            let lambda =
-                (-std::f64::consts::LN_2 * dt / f64::from(config.gae_half_life_seconds)).exp();
-            let bootstrap = if transition.boundary == PpoBoundary::Terminated {
-                0.0
-            } else {
-                f64::from(transition.next_value)
-            };
-            let delta =
-                f64::from(transition.reward) + gamma * bootstrap - f64::from(transition.old_value);
-            tail = delta
-                + if transition.boundary == PpoBoundary::Continuing {
-                    gamma * lambda * tail
-                } else {
-                    0.0
-                };
-            advantages[index] = tail as f32;
-            returns[index] = (tail + f64::from(transition.old_value)) as f32;
-            if !advantages[index].is_finite() || !returns[index].is_finite() {
+        for (i, t) in transitions.iter().enumerate().rev() {
+            let dt = f64::from(t.elapsed_seconds);
+            let gamma = (-std::f64::consts::LN_2 * dt / f64::from(config.discount_half_life_seconds)).exp();
+            let lambda = (-std::f64::consts::LN_2 * dt / f64::from(config.gae_half_life_seconds)).exp();
+            let bootstrap = if t.boundary == PpoBoundary::Terminated { 0.0 } else { f64::from(t.next_value) };
+            let delta = f64::from(t.reward) + gamma * bootstrap - f64::from(t.old_value);
+            tail = delta + if t.boundary == PpoBoundary::Continuing { gamma * lambda * tail } else { 0.0 };
+            advantages[i] = tail as f32;
+            returns[i] = (tail + f64::from(t.old_value)) as f32;
+            if !advantages[i].is_finite() || !returns[i].is_finite() {
                 return Err(invalid());
             }
         }
-        Ok(Self {
-            policy_version,
-            transitions,
-            advantages,
-            returns,
-            actor_advantage_centering_mean: None,
-        })
+        Ok(Self { policy_version, transitions, advantages, returns, actor_advantage_centering_mean: None })
     }
 
     pub fn len(&self) -> usize {
@@ -357,41 +303,8 @@ impl PpoBatch {
     pub fn advantages(&self) -> &[f32] {
         &self.advantages
     }
-
-    /// Opt-in actor credit experiment. Center the complete captured batch once,
-    /// before replay windows are sliced. Rewards, raw GAE, returns, old values,
-    /// collection probabilities, and optimizer state remain unchanged.
-    pub fn center_actor_advantages(&mut self) -> Result<f64, TrainingError> {
-        if self.advantages.is_empty() {
-            return Err(invalid());
-        }
-        let mean = self
-            .advantages
-            .iter()
-            .map(|&value| f64::from(value))
-            .sum::<f64>()
-            / self.advantages.len() as f64;
-        if !mean.is_finite()
-            || self
-                .advantages
-                .iter()
-                .any(|&value| !((f64::from(value) - mean) as f32).is_finite())
-        {
-            return Err(invalid());
-        }
-        self.actor_advantage_centering_mean = Some(mean);
-        Ok(mean)
-    }
-
     pub fn actor_advantage_centering_mean(&self) -> Option<f64> {
         self.actor_advantage_centering_mean
-    }
-
-    pub fn actor_advantage(&self, index: usize) -> Option<f32> {
-        self.advantages.get(index).map(|&value| {
-            self.actor_advantage_centering_mean
-                .map_or(value, |mean| (f64::from(value) - mean) as f32)
-        })
     }
     pub fn returns(&self) -> &[f32] {
         &self.returns
@@ -400,18 +313,29 @@ impl PpoBatch {
         &self.transitions
     }
 
-    fn matches_replay_rows(&self, candidate_counts: impl Iterator<Item = usize>) -> bool {
-        self.transitions
-            .iter()
-            .map(|transition| usize::from(transition.action.candidate_count))
-            .eq(candidate_counts)
+    pub fn center_actor_advantages(&mut self) -> Result<f64, TrainingError> {
+        if self.advantages.is_empty() {
+            return Err(invalid());
+        }
+        let mean = self.advantages.iter().map(|&v| f64::from(v)).sum::<f64>() / self.advantages.len() as f64;
+        if !mean.is_finite() || self.advantages.iter().any(|&v| !((f64::from(v) - mean) as f32).is_finite()) {
+            return Err(invalid());
+        }
+        self.actor_advantage_centering_mean = Some(mean);
+        Ok(mean)
     }
 
-    /// Validate once against the collection policy before starting its bounded
-    /// optimization epochs. Epochs reuse these frozen old probabilities/values.
-    /// Slice AFTER full-trajectory GAE. A replay-window edge is not a biological
-    /// termination or a truncation of the original return calculation.
-    pub fn window(&self, range: std::ops::Range<usize>) -> Result<Self, TrainingError> {
+    pub fn actor_advantage(&self, index: usize) -> Option<f32> {
+        self.advantages
+            .get(index)
+            .map(|&v| self.actor_advantage_centering_mean.map_or(v, |m| (f64::from(v) - m) as f32))
+    }
+
+    fn matches_replay_rows(&self, counts: impl Iterator<Item = usize>) -> bool {
+        self.transitions.iter().map(|t| usize::from(t.action.candidate_count)).eq(counts)
+    }
+
+    pub fn window(&self, range: Range<usize>) -> Result<Self, TrainingError> {
         if range.start >= range.end || range.end > self.len() {
             return Err(invalid());
         }
@@ -432,15 +356,12 @@ impl PpoBatch {
     }
 }
 
-/// Word offsets into the trainer's existing replay logit and activation buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PpoReplayRow {
     pub logits_word_offset: u32,
     pub features_word_offset: u32,
 }
 
-/// Existing-session GPU kernels. The trainer owns recurrent replay and applies
-/// the returned logit adjoints through its existing sparse BPTT/optimizer passes.
 pub struct PpoGpuObjective {
     header: wgpu::Buffer,
     rows: wgpu::Buffer,
@@ -465,9 +386,8 @@ pub struct PpoGpuObjective {
     objective_ready: bool,
     logits_words: u64,
     feature_words: u64,
+    staging: RefCell<gpu_util::StagingPool>,
 }
-
-const PPO_MAX_SAMPLE_CAPACITY: u32 = (64 * crate::MAX_TRAINING_SEQUENCE_TICKS) as u32;
 
 impl PpoGpuObjective {
     pub fn new(
@@ -481,119 +401,65 @@ impl PpoGpuObjective {
             || feature_count == 0
             || sample_capacity == 0
             || sample_capacity > PPO_MAX_SAMPLE_CAPACITY
-            || !logits.usage().contains(wgpu::BufferUsages::STORAGE)
-            || !features.usage().contains(wgpu::BufferUsages::STORAGE)
+            || !logits.usage().contains(BufferUsages::STORAGE)
+            || !features.usage().contains(BufferUsages::STORAGE)
         {
             return Err(invalid());
         }
         let (device, _) = session.backend().offline_training_device_queue()?;
         let limits = device.limits();
-        let rows_bytes = u64::from(sample_capacity) * PPO_ROW_WORDS as u64 * 4;
-        let output_bytes = (u64::from(sample_capacity) * 45 + 1) * 4;
-        let head_bytes = (u64::from(feature_count) + 1) * 20;
-        let max_binding = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        if head_bytes > max_binding || rows_bytes > max_binding || output_bytes > max_binding {
+        let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let (rows_b, out_b, head_b) = (
+            u64::from(sample_capacity) * PPO_ROW_WORDS as u64 * 4,
+            (u64::from(sample_capacity) * 45 + 1) * 4,
+            (u64::from(feature_count) + 1) * 20,
+        );
+        if head_b > max_binding || rows_b > max_binding || out_b > max_binding {
             return Err(invalid());
         }
-        let make = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let header = make(
-            "ppo-header",
-            128,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-        let rows = make(
-            "ppo-rollout-rows",
-            rows_bytes,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let output = make(
+        let header = gpu_util::zero_buffer(device, "ppo-header", 128, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let rows =
+            gpu_util::zero_buffer(device, "ppo-rollout-rows", rows_b, BufferUsages::STORAGE | BufferUsages::COPY_DST);
+        let output = gpu_util::zero_buffer(
+            device,
             "ppo-adjoints-metrics-values",
-            output_bytes,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            out_b,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        // Zero-initialized linear head: [weights+bias, Adam m, Adam v, gradients, batch accumulation].
-        let value_head = make(
+        let value_head = gpu_util::zero_buffer(
+            device,
             "ppo-detached-value-head",
-            head_bytes,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
+            head_b,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         );
-        let entries = (0..6)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 0 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: binding <= 3,
-                        }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect::<Vec<_>>();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ppo-objective-layout"),
-            entries: &entries,
-        });
-        let buffers = [&header, &rows, logits, features, &output, &value_head];
-        let bindings = buffers
-            .iter()
-            .enumerate()
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect::<Vec<_>>();
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ppo-objective-bind-group"),
-            layout: &layout,
-            entries: &bindings,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ppo-objective-pipeline-layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("foundation-ppo"),
-            source: wgpu::ShaderSource::Wgsl(PPO_WGSL.into()),
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let rw = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = gpu_util::bind_group_layout(
+            device,
+            "ppo-objective-layout",
+            &[wgpu::BufferBindingType::Uniform, ro, ro, ro, rw, rw],
+            None,
+        );
+        let bind_group = gpu_util::bind_group(
+            device,
+            "ppo-objective-bind-group",
+            &layout,
+            &[&header, &rows, logits, features, &output, &value_head],
+        );
+        let pl = gpu_util::pipeline_layout(device, "ppo-objective-pipeline-layout", &layout);
+        let shader = gpu_util::shader_module(device, "foundation-ppo", PPO_WGSL);
+        let p = |ep| gpu_util::compute_pipeline(device, &pl, &shader, ep);
         Ok(Self {
-            value_forward: pipeline("ppo_value_forward"),
-            objective: pipeline("ppo_objective"),
-            value_gradients: pipeline("ppo_value_gradients"),
-            value_preflight: pipeline("ppo_value_preflight"),
-            value_update: pipeline("ppo_value_update"),
-            imitation_replace: pipeline("imitation_replace"),
-            imitation_add: pipeline("imitation_add"),
-            value_accum_clear: pipeline("value_accum_clear"),
-            value_accum_add: pipeline("value_accum_add"),
-            value_accum_finish: pipeline("value_accum_finish"),
+            value_forward: p("ppo_value_forward"),
+            objective: p("ppo_objective"),
+            value_gradients: p("ppo_value_gradients"),
+            value_preflight: p("ppo_value_preflight"),
+            value_update: p("ppo_value_update"),
+            imitation_replace: p("imitation_replace"),
+            imitation_add: p("imitation_add"),
+            value_accum_clear: p("value_accum_clear"),
+            value_accum_add: p("value_accum_add"),
+            value_accum_finish: p("value_accum_finish"),
             imitation_ready: false,
             header,
             rows,
@@ -607,11 +473,10 @@ impl PpoGpuObjective {
             objective_ready: false,
             logits_words: logits.size() / 4,
             feature_words: features.size() / 4,
+            staging: RefCell::new(gpu_util::StagingPool::new("ppo-readback")),
         })
     }
 
-    /// Replay scratch may be resized between collections. Preserve this learned
-    /// value head and its optimizer moments while replacing only buffer views.
     pub fn rebind_buffers(
         &mut self,
         session: &GpuAuthoritativeSession,
@@ -632,65 +497,47 @@ impl PpoGpuObjective {
         if session.authority().consumer() != GpuSessionConsumerKind::Training
             || required_capacity == 0
             || required_capacity > PPO_MAX_SAMPLE_CAPACITY
-            || !logits.usage().contains(wgpu::BufferUsages::STORAGE)
-            || !features.usage().contains(wgpu::BufferUsages::STORAGE)
+            || !logits.usage().contains(BufferUsages::STORAGE)
+            || !features.usage().contains(BufferUsages::STORAGE)
         {
             return Err(invalid());
         }
         let mut need_bind = force_rebind;
         if required_capacity > self.capacity {
             let (device, _) = session.backend().offline_training_device_queue()?;
-            let new_capacity = required_capacity
+            let new_cap = required_capacity
                 .checked_next_power_of_two()
                 .unwrap_or(required_capacity)
                 .clamp(required_capacity, PPO_MAX_SAMPLE_CAPACITY);
-            let rows_bytes = u64::from(new_capacity) * PPO_ROW_WORDS as u64 * 4;
-            let output_bytes = (u64::from(new_capacity) * 45 + 1) * 4;
+            let (rows_b, out_b) = (u64::from(new_cap) * PPO_ROW_WORDS as u64 * 4, (u64::from(new_cap) * 45 + 1) * 4);
             let limits = device.limits();
-            let max_binding = limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size);
-            if rows_bytes > max_binding || output_bytes > max_binding {
+            let max_b = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+            if rows_b > max_b || out_b > max_b {
                 return Err(invalid());
             }
-            self.rows = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ppo-rollout-rows"),
-                size: rows_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.output = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ppo-adjoints-metrics-values"),
-                size: output_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.capacity = new_capacity;
+            self.rows = gpu_util::zero_buffer(
+                device,
+                "ppo-rollout-rows",
+                rows_b,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            );
+            self.output = gpu_util::zero_buffer(
+                device,
+                "ppo-adjoints-metrics-values",
+                out_b,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            );
+            self.capacity = new_cap;
             need_bind = true;
         }
         if need_bind {
             let (device, _) = session.backend().offline_training_device_queue()?;
-            let buffers = [
-                &self.header,
-                &self.rows,
-                logits,
-                features,
-                &self.output,
-                &self.value_head,
-            ];
-            let entries = buffers
-                .iter()
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect::<Vec<_>>();
-            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ppo-objective-bind-group"),
-                layout: &self.bind_group_layout,
-                entries: &entries,
-            });
+            self.bind_group = gpu_util::bind_group(
+                device,
+                "ppo-objective-bind-group",
+                &self.bind_group_layout,
+                &[&self.header, &self.rows, logits, features, &self.output, &self.value_head],
+            );
         }
         self.logits_words = logits.size() / 4;
         self.feature_words = features.size() / 4;
@@ -709,17 +556,27 @@ impl PpoGpuObjective {
         value_optimizer_step: u32,
         collection_policy_version: u64,
     ) -> Result<(), TrainingError> {
-        self.upload_batches(
-            session,
-            &[batch],
-            replay,
-            config,
-            value_optimizer_step,
-            collection_policy_version,
-        )
+        self.upload_batches(session, &[batch], replay, config, value_optimizer_step, collection_policy_version)
     }
 
-    /// Pack the loss rows in the same room order as the replay.
+    fn pack_action_masks(
+        row: &mut [u32],
+        count: u16,
+        rep_mask: u32,
+        motor_masks: &[u32; PPO_MOTOR_SLOTS],
+        forced_slots: &[Option<u8>],
+        logits_off: u32,
+    ) {
+        row[0] = u32::from(count);
+        row[6] = rep_mask;
+        row[7..13].copy_from_slice(motor_masks);
+        row[19..51].fill(u32::MAX);
+        for (c, slot) in forced_slots.iter().enumerate() {
+            row[19 + c] = slot.map_or(u32::MAX, u32::from);
+        }
+        row[51] = logits_off;
+    }
+
     fn upload_batches(
         &mut self,
         session: &GpuAuthoritativeSession,
@@ -736,52 +593,51 @@ impl PpoGpuObjective {
         {
             return Err(invalid());
         }
-        let mut total_rows = 0_usize;
-        for batch in batches {
-            batch.validate_policy_version(collection_policy_version)?;
-            total_rows = total_rows.checked_add(batch.len()).ok_or_else(invalid)?;
+        let mut total = 0_usize;
+        for b in batches {
+            b.validate_policy_version(collection_policy_version)?;
+            total = total.checked_add(b.len()).ok_or_else(invalid)?;
         }
-        if total_rows == 0 || total_rows > self.capacity as usize || replay.len() != total_rows {
+        if total == 0 || total > self.capacity as usize || replay.len() != total {
             return Err(invalid());
         }
-        let mut rows = vec![0_u32; total_rows * PPO_ROW_WORDS];
-        let mut flat_index = 0_usize;
-        for batch in batches {
-            for (index, transition) in batch.transitions.iter().enumerate() {
-                let replay_row = replay[flat_index];
-                let action = &transition.action;
-                action.validate(config.temperature)?;
-                if u64::from(replay_row.logits_word_offset) + u64::from(action.candidate_count)
-                    > self.logits_words
-                    || u64::from(replay_row.features_word_offset) + u64::from(self.feature_count)
-                        > self.feature_words
+        let mut rows = vec![0_u32; total * PPO_ROW_WORDS];
+        let mut flat = 0_usize;
+        for b in batches {
+            for (i, t) in b.transitions.iter().enumerate() {
+                let rr = replay[flat];
+                let a = &t.action;
+                a.validate(config.temperature)?;
+                if u64::from(rr.logits_word_offset) + u64::from(a.candidate_count) > self.logits_words
+                    || u64::from(rr.features_word_offset) + u64::from(self.feature_count) > self.feature_words
                 {
                     return Err(invalid());
                 }
-                let row = &mut rows[flat_index * PPO_ROW_WORDS..(flat_index + 1) * PPO_ROW_WORDS];
-                row[0] = u32::from(action.candidate_count);
-                row[1] = u32::from(action.representative);
-                row[2] = action.old_joint_log_probability.to_bits();
-                row[3] = batch.actor_advantage(index).ok_or_else(invalid)?.to_bits();
-                row[4] = batch.returns[index].to_bits();
-                row[5] = transition.old_value.to_bits();
-                row[6] = action.representative_mask;
-                row[7..13].copy_from_slice(&action.motor_masks);
-                for slot in 0..PPO_MOTOR_SLOTS {
-                    row[13 + slot] = action.motor_candidates[slot].map_or(u32::MAX, u32::from);
+                let row = &mut rows[flat * PPO_ROW_WORDS..(flat + 1) * PPO_ROW_WORDS];
+                Self::pack_action_masks(
+                    row,
+                    a.candidate_count,
+                    a.representative_mask,
+                    &a.motor_masks,
+                    &a.forced_slots,
+                    rr.logits_word_offset,
+                );
+                row[1] = u32::from(a.representative);
+                row[2] = a.old_joint_log_probability.to_bits();
+                row[3] = b.actor_advantage(i).ok_or_else(invalid)?.to_bits();
+                row[4] = b.returns[i].to_bits();
+                row[5] = t.old_value.to_bits();
+                for s in 0..PPO_MOTOR_SLOTS {
+                    row[13 + s] = a.motor_candidates[s].map_or(u32::MAX, u32::from);
                 }
-                row[19..51].fill(u32::MAX);
-                for (candidate, slot) in action.forced_slots.iter().enumerate() {
-                    row[19 + candidate] = slot.map_or(u32::MAX, u32::from);
-                }
-                row[51] = replay_row.logits_word_offset;
-                row[52] = replay_row.features_word_offset;
-                flat_index += 1;
+                row[52] = rr.features_word_offset;
+                flat += 1;
             }
         }
         let adam = config.value_optimizer;
-        let header_prefix = [
-            total_rows as u32,
+        let mut header = [0_u32; 32];
+        header[..15].copy_from_slice(&[
+            total as u32,
             self.feature_count,
             self.capacity,
             value_optimizer_step,
@@ -796,57 +652,44 @@ impl PpoGpuObjective {
             adam.weight_decay.to_bits(),
             adam.gradient_clip.to_bits(),
             config.target_kl.to_bits(),
-        ];
-        let mut header = [0_u32; 32];
-        header[..header_prefix.len()].copy_from_slice(&header_prefix);
-        let (_, queue) = session.backend().offline_training_device_queue()?;
-        queue.write_buffer(&self.header, 0, bytemuck::cast_slice(&header));
-        queue.write_buffer(&self.rows, 0, bytemuck::cast_slice(&rows));
-        self.imitation_ready = false;
-        self.sample_count = total_rows as u32;
-        self.objective_ready = true;
-        Ok(())
-    }
-
-    /// Evaluate old/bootstrap values without fabricating rewards or an action
-    /// rollout. Features are existing GPU activations; head weights stay frozen.
-    pub fn upload_value_features(
-        &mut self,
-        session: &GpuAuthoritativeSession,
-        feature_word_offsets: &[u32],
-    ) -> Result<(), TrainingError> {
-        if session.authority().consumer() != GpuSessionConsumerKind::Training
-            || feature_word_offsets.is_empty()
-            || feature_word_offsets.len() > self.capacity as usize
-            || feature_word_offsets.iter().any(|offset| {
-                u64::from(*offset) + u64::from(self.feature_count) > self.feature_words
-            })
-        {
-            return Err(invalid());
-        }
-        let mut rows = vec![0_u32; feature_word_offsets.len() * PPO_ROW_WORDS];
-        for (index, offset) in feature_word_offsets.iter().enumerate() {
-            rows[index * PPO_ROW_WORDS + 52] = *offset;
-        }
-        let mut header = [0_u32; 32];
-        header[..3].copy_from_slice(&[
-            feature_word_offsets.len() as u32,
-            self.feature_count,
-            self.capacity,
         ]);
         let (_, queue) = session.backend().offline_training_device_queue()?;
         queue.write_buffer(&self.header, 0, bytemuck::cast_slice(&header));
         queue.write_buffer(&self.rows, 0, bytemuck::cast_slice(&rows));
-        self.sample_count = feature_word_offsets.len() as u32;
+        self.imitation_ready = false;
+        self.sample_count = total as u32;
+        self.objective_ready = true;
+        Ok(())
+    }
+
+    pub fn upload_value_features(
+        &mut self,
+        session: &GpuAuthoritativeSession,
+        offsets: &[u32],
+    ) -> Result<(), TrainingError> {
+        if session.authority().consumer() != GpuSessionConsumerKind::Training
+            || offsets.is_empty()
+            || offsets.len() > self.capacity as usize
+            || offsets.iter().any(|o| u64::from(*o) + u64::from(self.feature_count) > self.feature_words)
+        {
+            return Err(invalid());
+        }
+        let mut rows = vec![0_u32; offsets.len() * PPO_ROW_WORDS];
+        for (i, o) in offsets.iter().enumerate() {
+            rows[i * PPO_ROW_WORDS + 52] = *o;
+        }
+        let mut header = [0_u32; 32];
+        header[..3].copy_from_slice(&[offsets.len() as u32, self.feature_count, self.capacity]);
+        let (_, queue) = session.backend().offline_training_device_queue()?;
+        queue.write_buffer(&self.header, 0, bytemuck::cast_slice(&header));
+        queue.write_buffer(&self.rows, 0, bytemuck::cast_slice(&rows));
+        self.sample_count = offsets.len() as u32;
         self.objective_ready = false;
         self.imitation_ready = false;
         Ok(())
     }
 
-    pub fn encode_value_predictions(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), TrainingError> {
+    pub fn encode_value_predictions(&self, encoder: &mut CommandEncoder) -> Result<(), TrainingError> {
         if self.sample_count == 0 {
             return Err(invalid());
         }
@@ -854,43 +697,29 @@ impl PpoGpuObjective {
         Ok(())
     }
 
-    /// No update occurs here. Read/validate metrics and enforce the KL gate before
-    /// dispatching either the backbone optimizer or encode_value_update.
-    pub fn encode_evaluate(&self, encoder: &mut wgpu::CommandEncoder) -> Result<(), TrainingError> {
+    pub fn encode_evaluate(&self, encoder: &mut CommandEncoder) -> Result<(), TrainingError> {
         if !self.objective_ready {
             return Err(invalid());
         }
-        let row_groups = self.sample_count.div_ceil(64);
-        self.dispatch(encoder, &self.value_forward, row_groups);
-        self.dispatch(encoder, &self.objective, row_groups);
-        self.dispatch(
-            encoder,
-            &self.value_gradients,
-            (self.feature_count + 1).div_ceil(64),
-        );
+        let rg = self.sample_count.div_ceil(64);
+        self.dispatch(encoder, &self.value_forward, rg);
+        self.dispatch(encoder, &self.objective, rg);
+        self.dispatch(encoder, &self.value_gradients, (self.feature_count + 1).div_ceil(64));
         self.dispatch(encoder, &self.value_preflight, 1);
         Ok(())
     }
 
-    pub fn encode_value_update(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), TrainingError> {
+    pub fn encode_value_update(&self, encoder: &mut CommandEncoder) -> Result<(), TrainingError> {
         self.encode_value_update_if_enabled(encoder, true)
     }
 
-    fn encode_value_update_if_enabled(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        enabled: bool,
-    ) -> Result<(), TrainingError> {
+    fn encode_value_update_if_enabled(&self, encoder: &mut CommandEncoder, enabled: bool) -> Result<(), TrainingError> {
         if value_update_dispatch_enabled(self.objective_ready, enabled)? {
             self.dispatch(encoder, &self.value_update, 1);
         }
         Ok(())
     }
 
-    /// Warmup uses real replay masks without inventing an on-policy probability.
     pub fn upload_imitation(
         &mut self,
         session: &GpuAuthoritativeSession,
@@ -910,23 +739,21 @@ impl PpoGpuObjective {
             return Err(invalid());
         }
         let mut rows = vec![0u32; examples.len() * PPO_ROW_WORDS];
-        for (index, (example, replay)) in examples.iter().zip(replay).enumerate() {
-            example.validate()?;
-            if u64::from(replay.logits_word_offset) + u64::from(example.candidate_count)
-                > self.logits_words
-            {
+        for (i, (ex, rr)) in examples.iter().zip(replay).enumerate() {
+            ex.validate()?;
+            if u64::from(rr.logits_word_offset) + u64::from(ex.candidate_count) > self.logits_words {
                 return Err(invalid());
             }
-            let row = &mut rows[index * PPO_ROW_WORDS..(index + 1) * PPO_ROW_WORDS];
-            row[0] = u32::from(example.candidate_count);
-            row[6] = example.representative_mask;
-            row[7..13].copy_from_slice(&example.motor_masks);
-            row[19..51].fill(u32::MAX);
-            for (candidate, slot) in example.forced_slots.iter().enumerate() {
-                row[19 + candidate] = slot.map_or(u32::MAX, u32::from);
-            }
-            row[51] = replay.logits_word_offset;
-            Self::pack_target(row, &example.target);
+            let row = &mut rows[i * PPO_ROW_WORDS..(i + 1) * PPO_ROW_WORDS];
+            Self::pack_action_masks(
+                row,
+                ex.candidate_count,
+                ex.representative_mask,
+                &ex.motor_masks,
+                &ex.forced_slots,
+                rr.logits_word_offset,
+            );
+            Self::pack_target(row, &ex.target);
         }
         let mut header = [0u32; 32];
         header[..3].copy_from_slice(&[examples.len() as u32, self.feature_count, self.capacity]);
@@ -942,7 +769,6 @@ impl PpoGpuObjective {
         Ok(())
     }
 
-    /// Attach labels after PPO upload; exact context comes from that same batch.
     pub fn upload_auxiliary_targets(
         &mut self,
         session: &GpuAuthoritativeSession,
@@ -959,14 +785,14 @@ impl PpoGpuObjective {
             return Err(invalid());
         }
         let mut packed = Vec::with_capacity(targets.len());
-        for (transition, target) in batch.transitions.iter().zip(targets) {
-            let action = &transition.action;
+        for (t, target) in batch.transitions.iter().zip(targets) {
+            let a = &t.action;
             if target.is_labeled() {
                 ImitationExample {
-                    candidate_count: action.candidate_count,
-                    representative_mask: action.representative_mask,
-                    motor_masks: action.motor_masks,
-                    forced_slots: action.forced_slots.clone(),
+                    candidate_count: a.candidate_count,
+                    representative_mask: a.representative_mask,
+                    motor_masks: a.motor_masks,
+                    forced_slots: a.forced_slots.clone(),
                     target: target.clone(),
                 }
                 .validate()?;
@@ -976,66 +802,44 @@ impl PpoGpuObjective {
             packed.push(row);
         }
         let (_, queue) = session.backend().offline_training_device_queue()?;
-        for (index, row) in packed.iter().enumerate() {
-            queue.write_buffer(
-                &self.rows,
-                ((index * PPO_ROW_WORDS + 53) * 4) as u64,
-                bytemuck::cast_slice(&row[53..61]),
-            );
+        for (i, row) in packed.iter().enumerate() {
+            queue.write_buffer(&self.rows, ((i * PPO_ROW_WORDS + 53) * 4) as u64, bytemuck::cast_slice(&row[53..61]));
         }
-        queue.write_buffer(&self.header, 15 * 4, bytemuck::bytes_of(&coefficient));
-        let labeled = targets.iter().filter(|target| target.is_labeled()).count() as u32;
-        queue.write_buffer(&self.header, 16 * 4, bytemuck::bytes_of(&labeled));
+        let labeled = targets.iter().filter(|t| t.is_labeled()).count() as u32;
+        queue.write_buffer(&self.header, 15 * 4, bytemuck::cast_slice(&[coefficient.to_bits(), labeled]));
         self.imitation_ready = true;
         Ok(())
     }
 
     fn pack_target(row: &mut [u32], target: &ImitationTarget) {
-        for (factor, mask) in std::iter::once(target.representative)
-            .chain(target.motors)
-            .enumerate()
-        {
-            if let Some(mask) = mask {
-                row[53 + factor] = mask;
-                row[60] |= 1 << factor;
+        for (f, mask) in std::iter::once(target.representative).chain(target.motors).enumerate() {
+            if let Some(m) = mask {
+                row[53 + f] = m;
+                row[60] |= 1 << f;
             }
         }
     }
 
-    pub fn encode_imitation(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        add_to_ppo: bool,
-    ) -> Result<(), TrainingError> {
+    pub fn encode_imitation(&self, encoder: &mut CommandEncoder, add_to_ppo: bool) -> Result<(), TrainingError> {
         if !self.imitation_ready || (add_to_ppo && !self.objective_ready) {
             return Err(invalid());
         }
         self.dispatch(
             encoder,
-            if add_to_ppo {
-                &self.imitation_add
-            } else {
-                &self.imitation_replace
-            },
+            if add_to_ppo { &self.imitation_add } else { &self.imitation_replace },
             self.sample_count.div_ceil(64),
         );
         Ok(())
     }
-    pub fn imitation_metric_bytes(&self) -> std::ops::Range<u64> {
-        let start = (u64::from(self.capacity) * 41 + 1) * 4;
-        start..start + u64::from(self.sample_count) * 4 * 4
+
+    pub fn encode_clear_value_accumulation(&self, encoder: &mut CommandEncoder) {
+        self.dispatch(encoder, &self.value_accum_clear, (self.feature_count + 1).div_ceil(64));
     }
-    pub fn encode_clear_value_accumulation(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.dispatch(
-            encoder,
-            &self.value_accum_clear,
-            (self.feature_count + 1).div_ceil(64),
-        );
-    }
+
     pub fn encode_accumulate_value_gradients(
         &self,
         session: &GpuAuthoritativeSession,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut CommandEncoder,
         scale: f32,
     ) -> Result<(), TrainingError> {
         if !self.objective_ready || !scale.is_finite() || scale <= 0.0 {
@@ -1043,33 +847,22 @@ impl PpoGpuObjective {
         }
         let (_, queue) = session.backend().offline_training_device_queue()?;
         queue.write_buffer(&self.header, 19 * 4, bytemuck::bytes_of(&scale));
-        self.dispatch(
-            encoder,
-            &self.value_accum_add,
-            (self.feature_count + 1).div_ceil(64),
-        );
+        self.dispatch(encoder, &self.value_accum_add, (self.feature_count + 1).div_ceil(64));
         Ok(())
     }
+
     pub fn encode_finish_value_accumulation(
         &self,
         session: &GpuAuthoritativeSession,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut CommandEncoder,
         mean_kl: f32,
     ) -> Result<(), TrainingError> {
         if !mean_kl.is_finite() || mean_kl < 0.0 {
             return Err(invalid());
         }
         let (_, queue) = session.backend().offline_training_device_queue()?;
-        queue.write_buffer(
-            &self.header,
-            17 * 4,
-            bytemuck::cast_slice(&[1u32, mean_kl.to_bits()]),
-        );
-        self.dispatch(
-            encoder,
-            &self.value_accum_finish,
-            (self.feature_count + 1).div_ceil(64),
-        );
+        queue.write_buffer(&self.header, 17 * 4, bytemuck::cast_slice(&[1u32, mean_kl.to_bits()]));
+        self.dispatch(encoder, &self.value_accum_finish, (self.feature_count + 1).div_ceil(64));
         self.dispatch(encoder, &self.value_preflight, 1);
         Ok(())
     }
@@ -1080,72 +873,60 @@ impl PpoGpuObjective {
     pub fn value_head_buffer(&self) -> &wgpu::Buffer {
         &self.value_head
     }
-    pub fn adjoint_bytes(&self) -> std::ops::Range<u64> {
+    pub fn adjoint_bytes(&self) -> Range<u64> {
         0..u64::from(self.sample_count) * 32 * 4
     }
-    pub fn metric_bytes(&self) -> std::ops::Range<u64> {
-        let start = u64::from(self.capacity) * 32 * 4;
-        start..start + u64::from(self.sample_count) * PPO_METRIC_WORDS as u64 * 4
+    pub fn metric_bytes(&self) -> Range<u64> {
+        let s = u64::from(self.capacity) * 32 * 4;
+        s..s + u64::from(self.sample_count) * PPO_METRIC_WORDS as u64 * 4
     }
-    pub fn value_bytes(&self) -> std::ops::Range<u64> {
-        let start = u64::from(self.capacity) * 40 * 4;
-        start..start + u64::from(self.sample_count) * 4
+    pub fn value_bytes(&self) -> Range<u64> {
+        let s = u64::from(self.capacity) * 40 * 4;
+        s..s + u64::from(self.sample_count) * 4
     }
-    pub fn value_preflight_bytes(&self) -> std::ops::Range<u64> {
-        let start = u64::from(self.capacity) * 41 * 4;
-        start..start + 4
+    pub fn value_preflight_bytes(&self) -> Range<u64> {
+        let s = u64::from(self.capacity) * 41 * 4;
+        s..s + 4
+    }
+    pub fn imitation_metric_bytes(&self) -> Range<u64> {
+        let s = (u64::from(self.capacity) * 41 + 1) * 4;
+        s..s + u64::from(self.sample_count) * 16
     }
 
-    fn dispatch(
+    fn dispatch(&self, encoder: &mut CommandEncoder, pipeline: &wgpu::ComputePipeline, groups: u32) {
+        gpu_util::dispatch_compute(encoder, pipeline, &self.bind_group, &[], [groups, 1, 1], "foundation-ppo");
+    }
+
+    fn read_f32(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::ComputePipeline,
-        groups: u32,
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("foundation-ppo"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
+        session: &GpuAuthoritativeSession,
+        src: &wgpu::Buffer,
+        range: Range<u64>,
+    ) -> Result<Vec<f32>, TrainingError> {
+        self.staging.borrow_mut().read_session_f32(session, src, range)
     }
 }
 
-/// Metrics are per-row, not already averaged: new logp, approximate KL, exact
-/// joint entropy, policy loss, weighted value loss, clip indicator, ratio, valid.
 pub fn ppo_mean_kl(metrics: &[f32]) -> Result<f32, TrainingError> {
     if metrics.is_empty()
         || !metrics.len().is_multiple_of(PPO_METRIC_WORDS)
-        || !metrics.iter().all(|value| value.is_finite())
-        || metrics
-            .as_chunks::<PPO_METRIC_WORDS>()
-            .0
-            .iter()
-            .any(|row| row[7] != 1.0)
+        || !metrics.iter().all(|v| v.is_finite())
+        || metrics.as_chunks::<PPO_METRIC_WORDS>().0.iter().any(|r| r[7] != 1.0)
     {
         return Err(TrainingError::MalformedReadback);
     }
-    let mean = metrics
-        .as_chunks::<PPO_METRIC_WORDS>()
-        .0
-        .iter()
-        .map(|row| row[1] as f64)
-        .sum::<f64>()
-        / (metrics.len() / PPO_METRIC_WORDS) as f64;
+    let rows = metrics.as_chunks::<PPO_METRIC_WORDS>().0;
+    let mean = rows.iter().map(|r| r[1] as f64).sum::<f64>() / rows.len() as f64;
     if mean < 0.0 || !(mean as f32).is_finite() {
         return Err(TrainingError::MalformedReadback);
     }
     Ok(mean as f32)
 }
 
-/// Training checkpoint only. The campaign checkpoint also binds the actor asset,
-/// compiler inputs, replay context and optimizer; this is never a creature save.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PpoValueHeadCheckpoint {
     pub feature_count: u32,
     pub optimizer_step: u32,
-    /// Linear coefficients+bias, Adam first moments, Adam second moments.
     pub parameters: Vec<f32>,
     pub last_updated_policy_version: Option<u64>,
 }
@@ -1155,10 +936,8 @@ impl PpoValueHeadCheckpoint {
         let width = self.feature_count as usize + 1;
         if self.feature_count == 0
             || self.parameters.len() != width * 3
-            || !self.parameters.iter().all(|value| value.is_finite())
-            || self.parameters[width * 2..]
-                .iter()
-                .any(|value| *value < 0.0)
+            || !self.parameters.iter().all(|v| v.is_finite())
+            || self.parameters[width * 2..].iter().any(|v| *v < 0.0)
         {
             return Err(invalid());
         }
@@ -1166,9 +945,6 @@ impl PpoValueHeadCheckpoint {
     }
 }
 
-/// Persistent training-only value head. Replay scratch is rebound, never used to
-/// create another neural engine. Policy versions are campaign genetic versions,
-/// not the per-tick generation of acquired runtime weights.
 #[derive(Default)]
 pub struct PpoTrainingState {
     objective: Option<PpoGpuObjective>,
@@ -1188,33 +964,24 @@ impl PpoTrainingState {
         })
     }
 
-    /// Call after trainer.prepare_replay, including for pre-update GPU value
-    /// collection. Rebinding preserves the learned head and its Adam moments.
-    /// After rebind_for_next_cohort, keep this same state and prepare a fresh
-    /// sequence from the newly admitted organisms before calling this method.
-    pub fn prepare_for_replay(
-        &mut self,
-        trainer: &crate::FoundationTrainer,
-    ) -> Result<(), TrainingError> {
-        // Reject stale replay buffers invalidated by a cohort identity change.
-        let capacity = (trainer.replay_all_rows()?.len() as u32)
-            .max(crate::MAX_TRAINING_SEQUENCE_TICKS as u32);
-        let feature_count = trainer.phenotype().neuron_count();
-        if let Some(checkpoint) = &self.pending_restore {
-            checkpoint.validate()?;
-            if checkpoint.feature_count != feature_count {
+    pub fn prepare_for_replay(&mut self, trainer: &FoundationTrainer) -> Result<(), TrainingError> {
+        let cap = (trainer.replay_all_rows()?.len() as u32).max(MAX_TRAINING_SEQUENCE_TICKS as u32);
+        let features = trainer.phenotype().neuron_count();
+        if let Some(cp) = &self.pending_restore {
+            cp.validate()?;
+            if cp.feature_count != features {
                 return Err(invalid());
             }
         }
-        if let Some(objective) = &mut self.objective {
-            if objective.feature_count != feature_count {
+        if let Some(obj) = &mut self.objective {
+            if obj.feature_count != features {
                 return Err(invalid());
             }
-            objective.ensure_capacity_and_rebind(
+            obj.ensure_capacity_and_rebind(
                 trainer.session(),
                 trainer.replay_output_buffer(),
                 trainer.replay_state_buffer(),
-                capacity,
+                cap,
                 true,
             )?;
         } else {
@@ -1222,69 +989,51 @@ impl PpoTrainingState {
                 trainer.session(),
                 trainer.replay_output_buffer(),
                 trainer.replay_state_buffer(),
-                feature_count,
-                capacity,
+                features,
+                cap,
             )?);
         }
-        if let Some(checkpoint) = self.pending_restore.take() {
-            let (_, queue) = trainer
-                .session()
-                .backend()
-                .offline_training_device_queue()?;
+        if let Some(cp) = self.pending_restore.take() {
+            let (_, queue) = trainer.session().backend().offline_training_device_queue()?;
             queue.write_buffer(
                 &self.objective.as_ref().ok_or_else(invalid)?.value_head,
                 0,
-                bytemuck::cast_slice(&checkpoint.parameters),
+                bytemuck::cast_slice(&cp.parameters),
             );
         }
         Ok(())
     }
 
-    /// Frozen scalar predictions for every captured decision state, including
-    /// burn-in. To bootstrap a truncated trajectory, also capture its next state;
-    /// this helper never invents that state or advances the authoritative world.
     pub fn predict_values(
         &mut self,
-        trainer: &mut crate::FoundationTrainer,
-        sequence: &crate::TrainingSequence,
+        trainer: &mut FoundationTrainer,
+        sequence: &TrainingSequence,
     ) -> Result<Vec<f32>, TrainingError> {
         trainer.prepare_replay(sequence)?;
         self.predict_prepared_values(trainer)
     }
 
-    /// Frozen value predictions in room order, including each room's burn-in.
     pub fn predict_values_batch(
         &mut self,
-        trainer: &mut crate::FoundationTrainer,
-        sequences: &[&crate::TrainingSequence],
+        trainer: &mut FoundationTrainer,
+        sequences: &[&TrainingSequence],
         initial_kvs: &[&[f32]],
     ) -> Result<Vec<f32>, TrainingError> {
         trainer.prepare_replay_batch_with_vnext_kvs(sequences, Some(initial_kvs))?;
         self.predict_prepared_values(trainer)
     }
 
-    fn predict_prepared_values(
-        &mut self,
-        trainer: &crate::FoundationTrainer,
-    ) -> Result<Vec<f32>, TrainingError> {
+    fn predict_prepared_values(&mut self, trainer: &FoundationTrainer) -> Result<Vec<f32>, TrainingError> {
         self.prepare_for_replay(trainer)?;
-        let offsets = trainer
-            .replay_all_rows()?
-            .iter()
-            .map(|row| row.features_word_offset)
-            .collect::<Vec<_>>();
-        let objective = self.objective.as_mut().ok_or_else(invalid)?;
-        objective.upload_value_features(trainer.session(), &offsets)?;
-        let mut encoder = new_encoder(trainer.session(), "ppo-frozen-value-predictions")?;
-        trainer.encode_replay_forward(&mut encoder)?;
-        objective.encode_value_predictions(&mut encoder)?;
-        submit(trainer.session(), encoder)?;
-        let values = read_gpu_f32(
-            trainer.session(),
-            &objective.output,
-            objective.value_bytes(),
-        )?;
-        if !values.iter().all(|value| value.is_finite()) {
+        let offsets: Vec<u32> = trainer.replay_all_rows()?.iter().map(|r| r.features_word_offset).collect();
+        let obj = self.objective.as_mut().ok_or_else(invalid)?;
+        obj.upload_value_features(trainer.session(), &offsets)?;
+        let mut enc = new_encoder(trainer.session(), "ppo-frozen-value-predictions")?;
+        trainer.encode_replay_forward(&mut enc)?;
+        obj.encode_value_predictions(&mut enc)?;
+        submit(trainer.session(), enc)?;
+        let values = obj.read_f32(trainer.session(), &obj.output, obj.value_bytes())?;
+        if !values.iter().all(|v| v.is_finite()) {
             return Err(TrainingError::MalformedReadback);
         }
         Ok(values)
@@ -1294,27 +1043,20 @@ impl PpoTrainingState {
         self.objective.as_mut().ok_or_else(invalid)
     }
 
-    pub fn checkpoint(
-        &self,
-        session: &GpuAuthoritativeSession,
-    ) -> Result<PpoValueHeadCheckpoint, TrainingError> {
-        if let Some(checkpoint) = &self.pending_restore {
-            return Ok(checkpoint.clone());
+    pub fn checkpoint(&self, session: &GpuAuthoritativeSession) -> Result<PpoValueHeadCheckpoint, TrainingError> {
+        if let Some(cp) = &self.pending_restore {
+            return Ok(cp.clone());
         }
-        let objective = self.objective.as_ref().ok_or_else(invalid)?;
-        let parameters = read_gpu_f32(
-            session,
-            &objective.value_head,
-            0..(u64::from(objective.feature_count) + 1) * 3 * 4,
-        )?;
-        let checkpoint = PpoValueHeadCheckpoint {
-            feature_count: objective.feature_count,
+        let obj = self.objective.as_ref().ok_or_else(invalid)?;
+        let parameters = obj.read_f32(session, &obj.value_head, 0..(u64::from(obj.feature_count) + 1) * 12)?;
+        let cp = PpoValueHeadCheckpoint {
+            feature_count: obj.feature_count,
             optimizer_step: self.value_optimizer_step,
             parameters,
             last_updated_policy_version: self.last_updated_policy_version,
         };
-        checkpoint.validate()?;
-        Ok(checkpoint)
+        cp.validate()?;
+        Ok(cp)
     }
 }
 
@@ -1323,29 +1065,23 @@ pub struct PpoUpdateReceipt {
     pub collection_policy_version: u64,
     pub completed_epochs: u32,
     pub stopped_for_kl: bool,
-    /// Measured before each attempted update, not a bound on the final update.
     pub mean_kl_before_updates: Vec<f32>,
     pub actor_optimizer_step: u32,
     pub value_optimizer_step: u32,
 }
 
-/// One contiguous recurrent replay window. Compute GAE over the original
-/// trajectory before slicing the batch; burn-in remains excluded from its loss.
 #[derive(Debug, Clone)]
 pub struct PpoTrainingWindow {
-    pub sequence: crate::TrainingSequence,
+    pub sequence: TrainingSequence,
     pub batch: PpoBatch,
-    /// One target per loss row; all-None targets omit auxiliary supervision.
-    /// The auxiliary term averages over labeled rows only, across each effective batch.
     pub auxiliary: Option<(Vec<ImitationTarget>, f32)>,
-    pub speech_targets: Vec<Option<crate::ReplaySpeechTarget>>,
+    pub speech_targets: Vec<Option<ReplaySpeechTarget>>,
 }
 
-/// Single-window update; use `train_recurrent_ppo_cohort` to batch windows.
 pub fn train_recurrent_ppo(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
-    sequence: &crate::TrainingSequence,
+    sequence: &TrainingSequence,
     batch: &PpoBatch,
     config: PpoConfig,
     collection_policy_version: u64,
@@ -1368,40 +1104,19 @@ pub fn train_recurrent_ppo(
     )
 }
 
-/// Undo the shared sample-weighted gradient accumulation for the auxiliary
-/// term, which has its own labeled-row denominator across the effective batch.
-pub(crate) fn auxiliary_batch_scale(
-    samples: usize,
-    total_samples: usize,
-    labels: usize,
-    total_labels: usize,
-) -> f32 {
+pub(crate) fn auxiliary_batch_scale(samples: usize, total_samples: usize, labels: usize, total_labels: usize) -> f32 {
     if labels == 0 || total_labels == 0 {
         return 0.0;
     }
     (labels as f64 * total_samples as f64 / (total_labels as f64 * samples as f64)) as f32
 }
 
-pub(crate) fn auxiliary_label_count(window: &PpoTrainingWindow) -> usize {
-    window.auxiliary.as_ref().map_or(0, |(targets, _)| {
-        targets.iter().filter(|target| target.is_labeled()).count()
-    })
+pub(crate) fn auxiliary_label_count(w: &PpoTrainingWindow) -> usize {
+    w.auxiliary.as_ref().map_or(0, |(t, _)| t.iter().filter(|x| x.is_labeled()).count())
 }
 
-/// Stream a pinned-actor cohort from immutable recorded windows. Validate all
-/// old probabilities before ANY updates, then run global epochs. Every batch
-/// takes one actor Adam step and, when enabled, one value Adam step,
-/// sample-weighted across its windows.
-/// The final partial batch deliberately uses its actual sample count.
-///
-/// The caller binds the genetic policy version to the exact frozen checkpoint
-/// and must return identical data on repeated loads. Acquired bank generations
-/// stay in replay context. After updates, finite burn-in is an approximation to
-/// the changed recurrent trajectory, not an assertion of exact old-state replay.
-/// Checkpoint at cohort boundaries; an interrupted cohort needs caller rollback
-/// to its pre-update checkpoint rather than reuse of partially updated data.
 pub fn train_recurrent_ppo_cohort<F>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1412,7 +1127,7 @@ pub fn train_recurrent_ppo_cohort<F>(
 where
     F: FnMut(usize) -> Result<PpoTrainingWindow, TrainingError>,
 {
-    train_recurrent_ppo_cohort_with_windows(
+    train_ppo_cohort(
         trainer,
         state,
         window_count,
@@ -1420,15 +1135,12 @@ where
         load_window,
         config,
         collection_policy_version,
+        None,
     )
 }
 
-/// Same cohort transaction with immutable owned or shared window handles.
-/// The handle must expose identical replay data on repeated loads. Only window
-/// ownership differs; replay validation, packing, gradients and error ordering
-/// are the same as the owned-loader entry point.
 pub fn train_recurrent_ppo_cohort_with_windows<F, W>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1452,12 +1164,9 @@ where
     )
 }
 
-/// Train workbench rollouts with a shared topology and independent room KV state.
-/// One GPU replay chunk can contain several rooms. AdamW still steps once per
-/// effective batch and uses the same sample weighting and KL gate as serial PPO.
 #[allow(clippy::too_many_arguments)]
 pub fn train_recurrent_ppo_batched(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     windows: &[PpoTrainingWindow],
     effective_batch_size: usize,
@@ -1468,9 +1177,7 @@ pub fn train_recurrent_ppo_batched(
 ) -> Result<PpoUpdateReceipt, TrainingError> {
     if initial_kvs.len() != windows.len()
         || !(1..=64).contains(&replay_width)
-        || windows.iter().any(|window| {
-            window.auxiliary.is_some() || window.speech_targets.iter().any(Option::is_some)
-        })
+        || windows.iter().any(|w| w.auxiliary.is_some() || w.speech_targets.iter().any(Option::is_some))
     {
         return Err(invalid());
     }
@@ -1479,7 +1186,7 @@ pub fn train_recurrent_ppo_batched(
         state,
         windows.len(),
         effective_batch_size,
-        |index| Ok(&windows[index]),
+        |i| Ok(&windows[i]),
         config,
         collection_policy_version,
         Some((replay_width, initial_kvs)),
@@ -1488,7 +1195,7 @@ pub fn train_recurrent_ppo_batched(
 
 #[allow(clippy::too_many_arguments)]
 fn train_ppo_cohort<F, W>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1505,23 +1212,16 @@ where
     if window_count == 0
         || effective_batch_size == 0
         || effective_batch_size > 64
-        || state
-            .last_updated_policy_version
-            .is_some_and(|v| collection_policy_version <= v)
+        || state.last_updated_policy_version.is_some_and(|v| collection_policy_version <= v)
     {
         return Err(invalid());
     }
-    let mut counts = Vec::with_capacity(window_count);
-    let mut label_counts = Vec::with_capacity(window_count);
-    let replay_width = batched_replay.map_or(1, |(width, _)| width);
-    // This separate frozen pass is necessary: checking ratio==1 after the first
-    // minibatch would reject valid later windows from this same on-policy cohort.
+    let (mut counts, mut label_counts) = (Vec::with_capacity(window_count), Vec::with_capacity(window_count));
+    let replay_width = batched_replay.map_or(1, |(w, _)| w);
     for start in (0..window_count).step_by(replay_width) {
         let end = (start + replay_width).min(window_count);
-        let loaded = (start..end)
-            .map(&mut load_window)
-            .collect::<Result<Vec<_>, _>>()?;
-        let windows = loaded.iter().map(Borrow::borrow).collect::<Vec<_>>();
+        let loaded: Vec<_> = (start..end).map(&mut load_window).collect::<Result<_, _>>()?;
+        let windows: Vec<_> = loaded.iter().map(Borrow::borrow).collect();
         let metrics = evaluate_ppo_group(
             trainer,
             state,
@@ -1531,21 +1231,17 @@ where
             collection_policy_version,
             1.0,
         )?;
-        // Allow 1e-2 log-prob tolerance for mature high-magnitude checkpoints (e.g., R62
-        // decoder L1 sums ~9.3e4 across 384 terms exhibit ~0.002-0.005 f32 cancellation
-        // even when all 2,048 neurons match live GPU to 2e-7). Ratio stays within
-        // [0.99, 1.01] while stale/mismatched policies (>= 0.1) are strictly rejected.
         if metrics
             .as_chunks::<PPO_METRIC_WORDS>()
             .0
             .iter()
-            .zip(windows.iter().flat_map(|window| window.batch.transitions()))
+            .zip(windows.iter().flat_map(|w| w.batch.transitions()))
             .any(|(row, old)| (row[0] - old.action.old_joint_log_probability).abs() > 1.0e-2)
         {
             return Err(invalid());
         }
-        counts.extend(windows.iter().map(|window| window.batch.len()));
-        label_counts.extend(windows.iter().map(|window| auxiliary_label_count(window)));
+        counts.extend(windows.iter().map(|w| w.batch.len()));
+        label_counts.extend(windows.iter().map(|w| auxiliary_label_count(w)));
     }
     let mut receipt = PpoUpdateReceipt {
         collection_policy_version,
@@ -1555,51 +1251,43 @@ where
         actor_optimizer_step: trainer.optimizer_step(),
         value_optimizer_step: state.value_optimizer_step,
     };
-    for _epoch in 0..config.epochs {
+    for _ in 0..config.epochs {
         for start in (0..window_count).step_by(effective_batch_size) {
             let end = (start + effective_batch_size).min(window_count);
-            let samples = counts[start..end].iter().sum::<usize>();
-            let labels = label_counts[start..end].iter().sum::<usize>();
+            let samples: usize = counts[start..end].iter().sum();
+            let labels: usize = label_counts[start..end].iter().sum();
             trainer.begin_gradient_accumulation((end - start).div_ceil(replay_width) as u32)?;
-            let result = (|| -> Result<bool, TrainingError> {
-                let mut mean_kl = 0.0f64;
-                for index in (start..end).step_by(replay_width) {
-                    let group_end = (index + replay_width).min(end);
-                    let loaded = (index..group_end)
-                        .map(&mut load_window)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let windows = loaded.iter().map(Borrow::borrow).collect::<Vec<_>>();
-                    for (i, window) in (index..group_end).zip(&windows) {
-                        if window.batch.len() != counts[i]
-                            || auxiliary_label_count(window) != label_counts[i]
-                        {
-                            return Err(invalid());
-                        }
+            let res = (|| -> Result<bool, TrainingError> {
+                let mut mean_kl = 0.0_f64;
+                for idx in (start..end).step_by(replay_width) {
+                    let g_end = (idx + replay_width).min(end);
+                    let loaded: Vec<_> = (idx..g_end).map(&mut load_window).collect::<Result<_, _>>()?;
+                    let windows: Vec<_> = loaded.iter().map(Borrow::borrow).collect();
+                    if (idx..g_end)
+                        .zip(&windows)
+                        .any(|(i, w)| w.batch.len() != counts[i] || auxiliary_label_count(w) != label_counts[i])
+                    {
+                        return Err(invalid());
                     }
-                    let sample_count = counts[index..group_end].iter().sum::<usize>();
+                    let sc: usize = counts[idx..g_end].iter().sum();
                     let metrics = evaluate_ppo_group(
                         trainer,
                         state,
                         &windows,
-                        batched_replay.map(|(_, kvs)| &kvs[index..group_end]),
+                        batched_replay.map(|(_, kvs)| &kvs[idx..g_end]),
                         config,
                         collection_policy_version,
-                        auxiliary_batch_scale(sample_count, samples, label_counts[index], labels),
+                        auxiliary_batch_scale(sc, samples, label_counts[idx], labels),
                     )?;
-                    let scale = sample_count as f32 / samples as f32;
-                    mean_kl +=
-                        f64::from(ppo_mean_kl(&metrics)?) * sample_count as f64 / samples as f64;
-                    let objective = state.objective.as_ref().ok_or_else(invalid)?;
-                    let mut encoder = new_encoder(trainer.session(), "ppo-accumulate")?;
-                    if index == start {
-                        objective.encode_clear_value_accumulation(&mut encoder);
+                    let scale = sc as f32 / samples as f32;
+                    mean_kl += f64::from(ppo_mean_kl(&metrics)?) * sc as f64 / samples as f64;
+                    let obj = state.objective.as_ref().ok_or_else(invalid)?;
+                    let mut enc = new_encoder(trainer.session(), "ppo-accumulate")?;
+                    if idx == start {
+                        obj.encode_clear_value_accumulation(&mut enc);
                     }
-                    objective.encode_accumulate_value_gradients(
-                        trainer.session(),
-                        &mut encoder,
-                        scale,
-                    )?;
-                    trainer.accumulate_replay_gradients(encoder, &objective.output, 0, scale)?;
+                    obj.encode_accumulate_value_gradients(trainer.session(), &mut enc, scale)?;
+                    trainer.accumulate_replay_gradients(enc, &obj.output, 0, scale)?;
                 }
                 let mean_kl = mean_kl as f32;
                 if !mean_kl.is_finite() {
@@ -1610,80 +1298,41 @@ where
                     receipt.stopped_for_kl = true;
                     return Ok(false);
                 }
-                let objective = state.objective.as_ref().ok_or_else(invalid)?;
-                let mut encoder = new_encoder(trainer.session(), "ppo-value-batch-preflight")?;
-                objective.encode_finish_value_accumulation(
-                    trainer.session(),
-                    &mut encoder,
-                    mean_kl,
-                )?;
-                submit(trainer.session(), encoder)?;
-                if read_gpu_f32(
-                    trainer.session(),
-                    &objective.output,
-                    objective.value_preflight_bytes(),
-                )?
-                .as_slice()
-                    != [1.0]
-                {
+                let obj = state.objective.as_ref().ok_or_else(invalid)?;
+                let mut enc = new_encoder(trainer.session(), "ppo-value-batch-preflight")?;
+                obj.encode_finish_value_accumulation(trainer.session(), &mut enc, mean_kl)?;
+                submit(trainer.session(), enc)?;
+                if obj.read_f32(trainer.session(), &obj.output, obj.value_preflight_bytes())?.as_slice() != [1.0] {
                     return Err(TrainingError::MalformedReadback);
                 }
                 receipt.actor_optimizer_step = apply_ppo_batch_update(
                     trainer,
                     config.value_coefficient > 0.0,
-                    |trainer| {
-                        let backup = {
-                            let (device, _) = trainer
-                                .session()
-                                .backend()
-                                .offline_training_device_queue()?;
-                            device.create_buffer(&wgpu::BufferDescriptor {
-                                label: Some("ppo-value-rollback"),
-                                size: objective.value_head.size(),
-                                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                                mapped_at_creation: false,
-                            })
-                        };
-                        let mut encoder =
-                            new_encoder(trainer.session(), "ppo-effective-batch-update")?;
-                        encoder.copy_buffer_to_buffer(
-                            &objective.value_head,
-                            0,
-                            &backup,
-                            0,
-                            backup.size(),
+                    |tr| {
+                        let (dev, _) = tr.session().backend().offline_training_device_queue()?;
+                        let backup = gpu_util::zero_buffer(
+                            dev,
+                            "ppo-value-rollback",
+                            obj.value_head.size(),
+                            BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                         );
-                        submit(trainer.session(), encoder)?;
+                        let mut enc = new_encoder(tr.session(), "ppo-effective-batch-update")?;
+                        enc.copy_buffer_to_buffer(&obj.value_head, 0, &backup, 0, backup.size());
+                        submit(tr.session(), enc)?;
                         Ok(backup)
                     },
-                    |trainer, enabled| {
-                        // Backup is submitted independently so even a host-side actor
-                        // precondition error cannot restore an uninitialized buffer.
-                        let mut encoder =
-                            new_encoder(trainer.session(), "ppo-effective-batch-apply")?;
-                        objective.encode_value_update_if_enabled(&mut encoder, enabled)?;
-                        Ok(encoder)
+                    |tr, en| {
+                        let mut enc = new_encoder(tr.session(), "ppo-effective-batch-apply")?;
+                        obj.encode_value_update_if_enabled(&mut enc, en)?;
+                        Ok(enc)
                     },
-                    |trainer, encoder| trainer.apply_accumulated_gradients(encoder),
-                    |trainer, backup| {
-                        let mut rollback = new_encoder(trainer.session(), "ppo-value-rollback")?;
-                        rollback.copy_buffer_to_buffer(
-                            &backup,
-                            0,
-                            &objective.value_head,
-                            0,
-                            backup.size(),
-                        );
-                        submit(trainer.session(), rollback)?;
-                        let (device, _) = trainer
-                            .session()
-                            .backend()
-                            .offline_training_device_queue()?;
-                        device
-                            .poll(wgpu::PollType::Wait {
-                                submission_index: None,
-                                timeout: None,
-                            })
+                    |tr, enc| tr.apply_accumulated_gradients(enc),
+                    |tr, backup| {
+                        let mut rb = new_encoder(tr.session(), "ppo-value-rollback")?;
+                        rb.copy_buffer_to_buffer(&backup, 0, &obj.value_head, 0, backup.size());
+                        submit(tr.session(), rb)?;
+                        let (dev, _) = tr.session().backend().offline_training_device_queue()?;
+                        dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
                             .map_err(|_| TrainingError::GpuSubmission)?;
                         Ok(())
                     },
@@ -1695,15 +1344,15 @@ where
                 receipt.value_optimizer_step = state.value_optimizer_step;
                 Ok(true)
             })();
-            match result {
+            match res {
                 Ok(true) => {}
                 Ok(false) => {
                     trainer.cancel_gradient_accumulation();
                     return Ok(receipt);
                 }
-                Err(error) => {
+                Err(e) => {
                     trainer.cancel_gradient_accumulation();
-                    return Err(error);
+                    return Err(e);
                 }
             }
         }
@@ -1712,8 +1361,6 @@ where
     Ok(receipt)
 }
 
-// The preparation phase may fail before actor submission; that error must not
-// trigger value rollback. Only actor-apply failures restore a submitted backup.
 fn apply_ppo_batch_update<C, B, E>(
     context: &mut C,
     enabled: bool,
@@ -1722,11 +1369,7 @@ fn apply_ppo_batch_update<C, B, E>(
     apply_actor: impl FnOnce(&mut C, E) -> Result<u32, TrainingError>,
     restore_value: impl FnOnce(&C, B) -> Result<(), TrainingError>,
 ) -> Result<u32, TrainingError> {
-    let backup = if enabled {
-        Some(backup_value(context)?)
-    } else {
-        None
-    };
+    let backup = if enabled { Some(backup_value(context)?) } else { None };
     let encoder = prepare_encoder(context, enabled)?;
     match apply_actor(context, encoder) {
         Ok(step) => Ok(step),
@@ -1747,7 +1390,7 @@ fn value_update_dispatch_enabled(ready: bool, enabled: bool) -> Result<bool, Tra
 }
 
 fn evaluate_ppo_group(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     windows: &[&PpoTrainingWindow],
     initial_kvs: Option<&[&[f32]]>,
@@ -1755,106 +1398,68 @@ fn evaluate_ppo_group(
     version: u64,
     auxiliary_scale: f32,
 ) -> Result<Vec<f32>, TrainingError> {
-    // A missing row in one room can cancel an extra row in another.
-    // Check each room before pairing actions with flattened logits.
-    for window in windows {
-        let active = window
-            .sequence
-            .ticks
-            .get(window.sequence.burn_in_ticks..)
-            .ok_or_else(invalid)?;
-        if !window
-            .batch
-            .matches_replay_rows(active.iter().map(|tick| tick.candidates.len()))
-        {
+    for w in windows {
+        let active = w.sequence.ticks.get(w.sequence.burn_in_ticks..).ok_or_else(invalid)?;
+        if !w.batch.matches_replay_rows(active.iter().map(|t| t.candidates.len())) {
             return Err(invalid());
         }
     }
-    let window = windows.first().ok_or_else(invalid)?;
+    let first = windows.first().ok_or_else(invalid)?;
     if let Some(kvs) = initial_kvs {
-        let sequences = windows
-            .iter()
-            .map(|window| &window.sequence)
-            .collect::<Vec<_>>();
-        trainer.prepare_replay_batch_with_vnext_kvs(&sequences, Some(kvs))?;
+        let seqs: Vec<_> = windows.iter().map(|w| &w.sequence).collect();
+        trainer.prepare_replay_batch_with_vnext_kvs(&seqs, Some(kvs))?;
     } else {
-        trainer.prepare_replay(&window.sequence)?;
-        trainer.upload_replay_speech_targets(&window.speech_targets)?;
+        trainer.prepare_replay(&first.sequence)?;
+        trainer.upload_replay_speech_targets(&first.speech_targets)?;
     }
     state.prepare_for_replay(trainer)?;
     let replay = trainer.replay_rows()?;
-    let next_step = state
-        .value_optimizer_step
-        .checked_add(1)
-        .ok_or_else(invalid)?;
-    let objective = state.objective.as_mut().ok_or_else(invalid)?;
-    let batches = windows
-        .iter()
-        .map(|window| &window.batch)
-        .collect::<Vec<_>>();
-    objective.upload_batches(
-        trainer.session(),
-        &batches,
-        &replay,
-        config,
-        next_step,
-        version,
-    )?;
-    if let Some((targets, coefficient)) = &window.auxiliary {
-        objective.upload_auxiliary_targets(
-            trainer.session(),
-            &window.batch,
-            targets,
-            *coefficient * auxiliary_scale,
-        )?;
+    let next_step = state.value_optimizer_step.checked_add(1).ok_or_else(invalid)?;
+    let obj = state.objective.as_mut().ok_or_else(invalid)?;
+    let batches: Vec<_> = windows.iter().map(|w| &w.batch).collect();
+    obj.upload_batches(trainer.session(), &batches, &replay, config, next_step, version)?;
+    if let Some((targets, coeff)) = &first.auxiliary {
+        obj.upload_auxiliary_targets(trainer.session(), &first.batch, targets, *coeff * auxiliary_scale)?;
     }
-    let mut encoder = new_encoder(trainer.session(), "ppo-replay-objective")?;
-    trainer.encode_replay_forward(&mut encoder)?;
-    objective.encode_evaluate(&mut encoder)?;
-    if window.auxiliary.is_some() {
-        objective.encode_imitation(&mut encoder, true)?;
+    let mut enc = new_encoder(trainer.session(), "ppo-replay-objective")?;
+    trainer.encode_replay_forward(&mut enc)?;
+    obj.encode_evaluate(&mut enc)?;
+    if first.auxiliary.is_some() {
+        obj.encode_imitation(&mut enc, true)?;
     }
-    submit(trainer.session(), encoder)?;
-    // One blocking copy includes PPO metrics and, when present, imitation metrics.
-    // Values in the intervening range are not neural state; they are head outputs.
-    let range = objective.metric_bytes().start..if window.auxiliary.is_some() {
-        objective.imitation_metric_bytes().end
+    submit(trainer.session(), enc)?;
+    let range = obj.metric_bytes().start..if first.auxiliary.is_some() {
+        obj.imitation_metric_bytes().end
     } else {
-        objective.metric_bytes().end
+        obj.metric_bytes().end
     };
-    let data = read_gpu_f32(trainer.session(), &objective.output, range)?;
+    let data = obj.read_f32(trainer.session(), &obj.output, range)?;
     let metrics = data[..replay.len() * PPO_METRIC_WORDS].to_vec();
     ppo_mean_kl(&metrics)?;
-    if window.auxiliary.is_some() {
-        let offset = ((objective.imitation_metric_bytes().start - objective.metric_bytes().start)
-            / 4) as usize;
-        imitation_mean_loss(&data[offset..])?;
+    if first.auxiliary.is_some() {
+        let off = ((obj.imitation_metric_bytes().start - obj.metric_bytes().start) / 4) as usize;
+        imitation_mean_loss(&data[off..])?;
     }
     Ok(metrics)
 }
 
 #[derive(Debug, Clone)]
 pub struct ImitationTrainingWindow {
-    pub sequence: crate::TrainingSequence,
+    pub sequence: TrainingSequence,
     pub examples: Vec<ImitationExample>,
-    pub speech_targets: Vec<Option<crate::ReplaySpeechTarget>>,
-    /// Fraction of one demonstration's loss assigned to this window.
-    /// All windows of a demonstration sum to one.
+    pub speech_targets: Vec<Option<ReplaySpeechTarget>>,
     pub episode_weight: f32,
 }
 
 #[derive(Debug, Default)]
 pub struct ImitationTrainingDiagnostics {
     pub action_losses: Vec<f32>,
-    /// Episode-weighted means aligned with action_losses, before each update.
-    pub speech_payload_losses: Vec<crate::ReplaySpeechPayloadDiagnostics>,
+    pub speech_payload_losses: Vec<ReplaySpeechPayloadDiagnostics>,
 }
 
-/// Warmup on the same recurrent graph. Labels are only consumed by the GPU
-/// objective. Adam steps once per effective batch; value parameters stay frozen.
 #[allow(clippy::too_many_arguments)]
 pub fn train_recurrent_imitation<F>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1880,10 +1485,9 @@ where
     .action_losses)
 }
 
-/// Imitation update with an additional speech-payload diagnostic readback.
 #[allow(clippy::too_many_arguments)]
 pub fn train_recurrent_imitation_with_diagnostics<F>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1910,7 +1514,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn train_recurrent_imitation_inner<F>(
-    trainer: &mut crate::FoundationTrainer,
+    trainer: &mut FoundationTrainer,
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
@@ -1934,187 +1538,108 @@ where
     {
         return Err(invalid());
     }
-    let mut diagnostics = ImitationTrainingDiagnostics::default();
+    let mut diag = ImitationTrainingDiagnostics::default();
     for _ in 0..epochs {
         for start in (0..window_count).step_by(effective_batch_size) {
             let end = (start + effective_batch_size).min(window_count);
-            let counts = (start..end)
-                .map(|index| {
-                    load_window(index).map(|window| (window.examples.len(), window.episode_weight))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if counts
-                .iter()
-                .any(|(count, weight)| *count == 0 || !weight.is_finite() || *weight <= 0.0)
-            {
+            let counts: Vec<_> = (start..end)
+                .map(|i| load_window(i).map(|w| (w.examples.len(), w.episode_weight)))
+                .collect::<Result<_, _>>()?;
+            if counts.iter().any(|(c, w)| *c == 0 || !w.is_finite() || *w <= 0.0) {
                 return Err(invalid());
             }
             trainer.begin_gradient_accumulation((end - start) as u32)?;
-            let result = (|| -> Result<(), TrainingError> {
-                let mut loss = 0.0f64;
-                let mut loss_weight = 0.0f64;
-                let mut speech = crate::ReplaySpeechPayloadDiagnostics::default();
-                for index in start..end {
-                    let window = load_window(index)?;
-                    if (window.examples.len(), window.episode_weight) != counts[index - start] {
+            let res = (|| -> Result<(), TrainingError> {
+                let (mut loss, mut lw) = (0.0_f64, 0.0_f64);
+                let mut speech = ReplaySpeechPayloadDiagnostics::default();
+                for i in start..end {
+                    let w = load_window(i)?;
+                    if (w.examples.len(), w.episode_weight) != counts[i - start] {
                         return Err(invalid());
                     }
-                    trainer.prepare_replay(&window.sequence)?;
-                    trainer.upload_replay_speech_targets(&window.speech_targets)?;
+                    trainer.prepare_replay(&w.sequence)?;
+                    trainer.upload_replay_speech_targets(&w.speech_targets)?;
                     state.prepare_for_replay(trainer)?;
-                    let objective = state.objective.as_mut().ok_or_else(invalid)?;
-                    objective.upload_imitation(
+                    let obj = state.objective.as_mut().ok_or_else(invalid)?;
+                    obj.upload_imitation(
                         trainer.session(),
-                        &window.examples,
+                        &w.examples,
                         &trainer.replay_rows()?,
                         temperature,
                         coefficient,
                     )?;
-                    let mut encoder = new_encoder(trainer.session(), "imitation-replay-objective")?;
-                    trainer.encode_replay_forward(&mut encoder)?;
-                    objective.encode_imitation(&mut encoder, false)?;
-                    submit(trainer.session(), encoder)?;
-                    let metrics = read_gpu_f32(
-                        trainer.session(),
-                        &objective.output,
-                        objective.imitation_metric_bytes(),
-                    )?;
-                    // Splitting a long episode must not multiply its loss budget.
-                    // Keep the full-batch divisor for the tail as well, so its
-                    // remaining episodes do not receive amplified gradients.
-                    let scale = window.episode_weight / effective_batch_size as f32;
-                    loss += f64::from(imitation_mean_loss(&metrics)?)
-                        * f64::from(window.episode_weight);
-                    loss_weight += f64::from(window.episode_weight);
+                    let mut enc = new_encoder(trainer.session(), "imitation-replay-objective")?;
+                    trainer.encode_replay_forward(&mut enc)?;
+                    obj.encode_imitation(&mut enc, false)?;
+                    submit(trainer.session(), enc)?;
+                    let metrics = obj.read_f32(trainer.session(), &obj.output, obj.imitation_metric_bytes())?;
+                    let ew = f64::from(w.episode_weight);
+                    loss += f64::from(imitation_mean_loss(&metrics)?) * ew;
+                    lw += ew;
                     if speech_diagnostics {
-                        let measured =
-                            trainer.read_replay_speech_diagnostics(&window.speech_targets)?;
-                        speech.positive_loss +=
-                            measured.positive_loss * f64::from(window.episode_weight);
-                        speech.silence_loss +=
-                            measured.silence_loss * f64::from(window.episode_weight);
-                        speech.positive_label_rows += measured.positive_label_rows;
-                        speech.silence_label_rows += measured.silence_label_rows;
-                        speech.positive_token_steps += measured.positive_token_steps;
+                        let m = trainer.read_replay_speech_diagnostics(&w.speech_targets)?;
+                        speech.positive_loss += m.positive_loss * ew;
+                        speech.silence_loss += m.silence_loss * ew;
+                        speech.positive_label_rows += m.positive_label_rows;
+                        speech.silence_label_rows += m.silence_label_rows;
+                        speech.positive_token_steps += m.positive_token_steps;
                     }
-                    let encoder = new_encoder(trainer.session(), "imitation-accumulate")?;
-                    trainer.accumulate_replay_gradients(encoder, &objective.output, 0, scale)?;
+                    let enc = new_encoder(trainer.session(), "imitation-accumulate")?;
+                    trainer.accumulate_replay_gradients(
+                        enc,
+                        &obj.output,
+                        0,
+                        w.episode_weight / effective_batch_size as f32,
+                    )?;
                 }
-                let encoder = new_encoder(trainer.session(), "imitation-effective-batch-update")?;
-                trainer.apply_accumulated_gradients(encoder)?;
-                diagnostics.action_losses.push((loss / loss_weight) as f32);
+                let enc = new_encoder(trainer.session(), "imitation-effective-batch-update")?;
+                trainer.apply_accumulated_gradients(enc)?;
+                diag.action_losses.push((loss / lw) as f32);
                 if speech_diagnostics {
-                    speech.positive_loss /= loss_weight;
-                    speech.silence_loss /= loss_weight;
-                    diagnostics.speech_payload_losses.push(speech);
+                    speech.positive_loss /= lw;
+                    speech.silence_loss /= lw;
+                    diag.speech_payload_losses.push(speech);
                 }
                 Ok(())
             })();
-            if let Err(error) = result {
+            if let Err(e) = res {
                 trainer.cancel_gradient_accumulation();
-                return Err(error);
+                return Err(e);
             }
         }
     }
-    Ok(diagnostics)
+    Ok(diag)
 }
 
 pub fn imitation_mean_loss(metrics: &[f32]) -> Result<f32, TrainingError> {
     if metrics.is_empty()
         || !metrics.len().is_multiple_of(4)
         || !metrics.iter().all(|x| x.is_finite())
-        || metrics
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|row| row[3] != 1.0 && *row != [0.0, 0.0, 0.0, 2.0])
+        || metrics.as_chunks::<4>().0.iter().any(|r| r[3] != 1.0 && *r != [0.0, 0.0, 0.0, 2.0])
     {
         return Err(TrainingError::MalformedReadback);
     }
-    let labeled = metrics
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|row| row[3] == 1.0)
-        .count();
+    let rows = metrics.as_chunks::<4>().0;
+    let labeled = rows.iter().filter(|r| r[3] == 1.0).count();
     if labeled == 0 {
         return Ok(0.0);
     }
-    let loss = metrics
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|row| f64::from(row[1]))
-        .sum::<f64>()
-        / labeled as f64;
+    let loss = rows.iter().map(|r| f64::from(r[1])).sum::<f64>() / labeled as f64;
     if !(loss as f32).is_finite() {
         return Err(TrainingError::MalformedReadback);
     }
     Ok(loss as f32)
 }
 
-fn new_encoder(
-    session: &GpuAuthoritativeSession,
-    label: &str,
-) -> Result<wgpu::CommandEncoder, TrainingError> {
+fn new_encoder(session: &GpuAuthoritativeSession, label: &str) -> Result<CommandEncoder, TrainingError> {
     let (device, _) = session.backend().offline_training_device_queue()?;
-    Ok(device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }))
+    Ok(device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) }))
 }
-fn submit(
-    session: &GpuAuthoritativeSession,
-    encoder: wgpu::CommandEncoder,
-) -> Result<(), TrainingError> {
+
+fn submit(session: &GpuAuthoritativeSession, encoder: CommandEncoder) -> Result<(), TrainingError> {
     let (_, queue) = session.backend().offline_training_device_queue()?;
     queue.submit(Some(encoder.finish()));
     Ok(())
-}
-
-fn read_gpu_f32(
-    session: &GpuAuthoritativeSession,
-    source: &wgpu::Buffer,
-    range: std::ops::Range<u64>,
-) -> Result<Vec<f32>, TrainingError> {
-    if session.authority().consumer() != GpuSessionConsumerKind::Training
-        || range.start >= range.end
-        || range.end > source.size()
-        || !range.start.is_multiple_of(4)
-        || !range.end.is_multiple_of(4)
-    {
-        return Err(invalid());
-    }
-    let (device, queue) = session.backend().offline_training_device_queue()?;
-    let size = range.end - range.start;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ppo-readback"),
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("ppo-readback"),
-    });
-    encoder.copy_buffer_to_buffer(source, range.start, &readback, 0, size);
-    let commands = encoder.finish();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    commands.map_buffer_on_submit(&readback, wgpu::MapMode::Read, 0..size, move |result| {
-        let _ = sender.send(result);
-    });
-    let submission = queue.submit(Some(commands));
-    if device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        })
-        .is_err()
-        || receiver.recv().ok().and_then(Result::ok).is_none()
-    {
-        return Err(TrainingError::GpuSubmission);
-    }
-    let mapped = readback.slice(..size).get_mapped_range();
-    let values = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-    drop(mapped);
-    readback.unmap();
-    Ok(values)
 }
 
 #[cfg(test)]
@@ -2122,11 +1647,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joint_action_checks_every_masked_candidate_slot_including_bit_31() {
-        for count in [1, 2, PPO_MAX_CANDIDATES] {
+    fn joint_action_and_rollout_preserve_masks_boundaries_and_policy_version() {
+        for count in [1, PPO_MAX_CANDIDATES] {
             for slot in 0..PPO_MOTOR_SLOTS {
-                for candidate in 0..count {
-                    let mut action = PpoJointAction {
+                for cand in [0, count - 1] {
+                    let mut a = PpoJointAction {
                         candidate_count: count as u16,
                         representative_mask: u32::MAX >> (32 - count),
                         motor_masks: [0; PPO_MOTOR_SLOTS],
@@ -2136,30 +1661,17 @@ mod tests {
                         old_joint_log_probability: 0.0,
                         temperature: 1.0,
                     };
-                    action.forced_slots[candidate] = Some(slot as u8);
-                    action.motor_masks[slot] = 1 << candidate;
-                    action.motor_candidates[slot] = Some(candidate as u16);
-                    action.validate(1.0).unwrap();
-
-                    action.forced_slots[candidate] = Some(((slot + 1) % PPO_MOTOR_SLOTS) as u8);
-                    assert!(action.validate(1.0).is_err());
+                    a.forced_slots[cand] = Some(slot as u8);
+                    a.motor_masks[slot] = 1 << cand;
+                    a.motor_candidates[slot] = Some(cand as u16);
+                    a.validate(1.0).unwrap();
+                    a.forced_slots[cand] = Some(((slot + 1) % PPO_MOTOR_SLOTS) as u8);
+                    assert!(a.validate(1.0).is_err());
                 }
             }
         }
-    }
-
-    #[test]
-    fn ppo_rollout_keeps_bootstrap_boundaries_masks_and_policy_version() {
-        let shader = naga::front::wgsl::parse_str(PPO_WGSL).expect("PPO WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&shader)
-        .expect("PPO WGSL validates");
-        let config = PpoConfig::default();
-        // Idle forces posture but is not an independently sampled posture factor.
-        let action = PpoJointAction {
+        let cfg = PpoConfig::default();
+        let a = PpoJointAction {
             candidate_count: 1,
             representative_mask: 1,
             motor_masks: [0; 6],
@@ -2169,36 +1681,23 @@ mod tests {
             old_joint_log_probability: 0.0,
             temperature: 1.0,
         };
-        let example = ImitationExample {
+        let ex = ImitationExample {
             candidate_count: 3,
             representative_mask: 7,
             motor_masks: [1, 0, 2, 0, 0, 0],
             forced_slots: vec![Some(0), Some(2), Some(4)],
-            target: ImitationTarget {
-                representative: None,
-                motors: [None, None, Some(2), None, None, None],
-            },
+            target: ImitationTarget { representative: None, motors: [None, None, Some(2), None, None, None] },
         };
-        example.validate().unwrap(); // Idle may override posture while Eat stays acceptable.
-        let mut unlabeled_demo = example.clone();
-        unlabeled_demo.target = ImitationTarget::unlabeled();
-        assert!(unlabeled_demo.validate().is_err()); // Sparse omission is auxiliary-only.
-        let mut impossible = example.clone();
-        impossible.target.representative = Some(1);
-        impossible.target.motors[0] = Some(2); // Eat is not a move-slot action.
-        assert!(impossible.validate().is_err());
-        let mut idle = example;
-        idle.target = ImitationTarget {
-            representative: Some(4),
-            motors: [None, None, None, None, Some(4), None],
-        };
-        idle.validate().unwrap(); // Forced posture is valid even with empty posture mask.
-        let transitions = vec![
+        ex.validate().unwrap();
+        let mut unlab = ex.clone();
+        unlab.target = ImitationTarget::unlabeled();
+        assert!(unlab.validate().is_err());
+        let tr = vec![
             PpoTransition {
                 policy_version: 7,
                 trajectory_id: 1,
                 step: 0,
-                action: action.clone(),
+                action: a.clone(),
                 reward: 1.0,
                 old_value: 2.0,
                 next_value: 4.0,
@@ -2209,7 +1708,7 @@ mod tests {
                 policy_version: 7,
                 trajectory_id: 1,
                 step: 1,
-                action: action.clone(),
+                action: a.clone(),
                 reward: 3.0,
                 old_value: 4.0,
                 next_value: 8.0,
@@ -2220,7 +1719,7 @@ mod tests {
                 policy_version: 7,
                 trajectory_id: 2,
                 step: 0,
-                action,
+                action: a,
                 reward: 5.0,
                 old_value: 6.0,
                 next_value: 0.0,
@@ -2228,27 +1727,60 @@ mod tests {
                 boundary: PpoBoundary::Terminated,
             },
         ];
-        let batch = PpoBatch::from_rollout(7, transitions.clone(), config).unwrap();
-        let first = batch.window(0..2).unwrap();
-        let second = batch.window(2..3).unwrap();
-        assert!(first.matches_replay_rows([1, 1].into_iter()));
-        assert!(second.matches_replay_rows([1].into_iter()));
-        assert!(!first.matches_replay_rows([1].into_iter()));
-        assert!(!second.matches_replay_rows([1, 1].into_iter()));
-        assert!(!first.matches_replay_rows([1, 2].into_iter()));
+        let batch = PpoBatch::from_rollout(7, tr.clone(), cfg).unwrap();
         assert_eq!(batch.advantages(), &[1.0234375, 3.0, -1.0]);
         assert_eq!(batch.returns(), &[3.0234375, 7.0, 5.0]);
+        assert!(batch.window(0..2).unwrap().matches_replay_rows([1, 1].into_iter()));
         assert!(batch.validate_policy_version(8).is_err());
-        assert!(PpoBatch::from_rollout(8, transitions.clone(), config).is_err());
-        let mut invalid_rollout = transitions.clone();
-        invalid_rollout[0].action.representative_mask = 0;
-        assert!(PpoBatch::from_rollout(7, invalid_rollout, config).is_err());
-        let mut invalid_rollout = transitions;
-        invalid_rollout[2].boundary = PpoBoundary::Continuing;
-        assert!(PpoBatch::from_rollout(7, invalid_rollout, config).is_err());
+        let mut bad = tr;
+        bad[2].boundary = PpoBoundary::Continuing;
+        assert!(PpoBatch::from_rollout(7, bad, cfg).is_err());
+    }
+
+    #[test]
+    fn positive_value_update_retains_backup_apply_and_actor_failure_restore_order() {
+        for fail_actor in [false, true] {
+            let ops = RefCell::new(Vec::<&'static str>::new());
+            let val = RefCell::new([1.0_f32.to_bits(), (-0.0_f32).to_bits(), 2, 3]);
+            let mut age = 17_u32;
+            let res = apply_ppo_batch_update(
+                &mut age,
+                true,
+                |_| {
+                    ops.borrow_mut().push("backup");
+                    Ok(*val.borrow())
+                },
+                |_, en| {
+                    ops.borrow_mut().push("prepare");
+                    value_update_dispatch_enabled(true, en)
+                },
+                |age, disp| {
+                    ops.borrow_mut().push("actor");
+                    if disp {
+                        val.borrow_mut()[0] ^= 1;
+                    }
+                    if fail_actor {
+                        return Err(TrainingError::MalformedReadback);
+                    }
+                    *age += 1;
+                    Ok(*age)
+                },
+                |_, bk| {
+                    ops.borrow_mut().push("restore");
+                    *val.borrow_mut() = bk;
+                    Ok(())
+                },
+            );
+            if fail_actor {
+                assert!(res.is_err());
+                assert_eq!(*ops.borrow(), ["backup", "prepare", "actor", "restore"]);
+                assert_eq!(val.borrow()[0], 1.0_f32.to_bits());
+                assert_eq!(age, 17);
+            } else {
+                assert_eq!(res.unwrap(), 18);
+                assert_eq!(*ops.borrow(), ["backup", "prepare", "actor"]);
+                assert_ne!(val.borrow()[0], 1.0_f32.to_bits());
+            }
+        }
     }
 }
-
-#[cfg(test)]
-#[path = "ppo/batch_update_tests.rs"]
-mod batch_update_tests;

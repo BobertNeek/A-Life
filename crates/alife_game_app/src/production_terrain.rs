@@ -38,31 +38,19 @@ pub(crate) struct TerrainAtlasLayout {
 }
 
 impl TerrainAtlasLayout {
-    pub const PRODUCTION: Self = Self {
-        tile_size: 64,
-        gutter: 2,
-        columns: 4,
-        rows: 4,
-    };
+    pub const PRODUCTION: Self = Self { tile_size: 64, gutter: 2, columns: 4, rows: 4 };
 
     pub fn slot_rect(self, slot: u8) -> TerrainAtlasUvRect {
         assert!(u32::from(slot) < self.columns * self.rows);
         let cell = self.tile_size + self.gutter * 2;
-        let atlas_width = self.columns * cell;
-        let atlas_height = self.rows * cell;
-        let column = u32::from(slot) % self.columns;
-        let row = u32::from(slot) / self.columns;
-        let x = column * cell + self.gutter;
-        let y = row * cell + self.gutter;
+        let (aw, ah) = ((self.columns * cell) as f32, (self.rows * cell) as f32);
+        let (x, y) = (
+            (u32::from(slot) % self.columns) * cell + self.gutter,
+            (u32::from(slot) / self.columns) * cell + self.gutter,
+        );
         TerrainAtlasUvRect {
-            min: [
-                x as f32 / atlas_width as f32,
-                y as f32 / atlas_height as f32,
-            ],
-            max: [
-                (x + self.tile_size) as f32 / atlas_width as f32,
-                (y + self.tile_size) as f32 / atlas_height as f32,
-            ],
+            min: [x as f32 / aw, y as f32 / ah],
+            max: [(x + self.tile_size) as f32 / aw, (y + self.tile_size) as f32 / ah],
         }
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
 };
 
@@ -14,6 +14,14 @@ const FOOTER_BYTES: u64 = 48;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 50 * 2049;
 
+fn chk(ok: bool, msg: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(msg.into())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FoundationCohortReplayLocation {
     pub offset: u64,
@@ -23,8 +31,8 @@ pub struct FoundationCohortReplayLocation {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Index {
     schema: u16,
-    source: FoundationReplaySource,
-    records: Vec<FoundationReplayRecordRef>,
+    source: ReplaySrc,
+    records: Vec<RecRef>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -39,230 +47,141 @@ pub struct FoundationCohortReplayCommit {
 
 pub(crate) struct CohortReplayWriter {
     root: PathBuf,
-    file: std::io::BufWriter<alife_storage::BudgetWriter<File>>,
+    file: BufWriter<alife_storage::BudgetWriter<File>>,
     index: Index,
     bytes: u64,
     poisoned: bool,
 }
 
 impl CohortReplayWriter {
-    pub(crate) fn new(root: &Path, source: FoundationReplaySource) -> Result<Self> {
+    pub(crate) fn new(root: &Path, source: ReplaySrc) -> Result<Self> {
         std::fs::create_dir_all(root)?;
         sync_directory_ancestry(root)?;
-        if root.join(SEALED).exists() {
-            return Err("replay cohort is already sealed".into());
-        }
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(root.join(PENDING))?;
+        chk(!root.join(SEALED).exists(), "replay cohort is already sealed")?;
+        let p = root.join(PENDING);
+        let f = File::options().write(true).create_new(true).open(&p)?;
         Ok(Self {
             root: root.to_owned(),
-            file: std::io::BufWriter::with_capacity(
-                256 * 1024,
-                alife_storage::writer(root.join(PENDING), file)?,
-            ),
-            index: Index {
-                schema: 1,
-                source,
-                records: Vec::new(),
-            },
+            file: BufWriter::with_capacity(256 * 1024, alife_storage::writer(p, f)?),
+            index: Index { schema: 1, source, records: Vec::new() },
             bytes: 0,
             poisoned: false,
         })
     }
 
-    pub(crate) fn append(
-        &mut self,
-        record: &FoundationReplayRecord,
-    ) -> Result<FoundationReplayRecordRef> {
-        if record.source != self.index.source {
-            return Err("cohort replay source changed".into());
-        }
-        let template = FoundationReplayRecordRef {
-            record_index: record.record_index,
-            segment: record.segment,
-            tick: record.tick,
-            encoded_bytes: 0,
-            digest: [0; 32],
-            cohort: Some(FoundationCohortReplayLocation {
-                offset: self.bytes,
-                organism_id: record.organism_id,
-            }),
-        };
-        self.append_encoding(template, |out| encode_replay_record(out, record))
-    }
-
-    fn append_encoding(
-        &mut self,
-        mut reference: FoundationReplayRecordRef,
-        encode: impl FnOnce(
-            &mut std::io::BufWriter<alife_storage::BudgetWriter<File>>,
-        ) -> Result<(u64, [u8; 32])>,
-    ) -> Result<FoundationReplayRecordRef> {
-        if self.poisoned || self.index.records.len() >= MAX_RECORDS {
-            return Err("invalid or exhausted pending replay cohort".into());
-        }
-        // Any failed/partial encoding poisons the entire uncommitted cohort.
+    pub(super) fn append(&mut self, r: &Rec) -> Result<(RecRef, u64)> {
+        chk(r.source == self.index.source, "cohort replay source changed")?;
+        chk(!self.poisoned && self.index.records.len() < MAX_RECORDS, "invalid or exhausted pending replay cohort")?;
         self.poisoned = true;
-        let (bytes, digest) = encode(&mut self.file)?;
-        if bytes == 0 || bytes > FOUNDATION_REPLAY_RECORD_LIMIT_BYTES {
-            return Err("invalid encoded cohort row size".into());
-        }
-        reference.encoded_bytes = bytes;
-        reference.digest = digest;
+        let (bytes, digest, raw) = encode_replay_record(&mut self.file, r)?;
+        chk(bytes > 0 && bytes <= FOUNDATION_REPLAY_RECORD_LIMIT_BYTES, "invalid encoded cohort row size")?;
+        let cohort = Some(FoundationCohortReplayLocation { offset: self.bytes, organism_id: r.organism_id });
+        let rf = RecRef {
+            record_index: r.record_index,
+            segment: r.segment,
+            tick: r.tick,
+            encoded_bytes: bytes,
+            digest,
+            cohort,
+        };
         self.bytes = self.bytes.checked_add(bytes).ok_or_else(invalid)?;
-        self.index.records.push(reference.clone());
+        self.index.records.push(rf.clone());
         self.poisoned = false;
-        Ok(reference)
+        Ok((rf, raw))
     }
 
     pub(crate) fn poison(&mut self) {
         self.poisoned = true;
     }
 
-    pub(crate) fn seal(self) -> Result<FoundationCohortReplayCommit> {
-        self.seal_with_publish(publish_new)
-    }
-
-    fn seal_with_publish(
-        mut self,
-        publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-    ) -> Result<FoundationCohortReplayCommit> {
-        if self.poisoned {
-            return Err("cannot seal a torn replay cohort".into());
-        }
+    pub(crate) fn seal(mut self) -> Result<FoundationCohortReplayCommit> {
+        chk(!self.poisoned, "cannot seal a torn replay cohort")?;
         validate_index(&self.index, self.bytes)?;
-        let index = serde_json::to_vec(&self.index)?;
-        if index.len() as u64 > MAX_INDEX_BYTES {
-            return Err("replay cohort index exceeds limit".into());
-        }
-        let digest = blake3::hash(&index);
-        self.file.write_all(&index)?;
+        let idx = serde_json::to_vec(&self.index)?;
+        chk(idx.len() as u64 <= MAX_INDEX_BYTES, "replay cohort index exceeds limit")?;
+        let d = blake3::hash(&idx);
+        self.file.write_all(&idx)?;
         self.file.write_all(MAGIC)?;
-        self.file.write_all(&(index.len() as u64).to_le_bytes())?;
-        self.file.write_all(digest.as_bytes())?;
+        self.file.write_all(&(idx.len() as u64).to_le_bytes())?;
+        self.file.write_all(d.as_bytes())?;
         self.file.flush()?;
-        // The sole data synchronization covers every record and its index.
         self.file.get_ref().sync_all()?;
         let bundle_bytes = self.file.get_ref().metadata()?.len();
         drop(self.file);
-        publish(&self.root.join(PENDING), &self.root.join(SEALED))?;
+        publish_new(&self.root.join(PENDING), &self.root.join(SEALED))?;
         Ok(FoundationCohortReplayCommit {
             records: self.index.records.len(),
             encoded_record_bytes: self.bytes,
             bundle_bytes,
-            index_blake3: digest.to_hex().to_string(),
+            index_blake3: d.to_hex().to_string(),
             data_sync_calls: 1,
             durable_cohort_commits: 1,
         })
     }
 }
 
-fn validate_index(index: &Index, data_bytes: u64) -> Result<()> {
-    if index.schema != 1 || index.records.is_empty() || index.records.len() > MAX_RECORDS {
-        return Err("invalid replay cohort index inventory".into());
-    }
-    let mut offset = 0u64;
+fn validate_index(idx: &Index, data_bytes: u64) -> Result<()> {
+    let ok = idx.schema == 1 && !idx.records.is_empty() && idx.records.len() <= MAX_RECORDS;
+    chk(ok, "invalid replay cohort index inventory")?;
+    let mut off = 0u64;
     let mut lives = BTreeMap::<u64, (u64, u64, u64)>::new();
-    for record in &index.records {
-        let location = record.cohort.as_ref().ok_or("cohort row lacks location")?;
-        if location.offset != offset
-            || location.organism_id == 0
-            || record.encoded_bytes == 0
-            || record.encoded_bytes > FOUNDATION_REPLAY_RECORD_LIMIT_BYTES
-        {
-            return Err("cohort row overlaps, escapes or leaves an unauthenticated gap".into());
+    for r in &idx.records {
+        let loc = r.cohort.as_ref().ok_or("cohort row lacks location")?;
+        let row_ok = loc.offset == off
+            && loc.organism_id != 0
+            && r.encoded_bytes > 0
+            && r.encoded_bytes <= FOUNDATION_REPLAY_RECORD_LIMIT_BYTES;
+        chk(row_ok, "cohort row overlaps, escapes or leaves an unauthenticated gap")?;
+        if let Some(&(li, lt, ls)) = lives.get(&loc.organism_id) {
+            let ord = r.record_index == li.checked_add(1).ok_or_else(invalid)?
+                && r.tick > lt
+                && r.segment >= ls
+                && (r.segment != ls || r.tick == lt + 1);
+            chk(ord, "cohort crosses private replay ordering")?;
+        } else {
+            chk(r.record_index == 0 && r.segment == 0, "cohort life lacks its initial replay boundary")?;
         }
-        if let Some((last_index, last_tick, last_segment)) = lives.get(&location.organism_id) {
-            if record.record_index != last_index.checked_add(1).ok_or_else(invalid)?
-                || record.tick <= *last_tick
-                || record.segment < *last_segment
-                || (record.segment == *last_segment && record.tick != last_tick + 1)
-            {
-                return Err("cohort crosses private replay ordering".into());
-            }
-        } else if record.record_index != 0 || record.segment != 0 {
-            return Err("cohort life lacks its initial replay boundary".into());
-        }
-        lives.insert(
-            location.organism_id,
-            (record.record_index, record.tick, record.segment),
-        );
-        offset = offset
-            .checked_add(record.encoded_bytes)
-            .ok_or_else(invalid)?;
+        lives.insert(loc.organism_id, (r.record_index, r.tick, r.segment));
+        off = off.checked_add(r.encoded_bytes).ok_or_else(invalid)?;
     }
-    if offset != data_bytes {
-        return Err("cohort data and index sizes differ".into());
-    }
-    Ok(())
+    chk(off == data_bytes, "cohort data and index sizes differ")
 }
 
 pub(crate) struct CohortReplayReader {
     file: File,
-    records: BTreeMap<u64, FoundationReplayRecordRef>,
+    records: BTreeMap<u64, RecRef>,
     bundle_bytes: u64,
 }
 
 impl CohortReplayReader {
-    pub(crate) fn open(root: &Path, expected: &FoundationReplaySource) -> Result<Self> {
-        // A pending file is deliberately never considered, even with a footer.
-        let mut file = File::open(root.join(SEALED))?;
-        let size = file.metadata()?.len();
-        if size < FOOTER_BYTES {
-            return Err("torn replay cohort footer".into());
-        }
-        file.seek(SeekFrom::End(-(FOOTER_BYTES as i64)))?;
-        let mut footer = [0u8; FOOTER_BYTES as usize];
-        file.read_exact(&mut footer)?;
-        if &footer[..8] != MAGIC {
-            return Err("replay cohort footer magic changed".into());
-        }
-        let index_len = u64::from_le_bytes(footer[8..16].try_into()?);
-        if index_len == 0 || index_len > MAX_INDEX_BYTES || index_len > size - FOOTER_BYTES {
-            return Err("invalid replay cohort index size".into());
-        }
-        let data_bytes = size - FOOTER_BYTES - index_len;
-        file.seek(SeekFrom::Start(data_bytes))?;
-        let mut bytes = vec![0; index_len as usize];
-        file.read_exact(&mut bytes)?;
-        if blake3::hash(&bytes).as_bytes() != &footer[16..48] {
-            return Err("replay cohort index digest changed".into());
-        }
-        let index: Index = serde_json::from_slice(&bytes)?;
-        if &index.source != expected {
-            return Err("replay cohort belongs to another frozen source".into());
-        }
-        validate_index(&index, data_bytes)?;
-        let records = index
-            .records
-            .into_iter()
-            .map(|r| (r.cohort.as_ref().unwrap().offset, r))
-            .collect();
-        Ok(Self {
-            file,
-            records,
-            bundle_bytes: size,
-        })
+    pub(crate) fn open(root: &Path, expected: &ReplaySrc) -> Result<Self> {
+        let mut f = File::open(root.join(SEALED))?;
+        let sz = f.metadata()?.len();
+        chk(sz >= FOOTER_BYTES, "torn replay cohort footer")?;
+        f.seek(SeekFrom::End(-(FOOTER_BYTES as i64)))?;
+        let mut foot = [0u8; FOOTER_BYTES as usize];
+        f.read_exact(&mut foot)?;
+        chk(&foot[..8] == MAGIC, "replay cohort footer magic changed")?;
+        let ilen = u64::from_le_bytes(foot[8..16].try_into()?);
+        chk(ilen > 0 && ilen <= MAX_INDEX_BYTES && ilen <= sz - FOOTER_BYTES, "invalid replay cohort index size")?;
+        let dbytes = sz - FOOTER_BYTES - ilen;
+        f.seek(SeekFrom::Start(dbytes))?;
+        let mut b = vec![0; ilen as usize];
+        f.read_exact(&mut b)?;
+        chk(blake3::hash(&b).as_bytes() == &foot[16..48], "replay cohort index digest changed")?;
+        let idx: Index = serde_json::from_slice(&b)?;
+        chk(&idx.source == expected, "replay cohort belongs to another frozen source")?;
+        validate_index(&idx, dbytes)?;
+        let records = idx.records.into_iter().map(|r| (r.cohort.as_ref().unwrap().offset, r)).collect();
+        Ok(Self { file: f, records, bundle_bytes: sz })
     }
 
-    pub(crate) fn read(&mut self, reference: &FoundationReplayRecordRef) -> Result<Vec<u8>> {
-        let location = reference
-            .cohort
-            .as_ref()
-            .ok_or("not a cohort replay reference")?;
-        if self.records.get(&location.offset) != Some(reference)
-            || self.file.metadata()?.len() != self.bundle_bytes
-        {
-            return Err("replay reference is not in the sealed cohort".into());
-        }
-        self.file.seek(SeekFrom::Start(location.offset))?;
-        read_verified_replay_bytes(
-            (&mut self.file).take(reference.encoded_bytes),
-            reference.encoded_bytes,
-            &reference.digest,
-        )
+    pub(crate) fn read(&mut self, rf: &RecRef) -> Result<Vec<u8>> {
+        let loc = rf.cohort.as_ref().ok_or("not a cohort replay reference")?;
+        let ok = self.records.get(&loc.offset) == Some(rf) && self.file.metadata()?.len() == self.bundle_bytes;
+        chk(ok, "replay reference is not in the sealed cohort")?;
+        self.file.seek(SeekFrom::Start(loc.offset))?;
+        read_verified_replay_bytes((&mut self.file).take(rf.encoded_bytes), rf.encoded_bytes, &rf.digest)
     }
 }
 
@@ -272,41 +191,30 @@ pub enum FoundationCohortReplayRecovery {
     Committed { records: usize, bundle_bytes: u64 },
 }
 
-/// Read-only evidence recovery, never training resumption or seed readmission.
-/// A torn committed bundle is an error; an unsealed pending cohort is unusable.
-pub fn inspect_foundation_cohort_replay(
-    root: &Path,
-    expected: &FoundationReplaySource,
-) -> Result<FoundationCohortReplayRecovery> {
+pub fn inspect_foundation_cohort_replay(root: &Path, expected: &ReplaySrc) -> Result<FoundationCohortReplayRecovery> {
     if !root.join(SEALED).exists() {
         let pending_bytes = match std::fs::metadata(root.join(PENDING)) {
-            Ok(meta) => Some(meta.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+            Ok(m) => Some(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
         };
         return Ok(FoundationCohortReplayRecovery::Uncommitted { pending_bytes });
     }
-    let mut reader = CohortReplayReader::open(root, expected)?;
-    let records = reader.records.values().cloned().collect::<Vec<_>>();
-    for reference in &records {
-        reader.read(reference)?;
+    let mut rd = CohortReplayReader::open(root, expected)?;
+    let recs: Vec<_> = rd.records.values().cloned().collect();
+    for rf in &recs {
+        rd.read(rf)?;
     }
-    Ok(FoundationCohortReplayRecovery::Committed {
-        records: records.len(),
-        bundle_bytes: reader.bundle_bytes,
-    })
+    Ok(FoundationCohortReplayRecovery::Committed { records: recs.len(), bundle_bytes: rd.bundle_bytes })
 }
 
 #[cfg(unix)]
 fn sync_directory_ancestry(root: &Path) -> std::io::Result<()> {
-    // Output and replay may both be newly created. Persist their directory
-    // entries through the existing ancestor chain before acknowledging a seal.
-    for directory in std::fs::canonicalize(root)?.ancestors() {
-        File::open(directory)?.sync_all()?;
+    for d in std::fs::canonicalize(root)?.ancestors() {
+        File::open(d)?.sync_all()?;
     }
     Ok(())
 }
-
 #[cfg(not(unix))]
 fn sync_directory_ancestry(_: &Path) -> std::io::Result<()> {
     Ok(())
@@ -314,46 +222,26 @@ fn sync_directory_ancestry(_: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn publish_new(pending: &Path, sealed: &Path) -> std::io::Result<()> {
-    // Exclusive publication cannot overwrite any accepted or foreign bundle.
     alife_storage::hard_link(pending, sealed)?;
     alife_storage::remove_file(pending)?;
-    File::open(
-        sealed
-            .parent()
-            .ok_or_else(|| std::io::Error::other("cohort parent missing"))?,
-    )?
-    .sync_all()
+    File::open(sealed.parent().ok_or_else(|| std::io::Error::other("cohort parent missing"))?)?.sync_all()
 }
-
 #[cfg(windows)]
 fn publish_new(pending: &Path, sealed: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     alife_storage::replace_with(pending, sealed, || {
-        let pending = pending
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
-        let sealed = sealed
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
-        // SAFETY: same-directory paths own live NUL-terminated UTF-16 buffers. Omitting
-        // REPLACE_EXISTING preserves exclusive ownership; WRITE_THROUGH seals rename.
-        if unsafe { MoveFileExW(pending.as_ptr(), sealed.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        let (src, dst) = (wide(pending), wide(sealed));
+        // SAFETY: live NUL-terminated UTF-16 buffers; omitting REPLACE_EXISTING preserves exclusive ownership.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
             Err(std::io::Error::last_os_error())
         } else {
             Ok(())
         }
     })
 }
-
 #[cfg(not(any(unix, windows)))]
 fn publish_new(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "durable cohort publication unsupported",
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "durable cohort publication unsupported"))
 }

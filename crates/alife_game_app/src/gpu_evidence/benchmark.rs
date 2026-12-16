@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use alife_core::{
-    BrainCapacityClass, BrainScaleTier, BrainTickStatus, OrganismId, PhenotypeEvidenceManifest,
-    ScaffoldContractError, SensorProfile, Tick, Vec3f,
+    BrainCapacityClass, BrainScaleTier, BrainTickStatus, OrganismId, PhenotypeEvidenceManifest, ScaffoldContractError,
+    SensorProfile, Tick, Vec3f,
 };
 use alife_gpu_backend::{GpuAdmissionReceipt, GpuClosedLoopBackend};
 use alife_runtime::current_backend_provenance;
@@ -101,67 +101,51 @@ pub fn run_gpu_closed_loop_benchmark_trial(
     let options = options.validate()?;
     let tier = tier_for_capacity(options.capacity)?;
     let world = benchmark_world(options.fixture_seed, options.population)?;
-    let backend = match GpuClosedLoopBackend::new_required(Default::default()) {
-        Ok(backend) => backend,
-        Err(ScaffoldContractError::GpuTimestampQueryUnavailable) => {
-            return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
-                GpuClosedLoopBenchmarkUnavailable {
-                    reason_code: 2,
-                    adapter: None,
-                    admission: None,
-                },
-            )));
-        }
-        Err(ScaffoldContractError::NeuralBackendUnavailable) => {
-            return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
-                GpuClosedLoopBenchmarkUnavailable {
-                    reason_code: 1,
-                    adapter: None,
-                    admission: None,
-                },
-            )));
-        }
-        Err(error) => return Err(GameAppShellError::Core(error).into()),
-    };
+    let backend =
+        match GpuClosedLoopBackend::new_required(Default::default()) {
+            Ok(backend) => backend,
+            Err(ScaffoldContractError::GpuTimestampQueryUnavailable) => {
+                return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
+                    GpuClosedLoopBenchmarkUnavailable { reason_code: 2, adapter: None, admission: None },
+                )));
+            }
+            Err(ScaffoldContractError::NeuralBackendUnavailable) => {
+                return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
+                    GpuClosedLoopBenchmarkUnavailable { reason_code: 1, adapter: None, admission: None },
+                )));
+            }
+            Err(error) => return Err(GameAppShellError::Core(error).into()),
+        };
     let backend_provenance =
         current_backend_provenance(&backend, &options.capacity).map_err(GameAppShellError::from)?;
     let phenotype_seed = benchmark_phenotype_seed(options)?;
-    let mut runtime = match GpuLiveBrainRuntime::new_benchmark_profiled(
-        backend,
-        world,
-        phenotype_seed,
-        tier,
-        options.sensor_profile,
-    ) {
-        Ok(runtime) => runtime,
-        Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable)) => {
-            return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
-                GpuClosedLoopBenchmarkUnavailable {
-                    reason_code: 3,
-                    adapter: Some(backend_provenance),
-                    admission: None,
-                },
-            )));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let mut runtime =
+        match GpuLiveBrainRuntime::new_benchmark_profiled(backend, world, phenotype_seed, tier, options.sensor_profile)
+        {
+            Ok(runtime) => runtime,
+            Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable)) => {
+                return Err(GpuClosedLoopBenchmarkTrialError::Unavailable(Box::new(
+                    GpuClosedLoopBenchmarkUnavailable {
+                        reason_code: 3,
+                        adapter: Some(backend_provenance),
+                        admission: None,
+                    },
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
     let phenotype_manifest = compile_gpu_closed_loop_benchmark_phenotype(options)?.manifest;
     let runtime_profile_digest = runtime.runtime_profile_digest()?;
     let activity_policy_digest = runtime.activity_policy_digest();
 
     for tick in 0..options.warmup_ticks {
-        let summaries =
-            runtime
-                .tick()
-                .map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
-                    phase: "warmup",
-                    tick,
-                    source,
-                })?;
+        let summaries = runtime.tick().map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
+            phase: "warmup",
+            tick,
+            source,
+        })?;
         validate_complete_awake_tick(&runtime, &summaries, options.population, "warmup", tick)?;
-        runtime
-            .take_completed_neural_timing_sample()
-            .ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
+        runtime.take_completed_neural_timing_sample().ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
     }
     runtime.prepare_measured_benchmark_phase()?;
 
@@ -179,25 +163,20 @@ pub fn run_gpu_closed_loop_benchmark_trial(
             runtime.enter_isolated_benchmark_phase()?;
         }
         let before_patches = runtime.sealed_patch_count();
-        let summaries =
-            runtime
-                .tick()
-                .map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
-                    phase: "measured",
-                    tick,
-                    source,
-                })?;
+        let summaries = runtime.tick().map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
+            phase: "measured",
+            tick,
+            source,
+        })?;
         validate_complete_awake_tick(&runtime, &summaries, options.population, "measured", tick)?;
-        let timing = runtime
-            .take_completed_neural_timing_sample()
-            .ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
+        let timing =
+            runtime.take_completed_neural_timing_sample().ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
         if timing.class_id_raw != options.capacity.id().raw()
             || timing.population != options.population
             || timing.inference_timestamp_ticks == 0
             || timing.plasticity_timestamp_ticks == 0
             || timing.timestamp_period_ns_q24 == 0
-            || timestamp_period_ns_q24
-                .is_some_and(|period| period != timing.timestamp_period_ns_q24)
+            || timestamp_period_ns_q24.is_some_and(|period| period != timing.timestamp_period_ns_q24)
         {
             return Err(ScaffoldContractError::GpuTimestampQueryUnavailable.into());
         }
@@ -206,12 +185,10 @@ pub fn run_gpu_closed_loop_benchmark_trial(
         raw_plasticity_timestamp_ticks.push(timing.plasticity_timestamp_ticks);
 
         let after_patches = runtime.sealed_patch_count();
-        let patch_delta = after_patches
-            .checked_sub(before_patches)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        gpu_selections = gpu_selections
-            .checked_add(summaries.len() as u64)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let patch_delta =
+            after_patches.checked_sub(before_patches).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        gpu_selections =
+            gpu_selections.checked_add(summaries.len() as u64).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         executed_actions = executed_actions
             .checked_add(summaries.len() as u64)
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
@@ -230,14 +207,13 @@ pub fn run_gpu_closed_loop_benchmark_trial(
         }
         active_synapses = active_synapses.max(runtime.evidence_metrics().active_synapses);
     }
-    let sealed_patches = runtime
-        .sealed_patch_count()
-        .checked_sub(start_patches)
-        .ok_or(ScaffoldContractError::InvalidDecisionEvidence)? as u64;
+    let sealed_patches =
+        runtime.sealed_patch_count().checked_sub(start_patches).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?
+            as u64;
     let admission = runtime.admission_receipt().clone();
     admission.validate_contract()?;
-    let distinct_selected_families = u16::try_from(selected_families.len())
-        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+    let distinct_selected_families =
+        u16::try_from(selected_families.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
     if selected_families.len() < 2 {
         return Err(GpuClosedLoopBenchmarkTrialError::CausalInvariant(format!(
             "selected action families {selected_families:?}; expected at least two"
@@ -249,8 +225,7 @@ pub fn run_gpu_closed_loop_benchmark_trial(
         admission,
         runtime_profile_digest,
         activity_policy_digest,
-        timestamp_period_ns_q24: timestamp_period_ns_q24
-            .ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?,
+        timestamp_period_ns_q24: timestamp_period_ns_q24.ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?,
         raw_inference_timestamp_ticks,
         raw_plasticity_timestamp_ticks,
         gpu_selections,
@@ -274,13 +249,10 @@ pub fn compile_gpu_closed_loop_benchmark_phenotype(
         Tick::ZERO,
         options.sensor_profile,
     )?;
-    let active_synapses = u32::try_from(phenotype.synapses().len())
-        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    let active_synapses =
+        u32::try_from(phenotype.synapses().len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
     Ok(GpuClosedLoopBenchmarkPhenotypeFixture {
-        manifest: PhenotypeEvidenceManifest::from_learning_phenotype(
-            &phenotype,
-            &options.capacity,
-        )?,
+        manifest: PhenotypeEvidenceManifest::from_learning_phenotype(&phenotype, &options.capacity)?,
         active_synapses,
     })
 }
@@ -290,12 +262,9 @@ pub fn compile_gpu_closed_loop_benchmark_phenotype(
 /// row seed is still used unchanged for the world and recorded trial identity;
 /// XOR-removing the requested population and inserting the reference
 /// population deterministically recovers the population-one phenotype seed.
-fn benchmark_phenotype_seed(
-    options: GpuClosedLoopBenchmarkTrialOptions,
-) -> Result<u64, ScaffoldContractError> {
-    let seed = options.fixture_seed
-        ^ u64::from(options.population)
-        ^ u64::from(BENCHMARK_PHENOTYPE_REFERENCE_POPULATION);
+fn benchmark_phenotype_seed(options: GpuClosedLoopBenchmarkTrialOptions) -> Result<u64, ScaffoldContractError> {
+    let seed =
+        options.fixture_seed ^ u64::from(options.population) ^ u64::from(BENCHMARK_PHENOTYPE_REFERENCE_POPULATION);
     if seed == 0 {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
@@ -316,9 +285,7 @@ fn validate_complete_awake_tick(
         )));
     }
     if let Some(summary) = summaries.iter().find(|summary| {
-        summary.status != BrainTickStatus::Normal
-            || !summary.patch_sealed
-            || summary.selected_action_id.is_none()
+        summary.status != BrainTickStatus::Normal || !summary.patch_sealed || summary.selected_action_id.is_none()
     }) {
         return Err(GpuClosedLoopBenchmarkTrialError::CausalInvariant(format!(
             "{phase} tick {tick} organism {} status {:?}, patch_sealed={}, selected={:?}, stages={:?}",
@@ -352,10 +319,7 @@ fn tier_for_capacity(capacity: BrainCapacityClass) -> Result<BrainScaleTier, Gam
     }
 }
 
-fn benchmark_world(
-    seed: u64,
-    population: u32,
-) -> Result<alife_world::HeadlessWorld, GameAppShellError> {
+fn benchmark_world(seed: u64, population: u32) -> Result<alife_world::HeadlessWorld, GameAppShellError> {
     let mut builder = HeadlessScenarioBuilder::new(seed)
         .food("benchmark-food", Vec3f::new(1.5, 0.0, 0.0), 0.2)
         .obstacle("benchmark-obstacle", Vec3f::new(-1.5, 0.0, 0.0), 0.4);
@@ -365,16 +329,8 @@ fn benchmark_world(
         // enumeration, execution, sealing, and learning for every organism,
         // while avoiding an accidental all-to-all social candidate fixture
         // whose O(population^2) host work is outside the measured GPU span.
-        let position = if index == 0 {
-            Vec3f::ZERO
-        } else {
-            Vec3f::new(index as f32 * 1_024.0, 0.0, 0.0)
-        };
-        builder = builder.agent(
-            &format!("benchmark-agent-{index}"),
-            OrganismId(u64::from(index) + 1),
-            position,
-        );
+        let position = if index == 0 { Vec3f::ZERO } else { Vec3f::new(index as f32 * 1_024.0, 0.0, 0.0) };
+        builder = builder.agent(&format!("benchmark-agent-{index}"), OrganismId(u64::from(index) + 1), position);
     }
     Ok(builder.build()?)
 }

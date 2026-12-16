@@ -4,9 +4,9 @@ use std::{collections::HashMap, sync::OnceLock};
 
 use alife_core::cognitive_work::{CognitiveWorkCostPolicy, CognitiveWorkReceipt};
 use alife_core::{
-    BiochemistryState, Blake3Digest, BodyEventDelta, CanonicalDigestBuilder, CreatureGenome,
-    CreaturePhenotype, EmbodimentState, HomeostaticSnapshot, NeuralEmissionFrame, OrganismId,
-    ScaffoldContractError, SchemaVersions, SleepPhase, Tick, Validate, WorldEntityId,
+    BiochemistryState, Blake3Digest, BodyEventDelta, CanonicalDigestBuilder, CreatureGenome, CreaturePhenotype,
+    EmbodimentState, HomeostaticSnapshot, NeuralEmissionFrame, OrganismId, ScaffoldContractError, SchemaVersions,
+    SleepPhase, Tick, Validate, WorldEntityId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,9 +15,6 @@ const ORGANISM_REGISTRY_SIGNATURE_ENCODING_VERSION: u16 = 1;
 
 mod registered_record;
 use registered_record::RegisteredRecord;
-
-#[cfg(test)]
-mod registered_record_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoundationComparisonProjection {
@@ -42,16 +39,12 @@ fn default_sleep_phase_tick() -> Tick {
 }
 
 #[doc(hidden)]
-pub fn body_biochemistry_digest_for_runtime(
-    state: &BiochemistryState,
-) -> Result<[u64; 4], ScaffoldContractError> {
+pub fn body_biochemistry_digest_for_runtime(state: &BiochemistryState) -> Result<[u64; 4], ScaffoldContractError> {
     body_biochemistry_digest(state)
 }
 
 fn body_biochemistry_digest(state: &BiochemistryState) -> Result<[u64; 4], ScaffoldContractError> {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(8192));
-    }
+    thread_local! { static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(8192)); }
     SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -63,9 +56,7 @@ fn body_biochemistry_digest(state: &BiochemistryState) -> Result<[u64; 4], Scaff
 }
 
 fn embodiment_digest(state: &EmbodimentState) -> Result<[u64; 4], ScaffoldContractError> {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(2048));
-    }
+    thread_local! { static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(2048)); }
     SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -81,10 +72,8 @@ fn genetics_development_digest(
     phenotype: &CreaturePhenotype,
 ) -> Result<[u64; 4], ScaffoldContractError> {
     let mut digest = CanonicalDigestBuilder::new(b"alife.organism.genetics-development.v3");
-    let genome_bytes =
-        serde_json::to_vec(genome).map_err(|_| ScaffoldContractError::InvalidGeneticBounds)?;
-    let phenotype_bytes =
-        serde_json::to_vec(phenotype).map_err(|_| ScaffoldContractError::InvalidGeneticBounds)?;
+    let genome_bytes = serde_json::to_vec(genome).map_err(|_| ScaffoldContractError::InvalidGeneticBounds)?;
+    let phenotype_bytes = serde_json::to_vec(phenotype).map_err(|_| ScaffoldContractError::InvalidGeneticBounds)?;
     digest.write_bytes(&genome_bytes);
     digest.write_bytes(&phenotype_bytes);
     Ok(digest.finish256())
@@ -96,8 +85,8 @@ fn initial_brain_digest(
 ) -> Result<[u64; 4], ScaffoldContractError> {
     let mut digest = CanonicalDigestBuilder::new(b"alife.organism.brain.birth-state.v3");
     digest.write_u64(organism_id.raw());
-    let brain_bytes = serde_json::to_vec(&phenotype.brain_genome)
-        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    let brain_bytes =
+        serde_json::to_vec(&phenotype.brain_genome).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
     digest.write_bytes(&brain_bytes);
     Ok(digest.finish256())
 }
@@ -140,10 +129,7 @@ fn lifecycle_persistence_digest(
     digest.write_u64(sleep_phase_tick.raw());
     digest.write_u64(sleep_cycle_id);
     digest.write_u64(sleep_work_units);
-    for value in [
-        archive.birth_manifest_digest(),
-        archive.life_manifest_digest(),
-    ] {
+    for value in [archive.birth_manifest_digest(), archive.life_manifest_digest()] {
         match value {
             Some(value) => {
                 digest.write_some();
@@ -192,17 +178,11 @@ impl OrganismArchiveIdentity {
     pub const fn birth_manifest_digest(&self) -> Option<Blake3Digest> {
         self.birth_manifest_digest
     }
-
     pub const fn life_manifest_digest(&self) -> Option<Blake3Digest> {
         self.life_manifest_digest
     }
-
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for digest in self
-            .birth_manifest_digest
-            .iter()
-            .chain(self.life_manifest_digest.iter())
-        {
+        for digest in self.birth_manifest_digest.iter().chain(self.life_manifest_digest.iter()) {
             if digest.bytes().iter().all(|byte| *byte == 0) {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -227,7 +207,6 @@ impl OrganismLifecycle {
     pub const fn is_alive(self) -> bool {
         matches!(self, Self::Alive)
     }
-
     pub const fn death_tick(self) -> Option<Tick> {
         match self {
             Self::Alive => None,
@@ -340,15 +319,13 @@ impl PartialEq for GeneticValidationCache {
 
 fn biochemistry_exact_eq(a: &BiochemistryState, b: &BiochemistryState) -> bool {
     *a == *b
-        && a.reproduction.mating_opportunity.to_bits()
-            == b.reproduction.mating_opportunity.to_bits()
+        && a.reproduction.mating_opportunity.to_bits() == b.reproduction.mating_opportunity.to_bits()
         && a.body.energy.to_bits() == b.body.energy.to_bits()
 }
 
 mod arc_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
-
     pub fn serialize<S, T>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -356,7 +333,6 @@ mod arc_serde {
     {
         value.as_ref().serialize(serializer)
     }
-
     pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
     where
         D: Deserializer<'de>,
@@ -431,41 +407,29 @@ impl WorldOrganismRecord {
     pub const fn organism_id(&self) -> OrganismId {
         self.organism_id
     }
-
     pub const fn world_entity_id(&self) -> WorldEntityId {
         self.world_entity_id
     }
-
     pub fn genome(&self) -> &CreatureGenome {
         &self.genome
     }
-
     pub fn phenotype(&self) -> &CreaturePhenotype {
         &self.phenotype
     }
-
     pub fn birth_appearance(&self) -> Option<crate::CreatureAppearanceGenome> {
         self.birth_appearance
     }
 
     /// Import the immutable appearance of a creature whose world record was
     /// created without its portable summary.
-    pub fn with_missing_birth_appearance(
-        mut self,
-        appearance: crate::CreatureAppearanceGenome,
-    ) -> Self {
+    pub fn with_missing_birth_appearance(mut self, appearance: crate::CreatureAppearanceGenome) -> Self {
         self.birth_appearance.get_or_insert(appearance);
         self
     }
-
     pub fn pregnancy(&self) -> Option<&Pregnancy> {
         self.pregnancy.as_ref()
     }
-
-    pub(crate) fn set_pregnancy(
-        &mut self,
-        pregnancy: Option<Pregnancy>,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn set_pregnancy(&mut self, pregnancy: Option<Pregnancy>) -> Result<(), ScaffoldContractError> {
         self.pregnancy = pregnancy;
         self.advance_lifecycle_persistence_ref()
     }
@@ -477,52 +441,38 @@ impl WorldOrganismRecord {
         second: crate::CreatureAppearanceGenome,
     ) -> Self {
         self.birth_appearance = Some(
-            crate::CreatureAppearanceGenome::offspring_from_parents(
-                first,
-                second,
-                self.genome.conception_seed,
-            )
-            .with_body_phenotype(&self.phenotype.body),
+            crate::CreatureAppearanceGenome::offspring_from_parents(first, second, self.genome.conception_seed)
+                .with_body_phenotype(&self.phenotype.body),
         );
         self
     }
-
     pub fn biochemistry(&self) -> &BiochemistryState {
         &self.biochemistry
     }
-
     pub const fn state_graph(&self) -> &OrganismSubsystemStateGraph {
         &self.state_graph
     }
-
     pub const fn embodiment(&self) -> &EmbodimentState {
         &self.embodiment
     }
-
     pub const fn birth_tick(&self) -> Tick {
         self.birth_tick
     }
-
     pub const fn lifecycle(&self) -> OrganismLifecycle {
         self.lifecycle
     }
-
     pub const fn sleep_phase(&self) -> SleepPhase {
         self.sleep_phase
     }
-
     pub const fn sleep_phase_tick(&self) -> Tick {
         self.sleep_phase_tick
     }
-
     pub const fn sleep_cycle_id(&self) -> u64 {
         self.sleep_cycle_id
     }
-
     pub const fn sleep_work_units(&self) -> u64 {
         self.sleep_work_units
     }
-
     pub const fn sleep_seal(&self) -> OrganismSleepSeal {
         OrganismSleepSeal {
             phase: self.sleep_phase,
@@ -531,7 +481,6 @@ impl WorldOrganismRecord {
             work_units: self.sleep_work_units,
         }
     }
-
     pub fn authoritative_sleep_input(&self) -> Result<OrganismSleepInput, ScaffoldContractError> {
         self.validate_contract()?;
         Ok(OrganismSleepInput {
@@ -544,19 +493,15 @@ impl WorldOrganismRecord {
             seal: self.sleep_seal(),
         })
     }
-
     pub fn archive(&self) -> &OrganismArchiveIdentity {
         &self.archive
     }
-
     pub fn cognitive_work(&self) -> &CognitiveWorkReceipt {
         &self.cognitive_work
     }
-
     pub const fn cognitive_energy_debit(&self) -> f32 {
         self.cognitive_energy_debit
     }
-
     pub fn authoritative_admission_at(
         &self,
         world_tick: Tick,
@@ -574,7 +519,6 @@ impl WorldOrganismRecord {
             age: self.age_at(world_tick)?,
         })
     }
-
     pub fn new(
         organism_id: OrganismId,
         world_entity_id: WorldEntityId,
@@ -583,8 +527,7 @@ impl WorldOrganismRecord {
         biochemistry: BiochemistryState,
         birth_tick: Tick,
     ) -> Result<Self, OrganismRegistryError> {
-        let embodiment =
-            EmbodimentState::from_phenotype(world_entity_id, biochemistry.tick, &phenotype)?;
+        let embodiment = EmbodimentState::from_phenotype(world_entity_id, biochemistry.tick, &phenotype)?;
         let genome_id = genome.id.0;
         let brain_schema_version = phenotype.brain_genome.schema_version;
         let genetics_development_digest = genetics_development_digest(&genome, &phenotype)?;
@@ -623,14 +566,8 @@ impl WorldOrganismRecord {
                     content_digest: biochemistry_digest,
                     ..initial_ref(1, SchemaVersions::CURRENT.chemistry.raw())
                 },
-                brain: SubsystemStateRef {
-                    content_digest: brain_birth_digest,
-                    ..initial_ref(2, brain_schema_version)
-                },
-                memory: SubsystemStateRef {
-                    content_digest: initial_memory_digest(organism_id),
-                    ..initial_ref(3, 1)
-                },
+                brain: SubsystemStateRef { content_digest: brain_birth_digest, ..initial_ref(2, brain_schema_version) },
+                memory: SubsystemStateRef { content_digest: initial_memory_digest(organism_id), ..initial_ref(3, 1) },
                 embodiment: SubsystemStateRef {
                     content_digest: initial_embodiment_digest,
                     ..initial_ref(4, embodiment.schema_version())
@@ -665,7 +602,6 @@ impl WorldOrganismRecord {
         record.validate_contract()?;
         Ok(record)
     }
-
     pub fn newborn(
         organism_id: OrganismId,
         world_entity_id: WorldEntityId,
@@ -674,16 +610,8 @@ impl WorldOrganismRecord {
         birth_tick: Tick,
     ) -> Result<Self, OrganismRegistryError> {
         let biochemistry = BiochemistryState::new_with_age(&phenotype, birth_tick, Tick(0))?;
-        Self::new(
-            organism_id,
-            world_entity_id,
-            genome,
-            phenotype,
-            biochemistry,
-            birth_tick,
-        )
+        Self::new(organism_id, world_entity_id, genome, phenotype, biochemistry, birth_tick)
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if let Some(child) = self.pregnancy() {
             child.father.validate()?;
@@ -765,19 +693,12 @@ impl WorldOrganismRecord {
         {
             return Err(ScaffoldContractError::InvalidId);
         }
-
         if cached_biochemistry.is_none() {
             self.biochemistry.validate_against(&self.phenotype)?;
-            let _ = self
-                .genetic_validation
-                .biochemistry
-                .set((self.biochemistry, biochemistry_digest));
+            let _ = self.genetic_validation.biochemistry.set((self.biochemistry, biochemistry_digest));
         }
         if self.genetic_validation.embodiment.get().is_none() {
-            let _ = self
-                .genetic_validation
-                .embodiment
-                .set((self.embodiment.clone(), current_embodiment_digest));
+            let _ = self.genetic_validation.embodiment.set((self.embodiment.clone(), current_embodiment_digest));
         }
         self.cognitive_work.validate_contract()?;
         if !self.cognitive_energy_debit.is_finite() || self.cognitive_energy_debit < 0.0 {
@@ -800,9 +721,7 @@ impl WorldOrganismRecord {
                 }
             }
             OrganismLifecycle::Dead { death_tick } => {
-                if death_tick.raw() < self.birth_tick.raw()
-                    || death_tick.raw() < self.biochemistry.tick.raw()
-                {
+                if death_tick.raw() < self.birth_tick.raw() || death_tick.raw() < self.biochemistry.tick.raw() {
                     return Err(ScaffoldContractError::NonMonotonicTick);
                 }
             }
@@ -810,27 +729,18 @@ impl WorldOrganismRecord {
         self.archive.validate_contract()?;
         Ok(())
     }
-
     pub(crate) fn fill_birth_reserves(&mut self) -> Result<(), OrganismRegistryError> {
         if self.biochemistry.development.age_ticks != Tick::ZERO {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::InvalidId,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::InvalidId));
         }
-        self.biochemistry
-            .body
-            .set_energy(1.0)
-            .map_err(OrganismRegistryError::InvalidRecord)?;
+        self.biochemistry.body.set_energy(1.0).map_err(OrganismRegistryError::InvalidRecord)?;
         self.advance_body_state_ref()?;
-        self.validate_contract()
-            .map_err(OrganismRegistryError::InvalidRecord)
+        self.validate_contract().map_err(OrganismRegistryError::InvalidRecord)
     }
-
     pub fn age_at(&self, current_tick: Tick) -> Result<Tick, ScaffoldContractError> {
         Tick::validate_monotonic(self.birth_tick, current_tick)?;
         Ok(Tick(current_tick.raw() - self.birth_tick.raw()))
     }
-
     pub fn account_cognitive_work(
         &mut self,
         receipt: CognitiveWorkReceipt,
@@ -843,19 +753,14 @@ impl WorldOrganismRecord {
         receipt.validate_contract()?;
         let requested_debit = policy.energy_debit(&receipt)?
             * self.phenotype.body.metabolic_turnover
-            * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60)
-                - self.phenotype.chemistry.brain_atp_efficiency)
+            * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60) - self.phenotype.chemistry.brain_atp_efficiency)
                 .exp2();
         let original_biochemistry = self.biochemistry;
         let original_state_graph = self.state_graph.clone();
         let original_work = self.cognitive_work;
         let original_debit = self.cognitive_energy_debit;
-
         let result = (|| -> Result<f32, ScaffoldContractError> {
-            let applied_debit = self
-                .biochemistry
-                .body
-                .debit_energy_pro_rata(requested_debit)?;
+            let applied_debit = self.biochemistry.body.debit_energy_pro_rata(requested_debit)?;
             self.advance_body_state_ref()?;
             self.cognitive_work = receipt;
             self.cognitive_energy_debit = applied_debit;
@@ -874,12 +779,7 @@ impl WorldOrganismRecord {
             }
         }
     }
-
-    pub fn advance_biology(
-        &mut self,
-        next_tick: Tick,
-        event: BodyEventDelta,
-    ) -> Result<(), OrganismRegistryError> {
+    pub fn advance_biology(&mut self, next_tick: Tick, event: BodyEventDelta) -> Result<(), OrganismRegistryError> {
         if !self.lifecycle.is_alive() {
             return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
         }
@@ -888,9 +788,7 @@ impl WorldOrganismRecord {
         self.validate_contract()?;
         let next_age = self.age_at(next_tick)?;
         let result = (|| -> Result<(), ScaffoldContractError> {
-            self.biochemistry =
-                self.biochemistry
-                    .advance_with_age(next_tick, next_age, event, &self.phenotype)?;
+            self.biochemistry = self.biochemistry.advance_with_age(next_tick, next_age, event, &self.phenotype)?;
             self.advance_body_state_ref()?;
             self.validate_contract()
         })();
@@ -902,7 +800,6 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
     pub(crate) fn advance_biology_thermal_candidate(
         &mut self,
         next_tick: Tick,
@@ -919,7 +816,6 @@ impl WorldOrganismRecord {
             true,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1(
         &mut self,
@@ -959,7 +855,6 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1_deferred_digest(
         &mut self,
@@ -989,16 +884,10 @@ impl WorldOrganismRecord {
             )?;
             next.validate_against(&self.phenotype)?;
             self.biochemistry = next;
-            self.state_graph.transaction_revision = self
-                .state_graph
-                .transaction_revision
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            self.state_graph.transaction_revision =
+                self.state_graph.transaction_revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
             let state = &mut self.state_graph.body_biochemistry;
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.revision = state.revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
             state.causal_tick = self.biochemistry.tick;
             Ok(())
         })();
@@ -1029,19 +918,14 @@ impl WorldOrganismRecord {
         receipt.validate_contract()?;
         let requested_debit = policy.energy_debit(&receipt)?
             * self.phenotype.body.metabolic_turnover
-            * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60)
-                - self.phenotype.chemistry.brain_atp_efficiency)
+            * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60) - self.phenotype.chemistry.brain_atp_efficiency)
                 .exp2();
         let original_biochemistry = self.biochemistry;
         let original_state_graph = self.state_graph.clone();
         let original_work = self.cognitive_work;
         let original_debit = self.cognitive_energy_debit;
-
         let result = (|| -> Result<f32, ScaffoldContractError> {
-            let applied_debit = self
-                .biochemistry
-                .body
-                .debit_energy_pro_rata(requested_debit)?;
+            let applied_debit = self.biochemistry.body.debit_energy_pro_rata(requested_debit)?;
             self.biochemistry = self.biochemistry.with_prediction_residual_pulse(
                 source_sequence_id,
                 graph_epoch,
@@ -1051,21 +935,14 @@ impl WorldOrganismRecord {
             self.cognitive_work = receipt;
             self.cognitive_energy_debit = applied_debit;
             let content_digest = body_biochemistry_digest(&self.biochemistry)?;
-            self.state_graph.transaction_revision = self
-                .state_graph
-                .transaction_revision
-                .checked_add(2)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            self.state_graph.transaction_revision =
+                self.state_graph.transaction_revision.checked_add(2).ok_or(ScaffoldContractError::InvalidId)?;
             let state = &mut self.state_graph.body_biochemistry;
-            state.revision = state
-                .revision
-                .checked_add(2)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.revision = state.revision.checked_add(2).ok_or(ScaffoldContractError::InvalidId)?;
             state.causal_tick = self.biochemistry.tick;
             state.content_digest = content_digest;
             self.biochemistry.validate_against(&self.phenotype)?;
-            self.genetic_validation.biochemistry =
-                OnceLock::from((self.biochemistry, content_digest));
+            self.genetic_validation.biochemistry = OnceLock::from((self.biochemistry, content_digest));
             self.validate_contract()?;
             Ok(applied_debit)
         })();
@@ -1097,47 +974,33 @@ impl WorldOrganismRecord {
         }
         receipt.validate_contract()?;
         if !applied_debit.is_finite() || applied_debit < 0.0 {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::ScalarOutOfRange,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::ScalarOutOfRange));
         }
         if biochemistry.tick != self.biochemistry.tick
             || biochemistry.source_genome_id != self.biochemistry.source_genome_id
         {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::InvalidDecisionEvidence,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::InvalidDecisionEvidence));
         }
         #[cfg(debug_assertions)]
         if body_biochemistry_digest(&biochemistry)? != content_digest {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::BrainOwnershipMismatch,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::BrainOwnershipMismatch));
         }
         let original_biochemistry = self.biochemistry;
         let original_state_graph = self.state_graph.clone();
         let original_work = self.cognitive_work;
         let original_debit = self.cognitive_energy_debit;
-
         let result = (|| -> Result<(), ScaffoldContractError> {
             biochemistry.validate_against(&self.phenotype)?;
             self.biochemistry = biochemistry;
             self.cognitive_work = receipt;
             self.cognitive_energy_debit = applied_debit;
-            self.state_graph.transaction_revision = self
-                .state_graph
-                .transaction_revision
-                .checked_add(2)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            self.state_graph.transaction_revision =
+                self.state_graph.transaction_revision.checked_add(2).ok_or(ScaffoldContractError::InvalidId)?;
             let state = &mut self.state_graph.body_biochemistry;
-            state.revision = state
-                .revision
-                .checked_add(2)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.revision = state.revision.checked_add(2).ok_or(ScaffoldContractError::InvalidId)?;
             state.causal_tick = self.biochemistry.tick;
             state.content_digest = content_digest;
-            self.genetic_validation.biochemistry =
-                OnceLock::from((self.biochemistry, content_digest));
+            self.genetic_validation.biochemistry = OnceLock::from((self.biochemistry, content_digest));
             self.validate_contract()?;
             Ok(())
         })();
@@ -1185,7 +1048,6 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
     pub fn advance_biology_with_neural_emission(
         &mut self,
         next_tick: Tick,
@@ -1218,26 +1080,18 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
     fn advance_body_state_ref(&mut self) -> Result<(), ScaffoldContractError> {
         let content_digest = body_biochemistry_digest(&self.biochemistry)?;
-        self.state_graph.transaction_revision = self
-            .state_graph
-            .transaction_revision
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        self.state_graph.transaction_revision =
+            self.state_graph.transaction_revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         let state = &mut self.state_graph.body_biochemistry;
-        state.revision = state
-            .revision
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        state.revision = state.revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         state.causal_tick = self.biochemistry.tick;
         state.content_digest = content_digest;
         self.biochemistry.validate_against(&self.phenotype)?;
         self.genetic_validation.biochemistry = OnceLock::from((self.biochemistry, content_digest));
         Ok(())
     }
-
     fn advance_lifecycle_persistence_ref(&mut self) -> Result<(), ScaffoldContractError> {
         let content_digest = lifecycle_persistence_digest(
             self.organism_id,
@@ -1251,32 +1105,18 @@ impl WorldOrganismRecord {
             &self.archive,
             self.pregnancy(),
         );
-        self.state_graph.transaction_revision = self
-            .state_graph
-            .transaction_revision
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        self.state_graph.transaction_revision =
+            self.state_graph.transaction_revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         let state = &mut self.state_graph.lifecycle_persistence;
-        state.revision = state
-            .revision
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        state.revision = state.revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         state.causal_tick = self.biochemistry.tick;
         state.content_digest = content_digest;
         Ok(())
     }
-
-    pub fn replace_embodiment_state(
-        &mut self,
-        candidate: EmbodimentState,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn replace_embodiment_state(&mut self, candidate: EmbodimentState) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         candidate.validate_contract()?;
-        let expected_revision = self
-            .embodiment
-            .revision()
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let expected_revision = self.embodiment.revision().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         Tick::validate_monotonic(self.embodiment.source_tick(), candidate.source_tick())?;
         if candidate.entity_id() != self.world_entity_id
             || candidate.revision() != expected_revision
@@ -1289,13 +1129,9 @@ impl WorldOrganismRecord {
         let result = (|| {
             self.embodiment = candidate;
             let content_digest = embodiment_digest(&self.embodiment)?;
-            self.genetic_validation.embodiment =
-                OnceLock::from((self.embodiment.clone(), content_digest));
-            self.state_graph.transaction_revision = self
-                .state_graph
-                .transaction_revision
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            self.genetic_validation.embodiment = OnceLock::from((self.embodiment.clone(), content_digest));
+            self.state_graph.transaction_revision =
+                self.state_graph.transaction_revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
             self.state_graph.embodiment.revision = self.embodiment.revision();
             self.state_graph.embodiment.causal_tick = self.embodiment.source_tick();
             self.state_graph.embodiment.content_digest = content_digest;
@@ -1309,7 +1145,6 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
     pub fn seal_cognitive_subsystems(
         &mut self,
         tick: Tick,
@@ -1322,19 +1157,12 @@ impl WorldOrganismRecord {
         }
         let original = self.state_graph.clone();
         let result = (|| {
-            self.state_graph.transaction_revision = self
-                .state_graph
-                .transaction_revision
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::InvalidId)?;
-            for (subsystem, digest) in [
-                (&mut self.state_graph.brain, brain_digest),
-                (&mut self.state_graph.memory, memory_digest),
-            ] {
-                subsystem.revision = subsystem
-                    .revision
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+            self.state_graph.transaction_revision =
+                self.state_graph.transaction_revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+            for (subsystem, digest) in
+                [(&mut self.state_graph.brain, brain_digest), (&mut self.state_graph.memory, memory_digest)]
+            {
+                subsystem.revision = subsystem.revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
                 subsystem.causal_tick = tick;
                 subsystem.content_digest = digest;
             }
@@ -1362,9 +1190,7 @@ impl WorldOrganismRecord {
         if self.biochemistry.tick == next_tick {
             return Ok(false);
         }
-        self.advance_biology(next_tick, event)
-            .map(|_| true)
-            .map_err(map_organism_error)
+        self.advance_biology(next_tick, event).map(|_| true).map_err(map_organism_error)
     }
 
     /// Seals the current sleep phase into the authoritative organism record.
@@ -1386,58 +1212,37 @@ impl WorldOrganismRecord {
         {
             return Err(ScaffoldContractError::NonMonotonicTick);
         }
-        let original = (
-            self.sleep_phase,
-            self.sleep_phase_tick,
-            self.sleep_cycle_id,
-            self.sleep_work_units,
-        );
+        let original = (self.sleep_phase, self.sleep_phase_tick, self.sleep_cycle_id, self.sleep_work_units);
         self.sleep_phase = phase;
         self.sleep_phase_tick = tick;
         self.sleep_cycle_id = cycle_id;
         self.sleep_work_units = self.sleep_work_units.saturating_add(work_units);
         let original_graph = self.state_graph.clone();
         if let Err(error) = self.advance_lifecycle_persistence_ref() {
-            (
-                self.sleep_phase,
-                self.sleep_phase_tick,
-                self.sleep_cycle_id,
-                self.sleep_work_units,
-            ) = original;
+            (self.sleep_phase, self.sleep_phase_tick, self.sleep_cycle_id, self.sleep_work_units) = original;
             self.state_graph = original_graph;
             return Err(error);
         }
         if let Err(error) = self.validate_contract() {
-            (
-                self.sleep_phase,
-                self.sleep_phase_tick,
-                self.sleep_cycle_id,
-                self.sleep_work_units,
-            ) = original;
+            (self.sleep_phase, self.sleep_phase_tick, self.sleep_cycle_id, self.sleep_work_units) = original;
             self.state_graph = original_graph;
             return Err(error);
         }
         Ok(())
     }
-
     pub fn mark_dead(&mut self, death_tick: Tick) -> Result<(), OrganismRegistryError> {
         self.validate_contract()?;
         if !self.lifecycle.is_alive() {
             return Err(OrganismRegistryError::AlreadyDead(self.organism_id));
         }
-        if death_tick.raw() < self.birth_tick.raw()
-            || death_tick.raw() < self.biochemistry.tick.raw()
-        {
+        if death_tick.raw() < self.birth_tick.raw() || death_tick.raw() < self.biochemistry.tick.raw() {
             return Err(OrganismRegistryError::InvalidDeathTick(self.organism_id));
         }
         let original_lifecycle = self.lifecycle;
         let original_graph = self.state_graph.clone();
         let pregnancy = self.pregnancy.take();
         self.lifecycle = OrganismLifecycle::Dead { death_tick };
-        if let Err(error) = self
-            .advance_lifecycle_persistence_ref()
-            .and_then(|_| self.validate_contract())
-        {
+        if let Err(error) = self.advance_lifecycle_persistence_ref().and_then(|_| self.validate_contract()) {
             self.lifecycle = original_lifecycle;
             self.state_graph = original_graph;
             self.pregnancy = pregnancy;
@@ -1445,24 +1250,16 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
-    pub fn link_birth_manifest(
-        &mut self,
-        digest: Blake3Digest,
-    ) -> Result<(), OrganismRegistryError> {
+    pub fn link_birth_manifest(&mut self, digest: Blake3Digest) -> Result<(), OrganismRegistryError> {
         self.validate_contract()?;
         if digest.bytes().iter().all(|byte| *byte == 0) {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::InvalidId,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::InvalidId));
         }
         if let Some(existing) = self.archive.birth_manifest_digest {
             if existing == digest {
                 return Ok(());
             }
-            return Err(OrganismRegistryError::BirthManifestAlreadyLinked(
-                self.organism_id,
-            ));
+            return Err(OrganismRegistryError::BirthManifestAlreadyLinked(self.organism_id));
         }
         let original_archive = self.archive;
         let original_graph = self.state_graph.clone();
@@ -1479,34 +1276,22 @@ impl WorldOrganismRecord {
         }
         Ok(())
     }
-
-    pub fn link_life_manifest(
-        &mut self,
-        digest: Blake3Digest,
-    ) -> Result<(), OrganismRegistryError> {
+    pub fn link_life_manifest(&mut self, digest: Blake3Digest) -> Result<(), OrganismRegistryError> {
         self.validate_contract()?;
         if digest.bytes().iter().all(|byte| *byte == 0) {
-            return Err(OrganismRegistryError::InvalidRecord(
-                ScaffoldContractError::InvalidId,
-            ));
+            return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::InvalidId));
         }
         if let Some(existing) = self.archive.life_manifest_digest {
             if existing == digest {
                 return Ok(());
             }
-            return Err(OrganismRegistryError::LifeManifestAlreadyLinked(
-                self.organism_id,
-            ));
+            return Err(OrganismRegistryError::LifeManifestAlreadyLinked(self.organism_id));
         }
         if self.archive.birth_manifest_digest.is_none() {
-            return Err(OrganismRegistryError::LifeManifestRequiresBirth(
-                self.organism_id,
-            ));
+            return Err(OrganismRegistryError::LifeManifestRequiresBirth(self.organism_id));
         }
         if self.lifecycle.is_alive() {
-            return Err(OrganismRegistryError::LifeManifestRequiresDead(
-                self.organism_id,
-            ));
+            return Err(OrganismRegistryError::LifeManifestRequiresDead(self.organism_id));
         }
         let original_archive = self.archive;
         let original_graph = self.state_graph.clone();
@@ -1570,7 +1355,6 @@ impl WorldOrganismRegistry {
         registry.validate_contract()?;
         Ok(registry)
     }
-
     pub fn insert(&mut self, record: WorldOrganismRecord) -> Result<(), OrganismRegistryError> {
         record.validate_contract()?;
         let organism_id = record.organism_id;
@@ -1578,19 +1362,13 @@ impl WorldOrganismRegistry {
         if self.records_by_organism.contains_key(&organism_id.raw()) {
             return Err(OrganismRegistryError::DuplicateOrganism(organism_id));
         }
-        if self
-            .organism_by_world_entity
-            .contains_key(&world_entity_id.raw())
-        {
+        if self.organism_by_world_entity.contains_key(&world_entity_id.raw()) {
             return Err(OrganismRegistryError::DuplicateWorldEntity(world_entity_id));
         }
-        self.records_by_organism
-            .insert(organism_id.raw(), RegisteredRecord::new(record));
-        self.organism_by_world_entity
-            .insert(world_entity_id.raw(), organism_id);
+        self.records_by_organism.insert(organism_id.raw(), RegisteredRecord::new(record));
+        self.organism_by_world_entity.insert(world_entity_id.raw(), organism_id);
         Ok(())
     }
-
     pub(crate) fn replace_existing_exact(
         &mut self,
         replacement: WorldOrganismRecord,
@@ -1615,31 +1393,18 @@ impl WorldOrganismRegistry {
         {
             return Err(OrganismRegistryError::IndexMismatch);
         }
-
-        self.records_by_organism
-            .insert(organism_id.raw(), RegisteredRecord::new(replacement));
+        self.records_by_organism.insert(organism_id.raw(), RegisteredRecord::new(replacement));
         Ok(())
     }
-
     pub fn get(&self, organism_id: OrganismId) -> Option<&WorldOrganismRecord> {
-        self.records_by_organism
-            .get(&organism_id.raw())
-            .map(|record| &**record)
+        self.records_by_organism.get(&organism_id.raw()).map(|record| &**record)
     }
-
-    pub fn get_by_world_entity_id(
-        &self,
-        world_entity_id: WorldEntityId,
-    ) -> Option<&WorldOrganismRecord> {
-        self.organism_by_world_entity
-            .get(&world_entity_id.raw())
-            .and_then(|organism_id| self.get(*organism_id))
+    pub fn get_by_world_entity_id(&self, world_entity_id: WorldEntityId) -> Option<&WorldOrganismRecord> {
+        self.organism_by_world_entity.get(&world_entity_id.raw()).and_then(|organism_id| self.get(*organism_id))
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &WorldOrganismRecord> {
         self.records_by_organism.values().map(|record| &**record)
     }
-
     pub fn with_biology_mut<R>(
         &mut self,
         organism_id: OrganismId,
@@ -1669,14 +1434,9 @@ impl WorldOrganismRegistry {
                     record.biochemistry = original_biochemistry;
                     record.genetic_validation.biochemistry = OnceLock::new();
                     record.state_graph = original_state_graph;
-                    return Err(OrganismRegistryError::InvalidRecord(
-                        ScaffoldContractError::NonMonotonicTick,
-                    ));
+                    return Err(OrganismRegistryError::InvalidRecord(ScaffoldContractError::NonMonotonicTick));
                 }
-                if let Err(error) = record
-                    .advance_body_state_ref()
-                    .and_then(|_| record.validate_contract())
-                {
+                if let Err(error) = record.advance_body_state_ref().and_then(|_| record.validate_contract()) {
                     record.biochemistry = original_biochemistry;
                     record.genetic_validation.biochemistry = OnceLock::new();
                     record.state_graph = original_state_graph;
@@ -1687,30 +1447,12 @@ impl WorldOrganismRegistry {
             }
         }
     }
-
     pub fn len(&self) -> usize {
         self.records_by_organism.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.records_by_organism.is_empty()
     }
-
-    #[cfg(test)]
-    pub(crate) fn edit_biology_unchecked_for_test(
-        &mut self,
-        organism_id: OrganismId,
-        mutate: impl FnOnce(&mut BiochemistryState),
-    ) {
-        mutate(
-            &mut self
-                .records_by_organism
-                .get_mut(&organism_id.raw())
-                .unwrap()
-                .biochemistry,
-        );
-    }
-
     pub fn advance_biology(
         &mut self,
         organism_id: OrganismId,
@@ -1722,7 +1464,6 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .advance_biology(next_tick, event)
     }
-
     pub fn advance_biology_with_neural_emission(
         &mut self,
         organism_id: OrganismId,
@@ -1735,7 +1476,6 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .advance_biology_with_neural_emission(next_tick, event, neural)
     }
-
     pub(crate) fn advance_biology_thermal_candidate(
         &mut self,
         organism_id: OrganismId,
@@ -1749,7 +1489,6 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .advance_biology_thermal_candidate(next_tick, event, neural, thermal_balance)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1(
         &mut self,
@@ -1764,16 +1503,8 @@ impl WorldOrganismRegistry {
         self.records_by_organism
             .get_mut(&organism_id.raw())
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
-            .advance_biology_body_research_v1(
-                next_tick,
-                event,
-                neural,
-                thermal_balance,
-                awake_rest,
-                age_organs,
-            )
+            .advance_biology_body_research_v1(next_tick, event, neural, thermal_balance, awake_rest, age_organs)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1_deferred_digest(
         &mut self,
@@ -1797,7 +1528,7 @@ impl WorldOrganismRegistry {
                 age_organs,
             )
     }
-
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn commit_cognitive_work_and_prediction_pulse(
         &mut self,
         organism_id: OrganismId,
@@ -1822,7 +1553,6 @@ impl WorldOrganismRegistry {
         )?;
         Ok(applied)
     }
-
     pub(crate) fn commit_precomputed_cognitive_work_and_prediction_pulse(
         &mut self,
         organism_id: OrganismId,
@@ -1841,7 +1571,6 @@ impl WorldOrganismRegistry {
                 content_digest,
             )
     }
-
     pub fn account_cognitive_work(
         &mut self,
         organism_id: OrganismId,
@@ -1853,18 +1582,12 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .account_cognitive_work(receipt, policy)
     }
-
-    pub fn mark_dead(
-        &mut self,
-        organism_id: OrganismId,
-        death_tick: Tick,
-    ) -> Result<(), OrganismRegistryError> {
+    pub fn mark_dead(&mut self, organism_id: OrganismId, death_tick: Tick) -> Result<(), OrganismRegistryError> {
         self.records_by_organism
             .get_mut(&organism_id.raw())
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .mark_dead(death_tick)
     }
-
     pub fn link_birth_manifest(
         &mut self,
         organism_id: OrganismId,
@@ -1875,7 +1598,6 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .link_birth_manifest(digest)
     }
-
     pub fn link_life_manifest(
         &mut self,
         organism_id: OrganismId,
@@ -1886,11 +1608,7 @@ impl WorldOrganismRegistry {
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .link_life_manifest(digest)
     }
-
-    pub fn remove_dead(
-        &mut self,
-        organism_id: OrganismId,
-    ) -> Result<WorldOrganismRecord, OrganismRegistryError> {
+    pub fn remove_dead(&mut self, organism_id: OrganismId) -> Result<WorldOrganismRecord, OrganismRegistryError> {
         let record = self
             .records_by_organism
             .get(&organism_id.raw())
@@ -1903,43 +1621,30 @@ impl WorldOrganismRegistry {
         if record.archive().life_manifest_digest().is_none() {
             return Err(OrganismRegistryError::LifeManifestNotLinked(organism_id));
         }
-        if self
-            .organism_by_world_entity
-            .get(&record.world_entity_id().raw())
-            != Some(&organism_id)
-        {
+        if self.organism_by_world_entity.get(&record.world_entity_id().raw()) != Some(&organism_id) {
             return Err(OrganismRegistryError::IndexMismatch);
         }
-
         let removed_record = self
             .records_by_organism
             .remove(&organism_id.raw())
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?;
-        let Some(removed_index) = self
-            .organism_by_world_entity
-            .remove(&record.world_entity_id().raw())
-        else {
-            self.records_by_organism
-                .insert(organism_id.raw(), removed_record);
+        let Some(removed_index) = self.organism_by_world_entity.remove(&record.world_entity_id().raw()) else {
+            self.records_by_organism.insert(organism_id.raw(), removed_record);
             return Err(OrganismRegistryError::IndexMismatch);
         };
         if let Err(error) = self.validate_contract() {
-            self.records_by_organism
-                .insert(organism_id.raw(), removed_record);
-            self.organism_by_world_entity
-                .insert(record.world_entity_id().raw(), removed_index);
+            self.records_by_organism.insert(organism_id.raw(), removed_record);
+            self.organism_by_world_entity.insert(record.world_entity_id().raw(), removed_index);
             return Err(error);
         }
         Ok(removed_record.into_inner())
     }
-
     pub(crate) fn write_canonical_signature(
         &self,
         digest: &mut CanonicalDigestBuilder,
     ) -> Result<(), ScaffoldContractError> {
         self.write_signature(digest, None)
     }
-
     pub(crate) fn write_policy_weight_comparison_signature(
         &self,
         digest: &mut CanonicalDigestBuilder,
@@ -1955,12 +1660,8 @@ impl WorldOrganismRegistry {
         // Validate the actual payload before projecting it. A projection is
         // evidence only; never build or admit an invalid normalized asset.
         asset.encode_canonical()?;
-        self.write_signature(
-            digest,
-            Some((subject, FoundationComparisonProjection::PolicyWeights)),
-        )
+        self.write_signature(digest, Some((subject, FoundationComparisonProjection::PolicyWeights)))
     }
-
     pub(crate) fn write_fresh_foundation_checkpoint_comparison_signature(
         &self,
         digest: &mut CanonicalDigestBuilder,
@@ -1974,12 +1675,8 @@ impl WorldOrganismRegistry {
             return Err(ScaffoldContractError::InvalidId);
         }
         asset.encode_canonical()?;
-        self.write_signature(
-            digest,
-            Some((subject, FoundationComparisonProjection::FreshCheckpoint)),
-        )
+        self.write_signature(digest, Some((subject, FoundationComparisonProjection::FreshCheckpoint)))
     }
-
     fn write_signature(
         &self,
         digest: &mut CanonicalDigestBuilder,
@@ -1989,7 +1686,6 @@ impl WorldOrganismRegistry {
             OrganismRegistryError::InvalidRecord(error) => error,
             _ => ScaffoldContractError::InvalidId,
         })?;
-
         // The registry map is deliberately excluded from the payload. The
         // record graph is composed of serde structs, enums, arrays, and
         // sequences with no map fields, so serde_json preserves field order.
@@ -2001,8 +1697,7 @@ impl WorldOrganismRegistry {
             let payload = if let Some((_, projection)) =
                 comparison_subject.filter(|(subject, _)| *subject == record.organism_id())
             {
-                let mut projected =
-                    serde_json::to_value(record).map_err(|_| ScaffoldContractError::InvalidId)?;
+                let mut projected = serde_json::to_value(record).map_err(|_| ScaffoldContractError::InvalidId)?;
                 let asset = projected
                     .pointer_mut("/genome/n2048_foundation_candidate")
                     .and_then(serde_json::Value::as_object_mut)
@@ -2010,12 +1705,8 @@ impl WorldOrganismRegistry {
                 // Exclude only parameters and their derived content digests.
                 // The narrow v1 retains every other manifest/provenance field.
                 // Both scopes retain count and never project other organisms.
-                asset
-                    .remove("weights")
-                    .ok_or(ScaffoldContractError::InvalidId)?;
-                asset
-                    .remove("digest")
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+                asset.remove("weights").ok_or(ScaffoldContractError::InvalidId)?;
+                asset.remove("digest").ok_or(ScaffoldContractError::InvalidId)?;
                 asset
                     .get_mut("manifest")
                     .and_then(|manifest| manifest.get_mut("weight_asset"))
@@ -2031,9 +1722,7 @@ impl WorldOrganismRegistry {
                         .and_then(serde_json::Value::as_object_mut)
                         .ok_or(ScaffoldContractError::InvalidId)?;
                     for field in ["training_stage", "promotion_receipt"] {
-                        manifest
-                            .remove(field)
-                            .ok_or(ScaffoldContractError::InvalidId)?;
+                        manifest.remove(field).ok_or(ScaffoldContractError::InvalidId)?;
                     }
                 }
                 // This reference hashes the genome, so its original content
@@ -2041,26 +1730,20 @@ impl WorldOrganismRegistry {
                 // digest from the projected genome and unchanged phenotype;
                 // retain ownership, schema, revision, causal tick and graph.
                 // The original record was validated above, before projection.
-                let domain: &[u8] = if projection == FoundationComparisonProjection::FreshCheckpoint
-                {
+                let domain: &[u8] = if projection == FoundationComparisonProjection::FreshCheckpoint {
                     b"alife.organism.fresh-foundation-checkpoint-comparison.genetics-development.v1"
                 } else {
                     b"alife.organism.policy-weight-comparison.genetics-development.v1"
                 };
                 let mut genetics = CanonicalDigestBuilder::new(domain);
                 for field in ["genome", "phenotype"] {
-                    let bytes = serde_json::to_vec(
-                        projected
-                            .get(field)
-                            .ok_or(ScaffoldContractError::InvalidId)?,
-                    )
-                    .map_err(|_| ScaffoldContractError::InvalidId)?;
+                    let bytes = serde_json::to_vec(projected.get(field).ok_or(ScaffoldContractError::InvalidId)?)
+                        .map_err(|_| ScaffoldContractError::InvalidId)?;
                     genetics.write_bytes(&bytes);
                 }
                 *projected
                     .pointer_mut("/state_graph/genetics_development/content_digest")
-                    .ok_or(ScaffoldContractError::InvalidId)? =
-                    serde_json::json!(genetics.finish256());
+                    .ok_or(ScaffoldContractError::InvalidId)? = serde_json::json!(genetics.finish256());
                 serde_json::to_vec(&projected).map_err(|_| ScaffoldContractError::InvalidId)?
             } else {
                 serde_json::to_vec(record).map_err(|_| ScaffoldContractError::InvalidId)?
@@ -2069,7 +1752,6 @@ impl WorldOrganismRegistry {
         }
         Ok(())
     }
-
     pub fn validate_contract(&self) -> Result<(), OrganismRegistryError> {
         if self.records_by_organism.len() != self.organism_by_world_entity.len() {
             return Err(OrganismRegistryError::IndexMismatch);
@@ -2077,10 +1759,7 @@ impl WorldOrganismRegistry {
         for (organism_key, record) in &self.records_by_organism {
             record.validate_contract()?;
             if *organism_key != record.organism_id().raw()
-                || self
-                    .organism_by_world_entity
-                    .get(&record.world_entity_id().raw())
-                    != Some(&record.organism_id())
+                || self.organism_by_world_entity.get(&record.world_entity_id().raw()) != Some(&record.organism_id())
             {
                 return Err(OrganismRegistryError::IndexMismatch);
             }
@@ -2101,7 +1780,6 @@ impl WorldOrganismRegistry {
 mod tests {
     use super::*;
     use alife_core::{BrainCapacityClass, FoundationGeneticIdentity};
-
     fn validation_cache_registry() -> (WorldOrganismRegistry, OrganismId) {
         let genome = CreatureGenome::early_mammal_founder(
             0xE10_3205,
@@ -2116,9 +1794,7 @@ mod tests {
             Tick::ZERO,
         )
         .unwrap();
-        record
-            .advance_biology(Tick(1), BodyEventDelta::zero())
-            .unwrap();
+        record.advance_biology(Tick(1), BodyEventDelta::zero()).unwrap();
         let mut registry = WorldOrganismRegistry::default();
         registry.insert(record).unwrap();
         (registry, OrganismId(1))
@@ -2170,9 +1846,7 @@ mod tests {
         let record = registry.get(id).unwrap();
         record.validate_contract().unwrap();
         assert_eq!(serde_json::to_vec(record).unwrap(), original);
-        registry
-            .with_biology_mut(id, |state| Ok(state.body.set_energy(0.25)?))
-            .unwrap();
+        registry.with_biology_mut(id, |state| Ok(state.body.set_energy(0.25)?)).unwrap();
         registry.get(id).unwrap().validate_contract().unwrap();
         assert_eq!(registry.get(id).unwrap().biochemistry().body.energy, 0.25);
     }
@@ -2185,20 +1859,10 @@ mod tests {
         )
         .unwrap();
         let phenotype = genome.express().unwrap();
-        let mut record = WorldOrganismRecord::newborn(
-            OrganismId(1),
-            WorldEntityId(101),
-            genome,
-            phenotype,
-            Tick(10_000),
-        )
-        .unwrap();
-
+        let mut record =
+            WorldOrganismRecord::newborn(OrganismId(1), WorldEntityId(101), genome, phenotype, Tick(10_000)).unwrap();
         assert_eq!(record.biochemistry().development.age_ticks, Tick(0));
-        record
-            .advance_biology(Tick(10_001), BodyEventDelta::zero())
-            .unwrap();
-
+        record.advance_biology(Tick(10_001), BodyEventDelta::zero()).unwrap();
         assert_eq!(record.biochemistry().development.age_ticks, Tick(1));
     }
 }

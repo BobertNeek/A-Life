@@ -1,14 +1,6 @@
 //! One retained world, one WAL-consumed session nonce, many PPO updates.
-//! The external owner alone publishes recovered Current; no gameplay/UI path.
 use super::*;
-use alife_training::{
-    CurrentTrainingCheckpointV1, SameIndividualCurrentV1, SameIndividualProgressV1,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{ErrorKind, Read},
-    path::PathBuf,
-};
+use alife_training::{CurrentTrainingCheckpointV1, SameIndividualCurrentV1, SameIndividualProgressV1};
 
 const KIND: &str = "native-resident-continuous-run-v1";
 const INIT: &[u8; 16] = b"ALIFE-CON-INI-1\n";
@@ -17,48 +9,23 @@ const FRONTIER: &[u8; 16] = b"ALIFE-CON-MAN-1\n";
 const INTENT: &[u8; 16] = b"ALIFE-CON-REC-1\n";
 const RETIRE: &[u8; 16] = b"ALIFE-CON-RET-1\n";
 const OUTCOME: &[u8; 16] = b"ALIFE-CON-OUT-1\n";
-const VALIDATION: &str = "alife-current-private-validation-v1";
 #[path = "continuous_store/protocol.rs"]
 mod protocol;
-
-/// Hash identity-only reads without allocating another encoded checkpoint.
-/// Callers retain their regular-file and size admission checks.
-fn hash_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        digest.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentContinuousRequest {
     pub schema: u16,
-    /// One allocation; only its first nonce is consumed by this session.
     pub seed_range: [u64; 2],
     pub total_trained_decisions: usize,
     pub decisions_per_update: usize,
     pub snapshot_every_updates: usize,
-    /// Opt-in training-only ordinary food placement and spatial language cues.
     #[serde(default, skip_serializing_if = "is_false")]
     pub care_assistance: bool,
-    /// Public near-food placement only. Never emits spatial language cues or follows the learner.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cue_free_food_placement: bool,
-    /// Keep validated inherited external-prior history suspended while future delivery is off.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_disabled_prior_history: bool,
-    /// Opt-in sparse supervised Eat loss on grounded, reachable safe food.
-    /// Zero keeps the production PPO objective and request identity unchanged.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub safe_food_imitation_coefficient: f32,
     pub sampling_temperature: f32,
@@ -66,35 +33,32 @@ pub struct ResidentContinuousRequest {
     pub finalization_deadline_unix_seconds: u64,
     pub max_temporary_bytes: u64,
 }
-
-fn is_zero(value: &f32) -> bool {
-    *value == 0.0
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
-
-fn is_false(value: &bool) -> bool {
-    !*value
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub fn validate_resident_continuous_request(r: &ResidentContinuousRequest, now: u64) -> Result<()> {
-    if r.schema != 1
-        || (r.care_assistance && r.cue_free_food_placement)
-        || r.seed_range[0] == 0
-        || r.seed_range[0] > r.seed_range[1]
-        || !(1..=10_000_000).contains(&r.total_trained_decisions)
-        || !(1..=36_000).contains(&r.decisions_per_update)
-        || r.decisions_per_update > r.total_trained_decisions
-        || r.snapshot_every_updates == 0
-        || !r.safe_food_imitation_coefficient.is_finite()
-        || !(0.0..=1.0).contains(&r.safe_food_imitation_coefficient)
-        || !r.sampling_temperature.is_finite()
-        || !(0.0001..=128.).contains(&r.sampling_temperature)
-        || r.collection_cutoff_unix_seconds <= now
-        || r.finalization_deadline_unix_seconds <= r.collection_cutoff_unix_seconds
-        || r.max_temporary_bytes <= RECOVERY_HEADROOM + STARTUP_METADATA_HEADROOM
-    {
-        return Err("invalid same-individual request/cadence/session/cutoff/budget".into());
-    }
-    Ok(())
+    ensure(
+        r.schema == 1
+            && !(r.care_assistance && r.cue_free_food_placement)
+            && r.seed_range[0] != 0
+            && r.seed_range[0] <= r.seed_range[1]
+            && (1..=10_000_000).contains(&r.total_trained_decisions)
+            && (1..=36_000).contains(&r.decisions_per_update)
+            && r.decisions_per_update <= r.total_trained_decisions
+            && r.snapshot_every_updates != 0
+            && r.safe_food_imitation_coefficient.is_finite()
+            && (0.0..=1.0).contains(&r.safe_food_imitation_coefficient)
+            && r.sampling_temperature.is_finite()
+            && (0.0001..=128.).contains(&r.sampling_temperature)
+            && r.collection_cutoff_unix_seconds > now
+            && r.finalization_deadline_unix_seconds > r.collection_cutoff_unix_seconds
+            && r.max_temporary_bytes > RECOVERY_HEADROOM + STARTUP_METADATA_HEADROOM,
+        "invalid same-individual request/cadence/session/cutoff/budget",
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,128 +110,98 @@ struct RecoveryIntent {
 struct Outcome {
     baseline_sha256: String,
     request_sha256: String,
-    value: serde_json::Value,
+    value: Value,
 }
-fn persist_outcome(run: &Path, o: &Owner, name: &str, value: &serde_json::Value) -> Result<()> {
-    let outcome = Outcome {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousRetirement {
+    schema: u16,
+    kind: String,
+    store: PathBuf,
+    current_sha256: String,
+    max_temporary_bytes: u64,
+    files: BTreeMap<PathBuf, String>,
+    directories: BTreeSet<PathBuf>,
+}
+
+fn persist_outcome(run: &Path, o: &Owner, name: &str, val: &Value) -> Result<()> {
+    let out = Outcome {
         baseline_sha256: o.baseline_sha256.clone(),
         request_sha256: o.request_sha256.clone(),
-        value: value.clone(),
+        value: val.clone(),
     };
     let path = run.join(name);
     if path.exists() {
         let old: Outcome = read_metadata(&path, OUTCOME)?;
-        if serde_json::to_vec(&old)? != serde_json::to_vec(&outcome)? {
-            return Err("continuous outcome changed after commitment".into());
-        }
-        return Ok(());
+        return ensure(
+            serde_json::to_vec(&old)? == serde_json::to_vec(&out)?,
+            "continuous outcome changed after commitment",
+        );
     }
-    let pending = path.with_extension("next");
-    if entry_present(&pending)? {
-        regular(&pending, (MAX_METADATA + 56) as u64)?;
-        if !envelope(OUTCOME, &outcome)?.starts_with(&fs::read(pending)?) {
-            return Err("conflicting uncommitted continuous outcome; preserving evidence".into());
-        }
-    }
-    write_metadata(&path, OUTCOME, &outcome)
+    check_staged_prefix(
+        &path.with_extension("next"),
+        &envelope(OUTCOME, &out)?,
+        "conflicting uncommitted continuous outcome; preserving evidence",
+    )?;
+    write_metadata(&path, OUTCOME, &out)
 }
-fn read_outcome(run: &Path, o: &Owner, name: &str) -> Result<Option<serde_json::Value>> {
+fn read_outcome(run: &Path, o: &Owner, name: &str) -> Result<Option<Value>> {
     let path = run.join(name);
     if !entry_present(&path)? {
-        if name == "continuous-terminal.bin" && entry_present(&path.with_extension("next"))? {
-            return Err("uncommitted terminal outcome is not equivalent to a living recoverable session; preserving run".into());
-        }
+        ensure(
+            !(name == "continuous-terminal.bin" && entry_present(&path.with_extension("next"))?),
+            "uncommitted terminal outcome is not equivalent to a living recoverable session; preserving run",
+        )?;
         return Ok(None);
     }
     let out: Outcome = read_metadata(&path, OUTCOME)?;
-    if out.baseline_sha256 != o.baseline_sha256 || out.request_sha256 != o.request_sha256 {
-        return Err("continuous outcome/source binding differs".into());
-    }
-    let pending = path.with_extension("next");
-    if entry_present(&pending)? {
-        regular(&pending, (MAX_METADATA + 56) as u64)?;
-        if !envelope(OUTCOME, &out)?.starts_with(&fs::read(pending)?) {
-            return Err("conflicting staged continuous outcome; preserving run".into());
-        }
-    }
+    ensure(
+        out.baseline_sha256 == o.baseline_sha256 && out.request_sha256 == o.request_sha256,
+        "continuous outcome/source binding differs",
+    )?;
+    check_staged_prefix(
+        &path.with_extension("next"),
+        &envelope(OUTCOME, &out)?,
+        "conflicting staged continuous outcome; preserving run",
+    )?;
     Ok(Some(out.value))
 }
-
-fn bind_terminal_disposition(
-    checkpoint: CurrentTrainingCheckpointV1,
-    o: &Owner,
-    consumed: bool,
-    terminal_event: Option<&serde_json::Value>,
-    producer_result: Option<&serde_json::Value>,
-) -> Result<CurrentTrainingCheckpointV1> {
-    if let Some(event) = terminal_event {
-        if !consumed {
-            return Err("terminal observation without a dispatched continuous session".into());
-        }
-        return checkpoint.with_terminal_disposition(
-            &o.baseline_sha256,
-            &o.request_sha256,
-            o.request.seed_range[0],
-            event.clone(),
-        );
-    }
-    if producer_result.is_some_and(|result| result["terminal"] == true) {
-        return Err(
-            "terminal producer result lacks its durable observation; preserving run".into(),
-        );
-    }
-    Ok(checkpoint)
-}
-
-fn session_seeds(
-    base: &CheckpointSeedsV1,
-    r: &ResidentContinuousRequest,
-    consumed: bool,
-) -> Result<CheckpointSeedsV1> {
-    let mut seeds = base.clone();
-    seeds.reserve(r.seed_range[0], r.seed_range[1])?;
+fn session_seeds(base: &CheckpointSeedsV1, r: &ResidentContinuousRequest, consumed: bool) -> Result<CheckpointSeedsV1> {
+    let mut s = base.clone();
+    s.reserve(r.seed_range[0], r.seed_range[1])?;
     if consumed {
-        seeds.consume(r.seed_range[0])?;
+        s.consume(r.seed_range[0])?;
     }
-    Ok(seeds)
+    Ok(s)
 }
 fn run_owner_kind(store: &Path) -> Result<Option<bool>> {
     let path = store.join(".run/run.json");
     if !entry_present(&path)? {
-        if entry_present(&store.join(".run"))? {
-            return Err("resident run has no intact owner; preserving evidence".into());
-        }
+        ensure(!entry_present(&store.join(".run"))?, "resident run has no intact owner; preserving evidence")?;
         return Ok(None);
     }
     directory(&store.join(".run"))?;
     regular(&path, MAX_METADATA as u64)?;
-    let owner: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    match owner["kind"].as_str() {
+    match read_json::<Value>(&path)?["kind"].as_str() {
         Some(KIND) => Ok(Some(true)),
         Some("native-resident-serial-run-v1") => Ok(Some(false)),
         _ => Err("unknown resident owner kind; preserving evidence".into()),
     }
 }
 pub(super) fn owns(store: &Path) -> Result<bool> {
-    for (names, magic, legacy_magic, initialization) in [
-        (
-            [INITIALIZATION, INITIALIZATION_NEXT],
-            INIT,
-            b"ALIFE-RES-INI-1\n",
-            true,
-        ),
+    for (names, magic, legacy, is_init) in [
+        ([INITIALIZATION, INITIALIZATION_NEXT], INIT, b"ALIFE-RES-INI-1\n", true),
         ([RETIREMENT, RETIREMENT_NEXT], RETIRE, RET_MAGIC, false),
     ] {
-        let mut present = false;
-        let mut identified = None;
+        let (mut present, mut id) = (false, None);
         for name in names {
-            let path = store.join(name);
-            if !entry_present(&path)? {
+            let p = store.join(name);
+            if !entry_present(&p)? {
                 continue;
             }
             present = true;
-            regular(&path, (MAX_METADATA + 56) as u64)?;
-            let kind = match protocol::header_owner(&fs::read(path)?, magic, legacy_magic) {
+            regular(&p, MAX_META_ENV)?;
+            let kind = match protocol::header_owner(&fs::read(p)?, magic, legacy) {
                 protocol::HeaderOwner::Continuous => Some(true),
                 protocol::HeaderOwner::Legacy => Some(false),
                 protocol::HeaderOwner::Shared => None,
@@ -275,54 +209,38 @@ pub(super) fn owns(store: &Path) -> Result<bool> {
                     return Err("unknown resident metadata header; preserving evidence".into())
                 }
             };
-            if let Some(kind) = kind {
-                if identified.is_some_and(|old| old != kind) {
-                    return Err("conflicting resident metadata kinds; preserving evidence".into());
-                }
-                identified = Some(kind);
+            if let Some(k) = kind {
+                ensure(id.is_none_or(|old| old == k), "conflicting resident metadata kinds; preserving evidence")?;
+                id = Some(k);
             }
         }
         if present {
-            // An unambiguous authority header also works after run.json was
-            // retired. A shared torn prefix owns no store kind by itself.
-            if let Some(kind) = identified {
-                return Ok(kind);
+            if let Some(k) = id.or(run_owner_kind(store)?) {
+                return Ok(k);
             }
-            if let Some(kind) = run_owner_kind(store)? {
-                return Ok(kind);
-            }
-            if initialization {
-                // No run exists: either initializer may abort the unbound
-                // prefix, consuming nothing and leaving Current unchanged.
-                return Ok(true);
-            }
-            return Err(
-                "shared retirement prefix has no intact run owner; preserving evidence".into(),
-            );
+            ensure(is_init, "shared retirement prefix has no intact run owner; preserving evidence")?;
+            return Ok(true);
         }
     }
     Ok(run_owner_kind(store)?.unwrap_or(false))
 }
+fn validate_owner(o: &Owner, store: &Path) -> Result<()> {
+    ensure(
+        o.schema == 1
+            && o.kind == KIND
+            && o.store == store
+            && o.pid != 0
+            && o.request_sha256 == hash(&serde_json::to_vec(&o.request)?),
+        "same-individual run source/request/store mismatch",
+    )?;
+    validate_resident_continuous_request(&o.request, o.request.collection_cutoff_unix_seconds.saturating_sub(1))
+}
 fn owner(store: &Path) -> Result<Owner> {
-    let path = store.join(".run/run.json");
-    regular(&path, MAX_METADATA as u64)?;
-    let o: Owner = serde_json::from_slice(&fs::read(path)?)?;
+    let p = store.join(".run/run.json");
+    regular(&p, MAX_METADATA as u64)?;
+    let o: Owner = read_json(&p)?;
     validate_owner(&o, store)?;
     Ok(o)
-}
-fn validate_owner(o: &Owner, store: &Path) -> Result<()> {
-    if o.schema != 1
-        || o.kind != KIND
-        || o.store != store
-        || o.pid == 0
-        || o.request_sha256 != hash(&serde_json::to_vec(&o.request)?)
-    {
-        return Err("same-individual run source/request/store mismatch".into());
-    }
-    validate_resident_continuous_request(
-        &o.request,
-        o.request.collection_cutoff_unix_seconds.saturating_sub(1),
-    )
 }
 fn initial_wal(o: &Owner, base: &CurrentTrainingCheckpointV1) -> Result<SessionWal> {
     Ok(SessionWal {
@@ -342,286 +260,162 @@ fn initial_frontier(o: &Owner) -> ContinuousFrontier {
         previous_snapshot: None,
     }
 }
-
-fn initialization_report(store: &Path, digest: &str, bound: bool) -> serde_json::Value {
-    serde_json::json!({"kind":"same-individual-initialization-aborted-v1",
-        "initialization_aborted":true,"cleanup_completed":true,
-        "already_published_current":true,"candidate":store.join("current.alife-checkpoint"),
-        "candidate_sha256":digest,"canonical_current_modified":false,
-        "initialization_binding_verified":bound,"dispatched_sessions":0,
-        "seeds_consumed":0,"new_request_allocation_committed":false,
-        "temporary_budget":null,"neural_execution":false})
+fn initialization_report(store: &Path, digest: &str, bound: bool) -> Value {
+    json!({"kind":"same-individual-initialization-aborted-v1","initialization_aborted":true,"cleanup_completed":true,
+        "already_published_current":true,"candidate":store.join("current.alife-checkpoint"),"candidate_sha256":digest,
+        "canonical_current_modified":false,"initialization_binding_verified":bound,"dispatched_sessions":0,
+        "seeds_consumed":0,"new_request_allocation_committed":false,"temporary_budget":null,"neural_execution":false})
 }
-
-fn sampling_temperature(
-    base: &CurrentTrainingCheckpointV1,
-    request: &ResidentContinuousRequest,
-) -> Result<f32> {
+fn sampling_temperature(base: &CurrentTrainingCheckpointV1, r: &ResidentContinuousRequest) -> Result<f32> {
     Ok(protocol::effective_sampling_temperature(
-        request.sampling_temperature,
-        base.saved_training_sampling()?
-            .map(|saved| saved.temperature),
+        r.sampling_temperature,
+        base.saved_training_sampling()?.map(|s| s.temperature),
     )?)
 }
 
-/// Caller owns the existing resident store lease. No nested lock is acquired.
-fn abort_initialization(store: &Path) -> Result<serde_json::Value> {
-    let marker = store.join(INITIALIZATION);
-    let pending = store.join(INITIALIZATION_NEXT);
-    let path = if marker.exists() { &marker } else { &pending };
-    regular(path, (MAX_METADATA + 56) as u64)?;
-    let bytes = fs::read(path)?;
+fn abort_initialization(store: &Path) -> Result<Value> {
+    let (marker, pending, run) = (store.join(INITIALIZATION), store.join(INITIALIZATION_NEXT), store.join(".run"));
+    let src = if marker.exists() { &marker } else { &pending };
+    regular(src, MAX_META_ENV)?;
+    let bytes = fs::read(src)?;
     if !marker.exists() && protocol::incomplete_stage(&bytes, INIT, MAX_METADATA as u64) {
-        if store.join(".run").exists() {
-            return Err("uncommitted continuous initialization cannot own a run".into());
-        }
-        if !(bytes.is_empty() || bytes.starts_with(INIT) || INIT.starts_with(&bytes)) {
-            return Err("unknown continuous initialization prefix".into());
-        }
-        let current = store.join("current.alife-checkpoint");
-        regular(&current, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-        let digest = hash_file(&current)?;
-        alife_storage::remove_file(&pending)?;
+        ensure(!run.exists(), "uncommitted continuous initialization cannot own a run")?;
+        ensure(
+            bytes.is_empty() || bytes.starts_with(INIT) || INIT.starts_with(&bytes),
+            "unknown continuous initialization prefix",
+        )?;
+        let (current, digest) = read_current_hash(store)?;
+        st::remove_file(&pending)?;
         sync_directory(store)?;
-        if hash_file(&current)? != digest {
-            return Err("Current changed during unbound continuous startup cleanup".into());
-        }
+        ensure(hash_file(&current)? == digest, "Current changed during unbound continuous startup cleanup")?;
         return Ok(initialization_report(store, &digest, false));
     }
-    let o: Owner = read_metadata(path, INIT)?;
+    let o: Owner = read_metadata(src, INIT)?;
     validate_owner(&o, store)?;
-    let current = store.join("current.alife-checkpoint");
-    regular(&current, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    let base_bytes = fs::read(&current)?;
-    if hash(&base_bytes) != o.baseline_sha256 {
-        return Err("Current changed during continuous initialization".into());
-    }
+    let (current, base_bytes, base_hash) = read_current_bytes(store)?;
+    ensure(base_hash == o.baseline_sha256, "Current changed during continuous initialization")?;
     let base = CurrentTrainingCheckpointV1::decode(&base_bytes).ok();
-    if marker.exists() && pending.exists() {
-        regular(&pending, (MAX_METADATA + 56) as u64)?;
-        if !envelope(INIT, &o)?.starts_with(&fs::read(&pending)?) {
-            return Err("conflicting initialization stage".into());
-        }
+    let init_env = envelope(INIT, &o)?;
+    if marker.exists() {
+        check_staged_prefix(&pending, &init_env, "conflicting initialization stage")?;
     }
-    let run = store.join(".run");
     if run.exists() {
+        let f_env = envelope(FRONTIER, &initial_frontier(&o))?;
         let mut expected = BTreeMap::from([
             (PathBuf::from("run.json"), serde_json::to_vec(&o)?),
             (PathBuf::from("baseline.alife-checkpoint"), base_bytes),
-            (
-                PathBuf::from("continuous-frontier.bin"),
-                envelope(FRONTIER, &initial_frontier(&o))?,
-            ),
-            (
-                PathBuf::from("continuous-frontier.next"),
-                envelope(FRONTIER, &initial_frontier(&o))?,
-            ),
-            (
-                PathBuf::from(VALIDATION).join("lease"),
-                b"alife-current-private-validation-v1\n".to_vec(),
-            ),
+            (PathBuf::from("continuous-frontier.bin"), f_env.clone()),
+            (PathBuf::from("continuous-frontier.next"), f_env),
+            (PathBuf::from(VALIDATION_DIR).join("lease"), VALIDATION_LEASE.to_vec()),
         ]);
-        if let Some(base) = &base {
-            if let Ok(wal) = initial_wal(&o, base) {
-                for name in ["seed-wal.bin", "seed-wal.next"] {
-                    expected.insert(PathBuf::from(name), envelope(WAL, &wal)?);
-                }
-            }
-        }
-        if let Some(life) = base.as_ref().and_then(|b| b.life.as_ref()) {
-            let work = PathBuf::from(VALIDATION).join("work");
-            expected.insert(work.join("world.json"), life.world_json.as_bytes().to_vec());
-            expected.insert(
-                work.join(".world.json.sleep-journal-v2.json"),
-                life.sleep_journal_json.as_bytes().to_vec(),
-            );
-            for name in life.assets_base64.keys() {
-                let p = Path::new(name);
-                if !p
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-                    || name.contains(['\\', ':'])
-                {
-                    return Err("private initialization asset path is not canonical".into());
-                }
-                expected.insert(work.join("world-assets").join(p), life.asset_bytes(name)?);
+        if let Some(wal) = base.as_ref().and_then(|b| initial_wal(&o, b).ok()) {
+            let w_env = envelope(WAL, &wal)?;
+            for n in ["seed-wal.bin", "seed-wal.next"] {
+                expected.insert(PathBuf::from(n), w_env.clone());
             }
         }
         let mut dirs = BTreeSet::from([
-            PathBuf::from(VALIDATION),
-            PathBuf::from(VALIDATION).join("work/world-assets"),
+            PathBuf::from(VALIDATION_DIR),
+            PathBuf::from(VALIDATION_DIR).join("work"),
+            PathBuf::from(VALIDATION_DIR).join("work/world-assets"),
         ]);
-        for p in expected.keys() {
-            dirs.extend(
-                p.ancestors()
-                    .skip(1)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf),
-            );
+        if let Some(life) = base.as_ref().and_then(|b| b.life.as_ref()) {
+            add_life_expected(life, &PathBuf::from(VALIDATION_DIR).join("work"), &mut expected, &mut dirs, true)?;
         }
-        validate_startup(&run, &run, &expected, &dirs)?;
-        alife_storage::remove_dir_all(&run)?;
+        validate_expected_tree(&run, &run, &expected, &dirs)?;
+        st::remove_dir_all(&run)?;
         sync_directory(store)?;
     }
-    if hash_file(&current)? != o.baseline_sha256 {
-        return Err("Current changed during continuous startup cleanup".into());
-    }
+    ensure(hash_file(&current)? == o.baseline_sha256, "Current changed during continuous startup cleanup")?;
     if pending.exists() {
-        regular(&pending, (MAX_METADATA + 56) as u64)?;
-        if !envelope(INIT, &o)?.starts_with(&fs::read(&pending)?) {
-            return Err("conflicting initialization stage".into());
-        }
-        alife_storage::remove_file(pending)?;
+        check_staged_prefix(&pending, &init_env, "conflicting initialization stage")?;
+        st::remove_file(pending)?;
     }
     if marker.exists() {
-        alife_storage::remove_file(marker)?;
+        st::remove_file(marker)?;
     }
     sync_directory(store)?;
     Ok(initialization_report(store, &o.baseline_sha256, true))
 }
-fn validate_startup(
-    root: &Path,
-    path: &Path,
-    expected: &BTreeMap<PathBuf, Vec<u8>>,
-    dirs: &BTreeSet<PathBuf>,
-) -> Result<()> {
-    directory(path)?;
-    for entry in fs::read_dir(path)? {
-        let p = entry?.path();
-        let relative = p.strip_prefix(root)?;
-        if fs::symlink_metadata(&p)?.is_dir() {
-            if !dirs.contains(relative) {
-                return Err("unknown continuous startup directory; preserving run".into());
-            }
-            validate_startup(root, &p, expected, dirs)?;
-        } else {
-            regular(&p, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-            let bytes = expected
-                .get(relative)
-                .ok_or("unknown continuous startup file; preserving run")?;
-            if !bytes.starts_with(&fs::read(p)?) {
-                return Err("continuous startup file differs from committed source".into());
-            }
-        }
-    }
-    Ok(())
-}
 
-pub fn run_resident_continuous_care(
-    store: &Path,
-    request: ResidentContinuousRequest,
-) -> Result<serde_json::Value> {
-    validate_resident_continuous_request(&request, now_seconds()?)?;
+pub fn run_resident_continuous_care(store: &Path, req: ResidentContinuousRequest) -> Result<Value> {
+    validate_resident_continuous_request(&req, now_seconds()?)?;
     let _lease = store_lease(store)?;
     let store = store.canonicalize()?;
-    if initialization_pending(&store)?
-        || retirement_pending(&store)?
-        || entry_present(&store.join(".run"))?
-    {
-        return Err("recover/finish existing work before a same-individual producer".into());
-    }
-    let current = store.join("current.alife-checkpoint");
-    regular(&current, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    let base_bytes = fs::read(&current)?;
-    // A copied/cross-lane terminal Current cannot allocate or consume a new
-    // session. Full native private admission still follows under the budget.
-    CurrentTrainingCheckpointV1::decode(&base_bytes)?
-        .require_training_session_nonce(request.seed_range[0])?;
+    ensure(
+        !initialization_pending(&store)? && !retirement_pending(&store)? && !entry_present(&store.join(".run"))?,
+        "recover/finish existing work before a same-individual producer",
+    )?;
+    let (current, base_bytes, base_hash) = read_current_bytes(&store)?;
+    CurrentTrainingCheckpointV1::decode(&base_bytes)?.require_training_session_nonce(req.seed_range[0])?;
     let o = Owner {
         schema: 1,
         kind: KIND.into(),
         store: store.clone(),
         pid: std::process::id(),
-        baseline_sha256: hash(&base_bytes),
-        request_sha256: hash(&serde_json::to_vec(&request)?),
-        request: request.clone(),
+        baseline_sha256: base_hash,
+        request_sha256: hash(&serde_json::to_vec(&req)?),
+        request: req.clone(),
     };
     let init_bytes = envelope(INIT, &o)?;
-    if (init_bytes.len() as u64).saturating_mul(2) > request.max_temporary_bytes {
-        return Err("initialization staging exceeds budget".into());
-    }
-    write_new(&store.join(INITIALIZATION_NEXT), &init_bytes)?;
-    replace(
-        &store.join(INITIALIZATION_NEXT),
-        &store.join(INITIALIZATION),
+    ensure(
+        (init_bytes.len() as u64).saturating_mul(2) <= req.max_temporary_bytes,
+        "initialization staging exceeds budget",
     )?;
+    write_new(&store.join(INITIALIZATION_NEXT), &init_bytes)?;
+    replace(&store.join(INITIALIZATION_NEXT), &store.join(INITIALIZATION))?;
     let run = store.join(".run");
     fs::create_dir(&run)?;
     sync_directory(&store)?;
-    let budget = alife_storage::OutputBudget::register(&run, request.max_temporary_bytes)?;
-    // Drop after recovery/validation guards, but while aggregate accounting and
-    // the store lease are still alive. Optional output uses released headroom
-    // only after the original producer result has been prepared.
-    const _: () =
-        assert!(super::super::continuous_world::MAX_PROFILE_BYTES as u64 <= RECOVERY_HEADROOM);
-    let mut runtime_profile = super::super::continuous_world::RuntimeProfile::from_environment(
-        &run.join("live"),
-        request.seed_range[0],
-    );
-    let init_capacity = budget.reserve(init_bytes.len() as u64)?;
-    let _validation = current::validation_scope(&run)?;
+    let budget = st::OutputBudget::register(&run, req.max_temporary_bytes)?;
+    const _: () = assert!(super::super::continuous_world::MAX_PROFILE_BYTES as u64 <= RECOVERY_HEADROOM);
+    let mut profile =
+        super::super::continuous_world::RuntimeProfile::from_environment(&run.join("live"), req.seed_range[0]);
+    let init_cap = budget.reserve(init_bytes.len() as u64)?;
+    let _val = current::validation_scope(&run)?;
     write_new(&run.join("run.json"), &serde_json::to_vec(&o)?)?;
     write_new(&run.join("baseline.alife-checkpoint"), &base_bytes)?;
     let baseline = read_current_training_checkpoint(&current)?;
-    // Restoring a private sampler preserves its temperature, seed and counter.
-    // Validate the effective temperature before consuming the session nonce.
-    let actual_temperature = sampling_temperature(&baseline, &request)?;
-    let _recovery_capacity = budget.reserve(RECOVERY_HEADROOM)?;
-    let mut wal = initial_wal(&o, &baseline)?;
-    let mut frontier = initial_frontier(&o);
+    let actual_temp = sampling_temperature(&baseline, &req)?;
+    let _rec_cap = budget.reserve(RECOVERY_HEADROOM)?;
+    let (mut wal, mut frontier) = (initial_wal(&o, &baseline)?, initial_frontier(&o));
     write_metadata(&run.join("seed-wal.bin"), WAL, &wal)?;
     write_metadata(&run.join("continuous-frontier.bin"), FRONTIER, &frontier)?;
-    if fs::read(store.join(INITIALIZATION))? != init_bytes
-        || hash_file(&current)? != o.baseline_sha256
-    {
-        return Err("continuous initialization or canonical Current changed".into());
-    }
-    alife_storage::remove_file(store.join(INITIALIZATION))?;
+    ensure(
+        fs::read(store.join(INITIALIZATION))? == init_bytes && hash_file(&current)? == o.baseline_sha256,
+        "continuous initialization or canonical Current changed",
+    )?;
+    st::remove_file(store.join(INITIALIZATION))?;
     sync_directory(&store)?;
-    drop(init_capacity);
-    if now_seconds()? >= request.collection_cutoff_unix_seconds || run.join("STOP").exists() {
-        return Err("continuous collection stopped before session dispatch".into());
-    }
-    // Exactly one durable consume, before dispatch. Updates never mutate this WAL.
+    drop(init_cap);
+    ensure(
+        now_seconds()? < req.collection_cutoff_unix_seconds && !run.join("STOP").exists(),
+        "continuous collection stopped before session dispatch",
+    )?;
     wal.consumed = true;
-    wal.seeds = session_seeds(&baseline.seeds, &request, true)?;
+    wal.seeds = session_seeds(&baseline.seeds, &req, true)?;
     write_metadata(&run.join("seed-wal.bin"), WAL, &wal)?;
     let result = super::super::continuous_world::run_same_individual_world(
         &baseline,
-        request.seed_range[0],
-        &request,
+        req.seed_range[0],
+        &req,
         &run.join("live"),
-        |handoff, life, progress| {
-            commit_snapshot(
-                &run,
-                &o,
-                &baseline,
-                &wal,
-                &mut frontier,
-                handoff,
-                life,
-                progress,
-            )
-        },
-        |value| {
-            if value["kind"] == "continuous-terminal-v1" {
-                persist_outcome(&run, &o, "continuous-terminal.bin", &value)?;
+        |handoff, life, progress| commit_snapshot(&run, &o, &baseline, &wal, &mut frontier, handoff, life, progress),
+        |v| {
+            if v["kind"] == "continuous-terminal-v1" {
+                persist_outcome(&run, &o, "continuous-terminal.bin", &v)?;
             }
-            emit(value);
+            emit(v);
             Ok(())
         },
-        &mut runtime_profile,
+        &mut profile,
     )?;
-    if hash_file(&current)? != o.baseline_sha256 {
-        return Err("immutable Current changed during continuous producer".into());
-    }
+    ensure(hash_file(&current)? == o.baseline_sha256, "immutable Current changed during continuous producer")?;
     persist_outcome(&run, &o, "continuous-result.bin", &result)?;
     Ok(
-        serde_json::json!({"kind":"resident-continuous-finished-v1","session_nonce":request.seed_range[0],
-        "retained_world_seed":baseline.seed,"dispatched_sessions":1,"seeds_consumed":1,
-        "sampling_temperature":actual_temperature,"requested_sampling_temperature":request.sampling_temperature,
-        "last_validated_snapshot":frontier.snapshot,"producer":result,
-        "terminal_event":read_outcome(&run,&o,"continuous-terminal.bin")?,
+        json!({"kind":"resident-continuous-finished-v1","session_nonce":req.seed_range[0],"retained_world_seed":baseline.seed,
+        "dispatched_sessions":1,"seeds_consumed":1,"sampling_temperature":actual_temp,"requested_sampling_temperature":req.sampling_temperature,
+        "last_validated_snapshot":frontier.snapshot,"producer":result,"terminal_event":read_outcome(&run,&o,"continuous-terminal.bin")?,
         "canonical_current_published":false,"temporary_budget":temporary_budget_report(&budget)?}),
     )
 }
@@ -635,73 +429,46 @@ fn commit_snapshot(
     frontier: &mut ContinuousFrontier,
     handoff: alife_training::FoundationTrainingHandoffV1,
     life: &Path,
-    progress: SameIndividualProgressV1,
+    prog: SameIndividualProgressV1,
 ) -> Result<()> {
-    let actual_temperature = sampling_temperature(base, &o.request)?;
-    let admission_time = now_seconds()?;
-    protocol::snapshot_boundary(
-        wal.consumed,
-        &o.request,
-        &progress,
-        actual_temperature,
-        admission_time,
-    )
-    .map_err(|reason| {
-        format!("continuous snapshot exceeds request/session/finalization boundary: {reason}")
-    })?;
+    let temp = sampling_temperature(base, &o.request)?;
+    protocol::snapshot_boundary(wal.consumed, &o.request, &prog, temp, now_seconds()?)
+        .map_err(|r| format!("continuous snapshot exceeds request/session/finalization boundary: {r}"))?;
     if let Some(old) = &frontier.snapshot {
         let p = &old.state.progress;
-        if progress.trained_rows < p.trained_rows
-            || progress.completed_updates < p.completed_updates
-            || progress.world_tick < p.world_tick
-        {
-            return Err("continuous snapshot progress rolled backwards".into());
-        }
+        ensure(
+            prog.trained_rows >= p.trained_rows
+                && prog.completed_updates >= p.completed_updates
+                && prog.world_tick >= p.world_tick,
+            "continuous snapshot progress rolled backwards",
+        )?;
     }
-    let checkpoint = seal_same_individual_training_checkpoint(
+    let cp = seal_same_individual_training_checkpoint(
         base,
         &fs::read(run.join("baseline.alife-checkpoint"))?,
         handoff,
         life,
-        progress,
+        prog,
         wal.seeds.clone(),
     )?;
-    let bytes = checkpoint.encode()?;
-    let state = checkpoint
-        .same_individual
-        .clone()
-        .ok_or("continuous snapshot tag missing")?;
+    let bytes = cp.encode()?;
+    let state = cp.same_individual.clone().ok_or("continuous snapshot tag missing")?;
     let file = format!(
         "checkpoint-{}-{}-{}.alife-checkpoint",
-        checkpoint.handoff.policy_version,
-        state.progress.completed_updates,
-        state.progress.world_tick
+        cp.handoff.policy_version, state.progress.completed_updates, state.progress.world_tick
     );
     let path = run.join(&file);
     if path.exists() {
-        regular(&path, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-        if fs::read(&path)? != bytes {
-            return Err("continuous snapshot output collision".into());
-        }
+        regular(&path, MAX_CP)?;
+        ensure(fs::read(&path)? == bytes, "continuous snapshot output collision")?;
     } else {
         let pending = path.with_extension("pending");
         write_new(&pending, &bytes)?;
-        if read_current_training_checkpoint(&pending)? != checkpoint {
-            return Err("continuous snapshot changed on full admission".into());
-        }
+        ensure(read_current_training_checkpoint(&pending)? == cp, "continuous snapshot changed on full admission")?;
         replace(&pending, &path)?;
     }
-    let next = ContinuousSnapshot {
-        file,
-        sha256: hash(&bytes),
-        policy: checkpoint.handoff.policy_version,
-        state,
-    };
-    if frontier
-        .snapshot
-        .as_ref()
-        .is_some_and(|old| old.file == next.file)
-    {
+    let next = ContinuousSnapshot { file, sha256: hash(&bytes), policy: cp.handoff.policy_version, state };
+    if frontier.snapshot.as_ref().is_some_and(|old| old.file == next.file) {
         return Ok(());
     }
     let obsolete = frontier.previous_snapshot.take();
@@ -709,53 +476,35 @@ fn commit_snapshot(
     frontier.snapshot = Some(next.clone());
     write_metadata(&run.join("continuous-frontier.bin"), FRONTIER, frontier)?;
     if let Some(old) = obsolete {
-        let p = run.join(old.file);
-        regular(&p, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-        if hash_file(&p)? != old.sha256 {
-            return Err("obsolete continuous snapshot changed; preserving it".into());
-        }
-        alife_storage::remove_file(p)?;
-        sync_directory(run)?;
+        retire_obsolete_snapshot(run, &old.file, &old.sha256, "obsolete continuous snapshot changed; preserving it")?;
     }
     emit(
-        serde_json::json!({"kind":"same-individual-snapshot-committed-v1","snapshot":next,
-        "canonical_current_published":false,"neural_execution":false}),
+        json!({"kind":"same-individual-snapshot-committed-v1","snapshot":next,"canonical_current_published":false,"neural_execution":false}),
     );
     Ok(())
 }
 
-fn admitted_run(
-    store: &Path,
-) -> Result<(
-    Owner,
-    CurrentTrainingCheckpointV1,
-    SessionWal,
-    ContinuousFrontier,
-)> {
-    let o = owner(store)?;
-    let run = store.join(".run");
+fn admitted_run(store: &Path) -> Result<(Owner, CurrentTrainingCheckpointV1, SessionWal, ContinuousFrontier)> {
+    let (o, run) = (owner(store)?, store.join(".run"));
     directory(&run)?;
-    let base_path = run.join("baseline.alife-checkpoint");
-    regular(&base_path, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    if hash_file(&base_path)? != o.baseline_sha256 {
-        return Err("continuous baseline copy changed".into());
-    }
-    let base = read_current_training_checkpoint(&base_path)?;
+    let bp = run.join("baseline.alife-checkpoint");
+    regular(&bp, MAX_CP)?;
+    ensure(hash_file(&bp)? == o.baseline_sha256, "continuous baseline copy changed")?;
+    let base = read_current_training_checkpoint(&bp)?;
     base.require_living_continuation()?;
     let wal: SessionWal = read_metadata(&run.join("seed-wal.bin"), WAL)?;
-    let frontier: ContinuousFrontier =
-        read_metadata(&run.join("continuous-frontier.bin"), FRONTIER)?;
-    if wal.schema != 1
-        || frontier.schema != 1
-        || wal.baseline_sha256 != o.baseline_sha256
-        || frontier.baseline_sha256 != o.baseline_sha256
-        || wal.request_sha256 != o.request_sha256
-        || frontier.request_sha256 != o.request_sha256
-        || wal.seeds != session_seeds(&base.seeds, &o.request, wal.consumed)?
-    {
-        return Err("continuous WAL/frontier/source binding mismatch".into());
-    }
-    Ok((o, base, wal, frontier))
+    let fr: ContinuousFrontier = read_metadata(&run.join("continuous-frontier.bin"), FRONTIER)?;
+    ensure(
+        wal.schema == 1
+            && fr.schema == 1
+            && wal.baseline_sha256 == o.baseline_sha256
+            && fr.baseline_sha256 == o.baseline_sha256
+            && wal.request_sha256 == o.request_sha256
+            && fr.request_sha256 == o.request_sha256
+            && wal.seeds == session_seeds(&base.seeds, &o.request, wal.consumed)?,
+        "continuous WAL/frontier/source binding mismatch",
+    )?;
+    Ok((o, base, wal, fr))
 }
 fn restored_snapshot(
     run: &Path,
@@ -765,40 +514,30 @@ fn restored_snapshot(
     s: &ContinuousSnapshot,
 ) -> Result<CurrentTrainingCheckpointV1> {
     let p = &s.state.progress;
-    if !wal.consumed
-        || p.session_nonce != o.request.seed_range[0]
-        || p.trained_rows > o.request.total_trained_decisions as u64
-        || p.sampling_temperature.to_bits() != sampling_temperature(base, &o.request)?.to_bits()
-        || s.state.baseline_current_sha256 != o.baseline_sha256
-        || s.state.baseline_policy_version != base.handoff.policy_version
-        || s.state.baseline_actor_optimizer_step != base.handoff.actor.optimizer_step
-        || s.state.baseline_value_optimizer_step != base.handoff.value.optimizer_step
-        || s.file
-            != format!(
-                "checkpoint-{}-{}-{}.alife-checkpoint",
-                s.policy, p.completed_updates, p.world_tick
-            )
-    {
-        return Err("continuous retained snapshot lineage/counter metadata mismatch".into());
-    }
+    ensure(
+        wal.consumed
+            && p.session_nonce == o.request.seed_range[0]
+            && p.trained_rows <= o.request.total_trained_decisions as u64
+            && p.sampling_temperature.to_bits() == sampling_temperature(base, &o.request)?.to_bits()
+            && s.state.baseline_current_sha256 == o.baseline_sha256
+            && s.state.baseline_policy_version == base.handoff.policy_version
+            && s.state.baseline_actor_optimizer_step == base.handoff.actor.optimizer_step
+            && s.state.baseline_value_optimizer_step == base.handoff.value.optimizer_step
+            && s.file == format!("checkpoint-{}-{}-{}.alife-checkpoint", s.policy, p.completed_updates, p.world_tick),
+        "continuous retained snapshot lineage/counter metadata mismatch",
+    )?;
     let path = run.join(&s.file);
-    regular(&path, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    if hash_file(&path)? != s.sha256 {
-        return Err("continuous committed snapshot changed".into());
-    }
+    regular(&path, MAX_CP)?;
+    ensure(hash_file(&path)? == s.sha256, "continuous committed snapshot changed")?;
     let saved = read_current_training_checkpoint(&path)?;
-    if saved.same_individual.as_ref() != Some(&s.state)
-        || saved.handoff.policy_version != s.policy
-        || saved.seed != base.seed
-        || saved.founder_seed_base != base.founder_seed_base
-        || saved.seeds != wal.seeds
-    {
-        return Err(
-            "continuous snapshot differs from exact saved progress/heads/private state".into(),
-        );
-    }
-    // Re-run the source-relative builder: baseline cumulative totals, individual,
-    // birth/world and optimizer history cannot be invented in a new tag.
+    ensure(
+        saved.same_individual.as_ref() == Some(&s.state)
+            && saved.handoff.policy_version == s.policy
+            && saved.seed == base.seed
+            && saved.founder_seed_base == base.founder_seed_base
+            && saved.seeds == wal.seeds,
+        "continuous snapshot differs from exact saved progress/heads/private state",
+    )?;
     let checked = base.same_individual_successor(
         &fs::read(run.join("baseline.alife-checkpoint"))?,
         saved.handoff.clone(),
@@ -806,91 +545,82 @@ fn restored_snapshot(
         p.clone(),
         wal.seeds.clone(),
     )?;
-    if checked.encode()? != saved.encode()? {
-        return Err("continuous snapshot changed its source-relative identity".into());
-    }
+    ensure(checked.encode()? == saved.encode()?, "continuous snapshot changed its source-relative identity")?;
     Ok(saved)
 }
+fn resolve_checkpoint(
+    run: &Path,
+    o: &Owner,
+    base: CurrentTrainingCheckpointV1,
+    wal: &SessionWal,
+    fr: &ContinuousFrontier,
+) -> Result<(CurrentTrainingCheckpointV1, Option<Value>, Option<Value>)> {
+    let mut cp = match &fr.snapshot {
+        Some(s) => restored_snapshot(run, o, &base, wal, s)?,
+        None => base,
+    };
+    cp.seeds = wal.seeds.clone();
+    let term = read_outcome(run, o, "continuous-terminal.bin")?;
+    let res = read_outcome(run, o, "continuous-result.bin")?;
+    let cp = if let Some(ev) = &term {
+        ensure(wal.consumed, "terminal observation without a dispatched continuous session")?;
+        cp.with_terminal_disposition(&o.baseline_sha256, &o.request_sha256, o.request.seed_range[0], ev.clone())?
+    } else {
+        ensure(
+            !res.as_ref().is_some_and(|r| r["terminal"] == true),
+            "terminal producer result lacks its durable observation; preserving run",
+        )?;
+        cp
+    };
+    Ok((cp, term, res))
+}
 
-pub(super) fn recover_locked(store: &Path) -> Result<serde_json::Value> {
+pub(super) fn recover_locked(store: &Path) -> Result<Value> {
     if initialization_pending(store)? {
         return abort_initialization(store);
     }
     if retirement_pending(store)? {
         return finish_locked(store);
     }
-    let o = owner(store)?;
-    let run = store.join(".run");
-    let budget = alife_storage::OutputBudget::register(&run, o.request.max_temporary_bytes)?;
-    let _validation = current::validation_scope(&run)?;
-    let (o, base, wal, frontier) = admitted_run(store)?;
-    let current = store.join("current.alife-checkpoint");
-    regular(&current, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    let current_hash = hash_file(&current)?;
-    let candidate_path = run.join("recovered-current.alife-checkpoint");
-    let mut checkpoint = match &frontier.snapshot {
-        Some(s) => restored_snapshot(&run, &o, &base, &wal, s)?,
-        None => base,
-    };
-    checkpoint.seeds = wal.seeds;
-    let terminal_event = read_outcome(&run, &o, "continuous-terminal.bin")?;
-    let producer_result = read_outcome(&run, &o, "continuous-result.bin")?;
-    let checkpoint = bind_terminal_disposition(
-        checkpoint,
-        &o,
-        wal.consumed,
-        terminal_event.as_ref(),
-        producer_result.as_ref(),
-    )?;
-    let bytes = checkpoint.encode()?;
+    let (o, run) = (owner(store)?, store.join(".run"));
+    let budget = st::OutputBudget::register(&run, o.request.max_temporary_bytes)?;
+    let _val = current::validation_scope(&run)?;
+    let (o, base, wal, fr) = admitted_run(store)?;
+    let (current, cur_hash) = read_current_hash(store)?;
+    let cand = run.join("recovered-current.alife-checkpoint");
+    let (cp, term, res) = resolve_checkpoint(&run, &o, base, &wal, &fr)?;
+    let bytes = cp.encode()?;
     let after = hash(&bytes);
-    if current_hash != o.baseline_sha256 {
+    if cur_hash != o.baseline_sha256 {
         let intent: RecoveryIntent = read_metadata(&run.join("recovery-intent.bin"), INTENT)?;
-        if intent.baseline_sha256 != o.baseline_sha256
-            || intent.request_sha256 != o.request_sha256
-            || intent.after_sha256 != current_hash
-            || after != current_hash
-            || fs::read(&current)? != bytes
-        {
-            return Err("Current changed outside exact continuous recovery publication".into());
-        }
+        ensure(
+            intent.baseline_sha256 == o.baseline_sha256
+                && intent.request_sha256 == o.request_sha256
+                && intent.after_sha256 == cur_hash
+                && after == cur_hash
+                && fs::read(&current)? == bytes,
+            "Current changed outside exact continuous recovery publication",
+        )?;
         read_current_training_checkpoint(&current)?;
     } else {
-        publish_recovery_candidate(&candidate_path, &bytes)?;
-        write_metadata(
-            &run.join("recovery-intent.bin"),
-            INTENT,
-            &RecoveryIntent {
-                baseline_sha256: o.baseline_sha256,
-                request_sha256: o.request_sha256,
-                after_sha256: after.clone(),
-            },
-        )?;
+        publish_recovery_candidate(&cand, &bytes)?;
+        let intent = RecoveryIntent {
+            baseline_sha256: o.baseline_sha256,
+            request_sha256: o.request_sha256,
+            after_sha256: after.clone(),
+        };
+        write_metadata(&run.join("recovery-intent.bin"), INTENT, &intent)?;
     }
-    Ok(serde_json::json!({"kind":"same-individual-recovery-v1",
-        "candidate":if current_hash == after {current}else{candidate_path},"candidate_sha256":after,
-        "already_published_current":current_hash == after,"session_nonce":o.request.seed_range[0],
-        "retained_world_seed":checkpoint.seed,"dispatched_sessions":u8::from(wal.consumed),
-        "seeds_consumed":u8::from(wal.consumed),"same_individual":checkpoint.same_individual,
-        "retained_session_trained_rows":frontier.snapshot.as_ref().map_or(0,|s|s.state.progress.trained_rows),
-        "retained_session_updates":frontier.snapshot.as_ref().map_or(0,|s|s.state.progress.completed_updates),
+    Ok(json!({"kind":"same-individual-recovery-v1","candidate":if cur_hash == after {current} else {cand},
+        "candidate_sha256":after,"already_published_current":cur_hash == after,"session_nonce":o.request.seed_range[0],
+        "retained_world_seed":cp.seed,"dispatched_sessions":u8::from(wal.consumed),"seeds_consumed":u8::from(wal.consumed),
+        "same_individual":cp.same_individual,"retained_session_trained_rows":fr.snapshot.as_ref().map_or(0,|s| s.state.progress.trained_rows),
+        "retained_session_updates":fr.snapshot.as_ref().map_or(0,|s| s.state.progress.completed_updates),
         "uncheckpointed_updates_restored":false,"neural_execution":false,"canonical_current_published":false,
-        "terminal_event":terminal_event,"producer_result":producer_result,
-        "terminal_disposition":checkpoint.terminal_disposition,
+        "terminal_event":term,"producer_result":res,"terminal_disposition":cp.terminal_disposition,
         "temporary_budget":temporary_budget_report(&budget)?}))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ContinuousRetirement {
-    schema: u16,
-    kind: String,
-    store: PathBuf,
-    current_sha256: String,
-    max_temporary_bytes: u64,
-    files: BTreeMap<PathBuf, String>,
-    directories: BTreeSet<PathBuf>,
-}
 fn inventory(
     root: &Path,
     path: &Path,
@@ -900,25 +630,14 @@ fn inventory(
     directory(path)?;
     for entry in fs::read_dir(path)? {
         let p = entry?.path();
-        let relative = p.strip_prefix(root)?.to_path_buf();
+        let rel = p.strip_prefix(root)?.to_path_buf();
         if fs::symlink_metadata(&p)?.is_dir() {
-            dirs.insert(relative);
+            dirs.insert(rel);
             inventory(root, &p, files, dirs)?;
         } else {
-            regular(&p, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-            files.insert(relative, hash_file(&p)?);
+            regular(&p, MAX_CP)?;
+            files.insert(rel, hash_file(&p)?);
         }
-    }
-    Ok(())
-}
-fn validate_retirement_tree(run: &Path, record: &ContinuousRetirement) -> Result<()> {
-    let mut files = BTreeMap::new();
-    let mut dirs = BTreeSet::new();
-    inventory(run, run, &mut files, &mut dirs)?;
-    if files.iter().any(|(p, h)| record.files.get(p) != Some(h))
-        || !dirs.is_subset(&record.directories)
-    {
-        return Err("continuous retirement tree changed; preserving remaining work".into());
     }
     Ok(())
 }
@@ -926,36 +645,24 @@ fn checkpoint_output_owned(run: &Path, name: &str, o: &Owner) -> Result<bool> {
     let Some(stem) = name
         .strip_suffix(".alife-checkpoint")
         .or_else(|| name.strip_suffix(".pending"))
+        .and_then(|s| s.strip_prefix("checkpoint-"))
     else {
         return Ok(false);
     };
-    let Some(stem) = stem.strip_prefix("checkpoint-") else {
+    let Ok(parts) = stem.split('-').map(str::parse::<u64>).collect::<std::result::Result<Vec<_>, _>>() else {
         return Ok(false);
     };
-    let parts = stem
-        .split('-')
-        .map(str::parse::<u64>)
-        .collect::<std::result::Result<Vec<_>, _>>();
-    let Ok(parts) = parts else { return Ok(false) };
     if parts.len() != 3 {
         return Ok(false);
     }
-    let path = run.join(name);
-    regular(&path, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    let bytes = fs::read(path)?;
-    if name.ends_with(".pending")
-        && protocol::incomplete_stage(
-            &bytes,
-            b"ALIFE-CURRENT-1\n",
-            alife_training::MAX_CURRENT_CHECKPOINT_BYTES - 56,
-        )
-    {
+    let p = run.join(name);
+    regular(&p, MAX_CP)?;
+    let b = fs::read(p)?;
+    if name.ends_with(".pending") && protocol::incomplete_stage(&b, b"ALIFE-CURRENT-1\n", MAX_CP - 56) {
         return Ok(true);
     }
-    let saved = CurrentTrainingCheckpointV1::decode(&bytes)?;
-    let Some(tag) = saved.same_individual.as_ref() else {
-        return Ok(false);
-    };
+    let saved = CurrentTrainingCheckpointV1::decode(&b)?;
+    let Some(tag) = saved.same_individual.as_ref() else { return Ok(false) };
     Ok(tag.baseline_current_sha256 == o.baseline_sha256
         && tag.progress.session_nonce == o.request.seed_range[0]
         && saved.handoff.policy_version == parts[0]
@@ -963,134 +670,112 @@ fn checkpoint_output_owned(run: &Path, name: &str, o: &Owner) -> Result<bool> {
         && tag.progress.world_tick == parts[2]
         && tag.progress.trained_rows <= o.request.total_trained_decisions as u64)
 }
-pub(super) fn finish_locked(store: &Path) -> Result<serde_json::Value> {
+
+pub(super) fn finish_locked(store: &Path) -> Result<Value> {
     if initialization_pending(store)? {
         return abort_initialization(store);
     }
-    let run = store.join(".run");
-    let current = store.join("current.alife-checkpoint");
-    regular(&current, alife_training::MAX_CURRENT_CHECKPOINT_BYTES)?;
-    let current_hash = hash_file(&current)?;
-    let marker = store.join(RETIREMENT);
-    let pending = store.join(RETIREMENT_NEXT);
-    let record: ContinuousRetirement = if marker.exists() {
+    let (current, cur_hash) = read_current_hash(store)?;
+    let (run, marker, pending) = (store.join(".run"), store.join(RETIREMENT), store.join(RETIREMENT_NEXT));
+    let rec: ContinuousRetirement = if marker.exists() {
         read_metadata(&marker, RETIRE)?
     } else {
         let o = owner(store)?;
-        let budget = alife_storage::OutputBudget::register(&run, o.request.max_temporary_bytes)?;
-        let _validation = current::validation_scope(&run)?;
-        let (o, base, wal, frontier) = admitted_run(store)?;
+        let budget = st::OutputBudget::register(&run, o.request.max_temporary_bytes)?;
+        let _val = current::validation_scope(&run)?;
+        let (o, base, wal, fr) = admitted_run(store)?;
         let intent: RecoveryIntent = read_metadata(&run.join("recovery-intent.bin"), INTENT)?;
-        let mut expected = match &frontier.snapshot {
-            Some(s) => restored_snapshot(&run, &o, &base, &wal, s)?,
-            None => base,
-        };
-        expected.seeds = wal.seeds;
-        let expected = bind_terminal_disposition(
-            expected,
-            &o,
-            wal.consumed,
-            read_outcome(&run, &o, "continuous-terminal.bin")?.as_ref(),
-            read_outcome(&run, &o, "continuous-result.bin")?.as_ref(),
+        let (exp, _, _) = resolve_checkpoint(&run, &o, base, &wal, &fr)?;
+        let exp_bytes = exp.encode()?;
+        ensure(
+            intent.baseline_sha256 == o.baseline_sha256
+                && intent.request_sha256 == o.request_sha256
+                && intent.after_sha256 == cur_hash
+                && hash(&exp_bytes) == cur_hash
+                && read_current_training_checkpoint(&current)?.encode()? == exp_bytes,
+            "continuous cleanup requires exact published recovery Current",
         )?;
-        if intent.baseline_sha256 != o.baseline_sha256
-            || intent.request_sha256 != o.request_sha256
-            || intent.after_sha256 != current_hash
-            || hash(&expected.encode()?) != current_hash
-            || read_current_training_checkpoint(&current)?.encode()? != expected.encode()?
-        {
-            return Err("continuous cleanup requires exact published recovery Current".into());
-        }
-        let mut files = BTreeMap::new();
-        let mut directories = BTreeSet::new();
+        let (mut files, mut directories) = (BTreeMap::new(), BTreeSet::new());
         inventory(&run, &run, &mut files, &mut directories)?;
-        for name in fs::read_dir(&run)? {
-            let e = name?;
-            let n = e.file_name();
-            let n = n.to_str().ok_or("non UTF8 continuous entry")?;
-            let known = matches!(
-                n,
-                "run.json"
-                    | "baseline.alife-checkpoint"
-                    | "seed-wal.bin"
-                    | "seed-wal.next"
-                    | "continuous-frontier.bin"
-                    | "continuous-frontier.next"
-                    | "recovery-intent.bin"
-                    | "recovery-intent.next"
-                    | "recovered-current.alife-checkpoint"
-                    | "recovered-current.pending"
-                    | "STOP"
-                    | "live"
-                    | VALIDATION
-            ) || matches!(
-                n,
-                "continuous-terminal.bin"
-                    | "continuous-terminal.next"
-                    | "continuous-result.bin"
-                    | "continuous-result.next"
-            ) || checkpoint_output_owned(&run, n, &o)?;
-            if !known {
-                return Err("unknown continuous entry; preserving run".into());
-            }
-            if n == VALIDATION {
+        const KNOWN: &[&str] = &[
+            "run.json",
+            "baseline.alife-checkpoint",
+            "seed-wal.bin",
+            "seed-wal.next",
+            "continuous-frontier.bin",
+            "continuous-frontier.next",
+            "recovery-intent.bin",
+            "recovery-intent.next",
+            "recovered-current.alife-checkpoint",
+            "recovered-current.pending",
+            "STOP",
+            "live",
+            VALIDATION_DIR,
+            "continuous-terminal.bin",
+            "continuous-terminal.next",
+            "continuous-result.bin",
+            "continuous-result.next",
+        ];
+        for entry in fs::read_dir(&run)? {
+            let e = entry?;
+            let fname = e.file_name();
+            let n = fname.to_str().ok_or("non UTF8 continuous entry")?;
+            ensure(
+                KNOWN.contains(&n) || checkpoint_output_owned(&run, n, &o)?,
+                "unknown continuous entry; preserving run",
+            )?;
+            if n == VALIDATION_DIR {
                 validate_completed_validation_workspace(&e.path())?;
             }
         }
-        let record = ContinuousRetirement {
+        let rec = ContinuousRetirement {
             schema: 1,
             kind: "same-individual-retirement-v1".into(),
             store: store.to_path_buf(),
-            current_sha256: current_hash.clone(),
+            current_sha256: cur_hash.clone(),
             max_temporary_bytes: o.request.max_temporary_bytes,
             files,
             directories,
         };
-        let bytes = envelope(RETIRE, &record)?;
-        let _capacity = budget.reserve((bytes.len() as u64).saturating_mul(2))?;
+        let bytes = envelope(RETIRE, &rec)?;
+        let _cap = budget.reserve((bytes.len() as u64).saturating_mul(2))?;
         if pending.exists() {
-            regular(&pending, (MAX_METADATA + 56) as u64)?;
-            let staged = fs::read(&pending)?;
-            if !bytes.starts_with(&staged) {
-                return Err("conflicting continuous retirement stage".into());
-            }
-            if staged != bytes {
-                alife_storage::remove_file(&pending)?;
+            if check_staged_prefix(&pending, &bytes, "conflicting continuous retirement stage")? != bytes.len() as u64 {
+                st::remove_file(&pending)?;
                 write_new(&pending, &bytes)?;
             }
         } else {
             write_new(&pending, &bytes)?;
         }
         replace(&pending, &marker)?;
-        record
+        rec
     };
-    if record.schema != 1
-        || record.kind != "same-individual-retirement-v1"
-        || record.store != store
-        || record.current_sha256 != current_hash
-    {
-        return Err("continuous retirement no longer binds this store/Current".into());
-    }
+    ensure(
+        rec.schema == 1
+            && rec.kind == "same-individual-retirement-v1"
+            && rec.store == store
+            && rec.current_sha256 == cur_hash,
+        "continuous retirement no longer binds this store/Current",
+    )?;
     if run.exists() {
-        let _budget = alife_storage::OutputBudget::register(&run, record.max_temporary_bytes)?;
-        validate_retirement_tree(&run, &record)?;
-        alife_storage::remove_dir_all(&run)?;
+        let _b = st::OutputBudget::register(&run, rec.max_temporary_bytes)?;
+        let (mut files, mut dirs) = (BTreeMap::new(), BTreeSet::new());
+        inventory(&run, &run, &mut files, &mut dirs)?;
+        ensure(
+            files.iter().all(|(p, h)| rec.files.get(p) == Some(h)) && dirs.is_subset(&rec.directories),
+            "continuous retirement tree changed; preserving remaining work",
+        )?;
+        st::remove_dir_all(&run)?;
         sync_directory(store)?;
     }
-    if hash_file(&current)? != current_hash {
-        return Err("Current changed during continuous retirement".into());
-    }
+    ensure(hash_file(&current)? == cur_hash, "Current changed during continuous retirement")?;
     if pending.exists() {
-        regular(&pending, (MAX_METADATA + 56) as u64)?;
-        if fs::read(&pending)? != envelope(RETIRE, &record)? {
-            return Err("continuous retirement pending changed".into());
-        }
-        alife_storage::remove_file(pending)?;
+        regular(&pending, MAX_META_ENV)?;
+        ensure(fs::read(&pending)? == envelope(RETIRE, &rec)?, "continuous retirement pending changed")?;
+        st::remove_file(pending)?;
     }
-    alife_storage::remove_file(marker)?;
+    st::remove_file(marker)?;
     sync_directory(store)?;
-    Ok(
-        serde_json::json!({"kind":"same-individual-cleanup-v1","removed_run":true,"cleanup_completed":true,
-        "current_sha256":current_hash,"canonical_current_modified":false,"neural_execution":false}),
-    )
+    Ok(json!({"kind":"same-individual-cleanup-v1","removed_run":true,"cleanup_completed":true,
+        "current_sha256":cur_hash,"canonical_current_modified":false,"neural_execution":false}))
 }

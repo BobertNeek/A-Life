@@ -1,120 +1,79 @@
 //! Read-only import of explicitly CPU-produced founder/optimizer state.
-//! Decisions and individual lifetimes keep their original execution domain.
 use super::*;
+use alife_training::FoundationTrainingHandoffV1;
 #[cfg(not(feature = "cpu-training"))]
-use alife_training::{FoundationTrainingBackendV1, FoundationTrainingHandoffV1};
+use alife_training::{FoundationTrainerCheckpoint, FoundationTrainingBackendV1, PpoValueHeadCheckpoint};
 
-#[cfg(not(feature = "cpu-training"))]
-pub(super) fn source(previous: &Path) -> Result<SealedCycleContinuation> {
-    let (_, receipt) = admission::read(&previous.join("cpu-cycle.json"))?;
-    alife_training::native_receipt::Lineage::load(&receipt, previous)?;
-    let (handoff_bytes, _) = admission::read(&previous.join("training-handoff.json"))?;
-    let handoff: FoundationTrainingHandoffV1 = serde_json::from_slice(&handoff_bytes)?;
-    handoff.validate()?;
-    if std::fs::read_to_string(previous.join("phase.txt"))?.trim() != "complete-fresh-cohort-cpu"
-        || receipt["schema_version"] != 1
-        || receipt["complete"] != true
-        || receipt["mode"] != "native_cpu_fresh_cohort"
-        || receipt["backend"] != "native-cpu"
-        || receipt["receipt_filename"] != "cpu-cycle.json"
-        || receipt["handoff_filename"] != "training-handoff.json"
-        || receipt["objective_state_reset"] != false
-        || receipt["biological_objective_version"] != 2
-        || receipt["critic_objective_version"] != 1
-        || handoff.origin != FoundationTrainingBackendV1::NativeCpu
-        || receipt["policy_version"].as_u64() != Some(handoff.policy_version)
-        || receipt["native_output_sha256"]["training-handoff.json"]
-            != admission::hash(&handoff_bytes)
-    {
-        return Err("CPU source is not a complete native typed handoff".into());
-    }
-    let admitted = handoff.admit()?;
-    let (actor_bytes, _) = admission::read(&previous.join("actor-checkpoint.json"))?;
-    let (value_bytes, _) = admission::read(&previous.join("value-checkpoint.json"))?;
-    if serde_json::from_slice::<alife_training::FoundationTrainerCheckpoint>(&actor_bytes)?
-        != admitted.actor
-        || serde_json::from_slice::<alife_training::PpoValueHeadCheckpoint>(&value_bytes)?
-            != admitted.value
-        || receipt["native_output_sha256"]["actor-checkpoint.json"] != admission::hash(&actor_bytes)
-        || receipt["native_output_sha256"]["value-checkpoint.json"] != admission::hash(&value_bytes)
-    {
-        return Err("CPU checkpoint differs from its exact typed handoff".into());
-    }
-    let asset_bytes = std::fs::read(previous.join("trained.alife-foundation"))?;
-    if asset_bytes != admitted.foundation.encode_canonical()?
-        || receipt["native_output_sha256"]["trained.alife-foundation"]
-            != admission::hash(&asset_bytes)
-        || receipt["new_asset_digest"] != digest(&admitted.foundation)
-        || receipt["actor_optimizer_step"].as_u64()
-            != Some(u64::from(admitted.actor.optimizer_step))
-        || receipt["value_optimizer_step"].as_u64()
-            != Some(u64::from(admitted.value.optimizer_step))
-    {
-        return Err("CPU native founder or optimizer receipt differs".into());
-    }
-    let seed = receipt["seed"]
-        .as_u64()
-        .filter(|s| *s > 0)
-        .ok_or("missing CPU source seed")?;
-    let founder_seed_base = receipt["founder_seed_base"]
-        .as_u64()
-        .filter(|s| *s > 0)
-        .ok_or("missing CPU founder seed")?;
-    // Validate coordinates against the ordinary next cohort, before reserving a seed.
-    let canonical = crate::foundation_archived_success_replay::compile_source(
-        admitted.foundation.clone(),
-        seed,
-        founder_seed_base,
-    )?;
-    admitted
-        .actor
-        .validate_for(&canonical, admitted.foundation.digest())?;
-    if canonical.phenotype_hash() != admitted.phenotype.phenotype_hash() {
-        return Err("CPU handoff compiler differs from the canonical group founder".into());
-    }
+fn finish(h: FoundationTrainingHandoffV1, seed: u64, founder: u64) -> Result<SealedCycleContinuation> {
+    let a = h.admit()?;
+    let canon = compile_source(a.foundation.clone(), seed, founder)?;
+    a.actor.validate_for(&canon, a.foundation.digest())?;
+    check!(
+        canon.phenotype_hash() == a.phenotype.phenotype_hash(),
+        "CPU handoff compiler differs from the canonical group founder"
+    );
     Ok(SealedCycleContinuation {
-        asset: admitted.foundation,
-        actor: admitted.actor,
-        value: admitted.value,
-        policy_version: admitted
-            .policy_version
-            .checked_add(1)
-            .ok_or("policy overflow")?,
-        founder_seed_base,
+        asset: a.foundation,
+        actor: a.actor,
+        value: a.value,
+        policy_version: a.policy_version.checked_add(1).ok_or("policy overflow")?,
+        founder_seed_base: founder,
         objective_transition_from: None,
     })
 }
 
+#[cfg(not(feature = "cpu-training"))]
+pub(super) fn source(prev: &Path) -> Result<SealedCycleContinuation> {
+    let (_, r) = admission::read(&prev.join("cpu-cycle.json"))?;
+    alife_training::native_receipt::Lineage::load(&r, prev)?;
+    let (hb, _) = admission::read(&prev.join("training-handoff.json"))?;
+    let h: FoundationTrainingHandoffV1 = serde_json::from_slice(&hb)?;
+    h.validate()?;
+    let shas = &r["native_output_sha256"];
+    check!(
+        fs::read_to_string(prev.join("phase.txt"))?.trim() == "complete-fresh-cohort-cpu"
+            && r["schema_version"] == 1
+            && r["complete"] == true
+            && r["mode"] == "native_cpu_fresh_cohort"
+            && r["backend"] == "native-cpu"
+            && r["receipt_filename"] == "cpu-cycle.json"
+            && r["handoff_filename"] == "training-handoff.json"
+            && r["objective_state_reset"] == false
+            && r["biological_objective_version"] == 2
+            && r["critic_objective_version"] == 1
+            && h.origin == FoundationTrainingBackendV1::NativeCpu
+            && r["policy_version"].as_u64() == Some(h.policy_version)
+            && shas["training-handoff.json"] == admission::hash(&hb),
+        "CPU source is not a complete native typed handoff"
+    );
+    let (ab, _) = admission::read(&prev.join("actor-checkpoint.json"))?;
+    let (vb, _) = admission::read(&prev.join("value-checkpoint.json"))?;
+    check!(
+        serde_json::from_slice::<FoundationTrainerCheckpoint>(&ab)? == h.actor
+            && serde_json::from_slice::<PpoValueHeadCheckpoint>(&vb)? == h.value
+            && shas["actor-checkpoint.json"] == admission::hash(&ab)
+            && shas["value-checkpoint.json"] == admission::hash(&vb),
+        "CPU checkpoint differs from its exact typed handoff"
+    );
+    let asset = h.compiler_inputs.n2048_candidate_asset().ok_or("CPU handoff missing asset")?;
+    let fb = fs::read(prev.join("trained.alife-foundation"))?;
+    check!(
+        fb == asset.encode_canonical()?
+            && shas["trained.alife-foundation"] == admission::hash(&fb)
+            && r["new_asset_digest"] == digest(asset)
+            && r["actor_optimizer_step"].as_u64() == Some(u64::from(h.actor.optimizer_step))
+            && r["value_optimizer_step"].as_u64() == Some(u64::from(h.value.optimizer_step)),
+        "CPU native founder or optimizer receipt differs"
+    );
+    let seed = r["seed"].as_u64().filter(|s| *s > 0).ok_or("missing CPU source seed")?;
+    let f = r["founder_seed_base"].as_u64().filter(|s| *s > 0).ok_or("missing CPU founder seed")?;
+    finish(h, seed, f)
+}
+
 #[cfg(feature = "cpu-training")]
-pub(super) fn source(previous: &Path) -> Result<SealedCycleContinuation> {
-    let source = alife_training::cpu::read_cpu_founder_source(previous)?;
-    let seed = source.receipt["seed"]
-        .as_u64()
-        .ok_or("CPU source seed missing")?;
-    let founder_seed_base = source.receipt["founder_seed_base"]
-        .as_u64()
-        .ok_or("CPU founder seed missing")?;
-    let admitted = source.handoff.admit()?;
-    let canonical = crate::foundation_archived_success_replay::compile_source(
-        admitted.foundation.clone(),
-        seed,
-        founder_seed_base,
-    )?;
-    admitted
-        .actor
-        .validate_for(&canonical, admitted.foundation.digest())?;
-    if canonical.phenotype_hash() != admitted.phenotype.phenotype_hash() {
-        return Err("CPU handoff compiler differs from the canonical founder".into());
-    }
-    Ok(SealedCycleContinuation {
-        asset: admitted.foundation,
-        actor: admitted.actor,
-        value: admitted.value,
-        policy_version: admitted
-            .policy_version
-            .checked_add(1)
-            .ok_or("policy overflow")?,
-        founder_seed_base,
-        objective_transition_from: None,
-    })
+pub(super) fn source(prev: &Path) -> Result<SealedCycleContinuation> {
+    let s = alife_training::cpu::read_cpu_founder_source(prev)?;
+    let seed = s.receipt["seed"].as_u64().ok_or("CPU source seed missing")?;
+    let f = s.receipt["founder_seed_base"].as_u64().ok_or("CPU founder seed missing")?;
+    finish(s.handoff, seed, f)
 }

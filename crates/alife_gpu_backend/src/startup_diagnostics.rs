@@ -36,11 +36,7 @@ pub(crate) struct AdapterContext {
 
 impl AdapterContext {
     pub(crate) fn from_info(info: &wgpu::AdapterInfo) -> Self {
-        Self {
-            backend: info.backend,
-            vendor: info.vendor,
-            device: info.device,
-        }
+        Self { backend: info.backend, vendor: info.vendor, device: info.device }
     }
 }
 
@@ -55,8 +51,9 @@ impl DeviceRole {
     fn from_label(label: &str) -> Self {
         match label {
             "alife-required-closed-loop-device" => Self::RequiredClosedLoop,
-            "alife-explicit-software-offline-training-test"
-            | "alife-explicit-software-offline-runtime-test" => Self::OfflineSoftwareTest,
+            "alife-explicit-software-offline-training-test" | "alife-explicit-software-offline-runtime-test" => {
+                Self::OfflineSoftwareTest
+            }
             _ => Self::Other,
         }
     }
@@ -75,11 +72,7 @@ enum RequestDetail {
     OutOfMemory,
     DeviceLost,
     TimestampNormalizer,
-    Limit {
-        name: &'static str,
-        requested: u64,
-        allowed: u64,
-    },
+    Limit { name: &'static str, requested: u64, allowed: u64 },
 }
 
 // This bounded temporary is used only to classify a returned request error.
@@ -131,9 +124,7 @@ fn parse_limit(text: &str) -> Option<RequestDetail> {
     };
     let (requested, allowed) = values.split_once(" is better than allowed ")?;
     let decimal = |value: &str| -> Option<u64> {
-        if value.is_empty()
-            || !value.bytes().all(|c| c.is_ascii_digit())
-            || (value.len() > 1 && value.starts_with('0'))
+        if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) || (value.len() > 1 && value.starts_with('0'))
         {
             return None;
         }
@@ -141,22 +132,13 @@ fn parse_limit(text: &str) -> Option<RequestDetail> {
     };
     let requested = decimal(requested)?;
     let allowed = decimal(allowed)?;
-    (requested > allowed).then_some(RequestDetail::Limit {
-        name,
-        requested,
-        allowed,
-    })
+    (requested > allowed).then_some(RequestDetail::Limit { name, requested, allowed })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
-    Request {
-        role: DeviceRole,
-        detail: RequestDetail,
-    },
-    Lost {
-        reason: wgpu::DeviceLostReason,
-    },
+    Request { role: DeviceRole, detail: RequestDetail },
+    Lost { reason: wgpu::DeviceLostReason },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,8 +163,9 @@ impl DiagnosticRecord {
                     RequestDetail::OutOfMemory => format!("{prefix} kind=wgpu_out_of_memory"),
                     RequestDetail::DeviceLost => format!("{prefix} kind=wgpu_device_lost"),
                     RequestDetail::TimestampNormalizer => format!("{prefix} kind=wgpu_timestamp_normalizer"),
-                    RequestDetail::Limit { name, requested, allowed } => format!(
-                        "{prefix} kind=wgpu_limit limit={name} requested={requested} allowed={allowed}"),
+                    RequestDetail::Limit { name, requested, allowed } => {
+                        format!("{prefix} kind=wgpu_limit limit={name} requested={requested} allowed={allowed}")
+                    }
                 }
             }
         }
@@ -213,9 +196,7 @@ impl DiagnosticSink {
     }
 }
 
-static SINK: DiagnosticSink = DiagnosticSink {
-    sender: OnceLock::new(),
-};
+static SINK: DiagnosticSink = DiagnosticSink { sender: OnceLock::new() };
 
 pub(crate) fn prepare() {
     SINK.prepare_with(|receiver| {
@@ -247,10 +228,7 @@ pub(crate) fn request_device_result<T>(
     result.map_err(|error| {
         report(DiagnosticRecord {
             context: context(),
-            event: Event::Request {
-                role: DeviceRole::from_label(label),
-                detail: classify_request(&error),
-            },
+            event: Event::Request { role: DeviceRole::from_label(label), detail: classify_request(&error) },
         });
         ScaffoldContractError::NeuralBackendUnavailable
     })
@@ -264,10 +242,7 @@ pub(crate) fn device_lost(
 ) {
     lost.store(true, std::sync::atomic::Ordering::Release);
     if reason != wgpu::DeviceLostReason::Destroyed {
-        report(DiagnosticRecord {
-            context,
-            event: Event::Lost { reason },
-        });
+        report(DiagnosticRecord { context, event: Event::Lost { reason } });
     }
 }
 

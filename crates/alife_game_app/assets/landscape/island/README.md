@@ -1,5 +1,7 @@
 # Island assets
 
+For the original Blender commands below, use the [builders from revision `340e9017`](../../../../../README.md#reproducing-older-builds).
+
 `island-assets.blend` and `island-terrain.blend` retain the base authoring sources.
 `props.json` binds runtime placement and collision. Exported GLBs, source models
 and production manifest digests must be kept together.
@@ -60,16 +62,16 @@ move. Far costs 43,946 triangles instead of 23,040, middle 104,318 instead of
 76,800; near remains 276,480. These are full-island counts including skirts,
 not measured frame times.
 
-[Wide comparison](../../../../../docs/media/island-geology/wide.jpg) ·
-[Low headland](../../../../../docs/media/island-geology/headland.jpg) ·
-[Estuary](../../../../../docs/media/island-geology/estuary.jpg).
+[Wide comparison](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/media/island-geology/wide.jpg) ·
+[Low headland](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/media/island-geology/headland.jpg) ·
+[Estuary](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/media/island-geology/estuary.jpg).
 These locked CPU Blender studies isolate the real terrain GLBs using a neutral
 sea plane; they are not game, RTX, or performance captures. Rebuild with
 `blender -b -t 2 --python-exit-code 1 -P scripts/render_island_geology.py -- <GLB> <output-directory>`.
 Append `--handoff` to render the same view of the river head at each LOD.
 
-[Marked ridge, matched crop](../../../../../docs/media/island-geology/marked-ridge.jpg) ·
-[Creature-height ground, dressed habitat](../../../../../docs/media/island-geology/creature-height.jpg).
+[Marked ridge, matched crop](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/media/island-geology/marked-ridge.jpg) ·
+[Creature-height ground, dressed habitat](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/media/island-geology/creature-height.jpg).
 For the dressed view append `--creature-height`. The perspective lens is 88 cm
 above the source surface. It uses approved production prop GLBs and their
 placements, but the lighting and camera are Blender, not Bevy.

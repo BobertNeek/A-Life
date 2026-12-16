@@ -165,14 +165,18 @@ class HearthlingSkinBoundsTests(unittest.TestCase):
         # These small guards detect edits to the mirrored formula fragments,
         # not arbitrary new transform mutations or Rust semantics.
         compact = ''.join(source.split())
+        # Every gene-dependent multiplier below assumes input in [0, 1].
+        gene = re.search(r'fngene\((\w+):u8\)->f32\{([^{}]+)\}', compact)
+        self.assertIsNotNone(gene, 'missing inherited gene normalization')
+        self.assertEqual(gene[2], f'f32::from({gene[1]}.min(15))/15.0')
         for formula in [
             '0.80+0.43*ear', '0.962+0.09*mass-0.009*sex', '0.86+0.32*tail',
-            '0.936+0.054*mass+0.039*sex,0.966,1.094', 'f32::from(value.min(15))/15.0',
+            '0.936+0.054*mass+0.039*sex,0.966,1.094',
             'Vec3::new(1.02,1.06,1.08)', 'Vec3::new(1.14,1.09,1.09)',
             '1.29,0.34*sweep', 'f32::from(a.accessory_trait&3)*0.055',
             'Vec3::new(0.95,0.94,0.98)', 'Vec3::new(1.07,1.02,1.06)',
         ]:
-            self.assertIn(''.join(formula.split()), compact)
+            self.assertTrue(formula in compact, f'recheck the bound for {formula}')
         extent = float(re.search(r'const SKINNED_BOUND_HALF_EXTENT: f32 = ([0-9.]+);', source)[1])
         self.assertIn('Vec3::splat(-SKINNED_BOUND_HALF_EXTENT)', compact)
         self.assertIn('Vec3::splat(SKINNED_BOUND_HALF_EXTENT)', compact)

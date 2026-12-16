@@ -56,20 +56,16 @@ fn decode(bytes: &[u8]) -> Result<Image, TextureError> {
 
 #[test]
 fn bevy_decodes_zstd_supercompressed_ktx2_pixels() {
-    let mip = zstd::encode_all(PIXELS.as_slice(), 0).unwrap();
+    let mut mip = zstd::encode_all(PIXELS.as_slice(), 0).unwrap();
     let image = decode(&ktx2_with_zstd_mip(&mip)).unwrap();
     assert_eq!(image.data.as_deref(), Some(PIXELS.as_slice()));
     assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
     assert_eq!(image.texture_descriptor.size.width, 2);
     assert_eq!(image.texture_descriptor.size.height, 2);
     assert_eq!(image.texture_descriptor.mip_level_count, 1);
-}
 
-#[test]
-fn bevy_rejects_invalid_and_truncated_zstd_mips() {
-    let mut truncated = zstd::encode_all(PIXELS.as_slice(), 0).unwrap();
-    truncated.pop();
-    for mip in [b"invalid zstd frame".as_slice(), truncated.as_slice()] {
+    mip.pop();
+    for mip in [b"invalid zstd frame".as_slice(), mip.as_slice()] {
         // Keep the KTX2 container valid so the error must come from decompression.
         let error = decode(&ktx2_with_zstd_mip(mip)).unwrap_err();
         assert!(matches!(error, TextureError::SuperDecompressionError(_)));

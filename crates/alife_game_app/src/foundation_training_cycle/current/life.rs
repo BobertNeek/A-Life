@@ -2,15 +2,13 @@
 use super::*;
 use alife_training::CurrentLifeCheckpointV1;
 use std::{
-    collections::BTreeSet,
-    fs,
+    collections::{BTreeSet, VecDeque},
     io::Read,
-    path::{Component, PathBuf},
+    path::Component,
+    sync::{Mutex, OnceLock},
 };
 
 thread_local! {
-    // This only chooses admission scratch placement. Actual writer accounting
-    // is process-wide and retained by stores cloned into worker threads.
     static VALIDATION_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) struct ValidationScope {
@@ -24,26 +22,21 @@ impl Drop for ValidationScope {
 }
 pub(crate) fn validation_scope(root: &Path) -> Result<ValidationScope> {
     let root = root.canonicalize()?;
-    if alife_storage::budget_for(&root)?.is_none() {
-        return Err("resident validation scratch requires its registered output budget".into());
-    }
-    let previous = VALIDATION_ROOT.with(|value| value.replace(Some(root)));
-    Ok(ValidationScope {
-        previous,
-        _thread: std::marker::PhantomData,
-    })
+    check!(
+        alife_storage::budget_for(&root)?.is_some(),
+        "resident validation scratch requires its registered output budget"
+    );
+    Ok(ValidationScope { previous: VALIDATION_ROOT.with(|v| v.replace(Some(root))), _thread: std::marker::PhantomData })
 }
 
 fn relative(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains(['\\', ':'])
-        || !Path::new(name)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        || name.split('/').any(|p| matches!(p, "" | "." | ".."))
-    {
-        return Err("private checkpoint asset path must be canonical and relative".into());
-    }
+    check!(
+        !name.is_empty()
+            && !name.contains(['\\', ':'])
+            && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
+            && !name.split('/').any(|p| matches!(p, "" | "." | "..")),
+        "private checkpoint asset path must be canonical and relative"
+    );
     Ok(())
 }
 fn read_asset(root: &Path, name: &str) -> Result<Vec<u8>> {
@@ -51,16 +44,14 @@ fn read_asset(root: &Path, name: &str) -> Result<Vec<u8>> {
     let mut path = root.to_path_buf();
     for part in Path::new(name).components() {
         path.push(part);
-        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err("private checkpoint asset symlink refused".into());
-        }
+        check!(!fs::symlink_metadata(&path)?.file_type().is_symlink(), "private checkpoint asset symlink refused");
     }
-    if !path.canonicalize()?.starts_with(root)
-        || !fs::symlink_metadata(&path)?.is_file()
-        || fs::metadata(&path)?.len() > alife_training::MAX_CURRENT_CHECKPOINT_BYTES
-    {
-        return Err("private checkpoint asset is outside its bounded closure".into());
-    }
+    check!(
+        path.canonicalize()?.starts_with(root)
+            && fs::symlink_metadata(&path)?.is_file()
+            && fs::metadata(&path)?.len() <= alife_training::MAX_CURRENT_CHECKPOINT_BYTES,
+        "private checkpoint asset is outside its bounded closure"
+    );
     Ok(fs::read(path)?)
 }
 
@@ -70,40 +61,32 @@ pub(crate) fn capture(source: &Path) -> Result<CurrentLifeCheckpointV1> {
     let pointer = fs::read(&save_path)?;
     let (durable, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &root)?;
     let journal = durable.load_sleep_transaction_journal(&loaded)?;
-    let mut snapshot = CurrentLifeCheckpointV1 {
+    let mut snap = CurrentLifeCheckpointV1 {
         world_json: serde_json::to_string(&loaded.save)?,
         sleep_journal_json: serde_json::to_string(&journal)?,
         assets_base64: Default::default(),
     };
     for entry in &loaded.save.assets.entries {
-        let bytes = read_asset(&root, &entry.relative_path)?;
-        snapshot.insert_asset(entry.relative_path.clone(), &bytes);
+        snap.insert_asset(entry.relative_path.clone(), &read_asset(&root, &entry.relative_path)?);
     }
-    for name in snapshot.assets_base64.keys() {
-        if read_asset(&root, name)? != snapshot.asset_bytes(name)? {
-            return Err("private checkpoint changed during capture".into());
-        }
+    for name in snap.assets_base64.keys() {
+        check!(read_asset(&root, name)? == snap.asset_bytes(name)?, "private checkpoint changed during capture");
     }
-    if fs::read(&save_path)? != pointer
-        || durable.load_sleep_transaction_journal(&loaded)? != journal
-    {
-        return Err("private save authority changed during capture".into());
-    }
-    validate(&snapshot)?;
-    Ok(snapshot)
+    check!(
+        fs::read(&save_path)? == pointer && durable.load_sleep_transaction_journal(&loaded)? == journal,
+        "private save authority changed during capture"
+    );
+    validate(&snap)?;
+    Ok(snap)
 }
 
 pub(crate) fn materialize(snapshot: &CurrentLifeCheckpointV1, root: &Path) -> Result<()> {
     let save = alife_world::PortableSaveFile::from_json_str(&snapshot.world_json)?;
-    let expected: BTreeSet<_> = save
-        .assets
-        .entries
-        .iter()
-        .map(|e| e.relative_path.as_str())
-        .collect();
-    if expected != snapshot.assets_base64.keys().map(String::as_str).collect() {
-        return Err("private checkpoint asset closure is missing or has unreferenced files".into());
-    }
+    let expected: BTreeSet<_> = save.assets.entries.iter().map(|e| e.relative_path.as_str()).collect();
+    check!(
+        expected == snapshot.assets_base64.keys().map(String::as_str).collect(),
+        "private checkpoint asset closure is missing or has unreferenced files"
+    );
     let assets = root.join("world-assets");
     fs::create_dir(&assets)?;
     for name in snapshot.assets_base64.keys() {
@@ -113,23 +96,18 @@ pub(crate) fn materialize(snapshot: &CurrentLifeCheckpointV1, root: &Path) -> Re
         alife_storage::write(path, snapshot.asset_bytes(name)?)?;
     }
     alife_storage::write(root.join("world.json"), &snapshot.world_json)?;
-    alife_storage::write(
-        root.join(".world.json.sleep-journal-v2.json"),
-        &snapshot.sleep_journal_json,
-    )?;
+    alife_storage::write(root.join(".world.json.sleep-journal-v2.json"), &snapshot.sleep_journal_json)?;
     let (durable, loaded) = GpuDurableSaveManifest::open_loaded(root.join("world.json"), &assets)?;
-    if loaded.save != save
-        || serde_json::to_string(&durable.load_sleep_transaction_journal(&loaded)?)?
-            != snapshot.sleep_journal_json
-    {
-        return Err("private recovery changed the exact save or sleep journal".into());
-    }
-    // This invokes current world/biology, composite-genome and lifetime-state
-    // readers, in addition to every declared asset digest/size check.
+    check!(
+        loaded.save == save
+            && serde_json::to_string(&durable.load_sleep_transaction_journal(&loaded)?)? == snapshot.sleep_journal_json,
+        "private recovery changed the exact save or sleep journal"
+    );
     loaded.save.validate_with_asset_root(&assets)?;
     loaded.save.restore_headless_world()?;
     Ok(())
 }
+
 pub(super) struct Temporary {
     path: PathBuf,
     _lease: fs::File,
@@ -145,15 +123,15 @@ impl Drop for Temporary {
     }
 }
 fn real_directory(path: &Path) -> Result<bool> {
-    let metadata = fs::symlink_metadata(path)?;
+    let m = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
+        if m.file_attributes() & 0x400 != 0 {
             return Ok(false);
         }
     }
-    Ok(metadata.is_dir() && !metadata.file_type().is_symlink())
+    Ok(m.is_dir() && !m.file_type().is_symlink())
 }
 pub(super) fn workspace_at(root: &Path) -> Result<Temporary> {
     #[cfg(unix)]
@@ -165,157 +143,112 @@ pub(super) fn workspace_at(root: &Path) -> Result<Temporary> {
     let created = fs::create_dir(root);
     match created {
         Ok(()) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
     }
-    if !real_directory(root)? {
-        return Err("invalid private validation workspace".into());
-    }
+    check!(real_directory(root)?, "invalid private validation workspace");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(root)?.permissions().mode() & 0o077 != 0 {
-            return Err("private validation workspace permissions are not private".into());
-        }
+        check!(
+            fs::metadata(root)?.permissions().mode() & 0o077 == 0,
+            "private validation workspace permissions are not private"
+        );
     }
     let lock = root.join("lease");
     match fs::symlink_metadata(&lock) {
-        Ok(metadata)
-            if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 128 =>
-        {
-            return Err("invalid private validation lease".into())
+        Ok(m) if !m.is_file() || m.file_type().is_symlink() || m.len() > 128 => {
+            return Err("invalid private validation lease".into());
         }
         Ok(_) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
     }
-    let mut lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)?;
-    // The lease survives file-name reuse and is never unlinked. A killed
-    // process releases it; another validator may then remove only this owned
-    // workspace's interrupted materialization. Never sweep arbitrary temp files.
+    let mut lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock)?;
     lease.lock()?;
     let mut marker = String::new();
     lease.read_to_string(&mut marker)?;
     let expected = "alife-current-private-validation-v1\n";
-    let entries = fs::read_dir(root)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let entries = fs::read_dir(root)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<BTreeSet<_>>>()?;
     if marker.is_empty() && entries == BTreeSet::from([std::ffi::OsString::from("lease")]) {
         alife_storage::write_all(&lock, &mut lease, expected.as_bytes())?;
         lease.sync_all()?;
-    } else if marker != expected || entries.iter().any(|name| name != "lease" && name != "work") {
+    } else if marker != expected || entries.iter().any(|n| n != "lease" && n != "work") {
         return Err("unknown private validation workspace contents; refusing cleanup".into());
     }
     let path = root.join("work");
     if path.exists() || path.is_symlink() {
-        if !real_directory(&path)? {
-            return Err("private validation scratch must be a real directory".into());
-        }
+        check!(real_directory(&path)?, "private validation scratch must be a real directory");
         alife_storage::remove_dir_all(&path)?;
     }
     fs::create_dir(&path)?;
-    Ok(Temporary {
-        path,
-        _lease: lease,
-    })
+    Ok(Temporary { path, _lease: lease })
 }
-fn snapshot_digest_and_materialized_bytes(
-    snapshot: &CurrentLifeCheckpointV1,
-) -> ([u8; 32], Option<u64>) {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(snapshot.world_json.len() as u64).to_le_bytes());
-    hasher.update(snapshot.world_json.as_bytes());
-    hasher.update(&(snapshot.sleep_journal_json.len() as u64).to_le_bytes());
-    hasher.update(snapshot.sleep_journal_json.as_bytes());
-    hasher.update(&(snapshot.assets_base64.len() as u64).to_le_bytes());
-    let mut total_bytes =
-        (snapshot.world_json.len() as u64).checked_add(snapshot.sleep_journal_json.len() as u64);
-    for (name, encoded) in &snapshot.assets_base64 {
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&(encoded.len() as u64).to_le_bytes());
-        hasher.update(encoded.as_bytes());
-        total_bytes = total_bytes.and_then(|sum| {
-            let decoded_len = snapshot.asset_bytes(name).ok()?.len() as u64;
-            sum.checked_add(decoded_len)
-        });
+fn snapshot_digest_and_bytes(snap: &CurrentLifeCheckpointV1) -> ([u8; 32], Option<u64>) {
+    let mut h = blake3::Hasher::new();
+    fn hash_str(h: &mut blake3::Hasher, s: &str) {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
     }
-    (*hasher.finalize().as_bytes(), total_bytes)
+    hash_str(&mut h, &snap.world_json);
+    hash_str(&mut h, &snap.sleep_journal_json);
+    h.update(&(snap.assets_base64.len() as u64).to_le_bytes());
+    let mut total = (snap.world_json.len() as u64).checked_add(snap.sleep_journal_json.len() as u64);
+    for (name, enc) in &snap.assets_base64 {
+        hash_str(&mut h, name);
+        hash_str(&mut h, enc);
+        total = total.and_then(|s| s.checked_add(snap.asset_bytes(name).ok()?.len() as u64));
+    }
+    (*h.finalize().as_bytes(), total)
 }
-
 pub(super) fn validate(snapshot: &CurrentLifeCheckpointV1) -> Result<()> {
-    use std::collections::VecDeque;
-    use std::sync::{Mutex, OnceLock};
-
-    static VALIDATED_SNAPSHOTS: OnceLock<Mutex<VecDeque<[u8; 32]>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<VecDeque<[u8; 32]>>> = OnceLock::new();
     let root = VALIDATION_ROOT
-        .with(|value| value.borrow().clone())
+        .with(|v| v.borrow().clone())
         .unwrap_or_else(std::env::temp_dir)
         .join("alife-current-private-validation-v1");
     let temporary = workspace_at(&root)?;
-    let (digest, materialized_bytes) = snapshot_digest_and_materialized_bytes(snapshot);
-    let cache = VALIDATED_SNAPSHOTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)));
-    let is_cached = cache
-        .lock()
-        .ok()
-        .is_some_and(|guard| guard.iter().any(|d| *d == digest));
-    if is_cached {
-        if let Some(bytes) = materialized_bytes {
-            match alife_storage::budget_for(&temporary.path)? {
-                None => return Ok(()),
-                Some(budget) => {
-                    let _reservation = budget.reserve(bytes)?;
-                    let usage = budget.usage()?;
-                    if usage.used.saturating_add(bytes) <= usage.high_water {
-                        return Ok(());
-                    }
+    let (digest, mat_bytes) = snapshot_digest_and_bytes(snapshot);
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)));
+    if let Some(bytes) = mat_bytes.filter(|_| cache.lock().ok().is_some_and(|g| g.contains(&digest))) {
+        match alife_storage::budget_for(&temporary.path)? {
+            None => return Ok(()),
+            Some(b) => {
+                let _r = b.reserve(bytes)?;
+                let u = b.usage()?;
+                if u.used.saturating_add(bytes) <= u.high_water {
+                    return Ok(());
                 }
             }
         }
     }
     materialize(snapshot, &temporary.path)?;
-    if let Ok(mut guard) = cache.lock() {
-        if !guard.iter().any(|d| *d == digest) {
-            if guard.len() >= 8 {
-                guard.pop_front();
+    if let Ok(mut g) = cache.lock() {
+        if !g.contains(&digest) {
+            if g.len() >= 8 {
+                g.pop_front();
             }
-            guard.push_back(digest);
+            g.push_back(digest);
         }
     }
     Ok(())
 }
 
 /// Restore a portable private world/organism bundle into a fresh directory.
-/// It is distinct from the fresh-cohort founder/Adam continuation boundary.
-pub fn materialize_current_training_life(
-    checkpoint: &alife_training::CurrentTrainingCheckpointV1,
-    output: &Path,
-) -> Result<()> {
+pub fn materialize_current_training_life(checkpoint: &CurrentTrainingCheckpointV1, output: &Path) -> Result<()> {
     checkpoint.validate()?;
     checkpoint.require_living_continuation()?;
-    let output =
-        alife_training::resolve_isolated_training_output(output, std::iter::empty::<&Path>())?;
-    let snapshot = checkpoint
-        .life
-        .as_ref()
-        .ok_or("current checkpoint has no private life snapshot")?;
+    let output = alife_training::resolve_isolated_training_output(output, std::iter::empty::<&Path>())?;
+    let snap = checkpoint.life.as_ref().ok_or("current checkpoint has no private life snapshot")?;
     fs::create_dir(&output)?;
-    materialize(snapshot, &output)
+    materialize(snap, &output)
 }
-
 pub fn extract_current_training_life(checkpoint: &Path, output: &Path) -> Result<()> {
     let checkpoint = checkpoint.canonicalize()?;
     let output = alife_training::resolve_isolated_training_output(output, [checkpoint.as_path()])?;
-    let current = read_current_training_checkpoint(&checkpoint)?;
-    current.require_living_continuation()?;
-    let snapshot = current
-        .life
-        .ok_or("current checkpoint has no private life snapshot")?;
+    let cur = read_current_training_checkpoint(&checkpoint)?;
+    cur.require_living_continuation()?;
+    let snap = cur.life.ok_or("current checkpoint has no private life snapshot")?;
     fs::create_dir(&output)?;
-    materialize(&snapshot, &output)
+    materialize(&snap, &output)
 }

@@ -24,9 +24,7 @@ pub(super) fn recurrent_coordinate(p: &BrainPhenotype, index: usize) -> bool {
     MAZE_RECURRENT_EDGES2346.iter().any(|&(i, s, t)| {
         i == index
             && p.synapses().get(i).is_some_and(|edge| {
-                edge.source() == s
-                    && edge.target() == t
-                    && matches!(edge.kind(), CompiledSynapseKind::Recurrent)
+                edge.source() == s && edge.target() == t && matches!(edge.kind(), CompiledSynapseKind::Recurrent)
             })
     })
 }
@@ -91,10 +89,7 @@ impl MazeBlockedHistory2346 {
 impl CpuFoundationTrainer {
     /// Only this named bounded module may calibrate these fourteen recurrent edges.
     /// Every private trace and optimizer field remains unchanged.
-    pub fn calibrated_maze_program_copy2346(
-        &self,
-        edits: &[(u32, f32)],
-    ) -> Result<Self, crate::TrainingError> {
+    pub fn calibrated_maze_program_copy2346(&self, edits: &[(u32, f32)]) -> Result<Self, crate::TrainingError> {
         if edits.is_empty() {
             return Err(super::invalid());
         }
@@ -103,11 +98,7 @@ impl CpuFoundationTrainer {
         let mut changed = false;
         for &(i, w) in edits {
             let i = i as usize;
-            if !w.is_finite()
-                || w.abs() > 16.
-                || !seen.insert(i)
-                || !program_coordinate(self.phenotype(), i)
-            {
+            if !w.is_finite() || w.abs() > 16. || !seen.insert(i) || !program_coordinate(self.phenotype(), i) {
                 return Err(super::invalid());
             }
             changed |= cp.weights[i].to_bits() != w.to_bits();
@@ -116,8 +107,7 @@ impl CpuFoundationTrainer {
         if !changed {
             return Err(super::invalid());
         }
-        let mut next =
-            Self::from_checkpoint(self.phenotype.clone(), self.source_foundation.clone(), cp)?;
+        let mut next = Self::from_checkpoint(self.phenotype.clone(), self.source_foundation.clone(), cp)?;
         next.set_replay_execution(self.replay_execution());
         Ok(next)
     }

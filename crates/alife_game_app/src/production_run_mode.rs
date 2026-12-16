@@ -2,8 +2,8 @@
 
 #[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
 use crate::{
-    GameAppShellError, GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome,
-    GpuManualCheckpointStatus, ProductionVoxelLaunchSummary,
+    GameAppShellError, GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, GpuManualCheckpointStatus,
+    ProductionVoxelLaunchSummary,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -63,27 +63,20 @@ pub(crate) fn run_headless_max_runtime(
             message: format!("headless stop file already exists: {}", stop_path.display()),
         });
     }
-    println!(
-        "Headless max speed: create {} to stop and checkpoint.",
-        stop_path.display()
-    );
+    println!("Headless max speed: create {} to stop and checkpoint.", stop_path.display());
     let started = Instant::now();
     let initial_tick = runtime.world().tick();
-    let mut action_trace =
-        crate::gpu_live_runtime::headless_trace::HeadlessActionTrace::from_environment();
+    let mut action_trace = crate::gpu_live_runtime::headless_trace::HeadlessActionTrace::from_environment();
     while duration.is_none_or(|limit| started.elapsed() < limit) && !stop_path.exists() {
         match runtime.tick_outcome()? {
             GpuLiveTickOutcome::Progressed(summaries) => {
                 if let Some(trace) = action_trace.as_mut() {
                     trace.record(runtime.world().tick(), || {
-                        runtime
-                            .headless_action_trace_row(&summaries, started.elapsed().as_secs_f64())
+                        runtime.headless_action_trace_row(&summaries, started.elapsed().as_secs_f64())
                     });
                 }
             }
-            GpuLiveTickOutcome::NoProgress(
-                GpuLiveNoProgressReason::CheckpointPublicationPending,
-            ) => {
+            GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending) => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointFailed) => {
@@ -99,12 +92,8 @@ pub(crate) fn run_headless_max_runtime(
     let deadline = Instant::now() + std::time::Duration::from_secs(60);
     loop {
         runtime.poll_persistence_for_shutdown()?;
-        if let GpuManualCheckpointStatus::Failed { message, .. } =
-            runtime.manual_checkpoint_status()
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: message.clone(),
-            });
+        if let GpuManualCheckpointStatus::Failed { message, .. } = runtime.manual_checkpoint_status() {
+            return Err(GameAppShellError::InvalidProductionFrontend { message: message.clone() });
         }
         if runtime.persistence_idle_for_shutdown()
             && matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Complete { checkpoint_tick, .. } if *checkpoint_tick >= final_tick)
@@ -113,10 +102,7 @@ pub(crate) fn run_headless_max_runtime(
         }
         if Instant::now() >= deadline {
             return Err(GameAppShellError::InvalidProductionFrontend {
-                message: format!(
-                    "headless final checkpoint timed out: {}",
-                    runtime.persistence_shutdown_diagnostics()
-                ),
+                message: format!("headless final checkpoint timed out: {}", runtime.persistence_shutdown_diagnostics()),
             });
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -129,14 +115,7 @@ pub(crate) fn run_headless_max_runtime(
         "checkpoint_verified": true, "checkpoint": save_path,
         "action_trace": action_trace.as_ref().map(|trace| trace.status()),
     });
-    std::fs::write(
-        save_path.with_extension("headless.json"),
-        serde_json::to_vec_pretty(&receipt)?,
-    )?;
-    println!(
-        "Headless completed at tick {}; checkpoint verified at {}.",
-        final_tick.raw(),
-        save_path.display()
-    );
+    std::fs::write(save_path.with_extension("headless.json"), serde_json::to_vec_pretty(&receipt)?)?;
+    println!("Headless completed at tick {}; checkpoint verified at {}.", final_tick.raw(), save_path.display());
     Ok(())
 }

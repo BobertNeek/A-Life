@@ -2,14 +2,11 @@
 //! transform. The catalog owns its assets independently of world save slots.
 use crate::{GameAppShellError, GpuLiveBrainRuntime, StagedCanonicalNewGame};
 #[cfg(feature = "bevy-app")]
-use alife_core::{ArchiveCheckpointDisposition, Blake3Digest, OrganismId};
-use alife_core::{
-    BrainCheckpointMode, BrainClassId, BrainScaleTier, CreatureGenome, Tick, Validate,
-};
+use alife_core::{ArchiveCheckpointDisposition, Blake3Digest, BrainCapacityClass, OrganismId};
+use alife_core::{BrainCheckpointMode, BrainClassId, BrainScaleTier, CreatureGenome, Tick, Validate};
 use alife_gpu_backend::GpuClosedLoopBackend;
 use alife_runtime::{
-    merge_gpu_checkpoint_manifest_entries, GpuAuthoritativeSession, GpuCheckpointAssetStore,
-    GpuSessionConsumerKind,
+    merge_gpu_checkpoint_manifest_entries, GpuAuthoritativeSession, GpuCheckpointAssetStore, GpuSessionConsumerKind,
 };
 use alife_world::{AssetManifest, GpuBrainAssetRef, GpuBrainSaveState, WorldOrganismRecord};
 use serde::{Deserialize, Serialize};
@@ -50,12 +47,13 @@ pub(crate) fn brain_scale_tier_for_class_id(class_id: BrainClassId) -> Option<Br
     }
 }
 
+#[cfg(feature = "bevy-app")]
 pub(crate) fn tier_badge(class_id: BrainClassId) -> &'static str {
-    if class_id == alife_core::BrainCapacityClass::N512_ID {
+    if class_id == BrainCapacityClass::N512_ID {
         "N512"
-    } else if class_id == alife_core::BrainCapacityClass::N1024_ID {
+    } else if class_id == BrainCapacityClass::N1024_ID {
         "N1024"
-    } else if class_id == alife_core::BrainCapacityClass::N2048_ID {
+    } else if class_id == BrainCapacityClass::N2048_ID {
         "N2048"
     } else if class_id == BrainScaleTier::Large4096.default_class_id() {
         "N4096"
@@ -66,23 +64,19 @@ pub(crate) fn tier_badge(class_id: BrainClassId) -> &'static str {
 
 impl Breed {
     pub(crate) fn brain_scale_tier(&self) -> Result<BrainScaleTier, GameAppShellError> {
-        let checkpoint_tier = brain_scale_tier_for_class_id(self.checkpoint.capacity_class_id)
+        let cp = brain_scale_tier_for_class_id(self.checkpoint.capacity_class_id)
             .ok_or_else(|| invalid("Unsupported durable founder capacity"))?;
-        let genome_tier = brain_scale_tier_for_class_id(self.genome.foundation.brain_class_id)
+        let gen = brain_scale_tier_for_class_id(self.genome.foundation.brain_class_id)
             .ok_or_else(|| invalid("Unsupported durable founder genome capacity"))?;
-        if checkpoint_tier != genome_tier {
-            return Err(invalid(
-                "Durable founder capacity mismatch between checkpoint and genome",
-            ));
+        if cp != gen {
+            return Err(invalid("Durable founder capacity mismatch between checkpoint and genome"));
         }
-        Ok(checkpoint_tier)
+        Ok(cp)
     }
 }
 
 fn invalid(message: impl Into<String>) -> GameAppShellError {
-    GameAppShellError::InvalidProductionFrontend {
-        message: message.into(),
-    }
+    GameAppShellError::InvalidProductionFrontend { message: message.into() }
 }
 
 pub(crate) fn read(path: &Path) -> Result<Breed, GameAppShellError> {
@@ -90,7 +84,7 @@ pub(crate) fn read(path: &Path) -> Result<Breed, GameAppShellError> {
     if file.metadata()?.len() > 16 * 1024 * 1024 {
         return Err(invalid("Breed manifest exceeds its size limit"));
     }
-    let breed: Breed = serde_json::from_reader(file).map_err(|error| invalid(error.to_string()))?;
+    let breed: Breed = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| invalid(e.to_string()))?;
     if breed.mode != BrainCheckpointMode::DurableLearnedFounder
         || !supported_capacity_class_id(breed.checkpoint.capacity_class_id)
     {
@@ -99,17 +93,10 @@ pub(crate) fn read(path: &Path) -> Result<Breed, GameAppShellError> {
     breed.brain_scale_tier()?;
     breed.genome.validate_contract()?;
     breed.checkpoint.validate()?;
-    let root = path
-        .parent()
-        .ok_or_else(|| invalid("Missing breed directory"))?;
+    let root = path.parent().ok_or_else(|| invalid("Missing breed directory"))?;
     breed.assets.validate_with_root(root)?;
     breed.learned.validate()?;
-    if !breed
-        .assets
-        .entries
-        .iter()
-        .any(|entry| entry.asset_id == breed.learned.asset_id)
-    {
+    if !breed.assets.entries.iter().any(|e| e.asset_id == breed.learned.asset_id) {
         return Err(invalid("Durable cognitive asset is missing"));
     }
     Ok(breed)
@@ -120,28 +107,21 @@ pub(crate) fn choices(root: &Path) -> Vec<BreedChoice> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut breeds = entries
+    let mut breeds: Vec<_> = entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("breed-"))
-        .filter_map(|entry| {
-            let path = entry.path().join("breed.json");
+        .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()) && e.file_name().to_string_lossy().starts_with("breed-"))
+        .filter_map(|e| {
+            let path = e.path().join("breed.json");
             let breed = read(&path).ok()?;
-            let tier = breed.brain_scale_tier().ok()?;
-            let badge = tier_badge(breed.checkpoint.capacity_class_id);
             Some(BreedChoice {
+                tier: breed.brain_scale_tier().ok()?,
+                badge: tier_badge(breed.checkpoint.capacity_class_id),
                 name: breed.name,
                 path,
-                tier,
-                badge,
             })
         })
-        .collect::<Vec<_>>();
-    breeds.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.path.cmp(&right.path))
-    });
+        .collect();
+    breeds.sort_by(|l, r| l.name.cmp(&r.name).then_with(|| l.path.cmp(&r.path)));
     breeds
 }
 
@@ -170,7 +150,7 @@ pub(crate) fn promote(
             .world()
             .organism_registry()
             .get(organism)
-            .filter(|record| record.lifecycle().is_alive() && adult(record))
+            .filter(|r| r.lifecycle().is_alive() && adult(r))
             .ok_or_else(|| invalid("A living adult is required"))?;
         let genome = record.genome().clone();
         if !supported_capacity_class_id(genome.foundation.brain_class_id) {
@@ -180,23 +160,13 @@ pub(crate) fn promote(
     };
     let mut assets = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut assets, source.manifest_entries)?;
-    let persistent_identity = OrganismId(if source.save_state.organism_id.raw() == 16_777_213 {
-        16_777_212
-    } else {
-        16_777_213
-    });
+    let persistent_id =
+        OrganismId(if source.save_state.organism_id.raw() == 16_777_213 { 16_777_212 } else { 16_777_213 });
     let mut session = GpuAuthoritativeSession::new(backend, GpuSessionConsumerKind::Gameplay);
-    let durable = store.clone_durable_founder(
-        &mut session,
-        &assets,
-        &source.save_state,
-        persistent_identity,
-        seed,
-        Tick::ZERO,
-    )?;
-    let learned = durable
-        .durable_cognitive_state
-        .ok_or_else(|| invalid("Checkpoint has no durable cognitive state"))?;
+    let durable =
+        store.clone_durable_founder(&mut session, &assets, &source.save_state, persistent_id, seed, Tick::ZERO)?;
+    let learned =
+        durable.durable_cognitive_state.ok_or_else(|| invalid("Checkpoint has no durable cognitive state"))?;
     let mut assets = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut assets, durable.checkpoint.manifest_entries)?;
     let breed = Breed {
@@ -208,30 +178,28 @@ pub(crate) fn promote(
         learned,
     };
     breed.assets.validate_with_root(directory)?;
-    let path = directory.join("breed.json");
-    let file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)?;
-    serde_json::to_writer(&file, &breed).map_err(|error| invalid(error.to_string()))?;
+    let file = fs::OpenOptions::new().create_new(true).write(true).open(directory.join("breed.json"))?;
+    serde_json::to_writer(&file, &breed).map_err(|e| invalid(e.to_string()))?;
     file.sync_all()?;
     Ok(())
 }
 
 #[cfg(feature = "bevy-app")]
-pub(crate) fn adult(record: &WorldOrganismRecord) -> bool {
+fn is_adult_at(phenotype: &alife_core::CreaturePhenotype, age: Tick) -> bool {
     use alife_core::DevelopmentStage::{Adult, Elder};
-    record.age_at(record.biochemistry().tick).is_ok_and(|age| {
-        record
-            .phenotype()
-            .brain_genome
-            .developmental_schedule
-            .milestones
-            .iter()
-            .rev()
-            .find(|milestone| milestone.begins_at <= age)
-            .is_some_and(|milestone| matches!(milestone.stage, Adult | Elder))
-    })
+    phenotype
+        .brain_genome
+        .developmental_schedule
+        .milestones
+        .iter()
+        .rev()
+        .find(|m| m.begins_at <= age)
+        .is_some_and(|m| matches!(m.stage, Adult | Elder))
+}
+
+#[cfg(feature = "bevy-app")]
+pub(crate) fn adult(record: &WorldOrganismRecord) -> bool {
+    record.age_at(record.biochemistry().tick).is_ok_and(|age| is_adult_at(record.phenotype(), age))
 }
 
 #[cfg(feature = "bevy-app")]
@@ -240,9 +208,7 @@ fn archived_checkpoint(
     manifest_digest: Blake3Digest,
     directory: &Path,
 ) -> Result<(CreatureGenome, alife_runtime::GpuBrainCheckpointWrite), GameAppShellError> {
-    let (library, run) = runtime
-        .player_lineage_archive()
-        .ok_or_else(|| invalid("Lineage archive unavailable"))?;
+    let (library, run) = runtime.player_lineage_archive().ok_or_else(|| invalid("Lineage archive unavailable"))?;
     let manifest = library.load_manifest(manifest_digest)?;
     let (genome, digest) = archived_genome(library, run, &manifest)
         .ok_or_else(|| invalid("No eligible learned checkpoint was retained"))?;
@@ -251,26 +217,21 @@ fn archived_checkpoint(
         runtime.world().seed(),
         &[alife_core::FounderSelection {
             source_manifest_digest: manifest_digest,
-            mode: alife_core::FounderMode::MindStateClone {
-                checkpoint_digest: digest,
-            },
+            mode: alife_core::FounderMode::MindStateClone { checkpoint_digest: digest },
         }],
     )?;
     let source = resolved
         .founders
         .into_iter()
         .next()
-        .and_then(|founder| founder.gpu_checkpoint)
+        .and_then(|f| f.gpu_checkpoint)
         .ok_or_else(|| invalid("The archive has no durable GPU checkpoint"))?;
     if source.manifest_entries.len() != source.assets.len() {
         return Err(invalid("Archived checkpoint asset list is incomplete"));
     }
     for (entry, bytes) in source.manifest_entries.iter().zip(source.assets) {
         let path = directory.join(&entry.relative_path);
-        fs::create_dir_all(
-            path.parent()
-                .ok_or_else(|| invalid("Invalid archived asset path"))?,
-        )?;
+        fs::create_dir_all(path.parent().ok_or_else(|| invalid("Invalid archived asset path"))?)?;
         fs::write(path, bytes)?;
     }
     Ok((
@@ -290,33 +251,16 @@ fn archived_genome(
     manifest: &alife_core::CreatureArchiveManifest,
 ) -> Option<(CreatureGenome, Blake3Digest)> {
     let life = manifest.life.as_ref()?;
-    let ArchiveCheckpointDisposition::Stored(checkpoint) = &life.checkpoint else {
+    let ArchiveCheckpointDisposition::Stored(cp) = &life.checkpoint else {
         return None;
     };
-    if manifest.genetic.source_run_id != run
-        || !supported_capacity_class_id(manifest.genetic.brain_class_id)
-    {
+    if manifest.genetic.source_run_id != run || !supported_capacity_class_id(manifest.genetic.brain_class_id) {
         return None;
     }
     let genome = library.load_creature_genome(manifest).ok()?;
     let phenotype = genome.express().ok()?;
-    let age = life
-        .death_tick
-        .raw()
-        .checked_sub(manifest.genetic.birth_tick.raw())?;
-    let stage = phenotype
-        .brain_genome
-        .developmental_schedule
-        .milestones
-        .iter()
-        .rev()
-        .find(|milestone| milestone.begins_at.raw() <= age)?
-        .stage;
-    matches!(
-        stage,
-        alife_core::DevelopmentStage::Adult | alife_core::DevelopmentStage::Elder
-    )
-    .then_some((genome, checkpoint.digest))
+    let age = Tick::new(life.death_tick.raw().checked_sub(manifest.genetic.birth_tick.raw())?);
+    is_adult_at(&phenotype, age).then_some((genome, cp.digest))
 }
 
 #[cfg(feature = "bevy-app")]
@@ -349,18 +293,10 @@ pub(crate) fn archived(runtime: &GpuLiveBrainRuntime) -> Vec<ArchivedMember> {
         .collect()
 }
 
-pub(crate) fn stage(
-    staged: &mut StagedCanonicalNewGame,
-    breed: &Breed,
-) -> Result<(), GameAppShellError> {
+pub(crate) fn stage(staged: &mut StagedCanonicalNewGame, breed: &Breed) -> Result<(), GameAppShellError> {
     let tier = breed.brain_scale_tier()?;
     let phenotype = breed.genome.express()?;
-    for (summary, receipt) in staged
-        .save
-        .creatures
-        .iter_mut()
-        .zip(&mut staged.receipt.founders)
-    {
+    for (summary, receipt) in staged.save.creatures.iter_mut().zip(&mut staged.receipt.founders) {
         let record = WorldOrganismRecord::newborn(
             summary.organism_id,
             receipt.world_entity_id,
@@ -368,7 +304,7 @@ pub(crate) fn stage(
             phenotype.clone(),
             Tick::ZERO,
         )
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|e| invalid(e.to_string()))?;
         summary.genome_id = record.genome().id;
         summary.brain_class = tier;
         summary.mind.homeostasis = record.biochemistry().homeostasis;
@@ -394,9 +330,7 @@ pub(crate) fn restore(
     clone_backend: GpuClosedLoopBackend,
     restore_backend: GpuClosedLoopBackend,
 ) -> Result<GpuLiveBrainRuntime, GameAppShellError> {
-    let breed_root = breed_path
-        .parent()
-        .ok_or_else(|| invalid("Missing breed directory"))?;
+    let breed_root = breed_path.parent().ok_or_else(|| invalid("Missing breed directory"))?;
     let source_store = GpuCheckpointAssetStore::new(breed_root)?;
     let store = GpuCheckpointAssetStore::new(asset_root)?;
     let learned = source_store.read_durable_founder_state(&breed.assets, &breed.learned)?;
@@ -419,26 +353,22 @@ pub(crate) fn restore(
         let fresh = newborn
             .creatures
             .iter()
-            .find(|resident| resident.organism_id == creature.organism_id)
-            .and_then(|resident| resident.gpu_brain.as_ref())
-            .and_then(|brain| brain.exact_cognitive_state.as_ref())
+            .find(|r| r.organism_id == creature.organism_id)
+            .and_then(|r| r.gpu_brain.as_ref())
+            .and_then(|b| b.exact_cognitive_state.as_ref())
             .ok_or_else(|| invalid("New founder is missing its canonical birth state"))?;
         let mut exact = store.read_exact_cognitive_state(&newborn.assets, fresh)?;
-        // The GPU clone owns the fresh graph and transient state. Keep the
-        // durable predictor in that verified context, with structure still
-        // bound to the cloned backend graph.
         exact.predictor = learned.predictor.clone();
         cloned.attach_exact_cognitive_state(&store, &exact)?;
         merge_gpu_checkpoint_manifest_entries(&mut save.assets, cloned.manifest_entries)?;
         checkpoints.push(cloned.save_state);
     }
     save.assets.validate_with_root(asset_root)?;
-    let tier = breed.brain_scale_tier()?;
     GpuLiveBrainRuntime::restore_with_checkpoints(
         restore_backend,
         world,
         save.deterministic_seed,
-        tier,
+        breed.brain_scale_tier()?,
         &store,
         &save.assets,
         &checkpoints,
@@ -446,204 +376,138 @@ pub(crate) fn restore(
 }
 
 fn copy_asset(from: &Path, to: &Path, relative: &str) -> Result<(), GameAppShellError> {
-    let from = from.join(relative);
     let to = to.join(relative);
     if to.is_file() {
         return Ok(());
     }
-    fs::create_dir_all(
-        to.parent()
-            .ok_or_else(|| invalid("Missing checkpoint directory"))?,
-    )?;
-    // Exclusive create prevents replacing a concurrently published immutable asset.
-    let mut input = fs::File::open(from)?;
+    fs::create_dir_all(to.parent().ok_or_else(|| invalid("Missing checkpoint directory"))?)?;
+    let mut input = fs::File::open(from.join(relative))?;
     match fs::OpenOptions::new().create_new(true).write(true).open(to) {
-        Ok(mut output) => {
-            std::io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
+        Ok(mut out) => {
+            std::io::copy(&mut input, &mut out)?;
+            out.sync_all()?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(())
 }
 
 #[cfg(all(test, feature = "gpu-tests", feature = "bevy-app", debug_assertions))]
-#[test]
-fn promoted_adult_becomes_an_exact_healthy_founder_in_another_world() {
+mod tests {
+    use super::*;
     use crate::{CanonicalNewGameLaunchRequest, NewGameFounderSelection};
     use alife_core::{ArchiveLearnedCapturePolicy, SensorProfile};
     use alife_gpu_backend::GpuRuntimeProfile;
 
-    let root = std::env::temp_dir().join(format!(
-        "alife-breed-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    fs::create_dir(&root).unwrap();
-    let request = |seed, population, file| CanonicalNewGameLaunchRequest {
-        world_seed: seed,
-        population,
-        disable_age_death: false,
-        save_path: root.join(file),
-        asset_root: root.clone(),
-        config: crate::new_game_lifecycle::gpu_new_game_config(seed),
-        assets: AssetManifest::empty(),
-    };
-    let mut source = crate::stage_phase3_new_game(request(60731, 3, "source.json")).unwrap();
-    source.world.prepare_island_family_capture().unwrap();
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()).unwrap();
-    let runtime = GpuLiveBrainRuntime::new_profiled_archived(
-        backend,
-        source.world,
-        60731,
-        BrainScaleTier::Nano512,
-        SensorProfile::GroundedObjectSlotsV1,
-        alife_archive::LineageLibraryConfig::profile_default(root.join("source-lineage")),
-        "source-world",
-        ArchiveLearnedCapturePolicy::GeneticOnly,
-    )
-    .unwrap();
-    let directory = root.join("breed");
-    fs::create_dir(&directory).unwrap();
-    let manifest_path = directory.join("breed.json");
-    let mut app = bevy::prelude::App::new();
-    app.insert_non_send_resource(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
-    crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
-    crate::bevy_shell::run_authoritative_command(app.world_mut(), move |runtime| {
-        assert_eq!(
-            std::thread::current().name(),
-            Some("alife-authoritative-tick")
-        );
-        promote(runtime, OrganismId(2), "Meadow Line", &directory, None)
-    })
-    .unwrap();
-    let breed = read(&manifest_path).unwrap();
-    assert_eq!(breed.name, "Meadow Line");
-    drop(app);
-
-    let target = crate::create_canonical_new_game_runtime_with_founder(
-        request(60732, 1, "target.json"),
-        NewGameFounderSelection::DurableLearnedFounder { manifest_path },
-    )
-    .unwrap();
-    let restored = alife_world::PortableSaveFile::from_json_file(&target.save_path).unwrap();
-    assert_eq!(restored, target.exact_save);
-    assert_eq!(restored.world.tick, Tick::ZERO);
-    assert_eq!(restored.creatures.len(), 1);
-    assert_eq!(restored.creatures[0].genome_id, breed.genome.id);
-    assert!(restored.creatures[0]
-        .gpu_brain
-        .as_ref()
-        .unwrap()
-        .exact_cognitive_state
-        .is_some());
-    drop(target);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[cfg(all(test, feature = "gpu-tests", feature = "bevy-app", debug_assertions))]
-#[test]
-fn promoted_standard2048_adult_founds_and_reloads_standard2048_world() {
-    use crate::{CanonicalNewGameLaunchRequest, NewGameFounderSelection};
-    use alife_core::{ArchiveLearnedCapturePolicy, BrainCapacityClass, SensorProfile};
-    use alife_gpu_backend::GpuRuntimeProfile;
-
-    let root = std::env::temp_dir().join(format!(
-        "alife-breed-n2048-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    fs::create_dir(&root).unwrap();
-    let request = |seed, population, file| CanonicalNewGameLaunchRequest {
-        world_seed: seed,
-        population,
-        disable_age_death: false,
-        save_path: root.join(file),
-        asset_root: root.clone(),
-        config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(
+    fn assert_promoted_adult_founds_world(
+        label: &str,
+        tier: BrainScaleTier,
+        source_founder: NewGameFounderSelection,
+        seed: u64,
+        breed_name: &str,
+        expected_badge: &str,
+        tick_after_restore: bool,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "alife-breed-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&root).unwrap();
+        let request = |s, pop, file| CanonicalNewGameLaunchRequest {
+            world_seed: s,
+            population: pop,
+            disable_age_death: false,
+            save_path: root.join(file),
+            asset_root: root.clone(),
+            config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(s, tier),
+            assets: AssetManifest::empty(),
+        };
+        let mut source =
+            crate::stage_phase3_new_game_with_founder(request(seed, 3, "source.json"), source_founder).unwrap();
+        assert_eq!(source.save.config.brain_class, tier);
+        source.world.prepare_island_family_capture().unwrap();
+        let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()).unwrap();
+        let runtime = GpuLiveBrainRuntime::new_profiled_archived(
+            backend,
+            source.world,
             seed,
-            BrainScaleTier::Standard2048,
-        ),
-        assets: AssetManifest::empty(),
-    };
-    let mut source = crate::stage_phase3_new_game_with_founder(
-        request(60831, 3, "source.json"),
-        NewGameFounderSelection::BuiltinStandard2048,
-    )
-    .unwrap();
-    assert_eq!(source.save.config.brain_class, BrainScaleTier::Standard2048);
-    source.world.prepare_island_family_capture().unwrap();
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()).unwrap();
-    let runtime = GpuLiveBrainRuntime::new_profiled_archived(
-        backend,
-        source.world,
-        60831,
-        BrainScaleTier::Standard2048,
-        SensorProfile::GroundedObjectSlotsV1,
-        alife_archive::LineageLibraryConfig::profile_default(root.join("source-lineage")),
-        "source-n2048-world",
-        ArchiveLearnedCapturePolicy::GeneticOnly,
-    )
-    .unwrap();
-    let catalog = root.join("founder-breeds");
-    let directory = catalog.join("breed-cinder");
-    fs::create_dir_all(&directory).unwrap();
-    let manifest_path = directory.join("breed.json");
-    let mut app = bevy::prelude::App::new();
-    app.insert_non_send_resource(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
-    crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
-    crate::bevy_shell::run_authoritative_command(app.world_mut(), move |runtime| {
-        assert_eq!(
-            std::thread::current().name(),
-            Some("alife-authoritative-tick")
-        );
-        promote(runtime, OrganismId(2), "Cinder Line", &directory, None)
-    })
-    .unwrap();
-    let breed = read(&manifest_path).unwrap();
-    assert_eq!(breed.name, "Cinder Line");
-    assert_eq!(
-        breed.brain_scale_tier().unwrap(),
-        BrainScaleTier::Standard2048
-    );
-    assert_eq!(
-        breed.checkpoint.capacity_class_id,
-        BrainCapacityClass::N2048_ID
-    );
-    let catalog_choices = choices(&catalog);
-    assert_eq!(catalog_choices.len(), 1);
-    assert_eq!(catalog_choices[0].name, "Cinder Line");
-    assert_eq!(catalog_choices[0].tier, BrainScaleTier::Standard2048);
-    assert_eq!(catalog_choices[0].badge, "N2048");
-    drop(app);
+            tier,
+            SensorProfile::GroundedObjectSlotsV1,
+            alife_archive::LineageLibraryConfig::profile_default(root.join("source-lineage")),
+            format!("source-{label}-world"),
+            ArchiveLearnedCapturePolicy::GeneticOnly,
+        )
+        .unwrap();
+        let catalog = root.join("founder-breeds");
+        let directory = catalog.join(format!("breed-{label}"));
+        fs::create_dir_all(&directory).unwrap();
+        let manifest_path = directory.join("breed.json");
+        let mut app = bevy::prelude::App::new();
+        app.insert_non_send_resource(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
+        crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
+        let name_owned = breed_name.to_string();
+        crate::bevy_shell::run_authoritative_command(app.world_mut(), move |rt| {
+            assert_eq!(std::thread::current().name(), Some("alife-authoritative-tick"));
+            promote(rt, OrganismId(2), &name_owned, &directory, None)
+        })
+        .unwrap();
+        let breed = read(&manifest_path).unwrap();
+        assert_eq!(breed.name, breed_name);
+        assert_eq!(breed.brain_scale_tier().unwrap(), tier);
+        assert_eq!(breed.checkpoint.capacity_class_id, tier.default_class_id());
+        let catalog_choices = choices(&catalog);
+        assert_eq!(catalog_choices.len(), 1);
+        assert_eq!(catalog_choices[0].badge, expected_badge);
+        drop(app);
 
-    let mut target = crate::create_canonical_new_game_runtime_with_founder(
-        request(60832, 1, "target.json"),
-        NewGameFounderSelection::DurableLearnedFounder { manifest_path },
-    )
-    .unwrap();
-    let restored = alife_world::PortableSaveFile::from_json_file(&target.save_path).unwrap();
-    assert_eq!(restored, target.exact_save);
-    assert_eq!(restored.world.tick, Tick::ZERO);
-    assert_eq!(restored.config.brain_class, BrainScaleTier::Standard2048);
-    assert_eq!(restored.creatures.len(), 1);
-    assert_eq!(
-        restored.creatures[0].brain_class,
-        BrainScaleTier::Standard2048
-    );
-    assert_eq!(restored.creatures[0].genome_id, breed.genome.id);
-    let gpu_brain = restored.creatures[0].gpu_brain.as_ref().unwrap();
-    assert_eq!(gpu_brain.capacity_class_id, BrainCapacityClass::N2048_ID);
-    assert!(gpu_brain.exact_cognitive_state.is_some());
-    target.runtime.tick().unwrap();
-    assert_eq!(target.runtime.world().tick(), Tick::new(1));
-    drop(target);
-    fs::remove_dir_all(root).unwrap();
+        let mut target = crate::create_canonical_new_game_runtime_with_founder(
+            request(seed + 1, 1, "target.json"),
+            NewGameFounderSelection::DurableLearnedFounder { manifest_path },
+        )
+        .unwrap();
+        let restored = alife_world::PortableSaveFile::from_json_file(&target.save_path).unwrap();
+        assert_eq!(restored, target.exact_save);
+        assert_eq!(restored.world.tick, Tick::ZERO);
+        assert_eq!(restored.config.brain_class, tier);
+        assert_eq!(restored.creatures.len(), 1);
+        assert_eq!(restored.creatures[0].brain_class, tier);
+        assert_eq!(restored.creatures[0].genome_id, breed.genome.id);
+        let gpu_brain = restored.creatures[0].gpu_brain.as_ref().unwrap();
+        assert_eq!(gpu_brain.capacity_class_id, tier.default_class_id());
+        assert!(gpu_brain.exact_cognitive_state.is_some());
+        if tick_after_restore {
+            target.runtime.tick().unwrap();
+            assert_eq!(target.runtime.world().tick(), Tick::new(1));
+        }
+        drop(target);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn promoted_adult_becomes_an_exact_healthy_founder_in_another_world() {
+        assert_promoted_adult_founds_world(
+            "nano",
+            BrainScaleTier::Nano512,
+            NewGameFounderSelection::BuiltinNano512,
+            60731,
+            "Meadow Line",
+            "N512",
+            false,
+        );
+    }
+
+    #[test]
+    fn promoted_standard2048_adult_founds_and_reloads_standard2048_world() {
+        assert_promoted_adult_founds_world(
+            "n2048",
+            BrainScaleTier::Standard2048,
+            NewGameFounderSelection::BuiltinStandard2048,
+            60831,
+            "Cinder Line",
+            "N2048",
+            true,
+        );
+    }
 }

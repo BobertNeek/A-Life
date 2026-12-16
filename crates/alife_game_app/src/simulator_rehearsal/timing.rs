@@ -71,22 +71,15 @@ impl RunTiming {
     }
 
     pub fn collection_deadline(&self) -> Instant {
-        self.started
-            + self
-                .collection_limit
-                .min(self.total_limit.unwrap_or(self.collection_limit))
+        self.started + self.collection_limit.min(self.total_limit.unwrap_or(self.collection_limit))
     }
 
     pub fn deadline(&self, fallback: Instant) -> Instant {
-        self.total_limit
-            .map_or(fallback, |limit| fallback.min(self.started + limit))
+        self.total_limit.map_or(fallback, |limit| fallback.min(self.started + limit))
     }
 
     pub fn check(&self) -> Result<()> {
-        if self
-            .total_limit
-            .is_some_and(|limit| self.elapsed() >= limit)
-        {
+        if self.total_limit.is_some_and(|limit| self.elapsed() >= limit) {
             return Err("whole-process qualification allowance expired".into());
         }
         Ok(())
@@ -120,17 +113,12 @@ impl RunTiming {
             // handle across stages (including Windows owner release).
             let mut event = serde_json::to_vec(&*state)?;
             event.push(b'\n');
-            let mut journal = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(output.join("stage-timing.jsonl"))?;
+            let mut journal =
+                std::fs::OpenOptions::new().create(true).append(true).open(output.join("stage-timing.jsonl"))?;
             journal.write_all(&event)?;
             journal.sync_data()?;
             drop(journal);
-            std::fs::write(
-                output.join("stage-timing.json"),
-                serde_json::to_vec_pretty(&*state)?,
-            )?;
+            std::fs::write(output.join("stage-timing.json"), serde_json::to_vec_pretty(&*state)?)?;
         }
         Ok(())
     }
@@ -179,11 +167,7 @@ impl RunTiming {
             assert_eq!(state.active.pop(), Some(id));
             let stage = &mut state.stages[id];
             stage.elapsed_seconds = Some(self.elapsed().saturating_sub(start).as_secs_f64());
-            stage.status = if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            };
+            stage.status = if result.is_ok() { "completed" } else { "failed" };
             stage.error = result.as_ref().err().map(ToString::to_string);
         }
         self.persist()?;
@@ -199,11 +183,7 @@ impl RunTiming {
         });
         {
             let mut state = self.state.borrow_mut();
-            state.status = if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            };
+            state.status = if result.is_ok() { "completed" } else { "failed" };
             state.error = result.as_ref().err().map(ToString::to_string);
         }
         let result = self.persist().and(result).and_then(|value| {
@@ -217,9 +197,7 @@ impl RunTiming {
                 match std::fs::remove_file(marker) {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => {
-                        return Err(format!("{error}; completion-marker removal failed: {e}").into())
-                    }
+                    Err(e) => return Err(format!("{error}; completion-marker removal failed: {e}").into()),
                 }
             }
             let mut state = self.state.borrow_mut();
@@ -232,11 +210,7 @@ impl RunTiming {
     }
 }
 
-pub(super) fn optional_stage<T>(
-    timing: Option<&RunTiming>,
-    name: &str,
-    work: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+pub(super) fn optional_stage<T>(timing: Option<&RunTiming>, name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
     match timing {
         Some(timing) => timing.stage(name, work),
         None => work(),

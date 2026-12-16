@@ -1,6 +1,4 @@
-use alife_core::{
-    CandidateObservationRef, PerceptionFrame, CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
-};
+use alife_core::{CandidateObservationRef, PerceptionFrame, CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES};
 
 use super::{
     GpuBrainSlot, GpuBrainSlotRecord, GpuCandidateRecord, GpuClosedLoopError, GpuPerceptionHeader,
@@ -42,9 +40,7 @@ impl GpuPerceptionUpload {
         if active_activation_side > 1 {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
-        frame
-            .validate()
-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+        frame.validate().map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         if u32::from(frame.sensor_profile().raw()) != slot.sensor_profile_raw()
             || frame.grounded_orientation_repertoire() != slot.grounded_orientation_repertoire()
         {
@@ -52,8 +48,8 @@ impl GpuPerceptionUpload {
         }
         let record = slot.record();
         record.validate_slice_a()?;
-        let decoder_input_stride = usize::try_from(slot.decoder_input_stride())
-            .map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
+        let decoder_input_stride =
+            usize::try_from(slot.decoder_input_stride()).map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
         if !(CANDIDATE_FEATURE_COUNT..=64).contains(&decoder_input_stride) {
             return Err(GpuClosedLoopError::LayoutMismatch);
         }
@@ -95,9 +91,8 @@ impl GpuPerceptionUpload {
                 effort_q16: (candidate.required_effort.raw() * 65535.0).round() as u32,
             });
         }
-        let mut frame_payload_words = Vec::with_capacity(
-            FIXED_FRAME_LANES as usize + 256 + frame.candidates().len() * decoder_input_stride,
-        );
+        let mut frame_payload_words =
+            Vec::with_capacity(FIXED_FRAME_LANES as usize + 256 + frame.candidates().len() * decoder_input_stride);
         frame_payload_words.extend(frame.sensory().channels.as_flat_array().map(f32::to_bits));
         let body = frame.body().neural_projection(frame.sensor_profile());
         frame_payload_words.extend(
@@ -122,19 +117,11 @@ impl GpuPerceptionUpload {
         frame_payload_words.extend(frame.homeostasis().hormones.to_array().map(f32::to_bits));
         for candidate in frame.candidates() {
             frame_payload_words.extend(candidate.features.0.map(f32::to_bits));
-            frame_payload_words.resize(
-                frame_payload_words.len() + decoder_input_stride - CANDIDATE_FEATURE_COUNT,
-                0,
-            );
+            frame_payload_words.resize(frame_payload_words.len() + decoder_input_stride - CANDIDATE_FEATURE_COUNT, 0);
         }
         // Context banks follow candidate lanes, preserving the existing 77-lane
         // sensory/body ABI and decoder feature offsets.
-        frame_payload_words.extend(
-            frame
-                .sensory()
-                .language_prior_neural_lanes()
-                .map(f32::to_bits),
-        );
+        frame_payload_words.extend(frame.sensory().language_prior_neural_lanes().map(f32::to_bits));
         if frame.sensor_profile() == alife_core::SensorProfile::GroundedTerrainObjectPortsV2 {
             let object_lanes = alife_core::visible_object_neural::visible_object_neural_lanes(
                 frame.sensor_profile(),
@@ -144,9 +131,7 @@ impl GpuPerceptionUpload {
             frame_payload_words.extend(object_lanes.map(f32::to_bits));
         }
         if frame_payload_words.len() < FIXED_FRAME_LANES as usize
-            || frame_payload_words
-                .iter()
-                .any(|bits| !f32::from_bits(*bits).is_finite())
+            || frame_payload_words.iter().any(|bits| !f32::from_bits(*bits).is_finite())
         {
             return Err(GpuClosedLoopError::NonFinitePayload);
         }
@@ -167,21 +152,13 @@ impl GpuPerceptionUpload {
             offset_domain: GpuOffsetDomain::Local,
         })
     }
-    pub fn validate_against(
-        &self,
-        frame: &PerceptionFrame,
-        slot: &GpuBrainSlot,
-    ) -> Result<(), GpuClosedLoopError> {
+    pub fn validate_against(&self, frame: &PerceptionFrame, slot: &GpuBrainSlot) -> Result<(), GpuClosedLoopError> {
         self.header.validate_layout_for_slot(slot.record())?;
         if self.header.active_activation_side > 1 || self.header.reserved != 0 {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
         let mut expected = Self::try_from_frame(frame, slot, self.header.active_activation_side)?;
-        if let GpuOffsetDomain::Rebased {
-            dispatch_base,
-            frame_base,
-        } = self.offset_domain
-        {
+        if let GpuOffsetDomain::Rebased { dispatch_base, frame_base } = self.offset_domain {
             expected.rebase(dispatch_base, frame_base)?;
         }
         if self != &expected {
@@ -191,11 +168,7 @@ impl GpuPerceptionUpload {
         }
     }
     /// Rebase local dispatch and frame offsets exactly once when appending to shared heaps.
-    pub fn rebase(
-        &mut self,
-        dispatch_word_base: u32,
-        frame_word_base: u32,
-    ) -> Result<(), GpuClosedLoopError> {
+    pub fn rebase(&mut self, dispatch_word_base: u32, frame_word_base: u32) -> Result<(), GpuClosedLoopError> {
         if self.offset_domain != GpuOffsetDomain::Local {
             return Err(GpuClosedLoopError::InvalidOffsetDomain);
         }
@@ -204,17 +177,12 @@ impl GpuPerceptionUpload {
             .candidate_offset
             .checked_add(dispatch_word_base)
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let sensory_offset = self
-            .header
-            .sensory_offset
-            .checked_add(frame_word_base)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let sensory_offset =
+            self.header.sensory_offset.checked_add(frame_word_base).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         // Validate every addition before mutation, preserving atomic rejection
         // without allocating temporary offsets for each live tick.
         for row in &self.candidates {
-            row.feature_offset
-                .checked_add(frame_word_base)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            row.feature_offset.checked_add(frame_word_base).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         }
         self.header.candidate_offset = candidate_offset;
         self.header.sensory_offset = sensory_offset;
@@ -222,10 +190,8 @@ impl GpuPerceptionUpload {
             row.feature_offset += frame_word_base;
         }
         self.frame_binding.perception_header_index = dispatch_word_base;
-        self.offset_domain = GpuOffsetDomain::Rebased {
-            dispatch_base: dispatch_word_base,
-            frame_base: frame_word_base,
-        };
+        self.offset_domain =
+            GpuOffsetDomain::Rebased { dispatch_base: dispatch_word_base, frame_base: frame_word_base };
         Ok(())
     }
 
@@ -235,10 +201,7 @@ impl GpuPerceptionUpload {
 }
 
 impl GpuPerceptionHeader {
-    pub fn validate_layout_for_slot(
-        &self,
-        slot: &GpuBrainSlotRecord,
-    ) -> Result<(), GpuClosedLoopError> {
+    pub fn validate_layout_for_slot(&self, slot: &GpuBrainSlotRecord) -> Result<(), GpuClosedLoopError> {
         if self.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
             || slot.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
         {

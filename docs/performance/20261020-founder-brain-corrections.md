@@ -210,7 +210,7 @@ The test retains the original six complete-batch digests after restoring those
 recorded historical identity fields and repacking their checksums and duplicate
 payloads. It additionally asserts six complete, unmodified current-batch digests.
 Neither comparison omits fields. Exact hashes and phenotype evidence digests
-are retained in the [baseline receipt](evidence/20261020-founder-brain-projection-baselines.json).
+are retained in the [baseline receipt](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/evidence/20261020-founder-brain-projection-baselines.json).
 
 Reproduction commands (no `gpu-tests`, window, or physical adapter request):
 

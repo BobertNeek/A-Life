@@ -3,8 +3,8 @@
 use crate::{ActivationFunction, AlphaStoragePolicy, BrainGenome, ScaffoldContractError};
 
 use super::{
-    BrainCapacityClass, BrainPhenotype, CompiledBudgets, GlobalPhenotypeBudgetReceipt,
-    NeuronDynamics, PhenotypeCompilerInputs,
+    BrainCapacityClass, BrainPhenotype, CompiledBudgets, GlobalPhenotypeBudgetReceipt, NeuronDynamics,
+    PhenotypeCompilerInputs,
 };
 
 pub(super) fn compile(
@@ -49,32 +49,20 @@ fn compile_inner(
     } else if capacity.id() == BrainCapacityClass::N2048_ID {
         crate::N2048FoundationLayoutV1::lobe_layout()
     } else {
-        super::layout_compile::compile_layout(
-            genome,
-            development,
-            capacity.execution().max_neurons(),
-        )?
+        super::layout_compile::compile_layout(genome, development, capacity.execution().max_neurons())?
     };
-    let encoder = if inputs
-        .foundation_abi()
-        .n2048_experimental_graph()
-        .is_some_and(|r| r.uses_anchored_sensor_layout())
+    let encoder = if inputs.foundation_abi().n2048_experimental_graph().is_some_and(|r| r.uses_anchored_sensor_layout())
     {
-        super::io_compile::compile_anchored_encoder_v2(
-            genome,
-            development,
-            &layout,
-            inputs.sensor_profile(),
-        )?
+        super::io_compile::compile_anchored_encoder_v2(genome, development, &layout, inputs.sensor_profile())?
     } else {
         super::io_compile::compile_encoder(genome, development, &layout, inputs.sensor_profile())?
     };
-    let (mut projections, mut synapses, mut receipts) =
-        if inputs.foundation_abi().n2048_experimental_graph().is_some() {
-            super::topology_compile::compile_n2048_experimental(genome, &layout, capacity)?
-        } else {
-            super::topology_compile::compile_recurrent(genome, &layout, capacity)?
-        };
+    let (mut projections, mut synapses, mut receipts) = if inputs.foundation_abi().n2048_experimental_graph().is_some()
+    {
+        super::topology_compile::compile_n2048_experimental(genome, &layout, capacity)?
+    } else {
+        super::topology_compile::compile_recurrent(genome, &layout, capacity)?
+    };
     let decoders = super::io_compile::compile_decoders(
         genome,
         development,
@@ -91,34 +79,23 @@ fn compile_inner(
         let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
         let episodic = layout
             .region(crate::LobeKind::MemoryInterface)
-            .filter(|region| {
-                region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_LANE_COUNT)
-            })
+            .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_LANE_COUNT))
             .ok_or_else(compile_error)?;
         let core = layout
             .region(crate::LobeKind::TemporalPredictive)
-            .filter(|region| {
-                region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_FAMILY_COUNT)
-            })
+            .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_FAMILY_COUNT))
             .ok_or_else(compile_error)?;
-        let mut cognitive_synapses =
-            Vec::with_capacity(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize);
+        let mut cognitive_synapses = Vec::with_capacity(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize);
         for raw in 0_u8..crate::COGNITIVE_CHANNEL_FAMILY_COUNT {
             let family = crate::CandidateActionFamily::try_from_raw(raw)?;
             for lane in crate::COGNITIVE_CHANNEL_LANE_START..crate::COGNITIVE_CHANNEL_LANE_END {
                 let motor_index = u16::from(raw);
-                let source = episodic.start
-                    + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len;
+                let source = episodic.start + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len;
                 let target = core.start + u32::from(motor_index);
                 cognitive_synapses.push(super::CompiledSynapse::new(
                     source,
                     target,
-                    super::io_compile::genetic_weight(
-                        genome.genetic_prior_seed,
-                        route_index,
-                        source,
-                        target,
-                    ),
+                    super::io_compile::genetic_weight(genome.genetic_prior_seed, route_index, source, target),
                     super::topology_compile::inherited_memory_decoder_alpha(genome),
                     route_index,
                     super::CompiledSynapseKind::Decoder(super::DecoderSynapseCoordinate::new(
@@ -158,34 +135,12 @@ fn compile_inner(
         });
     }
     super::topology_compile::validate_alpha_matches(genome, &projections, &synapses, &layout)?;
-    let learning = super::learning::compile_learning_plans(
-        genome,
-        development,
-        capacity,
-        &projections,
-        &mut synapses,
-    )?;
-
-    let recurrent = receipts
-        .iter()
-        .map(|receipt| receipt.recurrent_synapses)
-        .sum::<u32>();
-    let action = receipts
-        .iter()
-        .map(|receipt| receipt.action_decoder_synapses)
-        .sum::<u32>();
-    let memory = receipts
-        .iter()
-        .map(|receipt| receipt.memory_decoder_synapses)
-        .sum::<u32>();
-    let active_tiles = receipts
-        .iter()
-        .map(|receipt| receipt.active_tiles)
-        .sum::<u32>();
-    let total = recurrent
-        .checked_add(action)
-        .and_then(|value| value.checked_add(memory))
-        .ok_or_else(compile_error)?;
+    let learning = super::learning::compile_learning_plans(genome, development, capacity, &projections, &mut synapses)?;
+    let recurrent = receipts.iter().map(|receipt| receipt.recurrent_synapses).sum::<u32>();
+    let action = receipts.iter().map(|receipt| receipt.action_decoder_synapses).sum::<u32>();
+    let memory = receipts.iter().map(|receipt| receipt.memory_decoder_synapses).sum::<u32>();
+    let active_tiles = receipts.iter().map(|receipt| receipt.active_tiles).sum::<u32>();
+    let total = recurrent.checked_add(action).and_then(|value| value.checked_add(memory)).ok_or_else(compile_error)?;
     let execution = capacity.execution();
     let budgets = CompiledBudgets {
         capacity_class_id: capacity.id(),
@@ -214,17 +169,11 @@ fn compile_inner(
         },
     };
     budgets.validate_against(capacity)?;
-    let motor = layout
-        .region(crate::LobeKind::ActionPlanning)
-        .filter(|region| region.enabled)
-        .ok_or_else(compile_error)?;
+    let motor =
+        layout.region(crate::LobeKind::ActionPlanning).filter(|region| region.enabled).ok_or_else(compile_error)?;
     let dynamics: Vec<NeuronDynamics> = (0..execution.max_neurons())
         .map(|neuron| {
-            let bias = if motor.contains_neuron(neuron) {
-                0.05
-            } else {
-                0.0
-            };
+            let bias = if motor.contains_neuron(neuron) { 0.05 } else { 0.0 };
             NeuronDynamics::new(bias, 0.25, ActivationFunction::Tanh, 0.95, 0.01, 1.0)
         })
         .collect();
@@ -240,9 +189,7 @@ fn compile_inner(
             {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
-            for (global_index, (synapse, weight)) in
-                synapses.iter_mut().zip(foundation.weights()).enumerate()
-            {
+            for (global_index, (synapse, weight)) in synapses.iter_mut().zip(foundation.weights()).enumerate() {
                 let Some(overlay_seed) = overlay_seed else {
                     synapse.set_genetic_weight(*weight);
                     continue;
@@ -252,10 +199,7 @@ fn compile_inner(
                     .ok_or(ScaffoldContractError::PhenotypeCompile)?;
                 let delta = genome_weight_delta(overlay_seed, global_index as u32);
                 let mut composed = *weight + delta;
-                match inputs
-                    .foundation_abi()
-                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                {
+                match inputs.foundation_abi().genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
                     super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
                         composed = -0.000_1;
                     }
@@ -294,9 +238,7 @@ fn compile_inner(
             } else {
                 foundation.validate_against(&coordinate_plan)?;
             }
-            for (global_index, (synapse, weight)) in
-                synapses.iter_mut().zip(foundation.weights()).enumerate()
-            {
+            for (global_index, (synapse, weight)) in synapses.iter_mut().zip(foundation.weights()).enumerate() {
                 let projection = projections
                     .get(usize::from(synapse.route_index()))
                     .ok_or(ScaffoldContractError::PhenotypeCompile)?;
@@ -305,22 +247,12 @@ fn compile_inner(
                 {
                     0.0
                 } else {
-                    genome_weight_delta(
-                        overlay_seed.unwrap_or(genome.genetic_prior_seed),
-                        global_index as u32,
-                    )
+                    genome_weight_delta(overlay_seed.unwrap_or(genome.genetic_prior_seed), global_index as u32)
                 };
                 let exact_candidate = inputs.n2048_candidate_asset().is_some()
                     || inputs.foundation_abi().n2048_experimental_graph().is_some();
-                let mut composed = if exact_candidate {
-                    *weight
-                } else {
-                    *weight + delta
-                };
-                match inputs
-                    .foundation_abi()
-                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                {
+                let mut composed = if exact_candidate { *weight } else { *weight + delta };
+                match inputs.foundation_abi().genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
                     super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
                         composed = -0.000_1;
                     }
@@ -341,12 +273,10 @@ fn compile_inner(
                 synapse.set_genetic_weight(composed);
             }
         }
-    } else if inputs.legacy_foundation_compatibility_abi().is_some()
-        || inputs.migrated_n2048_foundation_v1().is_some()
+    } else if inputs.legacy_foundation_compatibility_abi().is_some() || inputs.migrated_n2048_foundation_v1().is_some()
     {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
-
     BrainPhenotype::try_new(
         inputs,
         capacity,
@@ -368,10 +298,7 @@ fn compile_inner(
     )
 }
 
-fn validate_supported_inputs(
-    genome: &BrainGenome,
-    capacity: &BrainCapacityClass,
-) -> Result<(), ScaffoldContractError> {
+fn validate_supported_inputs(genome: &BrainGenome, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
     if genome.brain_class_id != capacity.id()
         || genome.alpha_mask.storage_policy != AlphaStoragePolicy::HierarchicalSparse
         || genome.alpha_mask.dense_reference_opt_in
@@ -404,8 +331,7 @@ fn splitmix64(mut value: u64) -> u64 {
 fn builtin_birth_distance_weight(synapse: &super::CompiledSynapse, weight: f32) -> f32 {
     match synapse.kind() {
         super::CompiledSynapseKind::Decoder(coordinate)
-            if coordinate.head() == super::DecoderHeadKind::ActionCandidate
-                && coordinate.input_lane() == 2 =>
+            if coordinate.head() == super::DecoderHeadKind::ActionCandidate && coordinate.input_lane() == 2 =>
         {
             -weight.abs()
         }

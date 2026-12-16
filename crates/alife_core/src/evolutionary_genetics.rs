@@ -3,13 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    validate_finite, BiochemicalPhenotype, BrainCapacityClass, BrainClassId, BrainGenome,
-    CriticalPeriod, CrossoverPolicy, DevelopmentStage, DevelopmentState, DevelopmentalMilestone,
-    DevelopmentalSchedule, EndocrineProfile, EndocrineSnapshot, GenomeId, HomeostaticParameters,
-    InheritancePolicy, InnatePriorityGenes, LanguageTokenId, LineageId, LobeKind,
-    LobeRatioOverride, LobeRatioPlan, MotorAffordanceGene, MotorAffordanceKind, MutationRates,
-    NormalizedScalar, ProjectionPlasticityMask, ScaffoldContractError, SchemaKind,
-    SensorChannelGene, SensorChannelKind, SensorLayoutGene, Tick, Validate,
+    validate_finite, BiochemicalPhenotype, BrainCapacityClass, BrainClassId, BrainGenome, CriticalPeriod,
+    CrossoverPolicy, DevelopmentStage, DevelopmentState, DevelopmentalMilestone, DevelopmentalSchedule,
+    EndocrineProfile, EndocrineSnapshot, GenomeId, HomeostaticParameters, InheritancePolicy, InnatePriorityGenes,
+    LanguageTokenId, LineageId, LobeKind, LobeRatioOverride, LobeRatioPlan, MotorAffordanceGene, MotorAffordanceKind,
+    MutationRates, NormalizedScalar, ProjectionPlasticityMask, ScaffoldContractError, SchemaKind, SensorChannelGene,
+    SensorChannelKind, SensorLayoutGene, Tick, Validate,
 };
 
 pub const CREATURE_GENOME_SCHEMA_VERSION: u16 = 3;
@@ -32,11 +31,9 @@ impl ContinuousLocus {
     pub fn midpoint_value(maternal: f32, paternal: f32) -> f32 {
         maternal.mul_add(0.5, paternal * 0.5)
     }
-
     pub fn mean(maternal: f32, paternal: f32) -> Result<Self, ScaffoldContractError> {
         Self::with_bounds(maternal, paternal, 0.0, 1.0, 0.5)
     }
-
     pub fn with_bounds(
         maternal: f32,
         paternal: f32,
@@ -44,23 +41,13 @@ impl ContinuousLocus {
         upper: f32,
         maternal_weight: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let locus = Self {
-            maternal,
-            paternal,
-            lower,
-            upper,
-            maternal_weight,
-        };
+        let locus = Self { maternal, paternal, lower, upper, maternal_weight };
         locus.validate_contract()?;
         Ok(locus)
     }
-
     pub fn expressed(self) -> Result<f32, ScaffoldContractError> {
         self.validate_contract()?;
-        let value = self.maternal.mul_add(
-            self.maternal_weight,
-            self.paternal * (1.0 - self.maternal_weight),
-        );
+        let value = self.maternal.mul_add(self.maternal_weight, self.paternal * (1.0 - self.maternal_weight));
         validate_finite(value)?;
         if (self.lower..=self.upper).contains(&value) {
             Ok(value)
@@ -72,13 +59,7 @@ impl ContinuousLocus {
 
 impl Validate for ContinuousLocus {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for value in [
-            self.maternal,
-            self.paternal,
-            self.lower,
-            self.upper,
-            self.maternal_weight,
-        ] {
+        for value in [self.maternal, self.paternal, self.lower, self.upper, self.maternal_weight] {
             validate_finite(value)?;
         }
         if self.lower >= self.upper
@@ -134,12 +115,8 @@ impl<T: Copy + PartialEq> DiscreteLocus<T> {
             return DiscreteExpression::Codominant(self.maternal.value, self.paternal.value);
         }
         match (self.maternal.dominance, self.paternal.dominance) {
-            (AlleleDominance::Dominant, AlleleDominance::Recessive) => {
-                DiscreteExpression::Single(self.maternal.value)
-            }
-            (AlleleDominance::Recessive, AlleleDominance::Dominant) => {
-                DiscreteExpression::Single(self.paternal.value)
-            }
+            (AlleleDominance::Dominant, AlleleDominance::Recessive) => DiscreteExpression::Single(self.maternal.value),
+            (AlleleDominance::Recessive, AlleleDominance::Dominant) => DiscreteExpression::Single(self.paternal.value),
             _ => DiscreteExpression::Codominant(self.maternal.value, self.paternal.value),
         }
     }
@@ -224,7 +201,11 @@ pub enum MutationRecord {
         after: u16,
     },
     /// Mutation to an inherited V2 genetic synapse weight, not lifetime learning.
-    GeneticWeight { index: u16, before: f32, after: f32 },
+    GeneticWeight {
+        index: u16,
+        before: f32,
+        after: f32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,12 +218,7 @@ pub struct GeneticLineageProvenance {
 
 impl GeneticLineageProvenance {
     fn founder(seed: u64) -> Self {
-        Self {
-            conception_seed: seed,
-            ordinary_birth: false,
-            recombination: Vec::new(),
-            mutations: Vec::new(),
-        }
+        Self { conception_seed: seed, ordinary_birth: false, recombination: Vec::new(), mutations: Vec::new() }
     }
 }
 
@@ -251,8 +227,7 @@ impl Validate for GeneticLineageProvenance {
         if self.conception_seed == 0
             || self.mutations.len() > MAX_MUTATION_RECORDS
             || (self.ordinary_birth && self.recombination.len() != 6)
-            || (!self.ordinary_birth
-                && (!self.recombination.is_empty() || !self.mutations.is_empty()))
+            || (!self.ordinary_birth && (!self.recombination.is_empty() || !self.mutations.is_empty()))
         {
             return Err(ScaffoldContractError::MutationOverflow);
         }
@@ -278,13 +253,7 @@ impl Validate for GeneticLineageProvenance {
         }
         for record in &self.mutations {
             match *record {
-                MutationRecord::Continuous {
-                    before,
-                    after,
-                    lower,
-                    upper,
-                    ..
-                } => {
+                MutationRecord::Continuous { before, after, lower, upper, .. } => {
                     for value in [before, after, lower, upper] {
                         validate_finite(value)?;
                     }
@@ -300,11 +269,7 @@ impl Validate for GeneticLineageProvenance {
                     return Err(ScaffoldContractError::MutationOverflow);
                 }
                 MutationRecord::Discrete { .. } => {}
-                MutationRecord::GeneticWeight {
-                    index,
-                    before,
-                    after,
-                } => {
+                MutationRecord::GeneticWeight { index, before, after } => {
                     validate_finite(before)?;
                     validate_finite(after)?;
                     if usize::from(index) >= 32_768 || before.to_bits() == after.to_bits() {
@@ -323,10 +288,7 @@ pub struct BodyChromosome {
     pub metabolic_efficiency: ContinuousLocus,
     /// Log2 reserve turnover per biological workload, bounded to [-10, 0].
     /// Zero preserves legacy economics; logarithmic mutation stays positive.
-    #[serde(
-        default = "legacy_metabolic_turnover",
-        skip_serializing_if = "is_legacy_metabolic_turnover"
-    )]
+    #[serde(default = "legacy_metabolic_turnover", skip_serializing_if = "is_legacy_metabolic_turnover")]
     pub metabolic_turnover_log2: ContinuousLocus,
     pub sensory_acuity: ContinuousLocus,
     pub movement_efficiency: ContinuousLocus,
@@ -339,8 +301,7 @@ pub struct BodyChromosome {
 
 impl Validate for BodyChromosome {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.metabolic_turnover_log2.lower != -10.0 || self.metabolic_turnover_log2.upper != 0.0
-        {
+        if self.metabolic_turnover_log2.lower != -10.0 || self.metabolic_turnover_log2.upper != 0.0 {
             return Err(ScaffoldContractError::InvalidGeneticBounds);
         }
         validate_loci(&[
@@ -358,13 +319,7 @@ impl Validate for BodyChromosome {
 }
 
 fn legacy_metabolic_turnover() -> ContinuousLocus {
-    ContinuousLocus {
-        maternal: 0.0,
-        paternal: 0.0,
-        lower: -10.0,
-        upper: 0.0,
-        maternal_weight: 0.5,
-    }
+    ContinuousLocus { maternal: 0.0, paternal: 0.0, lower: -10.0, upper: 0.0, maternal_weight: 0.5 }
 }
 
 fn is_legacy_metabolic_turnover(value: &ContinuousLocus) -> bool {
@@ -403,10 +358,8 @@ impl Default for BrainConstructionChromosome {
         Self {
             maternal_distance_gain: 1.0,
             paternal_distance_gain: 1.0,
-            maternal_architecture:
-                crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
-            paternal_architecture:
-                crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
+            maternal_architecture: crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
+            paternal_architecture: crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
             maternal_learning: crate::PlasticityGenomeParameters::canonical_default(),
             paternal_learning: crate::PlasticityGenomeParameters::canonical_default(),
         }
@@ -429,10 +382,7 @@ impl BrainConstructionChromosome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrainChromosome {
     /// Optional in old saves; these are construction parameters, never lifetime state.
-    #[serde(
-        default,
-        skip_serializing_if = "BrainConstructionChromosome::is_default"
-    )]
+    #[serde(default, skip_serializing_if = "BrainConstructionChromosome::is_default")]
     pub construction: BrainConstructionChromosome,
     pub brain_class: DiscreteLocus<BrainClassId>,
     pub sensory_lobe_ratio: ContinuousLocus,
@@ -453,9 +403,7 @@ impl BrainChromosome {
                 BrainCapacityClass::production_for_id(class_id)?;
                 Ok(class_id)
             }
-            DiscreteExpression::Codominant(_, _) => {
-                Err(ScaffoldContractError::IncompatibleGeneticClass)
-            }
+            DiscreteExpression::Codominant(_, _) => Err(ScaffoldContractError::IncompatibleGeneticClass),
         }
     }
 }
@@ -525,189 +473,93 @@ impl BiochemicalGraphChromosome {
         self.paternal.calibrate_continuous_signals()?;
         self.validate_contract()
     }
-
-    pub fn with_health_distress(mut self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_health_distress()?;
-        self.validate_contract()?;
-        Ok(self)
-    }
-
-    pub fn with_play_stimulation(
+    fn map_homolog(
         mut self,
         side: AlleleSide,
+        f: impl FnOnce(&BiochemicalPhenotype) -> Result<BiochemicalPhenotype, ScaffoldContractError>,
     ) -> Result<Self, ScaffoldContractError> {
         let homolog = match side {
             AlleleSide::Maternal => &mut self.maternal,
             AlleleSide::Paternal => &mut self.paternal,
         };
-        *homolog = homolog.clone().with_play_stimulation()?;
+        *homolog = f(homolog)?;
         self.validate_contract()?;
         Ok(self)
     }
-    /// Opt in a fresh inherited graph to social disapproval, distinct from injury.
-    pub fn with_social_disapproval_v1(
-        mut self,
-        side: AlleleSide,
-    ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_social_disapproval_v1()?;
-        self.validate_contract()?;
-        Ok(self)
+    pub fn with_health_distress(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_health_distress())
     }
-    pub fn with_player_reward(mut self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_player_reward()?;
-        self.validate_contract()?;
-        Ok(self)
+    pub fn with_play_stimulation(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_play_stimulation())
     }
-    /// Change construction genes explicitly, never a loaded organism's chemistry.
-    pub fn with_waking_recovery(mut self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_waking_recovery()?;
-        self.validate_contract()?;
-        Ok(self)
+    pub fn with_social_disapproval_v1(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_social_disapproval_v1())
     }
-    /// Explicit fresh-genotype rate calibration. Recombination and mutation use
-    /// the resulting ordinary graph genes; no runtime admission switch is added.
-    pub fn with_recovery_timescale_v1(
-        mut self,
-        side: AlleleSide,
-    ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_recovery_timescale_v1()?;
-        self.validate_contract()?;
-        Ok(self)
+    pub fn with_player_reward(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_player_reward())
     }
-
-    /// Explicit fresh research construction; never rewrites acquired chemistry.
-    pub fn with_awake_rest_recovery_v1(
-        mut self,
-        side: AlleleSide,
-    ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.clone().with_awake_rest_recovery_v1()?;
-        self.validate_contract()?;
-        Ok(self)
+    pub fn with_waking_recovery(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_waking_recovery())
     }
-
-    /// Inherit valuation alongside the chemistry graph, never lifetime rewards.
+    pub fn with_recovery_timescale_v1(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_recovery_timescale_v1())
+    }
+    pub fn with_awake_rest_recovery_v1(self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
+        self.map_homolog(side, |h| h.clone().with_awake_rest_recovery_v1())
+    }
     pub fn with_value_profile(
-        mut self,
+        self,
         side: AlleleSide,
         profile: crate::chemistry::BiologicalValueProfile,
     ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.with_value_profile(profile)?;
-        self.validate_contract()?;
-        Ok(self)
+        self.map_homolog(side, |h| h.with_value_profile(profile))
     }
-
     pub fn new(
         maternal: BiochemicalPhenotype,
         paternal: BiochemicalPhenotype,
         expressed_homolog: AlleleSide,
     ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            maternal,
-            paternal,
-            expressed_homolog,
-        };
+        let value = Self { maternal, paternal, expressed_homolog };
         value.validate_contract()?;
         Ok(value)
     }
-
-    /// Selected structural template. `CreatureGenome::express` blends matching
-    /// numeric parameters from both homologs before applying scalar modifiers.
     pub fn expressed(&self) -> &BiochemicalPhenotype {
         match self.expressed_homolog {
             AlleleSide::Maternal => &self.maternal,
             AlleleSide::Paternal => &self.paternal,
         }
     }
-
     pub fn with_reaction_rate(
-        mut self,
+        self,
         side: AlleleSide,
         reaction_index: usize,
         rate: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.with_reaction_rate(reaction_index, rate)?;
-        self.validate_contract()?;
-        Ok(self)
+        self.map_homolog(side, |h| h.with_reaction_rate(reaction_index, rate))
     }
-
-    /// Changes one inherited emitter without acquiring live concentration state.
     pub fn with_emitter_expression_floor(
-        mut self,
+        self,
         side: AlleleSide,
         emitter_index: usize,
         floor: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.with_emitter_expression_floor(emitter_index, floor)?;
-        self.validate_contract()?;
-        Ok(self)
+        self.map_homolog(side, |h| h.with_emitter_expression_floor(emitter_index, floor))
     }
-
-    /// Changes inherited sensitivity, never live chemical concentrations.
     pub fn with_emitter_gain(
-        mut self,
+        self,
         side: AlleleSide,
         emitter_index: usize,
         gain: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.with_emitter_gain(emitter_index, gain)?;
-        self.validate_contract()?;
-        Ok(self)
+        self.map_homolog(side, |h| h.with_emitter_gain(emitter_index, gain))
     }
-
-    /// Changes an inherited receptor setpoint without acquiring lifetime state.
     pub fn with_receptor_nominal(
-        mut self,
+        self,
         side: AlleleSide,
         receptor_index: usize,
         nominal: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let homolog = match side {
-            AlleleSide::Maternal => &mut self.maternal,
-            AlleleSide::Paternal => &mut self.paternal,
-        };
-        *homolog = homolog.with_receptor_nominal(receptor_index, nominal)?;
-        self.validate_contract()?;
-        Ok(self)
+        self.map_homolog(side, |h| h.with_receptor_nominal(receptor_index, nominal))
     }
 }
 
@@ -814,12 +666,7 @@ impl FoundationGeneticIdentity {
         compatibility_family_id: u64,
         brain_class_id: BrainClassId,
     ) -> Result<Self, ScaffoldContractError> {
-        let identity = Self {
-            foundation_id,
-            version,
-            compatibility_family_id,
-            brain_class_id,
-        };
+        let identity = Self { foundation_id, version, compatibility_family_id, brain_class_id };
         identity.validate_contract()?;
         Ok(identity)
     }
@@ -869,10 +716,7 @@ pub struct BodyPhenotype {
     pub frame: DiscreteExpression<BodyFrame>,
     pub size_scale: f32,
     pub metabolic_efficiency: f32,
-    #[serde(
-        default = "legacy_turnover_rate",
-        skip_serializing_if = "is_legacy_turnover_rate"
-    )]
+    #[serde(default = "legacy_turnover_rate", skip_serializing_if = "is_legacy_turnover_rate")]
     pub metabolic_turnover: f32,
     pub sensory_acuity: f32,
     pub movement_efficiency: f32,
@@ -925,12 +769,7 @@ pub struct ReproductionPhenotype {
 impl ReproductionPhenotype {
     /// Chemical response to an encountered potential mate, not a candidate score
     /// or a controller that selects the creature's actions.
-    pub fn mate_response(
-        &self,
-        own: &CreaturePhenotype,
-        other: &CreaturePhenotype,
-        health: f32,
-    ) -> f32 {
+    pub fn mate_response(&self, own: &CreaturePhenotype, other: &CreaturePhenotype, health: f32) -> f32 {
         let difference = ((own.body.size_scale - other.body.size_scale).abs()
             + (own.body.metabolic_efficiency - other.body.metabolic_efficiency).abs()
             + (own.body.appearance_hue - other.body.appearance_hue).abs())
@@ -1017,7 +856,6 @@ impl CreatureGenome {
         self.validate_contract()?;
         Ok(self)
     }
-
     pub fn with_nano512_action_credit_candidate(
         mut self,
         candidate: crate::Nano512ActionCreditCandidateV2,
@@ -1029,7 +867,6 @@ impl CreatureGenome {
         self.validate_contract()?;
         Ok(self)
     }
-
     pub fn early_mammal_founder(
         species_seed: u64,
         foundation: FoundationGeneticIdentity,
@@ -1090,15 +927,8 @@ impl CreatureGenome {
             },
             chemistry: ChemistryChromosome {
                 graph: {
-                    let reference = BiochemicalPhenotype::early_mammal_reference(
-                        EndocrineProfile::baseline(),
-                        0.75,
-                    )?;
-                    BiochemicalGraphChromosome::new(
-                        reference.clone(),
-                        reference,
-                        AlleleSide::Maternal,
-                    )?
+                    let reference = BiochemicalPhenotype::early_mammal_reference(EndocrineProfile::baseline(), 0.75)?;
+                    BiochemicalGraphChromosome::new(reference.clone(), reference, AlleleSide::Maternal)?
                 },
                 stress_baseline: ContinuousLocus::mean(0.18, 0.24)?,
                 reward_sensitivity: ContinuousLocus::mean(0.50, 0.58)?,
@@ -1158,16 +988,12 @@ impl CreatureGenome {
         if self.n2048_sensor_layout_seed != other.n2048_sensor_layout_seed {
             return false;
         }
-        match (
-            &self.n2048_foundation_candidate,
-            &other.n2048_foundation_candidate,
-        ) {
+        match (&self.n2048_foundation_candidate, &other.n2048_foundation_candidate) {
             (Some(a), Some(b))
                 if a.uses_n2048_anchored_sensor_layout()
                     && b.uses_n2048_anchored_sensor_layout()
                     && a.manifest().foundation_id() == b.manifest().foundation_id()
-                    && a.manifest().compatibility_family_id()
-                        == b.manifest().compatibility_family_id() =>
+                    && a.manifest().compatibility_family_id() == b.manifest().compatibility_family_id() =>
             {
                 let x = a.manifest();
                 let y = b.manifest();
@@ -1182,12 +1008,7 @@ impl CreatureGenome {
             (a, b) => a == b,
         }
     }
-
-    pub fn reproduce(
-        maternal: &Self,
-        paternal: &Self,
-        conception_seed: u64,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn reproduce(maternal: &Self, paternal: &Self, conception_seed: u64) -> Result<Self, ScaffoldContractError> {
         Self::reproduce_with_mutation(maternal, paternal, conception_seed, true)
     }
 
@@ -1204,10 +1025,8 @@ impl CreatureGenome {
         if conception_seed == 0
             || !maternal.compatible_n2048_foundation_assets(paternal)
             || maternal.nano512_readout_candidate != paternal.nano512_readout_candidate
-            || maternal.nano512_action_credit_candidate_v2
-                != paternal.nano512_action_credit_candidate_v2
-            || maternal.foundation.compatibility_family_id
-                != paternal.foundation.compatibility_family_id
+            || maternal.nano512_action_credit_candidate_v2 != paternal.nano512_action_credit_candidate_v2
+            || maternal.foundation.compatibility_family_id != paternal.foundation.compatibility_family_id
             || maternal.foundation.brain_class_id != paternal.foundation.brain_class_id
             || maternal.expressed_brain_class()? != paternal.expressed_brain_class()?
         {
@@ -1225,7 +1044,6 @@ impl CreatureGenome {
         {
             return Err(ScaffoldContractError::IncompatibleGeneticClass);
         }
-
         let mut settings = ReproductionSettings::from_parents(maternal, paternal)?;
         if !allow_mutation {
             settings.mutation_rate = 0.0;
@@ -1240,29 +1058,19 @@ impl CreatureGenome {
         let foundation = choose_child_foundation(maternal, paternal, &mut context.rng);
         let body = recombine_body(&maternal.body, &paternal.body, &mut context)?;
         let brain = recombine_brain(&maternal.brain, &paternal.brain, &mut context)?;
-        let chemistry =
-            recombine_chemistry(&maternal.chemistry, &paternal.chemistry, &mut context)?;
-        let development =
-            recombine_development(&maternal.development, &paternal.development, &mut context)?;
-        let reproduction =
-            recombine_reproduction(&maternal.reproduction, &paternal.reproduction, &mut context)?;
-        let predisposition = recombine_predisposition(
-            &maternal.predisposition,
-            &paternal.predisposition,
-            &mut context,
-        )?;
+        let chemistry = recombine_chemistry(&maternal.chemistry, &paternal.chemistry, &mut context)?;
+        let development = recombine_development(&maternal.development, &paternal.development, &mut context)?;
+        let reproduction = recombine_reproduction(&maternal.reproduction, &paternal.reproduction, &mut context)?;
+        let predisposition =
+            recombine_predisposition(&maternal.predisposition, &paternal.predisposition, &mut context)?;
         if context.mutations.len() > MAX_MUTATION_RECORDS {
             return Err(ScaffoldContractError::MutationOverflow);
         }
-        let id = GenomeId(nonzero_mix(
-            mixed_seed ^ context.rng.next_u64() ^ 0xC41D_6E00_0000_0001,
-        ));
+        let id = GenomeId(nonzero_mix(mixed_seed ^ context.rng.next_u64() ^ 0xC41D_6E00_0000_0001));
         let lineage_id = if maternal.lineage_id == paternal.lineage_id {
             maternal.lineage_id
         } else {
-            LineageId(nonzero_mix(
-                maternal.lineage_id.0 ^ paternal.lineage_id.0.rotate_left(29) ^ conception_seed,
-            ))
+            LineageId(nonzero_mix(maternal.lineage_id.0 ^ paternal.lineage_id.0.rotate_left(29) ^ conception_seed))
         };
         let mut genome = Self {
             schema_version: CREATURE_GENOME_SCHEMA_VERSION,
@@ -1293,10 +1101,8 @@ impl CreatureGenome {
             predisposition,
         };
         genome.validate_contract()?;
-        if let Some(asset) = maternal
-            .n2048_foundation_candidate
-            .as_ref()
-            .filter(|a| a.uses_n2048_anchored_sensor_layout())
+        if let Some(asset) =
+            maternal.n2048_foundation_candidate.as_ref().filter(|a| a.uses_n2048_anchored_sensor_layout())
         {
             let profile = asset.manifest().sensor_profile();
             let compile_child = if asset.is_n2048_signed_motor_v3() {
@@ -1304,24 +1110,19 @@ impl CreatureGenome {
             } else {
                 crate::PhenotypeCompiler::compile_n2048_anchored_v2_graph
             };
-            let compile_parent =
-                |parent: &Self| -> Result<crate::BrainPhenotype, ScaffoldContractError> {
-                    let expressed = parent.express()?;
-                    let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
-                    let development = expressed.development_state_at(age)?;
-                    let inherited = parent
-                        .n2048_foundation_candidate
-                        .as_ref()
-                        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                    Ok(
-                        crate::PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-                            expressed.brain_genome,
-                            development,
-                            inherited.clone(),
-                        )?
-                        .0,
-                    )
-                };
+            let compile_parent = |parent: &Self| -> Result<crate::BrainPhenotype, ScaffoldContractError> {
+                let expressed = parent.express()?;
+                let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
+                let development = expressed.development_state_at(age)?;
+                let inherited =
+                    parent.n2048_foundation_candidate.as_ref().ok_or(ScaffoldContractError::PhenotypeCompile)?;
+                Ok(crate::PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+                    expressed.brain_genome,
+                    development,
+                    inherited.clone(),
+                )?
+                .0)
+            };
             let left = compile_parent(maternal)?;
             let right = compile_parent(paternal)?;
             let expressed = genome.express()?;
@@ -1330,47 +1131,32 @@ impl CreatureGenome {
             let (child, _) = compile_child(expressed.brain_genome, development, profile)?;
             let same_coordinates = |parent: &crate::BrainPhenotype| {
                 parent.route_abi_digest() == child.route_abi_digest()
-                    && parent.persistent_address_map().digest()
-                        == child.persistent_address_map().digest()
+                    && parent.persistent_address_map().digest() == child.persistent_address_map().digest()
                     && parent.synapses().len() == child.synapses().len()
-                    && parent
-                        .synapses()
-                        .iter()
-                        .zip(child.synapses())
-                        .all(|(a, b)| {
-                            a.source() == b.source()
-                                && a.target() == b.target()
-                                && a.route_index() == b.route_index()
-                                && a.kind() == b.kind()
-                        })
+                    && parent.synapses().iter().zip(child.synapses()).all(|(a, b)| {
+                        a.source() == b.source()
+                            && a.target() == b.target()
+                            && a.route_index() == b.route_index()
+                            && a.kind() == b.kind()
+                    })
             };
             if !same_coordinates(&left) || !same_coordinates(&right) {
                 return Err(ScaffoldContractError::IncompatibleGeneticClass);
             }
-            let paternal_asset = paternal
-                .n2048_foundation_candidate
-                .as_ref()
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let paternal_asset =
+                paternal.n2048_foundation_candidate.as_ref().ok_or(ScaffoldContractError::PhenotypeCompile)?;
             // Inherit one genetic value per verified matching coordinate. These
             // are founder-genome values, never learned lifetime or fast state.
             let mut inherited_weights: Vec<f32> = asset
                 .weights()
                 .iter()
                 .zip(paternal_asset.weights())
-                .map(|(a, b)| {
-                    if a.to_bits() == b.to_bits() || context.rng.next_u64() & 1 == 0 {
-                        *a
-                    } else {
-                        *b
-                    }
-                })
+                .map(|(a, b)| if a.to_bits() == b.to_bits() || context.rng.next_u64() & 1 == 0 { *a } else { *b })
                 .collect();
             // Randomize the examination order: when the bounded provenance
             // budget is exhausted, every coordinate still has a fair chance.
             let mut mutation_order: Vec<usize> = (0..inherited_weights.len()).collect();
-            if context.settings.mutation_rate > 0.0
-                && genome.provenance.mutations.len() < MAX_MUTATION_RECORDS
-            {
+            if context.settings.mutation_rate > 0.0 && genome.provenance.mutations.len() < MAX_MUTATION_RECORDS {
                 for i in (1..mutation_order.len()).rev() {
                     let bound = (i as u64) + 1;
                     let threshold = bound.wrapping_neg() % bound;
@@ -1398,25 +1184,17 @@ impl CreatureGenome {
                         .iter()
                         .find(|p| p.route_index() == synapse.route_index())
                         .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                    after = match child
-                        .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                    {
-                        crate::GeneticWeightSignPolicy::StrictNegative => {
-                            -after.abs().max(f32::MIN_POSITIVE)
-                        }
+                    after = match child.genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
+                        crate::GeneticWeightSignPolicy::StrictNegative => -after.abs().max(f32::MIN_POSITIVE),
                         crate::GeneticWeightSignPolicy::Nonnegative => after.abs(),
                         _ => after,
                     };
                     if before.to_bits() != after.to_bits() {
-                        genome
-                            .provenance
-                            .mutations
-                            .push(MutationRecord::GeneticWeight {
-                                index: u16::try_from(index)
-                                    .map_err(|_| ScaffoldContractError::MutationOverflow)?,
-                                before,
-                                after,
-                            });
+                        genome.provenance.mutations.push(MutationRecord::GeneticWeight {
+                            index: u16::try_from(index).map_err(|_| ScaffoldContractError::MutationOverflow)?,
+                            before,
+                            after,
+                        });
                     }
                 }
                 inherited_weights[index] = after;
@@ -1427,17 +1205,15 @@ impl CreatureGenome {
             let expressed = genome.express()?;
             let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
             let development = expressed.development_state_at(age)?;
-            let (child_with_mutations, _) =
-                compile_child(expressed.brain_genome, development, profile)?;
+            let (child_with_mutations, _) = compile_child(expressed.brain_genome, development, profile)?;
             if !same_coordinates(&child_with_mutations) {
                 return Err(ScaffoldContractError::IncompatibleGeneticClass);
             }
-            genome.n2048_foundation_candidate =
-                Some(crate::FoundationWeightAsset::from_trained_weights(
-                    &child_with_mutations,
-                    inherited_weights,
-                    asset.manifest().training_stage(),
-                )?);
+            genome.n2048_foundation_candidate = Some(crate::FoundationWeightAsset::from_trained_weights(
+                &child_with_mutations,
+                inherited_weights,
+                asset.manifest().training_stage(),
+            )?);
             genome.validate_contract()?;
         }
         if let Some(asset) = genome
@@ -1446,8 +1222,7 @@ impl CreatureGenome {
             .filter(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
         {
             let newborn = genome.express()?;
-            let development =
-                crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
+            let development = crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
             let capacity = BrainCapacityClass::n2048();
             let profile = asset.manifest().sensor_profile();
             if crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
@@ -1457,12 +1232,8 @@ impl CreatureGenome {
             )
             .is_err()
             {
-                let baseline = crate::PhenotypeCompiler::compile(
-                    &newborn.brain_genome,
-                    &capacity,
-                    &development,
-                    profile,
-                )?;
+                let baseline =
+                    crate::PhenotypeCompiler::compile(&newborn.brain_genome, &capacity, &development, profile)?;
                 let rebound = crate::FoundationWeightAsset::from_trained_weights(
                     &baseline,
                     asset.weights().to_vec(),
@@ -1482,7 +1253,6 @@ impl CreatureGenome {
         }
         Ok(genome)
     }
-
     pub fn express(&self) -> Result<CreaturePhenotype, ScaffoldContractError> {
         self.validate_contract()?;
         let body = express_body(&self.body)?;
@@ -1491,15 +1261,10 @@ impl CreatureGenome {
         let reproduction = express_reproduction(&self.reproduction)?;
         let mut predisposition = express_predisposition(&self.predisposition)?;
         if let Some(prior) = self.compact_development_prior {
-            predisposition.food_attraction =
-                (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
+            predisposition.food_attraction = (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
         }
-        chemistry.biochemical =
-            chemistry
-                .biochemical
-                .with_chromosome_traits(&body, &chemistry, &predisposition)?;
-        let brain_genome =
-            express_brain_genome(self, &body, &chemistry, &development, &reproduction)?;
+        chemistry.biochemical = chemistry.biochemical.with_chromosome_traits(&body, &chemistry, &predisposition)?;
+        let brain_genome = express_brain_genome(self, &body, &chemistry, &development, &reproduction)?;
         Ok(CreaturePhenotype {
             source_genome_id: self.id,
             lineage_id: self.lineage_id,
@@ -1513,7 +1278,6 @@ impl CreatureGenome {
             predisposition,
         })
     }
-
     pub fn expressed_brain_class(&self) -> Result<BrainClassId, ScaffoldContractError> {
         self.brain.expressed_brain_class()
     }
@@ -1537,21 +1301,14 @@ impl CreaturePhenotype {
         let body_matches = self.body.frame == other.body.frame
             && self.body.size_scale == other.body.size_scale
             && self.body.metabolic_efficiency == other.body.metabolic_efficiency
-            && f32_within_ulps(
-                self.body.metabolic_turnover,
-                other.body.metabolic_turnover,
-                MAX_LIBM_ULPS,
-            )
+            && f32_within_ulps(self.body.metabolic_turnover, other.body.metabolic_turnover, MAX_LIBM_ULPS)
             && self.body.sensory_acuity == other.body.sensory_acuity
             && self.body.movement_efficiency == other.body.movement_efficiency
             && self.body.lifespan_scale == other.body.lifespan_scale
             && self.body.injury_resistance == other.body.injury_resistance
             && self.body.temperature_tolerance == other.body.temperature_tolerance
             && self.body.appearance_hue == other.body.appearance_hue;
-        let chemistry_matches = self
-            .chemistry
-            .biochemical
-            .matches_expressed(&other.chemistry.biochemical)
+        let chemistry_matches = self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
             && self.chemistry.endocrine == other.chemistry.endocrine
             && self.chemistry.stress_baseline == other.chemistry.stress_baseline
             && self.chemistry.reward_sensitivity == other.chemistry.reward_sensitivity
@@ -1574,11 +1331,7 @@ impl CreaturePhenotype {
             && self.reproduction == other.reproduction
             && self.predisposition == other.predisposition
     }
-
-    pub fn development_state_at(
-        &self,
-        age: Tick,
-    ) -> Result<DevelopmentState, ScaffoldContractError> {
+    pub fn development_state_at(&self, age: Tick) -> Result<DevelopmentState, ScaffoldContractError> {
         let duration = u64::from(self.development.maturation_duration_ticks);
         let maturation = (age.raw() as f64 / duration as f64).clamp(0.0, 1.0) as f32;
         let mut enabled_lobes = vec![
@@ -1591,10 +1344,7 @@ impl CreaturePhenotype {
         if maturation >= self.development.lobe_activation_maturation.raw() {
             enabled_lobes = LobeKind::CORE.to_vec();
         }
-        let mut active_sensor_channels = vec![
-            SensorChannelKind::Interoception,
-            SensorChannelKind::Proprioception,
-        ];
+        let mut active_sensor_channels = vec![SensorChannelKind::Interoception, SensorChannelKind::Proprioception];
         if maturation >= self.development.sensor_activation_maturation.raw() {
             active_sensor_channels.extend([
                 SensorChannelKind::Vision,
@@ -1607,9 +1357,7 @@ impl CreaturePhenotype {
             .brain_genome
             .motor_affordances
             .iter()
-            .filter(|gene| {
-                gene.enabled && f32::from(gene.enabled_at_maturation) <= maturation * 100.0
-            })
+            .filter(|gene| gene.enabled && f32::from(gene.enabled_at_maturation) <= maturation * 100.0)
             .map(|gene| gene.kind)
             .collect();
         let open_critical_periods = (age >= self.development.critical_period.opens_at
@@ -1654,9 +1402,7 @@ fn express_body(body: &BodyChromosome) -> Result<BodyPhenotype, ScaffoldContract
     })
 }
 
-fn express_chemistry(
-    chemistry: &ChemistryChromosome,
-) -> Result<ChemistryPhenotype, ScaffoldContractError> {
+fn express_chemistry(chemistry: &ChemistryChromosome) -> Result<ChemistryPhenotype, ScaffoldContractError> {
     let stress_baseline = chemistry.stress_baseline.expressed()?;
     let reward_sensitivity = chemistry.reward_sensitivity.expressed()?;
     let bonding_sensitivity = chemistry.bonding_sensitivity.expressed()?;
@@ -1692,13 +1438,11 @@ fn express_chemistry(
             sleep_pressure_drift_per_update: 0.002 + 0.018 * (1.0 - brain_atp_efficiency),
             seizure_adrenaline_threshold: (0.82 + 0.15 * (1.0 - stress_baseline)).clamp(0.0, 1.0),
             seizure_cortisol_threshold: (0.80 + 0.15 * (1.0 - stress_baseline)).clamp(0.0, 1.0),
-            catatonia_brain_atp_threshold: (0.02 + 0.10 * (1.0 - brain_atp_efficiency))
-                .clamp(0.0, 1.0),
+            catatonia_brain_atp_threshold: (0.02 + 0.10 * (1.0 - brain_atp_efficiency)).clamp(0.0, 1.0),
             fatigue_sleep_threshold: fatigue_threshold,
             sleep_pressure_threshold: sleep_threshold,
             pain_frustration_threshold: (0.65 + 0.25 * (1.0 - stress_baseline)).clamp(0.0, 1.0),
-            safe_idle_brain_atp_threshold: (0.03 + 0.10 * (1.0 - brain_atp_efficiency))
-                .clamp(0.0, 1.0),
+            safe_idle_brain_atp_threshold: (0.03 + 0.10 * (1.0 - brain_atp_efficiency)).clamp(0.0, 1.0),
             safe_idle_pain_threshold: (0.88 + 0.10 * (1.0 - stress_baseline)).clamp(0.0, 1.0),
         },
     };
@@ -1708,8 +1452,7 @@ fn express_chemistry(
         AlleleSide::Maternal => &chemistry.graph.paternal,
         AlleleSide::Paternal => &chemistry.graph.maternal,
     };
-    let biochemical =
-        preferred.map_homologous_parameters(other, |a, b, _, _, _| Ok((a + b) * 0.5))?;
+    let biochemical = preferred.map_homologous_parameters(other, |a, b, _, _, _| Ok((a + b) * 0.5))?;
     Ok(ChemistryPhenotype {
         biochemical,
         endocrine,
@@ -1726,22 +1469,17 @@ fn express_chemistry(
     })
 }
 
-fn express_development(
-    development: &DevelopmentChromosome,
-) -> Result<DevelopmentPhenotype, ScaffoldContractError> {
+fn express_development(development: &DevelopmentChromosome) -> Result<DevelopmentPhenotype, ScaffoldContractError> {
     let maturation_rate = development.maturation_rate.expressed()?;
     let maturation_duration_ticks = (2_400.0 - 1_200.0 * maturation_rate).round() as u32;
     let puberty_fraction = development.puberty_onset.expressed()?;
     let juvenile_tick = maturation_duration_ticks / 3;
     let puberty_tick = ((maturation_duration_ticks as f32 * puberty_fraction).round() as u32)
         .clamp(juvenile_tick + 1, maturation_duration_ticks - 1);
-    let opens_at = ((maturation_duration_ticks as f32
-        * development.critical_period_open.expressed()?)
-    .round() as u64)
+    let opens_at = ((maturation_duration_ticks as f32 * development.critical_period_open.expressed()?).round() as u64)
         .min(u64::from(maturation_duration_ticks) - 2);
-    let closes_at = ((maturation_duration_ticks as f32
-        * development.critical_period_close.expressed()?)
-    .round() as u64)
+    let closes_at = ((maturation_duration_ticks as f32 * development.critical_period_close.expressed()?).round()
+        as u64)
         .clamp(opens_at + 1, u64::from(maturation_duration_ticks));
     let critical_period = CriticalPeriod {
         lobe: LobeKind::TemporalPredictive,
@@ -1755,23 +1493,18 @@ fn express_development(
         puberty_tick: Tick(u64::from(puberty_tick)),
         sensor_activation_maturation: normalized(development.sensor_activation.expressed()?)?,
         lobe_activation_maturation: normalized(development.lobe_activation.expressed()?)?,
-        biochemical_activation_maturation: normalized(
-            development.biochemical_activation.expressed()?,
-        )?,
+        biochemical_activation_maturation: normalized(development.biochemical_activation.expressed()?)?,
         critical_period,
         migration_checkpoint: normalized(development.migration_checkpoint.expressed()?)?,
     })
 }
 
-fn express_reproduction(
-    reproduction: &ReproductionChromosome,
-) -> Result<ReproductionPhenotype, ScaffoldContractError> {
+fn express_reproduction(reproduction: &ReproductionChromosome) -> Result<ReproductionPhenotype, ScaffoldContractError> {
     let segment_gene = reproduction.max_crossover_segments.expressed()?;
     Ok(ReproductionPhenotype {
         fertility: reproduction.fertility.expressed()?,
         crossover_probability: reproduction.crossover_probability.expressed()?,
-        max_crossover_segments: (1
-            + (segment_gene * f32::from(MAX_CROSSOVER_SEGMENTS - 1)).round() as u8)
+        max_crossover_segments: (1 + (segment_gene * f32::from(MAX_CROSSOVER_SEGMENTS - 1)).round() as u8)
             .clamp(1, MAX_CROSSOVER_SEGMENTS),
         mutation_rate: reproduction.mutation_rate.expressed()?,
         discrete_mutation_rate: reproduction.discrete_mutation_rate.expressed()?,
@@ -1819,37 +1552,26 @@ fn express_brain_genome(
         genome.seeds.sensor_layout_seed = seed;
     }
     let construction = &source.brain.construction;
-    genome.procedural_distance_gain =
-        (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
-    let architecture = construction
-        .maternal_architecture
-        .map_inherited_parameters(
-            &construction.paternal_architecture,
-            brain_class_id,
-            |a, b, _, _| Ok((a + b) * 0.5),
-        )?;
+    genome.procedural_distance_gain = (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
+    let architecture = construction.maternal_architecture.map_inherited_parameters(
+        &construction.paternal_architecture,
+        brain_class_id,
+        |a, b, _, _| Ok((a + b) * 0.5),
+    )?;
     // Sleep maturation and the biological sleep-pressure setpoint are distinct.
     let sleep_threshold = (architecture.sleep_trigger_threshold()
         + (chemistry.sleep_threshold - ContinuousLocus::midpoint_value(0.72, 0.80)))
     .clamp(0.0, 1.0);
-    genome =
-        genome.with_cognitive_architecture(architecture.with_sleep_trigger(sleep_threshold)?)?;
+    genome = genome.with_cognitive_architecture(architecture.with_sleep_trigger(sleep_threshold)?)?;
     let learning = construction
         .maternal_learning
-        .map_inherited_parameters(&construction.paternal_learning, |a, b, _, _| {
-            Ok((a + b) * 0.5)
-        })?;
-    let credit_source = if source.conception_seed & 1 == 0 {
-        &construction.maternal_learning
-    } else {
-        &construction.paternal_learning
-    };
-    genome = genome
-        .with_plasticity_parameters(learning.with_inherited_decoder_policies_from(credit_source))?;
+        .map_inherited_parameters(&construction.paternal_learning, |a, b, _, _| Ok((a + b) * 0.5))?;
+    let credit_source =
+        if source.conception_seed & 1 == 0 { &construction.maternal_learning } else { &construction.paternal_learning };
+    genome = genome.with_plasticity_parameters(learning.with_inherited_decoder_policies_from(credit_source))?;
     if let Some(candidate) = &source.nano512_action_credit_candidate_v2 {
-        let parameters = genome
-            .plasticity_parameters()
-            .with_action_candidate_credit_profile(candidate.action_profile())?;
+        let parameters =
+            genome.plasticity_parameters().with_action_candidate_credit_profile(candidate.action_profile())?;
         genome = genome.with_plasticity_parameters(parameters)?;
     }
     genome.id = source.id;
@@ -1861,36 +1583,23 @@ fn express_brain_genome(
             + if source.n2048_foundation_candidate.is_some() {
                 0.0
             } else {
-                source
-                    .compact_development_prior
-                    .map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
+                source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
             })
         .min(1.0),
         hazard_aversion: source.predisposition.hazard_aversion.expressed()?,
     };
     genome.parent_genome_ids = source.parent_genome_ids.clone();
     genome.lineage_id = Some(source.lineage_id);
-
     let sensory_ratio = source.brain.sensory_lobe_ratio.expressed()?;
     let association_ratio = source.brain.association_lobe_ratio.expressed()?;
     let working_memory_ratio = source.brain.working_memory_ratio.expressed()?;
     if brain_class_id != BrainCapacityClass::N2048_ID {
         genome.lobe_ratios = LobeRatioPlan::InlineOverrides(vec![
-            LobeRatioOverride {
-                lobe: LobeKind::PerceptualIntegration,
-                ratio: normalized(sensory_ratio)?,
-            },
-            LobeRatioOverride {
-                lobe: LobeKind::TemporalPredictive,
-                ratio: normalized(association_ratio)?,
-            },
-            LobeRatioOverride {
-                lobe: LobeKind::WorkingContextExecutive,
-                ratio: normalized(working_memory_ratio)?,
-            },
+            LobeRatioOverride { lobe: LobeKind::PerceptualIntegration, ratio: normalized(sensory_ratio)? },
+            LobeRatioOverride { lobe: LobeKind::TemporalPredictive, ratio: normalized(association_ratio)? },
+            LobeRatioOverride { lobe: LobeKind::WorkingContextExecutive, ratio: normalized(working_memory_ratio)? },
         ]);
     }
-
     let connectivity = source.brain.connectivity_density.expressed()?;
     if brain_class_id != BrainCapacityClass::N2048_ID {
         let density_scale = 0.5 + connectivity;
@@ -1898,7 +1607,6 @@ fn express_brain_genome(
             row.density = normalized((row.density.raw() * density_scale).clamp(0.001, 1.0))?;
         }
     }
-
     let plasticity = source.brain.plasticity.expressed()?;
     genome.alpha_mask.default_alpha = normalized(0.05 + 0.40 * plasticity)?;
     genome.plasticity_mask.oja_enabled = plasticity > 0.0;
@@ -1913,77 +1621,50 @@ fn express_brain_genome(
             plasticity_enabled: plasticity > 0.0,
         })
         .collect();
-
     let receptor_sensitivity = source.brain.receptor_sensitivity.expressed()?;
     let sensor_gate = (development.sensor_activation_maturation.raw() * 100.0).round() as u8;
     genome.sensor_layout = SensorLayoutGene {
         channels: vec![
             SensorChannelGene {
                 kind: SensorChannelKind::Interoception,
-                receptor_count: scaled_receptor_count(
-                    16,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(16, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::InteroceptiveMotivational,
                 enabled_at_maturation: 0,
             },
             SensorChannelGene {
                 kind: SensorChannelKind::Vision,
-                receptor_count: scaled_receptor_count(
-                    64,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(64, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::PerceptualIntegration,
                 enabled_at_maturation: sensor_gate,
             },
             SensorChannelGene {
                 kind: SensorChannelKind::Hearing,
-                receptor_count: scaled_receptor_count(
-                    32,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(32, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::PerceptualIntegration,
                 enabled_at_maturation: sensor_gate,
             },
             SensorChannelGene {
                 kind: SensorChannelKind::Touch,
-                receptor_count: scaled_receptor_count(
-                    24,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(24, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::PerceptualIntegration,
                 enabled_at_maturation: sensor_gate,
             },
             SensorChannelGene {
                 kind: SensorChannelKind::Smell,
-                receptor_count: scaled_receptor_count(
-                    16,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(16, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::PerceptualIntegration,
                 enabled_at_maturation: sensor_gate,
             },
             SensorChannelGene {
                 kind: SensorChannelKind::Proprioception,
-                receptor_count: scaled_receptor_count(
-                    26,
-                    body.sensory_acuity,
-                    receptor_sensitivity,
-                ),
+                receptor_count: scaled_receptor_count(26, body.sensory_acuity, receptor_sensitivity),
                 target_lobe: LobeKind::PerceptualIntegration,
                 enabled_at_maturation: 0,
             },
         ],
     };
-
     let lobe_gate = (development.lobe_activation_maturation.raw() * 100.0).round() as u8;
-    let puberty_gate = ((development.puberty_tick.raw() as f64
-        / f64::from(development.maturation_duration_ticks))
+    let puberty_gate = ((development.puberty_tick.raw() as f64 / f64::from(development.maturation_duration_ticks))
         * 100.0)
         .round() as u8;
     genome.motor_affordances = vec![
@@ -2018,7 +1699,6 @@ fn express_brain_genome(
             enabled_at_maturation: puberty_gate,
         },
     ];
-
     let point = reproduction.mutation_rate;
     genome.mutation_rates = MutationRates {
         point: normalized(point)?,
@@ -2034,13 +1714,9 @@ fn express_brain_genome(
         max_segments: reproduction.max_crossover_segments,
         parent_mix_bias: normalized(reproduction.crossover_probability)?,
     };
-    genome.developmental_schedule = expressed_schedule(
-        brain_class_id,
-        development,
-        ContinuousLocus::midpoint_value(0.72, 0.80),
-    )?;
+    genome.developmental_schedule =
+        expressed_schedule(brain_class_id, development, ContinuousLocus::midpoint_value(0.72, 0.80))?;
     genome.inheritance = InheritancePolicy::default();
-
     let weight_bias_bits = u64::from(source.brain.genetic_weight_variation.expressed()?.to_bits());
     let genetic_prior_seed = nonzero_mix(genome.seeds.genetic_prior_seed ^ weight_bias_bits);
     genome.seeds.genetic_prior_seed = genetic_prior_seed;
@@ -2125,10 +1801,7 @@ struct ReproductionSettings {
 }
 
 impl ReproductionSettings {
-    fn from_parents(
-        maternal: &CreatureGenome,
-        paternal: &CreatureGenome,
-    ) -> Result<Self, ScaffoldContractError> {
+    fn from_parents(maternal: &CreatureGenome, paternal: &CreatureGenome) -> Result<Self, ScaffoldContractError> {
         let crossover_probability = average_expressed(
             maternal.reproduction.crossover_probability,
             paternal.reproduction.crossover_probability,
@@ -2141,10 +1814,7 @@ impl ReproductionSettings {
         let settings = Self {
             crossover_probability,
             max_segments: max_segments.clamp(1, MAX_CROSSOVER_SEGMENTS),
-            mutation_rate: average_expressed(
-                maternal.reproduction.mutation_rate,
-                paternal.reproduction.mutation_rate,
-            )?,
+            mutation_rate: average_expressed(maternal.reproduction.mutation_rate, paternal.reproduction.mutation_rate)?,
             discrete_mutation_rate: average_expressed(
                 maternal.reproduction.discrete_mutation_rate,
                 paternal.reproduction.discrete_mutation_rate,
@@ -2170,35 +1840,15 @@ struct ReproductionContext {
 
 impl ReproductionContext {
     fn new(seed: u64, settings: ReproductionSettings) -> Self {
-        Self {
-            rng: SeededRng::new(seed),
-            settings,
-            recombination: Vec::with_capacity(6),
-            mutations: Vec::new(),
-        }
+        Self { rng: SeededRng::new(seed), settings, recombination: Vec::with_capacity(6), mutations: Vec::new() }
     }
-
     fn selectors(&mut self) -> (GameteSelector, GameteSelector) {
         (
-            GameteSelector::new(
-                self.rng.next_bool(),
-                self.settings.crossover_probability,
-                self.settings.max_segments,
-            ),
-            GameteSelector::new(
-                self.rng.next_bool(),
-                self.settings.crossover_probability,
-                self.settings.max_segments,
-            ),
+            GameteSelector::new(self.rng.next_bool(), self.settings.crossover_probability, self.settings.max_segments),
+            GameteSelector::new(self.rng.next_bool(), self.settings.crossover_probability, self.settings.max_segments),
         )
     }
-
-    fn finish_chromosome(
-        &mut self,
-        chromosome: ChromosomeKind,
-        maternal: GameteSelector,
-        paternal: GameteSelector,
-    ) {
+    fn finish_chromosome(&mut self, chromosome: ChromosomeKind, maternal: GameteSelector, paternal: GameteSelector) {
         self.recombination.push(ChromosomeRecombinationRecord {
             chromosome,
             maternal_segments: maternal.segments,
@@ -2218,15 +1868,8 @@ struct GameteSelector {
 
 impl GameteSelector {
     fn new(select_maternal_homolog: bool, crossover_probability: f32, max_segments: u8) -> Self {
-        Self {
-            select_maternal_homolog,
-            crossover_probability,
-            max_segments,
-            segments: 1,
-            seen_locus: false,
-        }
+        Self { select_maternal_homolog, crossover_probability, max_segments, segments: 1, seen_locus: false }
     }
-
     fn select_continuous(&mut self, locus: &ContinuousLocus, rng: &mut SeededRng) -> f32 {
         self.maybe_cross(rng);
         if self.select_maternal_homolog {
@@ -2235,12 +1878,7 @@ impl GameteSelector {
             locus.paternal
         }
     }
-
-    fn select_discrete<T: Copy>(
-        &mut self,
-        locus: &DiscreteLocus<T>,
-        rng: &mut SeededRng,
-    ) -> DiscreteAllele<T> {
+    fn select_discrete<T: Copy>(&mut self, locus: &DiscreteLocus<T>, rng: &mut SeededRng) -> DiscreteAllele<T> {
         self.maybe_cross(rng);
         if self.select_maternal_homolog {
             locus.maternal
@@ -2248,12 +1886,8 @@ impl GameteSelector {
             locus.paternal
         }
     }
-
     fn maybe_cross(&mut self, rng: &mut SeededRng) {
-        if self.seen_locus
-            && self.segments < self.max_segments
-            && rng.next_unit() < self.crossover_probability
-        {
+        if self.seen_locus && self.segments < self.max_segments && rng.next_unit() < self.crossover_probability {
             self.select_maternal_homolog = !self.select_maternal_homolog;
             self.segments += 1;
         }
@@ -2267,21 +1901,17 @@ impl SeededRng {
     fn new(seed: u64) -> Self {
         Self(nonzero_mix(seed))
     }
-
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         nonzero_mix(self.0)
     }
-
     fn next_unit(&mut self) -> f32 {
         let mantissa = (self.next_u64() >> 40) as u32;
         mantissa as f32 / (1_u32 << 24) as f32
     }
-
     fn next_bool(&mut self) -> bool {
         self.next_u64() & 1 == 1
     }
-
     fn choose_index(&mut self, len: usize) -> usize {
         (self.next_u64() % len as u64) as usize
     }
@@ -2307,10 +1937,7 @@ fn choose_child_foundation(
     }
 }
 
-fn average_expressed(
-    maternal: ContinuousLocus,
-    paternal: ContinuousLocus,
-) -> Result<f32, ScaffoldContractError> {
+fn average_expressed(maternal: ContinuousLocus, paternal: ContinuousLocus) -> Result<f32, ScaffoldContractError> {
     Ok((maternal.expressed()? + paternal.expressed()?) * 0.5)
 }
 
@@ -2335,9 +1962,7 @@ fn child_continuous(
     }
     let mut maternal = maternal_selector.select_continuous(maternal_locus, &mut context.rng);
     let mut paternal = paternal_selector.select_continuous(paternal_locus, &mut context.rng);
-    let mutation_upper = mutation_upper_override
-        .unwrap_or(maternal_locus.upper)
-        .min(maternal_locus.upper);
+    let mutation_upper = mutation_upper_override.unwrap_or(maternal_locus.upper).min(maternal_locus.upper);
     mutate_continuous_value(
         &mut maternal,
         (maternal_locus.lower, mutation_upper),
@@ -2374,9 +1999,7 @@ fn mutate_continuous_value(
     allele: AlleleSide,
     context: &mut ReproductionContext,
 ) -> Result<(), ScaffoldContractError> {
-    if context.mutations.len() >= MAX_MUTATION_RECORDS
-        || context.rng.next_unit() >= context.settings.mutation_rate
-    {
+    if context.mutations.len() >= MAX_MUTATION_RECORDS || context.rng.next_unit() >= context.settings.mutation_rate {
         return Ok(());
     }
     let before = *value;
@@ -2416,11 +2039,7 @@ fn reflect_into_bounds(value: f32, lower: f32, upper: f32) -> Result<f32, Scaffo
     }
     let period = width * 2.0;
     let offset = (value - lower).rem_euclid(period);
-    Ok(if offset <= width {
-        lower + offset
-    } else {
-        upper - (offset - width)
-    })
+    Ok(if offset <= width { lower + offset } else { upper - (offset - width) })
 }
 
 trait DiscreteDomain: Copy + PartialEq {
@@ -2439,7 +2058,6 @@ impl DiscreteDomain for BodyFrame {
     fn values() -> &'static [Self] {
         &[Self::Light, Self::Balanced, Self::Sturdy]
     }
-
     fn code(self) -> u16 {
         match self {
             Self::Light => 0,
@@ -2460,7 +2078,6 @@ impl DiscreteDomain for MatePreference {
     fn values() -> &'static [Self] {
         &[Self::Novelty, Self::Similarity, Self::Health]
     }
-
     fn code(self) -> u16 {
         match self {
             Self::Novelty => 0,
@@ -2480,7 +2097,6 @@ impl DiscreteDomain for StarterVocabularyProfile {
     fn values() -> &'static [Self] {
         &[Self::Minimal, Self::Foraging, Self::Social]
     }
-
     fn code(self) -> u16 {
         match self {
             Self::Minimal => 0,
@@ -2501,20 +2117,8 @@ fn child_discrete<T: DiscreteDomain + 'static>(
 ) -> DiscreteLocus<T> {
     let mut maternal = maternal_selector.select_discrete(maternal_locus, &mut context.rng);
     let mut paternal = paternal_selector.select_discrete(paternal_locus, &mut context.rng);
-    mutate_discrete_allele(
-        &mut maternal,
-        chromosome,
-        locus_index,
-        AlleleSide::Maternal,
-        context,
-    );
-    mutate_discrete_allele(
-        &mut paternal,
-        chromosome,
-        locus_index,
-        AlleleSide::Paternal,
-        context,
-    );
+    mutate_discrete_allele(&mut maternal, chromosome, locus_index, AlleleSide::Maternal, context);
+    mutate_discrete_allele(&mut paternal, chromosome, locus_index, AlleleSide::Paternal, context);
     DiscreteLocus::new(maternal, paternal)
 }
 
@@ -2546,10 +2150,8 @@ fn mutate_discrete_allele<T: DiscreteDomain + 'static>(
         return;
     }
     let before = allele.value;
-    let current = values
-        .iter()
-        .position(|value| *value == before)
-        .expect("discrete allele must belong to its declared domain");
+    let current =
+        values.iter().position(|value| *value == before).expect("discrete allele must belong to its declared domain");
     let offset = 1 + context.rng.choose_index(values.len() - 1);
     allele.value = values[(current + offset) % values.len()];
     allele.dominance = allele.value.mutation_dominance();
@@ -2690,20 +2292,10 @@ fn recombine_brain(
         &mut context.rng,
     );
     let class = maternal.expressed_brain_class()?;
-    let (maternal_architecture, maternal_learning, maternal_distance_gain) = construction_gamete(
-        &maternal.construction,
-        &mut maternal_selector,
-        context,
-        AlleleSide::Maternal,
-        class,
-    )?;
-    let (paternal_architecture, paternal_learning, paternal_distance_gain) = construction_gamete(
-        &paternal.construction,
-        &mut paternal_selector,
-        context,
-        AlleleSide::Paternal,
-        class,
-    )?;
+    let (maternal_architecture, maternal_learning, maternal_distance_gain) =
+        construction_gamete(&maternal.construction, &mut maternal_selector, context, AlleleSide::Maternal, class)?;
+    let (paternal_architecture, paternal_learning, paternal_distance_gain) =
+        construction_gamete(&paternal.construction, &mut paternal_selector, context, AlleleSide::Paternal, class)?;
     let result = BrainChromosome {
         construction: BrainConstructionChromosome {
             maternal_distance_gain,
@@ -2815,13 +2407,9 @@ fn inherited_parameter(
             && context.rng.next_unit() < context.settings.discrete_mutation_rate
         {
             let before = value;
-            let step = (context.settings.max_mutation_delta * (upper - lower))
-                .round()
-                .max(1.0);
+            let step = (context.settings.max_mutation_delta * (upper - lower)).round().max(1.0);
             let delta = if context.rng.next_bool() { step } else { -step };
-            value = reflect_into_bounds(value + delta, lower, upper)?
-                .round()
-                .clamp(lower, upper);
+            value = reflect_into_bounds(value + delta, lower, upper)?.round().clamp(lower, upper);
             if before != value {
                 context.mutations.push(MutationRecord::Continuous {
                     chromosome,
@@ -2836,15 +2424,7 @@ fn inherited_parameter(
         }
         return Ok(value);
     }
-    mutate_continuous_value(
-        &mut value,
-        (lower, upper),
-        zero_flow,
-        chromosome,
-        index,
-        side,
-        context,
-    )?;
+    mutate_continuous_value(&mut value, (lower, upper), zero_flow, chromosome, index, side, context)?;
     Ok(value)
 }
 
@@ -2862,11 +2442,7 @@ fn graph_gamete(
     let reversed = !selector.select_maternal_homolog;
     let mut index = 256_u16;
     a.map_homologous_parameters(b, |left, right, lower, upper, zero_flow| {
-        let (left, right) = if reversed {
-            (right, left)
-        } else {
-            (left, right)
-        };
+        let (left, right) = if reversed { (right, left) } else { (left, right) };
         let result = inherited_parameter(
             left,
             right,
@@ -2879,9 +2455,7 @@ fn graph_gamete(
             index,
             side,
         );
-        index = index
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::MutationOverflow)?;
+        index = index.checked_add(1).ok_or(ScaffoldContractError::MutationOverflow)?;
         result
     })
 }
@@ -2893,27 +2467,13 @@ fn construction_gamete(
     side: AlleleSide,
     class: BrainClassId,
 ) -> Result<
-    (
-        crate::genome::CognitiveArchitectureGenomeParameters,
-        crate::PlasticityGenomeParameters,
-        f32,
-    ),
+    (crate::genome::CognitiveArchitectureGenomeParameters, crate::PlasticityGenomeParameters, f32),
     ScaffoldContractError,
 > {
     let mut index = 64_u16;
     let mut map = |a, b, lower, upper| {
-        let result = inherited_parameter(
-            a,
-            b,
-            lower,
-            upper,
-            None,
-            selector,
-            context,
-            ChromosomeKind::Brain,
-            index,
-            side,
-        );
+        let result =
+            inherited_parameter(a, b, lower, upper, None, selector, context, ChromosomeKind::Brain, index, side);
         index += 1;
         result
     };
@@ -2922,15 +2482,10 @@ fn construction_gamete(
         class,
         &mut map,
     )?;
-    let learning = chromosome
-        .maternal_learning
-        .map_inherited_parameters(&chromosome.paternal_learning, &mut map)?;
+    let learning = chromosome.maternal_learning.map_inherited_parameters(&chromosome.paternal_learning, &mut map)?;
     // Named decoder policies are whole alleles, selected at this linked position.
-    let credit_source = if selector.select_maternal_homolog {
-        &chromosome.maternal_learning
-    } else {
-        &chromosome.paternal_learning
-    };
+    let credit_source =
+        if selector.select_maternal_homolog { &chromosome.maternal_learning } else { &chromosome.paternal_learning };
     let learning = learning.with_inherited_decoder_policies_from(credit_source);
     // This whole birth-prior allele is linked to the existing decoder-policy
     // homolog. No new RNG draws: legacy reproduction keeps its exact stream.
@@ -2965,23 +2520,9 @@ fn recombine_chemistry(
     }
     let result = ChemistryChromosome {
         graph: BiochemicalGraphChromosome::new(
-            graph_gamete(
-                &maternal.graph,
-                &mut maternal_selector,
-                context,
-                AlleleSide::Maternal,
-            )?,
-            graph_gamete(
-                &paternal.graph,
-                &mut paternal_selector,
-                context,
-                AlleleSide::Paternal,
-            )?,
-            if context.rng.next_bool() {
-                AlleleSide::Maternal
-            } else {
-                AlleleSide::Paternal
-            },
+            graph_gamete(&maternal.graph, &mut maternal_selector, context, AlleleSide::Maternal)?,
+            graph_gamete(&paternal.graph, &mut paternal_selector, context, AlleleSide::Paternal)?,
+            if context.rng.next_bool() { AlleleSide::Maternal } else { AlleleSide::Paternal },
         )?,
         stress_baseline: locus!(stress_baseline, 0),
         reward_sensitivity: locus!(reward_sensitivity, 1),
@@ -3172,11 +2713,7 @@ impl Validate for CreatureGenome {
         if let Some(prior) = self.compact_development_prior {
             prior.validate_contract()?;
         }
-        crate::require_version(
-            SchemaKind::Genome,
-            CREATURE_GENOME_SCHEMA_VERSION,
-            self.schema_version,
-        )?;
+        crate::require_version(SchemaKind::Genome, CREATURE_GENOME_SCHEMA_VERSION, self.schema_version)?;
         self.id.validate()?;
         self.lineage_id.validate()?;
         if self.conception_seed == 0 || !matches!(self.parent_genome_ids.len(), 0 | 2) {
@@ -3191,9 +2728,7 @@ impl Validate for CreatureGenome {
                 || !self
                     .n2048_foundation_candidate
                     .as_ref()
-                    .is_some_and(|asset| {
-                        asset.manifest().foundation_id() == crate::FoundationId::N2048_V1
-                    })
+                    .is_some_and(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
             {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
@@ -3207,16 +2742,12 @@ impl Validate for CreatureGenome {
                 || manifest.capacity_class_id() != BrainCapacityClass::N2048_ID
                 || manifest.foundation_id().raw() != self.foundation.foundation_id
                 || manifest.foundation_version().raw() != u32::from(self.foundation.version)
-                || manifest.compatibility_family_id().raw()
-                    != self.foundation.compatibility_family_id
+                || manifest.compatibility_family_id().raw() != self.foundation.compatibility_family_id
             {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
         }
-        match (
-            &self.nano512_readout_candidate,
-            &self.nano512_action_credit_candidate_v2,
-        ) {
+        match (&self.nano512_readout_candidate, &self.nano512_action_credit_candidate_v2) {
             (Some(_), Some(_)) => return Err(ScaffoldContractError::PhenotypeCompile),
             (Some(candidate), None) => {
                 if self.foundation != candidate.genetic_identity() {
@@ -3228,10 +2759,7 @@ impl Validate for CreatureGenome {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
             }
-            (None, None)
-                if self.foundation.foundation_id
-                    == crate::FoundationId::N512_READOUT_CANDIDATE_V1.raw() =>
-            {
+            (None, None) if self.foundation.foundation_id == crate::FoundationId::N512_READOUT_CANDIDATE_V1.raw() => {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
             (None, None) => {}

@@ -30,55 +30,28 @@ fn water_color(x: f32, z: f32, ground: Option<f32>, shore_distance: f32) -> [f32
     let bands = (x * 0.61 + z * 0.37 + (z * 0.043).sin()).sin() * (x * 0.19 - z * 0.31).sin();
     color *= 1.0 + bands * shallow * 0.07;
     let broken = smooth(-0.5, 0.7, (x * 0.33 + (z * 0.19).sin()).sin());
-    let foam = smooth(0.0, 0.07, depth)
-        * (1.0 - smooth(0.16, 0.85, depth))
-        * (0.35 + 0.45 * broken)
-        * near_shore;
+    let foam = smooth(0.0, 0.07, depth) * (1.0 - smooth(0.16, 0.85, depth)) * (0.35 + 0.45 * broken) * near_shore;
     color = color.lerp(Vec3::new(0.72, 0.78, 0.73), foam);
     [color.x, color.y, color.z, 1.0]
 }
 
-fn distances_to_dry_land(
-    ground: &[Option<f32>],
-    width: usize,
-    step: bevy::prelude::Vec2,
-) -> Vec<f32> {
+fn distances_to_dry_land(ground: &[Option<f32>], width: usize, step: bevy::prelude::Vec2) -> Vec<f32> {
     // Two bounded chamfer passes. This presentation mask prevents an existing
     // shallow sea-floor channel from drawing a long colored ribbon offshore.
     let height = ground.len() / width;
     let diagonal = step.length();
-    let mut distances: Vec<_> = ground
-        .iter()
-        .map(|h| {
-            if h.is_some_and(|h| h >= 0.0) {
-                0.0
-            } else {
-                f32::INFINITY
-            }
-        })
-        .collect();
+    let mut distances: Vec<_> =
+        ground.iter().map(|h| if h.is_some_and(|h| h >= 0.0) { 0.0 } else { f32::INFINITY }).collect();
     for reverse in [false, true] {
         for index in 0..distances.len() {
-            let i = if reverse {
-                distances.len() - 1 - index
-            } else {
-                index
-            };
+            let i = if reverse { distances.len() - 1 - index } else { index };
             let (x, y) = (i % width, i / width);
             let mut distance = distances[i];
-            let horizontal = if reverse {
-                (x + 1 < width).then_some(i + 1)
-            } else {
-                (x > 0).then(|| i - 1)
-            };
+            let horizontal = if reverse { (x + 1 < width).then_some(i + 1) } else { (x > 0).then(|| i - 1) };
             if let Some(other) = horizontal {
                 distance = distance.min(distances[other] + step.x);
             }
-            let vertical = if reverse {
-                (y + 1 < height).then_some(i + width)
-            } else {
-                (y > 0).then(|| i - width)
-            };
+            let vertical = if reverse { (y + 1 < height).then_some(i + width) } else { (y > 0).then(|| i - width) };
             if let Some(other) = vertical {
                 distance = distance.min(distances[other] + step.y);
                 if x > 0 {
@@ -106,10 +79,7 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
                 let s = Color::linear_rgb(p[0], p[1], p[2]).to_srgba();
                 Vec3::new(s.red, s.green, s.blue)
             };
-            data.extend(
-                rgb.to_array()
-                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8),
-            );
+            data.extend(rgb.to_array().map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
             data.push(255);
         }
         levels += 1;
@@ -139,26 +109,14 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
         width = next;
     }
     let mut image = Image::new_uninit(
-        Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
+        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        if normal {
-            TextureFormat::Rgba8Unorm
-        } else {
-            TextureFormat::Rgba8UnormSrgb
-        },
+        if normal { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb },
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = levels;
     image.data = Some(data);
-    let address = if repeat {
-        ImageAddressMode::Repeat
-    } else {
-        ImageAddressMode::ClampToEdge
-    };
+    let address = if repeat { ImageAddressMode::Repeat } else { ImageAddressMode::ClampToEdge };
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: address,
         address_mode_v: address,
@@ -179,8 +137,8 @@ pub(super) fn island_water(
         (surface.width - 1) as f32 * surface.spacing,
         (surface.depth - 1) as f32 * surface.spacing,
     ) + bevy::prelude::Vec2::splat(SHORE_PADDING * 2.0);
-    let origin = bevy::prelude::Vec2::new(surface.origin_x, surface.origin_z)
-        - bevy::prelude::Vec2::splat(SHORE_PADDING);
+    let origin =
+        bevy::prelude::Vec2::new(surface.origin_x, surface.origin_z) - bevy::prelude::Vec2::splat(SHORE_PADDING);
     let mut ground = Vec::with_capacity((SHORE_SIZE * SHORE_SIZE) as usize);
     for y in 0..SHORE_SIZE {
         for x in 0..SHORE_SIZE {
@@ -205,42 +163,23 @@ pub(super) fn island_water(
         for x in 0..RIPPLE_SIZE {
             let u = x as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
             let v = y as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
-            let nx = 0.042 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
-                + 0.019 * (u * 9.0 - v * 3.0).cos();
-            let ny = 0.022 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
-                - 0.008 * (u * 9.0 - v * 3.0).cos();
+            let nx = 0.042 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos() + 0.019 * (u * 9.0 - v * 3.0).cos();
+            let ny = 0.022 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos() - 0.008 * (u * 9.0 - v * 3.0).cos();
             let n = Vec3::new(nx, ny, 1.0).normalize();
             normals.push([n.x, n.y, n.z, 1.0]);
         }
     }
-    let mut mesh = Mesh::from(
-        bevy::prelude::Plane3d::default()
-            .mesh()
-            .size(size.x, size.y),
-    );
-    let bevy::mesh::VertexAttributeValues::Float32x3(positions) =
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+    let mut mesh = Mesh::from(bevy::prelude::Plane3d::default().mesh().size(size.x, size.y));
+    let bevy::mesh::VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
     else {
         unreachable!()
     };
     let uv0: Vec<_> = positions
         .iter()
-        .map(|p| {
-            [
-                (p[0] + center.x - origin.x) / span.x,
-                (p[2] + center.z - origin.y) / span.y,
-            ]
-        })
+        .map(|p| [(p[0] + center.x - origin.x) / span.x, (p[2] + center.z - origin.y) / span.y])
         .collect();
-    let uv1: Vec<_> = positions
-        .iter()
-        .map(|p| {
-            [
-                (p[0] + center.x) / RIPPLE_METRES,
-                (p[2] + center.z) / RIPPLE_METRES,
-            ]
-        })
-        .collect();
+    let uv1: Vec<_> =
+        positions.iter().map(|p| [(p[0] + center.x) / RIPPLE_METRES, (p[2] + center.z) / RIPPLE_METRES]).collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1);
     mesh.generate_tangents().expect("valid water plane UVs");
@@ -252,10 +191,7 @@ pub(super) fn island_water(
             normal_map_channel: UvChannel::Uv1,
             ..default()
         },
-        [
-            image_with_mips(SHORE_SIZE, shore, false, false),
-            image_with_mips(RIPPLE_SIZE, normals, true, true),
-        ],
+        [image_with_mips(SHORE_SIZE, shore, false, false), image_with_mips(RIPPLE_SIZE, normals, true, true)],
     )
 }
 
@@ -266,32 +202,19 @@ mod tests {
     #[test]
     fn water_detail_stays_bounded_and_preserves_the_sea_plane() {
         let terrain = alife_world::island_terrain();
-        let (mesh, _, images) = island_water(
-            terrain.surface(),
-            bevy::prelude::Vec2::splat(10000.0),
-            Vec3::ZERO,
-        );
+        let (mesh, _, images) = island_water(terrain.surface(), bevy::prelude::Vec2::splat(10000.0), Vec3::ZERO);
         assert_eq!(mesh.indices().unwrap().len(), 6);
         assert_eq!(mesh.count_vertices(), 4);
-        let bevy::mesh::VertexAttributeValues::Float32x3(positions) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
         else {
             panic!()
         };
         assert!(positions.iter().all(|p| p[1] == 0.0));
-        assert!(
-            images
-                .iter()
-                .map(|i| i.data.as_ref().unwrap().len())
-                .sum::<usize>()
-                < 6 * 1024 * 1024
-        );
+        assert!(images.iter().map(|i| i.data.as_ref().unwrap().len()).sum::<usize>() < 6 * 1024 * 1024);
         for image in images {
             let size = image.width();
             assert_eq!(image.texture_descriptor.mip_level_count, size.ilog2() + 1);
-            let expected = (0..=size.ilog2())
-                .map(|level| (size >> level).pow(2) as usize * 4)
-                .sum::<usize>();
+            let expected = (0..=size.ilog2()).map(|level| (size >> level).pow(2) as usize * 4).sum::<usize>();
             assert_eq!(image.data.as_ref().unwrap().len(), expected);
         }
         let deep = water_color(0.0, 0.0, None, f32::INFINITY);

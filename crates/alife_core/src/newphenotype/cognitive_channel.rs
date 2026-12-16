@@ -2,16 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ActionCandidateCreditProfileV1, CanonicalDigestBuilder, FoundationGeneticIdentity,
-    ScaffoldContractError,
-};
+use crate::{ActionCandidateCreditProfileV1, CanonicalDigestBuilder, FoundationGeneticIdentity, ScaffoldContractError};
 
 pub const COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION: u16 = 1;
 pub const COGNITIVE_CHANNEL_LANE_START: u16 = 36;
 pub const COGNITIVE_CHANNEL_LANE_COUNT: u16 = 18;
-pub const COGNITIVE_CHANNEL_LANE_END: u16 =
-    COGNITIVE_CHANNEL_LANE_START + COGNITIVE_CHANNEL_LANE_COUNT;
+pub const COGNITIVE_CHANNEL_LANE_END: u16 = COGNITIVE_CHANNEL_LANE_START + COGNITIVE_CHANNEL_LANE_COUNT;
 pub const COGNITIVE_CHANNEL_FAMILY_COUNT: u8 = 8;
 pub const COGNITIVE_CHANNEL_TOTAL_SYNAPSES: u32 = 144;
 pub const COGNITIVE_CONTEXT_DECODER_HEAD_RAW: u32 = 4;
@@ -42,19 +38,15 @@ impl CognitiveChannelExtensionV1 {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
-
     pub const fn source_identity(&self) -> FoundationGeneticIdentity {
         self.source_identity
     }
-
     pub const fn action_candidate_credit_profile(&self) -> ActionCandidateCreditProfileV1 {
         self.action_candidate_credit_profile
     }
-
     pub(crate) fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) {
         digest.write_u16(self.schema_version);
         digest.write_u64(self.source_identity.foundation_id);
@@ -63,7 +55,6 @@ impl CognitiveChannelExtensionV1 {
         digest.write_u16(self.source_identity.brain_class_id.raw());
         digest.write_u8(self.action_candidate_credit_profile.raw());
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
             || self.source_identity.foundation_id == 0
@@ -109,7 +100,6 @@ impl CognitiveChannelPlanV1 {
         value.canonical_digest = value.recompute_digest();
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
@@ -140,7 +130,6 @@ impl CognitiveChannelPlanV1 {
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.canonical_digest
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_shape()?;
         if self.canonical_digest != self.recompute_digest() {
@@ -148,7 +137,6 @@ impl CognitiveChannelPlanV1 {
         }
         Ok(())
     }
-
     fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
             || self.decoder_synapse_count != COGNITIVE_CHANNEL_TOTAL_SYNAPSES
@@ -157,16 +145,12 @@ impl CognitiveChannelPlanV1 {
             || self.family_count != COGNITIVE_CHANNEL_FAMILY_COUNT
             || self.decoder_head_raw != COGNITIVE_CONTEXT_DECODER_HEAD_RAW
             || self.projection_role_raw != COGNITIVE_DECODER_ROLE_RAW
-            || self
-                .decoder_synapse_start
-                .checked_add(self.decoder_synapse_count)
-                .is_none()
+            || self.decoder_synapse_start.checked_add(self.decoder_synapse_count).is_none()
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(PLAN_DOMAIN);
         digest.write_u16(self.schema_version);

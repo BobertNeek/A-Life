@@ -19,20 +19,13 @@ pub(super) fn read_git_provenance() -> Result<GitProvenance, GpuEvidenceError> {
             "Git commit and tree identities must be lowercase 40-hex SHA-1 object IDs".to_string(),
         ));
     }
-    Ok(GitProvenance {
-        commit,
-        tree,
-        clean: status.is_empty(),
-    })
+    Ok(GitProvenance { commit, tree, clean: status.is_empty() })
 }
 
 fn git_stdout(args: &[&str]) -> Result<String, GpuEvidenceError> {
     let value = git_stdout_allow_empty(args)?;
     if value.is_empty() {
-        return Err(GpuEvidenceError::Git(format!(
-            "git {} returned no value",
-            args.join(" ")
-        )));
+        return Err(GpuEvidenceError::Git(format!("git {} returned no value", args.join(" "))));
     }
     Ok(value)
 }
@@ -44,9 +37,7 @@ fn git_stdout_allow_empty(args: &[&str]) -> Result<String, GpuEvidenceError> {
         .output()
         .map_err(|error| GpuEvidenceError::Git(error.to_string()))?;
     if !output.status.success() {
-        return Err(GpuEvidenceError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(GpuEvidenceError::Git(String::from_utf8_lossy(&output.stderr).trim().to_string()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -60,51 +51,31 @@ fn workspace_root() -> PathBuf {
 }
 
 pub(super) fn is_lower_hex_oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(super) fn validate_output_filename(
-    path: &Path,
-    class_id: BrainClassId,
-) -> Result<(), GpuEvidenceError> {
+pub(super) fn validate_output_filename(path: &Path, class_id: BrainClassId) -> Result<(), GpuEvidenceError> {
     let expected = format!("gpu-closed-loop-slice-a-{}.json", capacity_slug(class_id)?);
     if path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
-        return Err(GpuEvidenceError::Contract(
-            "Slice A output must use its exact class-qualified artifact filename",
-        ));
+        return Err(GpuEvidenceError::Contract("Slice A output must use its exact class-qualified artifact filename"));
     }
     Ok(())
 }
 
-pub(super) fn atomic_write_receipt<T: Serialize>(
-    path: &Path,
-    receipt: &T,
-) -> Result<(), GpuEvidenceError> {
-    let parent = path.parent().ok_or(GpuEvidenceError::Contract(
-        "GPU evidence output has no parent directory",
-    ))?;
+pub(super) fn atomic_write_receipt<T: Serialize>(path: &Path, receipt: &T) -> Result<(), GpuEvidenceError> {
+    let parent = path.parent().ok_or(GpuEvidenceError::Contract("GPU evidence output has no parent directory"))?;
     fs::create_dir_all(parent)?;
-    let filename =
-        path.file_name()
-            .and_then(|value| value.to_str())
-            .ok_or(GpuEvidenceError::Contract(
-                "GPU evidence output filename is not UTF-8",
-            ))?;
+    let filename = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(GpuEvidenceError::Contract("GPU evidence output filename is not UTF-8"))?;
     let temporary = parent.join(format!(".{filename}.{}.tmp", std::process::id()));
     let mut bytes = serde_json::to_vec_pretty(receipt)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > GPU_EVIDENCE_MAX_ARTIFACT_BYTES {
-        return Err(GpuEvidenceError::Contract(
-            "serialized GPU evidence exceeds its artifact bound",
-        ));
+        return Err(GpuEvidenceError::Contract("serialized GPU evidence exceeds its artifact bound"));
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
     let write_result = (|| -> Result<(), GpuEvidenceError> {
         file.write_all(&bytes)?;
         file.sync_all()?;

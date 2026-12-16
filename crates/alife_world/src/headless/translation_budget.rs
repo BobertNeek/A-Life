@@ -15,11 +15,7 @@ impl TranslationIntervalBudget {
         if !full_speed_distance.is_finite() || full_speed_distance < 0.0 {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        Ok(Self {
-            full_speed_distance,
-            spent_time: 0.0,
-            traveled_path: 0.0,
-        })
+        Ok(Self { full_speed_distance, spent_time: 0.0, traveled_path: 0.0 })
     }
 
     /// Record one staged, physically executed segment/attempt. `speed_distance`

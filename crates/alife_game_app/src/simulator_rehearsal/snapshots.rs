@@ -79,13 +79,7 @@ pub(super) fn snapshot_from_save(
             &serde_json::json!({"snapshot":id,"file":name,"file_blake3":blake3::hash(&bytes).to_hex().to_string(),"world_tick":world.tick(),"world_digest":world.canonical_signature_digest()?,"target":target,"lineage":lineage}),
         )?,
     )?;
-    Ok(Snapshot {
-        id,
-        target,
-        world,
-        save,
-        lineage,
-    })
+    Ok(Snapshot { id, target, world, save, lineage })
 }
 
 pub(super) fn directory_bytes(root: &Path) -> Result<u64> {
@@ -94,11 +88,7 @@ pub(super) fn directory_bytes(root: &Path) -> Result<u64> {
         let entry = entry?;
         let metadata = entry.metadata()?;
         bytes = bytes
-            .checked_add(if metadata.is_dir() {
-                directory_bytes(&entry.path())?
-            } else {
-                metadata.len()
-            })
+            .checked_add(if metadata.is_dir() { directory_bytes(&entry.path())? } else { metadata.len() })
             .ok_or("snapshot disk accounting overflow")?;
     }
     Ok(bytes)
@@ -132,18 +122,12 @@ pub(super) fn capture_exact(
     }
     let mut ledger = capture_ledger(output)?;
     ledger.attempted += 1;
-    std::fs::write(
-        output.join("snapshot-capture-ledger.json"),
-        serde_json::to_vec_pretty(&ledger)?,
-    )?;
+    std::fs::write(output.join("snapshot-capture-ledger.json"), serde_json::to_vec_pretty(&ledger)?)?;
     let started = Instant::now();
     let result = runtime.capture_portable_checkpoint();
     ledger.elapsed_seconds += started.elapsed().as_secs_f64();
     ledger.completed += usize::from(result.is_ok());
-    std::fs::write(
-        output.join("snapshot-capture-ledger.json"),
-        serde_json::to_vec_pretty(&ledger)?,
-    )?;
+    std::fs::write(output.join("snapshot-capture-ledger.json"), serde_json::to_vec_pretty(&ledger)?)?;
     let save = result?;
     if directory_bytes(assets)? > 512 * 1024 * 1024 {
         return Err("snapshot asset budget exceeded".into());

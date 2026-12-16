@@ -1,4 +1,4 @@
-//! Scalar identity snapshot. Never clone an organism’s genome or touch its biology.
+//! Scalar identity snapshot. Never clone an organism's genome or touch its biology.
 use super::Control;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,38 +10,22 @@ pub(super) struct TraitBand {
     pub(super) min: f32,
     pub(super) max: f32,
 }
-
 impl TraitBand {
     pub(super) fn from_samples(samples: impl IntoIterator<Item = f32>) -> Option<Self> {
-        let mut count = 0usize;
-        let mut sum = 0.0f32;
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        for value in samples {
-            if !value.is_finite() {
-                continue;
-            }
-            count += 1;
-            sum += value;
-            min = min.min(value);
-            max = max.max(value);
+        let (mut n, mut sum, mut min, mut max) = (0usize, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
+        for v in samples.into_iter().filter(|v| v.is_finite()) {
+            n += 1;
+            sum += v;
+            min = min.min(v);
+            max = max.max(v);
         }
-        (count > 0).then(|| Self {
-            mean: sum / count as f32,
-            min,
-            max,
-        })
+        (n > 0).then(|| Self { mean: sum / n as f32, min, max })
     }
-
     pub(super) fn format_band(band: Option<Self>) -> String {
-        match band {
-            Some(b) => format!("{:.2} ({:.2}–{:.2})", b.mean, b.min, b.max),
-            None => "—".into(),
-        }
+        band.map_or_else(|| "—".into(), |b| format!("{:.2} ({:.2}–{:.2})", b.mean, b.min, b.max))
     }
 }
 
-/// Honest generational snapshot aggregated from the live organism registry and island state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ColonyChronicle {
     pub(super) living: usize,
@@ -58,42 +42,31 @@ pub(super) struct ColonyChronicle {
     pub(super) reproductive_threshold: Option<TraitBand>,
     pub(super) metabolic_efficiency: Option<TraitBand>,
 }
-
 impl ColonyChronicle {
     pub(super) fn from_runtime(runtime: &crate::GpuLiveBrainRuntime, album: &Album) -> Self {
         let world = runtime.world();
-        let mut living = 0usize;
-        let mut deceased = 0usize;
-        let mut ordinary_births = 0usize;
-        let mut n512_living = 0usize;
-        let mut n2048_living = 0usize;
-        let mut coats = BTreeSet::new();
-        let mut adult_maned_males = 0usize;
-        let mut temps = Vec::new();
-        let mut repros = Vec::new();
-        let mut metas = Vec::new();
-
-        for record in world.organism_registry().iter() {
-            let genome = record.genome();
-            if genome.provenance.ordinary_birth {
+        let (mut living, mut deceased, mut ordinary_births, mut n512_living, mut n2048_living, mut adult_maned_males) =
+            (0, 0, 0, 0, 0, 0);
+        let (mut coats, mut temps, mut repros, mut metas) = (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
+        for r in world.organism_registry().iter() {
+            let g = r.genome();
+            if g.provenance.ordinary_birth {
                 ordinary_births += 1;
             }
-            if record.lifecycle().is_alive() {
+            if r.lifecycle().is_alive() {
                 living += 1;
-                match crate::founder_promotion::tier_badge(genome.foundation.brain_class_id) {
+                match crate::founder_promotion::tier_badge(g.foundation.brain_class_id) {
                     "N2048" => n2048_living += 1,
                     "N512" => n512_living += 1,
                     _ => {}
                 }
-                let phenotype = record.phenotype();
-                temps.push(phenotype.body.temperature_tolerance);
-                repros.push(phenotype.chemistry.reproductive_threshold);
-                metas.push(phenotype.body.metabolic_efficiency);
-                if let Some(app) = record.birth_appearance() {
+                let p = r.phenotype();
+                temps.push(p.body.temperature_tolerance);
+                repros.push(p.chemistry.reproductive_threshold);
+                metas.push(p.body.metabolic_efficiency);
+                if let Some(app) = r.birth_appearance() {
                     coats.insert(app.palette_family);
-                    if crate::founder_promotion::adult(record)
-                        && app.sex() == alife_world::AppearanceSex::Male
-                    {
+                    if crate::founder_promotion::adult(r) && app.sex() == alife_world::AppearanceSex::Male {
                         adult_maned_males += 1;
                     }
                 }
@@ -101,15 +74,8 @@ impl ColonyChronicle {
                 deceased += 1;
             }
         }
-        let archived_extra = album
-            .members
-            .values()
-            .filter(|m| !m.alive)
-            .count()
-            .saturating_sub(deceased);
-        let (eggs, memorials) = world
-            .island_dressing_state()
-            .map_or((0, 0), |d| (d.eggs.len(), d.memorials.len()));
+        let archived_extra = album.members.values().filter(|m| !m.alive).count().saturating_sub(deceased);
+        let (eggs, memorials) = world.island_dressing_state().map_or((0, 0), |d| (d.eggs.len(), d.memorials.len()));
         Self {
             living,
             deceased: deceased + archived_extra,
@@ -135,7 +101,6 @@ pub(super) enum PromotionEligibility {
     UnsupportedTier,
     NoRetainedCheckpoint,
 }
-
 impl PromotionEligibility {
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -173,25 +138,22 @@ pub(super) struct Album {
     pub(super) page: usize,
 }
 impl Album {
-    pub(super) fn living_members(runtime: &crate::GpuLiveBrainRuntime) -> Vec<Member> {
-        let world = runtime.world();
+    pub(super) fn living_members(rt: &crate::GpuLiveBrainRuntime) -> Vec<Member> {
+        let world = rt.world();
         world
             .organism_registry()
             .iter()
             .map(|r| {
-                let genome = r.genome();
-                let id = r.world_entity_id();
-                let class_id = genome.foundation.brain_class_id;
-                let brain_tier = crate::founder_promotion::tier_badge(class_id);
-                let promotion = if !crate::founder_promotion::supported_capacity_class_id(class_id)
-                {
+                let (g, id) = (r.genome(), r.world_entity_id());
+                let cid = g.foundation.brain_class_id;
+                let promotion = if !crate::founder_promotion::supported_capacity_class_id(cid) {
                     PromotionEligibility::UnsupportedTier
                 } else if !crate::founder_promotion::adult(r) {
                     PromotionEligibility::Immature
                 } else if r.lifecycle().is_alive()
-                    || runtime
+                    || rt
                         .archive_retirement_receipt(r.organism_id())
-                        .is_some_and(|receipt| receipt.learned_checkpoint_digest.is_some())
+                        .is_some_and(|rc| rc.learned_checkpoint_digest.is_some())
                 {
                     PromotionEligibility::Eligible
                 } else {
@@ -199,25 +161,19 @@ impl Album {
                 };
                 Member {
                     id: id.raw(),
-                    genome: genome.id.raw(),
-                    parents: genome.parent_genome_ids.iter().map(|g| g.raw()).collect(),
-                    founder: genome.parent_genome_ids.is_empty()
-                        && !genome.provenance.ordinary_birth,
+                    genome: g.id.raw(),
+                    parents: g.parent_genome_ids.iter().map(|p| p.raw()).collect(),
+                    founder: g.parent_genome_ids.is_empty() && !g.provenance.ordinary_birth,
                     born: r.birth_tick().raw(),
                     alive: r.lifecycle().is_alive(),
-                    name: world
-                        .entity(id)
-                        .map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
-                    brain_tier,
+                    name: world.entity(id).map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
+                    brain_tier: crate::founder_promotion::tier_badge(cid),
                     promotion,
                 }
             })
             .collect()
     }
-    pub(super) fn new(
-        members: impl IntoIterator<Item = Member>,
-        selected: Option<u64>,
-    ) -> Option<Self> {
+    pub(super) fn new(members: impl IntoIterator<Item = Member>, selected: Option<u64>) -> Option<Self> {
         let members: BTreeMap<_, _> = members.into_iter().map(|m| (m.id, m)).collect();
         let focus = match selected {
             Some(id) if members.contains_key(&id) => id,
@@ -228,83 +184,58 @@ impl Album {
         for m in members.values() {
             carriers.entry(m.genome).or_default().push(m.id);
         }
-        Some(Self {
-            members,
-            carriers,
-            focus,
-            history: Vec::new(),
-            page: 0,
-        })
+        Some(Self { members, carriers, focus, history: Vec::new(), page: 0 })
     }
     pub(super) fn parent(&self, child: &Member, genome: u64) -> Relative {
-        let mut candidates = self
+        let mut cands = self
             .carriers
             .get(&genome)
             .into_iter()
             .flatten()
             .copied()
             .filter(|&id| id != child.id && self.members[&id].born < child.born);
-        match (candidates.next(), candidates.next()) {
+        match (cands.next(), cands.next()) {
             (Some(id), None) => Relative::Individual(id),
             _ => Relative::Unresolved(genome),
         }
     }
     pub(super) fn children(&self) -> Vec<u64> {
         let me = &self.members[&self.focus];
-        let mut children: Vec<_> = self
+        let mut kids: Vec<_> = self
             .members
             .values()
-            .filter(|child| {
-                child.parents.contains(&me.genome)
-                    && self.parent(child, me.genome) == Relative::Individual(me.id)
-            })
+            .filter(|c| c.parents.contains(&me.genome) && self.parent(c, me.genome) == Relative::Individual(me.id))
             .map(|m| (m.born, m.id))
             .collect();
-        children.sort_unstable();
-        children.into_iter().map(|(_, id)| id).collect()
+        kids.sort_unstable();
+        kids.into_iter().map(|(_, id)| id).collect()
     }
     pub(super) fn generation_of(&self, id: u64) -> u32 {
-        fn depth(
-            album: &Album,
-            id: u64,
-            visiting: &mut BTreeSet<u64>,
-            memo: &mut BTreeMap<u64, u32>,
-        ) -> u32 {
-            if let Some(&cached) = memo.get(&id) {
-                return cached;
+        fn depth(a: &Album, id: u64, vis: &mut BTreeSet<u64>, memo: &mut BTreeMap<u64, u32>) -> u32 {
+            if let Some(&c) = memo.get(&id) {
+                return c;
             }
-            if !visiting.insert(id) {
+            if !vis.insert(id) {
                 return 1;
             }
-            let Some(member) = album.members.get(&id) else {
-                visiting.remove(&id);
-                return 1;
-            };
-            let parent_max = member
-                .parents
-                .iter()
-                .filter_map(|&genome| match album.parent(member, genome) {
-                    Relative::Individual(parent_id) => {
-                        Some(depth(album, parent_id, visiting, memo))
-                    }
-                    Relative::Unresolved(_) => None,
-                })
-                .max();
-            visiting.remove(&id);
-            let gen = parent_max.map_or(1, |p| p.saturating_add(1));
+            let pmax = a.members.get(&id).and_then(|m| {
+                m.parents
+                    .iter()
+                    .filter_map(|&g| match a.parent(m, g) {
+                        Relative::Individual(pid) => Some(depth(a, pid, vis, memo)),
+                        Relative::Unresolved(_) => None,
+                    })
+                    .max()
+            });
+            vis.remove(&id);
+            let gen = pmax.map_or(1, |p| p.saturating_add(1));
             memo.insert(id, gen);
             gen
         }
-        let mut visiting = BTreeSet::new();
-        let mut memo = BTreeMap::new();
-        depth(self, id, &mut visiting, &mut memo)
+        depth(self, id, &mut BTreeSet::new(), &mut BTreeMap::new())
     }
     pub(super) fn max_generation(&self) -> u32 {
-        self.members
-            .keys()
-            .map(|&id| self.generation_of(id))
-            .max()
-            .unwrap_or(0)
+        self.members.keys().map(|&id| self.generation_of(id)).max().unwrap_or(0)
     }
     pub(super) fn visit(&mut self, id: u64) {
         if id == self.focus || !self.members.contains_key(&id) {
@@ -332,9 +263,7 @@ impl Album {
                 }
             }
             Control::Earlier => self.page = self.page.saturating_sub(1),
-            Control::Later => {
-                self.page = (self.page + 1).min(self.children().len().saturating_sub(1) / PAGE)
-            }
+            Control::Later => self.page = (self.page + 1).min(self.children().len().saturating_sub(1) / PAGE),
             _ => {}
         }
         before != (self.focus, self.page)

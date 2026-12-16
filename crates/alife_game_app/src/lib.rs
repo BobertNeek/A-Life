@@ -12,20 +12,19 @@ mod prelude {
     pub(crate) use std::path::{Path, PathBuf};
 
     pub(crate) use alife_core::{
-        ActionId, ActionKind, BrainTickStatus, ContractDiagnostic, HomeostaticSnapshot,
-        NormalizedScalar, OrganismId, PhysicalContactKind, PolicyBackend, ReferenceActionFailure,
-        ScaffoldContractError, SleepPhase, Tick, Validate, Vec3f, WorldEntityId,
+        ActionId, ActionKind, BrainTickStatus, ContractDiagnostic, HomeostaticSnapshot, NormalizedScalar, OrganismId,
+        PhysicalContactKind, PolicyBackend, ReferenceActionFailure, ScaffoldContractError, SleepPhase, Tick, Validate,
+        Vec3f, WorldEntityId,
     };
     pub(crate) use alife_world::persistence::{
-        AssetManifest, GpuRuntimeActiveProfileCaps, GpuRuntimeAdapterIdentity,
-        GpuRuntimeAuthorityState, GpuRuntimeClassBucketAllocation, GpuRuntimeResidencySlots,
-        GpuRuntimeSafeCheckpoint, GpuRuntimeSaveState, GpuRuntimeShaderAbiVersions,
-        PersistenceError, PortableSaveFile, RuntimeConfig, WorldObjectSaveState,
+        AssetManifest, GpuRuntimeActiveProfileCaps, GpuRuntimeAdapterIdentity, GpuRuntimeAuthorityState,
+        GpuRuntimeClassBucketAllocation, GpuRuntimeResidencySlots, GpuRuntimeSafeCheckpoint, GpuRuntimeSaveState,
+        GpuRuntimeShaderAbiVersions, PersistenceError, PortableSaveFile, RuntimeConfig, WorldObjectSaveState,
         FVR06_GPU_RUNTIME_STATE_SCHEMA, FVR06_GPU_RUNTIME_STATE_SCHEMA_VERSION,
     };
     pub(crate) use alife_world::{
-        CreatureAppearanceGenome, CreatureWorldAnchor, PersistentVoxelProfileId,
-        PersistentVoxelWorldBackend, WorldObjectKind,
+        CreatureAppearanceGenome, CreatureWorldAnchor, PersistentVoxelProfileId, PersistentVoxelWorldBackend,
+        WorldObjectKind,
     };
     pub(crate) use serde::{Deserialize, Serialize};
     pub(crate) use thiserror::Error;
@@ -54,37 +53,18 @@ pub use visible_world::*;
 
 mod creature_visuals;
 pub use creature_visuals::*;
-
-mod creature_part_catalog;
-pub use creature_part_catalog::*;
-
-mod creature_part_assets;
-pub use creature_part_assets::*;
-
-mod creature_coat;
-pub use creature_coat::*;
-
-mod creature_assembly;
-pub use creature_assembly::*;
-
-mod creature_surface_details;
-pub use creature_surface_details::*;
 mod creature_visual_geometry;
 pub use creature_visual_geometry::*;
-
-mod creature_part_pose;
-pub use creature_part_pose::*;
 
 mod live_brain_bridge;
 pub use live_brain_bridge::*;
 
 #[cfg(feature = "gpu-runtime")]
 pub use alife_runtime::{
-    merge_gpu_checkpoint_manifest_entries, GpuBrainCheckpointWrite, GpuBrainSidecarCapture,
-    GpuCheckpointAssetStore, GpuDurableSaveManifest, GpuLoadedSaveManifest, GpuRuntimeError,
-    GpuSaveManifestCasOutcome, GpuSaveManifestDigest, GpuSleepConsolidationDriver,
-    GpuSleepScheduleEvent, GpuSleepScheduler, RestoredGpuBrainCheckpoint, RestoredRetainedLearning,
-    RetainedLearningCapture,
+    merge_gpu_checkpoint_manifest_entries, GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore,
+    GpuDurableSaveManifest, GpuLoadedSaveManifest, GpuRuntimeError, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
+    GpuSleepConsolidationDriver, GpuSleepScheduleEvent, GpuSleepScheduler, RestoredGpuBrainCheckpoint,
+    RestoredRetainedLearning, RetainedLearningCapture,
 };
 
 #[cfg(feature = "gpu-runtime")]
@@ -114,9 +94,9 @@ pub use foundation_acquisition_rehearsal::FoundationAcquisitionRehearsalReceipt;
 mod foundation_archived_success_replay;
 #[cfg(feature = "foundation-training")]
 pub use foundation_archived_success_replay::{
-    inspect_archived_successes, inspect_foundation_checkpoint, ArchivedSuccessEntry,
-    ArchivedSuccessInspection, ArchivedSuccessManifest, ArchivedSuccessReplayReceipt,
-    FoundationCheckpointFileDigest, FoundationCheckpointInspection,
+    inspect_archived_successes, inspect_foundation_checkpoint, ArchivedSuccessEntry, ArchivedSuccessInspection,
+    ArchivedSuccessManifest, ArchivedSuccessReplayReceipt, FoundationCheckpointFileDigest,
+    FoundationCheckpointInspection,
 };
 #[cfg(feature = "foundation-training")]
 mod foundation_critic_correction;
@@ -127,9 +107,7 @@ mod foundation_training;
 #[cfg(feature = "foundation-training")]
 mod foundation_training_cycle;
 #[cfg(feature = "foundation-training")]
-pub use foundation_grab_food::{
-    FoundationCurriculumRewardRow, FoundationGrabAcquisition, FoundationGrabFoodSetup,
-};
+pub use foundation_grab_food::{FoundationCurriculumRewardRow, FoundationGrabAcquisition, FoundationGrabFoodSetup};
 #[cfg(feature = "foundation-training")]
 mod foundation_training_output;
 #[cfg(feature = "foundation-training")]
@@ -139,12 +117,6 @@ mod new_game_lifecycle;
 pub use foundation_training::*;
 #[cfg(feature = "foundation-training")]
 pub use foundation_training_cycle::*;
-#[cfg(feature = "foundation-training")]
-mod critic_qualification;
-#[cfg(feature = "foundation-training")]
-pub use critic_qualification::{
-    evaluate_critic_capture, run_critic_gradient_regression, run_critic_qualification,
-};
 #[cfg(feature = "foundation-training")]
 pub use foundation_training_warmup::*;
 pub use new_game_lifecycle::*;
@@ -228,8 +200,11 @@ pub mod bevy_shell;
 mod tests;
 
 #[cfg(feature = "foundation-training")]
+mod critic_qualification;
+#[cfg(feature = "foundation-training")]
+pub use critic_qualification::{evaluate_critic_capture, run_critic_gradient_regression, run_critic_qualification};
+#[cfg(feature = "foundation-training")]
 pub mod generational_survivor;
-
 #[cfg(feature = "foundation-training")]
 pub mod simulator_rehearsal;
 

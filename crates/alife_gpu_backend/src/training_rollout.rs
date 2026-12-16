@@ -54,10 +54,7 @@ impl GpuTrainingSamplingConfig {
         }
         if let Some(action) = self.demonstrator {
             if action.representative_index >= 32
-                || action
-                    .motor_indices
-                    .iter()
-                    .any(|index| *index != u16::MAX && *index >= 32)
+                || action.motor_indices.iter().any(|index| *index != u16::MAX && *index >= 32)
             {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
@@ -91,10 +88,8 @@ impl GpuTrainingDemonstratorAction {
                     return Err(ScaffoldContractError::InvalidDecisionEvidence);
                 }
             } else if index != u16::MAX {
-                let candidate = frame
-                    .candidates()
-                    .get(index as usize)
-                    .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                let candidate =
+                    frame.candidates().get(index as usize).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
                 if slot(candidate.kind) != Some(channel) || enabled_channels & (1 << channel) == 0 {
                     return Err(ScaffoldContractError::InvalidDecisionEvidence);
                 }
@@ -145,26 +140,19 @@ fn behavior_probability(
     policy_log_probability: f32,
 ) -> Result<(GpuTrainingBehaviorKind, Option<f32>), ScaffoldContractError> {
     if let Some(demonstrator) = demonstrator {
-        if demonstrator.representative_index != representative_index
-            || demonstrator.motor_indices != motor_indices
-        {
+        if demonstrator.representative_index != representative_index || demonstrator.motor_indices != motor_indices {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         Ok((GpuTrainingBehaviorKind::Demonstrator, None))
     } else {
-        Ok((
-            GpuTrainingBehaviorKind::OnPolicy,
-            Some(policy_log_probability),
-        ))
+        Ok((GpuTrainingBehaviorKind::OnPolicy, Some(policy_log_probability)))
     }
 }
 
 impl GpuTrainingRolloutReceipt {
     /// PPO callers must use this gate; teacher likelihood is never behavior likelihood.
     pub fn on_policy_log_probability(&self) -> Result<f32, ScaffoldContractError> {
-        if self.behavior != GpuTrainingBehaviorKind::OnPolicy
-            || self.sampling.demonstrator.is_some()
-        {
+        if self.behavior != GpuTrainingBehaviorKind::OnPolicy || self.sampling.demonstrator.is_some() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         self.joint_log_probability
@@ -184,12 +172,7 @@ fn slot(kind: ActionKind) -> Option<usize> {
     }
 }
 
-fn log_probability(
-    logits: &[f32],
-    mask: u32,
-    chosen: u16,
-    temperature: f32,
-) -> Result<f32, ScaffoldContractError> {
+fn log_probability(logits: &[f32], mask: u32, chosen: u16, temperature: f32) -> Result<f32, ScaffoldContractError> {
     if chosen as usize >= logits.len() || mask & (1u32 << chosen) == 0 {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
@@ -205,8 +188,7 @@ fn log_probability(
         .filter(|(i, _)| mask & (1u32 << i) != 0)
         .map(|(_, v)| ((*v as f64 - maximum) / temperature as f64).exp())
         .sum();
-    let result =
-        ((logits[chosen as usize] as f64 - maximum) / temperature as f64 - sum.ln()) as f32;
+    let result = ((logits[chosen as usize] as f64 - maximum) / temperature as f64 - sum.ln()) as f32;
     if !result.is_finite() {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
@@ -229,11 +211,7 @@ pub(crate) fn build_receipt(
     encoded_motor_indices: [u16; 6],
 ) -> Result<GpuTrainingRolloutReceipt, ScaffoldContractError> {
     sampling.validate()?;
-    if bits.len() != frame.candidates().len()
-        || bits.is_empty()
-        || bits.len() > 32
-        || enabled_channels == 0
-    {
+    if bits.len() != frame.candidates().len() || bits.is_empty() || bits.len() > 32 || enabled_channels == 0 {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
     if !decoder_input_bits.len().is_multiple_of(bits.len())
@@ -241,10 +219,7 @@ pub(crate) fn build_receipt(
     {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
-    let decoder_inputs: Vec<f32> = decoder_input_bits
-        .iter()
-        .map(|v| f32::from_bits(*v))
-        .collect();
+    let decoder_inputs: Vec<f32> = decoder_input_bits.iter().map(|v| f32::from_bits(*v)).collect();
     if decoder_inputs.iter().any(|v| !v.is_finite()) {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
@@ -267,18 +242,12 @@ pub(crate) fn build_receipt(
         }
     }
     let mut factor_log_probabilities = [0.0; 7];
-    factor_log_probabilities[0] = log_probability(
-        &logits,
-        representative_mask,
-        representative_index,
-        sampling.temperature,
-    )?;
+    factor_log_probabilities[0] =
+        log_probability(&logits, representative_mask, representative_index, sampling.temperature)?;
     let forced = forced_motor_slots[representative_index as usize] as usize;
     let mut motor_indices = [u16::MAX; 6];
     for motor in 0..6 {
-        motor_indices[motor] = encoded_motor_indices[motor]
-            .checked_sub(1)
-            .unwrap_or(u16::MAX);
+        motor_indices[motor] = encoded_motor_indices[motor].checked_sub(1).unwrap_or(u16::MAX);
         if motor == forced {
             if motor_indices[motor] != representative_index {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -288,21 +257,13 @@ pub(crate) fn build_receipt(
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
         } else {
-            factor_log_probabilities[motor + 1] = log_probability(
-                &logits,
-                motor_masks[motor],
-                motor_indices[motor],
-                sampling.temperature,
-            )?;
+            factor_log_probabilities[motor + 1] =
+                log_probability(&logits, motor_masks[motor], motor_indices[motor], sampling.temperature)?;
         }
     }
     let policy_joint_log_probability = factor_log_probabilities.iter().sum();
-    let (behavior, joint_log_probability) = behavior_probability(
-        sampling.demonstrator,
-        representative_index,
-        motor_indices,
-        policy_joint_log_probability,
-    )?;
+    let (behavior, joint_log_probability) =
+        behavior_probability(sampling.demonstrator, representative_index, motor_indices, policy_joint_log_probability)?;
     Ok(GpuTrainingRolloutReceipt {
         organism_id: frame.organism_id().raw(),
         tick: frame.tick().raw(),
@@ -332,14 +293,12 @@ pub(crate) fn shader_source(source: &str) -> String {
     compose_training_source(source, include_str!("../shaders/training_rollout.wgsl"))
 }
 
-fn compose_training_source(source: &str, sampler: &str) -> String {
+pub(crate) fn compose_training_source(source: &str, sampler: &str) -> String {
     // Hook matching, module creation, and bundle identities use the same bytes
     // even when a Windows checkout or supplied sampler has CRLF line endings.
     let source = source.replace("\r\n", "\n");
     assert_eq!(
-        source
-            .matches("fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {")
-            .count(),
+        source.matches("fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {").count(),
         1,
         "training source must retain the checked common ABI hook"
     );
@@ -351,18 +310,8 @@ fn compose_training_source(source: &str, sampler: &str) -> String {
         assert_eq!(source.matches(GAME_EXPLORATION_HOOK).count(), 1);
         source = source.replace(GAME_EXPLORATION_HOOK,
             "fn game_exploration_enabled(header:GpuPerceptionHeader) -> bool {\n  return (header.reserved & 0x80000000u) == 0u;\n}");
-        assert_eq!(
-            source
-                .matches("  let base = brain.selection_offset;")
-                .count(),
-            1
-        );
-        assert_eq!(
-            source
-                .matches("  let selection = load_speech_selection(brain.selection_offset);")
-                .count(),
-            1
-        );
+        assert_eq!(source.matches("  let base = brain.selection_offset;").count(), 1);
+        assert_eq!(source.matches("  let selection = load_speech_selection(brain.selection_offset);").count(), 1);
         source = source.replace(
             "if (header.reserved != 0u)",
             "if (header.reserved != 0u && (header.reserved & 0x80000000u) == 0u)",
@@ -399,21 +348,13 @@ mod tests {
             let source = shader_source(source);
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::empty(),
-            )
-            .validate(&module)
-            .unwrap();
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap();
         }
-        assert!(GpuTrainingSamplingConfig {
-            seed: 1,
-            counter: 0,
-            temperature: f32::NAN,
-            demonstrator: None,
-        }
-        .validate()
-        .is_err());
+        assert!(GpuTrainingSamplingConfig { seed: 1, counter: 0, temperature: f32::NAN, demonstrator: None }
+            .validate()
+            .is_err());
         let teacher = GpuTrainingDemonstratorAction {
             representative_index: 0,
             motor_indices: [u16::MAX, u16::MAX, u16::MAX, u16::MAX, 0, u16::MAX],

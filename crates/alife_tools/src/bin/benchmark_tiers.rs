@@ -6,52 +6,49 @@ use std::{
 };
 
 use alife_tools::benchmark::gpu_closed_loop::{
-    adapter_identity_digest, canonical_performance_targets_v1, load_benchmark_manifest,
-    load_performance_targets, run_single_benchmark_row, GpuBenchmarkError,
-    GpuClosedLoopBenchmarkManifest, GpuPerformanceTargetRowV1,
+    adapter_identity_digest, canonical_performance_targets_v1, is_lower_hex_oid, load_benchmark_manifest,
+    load_performance_targets, run_single_benchmark_row, GpuBenchmarkError, GpuClosedLoopBenchmarkManifest,
+    GpuClosedLoopBenchmarkProtocolV1, GpuClosedLoopBenchmarkRow, GpuPerformanceTargetRowV1,
 };
 
-struct BenchmarkStagingDirectory(PathBuf);
+type DynErr = Box<dyn std::error::Error>;
+const CLASSES: [(u16, &str); 3] = [(1, "n512"), (2, "n1024"), (3, "n2048")];
+const PROFILES: [(u16, &str); 2] = [(1, "privileged-affordance-v1"), (2, "grounded-object-slots-v1")];
 
+struct BenchmarkStagingDirectory(PathBuf);
 impl Drop for BenchmarkStagingDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+fn main() -> Result<(), DynErr> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(path) = value_after(&args, "--write-canonical-targets") {
-        atomic_write_json(Path::new(path), &canonical_performance_targets_v1())?;
-        return Ok(());
+        return atomic_write_json(Path::new(path), &canonical_performance_targets_v1());
     }
     if let Some(path) = value_after(&args, "--validate") {
         let targets = match value_after(&args, "--targets") {
-            Some(targets_path) => load_performance_targets(targets_path)?,
+            Some(p) => load_performance_targets(p)?,
             None => canonical_performance_targets_v1(),
         };
         load_benchmark_manifest(path, &targets)?;
-        println!("validated {}", path);
+        println!("validated {path}");
         return Ok(());
     }
-    if args.iter().any(|arg| arg == "--single-row") {
-        run_private_single_row(&args)?;
-        return Ok(());
+    if args.iter().any(|a| a == "--single-row") {
+        return run_private_single_row(&args);
     }
     if value_after(&args, "--backend") == Some("gpu-closed-loop") {
-        run_gpu_matrix(&args)?;
-        return Ok(());
+        return run_gpu_matrix(&args);
     }
     Err("usage: benchmark_tiers --backend gpu-closed-loop --targets PATH --classes n512,n1024,n2048 --sensor-profiles privileged-affordance-v1,grounded-object-slots-v1 --populations 1,10,50,100,250,500 [--base-seed 4404] --output PATH | --write-canonical-targets PATH | --validate PATH [--targets PATH]".into())
 }
 
-fn run_private_single_row(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.iter().filter(|arg| *arg == "--single-row").count() != 1
-        || args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--output" | "--classes" | "--sensor-profiles" | "--populations" | "--base-seed"
-            )
+fn run_private_single_row(args: &[String]) -> Result<(), DynErr> {
+    if args.iter().filter(|a| *a == "--single-row").count() != 1
+        || args.iter().any(|a| {
+            matches!(a.as_str(), "--output" | "--classes" | "--sensor-profiles" | "--populations" | "--base-seed")
         })
     {
         return Err(GpuBenchmarkError::Contract(
@@ -60,26 +57,22 @@ fn run_private_single_row(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .into());
     }
     let targets = load_performance_targets(required_single_value(args, "--targets")?)?;
-    let class_id_raw = parse_class(required_single_value(args, "--class")?)?;
-    let sensor_profile_id_raw = parse_profile(required_single_value(args, "--sensor-profile")?)?;
-    let population = required_single_value(args, "--population")?.parse::<u32>()?;
+    let key = (
+        parse_from(&CLASSES, required_single_value(args, "--class")?, "unknown benchmark class")?,
+        parse_from(&PROFILES, required_single_value(args, "--sensor-profile")?, "unknown benchmark sensor profile")?,
+        required_single_value(args, "--population")?.parse::<u32>()?,
+    );
     let target = targets
         .rows
         .iter()
         .copied()
-        .find(|target| target.key() == (class_id_raw, sensor_profile_id_raw, population))
-        .ok_or(GpuBenchmarkError::Contract(
-            "private benchmark row is not in the target matrix",
-        ))?;
+        .find(|t| t.key() == key)
+        .ok_or(GpuBenchmarkError::Contract("private benchmark row is not in the target matrix"))?;
     let row = run_single_benchmark_row(target)?;
-    atomic_write_json(
-        Path::new(required_single_value(args, "--row-output")?),
-        &row,
-    )?;
-    Ok(())
+    atomic_write_json(Path::new(required_single_value(args, "--row-output")?), &row)
 }
 
-fn run_gpu_matrix(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gpu_matrix(args: &[String]) -> Result<(), DynErr> {
     let targets_path = PathBuf::from(required_value(args, "--targets")?);
     let targets = load_performance_targets(&targets_path)?;
     let requested = requested_targets(args, &targets.rows)?;
@@ -89,86 +82,66 @@ fn run_gpu_matrix(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    if let Some(seed) = value_after(args, "--base-seed") {
-        if seed.parse::<u64>()? != 4_404 {
-            return Err(
-                GpuBenchmarkError::Contract("benchmark protocol uses base seed 4404").into(),
-            );
-        }
+    if value_after(args, "--base-seed").is_some_and(|s| s.parse::<u64>().ok() != Some(4_404)) {
+        return Err(GpuBenchmarkError::Contract("benchmark protocol uses base seed 4404").into());
     }
     let output = PathBuf::from(required_value(args, "--output")?);
-    let provenance = clean_git_provenance()?;
+    let (git_commit, source_tree_digest) = clean_git_provenance()?;
     let staging = output.with_extension(format!("staging-{}", std::process::id()));
-    if let Some(parent) = staging.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(p) = staging.parent() {
+        fs::create_dir_all(p)?;
     }
     fs::create_dir(&staging)?;
-    let _staging_cleanup = BenchmarkStagingDirectory(staging.clone());
-    let executable = std::env::current_exe()?;
-    let result = (|| -> Result<Vec<_>, Box<dyn std::error::Error>> {
-        let mut rows = Vec::with_capacity(requested.len());
-        for (index, target) in requested.iter().enumerate() {
-            let row_path = staging.join(format!("row-{index:02}.json"));
-            let status = Command::new(&executable)
-                .arg("--single-row")
-                .arg("--targets")
-                .arg(&targets_path)
-                .arg("--class")
-                .arg(class_slug(target.class_id_raw)?)
-                .arg("--sensor-profile")
-                .arg(profile_slug(target.sensor_profile_id_raw)?)
-                .arg("--population")
-                .arg(target.population.to_string())
-                .arg("--row-output")
-                .arg(&row_path)
-                .stdin(Stdio::null())
-                .status()?;
-            if !status.success() {
-                return Err(GpuBenchmarkError::ContractDetail(format!(
-                    "private benchmark child failed for {:?}",
-                    target.key()
-                ))
-                .into());
-            }
-            let row: alife_tools::benchmark::gpu_closed_loop::GpuClosedLoopBenchmarkRow =
-                serde_json::from_slice(&fs::read(&row_path)?)?;
-            row.validate(
-                &alife_tools::benchmark::gpu_closed_loop::GpuClosedLoopBenchmarkProtocolV1::canonical(),
-                target,
-            )?;
-            rows.push(row);
+    let _cleanup = BenchmarkStagingDirectory(staging.clone());
+    let exe = std::env::current_exe()?;
+    let protocol = GpuClosedLoopBenchmarkProtocolV1::canonical();
+    let mut rows = Vec::with_capacity(requested.len());
+    for (i, target) in requested.iter().enumerate() {
+        let row_path = staging.join(format!("row-{i:02}.json"));
+        let status = Command::new(&exe)
+            .args(["--single-row", "--targets"])
+            .arg(&targets_path)
+            .args(["--class", slug_from(&CLASSES, target.class_id_raw, "unknown benchmark class")?])
+            .args([
+                "--sensor-profile",
+                slug_from(&PROFILES, target.sensor_profile_id_raw, "unknown benchmark sensor profile")?,
+            ])
+            .args(["--population", &target.population.to_string()])
+            .arg("--row-output")
+            .arg(&row_path)
+            .stdin(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(GpuBenchmarkError::ContractDetail(format!(
+                "private benchmark child failed for {:?}",
+                target.key()
+            ))
+            .into());
         }
-        Ok(rows)
-    })();
-    let rows = result?;
-    let mut observed = None;
-    let mut adapter = None;
+        let row: GpuClosedLoopBenchmarkRow = serde_json::from_slice(&fs::read(&row_path)?)?;
+        row.validate(&protocol, target)?;
+        rows.push(row);
+    }
+    let (mut observed, mut adapter) = (None, None);
     for row in &rows {
-        if let Some(row_adapter) = &row.environment.adapter {
-            let identity = adapter_identity_digest(row_adapter)?;
-            match observed {
-                None => {
-                    observed = Some(identity);
-                    adapter = Some(row_adapter.clone());
-                }
-                Some(expected) if expected == identity => {}
-                Some(_) => {
-                    return Err(GpuBenchmarkError::Contract(
-                        "benchmark children used different adapters",
-                    )
-                    .into());
-                }
+        if let Some(ra) = &row.environment.adapter {
+            let id = adapter_identity_digest(ra)?;
+            if observed.is_some_and(|exp| exp != id) {
+                return Err(GpuBenchmarkError::Contract("benchmark children used different adapters").into());
+            }
+            if observed.is_none() {
+                observed = Some(id);
+                adapter = Some(ra.clone());
             }
         }
     }
     let mut manifest = GpuClosedLoopBenchmarkManifest {
         schema_version: 1,
-        git_commit: provenance.0,
-        source_tree_digest: provenance.1,
+        git_commit,
+        source_tree_digest,
         adapter,
         adapter_identity_digest_or_zero: observed.unwrap_or([0; 4]),
-        protocol:
-            alife_tools::benchmark::gpu_closed_loop::GpuClosedLoopBenchmarkProtocolV1::canonical(),
+        protocol,
         rows,
         manifest_digest: [0; 4],
     };
@@ -182,88 +155,67 @@ fn run_gpu_matrix(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn requested_targets(
     args: &[String],
     targets: &[GpuPerformanceTargetRowV1],
-) -> Result<Vec<GpuPerformanceTargetRowV1>, Box<dyn std::error::Error>> {
-    let classes = required_value(args, "--classes")?
+) -> Result<Vec<GpuPerformanceTargetRowV1>, DynErr> {
+    let classes: Vec<u16> = required_value(args, "--classes")?
         .split(',')
-        .map(parse_class)
-        .collect::<Result<Vec<_>, _>>()?;
-    let profiles = required_value(args, "--sensor-profiles")?
+        .map(|s| parse_from(&CLASSES, s, "unknown benchmark class"))
+        .collect::<Result<_, _>>()?;
+    let profiles: Vec<u16> = required_value(args, "--sensor-profiles")?
         .split(',')
-        .map(parse_profile)
-        .collect::<Result<Vec<_>, _>>()?;
-    let populations = required_value(args, "--populations")?
-        .split(',')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut requested = Vec::new();
-    for class in classes {
-        for profile in &profiles {
-            for population in &populations {
-                let key = (class, *profile, *population);
-                let target = targets
-                    .iter()
-                    .find(|target| target.key() == key)
-                    .ok_or_else(|| {
-                        GpuBenchmarkError::ContractDetail(format!(
-                            "no configured benchmark target for {key:?}"
-                        ))
-                    })?;
-                requested.push(*target);
+        .map(|s| parse_from(&PROFILES, s, "unknown benchmark sensor profile"))
+        .collect::<Result<_, _>>()?;
+    let pops: Vec<u32> = required_value(args, "--populations")?.split(',').map(str::parse).collect::<Result<_, _>>()?;
+    let mut req = Vec::new();
+    for &c in &classes {
+        for &p in &profiles {
+            for &pop in &pops {
+                let key = (c, p, pop);
+                let t = targets.iter().find(|t| t.key() == key).ok_or_else(|| {
+                    GpuBenchmarkError::ContractDetail(format!("no configured benchmark target for {key:?}"))
+                })?;
+                req.push(*t);
             }
         }
     }
-    requested.sort_unstable();
-    requested.dedup();
-    Ok(requested)
+    req.sort_unstable();
+    req.dedup();
+    Ok(req)
 }
 
-fn clean_git_provenance() -> Result<(String, String), Box<dyn std::error::Error>> {
-    let status = Command::new("git").args(["status", "--short"]).output()?;
-    if !status.status.success() || !status.stdout.is_empty() {
-        return Err(GpuBenchmarkError::Contract(
-            "benchmark evidence requires a clean committed source tree",
-        )
-        .into());
+fn clean_git_provenance() -> Result<(String, String), DynErr> {
+    let st = Command::new("git").args(["status", "--short"]).output()?;
+    if !st.status.success() || !st.stdout.is_empty() {
+        return Err(GpuBenchmarkError::Contract("benchmark evidence requires a clean committed source tree").into());
     }
-    let commit = git_text(&["rev-parse", "HEAD"])?;
-    let tree = git_text(&["rev-parse", "HEAD^{tree}"])?;
-    if !alife_tools::benchmark::gpu_closed_loop::is_lower_hex_oid(&commit)
-        || !alife_tools::benchmark::gpu_closed_loop::is_lower_hex_oid(&tree)
-    {
+    let git_out = |args: &[&str]| -> Result<String, DynErr> {
+        let out = Command::new("git").args(args).output()?;
+        if !out.status.success() {
+            return Err(GpuBenchmarkError::Contract("Git provenance command failed").into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    };
+    let (commit, tree) = (git_out(&["rev-parse", "HEAD"])?, git_out(&["rev-parse", "HEAD^{tree}"])?);
+    if !is_lower_hex_oid(&commit) || !is_lower_hex_oid(&tree) {
         return Err(GpuBenchmarkError::Contract("Git provenance is not a strict object ID").into());
     }
     Ok((commit, tree))
 }
 
-fn git_text(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Command::new("git").args(args).output()?;
-    if !output.status.success() {
-        return Err(GpuBenchmarkError::Contract("Git provenance command failed").into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
-}
-
-fn atomic_write_json<T: serde::Serialize>(
-    path: &Path,
-    value: &T,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), DynErr> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
     }
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let result = (|| {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let res = (|| -> Result<(), DynErr> {
         file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
-        Ok::<_, Box<dyn std::error::Error>>(())
+        Ok(())
     })();
     drop(file);
-    if let Err(error) = result.and_then(|()| atomic_replace(&temp, path).map_err(Into::into)) {
+    if let Err(e) = res.and_then(|()| atomic_replace(&temp, path).map_err(Into::into)) {
         let _ = fs::remove_file(&temp);
-        return Err(error);
+        return Err(e);
     }
     Ok(())
 }
@@ -276,100 +228,34 @@ fn atomic_replace(temp: &Path, path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn atomic_replace(temp: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    let temp_wide = temp
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let path_wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    // SAFETY: both paths are owned, NUL-terminated UTF-16 buffers that remain
-    // alive for the duration of the Win32 call. No raw handle is retained.
-    let replaced = unsafe {
-        MoveFileExW(
-            temp_wide.as_ptr(),
-            path_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (src, dst) = (wide(temp), wide(path));
+    // SAFETY: owned NUL-terminated UTF-16 buffers live for the duration of MoveFileExW.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
 
-fn parse_class(value: &str) -> Result<u16, GpuBenchmarkError> {
-    match value {
-        "n512" => Ok(1),
-        "n1024" => Ok(2),
-        "n2048" => Ok(3),
-        _ => Err(GpuBenchmarkError::Contract("unknown benchmark class")),
-    }
+fn parse_from(table: &[(u16, &str)], s: &str, err: &'static str) -> Result<u16, GpuBenchmarkError> {
+    table.iter().find(|&&(_, name)| name == s).map(|&(id, _)| id).ok_or(GpuBenchmarkError::Contract(err))
 }
-
-fn class_slug(value: u16) -> Result<&'static str, GpuBenchmarkError> {
-    match value {
-        1 => Ok("n512"),
-        2 => Ok("n1024"),
-        3 => Ok("n2048"),
-        _ => Err(GpuBenchmarkError::Contract("unknown benchmark class")),
-    }
+fn slug_from<'a>(table: &[(u16, &'a str)], id: u16, err: &'static str) -> Result<&'a str, GpuBenchmarkError> {
+    table.iter().find(|&&(k, _)| k == id).map(|&(_, name)| name).ok_or(GpuBenchmarkError::Contract(err))
 }
-
-fn parse_profile(value: &str) -> Result<u16, GpuBenchmarkError> {
-    match value {
-        "privileged-affordance-v1" => Ok(1),
-        "grounded-object-slots-v1" => Ok(2),
-        _ => Err(GpuBenchmarkError::Contract(
-            "unknown benchmark sensor profile",
-        )),
-    }
-}
-
-fn profile_slug(value: u16) -> Result<&'static str, GpuBenchmarkError> {
-    match value {
-        1 => Ok("privileged-affordance-v1"),
-        2 => Ok("grounded-object-slots-v1"),
-        _ => Err(GpuBenchmarkError::Contract(
-            "unknown benchmark sensor profile",
-        )),
-    }
-}
-
 fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|window| window[0] == flag)
-        .map(|window| window[1].as_str())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
 }
-
-fn required_value<'a>(
-    args: &'a [String],
-    flag: &'static str,
-) -> Result<&'a str, GpuBenchmarkError> {
+fn required_value<'a>(args: &'a [String], flag: &'static str) -> Result<&'a str, GpuBenchmarkError> {
     value_after(args, flag).ok_or(GpuBenchmarkError::Contract(flag))
 }
-
-fn required_single_value<'a>(
-    args: &'a [String],
-    flag: &'static str,
-) -> Result<&'a str, GpuBenchmarkError> {
-    let mut values = args
-        .windows(2)
-        .filter(|window| window[0] == flag)
-        .map(|window| window[1].as_str());
-    let value = values.next().ok_or(GpuBenchmarkError::Contract(flag))?;
-    if values.next().is_some() {
-        return Err(GpuBenchmarkError::Contract(
-            "private benchmark row flag is duplicated",
-        ));
+fn required_single_value<'a>(args: &'a [String], flag: &'static str) -> Result<&'a str, GpuBenchmarkError> {
+    let mut vals = args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str());
+    let first = vals.next().ok_or(GpuBenchmarkError::Contract(flag))?;
+    if vals.next().is_some() {
+        return Err(GpuBenchmarkError::Contract("private benchmark row flag is duplicated"));
     }
-    Ok(value)
+    Ok(first)
 }

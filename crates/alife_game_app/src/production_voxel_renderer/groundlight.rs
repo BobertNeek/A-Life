@@ -28,12 +28,10 @@ pub(super) fn install(app: &mut App) {
     if !app.world().contains_resource::<AssetServer>() {
         return;
     }
-    app.add_systems(
-        Update,
-        attach.in_set(ProductionVoxelPresentationSet::RootReaders),
-    )
-    .add_systems(PostUpdate, seat.before(TransformSystems::Propagate));
+    app.add_systems(Update, attach.in_set(ProductionVoxelPresentationSet::RootReaders))
+        .add_systems(PostUpdate, seat.before(TransformSystems::Propagate));
 }
+#[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
 fn attach(
     mut commands: Commands,
     areas: Query<(Entity, Option<&Children>), Added<ContactArea>>,
@@ -56,26 +54,14 @@ fn attach(
     let (mesh, material) = print.get_or_insert_with(|| {
         (
             meshes.add(penumbra(None)),
-            materials.add(StandardMaterial {
-                alpha_mode: AlphaMode::Blend,
-                depth_bias: 2.0,
-                unlit: true,
-                ..default()
-            }),
+            materials.add(StandardMaterial { alpha_mode: AlphaMode::Blend, depth_bias: 2.0, unlit: true, ..default() }),
         )
     });
     let mut spawn = |source, model, posts: Option<(Entity, f32)>| {
-        let shape = posts.map_or_else(
-            || mesh.clone(),
-            |(_, span)| meshes.add(penumbra(Some(span))),
-        );
+        let shape = posts.map_or_else(|| mesh.clone(), |(_, span)| meshes.add(penumbra(Some(span))));
         commands.spawn((
             Name::new("Ground contact"),
-            Pool {
-                model,
-                posts,
-                last: None,
-            },
+            Pool { model, posts, last: None },
             ChildOf(source),
             Mesh3d(shape),
             MeshMaterial3d(material.clone()),
@@ -125,8 +111,7 @@ fn post_pose(
     let seat = |at: Vec3| {
         let world = source.transform_point(at);
         let delta = surface.height(world)? - world.y;
-        (delta.abs() <= 0.18 * art.scale.y * source.scale.y)
-            .then_some(at + vertical * (delta + 0.006))
+        (delta.abs() <= 0.18 * art.scale.y * source.scale.y).then_some(at + vertical * (delta + 0.006))
     };
     let left = seat(center - side)?;
     let right = seat(center + side)?;
@@ -183,20 +168,18 @@ fn foot_pose(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy injects independent system parameters and query filters."
+)]
 fn seat(
     surface: Option<Res<creature_grounding::RenderedTerrainSurface>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     art: Query<Ref<Transform>, (With<live_food_projection::CareArt>, Without<Pool>)>,
-    models: Query<
-        &Transform,
-        (
-            With<hearthling::HearthlingModel>,
-            With<bevy::scene::SceneInstance>,
-            Without<Pool>,
-        ),
-    >,
+    models: Query<&Transform, (With<hearthling::HearthlingModel>, With<bevy::scene::SceneInstance>, Without<Pool>)>,
     sources: Query<
         (
             Option<&ContactArea>,
@@ -228,16 +211,11 @@ fn seat(
             if actor.is_some_and(|a| Some(a.stable_id) == held) {
                 0.0
             } else {
-                models
-                    .get(model)
-                    .map_or(0.0, |pose| 0.34 * source.scale.x * pose.scale.x)
+                models.get(model).map_or(0.0, |pose| 0.34 * source.scale.x * pose.scale.x)
             }
         } else if care.is_some_and(|id| {
             Some(id.0) == held
-                || frame
-                    .as_ref()
-                    .and_then(|f| f.current.object(id.0))
-                    .is_some_and(|body| !can_cast(body))
+                || frame.as_ref().and_then(|f| f.current.object(id.0)).is_some_and(|body| !can_cast(body))
         }) {
             // Never reveal a transparent or carried object through its shadow.
             0.0
@@ -291,10 +269,7 @@ fn penumbra(posts: Option<f32>) -> Mesh {
         let origin = points.len() as u32;
         points.push([center, 0., 0.]);
         colors.push(pigment(0.38));
-        for (band, (radius, alpha)) in [(0.32, 0.32), (0.57, 0.18), (0.79, 0.055), (1., 0.)]
-            .into_iter()
-            .enumerate()
-        {
+        for (band, (radius, alpha)) in [(0.32, 0.32), (0.57, 0.18), (0.79, 0.055), (1., 0.)].into_iter().enumerate() {
             let first = origin + 1 + band as u32 * steps;
             for i in 0..steps {
                 let (z, x) = (std::f32::consts::TAU * i as f32 / steps as f32).sin_cos();
@@ -317,10 +292,7 @@ fn penumbra(posts: Option<f32>) -> Mesh {
     } else {
         disc(0., 1., 20);
     }
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    );
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; points.len()]);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);

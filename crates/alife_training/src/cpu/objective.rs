@@ -1,7 +1,7 @@
 use super::{adam_coordinate, finite, invalid, CpuFoundationTrainer};
 use crate::{
-    AdamWConfig, CriticResidualRow, ImitationExample, PpoConfig, PpoJointAction, PpoTrainingWindow,
-    PpoUpdateReceipt, PpoValueHeadCheckpoint, TrainingError,
+    AdamWConfig, CriticResidualRow, ImitationExample, PpoConfig, PpoJointAction, PpoTrainingWindow, PpoUpdateReceipt,
+    PpoValueHeadCheckpoint, TrainingError,
 };
 
 #[derive(Debug, Clone)]
@@ -12,24 +12,24 @@ pub struct CpuPpoObjective {
     pub approximate_kl: f32,
     pub ratio: f32,
     pub clipped: bool,
-    /// Includes division by temperature, but no batch reduction.
     pub logit_gradients: Vec<f32>,
 }
-#[derive(Default)]
+
+#[derive(Clone, Copy, Default)]
 struct Distribution {
     p: [f32; 32],
     lp: [f32; 32],
     entropy: f32,
 }
-fn shifted_logit(value: f32, maximum: f32, temperature: f32) -> f32 {
-    // Opposite signs cannot suffer cancellation. Scale first above temperature one so
-    // their difference does not overflow before a representable division.
-    if temperature > 1. && value < 0. && maximum > 0. {
-        value / temperature - maximum / temperature
+
+fn shifted_logit(v: f32, max: f32, temp: f32) -> f32 {
+    if temp > 1. && v < 0. && max > 0. {
+        v / temp - max / temp
     } else {
-        (value - maximum) / temperature
+        (v - max) / temp
     }
 }
+
 fn categorical(logits: &[f32], mask: u32, temperature: f32) -> Result<Distribution, TrainingError> {
     let mut d = Distribution::default();
     if mask == 0 {
@@ -39,21 +39,23 @@ fn categorical(logits: &[f32], mask: u32, temperature: f32) -> Result<Distributi
         .iter()
         .enumerate()
         .filter(|(i, _)| mask & (1u32 << i) != 0)
-        .map(|(_, v)| *v)
+        .map(|(_, &v)| v)
         .fold(f32::NEG_INFINITY, f32::max);
     let mut z = 0.;
-    for (i, v) in logits.iter().enumerate() {
+    for (i, &v) in logits.iter().enumerate() {
         if mask & (1u32 << i) != 0 {
-            d.p[i] = shifted_logit(*v, max, temperature).exp();
+            d.lp[i] = shifted_logit(v, max, temperature);
+            d.p[i] = d.lp[i].exp();
             z += d.p[i];
         }
     }
     if !z.is_finite() || z <= 0. {
         return Err(invalid());
     }
-    for (i, v) in logits.iter().enumerate() {
+    let ln_z = z.ln();
+    for i in 0..logits.len() {
         if mask & (1u32 << i) != 0 {
-            d.lp[i] = shifted_logit(*v, max, temperature) - z.ln();
+            d.lp[i] -= ln_z;
             d.p[i] /= z;
             if d.p[i] > 0. {
                 d.entropy -= d.p[i] * d.lp[i];
@@ -63,13 +65,25 @@ fn categorical(logits: &[f32], mask: u32, temperature: f32) -> Result<Distributi
     Ok(d)
 }
 
+fn action_distributions(
+    logits: &[f32],
+    representative: u32,
+    motors: [u32; 6],
+    temperature: f32,
+) -> Result<[Distribution; 7], TrainingError> {
+    let mut result = [Distribution::default(); 7];
+    for (out, mask) in result.iter_mut().zip(std::iter::once(representative).chain(motors)) {
+        *out = categorical(logits, mask, temperature)?;
+    }
+    Ok(result)
+}
+
 #[derive(Debug, Clone)]
 pub struct CpuImitationObjective {
     pub loss: f32,
     pub logit_gradients: Vec<f32>,
 }
-/// Marginalize labelled commands over every compatible representative, including
-/// its forced motor channel. Labels remain loss targets, never encoded inputs.
+
 pub fn cpu_imitation_objective(
     logits: &[f32],
     example: &ImitationExample,
@@ -86,92 +100,76 @@ pub fn cpu_imitation_objective(
     {
         return Err(invalid());
     }
-    let mut d = vec![categorical(
-        logits,
-        example.representative_mask,
-        temperature,
-    )?];
-    for mask in example.motor_masks {
-        d.push(categorical(logits, mask, temperature)?);
-    }
-    let mut accepted = Vec::new();
-    let mut log_mass = [0.; 6];
+    let d = action_distributions(logits, example.representative_mask, example.motor_masks, temperature)?;
+    let (mut accepted, mut log_mass) = ([Distribution::default(); 6], [0.; 6]);
     for s in 0..6 {
         let mask = example.target.motors[s].map_or(0, |m| m & example.motor_masks[s]);
         let a = categorical(logits, mask, temperature)?;
         if mask != 0 {
-            let pivot = (0..logits.len())
-                .find(|i| mask & (1u32 << i) != 0)
-                .ok_or_else(invalid)?;
+            let pivot = (0..logits.len()).find(|i| mask & (1u32 << i) != 0).ok_or_else(invalid)?;
             log_mass[s] = d[s + 1].lp[pivot] - a.lp[pivot];
         }
-        accepted.push(a);
+        accepted[s] = a;
     }
-    let mut terms = vec![f32::NEG_INFINITY; logits.len()];
+    let rep_mask = example.target.representative.unwrap_or(example.representative_mask);
+    let mut storage = [f32::NEG_INFINITY; 32];
+    let terms = &mut storage[..logits.len()];
     for (r, term) in terms.iter_mut().enumerate() {
-        if example
-            .target
-            .representative
-            .unwrap_or(example.representative_mask)
-            & (1 << r)
-            == 0
-        {
+        if rep_mask & (1 << r) == 0 {
             continue;
         }
-        let mut value = d[0].lp[r];
-        let mut valid = true;
-        for (s, mass) in log_mass.iter().enumerate() {
+        let (mut val, mut ok) = (d[0].lp[r], true);
+        for (s, &mass) in log_mass.iter().enumerate() {
             if let Some(mask) = example.target.motors[s] {
                 if example.forced_slots[r] == Some(s as u8) {
-                    valid &= mask & (1 << r) != 0;
+                    ok &= mask & (1 << r) != 0;
                 } else {
-                    valid &= mask & example.motor_masks[s] != 0;
-                    value += mass;
+                    ok &= mask & example.motor_masks[s] != 0;
+                    val += mass;
                 }
             }
         }
-        if valid {
-            *term = value;
+        if ok {
+            *term = val;
         }
     }
     let max = terms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let z = terms.iter().map(|t| (t - max).exp()).sum::<f32>();
+    let mut z = 0.;
+    for term in terms.iter_mut() {
+        *term = (*term - max).exp();
+        z += *term;
+    }
     if !z.is_finite() || z <= 0. {
         return Err(invalid());
     }
     let logp = max + z.ln();
-    let posterior = terms
-        .iter()
-        .map(|t| (t - max).exp() / z)
-        .collect::<Vec<_>>();
+    let posterior = terms;
+    for probability in posterior.iter_mut() {
+        *probability /= z;
+    }
     let mut forced = [0.; 6];
     for (r, &mass) in posterior.iter().enumerate() {
         if let Some(s) = example.forced_slots[r] {
             forced[s as usize] += mass;
         }
     }
-    let gradients = (0..logits.len())
+    let logit_gradients: Vec<f32> = (0..logits.len())
         .map(|i| {
-            let mut gradient = d[0].p[i] - posterior[i];
+            let mut g = d[0].p[i] - posterior[i];
             for s in 0..6 {
                 if example.target.motors[s].is_some() {
-                    gradient += (1. - forced[s]) * (d[s + 1].p[i] - accepted[s].p[i]);
+                    g += (1. - forced[s]) * (d[s + 1].p[i] - accepted[s].p[i]);
                 }
             }
-            coefficient * gradient / temperature
+            coefficient * g / temperature
         })
-        .collect::<Vec<_>>();
-    finite(&gradients)?;
+        .collect();
+    finite(&logit_gradients)?;
     let loss = -coefficient * logp;
     finite(&[logp, loss])?;
-    Ok(CpuImitationObjective {
-        loss,
-        logit_gradients: gradients,
-    })
+    Ok(CpuImitationObjective { loss, logit_gradients })
 }
-/// Exact joint representative/conditional motor objective from foundation_ppo.wgsl.
-/// Legal attempt masks and receipt temperature are supplied, never inferred from
-/// physical success. A representative's forced motor slot is counted only once.
+
 pub fn cpu_ppo_objective(
     logits: &[f32],
     action: &PpoJointAction,
@@ -184,18 +182,10 @@ pub fn cpu_ppo_objective(
     if logits.len() != usize::from(action.candidate_count) || !advantage.is_finite() {
         return Err(invalid());
     }
-    let mut d = Vec::new();
-    d.push(categorical(
-        logits,
-        action.representative_mask,
-        config.temperature,
-    )?);
-    for mask in action.motor_masks {
-        d.push(categorical(logits, mask, config.temperature)?);
-    }
-    let representative = action.representative as usize;
-    let forced = action.forced_slots[representative];
-    let mut logp = d[0].lp[representative];
+    let d = action_distributions(logits, action.representative_mask, action.motor_masks, config.temperature)?;
+    let rep = action.representative as usize;
+    let forced = action.forced_slots[rep];
+    let mut logp = d[0].lp[rep];
     for s in 0..6 {
         if forced != Some(s as u8) && action.motor_masks[s] != 0 {
             logp += d[s + 1].lp[action.motor_candidates[s].ok_or_else(invalid)? as usize];
@@ -207,134 +197,117 @@ pub fn cpu_ppo_objective(
             forced_mass[*s as usize] += d[0].p[i];
         }
     }
-    let entropy = d[0].entropy
-        + (0..6)
-            .map(|s| (1. - forced_mass[s]) * d[s + 1].entropy)
-            .sum::<f32>();
-    let expected_forced = (0..6)
-        .map(|s| forced_mass[s] * d[s + 1].entropy)
-        .sum::<f32>();
+    let entropy = d[0].entropy + (0..6).map(|s| (1. - forced_mass[s]) * d[s + 1].entropy).sum::<f32>();
+    let exp_forced: f32 = (0..6).map(|s| forced_mass[s] * d[s + 1].entropy).sum();
     let log_ratio = logp - action.old_joint_log_probability;
     let ratio = log_ratio.exp();
     let clipped_ratio = ratio.clamp(1. - config.clip_ratio, 1. + config.clip_ratio);
     let policy_loss = -(ratio * advantage).min(clipped_ratio * advantage);
-    let clipped = (advantage >= 0. && ratio > 1. + config.clip_ratio)
-        || (advantage < 0. && ratio < 1. - config.clip_ratio);
-    let logp_gradient = if clipped { 0. } else { -advantage * ratio };
-    let mut gradients = vec![0.; logits.len()];
-    for (i, g) in gradients.iter_mut().enumerate() {
+    let clipped =
+        (advantage >= 0. && ratio > 1. + config.clip_ratio) || (advantage < 0. && ratio < 1. - config.clip_ratio);
+    let logp_grad = if clipped { 0. } else { -advantage * ratio };
+    let mut logit_gradients = vec![0.; logits.len()];
+    for (i, g) in logit_gradients.iter_mut().enumerate() {
         let p = d[0].p[i];
-        let mut lp = f32::from((i == representative) as u8) - p;
+        let mut lp = f32::from((i == rep) as u8) - p;
         let mut ent = if p > 0. {
-            -p * (d[0].lp[i]
-                + d[0].entropy
-                + action.forced_slots[i].map_or(0., |s| d[s as usize + 1].entropy)
-                - expected_forced)
+            -p * (d[0].lp[i] + d[0].entropy + action.forced_slots[i].map_or(0., |s| d[s as usize + 1].entropy)
+                - exp_forced)
         } else {
             0.
         };
         for s in 0..6 {
             if action.motor_masks[s] != 0 {
-                let p = d[s + 1].p[i];
+                let pm = d[s + 1].p[i];
                 if forced != Some(s as u8) {
-                    lp += f32::from((action.motor_candidates[s] == Some(i as u16)) as u8) - p;
+                    lp += f32::from((action.motor_candidates[s] == Some(i as u16)) as u8) - pm;
                 }
-                if p > 0. {
-                    ent -= (1. - forced_mass[s]) * p * (d[s + 1].lp[i] + d[s + 1].entropy);
+                if pm > 0. {
+                    ent -= (1. - forced_mass[s]) * pm * (d[s + 1].lp[i] + d[s + 1].entropy);
                 }
             }
         }
-        *g = (logp_gradient * lp - config.entropy_coefficient * ent) / config.temperature;
+        *g = (logp_grad * lp - config.entropy_coefficient * ent) / config.temperature;
     }
-    let kl = ((ratio - 1.) - log_ratio).max(0.);
-    finite(&[logp, entropy, policy_loss, ratio, kl])?;
-    finite(&gradients)?;
+    let approximate_kl = ((ratio - 1.) - log_ratio).max(0.);
+    finite(&[logp, entropy, policy_loss, ratio, approximate_kl])?;
+    finite(&logit_gradients)?;
     Ok(CpuPpoObjective {
         joint_log_probability: logp,
         entropy,
         policy_loss,
-        approximate_kl: kl,
+        approximate_kl,
         ratio,
         clipped,
-        logit_gradients: gradients,
+        logit_gradients,
     })
 }
 
-/// Native linear critic coefficients, bias and Adam state, detached from actor.
 #[derive(Debug, Clone)]
 pub struct CpuValueHead {
-    checkpoint: PpoValueHeadCheckpoint,
+    pub(super) checkpoint: PpoValueHeadCheckpoint,
 }
+
 impl CpuValueHead {
-    pub fn from_checkpoint(checkpoint: PpoValueHeadCheckpoint) -> Result<Self, TrainingError> {
-        let width = checkpoint.feature_count as usize + 1;
-        if checkpoint.feature_count == 0
-            || checkpoint.parameters.len() != width * 3
-            || checkpoint.parameters[2 * width..].iter().any(|v| *v < 0.)
-        {
+    pub fn from_checkpoint(cp: PpoValueHeadCheckpoint) -> Result<Self, TrainingError> {
+        let w = cp.feature_count as usize + 1;
+        if cp.feature_count == 0 || cp.parameters.len() != w * 3 || cp.parameters[2 * w..].iter().any(|&v| v < 0.) {
             return Err(invalid());
         }
-        finite(&checkpoint.parameters)?;
-        Ok(Self { checkpoint })
+        finite(&cp.parameters)?;
+        Ok(Self { checkpoint: cp })
     }
+
     pub fn checkpoint(&self) -> PpoValueHeadCheckpoint {
         self.checkpoint.clone()
     }
+
     pub fn predict(&self, features: &[f32]) -> Result<f32, TrainingError> {
         let n = self.checkpoint.feature_count as usize;
         if features.len() != n {
             return Err(invalid());
         }
         finite(features)?;
-        let value = self.checkpoint.parameters[..n]
+        let val = self.checkpoint.parameters[..n]
             .iter()
             .zip(features)
             .fold(self.checkpoint.parameters[n], |v, (w, x)| v + w * x);
-        finite(&[value])?;
-        Ok(value)
+        finite(&[val])?;
+        Ok(val)
     }
-    pub(super) fn proposal(
-        &self,
-        gradients: &[f32],
-        config: AdamWConfig,
-        policy: u64,
-    ) -> Result<Self, TrainingError> {
+
+    pub(super) fn proposal(&self, gradients: &[f32], config: AdamWConfig, policy: u64) -> Result<Self, TrainingError> {
         config.validate()?;
         finite(gradients)?;
-        let width = self.checkpoint.feature_count as usize + 1;
-        if gradients.len() != width {
+        let w = self.checkpoint.feature_count as usize + 1;
+        if gradients.len() != w {
             return Err(invalid());
         }
         let mut next = self.clone();
-        let age = next
-            .checkpoint
-            .optimizer_step
-            .checked_add(1)
-            .ok_or_else(invalid)?;
+        let age = next.checkpoint.optimizer_step.checked_add(1).ok_or_else(invalid)?;
         let norm = gradients.iter().map(|g| g * g).sum::<f32>().sqrt();
         if !norm.is_finite() {
             return Err(invalid());
         }
         let scale = (config.gradient_clip / norm.max(1e-12)).min(1.);
         for (i, g) in gradients.iter().enumerate() {
-            let (w, m, v) = adam_coordinate(
+            let (pw, m, v) = adam_coordinate(
                 self.checkpoint.parameters[i],
-                self.checkpoint.parameters[width + i],
-                self.checkpoint.parameters[2 * width + i],
+                self.checkpoint.parameters[w + i],
+                self.checkpoint.parameters[2 * w + i],
                 g * scale,
                 age,
                 config,
             )?;
-            next.checkpoint.parameters[i] = w;
-            next.checkpoint.parameters[width + i] = m;
-            next.checkpoint.parameters[2 * width + i] = v;
+            next.checkpoint.parameters[i] = pw;
+            next.checkpoint.parameters[w + i] = m;
+            next.checkpoint.parameters[2 * w + i] = v;
         }
         next.checkpoint.optimizer_step = age;
         next.checkpoint.last_updated_policy_version = Some(policy);
         Ok(next)
     }
-    /// Full Bellman residual derivative through current and actual next features,
-    /// including bias*(1-discount), as in critic_residual.wgsl.
+
     pub fn residual_step(
         &mut self,
         features: &[Vec<f32>],
@@ -343,11 +316,11 @@ impl CpuValueHead {
         coefficient: f32,
         policy: u64,
     ) -> Result<f32, TrainingError> {
-        let (loss, gradients) = self.residual_gradients(features, rows, coefficient)?;
-        let next = self.proposal(&gradients, config, policy)?;
-        *self = next;
+        let (loss, grads) = self.residual_gradients(features, rows, coefficient)?;
+        *self = self.proposal(&grads, config, policy)?;
         Ok(loss)
     }
+
     pub(super) fn residual_gradients(
         &self,
         features: &[Vec<f32>],
@@ -357,13 +330,9 @@ impl CpuValueHead {
         if rows.is_empty() || !coefficient.is_finite() || coefficient <= 0. {
             return Err(invalid());
         }
-        let values = features
-            .iter()
-            .map(|f| self.predict(f))
-            .collect::<Result<Vec<_>, _>>()?;
+        let values: Vec<f32> = features.iter().map(|f| self.predict(f)).collect::<Result<_, _>>()?;
         let width = self.checkpoint.feature_count as usize + 1;
-        let mut gradients = vec![0.; width];
-        let mut loss = 0.;
+        let (mut grads, mut loss) = (vec![0.; width], 0.);
         for r in rows {
             if r.current as usize >= features.len()
                 || r.next as usize >= features.len()
@@ -373,159 +342,184 @@ impl CpuValueHead {
             {
                 return Err(invalid());
             }
-            let current = r.current as usize;
-            let next = r.next as usize;
-            let residual = values[current] - r.reward - r.discount * values[next];
-            loss += 0.5 * residual * residual / rows.len() as f32;
-            for (i, g) in gradients.iter_mut().enumerate() {
-                let delta = if i + 1 == width {
-                    1. - r.discount
-                } else {
-                    features[current][i] - r.discount * features[next][i]
-                };
-                *g += coefficient * residual * delta / rows.len() as f32;
+            let (cur, nxt) = (r.current as usize, r.next as usize);
+            let res = values[cur] - r.reward - r.discount * values[nxt];
+            loss += 0.5 * res * res / rows.len() as f32;
+            for (i, g) in grads.iter_mut().enumerate() {
+                let d = if i + 1 == width { 1. - r.discount } else { features[cur][i] - r.discount * features[nxt][i] };
+                *g += coefficient * res * d / rows.len() as f32;
             }
         }
         finite(&[loss])?;
-        finite(&gradients)?;
-        Ok((loss, gradients))
+        finite(&grads)?;
+        Ok((loss, grads))
     }
 }
 
-type WindowEvaluation = (
-    Vec<Vec<f32>>,
-    Vec<CpuPpoObjective>,
-    Vec<Vec<f32>>,
-    super::replay::Tape,
-);
-pub(super) fn evaluate_window(
-    trainer: &CpuFoundationTrainer,
-    window: &PpoTrainingWindow,
-    config: PpoConfig,
-    version: u64,
-) -> Result<WindowEvaluation, TrainingError> {
-    evaluate_window_scaled(trainer, window, config, version, 1.0)
+struct WindowEvaluation {
+    adjoints: Vec<Vec<f32>>,
+    objective: Vec<(f32, f32)>,
+    tape: super::replay::Tape,
 }
 
-pub(super) fn evaluate_window_scaled(
+fn evaluate_window_scaled(
     trainer: &CpuFoundationTrainer,
     window: &PpoTrainingWindow,
     config: PpoConfig,
     version: u64,
-    auxiliary_scale: f32,
+    aux_scale: f32,
 ) -> Result<WindowEvaluation, TrainingError> {
     super::cohort::validate_ordinary_training_sequence(&window.sequence)?;
     window.batch.validate_policy_version(version)?;
     window.sequence.validate_for(trainer.phenotype())?;
     if window.sequence.ticks.len() - window.sequence.burn_in_ticks != window.batch.len()
         || window.speech_targets.len() != window.sequence.ticks.len()
-        || window
-            .auxiliary
-            .as_ref()
-            .is_some_and(|(t, c)| t.len() != window.batch.len() || !c.is_finite() || *c < 0.)
+        || window.auxiliary.as_ref().is_some_and(|(t, c)| t.len() != window.batch.len() || !c.is_finite() || *c < 0.)
     {
         return Err(invalid());
     }
     for (tick, target) in window.speech_targets.iter().enumerate() {
-        if let Some(target) = target {
-            target.validate()?;
+        if let Some(t) = target {
+            t.validate()?;
             if tick < window.sequence.burn_in_ticks {
                 return Err(invalid());
             }
         }
     }
-    let tape = trainer.forward(&window.sequence)?;
+    let tape = trainer.graph.forward(trainer.phenotype(), trainer.weights(), &window.sequence)?;
     let replay = &tape.evaluation;
-    let mut adjoints = window.sequence.ticks[window.sequence.burn_in_ticks..]
-        .iter()
-        .map(|t| vec![0.; t.candidates.len()])
-        .collect::<Vec<_>>();
-    let mut objectives = Vec::new();
-    let mut features = Vec::new();
+    let mut adjoints = Vec::with_capacity(window.batch.len());
+    let mut objective = Vec::with_capacity(window.batch.len());
     let labeled = crate::ppo::auxiliary_label_count(window);
     for (i, t) in window.batch.transitions().iter().enumerate() {
         let tick = i + window.sequence.burn_in_ticks;
-        let objective = cpu_ppo_objective(
+        let obj = cpu_ppo_objective(
             &replay.candidate_logits[tick],
             &t.action,
             window.batch.actor_advantage(i).ok_or_else(invalid)?,
             config,
         )?;
-        adjoints[i] = objective
-            .logit_gradients
-            .iter()
-            .map(|g| g / window.batch.len() as f32)
-            .collect();
-        if let Some((targets, coefficient)) = &window.auxiliary {
+        let mut gradient = obj.logit_gradients;
+        for g in &mut gradient {
+            *g /= window.batch.len() as f32;
+        }
+        if let Some((targets, coeff)) = &window.auxiliary {
             if targets[i].is_labeled() {
-                let example = ImitationExample {
+                let ex = ImitationExample {
                     candidate_count: t.action.candidate_count,
                     representative_mask: t.action.representative_mask,
                     motor_masks: t.action.motor_masks,
                     forced_slots: t.action.forced_slots.clone(),
                     target: targets[i].clone(),
                 };
-                let imitation = cpu_imitation_objective(
+                let im = cpu_imitation_objective(
                     &replay.candidate_logits[tick],
-                    &example,
+                    &ex,
                     config.temperature,
-                    *coefficient * auxiliary_scale,
+                    *coeff * aux_scale,
                 )?;
-                for (g, extra) in adjoints[i].iter_mut().zip(imitation.logit_gradients) {
+                for (g, extra) in gradient.iter_mut().zip(im.logit_gradients) {
                     *g += extra / labeled as f32;
                 }
             }
         }
-        objectives.push(objective);
-        features.push(replay.final_activations[tick].clone());
+        adjoints.push(gradient);
+        objective.push((obj.joint_log_probability, obj.approximate_kl));
     }
-    Ok((adjoints, objectives, features, tape))
+    Ok(WindowEvaluation { adjoints, objective, tape })
 }
 
-/// Bounded-memory microbatch BPTT. Every window is freshly collected under one
-/// founder version; frozen old log probabilities are checked before any update.
-/// Only summed genetic gradients cross organism boundaries. Each optimizer steps
-/// once per effective batch, independent of microbatch size.
+use super::CpuResidualTrainingWindow;
+
+pub(super) trait CpuWindow {
+    fn parts(&self) -> (&PpoTrainingWindow, Option<&CpuResidualTrainingWindow>);
+}
+impl CpuWindow for PpoTrainingWindow {
+    fn parts(&self) -> (&PpoTrainingWindow, Option<&CpuResidualTrainingWindow>) {
+        (self, None)
+    }
+}
+impl CpuWindow for CpuResidualTrainingWindow {
+    fn parts(&self) -> (&PpoTrainingWindow, Option<&CpuResidualTrainingWindow>) {
+        (&self.actor, Some(self))
+    }
+}
+impl CpuWindow for &CpuResidualTrainingWindow {
+    fn parts(&self) -> (&PpoTrainingWindow, Option<&CpuResidualTrainingWindow>) {
+        (&self.actor, Some(self))
+    }
+}
+
+pub(super) fn validate_frozen_window(
+    trainer: &CpuFoundationTrainer,
+    value: &CpuValueHead,
+    window: &impl CpuWindow,
+    config: PpoConfig,
+    version: u64,
+) -> Result<(), TrainingError> {
+    let (w, residual) = window.parts();
+    let eval = evaluate_window_scaled(trainer, w, config, version, 1.)?;
+    let features = &eval.tape.evaluation.final_activations[w.sequence.burn_in_ticks..];
+    if let Some(r) = residual {
+        super::cohort::validate_residual_window(r, Some(features), config)?;
+        value.residual_gradients(&r.critic_features, &r.critic_rows, config.value_coefficient)?;
+    } else {
+        for (f, ret) in features.iter().zip(w.batch.returns()) {
+            let err = value.predict(f)? - ret;
+            finite(&[err, 0.5 * config.value_coefficient * err * err])?;
+        }
+    }
+    if eval
+        .objective
+        .iter()
+        .zip(w.batch.transitions())
+        .any(|((p, _), t)| (p - t.action.old_joint_log_probability).abs() > 1e-2)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn train_cpu_ppo_cohort<F>(
     trainer: &mut CpuFoundationTrainer,
     value: &mut CpuValueHead,
     window_count: usize,
     effective_batch_size: usize,
-    mut load_window: F,
+    load_window: F,
     config: PpoConfig,
     version: u64,
 ) -> Result<PpoUpdateReceipt, TrainingError>
 where
     F: FnMut(usize) -> Result<PpoTrainingWindow, TrainingError>,
 {
+    train_windows(trainer, value, window_count, effective_batch_size, load_window, config, version)
+}
+
+pub(super) fn train_windows<W: CpuWindow>(
+    trainer: &mut CpuFoundationTrainer,
+    value: &mut CpuValueHead,
+    window_count: usize,
+    effective_batch_size: usize,
+    mut load_window: impl FnMut(usize) -> Result<W, TrainingError>,
+    config: PpoConfig,
+    version: u64,
+) -> Result<PpoUpdateReceipt, TrainingError> {
     config.validate()?;
     if window_count == 0
         || effective_batch_size == 0
         || value.checkpoint.feature_count != trainer.phenotype().neuron_count()
-        || value
-            .checkpoint
-            .last_updated_policy_version
-            .is_some_and(|p| version <= p)
+        || value.checkpoint.last_updated_policy_version.is_some_and(|p| version <= p)
     {
         return Err(invalid());
     }
-    let mut counts = Vec::new();
-    let mut label_counts = Vec::new();
+    let (mut counts, mut label_counts) = (Vec::with_capacity(window_count), Vec::with_capacity(window_count));
     for i in 0..window_count {
-        let w = load_window(i)?;
-        let (_, objectives, features, _) = evaluate_window(trainer, &w, config, version)?;
-        for (r, f) in features.iter().enumerate() {
-            let error = value.predict(f)? - w.batch.returns()[r];
-            finite(&[error, 0.5 * config.value_coefficient * error * error])?;
-        }
-        if objectives.iter().zip(w.batch.transitions()).any(|(o, t)| {
-            (o.joint_log_probability - t.action.old_joint_log_probability).abs() > 1e-2
-        }) {
-            return Err(invalid());
-        }
+        let window = load_window(i)?;
+        validate_frozen_window(trainer, value, &window, config, version)?;
+        let (w, _) = window.parts();
         counts.push(w.batch.len());
-        label_counts.push(crate::ppo::auxiliary_label_count(&w));
+        label_counts.push(crate::ppo::auxiliary_label_count(w));
     }
     let mut receipt = PpoUpdateReceipt {
         collection_policy_version: version,
@@ -538,60 +532,63 @@ where
     for _ in 0..config.epochs {
         for start in (0..window_count).step_by(effective_batch_size) {
             let end = (start + effective_batch_size).min(window_count);
-            let total = counts[start..end].iter().sum::<usize>();
-            let labels = label_counts[start..end].iter().sum::<usize>();
+            let (total, labels): (usize, usize) =
+                (counts[start..end].iter().sum(), label_counts[start..end].iter().sum());
             let mut gradients = vec![0.; trainer.weights().len()];
             let mut vg = vec![0.; value.checkpoint.feature_count as usize + 1];
             let mut kl = 0.;
             for (i, &count) in counts.iter().enumerate().take(end).skip(start) {
-                let w = load_window(i)?;
-                if w.batch.len() != count
-                    || crate::ppo::auxiliary_label_count(&w) != label_counts[i]
-                {
+                let window = load_window(i)?;
+                let (w, residual) = window.parts();
+                if w.batch.len() != count || crate::ppo::auxiliary_label_count(w) != label_counts[i] {
                     return Err(invalid());
                 }
-                let (adjoints, objectives, features, tape) = evaluate_window_scaled(
+                let WindowEvaluation { adjoints, objective, tape } = evaluate_window_scaled(
                     trainer,
-                    &w,
+                    w,
                     config,
                     version,
                     crate::ppo::auxiliary_batch_scale(count, total, label_counts[i], labels),
                 )?;
-                let probe = trainer.replay_gradients_from_tape(
-                    &w.sequence,
-                    &adjoints,
-                    &w.speech_targets,
-                    &tape,
-                )?;
+                if let Some(r) = residual {
+                    super::cohort::validate_residual_window(r, None, config)?;
+                }
+                let probe = trainer.replay_gradients_from_tape(&w.sequence, &adjoints, &w.speech_targets, &tape)?;
                 let scale = count as f32 / total as f32;
                 for (g, part) in gradients.iter_mut().zip(probe.gradients) {
                     *g += part * scale;
                 }
-                for (r, (o, f)) in objectives.iter().zip(&features).enumerate() {
-                    kl += o.approximate_kl / total as f32;
-                    let error = value.predict(f)? - w.batch.returns()[r];
-                    finite(&[error, 0.5 * config.value_coefficient * error * error])?;
-                    for (j, g) in vg.iter_mut().enumerate() {
-                        *g +=
-                            config.value_coefficient * error * if j < f.len() { f[j] } else { 1. }
-                                / total as f32;
+                for (_, divergence) in objective {
+                    kl += divergence / total as f32;
+                }
+                if let Some(r) = residual {
+                    let (_, parts) =
+                        value.residual_gradients(&r.critic_features, &r.critic_rows, config.value_coefficient)?;
+                    for (g, part) in vg.iter_mut().zip(parts) {
+                        *g += part * scale;
+                    }
+                } else {
+                    let features = &tape.evaluation.final_activations[w.sequence.burn_in_ticks..];
+                    for (f, ret) in features.iter().zip(w.batch.returns()) {
+                        let err = value.predict(f)? - ret;
+                        finite(&[err, 0.5 * config.value_coefficient * err * err])?;
+                        for (j, g) in vg.iter_mut().enumerate() {
+                            *g += config.value_coefficient * err * if j < f.len() { f[j] } else { 1. } / total as f32;
+                        }
                     }
                 }
             }
-            if !kl.is_finite() {
-                return Err(invalid());
-            }
+            finite(&gradients)?;
+            finite(&vg)?;
+            finite(&[kl])?;
             receipt.mean_kl_before_updates.push(kl);
             if kl > config.target_kl {
                 receipt.stopped_for_kl = true;
                 return Ok(receipt);
             }
-            let next_value = if config.value_coefficient > 0. {
-                Some(value.proposal(&vg, config.value_optimizer, version)?)
-            } else {
-                None
-            };
-            // Actor is itself atomic; commit the already-validated critic last.
+            let next_value = (config.value_coefficient > 0.)
+                .then(|| value.proposal(&vg, config.value_optimizer, version))
+                .transpose()?;
             trainer.apply_gradients(&gradients)?;
             if let Some(next) = next_value {
                 *value = next;

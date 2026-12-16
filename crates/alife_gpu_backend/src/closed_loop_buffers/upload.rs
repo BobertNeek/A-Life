@@ -1,15 +1,12 @@
 use crate::closed_loop_memory::GpuMemoryChannelPlan;
-use alife_core::{
-    BrainCapacityClass, BrainPhenotype, CandidateActionFamily, CompiledSynapseKind, PhenotypeHash,
-};
+use alife_core::{BrainCapacityClass, BrainPhenotype, CandidateActionFamily, CompiledSynapseKind, PhenotypeHash};
 
 use super::{
-    GpuClosedLoopError, GpuDecoderEligibilityMetadata, GpuDecoderFamilyRecord,
-    GpuDecoderPlanRecord, GpuDecoderWeightIndexRecord, GpuEncoderAssignmentRecord,
-    GpuEncoderPlanRecord, GpuNeuronDynamicsRecord, GpuPhenotypeIdentityRecord,
-    GpuPlasticityReceptorRecord, GpuProjectionRecord, GpuReplayCaptureIdentityRecord,
-    GpuRouteMetadataRecord, GpuSleepParameterRecord, GpuSynapseLearningMetadata,
-    GPU_CLOSED_LOOP_LAYOUT_VERSION, GPU_NO_EXTENSION_SENTINEL,
+    GpuClosedLoopError, GpuDecoderEligibilityMetadata, GpuDecoderFamilyRecord, GpuDecoderPlanRecord,
+    GpuDecoderWeightIndexRecord, GpuEncoderAssignmentRecord, GpuEncoderPlanRecord, GpuNeuronDynamicsRecord,
+    GpuPhenotypeIdentityRecord, GpuPlasticityReceptorRecord, GpuProjectionRecord, GpuReplayCaptureIdentityRecord,
+    GpuRouteMetadataRecord, GpuSleepParameterRecord, GpuSynapseLearningMetadata, GPU_CLOSED_LOOP_LAYOUT_VERSION,
+    GPU_NO_EXTENSION_SENTINEL,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,13 +66,10 @@ impl GpuPhenotypeUpload {
         if u32::from(capacity.execution().gpu_layout_version()) != GPU_CLOSED_LOOP_LAYOUT_VERSION {
             return Err(GpuClosedLoopError::LayoutMismatch);
         }
-        phenotype
-            .validate_against(&capacity)
-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+        phenotype.validate_against(&capacity).map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         let neuron_count = phenotype.neuron_count();
         let mut encoder_target_offsets = vec![0_u32; neuron_count as usize + 1];
-        let mut encoder_assignments =
-            Vec::with_capacity(phenotype.sensor_encoder().assignments().len());
+        let mut encoder_assignments = Vec::with_capacity(phenotype.sensor_encoder().assignments().len());
         for row in phenotype.sensor_encoder().assignments() {
             let (min, max) = row.clamp_range();
             for value in [row.scale(), row.bias(), min, max] {
@@ -101,13 +95,8 @@ impl GpuPhenotypeUpload {
             .neuron_dynamics()
             .iter()
             .map(|row| {
-                let values = [
-                    row.bias(),
-                    row.leak(),
-                    row.homeostatic_gain(),
-                    row.activity_ema_decay(),
-                    row.metabolic_decay(),
-                ];
+                let values =
+                    [row.bias(), row.leak(), row.homeostatic_gain(), row.activity_ema_decay(), row.metabolic_decay()];
                 if values.iter().any(|v| !v.is_finite()) {
                     return Err(GpuClosedLoopError::NonFinitePayload);
                 }
@@ -127,14 +116,10 @@ impl GpuPhenotypeUpload {
         let mut projections = Vec::new();
         let mut route_metadata = Vec::new();
         for row in phenotype.projections() {
-            let source = phenotype
-                .lobe_layout()
-                .region(row.source_lobe())
-                .ok_or(GpuClosedLoopError::MalformedUpload)?;
-            let target = phenotype
-                .lobe_layout()
-                .region(row.target_lobe())
-                .ok_or(GpuClosedLoopError::MalformedUpload)?;
+            let source =
+                phenotype.lobe_layout().region(row.source_lobe()).ok_or(GpuClosedLoopError::MalformedUpload)?;
+            let target =
+                phenotype.lobe_layout().region(row.target_lobe()).ok_or(GpuClosedLoopError::MalformedUpload)?;
             let (start, count) = row.synapse_range();
             projections.push(GpuProjectionRecord {
                 route_index: row.route_index() as u32,
@@ -174,14 +159,8 @@ impl GpuPhenotypeUpload {
             target_offsets[row.target() as usize + 1] += 1;
         }
         prefix_sum(&mut target_offsets)?;
-        let source_indices = recurrent
-            .iter()
-            .map(|(_, row)| row.source())
-            .collect::<Vec<_>>();
-        let route_indices = recurrent
-            .iter()
-            .map(|(_, row)| row.route_index() as u32)
-            .collect::<Vec<_>>();
+        let source_indices = recurrent.iter().map(|(_, row)| row.source()).collect::<Vec<_>>();
+        let route_indices = recurrent.iter().map(|(_, row)| row.route_index() as u32).collect::<Vec<_>>();
 
         let mut all_decoders = phenotype
             .synapses()
@@ -193,38 +172,23 @@ impl GpuPhenotypeUpload {
             })
             .collect::<Vec<_>>();
         all_decoders.sort_by_key(|(_, row, c)| {
-            (
-                c.head().raw(),
-                c.family().raw(),
-                c.input_lane(),
-                c.motor_index(),
-                row.source(),
-                row.target(),
-            )
+            (c.head().raw(), c.family().raw(), c.input_lane(), c.motor_index(), row.source(), row.target())
         });
         let candidate_decoders = all_decoders
             .iter()
             .copied()
-            .filter(|(_, _, coordinate)| {
-                coordinate.head() == alife_core::DecoderHeadKind::ActionCandidate
-            })
+            .filter(|(_, _, coordinate)| coordinate.head() == alife_core::DecoderHeadKind::ActionCandidate)
             .collect::<Vec<_>>();
         let memory_decoders = all_decoders
             .iter()
             .copied()
-            .filter(|(_, _, coordinate)| {
-                coordinate.head() == alife_core::DecoderHeadKind::MemoryContext
-            })
+            .filter(|(_, _, coordinate)| coordinate.head() == alife_core::DecoderHeadKind::MemoryContext)
             .collect::<Vec<_>>();
         let recurrent_count = recurrent.len() as u32;
         let ordered = recurrent
             .iter()
             .map(|(canonical_id, row)| (*canonical_id, *row))
-            .chain(
-                all_decoders
-                    .iter()
-                    .map(|(canonical_id, row, _)| (*canonical_id, *row)),
-            )
+            .chain(all_decoders.iter().map(|(canonical_id, row, _)| (*canonical_id, *row)))
             .collect::<Vec<_>>();
         let mut canonical_to_local = vec![u32::MAX; phenotype.synapses().len()];
         for (local_id, (canonical_id, _)) in ordered.iter().enumerate() {
@@ -242,10 +206,8 @@ impl GpuPhenotypeUpload {
                 reserved0: 0,
             })
             .collect::<Vec<_>>();
-        let memory_weight_indices = memory_decoders
-            .iter()
-            .map(|(canonical_id, _, _)| canonical_to_local[*canonical_id])
-            .collect::<Vec<_>>();
+        let memory_weight_indices =
+            memory_decoders.iter().map(|(canonical_id, _, _)| canonical_to_local[*canonical_id]).collect::<Vec<_>>();
         let memory_channel_plans = phenotype
             .candidate_decoder()
             .memory_channel()
@@ -255,14 +217,11 @@ impl GpuPhenotypeUpload {
             .collect::<Vec<_>>();
         match memory_channel_plans.as_slice() {
             [] if memory_weight_indices.is_empty() => {}
-            [plan] if plan.memory_decoder_synapse_count as usize == memory_weight_indices.len() => {
-            }
+            [plan] if plan.memory_decoder_synapse_count as usize == memory_weight_indices.len() => {}
             _ => return Err(GpuClosedLoopError::MalformedUpload),
         }
-        let (genetic_weights, alpha): (Vec<_>, Vec<_>) = ordered
-            .iter()
-            .map(|(_, row)| (row.genetic_weight(), row.alpha()))
-            .unzip();
+        let (genetic_weights, alpha): (Vec<_>, Vec<_>) =
+            ordered.iter().map(|(_, row)| (row.genetic_weight(), row.alpha())).unzip();
         if genetic_weights.iter().chain(&alpha).any(|v| !v.is_finite()) {
             return Err(GpuClosedLoopError::NonFinitePayload);
         }
@@ -304,23 +263,21 @@ impl GpuPhenotypeUpload {
         let decoder_eligibility_metadata = all_decoders
             .iter()
             .enumerate()
-            .map(
-                |(eligibility_local_index, (canonical_id, row, coordinate))| {
-                    GpuDecoderEligibilityMetadata {
-                        global_synapse_id: canonical_to_local[*canonical_id],
-                        decoder_head: coordinate.head().raw(),
-                        family: u32::from(coordinate.family().raw()),
-                        input_lane: u32::from(coordinate.input_lane()),
-                        // Eligibility reads the final activation heap directly, so this
-                        // runtime-local lane is the absolute compiled source neuron rather
-                        // than the candidate decoder's lobe-local motor ordinal.
-                        motor_index: row.source(),
-                        receptor_index: u32::from(row.receptor_index()),
-                        eligibility_local_index: eligibility_local_index as u32,
-                        reserved: 0,
-                    }
-                },
-            )
+            .map(|(eligibility_local_index, (canonical_id, row, coordinate))| {
+                GpuDecoderEligibilityMetadata {
+                    global_synapse_id: canonical_to_local[*canonical_id],
+                    decoder_head: coordinate.head().raw(),
+                    family: u32::from(coordinate.family().raw()),
+                    input_lane: u32::from(coordinate.input_lane()),
+                    // Eligibility reads the final activation heap directly, so this
+                    // runtime-local lane is the absolute compiled source neuron rather
+                    // than the candidate decoder's lobe-local motor ordinal.
+                    motor_index: row.source(),
+                    receptor_index: u32::from(row.receptor_index()),
+                    eligibility_local_index: eligibility_local_index as u32,
+                    reserved: 0,
+                }
+            })
             .collect::<Vec<_>>();
         let synapse_learning_metadata = ordered
             .iter()
@@ -364,21 +321,14 @@ impl GpuPhenotypeUpload {
         // recurrent/decoder packing translation (notably for N2048), so sort
         // only after every persistent ID has resolved to its runtime-local ID.
         replay_capture_local_synapse_ids.sort_unstable();
-        if replay_capture_local_synapse_ids
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-        {
+        if replay_capture_local_synapse_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
         let replay_capture_identity = GpuReplayCaptureIdentityRecord {
-            replay_capture_plan_digest: split_digest(
-                phenotype.replay_capture_plan().canonical_digest(),
-            ),
+            replay_capture_plan_digest: split_digest(phenotype.replay_capture_plan().canonical_digest()),
         };
         let sleep = phenotype.sleep_consolidation_plan();
-        sleep
-            .validate_contract()
-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+        sleep.validate_contract().map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         let sleep_parameter = GpuSleepParameterRecord {
             schema_version: crate::GPU_SLEEP_PARAMETER_SCHEMA_VERSION,
             staging_rate: sleep.staging_rate(),
@@ -388,13 +338,9 @@ impl GpuPhenotypeUpload {
             replay_consume_policy: u32::from(sleep.replay_consume_policy_raw()),
             reserved: [0; 2],
         };
-        if [
-            sleep_parameter.staging_rate,
-            sleep_parameter.weight_limit,
-            sleep_parameter.fast_decay_rate,
-        ]
-        .into_iter()
-        .any(|value| !value.is_finite())
+        if [sleep_parameter.staging_rate, sleep_parameter.weight_limit, sleep_parameter.fast_decay_rate]
+            .into_iter()
+            .any(|value| !value.is_finite())
             || sleep_parameter.eligibility_reset_policy != 1
             || sleep_parameter.replay_consume_policy != 1
             || sleep_parameter.reserved != [0; 2]
@@ -403,19 +349,15 @@ impl GpuPhenotypeUpload {
         }
 
         let encoder_plan_words = 8_u32;
-        let encoder_assignment_words = (encoder_assignments.len() as u32)
-            .checked_mul(8)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let encoder_assignment_words =
+            (encoder_assignments.len() as u32).checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         let encoder_target_words = encoder_target_offsets.len() as u32;
-        let dynamics_words = (neuron_dynamics.len() as u32)
-            .checked_mul(8)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let projection_words = (projections.len() as u32)
-            .checked_mul(8)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let route_words = (route_metadata.len() as u32)
-            .checked_mul(12)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let dynamics_words =
+            (neuron_dynamics.len() as u32).checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let projection_words =
+            (projections.len() as u32).checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let route_words =
+            (route_metadata.len() as u32).checked_mul(12).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         let target_words = target_offsets.len() as u32;
         let source_words = source_indices.len() as u32;
         let route_index_words = route_indices.len() as u32;
@@ -430,9 +372,7 @@ impl GpuPhenotypeUpload {
             source_words,
             route_index_words,
         ])?;
-        let decoder_family_base = decoder_plan_base
-            .checked_add(8)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let decoder_family_base = decoder_plan_base.checked_add(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         let decoder_weight_index_word_base = decoder_family_base
             .checked_add(
                 (phenotype.candidate_decoder().families().len() as u32)
@@ -464,8 +404,7 @@ impl GpuPhenotypeUpload {
         let mut local = 0_u32;
         let mut decoder_families = Vec::new();
         for raw in 0_u8..8 {
-            let family = CandidateActionFamily::try_from_raw(raw)
-                .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+            let family = CandidateActionFamily::try_from_raw(raw).map_err(|_| GpuClosedLoopError::MalformedUpload)?;
             let row = phenotype
                 .candidate_decoder()
                 .families()
@@ -489,9 +428,7 @@ impl GpuPhenotypeUpload {
                     | (u32::from(row.innate_cue_inverted()) << 25),
                 reserved1: row.innate_gain().to_bits(),
             });
-            local = local
-                .checked_add(row.decoder_synapse_count())
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            local = local.checked_add(row.decoder_synapse_count()).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         }
 
         let PhenotypeHash(hash64) = phenotype.phenotype_hash();
@@ -501,10 +438,11 @@ impl GpuPhenotypeUpload {
             hash[index * 2 + 1] = (value >> 32) as u32;
         }
         Ok(Self {
-            joint_motor_mode: (if matches!(phenotype.cognitive_architecture().motor_layout_schema_version(),
-                    alife_core::genome::COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION
-                    | alife_core::genome::COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION)
-            {
+            joint_motor_mode: (if matches!(
+                phenotype.cognitive_architecture().motor_layout_schema_version(),
+                alife_core::genome::COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION
+                    | alife_core::genome::COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
+            ) {
                 super::GPU_ORIENTATION_LAYOUT_V2_MARKER
             } else {
                 super::GPU_JOINT_SELECTION_V1_MARKER
@@ -528,9 +466,7 @@ impl GpuPhenotypeUpload {
             neuron_count,
             microstep_count: phenotype.microstep_count() as u32,
             gpu_layout_version: capacity.execution().gpu_layout_version(),
-            identity: GpuPhenotypeIdentityRecord {
-                phenotype_hash: hash,
-            },
+            identity: GpuPhenotypeIdentityRecord { phenotype_hash: hash },
             encoder_plans: vec![encoder_plan],
             encoder_assignments,
             encoder_target_offsets,
@@ -570,17 +506,12 @@ impl TryFrom<&BrainPhenotype> for GpuPhenotypeUpload {
 
 fn prefix_sum(values: &mut [u32]) -> Result<(), GpuClosedLoopError> {
     for index in 1..values.len() {
-        values[index] = values[index]
-            .checked_add(values[index - 1])
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        values[index] = values[index].checked_add(values[index - 1]).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
     }
     Ok(())
 }
 fn checked_sum(values: &[u32]) -> Result<u32, GpuClosedLoopError> {
-    values.iter().try_fold(0_u32, |sum, value| {
-        sum.checked_add(*value)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)
-    })
+    values.iter().try_fold(0_u32, |sum, value| sum.checked_add(*value).ok_or(GpuClosedLoopError::ArithmeticOverflow))
 }
 
 fn split_digest(values: [u64; 4]) -> [u32; 8] {

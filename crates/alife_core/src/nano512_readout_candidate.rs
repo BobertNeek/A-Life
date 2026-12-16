@@ -20,13 +20,8 @@ impl Nano512ActionCreditCandidateV2 {
         asset: &FoundationWeightAsset,
         action_profile: crate::ActionCandidateCreditProfileV1,
     ) -> Result<Self, ScaffoldContractError> {
-        Ok(Self {
-            source: Nano512ReadoutCandidateV1::new(asset)?,
-            action_profile,
-            cognitive_channel_extension: None,
-        })
+        Ok(Self { source: Nano512ReadoutCandidateV1::new(asset)?, action_profile, cognitive_channel_extension: None })
     }
-
     pub fn new_with_cognitive_extension(
         asset: &FoundationWeightAsset,
         extension: crate::CognitiveChannelExtensionV1,
@@ -51,7 +46,6 @@ impl Nano512ActionCreditCandidateV2 {
     pub const fn cognitive_channel_extension(&self) -> Option<&crate::CognitiveChannelExtensionV1> {
         self.cognitive_channel_extension.as_ref()
     }
-
     pub(crate) fn validate_cognitive_extension(&self) -> Result<(), ScaffoldContractError> {
         if let Some(extension) = self.cognitive_channel_extension {
             extension.validate_contract()?;
@@ -93,7 +87,6 @@ impl Nano512ReadoutCandidateV1 {
             )?,
         })
     }
-
     pub fn asset(&self) -> Result<FoundationWeightAsset, ScaffoldContractError> {
         let asset = FoundationWeightAsset::decode_canonical(&self.canonical_asset)?;
         if !asset.is_nano512_readout_candidate() {
@@ -101,7 +94,6 @@ impl Nano512ReadoutCandidateV1 {
         }
         Ok(asset)
     }
-
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.canonical_asset
     }
@@ -123,8 +115,7 @@ impl<'de> Deserialize<'de> for Nano512ReadoutCandidateV1 {
             canonical_asset: Vec<u8>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        let asset = FoundationWeightAsset::decode_canonical(&wire.canonical_asset)
-            .map_err(D::Error::custom)?;
+        let asset = FoundationWeightAsset::decode_canonical(&wire.canonical_asset).map_err(D::Error::custom)?;
         Self::new(&asset).map_err(D::Error::custom)
     }
 }

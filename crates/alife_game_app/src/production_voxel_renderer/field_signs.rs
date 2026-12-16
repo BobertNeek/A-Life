@@ -50,11 +50,7 @@ impl Trail {
             self.marks.clear();
             self.last = None;
         }
-        while self
-            .marks
-            .front()
-            .is_some_and(|m| tick.saturating_sub(m.born) >= LIFE)
-        {
+        while self.marks.front().is_some_and(|m| tick.saturating_sub(m.born) >= LIFE) {
             self.marks.pop_front();
         }
         let Some(p) = position.filter(|p| p.is_finite()) else {
@@ -87,13 +83,7 @@ impl Trail {
         while along <= d {
             let p = old + forward * along + side * if self.left { 0.092 } else { -0.092 };
             self.serial = self.serial.wrapping_add(1);
-            self.marks.push_back(Print {
-                p,
-                forward,
-                left: self.left,
-                born: tick,
-                serial: self.serial,
-            });
+            self.marks.push_back(Print { p, forward, left: self.left, born: tick, serial: self.serial });
             if self.marks.len() > LIMIT {
                 self.marks.pop_front();
             }
@@ -140,23 +130,12 @@ fn impression_mesh() -> Mesh {
         for (r, a) in [(0.70, 0.91), (1., 0.)] {
             for i in 0..N {
                 let theta = -(i as f32) * std::f32::consts::TAU / N as f32;
-                emit(
-                    Vec2::new(rx * r * theta.cos(), rz * r * theta.sin()),
-                    a,
-                    &mut pos,
-                    &mut normals,
-                    &mut colors,
-                );
+                emit(Vec2::new(rx * r * theta.cos(), rz * r * theta.sin()), a, &mut pos, &mut normals, &mut colors);
             }
         }
         for i in 0..N {
             let j = (i + 1) % N;
-            let (a, b, c, d) = (
-                start + 1 + i,
-                start + 1 + j,
-                start + 1 + N + i,
-                start + 1 + N + j,
-            );
+            let (a, b, c, d) = (start + 1 + i, start + 1 + j, start + 1 + N + i, start + 1 + N + j);
             ix.extend([start, a, b, a, c, d, a, d, b]);
         }
     };
@@ -170,14 +149,11 @@ fn impression_mesh() -> Mesh {
     ] {
         oval(x, z, 0.024, rz, tilt);
     }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_indices(Indices::U32(ix))
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(ix))
 }
 
 fn pose(foot: Print, surface: &creature_grounding::RenderedTerrainSurface) -> Option<Transform> {
@@ -206,31 +182,17 @@ pub(super) fn sample(
         return;
     };
     let world = runtime.runtime.world();
-    if let Some(id) = selection
-        .selected
-        .filter(|s| s.kind == StableVoxelRefKind::Creature)
-        .and_then(|s| s.stable_id)
-    {
+    if let Some(id) = selection.selected.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id) {
         trail.choose(id);
     }
     let position = trail.who.and_then(|id| {
         let o = frame.current.object(id)?;
-        let p = Vec2::new(
-            o.position.x,
-            if world.terrain().is_some() {
-                o.position.z
-            } else {
-                o.position.y
-            },
-        );
+        let p = Vec2::new(o.position.x, if world.terrain().is_some() { o.position.z } else { o.position.y });
         (o.kind == WorldObjectKind::Agent
             && !o.consumed
             && o.carried_by.is_none()
             && world.player_held_object() != Some(id)
-            && frame
-                .current
-                .organism(id)
-                .is_some_and(|row| row.lifecycle.is_alive())
+            && frame.current.organism(id).is_some_and(|row| row.lifecycle.is_alive())
             && world.terrain().is_none_or(|t| t.walkable(p.x, p.y)))
         .then_some(p)
     });
@@ -252,10 +214,7 @@ pub(super) fn draw(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut existing: Query<(Entity, &Impression, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
-    if settings
-        .as_deref()
-        .is_some_and(|s| !s.live_preview().gameplay.field_signs_footprints)
-    {
+    if settings.as_deref().is_some_and(|s| !s.live_preview().gameplay.field_signs_footprints) {
         for (e, _, _) in &existing {
             commands.entity(e).despawn();
         }
@@ -263,11 +222,7 @@ pub(super) fn draw(
         return;
     }
     let tick = frame.current.authoritative_world_tick.raw();
-    let signature = (
-        tick,
-        trail.marks.front().map(|p| p.serial),
-        trail.marks.back().map(|p| p.serial),
-    );
+    let signature = (tick, trail.marks.front().map(|p| p.serial), trail.marks.back().map(|p| p.serial));
     if ink.frame == Some(signature) && !surface.is_changed() {
         return;
     }
@@ -290,8 +245,7 @@ pub(super) fn draw(
             })
         }),
     });
-    let stain =
-        |foot: &Print| &art.stains[(tick.saturating_sub(foot.born) * 4 / LIFE).min(3) as usize];
+    let stain = |foot: &Print| &art.stains[(tick.saturating_sub(foot.born) * 4 / LIFE).min(3) as usize];
     let first = trail.marks[0].serial;
     let mut present = [false; LIMIT];
     for (e, mark, mut material) in &mut existing {

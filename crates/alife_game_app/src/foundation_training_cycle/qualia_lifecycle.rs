@@ -1,14 +1,13 @@
 //! Native breeding controls and durable population observations for Qualia.
 use alife_archive::LineageLibraryConfig;
 use alife_core::{
-    ArchiveLearnedCapturePolicy, CreatureGenome, FoundationWeightAsset, OrganismId,
-    PhenotypeCompiler, ScaffoldContractError, Tick, TrainingStageManifest,
+    ArchiveLearnedCapturePolicy, CreatureGenome, FoundationWeightAsset, OrganismId, PhenotypeCompiler,
+    ScaffoldContractError, Tick, TrainingStageManifest,
 };
 use alife_world::{
-    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthorityKind,
-    HabitatBreedingKind, HabitatBreedingRequest, HabitatId, HabitatMode, HabitatTransferProvenance,
-    HabitatTransferRequest, HeadlessWorld, PortableSaveFile, PossessionProvenance,
-    QuarantineProvenance, SelectionExposureProvenance,
+    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthorityKind, HabitatBreedingKind,
+    HabitatBreedingRequest, HabitatId, HabitatMode, HabitatTransferProvenance, HabitatTransferRequest, HeadlessWorld,
+    PortableSaveFile, PossessionProvenance, QuarantineProvenance, SelectionExposureProvenance,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,27 +31,21 @@ pub(super) fn founder_for(source: &CreatureGenome, spec: &Founder) -> Result<Cre
     let mut genome = CreatureGenome::early_mammal_founder(spec.seed, source.foundation)?;
     if let Some([injury_resistance, turnover_log2, hue]) = spec.standing_variation {
         use alife_core::ContinuousLocus;
-        genome.body.injury_resistance =
-            ContinuousLocus::mean(injury_resistance, injury_resistance)?;
+        genome.body.injury_resistance = ContinuousLocus::mean(injury_resistance, injury_resistance)?;
         genome.body.metabolic_turnover_log2 =
             ContinuousLocus::with_bounds(turnover_log2, turnover_log2, -10.0, 0.0, 0.5)?;
         genome.body.appearance_hue = ContinuousLocus::mean(hue, hue)?;
     }
     let Some(asset) = source.n2048_foundation_candidate.as_ref() else {
-        return Err(
-            "independent Qualia founder requires a saved N2048 foundation dependency".into(),
-        );
+        return Err("independent Qualia founder requires a saved N2048 foundation dependency".into());
     };
     let asset = if spec.distinct_dependency {
         // Hold the actual genetic weights fixed and change the explicit stage
         // dependency. Each parent remains independently admissible.
         let expressed = genome.express()?;
         let development = expressed.development_state_at(Tick::ZERO)?;
-        let (brain, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(
-            expressed.brain_genome,
-            development,
-            asset.clone(),
-        )?;
+        let (brain, _) =
+            PhenotypeCompiler::compile_n2048_foundation_candidate(expressed.brain_genome, development, asset.clone())?;
         FoundationWeightAsset::from_trained_weights(
             &brain,
             asset.weights().to_vec(),
@@ -64,35 +57,15 @@ pub(super) fn founder_for(source: &CreatureGenome, spec: &Founder) -> Result<Cre
     Ok(genome.with_n2048_foundation_candidate(asset)?)
 }
 
-fn acquire_managed_habitat(
-    world: &mut HeadlessWorld,
-    parents: [OrganismId; 2],
-) -> Result<HabitatId> {
+fn acquire_managed_habitat(world: &mut HeadlessWorld, parents: [OrganismId; 2]) -> Result<HabitatId> {
     let mut authority = world.habitat_authority().clone();
-    let id = authority
-        .habitats()
-        .last()
-        .ok_or("missing habitat")?
-        .id
-        .raw();
-    let managed = id
-        .checked_add(1)
-        .and_then(HabitatId::new)
-        .ok_or("habitat id exhausted")?;
-    authority.register_habitat(Habitat::new(
-        managed,
-        "Qualia managed cohort",
-        HabitatMode::Managed,
-    )?)?;
+    let id = authority.habitats().last().ok_or("missing habitat")?.id.raw();
+    let managed = id.checked_add(1).and_then(HabitatId::new).ok_or("habitat id exhausted")?;
+    authority.register_habitat(Habitat::new(managed, "Qualia managed cohort", HabitatMode::Managed)?)?;
     for organism_id in parents {
-        let record = world
-            .organism_registry()
-            .get(organism_id)
-            .ok_or("managed parent absent")?;
-        let expected_prior_habitat_id = authority
-            .membership(organism_id)
-            .ok_or("managed parent lacks original membership")?
-            .habitat_id;
+        let record = world.organism_registry().get(organism_id).ok_or("managed parent absent")?;
+        let expected_prior_habitat_id =
+            authority.membership(organism_id).ok_or("managed parent lacks original membership")?.habitat_id;
         authority.transfer(HabitatTransferRequest {
             organism_id,
             expected_prior_habitat_id,
@@ -128,15 +101,9 @@ pub(super) struct Cross {
     pub peer_is_first: bool,
 }
 
-pub(super) fn cross(
-    runtime: &mut GpuLiveBrainRuntime,
-    focal: OrganismId,
-    spec: &Cross,
-) -> Result<Value> {
+pub(super) fn cross(runtime: &mut GpuLiveBrainRuntime, focal: OrganismId, spec: &Cross) -> Result<Value> {
     let world = runtime.world();
-    let peer_entity = world
-        .entity_id(&spec.peer_label)
-        .ok_or("breeding peer not present")?;
+    let peer_entity = world.entity_id(&spec.peer_label).ok_or("breeding peer not present")?;
     let peer = world
         .organism_registry()
         .get_by_world_entity_id(peer_entity)
@@ -146,41 +113,28 @@ pub(super) fn cross(
     if focal == peer {
         return Err("two distinct resident parents are required".into());
     }
-    let parents = if spec.peer_is_first {
-        [peer, focal]
-    } else {
-        [focal, peer]
-    };
-    let parent_genomes =
-        parents.map(|id| world.organism_registry().get(id).unwrap().genome().clone());
+    let parents = if spec.peer_is_first { [peer, focal] } else { [focal, peer] };
+    let parent_genomes = parents.map(|id| world.organism_registry().get(id).unwrap().genome().clone());
     let habitat = acquire_managed_habitat(runtime.world_mut(), parents)?;
     let world = runtime.world();
-    let receipt = world
-        .habitat_authority()
-        .authorize_breeding(HabitatBreedingRequest {
-            habitat_id: habitat,
-            first_parent: parents[0],
-            second_parent: parents[1],
-            kind: HabitatBreedingKind::Explicit,
-            actor: HabitatActor::WorldAuthority,
-            tick: world.tick(),
-        })?;
+    let receipt = world.habitat_authority().authorize_breeding(HabitatBreedingRequest {
+        habitat_id: habitat,
+        first_parent: parents[0],
+        second_parent: parents[1],
+        kind: HabitatBreedingKind::Explicit,
+        actor: HabitatActor::WorldAuthority,
+        tick: world.tick(),
+    })?;
     let prior_count = world.organism_registry().iter().count();
     let result = runtime.execute_managed_breed(receipt.clone());
     let world = runtime.world();
     let outcome = match result {
         Ok(id) => {
-            let child = world
-                .organism_registry()
-                .get(id)
-                .ok_or("native cross child missing")?;
+            let child = world.organism_registry().get(id).ok_or("native cross child missing")?;
             let ancestry = parent_genomes.each_ref().map(|genome| genome.id);
             let genome = child.genome();
-            let independently_derived = CreatureGenome::reproduce(
-                &parent_genomes[0],
-                &parent_genomes[1],
-                genome.conception_seed,
-            )?;
+            let independently_derived =
+                CreatureGenome::reproduce(&parent_genomes[0], &parent_genomes[1], genome.conception_seed)?;
             if !genome.provenance.ordinary_birth
                 || genome.parent_genome_ids != ancestry
                 || &independently_derived != genome
@@ -201,10 +155,8 @@ pub(super) fn cross(
         }
         Err(error) => return Err(error.into()),
     };
-    Ok(
-        json!({"authority":receipt,"parents":parents, "dependencies":parent_genomes.each_ref().map(|g|
-        g.n2048_foundation_candidate.as_ref().map(FoundationWeightAsset::digest)),"outcome":outcome}),
-    )
+    Ok(json!({"authority":receipt,"parents":parents, "dependencies":parent_genomes.each_ref().map(|g|
+        g.n2048_foundation_candidate.as_ref().map(FoundationWeightAsset::digest)),"outcome":outcome}))
 }
 
 pub(super) fn census(save: &PortableSaveFile) -> Vec<Value> {
@@ -278,11 +230,7 @@ pub(super) fn replace_body(
         .sensors()
         .iter()
         .flat_map(|port| {
-            let calibrated = if port.capability == SensorCapability::Vision {
-                vision
-            } else {
-                0.0
-            };
+            let calibrated = if port.capability == SensorCapability::Vision { vision } else { 0.0 };
             std::iter::repeat_n(calibrated, usize::from(port.value_lanes))
         })
         .collect();

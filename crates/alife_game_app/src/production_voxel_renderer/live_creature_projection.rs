@@ -1,241 +1,158 @@
 //! Live authoritative creature projection into Bevy transforms and selection indexes.
-
 use super::*;
 use alife_core::Validate;
 
 pub(super) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
-    let highlands = world.contains_resource::<creature_grounding::SelectedTerrain>();
     if !world.contains_resource::<LiveBrainPresentationFrameResource>() {
         return;
     }
+    world.resource_scope(|world, frame: bevy::prelude::Mut<LiveBrainPresentationFrameResource>| {
+        if !frame.is_changed() {
+            return;
+        }
+        world.resource_scope(|world, mut scene: bevy::prelude::Mut<Fvr03ProductionVoxelSceneResource>| {
+            project_roots(world, &frame.current, &mut scene);
+        });
+        #[cfg(feature = "gpu-runtime")]
+        spawn_newborns(world, &frame.current);
+    });
+}
 
-    world.resource_scope(
-        |world, frame: bevy::prelude::Mut<LiveBrainPresentationFrameResource>| {
-            if !frame.is_changed() {
-                return;
+fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &mut Fvr03ProductionVoxelSceneResource) {
+    let highlands = world.contains_resource::<creature_grounding::SelectedTerrain>();
+    scene.creature_refs_by_tile.clear();
+    scene.selection_positions_by_raw_id.clear();
+    let mut rendered_count = 0_usize;
+    let mut roots = world.query::<(
+        &ProductionCreatureAssemblyRoot,
+        &mut Fvr03ProductionVoxelCreatureMarker,
+        &mut Fvr04ProductionCreatureVisualMarker,
+        &mut Transform,
+    )>();
+    for (root, mut creature, mut visual, mut transform) in roots.iter_mut(world) {
+        let mut projected = *transform;
+        let Some(object) =
+            project_authoritative_creature_root_transform(root.stable_id, root.organism_id, &mut projected, frame)
+        else {
+            continue;
+        };
+        let tile = VoxelTileCoord::new(object.position.x.floor() as i32, object.position.z.floor() as i32);
+        let summary = scene.tile_summaries_by_tile.get(&tile);
+        let surface_height =
+            if highlands { object.position.y } else { summary.map_or(visual.surface_height, |s| s.height_units) };
+        projected.translation.y = grounded_root_height(
+            surface_height,
+            0.04,
+            visual.local_bounds,
+            visual.base_scale.to_array(),
+            bevy::math::Mat3::IDENTITY.to_cols_array(),
+        );
+        transform.set_if_neq(projected);
+        if creature.tile != tile {
+            creature.tile = tile;
+        }
+        if visual.tile != tile {
+            visual.tile = tile;
+        }
+        if visual.surface_height != surface_height {
+            visual.surface_height = surface_height;
+        }
+        if visual.base_translation != projected.translation {
+            visual.base_translation = projected.translation;
+        }
+        if visual.body_yaw != object.body_yaw {
+            visual.body_yaw = object.body_yaw;
+        }
+        if visual.head_yaw != object.head_yaw {
+            visual.head_yaw = object.head_yaw;
+        }
+
+        if let Some(row) = frame.organism(root.stable_id) {
+            let homeostasis = &row.biochemistry.homeostasis;
+            if homeostasis.validate_contract().is_ok() {
+                let action = row.motor.as_ref().and_then(|m| m.action_kind);
+                let expr = crate::creature_expression_state(row.sleep_phase, homeostasis);
+                let anim = crate::creature_animation_state(row.sleep_phase, homeostasis, action);
+                if visual.expression != expr {
+                    visual.expression = expr;
+                }
+                if visual.animation != anim {
+                    visual.animation = anim;
+                }
             }
-            world.resource_scope(
-                |world, mut scene: bevy::prelude::Mut<Fvr03ProductionVoxelSceneResource>| {
-                    scene.creature_refs_by_tile.clear();
-                    scene.selection_positions_by_raw_id.clear();
-                    let mut rendered_count = 0_usize;
-                    let mut roots = world.query::<(
-                        &ProductionCreatureAssemblyRoot,
-                        &mut Fvr03ProductionVoxelCreatureMarker,
-                        &mut Fvr04ProductionCreatureVisualMarker,
-                        &mut Transform,
-                    )>();
-                    for (root, mut creature, mut visual, mut transform) in roots.iter_mut(world) {
-                        let Some(object) = frame.current.object(root.stable_id) else {
-                            continue;
-                        };
-                        if object.kind != WorldObjectKind::Agent
-                            || object.organism_id != Some(root.organism_id)
-                        {
-                            continue;
-                        }
-                        let tile = VoxelTileCoord::new(
-                            object.position.x.floor() as i32,
-                            object.position.z.floor() as i32,
-                        );
-                        let surface_height = if highlands {
-                            object.position.y
-                        } else {
-                            scene
-                                .tile_summaries_by_tile
-                                .get(&tile)
-                                .map(|summary| summary.height_units)
-                                .unwrap_or(visual.surface_height)
-                        };
-                        let mut projected = *transform;
-                        if !project_authoritative_creature_root_transform(
-                            root.stable_id,
-                            root.organism_id,
-                            &mut projected,
-                            &frame.current,
-                        ) {
-                            continue;
-                        }
-                        projected.translation.y = grounded_root_height(
-                            surface_height,
-                            0.04,
-                            visual.local_bounds,
-                            visual.base_scale.to_array(),
-                            bevy::math::Mat3::IDENTITY.to_cols_array(),
-                        );
-                        if *transform != projected {
-                            *transform = projected;
-                        }
-                        if creature.tile != tile {
-                            creature.tile = tile;
-                        }
-                        if visual.tile != tile {
-                            visual.tile = tile;
-                        }
-                        if visual.surface_height != surface_height {
-                            visual.surface_height = surface_height;
-                        }
-                        if visual.base_translation != projected.translation {
-                            visual.base_translation = projected.translation;
-                        }
+        }
+        let chunk = summary.map_or_else(|| VoxelChunkCoord::for_tile(16, tile), |s| s.chunk);
+        scene.creature_refs_by_tile.insert(
+            tile,
+            StableVoxelObjectRef {
+                kind: StableVoxelRefKind::Creature,
+                stable_id: Some(root.stable_id),
+                chunk,
+                tile: Some(tile),
+            },
+        );
+        scene.selection_positions_by_raw_id.insert(root.stable_id.raw(), projected.translation);
+        rendered_count = rendered_count.saturating_add(1);
+    }
+    scene.creature_render_count = rendered_count;
+    scene.creature_root_count = rendered_count;
+}
 
-                        visual.body_yaw = object.body_yaw;
-                        visual.head_yaw = object.head_yaw;
-
-                        if let Some(row) = frame.current.organism(root.stable_id) {
-                            let selected_action_kind =
-                                row.motor.as_ref().and_then(|motor| motor.action_kind);
-                            let homeostasis = &row.biochemistry.homeostasis;
-                            if homeostasis.validate_contract().is_ok() {
-                                let expression =
-                                    crate::creature_expression_state(row.sleep_phase, homeostasis);
-                                let animation = crate::creature_animation_state(
-                                    row.sleep_phase,
-                                    homeostasis,
-                                    selected_action_kind,
-                                );
-                                if visual.expression != expression {
-                                    visual.expression = expression;
-                                }
-                                if visual.animation != animation {
-                                    visual.animation = animation;
-                                }
-                            }
-                        }
-                        let stable_ref = StableVoxelObjectRef {
-                            kind: StableVoxelRefKind::Creature,
-                            stable_id: Some(root.stable_id),
-                            chunk: scene
-                                .tile_summaries_by_tile
-                                .get(&tile)
-                                .map(|summary| summary.chunk)
-                                .unwrap_or_else(|| VoxelChunkCoord::for_tile(16, tile)),
-                            tile: Some(tile),
-                        };
-                        scene.creature_refs_by_tile.insert(tile, stable_ref);
-                        scene
-                            .selection_positions_by_raw_id
-                            .insert(root.stable_id.raw(), projected.translation);
-                        rendered_count = rendered_count.saturating_add(1);
-                    }
-                    scene.creature_render_count = rendered_count;
-                    scene.creature_root_count = rendered_count;
-                },
-            );
-            #[cfg(feature = "gpu-runtime")]
+#[cfg(feature = "gpu-runtime")]
+fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
+    let Some(context) = world.get_resource::<Fvr04CreatureSpawnContext>() else { return };
+    let scene = world.resource::<Fvr03ProductionVoxelSceneResource>();
+    let slots = usize::from(context.settings.max_visible_creatures).saturating_sub(scene.creature_render_count);
+    if slots == 0 {
+        return;
+    }
+    let Some(entity_map) = world.get_resource::<BevyEntityMap>() else { return };
+    let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() else { return };
+    let tile_summaries = &scene.tile_summaries_by_tile;
+    let mut newborns = Vec::new();
+    for row in frame.organisms() {
+        let Some(object) = frame.object(row.world_entity_id) else { continue };
+        if object.kind != WorldObjectKind::Agent || object.organism_id != Some(row.organism_id) {
+            continue;
+        }
+        if let Some(entity) = entity_map.bevy_entity(object.id) {
+            let root = world.get::<ProductionCreatureAssemblyRoot>(entity);
+            let visual = world.get::<Fvr04ProductionCreatureVisualMarker>(entity);
+            if root.is_some_and(|r| r.stable_id == object.id && r.organism_id == row.organism_id)
+                && visual.is_some_and(|v| v.stable_id == object.id && v.organism_id == row.organism_id)
             {
-                let pending_newborns = {
-                    let Some(entity_map) = world.get_resource::<BevyEntityMap>() else {
-                        return;
-                    };
-                    frame
-                        .current
-                        .objects()
-                        .filter(|object| {
-                            if object.kind != WorldObjectKind::Agent {
-                                return false;
-                            }
-                            let Some(organism_id) = object.organism_id else {
-                                return false;
-                            };
-                            let Some(entity) = entity_map.bevy_entity(object.id) else {
-                                return true;
-                            };
-                            let root = world.get::<ProductionCreatureAssemblyRoot>(entity);
-                            let visual = world.get::<Fvr04ProductionCreatureVisualMarker>(entity);
-                            !matches!(
-                                (root, visual),
-                                (Some(root), Some(visual))
-                                    if root.stable_id == object.id
-                                        && root.organism_id == organism_id
-                                        && visual.stable_id == object.id
-                                        && visual.organism_id == organism_id
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                };
-                if pending_newborns.is_empty() {
-                    return;
-                }
-
-                // Preparation only reads the scene. Borrow its tile index until
-                // the batch is ready so a single birth never copies the terrain.
-                let scene = world.resource::<Fvr03ProductionVoxelSceneResource>();
-                let tile_summaries = &scene.tile_summaries_by_tile;
-                let mut newborns = Vec::with_capacity(pending_newborns.len());
-                for object in pending_newborns {
-                    let Some(appearance) = frame.current.organism(object.id).and_then(|row| {
-                        world
-                            .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()?
-                            .runtime
-                            .creature_appearance(
-                                row.organism_id,
-                                row.genome.id,
-                                row.world_entity_id,
-                            )
-                    }) else {
-                        continue;
-                    };
-                    let tile = VoxelTileCoord::new(
-                        object.position.x.floor() as i32,
-                        object.position.z.floor() as i32,
-                    );
-                    let chunk = tile_summaries
-                        .get(&tile)
-                        .map(|summary| summary.chunk)
-                        .unwrap_or_else(|| VoxelChunkCoord::new(0, 0));
-                    if let Some(record) = fvr04_live_creature_visual_record(
-                        &frame.current,
-                        appearance,
-                        object,
-                        tile,
-                        chunk,
-                    ) {
-                        newborns.push(record);
-                    }
-                }
-                let Some(context) = world.get_resource::<Fvr04CreatureSpawnContext>() else {
-                    return;
-                };
-                let max_visible = usize::from(context.settings.max_visible_creatures);
-                newborns.truncate(max_visible.saturating_sub(scene.creature_render_count));
-                if newborns.is_empty() {
-                    return;
-                }
-
-                let Ok(prepared) = prepare_fvr04_creature_batch(&newborns, tile_summaries, context)
-                else {
-                    return;
-                };
-                let added_scene = spawn_fvr04_prepared_creature_batch(world, prepared);
-                let added_count = added_scene.rendered_creature_count;
-                if let Some(mut scene) =
-                    world.get_resource_mut::<Fvr04ProductionCreatureSceneResource>()
-                {
-                    append_fvr04_creature_scene_resource(&mut scene, added_scene);
-                }
-                if let Some(mut scene) =
-                    world.get_resource_mut::<Fvr03ProductionVoxelSceneResource>()
-                {
-                    scene.creature_render_count =
-                        scene.creature_render_count.saturating_add(added_count);
-                    scene.creature_root_count =
-                        scene.creature_root_count.saturating_add(added_count);
-                    for newborn in newborns.into_iter().take(added_count) {
-                        scene
-                            .creature_refs_by_tile
-                            .insert(newborn.tile, newborn.stable_ref);
-                        scene.selection_positions_by_raw_id.insert(
-                            newborn.visual.stable_id.raw(),
-                            Vec3::new(
-                                newborn.tile.x as f32 + 0.5,
-                                1.52,
-                                newborn.tile.z as f32 + 0.5,
-                            ),
-                        );
-                    }
-                }
+                continue;
             }
-        },
-    );
+        }
+        let Some(appearance) = runtime.runtime.creature_appearance(row.organism_id, row.genome.id, row.world_entity_id)
+        else {
+            continue;
+        };
+        let tile = VoxelTileCoord::new(object.position.x.floor() as i32, object.position.z.floor() as i32);
+        let chunk = tile_summaries.get(&tile).map_or_else(|| VoxelChunkCoord::new(0, 0), |s| s.chunk);
+        if let Some(rec) = fvr04_live_creature_visual_record(frame, appearance, object, tile, chunk) {
+            newborns.push(rec);
+            if newborns.len() == slots {
+                break;
+            }
+        }
+    }
+    if newborns.is_empty() {
+        return;
+    }
+    let Ok(prepared) = prepare_fvr04_creature_batch(&newborns, tile_summaries, context) else { return };
+    let added = spawn_fvr04_prepared_creature_batch(world, prepared);
+    let added_count = added.rendered_creature_count;
+    if let Some(mut s) = world.get_resource_mut::<Fvr04ProductionCreatureSceneResource>() {
+        append_fvr04_creature_scene_resource(&mut s, added);
+    }
+    if let Some(mut s) = world.get_resource_mut::<Fvr03ProductionVoxelSceneResource>() {
+        s.creature_render_count = s.creature_render_count.saturating_add(added_count);
+        s.creature_root_count = s.creature_root_count.saturating_add(added_count);
+        for n in newborns.into_iter().take(added_count) {
+            s.creature_refs_by_tile.insert(n.tile, n.stable_ref);
+            s.selection_positions_by_raw_id
+                .insert(n.visual.stable_id.raw(), Vec3::new(n.tile.x as f32 + 0.5, 1.52, n.tile.z as f32 + 0.5));
+        }
+    }
 }

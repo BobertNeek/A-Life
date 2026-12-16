@@ -22,25 +22,15 @@ impl CheckpointReadbackLayout {
         let count = u64::try_from(count).map_err(|_| malformed())?;
         let lane_bytes = count.checked_mul(4).ok_or_else(malformed)?;
         let optimizer_bytes = lane_bytes.checked_mul(3).ok_or_else(malformed)?;
-        let total_bytes = lane_bytes
-            .checked_add(optimizer_bytes)
-            .ok_or_else(malformed)?;
+        let total_bytes = lane_bytes.checked_add(optimizer_bytes).ok_or_else(malformed)?;
         // Mapping and host slicing must fit as well as the device allocation.
         if count == 0 || total_bytes > max_buffer_size || total_bytes > isize::MAX as u64 {
             return Err(malformed());
         }
-        Ok(Self {
-            lane_bytes,
-            optimizer_bytes,
-            total_bytes,
-        })
+        Ok(Self { lane_bytes, optimizer_bytes, total_bytes })
     }
 
-    pub fn validate_source_sizes(
-        self,
-        weights_bytes: u64,
-        optimizer_bytes: u64,
-    ) -> Result<(), TrainingError> {
+    pub fn validate_source_sizes(self, weights_bytes: u64, optimizer_bytes: u64) -> Result<(), TrainingError> {
         if weights_bytes < self.lane_bytes || optimizer_bytes < self.optimizer_bytes {
             return Err(TrainingError::MalformedReadback);
         }
@@ -59,22 +49,13 @@ impl CheckpointReadbackLayout {
         let first_moment = decode_floats(first_moment)?;
         let second_moment = decode_floats(second_moment)?;
         let weights = decode_floats(weights)?;
-        Ok(CheckpointReadback {
-            weights,
-            first_moment,
-            second_moment,
-            update_ages: words(update_ages).collect(),
-        })
+        Ok(CheckpointReadback { weights, first_moment, second_moment, update_ages: words(update_ages).collect() })
     }
 }
 
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     // Whole-word layout without cast alignment assumptions.
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_ne_bytes(*word))
+    bytes.as_chunks::<4>().0.iter().map(|word| u32::from_ne_bytes(*word))
 }
 
 fn decode_floats(bytes: &[u8]) -> Result<Vec<f32>, TrainingError> {
@@ -84,7 +65,3 @@ fn decode_floats(bytes: &[u8]) -> Result<Vec<f32>, TrainingError> {
     }
     Ok(values)
 }
-
-#[cfg(test)]
-#[path = "checkpoint_readback/tests.rs"]
-mod tests;

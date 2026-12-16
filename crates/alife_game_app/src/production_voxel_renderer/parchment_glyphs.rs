@@ -49,13 +49,7 @@ const GLYPHS: &[(&str, &[Stroke])] = &[
             ],
             &[(8., 8.5), (8., 10.)],
             &[(16., 8.5), (16., 10.)],
-            &[
-                (7.5, 14.),
-                (9., 15.8),
-                (12., 16.8),
-                (15., 15.8),
-                (16.5, 14.),
-            ],
+            &[(7.5, 14.), (9., 15.8), (12., 16.8), (15., 15.8), (16.5, 14.)],
         ],
     ),
     (
@@ -131,17 +125,7 @@ const GLYPHS: &[(&str, &[Stroke])] = &[
     (
         "Map",
         &[
-            &[
-                (3., 6.),
-                (9., 3.),
-                (15., 6.),
-                (21., 3.),
-                (21., 18.),
-                (15., 21.),
-                (9., 18.),
-                (3., 21.),
-                (3., 6.),
-            ],
+            &[(3., 6.), (9., 3.), (15., 6.), (21., 3.), (21., 18.), (15., 21.), (9., 18.), (3., 21.), (3., 6.)],
             &[(9., 3.), (9., 18.)],
             &[(15., 6.), (15., 21.)],
         ],
@@ -149,15 +133,7 @@ const GLYPHS: &[(&str, &[Stroke])] = &[
     (
         "Clear",
         &[
-            &[
-                (5., 16.),
-                (6., 12.),
-                (9., 9.),
-                (12., 8.),
-                (15., 9.),
-                (18., 12.),
-                (19., 16.),
-            ],
+            &[(5., 16.), (6., 12.), (9., 9.), (12., 8.), (15., 9.), (18., 12.), (19., 16.)],
             &[(2., 17.), (22., 17.)],
             &[(7., 21.), (17., 21.)],
             &[(12., 3.), (12., 5.)],
@@ -203,34 +179,16 @@ const GLYPHS: &[(&str, &[Stroke])] = &[
             &[(5., 17.), (11., 17.), (15., 19.), (22., 19.)],
         ],
     ),
-    (
-        "Menu",
-        &[
-            &[(4., 6.), (20., 6.)],
-            &[(4., 12.), (20., 12.)],
-            &[(4., 18.), (20., 18.)],
-        ],
-    ),
+    ("Menu", &[&[(4., 6.), (20., 6.)], &[(4., 12.), (20., 12.)], &[(4., 18.), (20., 18.)]]),
 ];
 
 pub(super) fn load(world: &mut World) -> impl Iterator<Item = (&'static str, Handle<Image>)> + '_ {
-    GLYPHS.iter().map(move |&(name, strokes)| {
-        (
-            name,
-            world
-                .resource_mut::<Assets<Image>>()
-                .add(rasterize(strokes)),
-        )
-    })
+    GLYPHS.iter().map(move |&(name, strokes)| (name, world.resource_mut::<Assets<Image>>().add(rasterize(strokes))))
 }
 
 fn rasterize(strokes: &[Stroke]) -> Image {
     const SIZE: u32 = 48;
-    let extent = Extent3d {
-        width: SIZE,
-        height: SIZE,
-        depth_or_array_layers: 1,
-    };
+    let extent = Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 };
     let edges: Vec<_> = strokes
         .iter()
         .flat_map(|stroke| stroke.windows(2))
@@ -246,8 +204,7 @@ fn rasterize(strokes: &[Stroke]) -> Image {
             let distance = edges
                 .iter()
                 .map(|(from, edge)| {
-                    let projection =
-                        ((pixel - from).dot(*edge) / edge.length_squared()).clamp(0., 1.);
+                    let projection = ((pixel - from).dot(*edge) / edge.length_squared()).clamp(0., 1.);
                     pixel.distance(*from + projection * edge)
                 })
                 .fold(f32::INFINITY, f32::min);
@@ -255,11 +212,5 @@ fn rasterize(strokes: &[Stroke]) -> Image {
             data.extend_from_slice(&[255, 255, 255, (coverage * 255.) as u8]);
         }
     }
-    Image::new(
-        extent,
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    )
+    Image::new(extent, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default())
 }

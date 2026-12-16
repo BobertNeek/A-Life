@@ -1,8 +1,8 @@
 //! Backend derivation of executed GPU neural work from a validated route schedule.
 
 use alife_core::{
-    BrainExecutionBudget, BrainPhenotype, BrainWorkCounters, NeuralThrottleDecision,
-    ScaffoldContractError, UpdateCadence,
+    BrainExecutionBudget, BrainPhenotype, BrainWorkCounters, NeuralThrottleDecision, ScaffoldContractError,
+    UpdateCadence,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -120,11 +120,7 @@ impl GpuActivityDispatchHeader {
         self.route_schedule_digest
     }
 
-    pub(crate) fn scheduled_work_checksum(
-        &self,
-        scheduled_tile_visits: u32,
-        scheduled_synapse_ops: u32,
-    ) -> u32 {
+    pub(crate) fn scheduled_work_checksum(&self, scheduled_tile_visits: u32, scheduled_synapse_ops: u32) -> u32 {
         let mut checksum = 0x811c_9dc5_u32;
         for word in self.route_schedule_digest {
             checksum = (checksum ^ word).wrapping_mul(16_777_619);
@@ -138,9 +134,7 @@ impl GpuActivityDispatchHeader {
     pub fn route_is_enabled(&self, route_id: u16) -> bool {
         let route = usize::from(route_id);
         route < GPU_ACTIVITY_ROUTE_MASK_WORDS * u32::BITS as usize
-            && self.enabled_route_mask[route / u32::BITS as usize]
-                & (1_u32 << (route % u32::BITS as usize))
-                != 0
+            && self.enabled_route_mask[route / u32::BITS as usize] & (1_u32 << (route % u32::BITS as usize)) != 0
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -163,12 +157,9 @@ pub fn derive_executed_work(
         return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
     }
     if !enabled_route_ids.windows(2).all(|pair| pair[0] < pair[1])
-        || enabled_route_ids.iter().any(|route_id| {
-            !phenotype
-                .projections()
-                .iter()
-                .any(|projection| projection.route_index() == *route_id)
-        })
+        || enabled_route_ids
+            .iter()
+            .any(|route_id| !phenotype.projections().iter().any(|projection| projection.route_index() == *route_id))
     {
         return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
     }
@@ -176,11 +167,11 @@ pub fn derive_executed_work(
     let mut tile_visits = 0_u64;
     let mut synapse_ops = 0_u64;
     for step in 0..u32::from(microsteps) {
-        for projection in phenotype.projections().iter().filter(|projection| {
-            enabled_route_ids
-                .binary_search(&projection.route_index())
-                .is_ok()
-        }) {
+        for projection in phenotype
+            .projections()
+            .iter()
+            .filter(|projection| enabled_route_ids.binary_search(&projection.route_index()).is_ok())
+        {
             if !cadence_fires(projection.update_cadence(), step) {
                 continue;
             }
@@ -191,8 +182,7 @@ pub fn derive_executed_work(
             // recount every route and validate its canonical index against this
             // immutable receipt. Reuse that count instead of walking the same
             // synapse span again for each microstep and accounting call site.
-            let recurrent_count = phenotype.budgets().routes[usize::from(projection.route_index())]
-                .recurrent_synapses;
+            let recurrent_count = phenotype.budgets().routes[usize::from(projection.route_index())].recurrent_synapses;
             synapse_ops = synapse_ops
                 .checked_add(u64::from(recurrent_count))
                 .ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)?;

@@ -56,8 +56,7 @@ fn capabilities() -> serde_json::Value {
     json!({
         "protocol_schema": 1, "supported_ops": OPS, "brain_class": "n2048",
         "marked_same_individual_only": true, "awake_continuous_wake_only": true,
-        "biochemical_atp_on_awake_cuts": true,
-        "vnext_neural_features": true,
+        "biochemical_atp_on_awake_cuts": true, "vnext_neural_features": true,
         "dormant_prior_only": true, "default_controlled_gpu_time_ns": DecimalU64(DEFAULT_GPU_TIME_NS),
         "limits": {
             "max_line_bytes": MAX_LINE_BYTES, "max_response_bytes": MAX_RESPONSE_BYTES,
@@ -73,116 +72,84 @@ pub fn run_daemon() -> std::result::Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         if arg == "--capabilities" && args.next().is_none() {
-            let mut stdout = io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &capabilities()).map_err(|e| e.to_string())?;
-            return writeln!(stdout).map_err(|e| e.to_string());
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(&mut out, &capabilities()).map_err(|e| e.to_string())?;
+            return writeln!(out).map_err(|e| e.to_string());
         }
         return Err("usage: hot_weight_workbench [--capabilities]".into());
     }
-    run_daemon_with_io(
-        io::stdin().lock(),
-        io::stdout().lock(),
-        HotWeightWorkbenchConfig::default(),
-    )
-    .map_err(|error| error.to_string())
+    run_daemon_with_io(io::stdin().lock(), io::stdout().lock(), HotWeightWorkbenchConfig::default())
+        .map_err(|e| e.to_string())
 }
 
 pub fn run_daemon_with_io(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     mut writer: impl Write,
     config: HotWeightWorkbenchConfig,
 ) -> io::Result<()> {
-    let mut reader = reader;
-    let mut line = Vec::new();
-    let mut workbench = HotWeightWorkbench::new(config);
+    let (mut line, mut wb) = (Vec::new(), HotWeightWorkbench::new(config));
     while let Some(oversized) = read_bounded_line(&mut reader, &mut line)? {
-        if oversized {
-            write_error(
-                &mut writer,
-                None,
-                &Error::request("request line exceeds the byte limit"),
-            )?;
-            continue;
-        }
-        let req: Request<'_> = match serde_json::from_slice(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                write_error(&mut writer, None, &Error::request(error))?;
+        let req = if oversized {
+            Err(Error::request("request line exceeds the byte limit"))
+        } else {
+            serde_json::from_slice::<Request<'_>>(&line).map_err(Error::request).and_then(|r| {
+                ensure(!r.id.is_empty() && r.id.len() <= MAX_ID, "request ID is outside its byte limit")?;
+                Ok(r)
+            })
+        };
+        let req = match req {
+            Ok(r) => r,
+            Err(e) => {
+                write_error(&mut writer, None, &e)?;
                 continue;
             }
         };
-        if req.id.is_empty() || req.id.len() > MAX_ID {
-            write_error(
-                &mut writer,
-                None,
-                &Error::request("request ID is outside its byte limit"),
-            )?;
-            continue;
-        }
-        let result = if req.schema != 1 {
+        let res = if req.schema != 1 {
             Err(Error::request("unsupported protocol schema"))
         } else {
-            dispatch(&mut workbench, &mut writer, &req)
+            dispatch(&mut wb, &mut writer, &req)
         };
-        match result {
+        match res {
             Ok(true) => break,
             Ok(false) => {}
-            Err(error) => write_error(&mut writer, Some(&req.id), &error)?,
+            Err(e) => write_error(&mut writer, Some(&req.id), &e)?,
         }
     }
     Ok(())
 }
 
-fn dispatch(
-    workbench: &mut HotWeightWorkbench,
-    writer: &mut impl Write,
-    request: &Request<'_>,
-) -> Result<bool> {
-    let args = request.args;
-    let id = &request.id;
-    match request.op {
-        "capabilities" => {
-            parse::<Empty>(args)?;
-            write_success(writer, id, capabilities())?;
-        }
-        "load_checkpoint" => write_success(writer, id, workbench.load_checkpoint(parse(args)?)?)?,
-        "recover_backend" => {
-            parse::<Empty>(args)?;
-            write_success(writer, id, workbench.recover_backend()?)?;
-        }
-        "list_synapses" => write_success(writer, id, workbench.list_synapses(parse(args)?)?)?,
-        "capture_cut" => write_success(writer, id, workbench.capture_cut(parse(args)?)?)?,
-        "clear_cuts" => {
-            parse::<Empty>(args)?;
-            write_success(writer, id, workbench.clear_cuts()?)?;
-        }
-        "patch_weights" => write_success(writer, id, workbench.patch_weights(parse(args)?)?)?,
-        "reset_weights" => {
-            let args: ResetArgs = parse(args)?;
-            write_success(writer, id, workbench.reset_weights(args.expected_revision)?)?;
-        }
-        "evaluate" => write_success(writer, id, workbench.evaluate(parse(args)?)?)?,
-        "evaluate_population" => {
-            write_success(writer, id, workbench.evaluate_population(parse(args)?)?)?
-        }
-        "export_recipe" => {
-            let args: RecipeArgs = parse(args)?;
-            write_success(writer, id, workbench.export_recipe(args.output_path)?)?;
-        }
-        "export_checkpoint" => {
-            write_success(writer, id, workbench.export_checkpoint(parse(args)?)?)?
-        }
-        "ppo_init" => write_success(writer, id, workbench.ppo_init(parse(args)?)?)?,
-        "ppo_collect" => write_success(writer, id, workbench.ppo_collect(parse(args)?)?)?,
-        "ppo_update" => write_success(writer, id, workbench.ppo_update(parse(args)?)?)?,
-        "ppo_rollback" => {
-            parse::<Empty>(args)?;
-            write_success(writer, id, workbench.ppo_rollback()?)?;
-        }
+fn dispatch(wb: &mut HotWeightWorkbench, w: &mut impl Write, req: &Request<'_>) -> Result<bool> {
+    let (a, id) = (req.args, req.id.as_str());
+    macro_rules! reply {
+        (empty => $v:expr) => {{
+            parse::<Empty>(a)?;
+            write_success(w, id, $v)?;
+        }};
+        ($v:expr) => {
+            write_success(w, id, $v)?
+        };
+    }
+    match req.op {
+        "capabilities" => reply!(empty => capabilities()),
+        "load_checkpoint" => reply!(wb.load_checkpoint(parse(a)?)?),
+        "recover_backend" => reply!(empty => wb.recover_backend()?),
+        "list_synapses" => reply!(wb.list_synapses(parse(a)?)?),
+        "capture_cut" => reply!(wb.capture_cut(parse(a)?)?),
+        "clear_cuts" => reply!(empty => wb.clear_cuts()?),
+        "patch_weights" => reply!(wb.patch_weights(parse(a)?)?),
+        "reset_weights" => reply!(wb.reset_weights(parse::<ResetArgs>(a)?.expected_revision)?),
+        "evaluate" => reply!(wb.evaluate(parse(a)?)?),
+        "evaluate_population" => reply!(wb.evaluate_population(parse(a)?)?),
+        "export_recipe" => reply!(wb.export_recipe(parse::<RecipeArgs>(a)?.output_path)?),
+        "export_checkpoint" => reply!(wb.export_checkpoint(parse(a)?)?),
+        "ppo_init" => reply!(wb.ppo_init(parse(a)?)?),
+        "ppo_collect" => reply!(wb.ppo_collect(parse(a)?)?),
+        "ppo_update" => reply!(wb.ppo_update(parse(a)?)?),
+        "ppo_rollback" => reply!(empty => wb.ppo_rollback()?),
         "shutdown" => {
-            parse::<Empty>(args)?;
+            parse::<Empty>(a)?;
             crate::gpu_live_runtime::workbench::dump_workbench_profile();
-            write_success(writer, id, json!({"status": "shutting_down"}))?;
+            write_success(w, id, json!({"status": "shutting_down"}))?;
             return Ok(true);
         }
         _ => return Err(Error::new("unsupported", "unknown workbench operation")),
@@ -191,7 +158,7 @@ fn dispatch(
 }
 
 fn parse<T: DeserializeOwned>(raw: &RawValue) -> Result<T> {
-    serde_json::from_str(raw.get()).map_err(Error::request)
+    req(serde_json::from_str(raw.get()))
 }
 
 fn read_bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
@@ -202,16 +169,16 @@ fn read_bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Resul
         if chunk.is_empty() {
             return Ok((oversized || !line.is_empty()).then_some(oversized));
         }
-        let newline = chunk.iter().position(|&byte| byte == b'\n');
-        let size = newline.unwrap_or(chunk.len());
-        if !oversized && line.len().saturating_add(size) <= MAX_LINE_BYTES {
-            line.extend_from_slice(&chunk[..size]);
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let n = nl.unwrap_or(chunk.len());
+        if !oversized && line.len().saturating_add(n) <= MAX_LINE_BYTES {
+            line.extend_from_slice(&chunk[..n]);
         } else {
             oversized = true;
             line.clear();
         }
-        reader.consume(size + usize::from(newline.is_some()));
-        if newline.is_some() {
+        reader.consume(n + usize::from(nl.is_some()));
+        if nl.is_some() {
             return Ok(Some(oversized));
         }
     }
@@ -239,45 +206,31 @@ impl Write for BoundedBuffer {
     }
 }
 
-fn write_success(writer: &mut impl Write, id: &str, result: impl Serialize) -> Result<()> {
-    let tw = crate::gpu_live_runtime::workbench::workbench_profile_enabled()
-        .then(std::time::Instant::now);
-    let mut buffer = BoundedBuffer(Vec::new());
-    serde_json::to_writer(
-        &mut buffer,
-        &Success {
-            schema: 1,
-            id,
-            ok: true,
-            result,
-        },
-    )
-    .map_err(|error| Error::new("capacity", error))?;
-    writer.write_all(&buffer.0)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
+fn write_success(w: &mut impl Write, id: &str, result: impl Serialize) -> Result<()> {
+    let tw = crate::gpu_live_runtime::workbench::workbench_profile_enabled().then(std::time::Instant::now);
+    let mut buf = BoundedBuffer(Vec::new());
+    serde_json::to_writer(&mut buf, &Success { schema: 1, id, ok: true, result })
+        .map_err(|e| Error::new("capacity", e))?;
+    w.write_all(&buf.0)?;
+    w.write_all(b"\n")?;
+    w.flush()?;
     if let Some(tw) = tw {
         crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
             .json_write_ns
-            .fetch_add(
-                tw.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            .fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
 
-fn write_error(writer: &mut impl Write, id: Option<&str>, error: &Error) -> io::Result<()> {
+fn write_error(w: &mut impl Write, id: Option<&str>, error: &Error) -> io::Result<()> {
     // Bound the error envelope independently of untrusted input.
-    let message: String = error.message.chars().take(1024).collect();
+    let msg: String = error.message.chars().take(1024).collect();
     serde_json::to_writer(
-        &mut *writer,
-        &json!({
-            "schema": 1, "id": id, "ok": false,
-            "error": { "code": error.code, "message": message, "field": error.field,
-                "room_id": error.room_id, "previous_session_recoverable": error.previous_session_recoverable }
-        }),
+        &mut *w,
+        &json!({"schema": 1, "id": id, "ok": false,
+        "error": {"code": error.code, "message": msg, "field": error.field,
+            "room_id": error.room_id, "previous_session_recoverable": error.previous_session_recoverable}}),
     )?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+    w.write_all(b"\n")?;
+    w.flush()
 }

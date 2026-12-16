@@ -33,7 +33,6 @@ impl ContractVersion {
     pub const V2: Self = Self(2);
     pub const V3: Self = Self(3);
     pub const V4: Self = Self(4);
-
     pub const fn raw(self) -> u16 {
         self.0
     }
@@ -74,7 +73,6 @@ impl SchemaVersions {
         teacher_school: ContractVersion::V3,
         lineage_export: ContractVersion::V1,
     };
-
     pub const fn current_for(kind: SchemaKind) -> ContractVersion {
         match kind {
             SchemaKind::Chemistry => Self::CURRENT.chemistry,
@@ -102,26 +100,14 @@ pub fn require_current_version(kind: SchemaKind, actual: u16) -> Result<(), Scaf
     if actual == expected {
         Ok(())
     } else {
-        Err(ScaffoldContractError::IncompatibleAbi {
-            kind,
-            expected,
-            actual,
-        })
+        Err(ScaffoldContractError::IncompatibleAbi { kind, expected, actual })
     }
 }
 
-pub fn require_version(
-    kind: SchemaKind,
-    expected: u16,
-    actual: u16,
-) -> Result<(), ScaffoldContractError> {
+pub fn require_version(kind: SchemaKind, expected: u16, actual: u16) -> Result<(), ScaffoldContractError> {
     if actual == expected {
         Ok(())
     } else {
-        Err(ScaffoldContractError::IncompatibleAbi {
-            kind,
-            expected,
-            actual,
-        })
+        Err(ScaffoldContractError::IncompatibleAbi { kind, expected, actual })
     }
 }

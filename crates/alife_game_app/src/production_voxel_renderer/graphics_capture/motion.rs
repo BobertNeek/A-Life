@@ -40,28 +40,23 @@ pub(super) struct Motion {
 impl Motion {
     pub(super) fn open(directory: &Path, fps: u32, limit: u32) -> io::Result<Self> {
         if !(1..=60).contains(&fps) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected 1–60 fps",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected 1–60 fps"));
         }
         fs::create_dir_all(directory)?;
         let dir = directory.join("motion");
         fs::create_dir(&dir)?;
         let (tx, rx) = mpsc::sync_channel::<Frame>(CAPACITY);
-        let writer = thread::Builder::new()
-            .name("motion-writer".into())
-            .spawn(move || {
-                let mut saved = Vec::new();
-                for mut frame in rx {
-                    let path = dir.join(format!("frame-{:04}.bmp", frame.slot));
-                    frame.write(&mut File::create_new(path)?)?;
-                    saved.push((frame.slot, frame.at));
-                }
-                let mut list = File::create_new(dir.join("motion.ffconcat"))?;
-                playlist(&mut list, &mut saved, fps)?;
-                Ok(saved.len())
-            })?;
+        let writer = thread::Builder::new().name("motion-writer".into()).spawn(move || {
+            let mut saved = Vec::new();
+            for mut frame in rx {
+                let path = dir.join(format!("frame-{:04}.bmp", frame.slot));
+                frame.write(&mut File::create_new(path)?)?;
+                saved.push((frame.slot, frame.at));
+            }
+            let mut list = File::create_new(dir.join("motion.ffconcat"))?;
+            playlist(&mut list, &mut saved, fps)?;
+            Ok(saved.len())
+        })?;
         Ok(Self {
             fps: f64::from(fps),
             start: None,
@@ -73,10 +68,7 @@ impl Motion {
         })
     }
 
-    pub(super) fn sample(
-        &mut self,
-        now: f64,
-    ) -> Option<impl FnMut(On<ScreenshotCaptured>) + use<>> {
+    pub(super) fn sample(&mut self, now: f64) -> Option<impl FnMut(On<ScreenshotCaptured>) + use<>> {
         if self.slots >= self.limit {
             if Arc::strong_count(&self.permits) == 1 {
                 self.finish();
@@ -180,13 +172,8 @@ fn playlist(out: &mut impl Write, saved: &mut [(u32, f64)], fps: u32) -> io::Res
     saved.sort_unstable_by_key(|entry| entry.0);
     writeln!(out, "ffconcat version 1.0")?;
     for (i, &(slot, at)) in saved.iter().enumerate() {
-        let duration = saved
-            .get(i + 1)
-            .map_or(1.0 / f64::from(fps), |next| next.1 - at);
-        writeln!(
-            out,
-            "file frame-{slot:04}.bmp\noption framerate 1000\nduration {duration:.6}"
-        )?;
+        let duration = saved.get(i + 1).map_or(1.0 / f64::from(fps), |next| next.1 - at);
+        writeln!(out, "file frame-{slot:04}.bmp\noption framerate 1000\nduration {duration:.6}")?;
     }
     // The concat demuxer needs the next timestamp to honour the final duration.
     if let Some(&(last, _)) = saved.last() {

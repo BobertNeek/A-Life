@@ -101,9 +101,7 @@ gpu_record!(GpuBrainSlotRecord {
     extension_record_offset: u32,
     reserved: [u32; 3]
 });
-gpu_record!(GpuPhenotypeIdentityRecord {
-    phenotype_hash: [u32; 8]
-});
+gpu_record!(GpuPhenotypeIdentityRecord { phenotype_hash: [u32; 8] });
 gpu_record!(GpuCandidateRecord {
     action_id: u32,
     kind: u32,
@@ -223,12 +221,7 @@ gpu_record!(GpuDecoderFamilyRecord {
     reserved0: u32,
     reserved1: u32
 });
-gpu_record!(GpuDecoderWeightIndexRecord {
-    global_synapse_id: u32,
-    input_lane: u32,
-    motor_index: u32,
-    reserved0: u32
-});
+gpu_record!(GpuDecoderWeightIndexRecord { global_synapse_id: u32, input_lane: u32, motor_index: u32, reserved0: u32 });
 gpu_record!(GpuBrainSlotExtensionRecord {
     schema_version: u32,
     projection_count: u32,
@@ -264,12 +257,7 @@ gpu_record!(GpuDendriticBranchRecord {
     reserved1: u32,
     reserved2: u32
 });
-gpu_record!(GpuDendriticInputRecord {
-    source: u32,
-    weight_bits: u32,
-    reserved0: u32,
-    reserved1: u32
-});
+gpu_record!(GpuDendriticInputRecord { source: u32, weight_bits: u32, reserved0: u32, reserved1: u32 });
 gpu_record!(GpuVNextConfigRecord {
     magic_version: u32,
     flags: u32,
@@ -287,12 +275,7 @@ gpu_record!(GpuVNextConfigRecord {
     lexical_mirror_gain_bits: u32,
     reserved: [u32; 2]
 });
-gpu_record!(GpuVNextSparseEdgeRecord {
-    source: u32,
-    target: u32,
-    weight_bits: u32,
-    route: u32
-});
+gpu_record!(GpuVNextSparseEdgeRecord { source: u32, target: u32, weight_bits: u32, route: u32 });
 gpu_record!(GpuSynapseLearningMetadata {
     global_synapse_id: u32,
     kind: u32,
@@ -418,12 +401,7 @@ pub struct GpuConsolidationRequestRecord {
 
 gpu_record!(
     #[derive(serde::Serialize, serde::Deserialize)]
-    GpuReplaySynapseSpanRecord {
-        local_synapse_id: u32,
-        sample_start: u32,
-        sample_count: u32,
-        reserved: u32
-    }
+    GpuReplaySynapseSpanRecord { local_synapse_id: u32, sample_start: u32, sample_count: u32, reserved: u32 }
 );
 gpu_record!(GpuSlotLearningStateRecord {
     schema_version: u32,
@@ -451,9 +429,7 @@ gpu_record!(GpuSlotLearningStateRecord {
     transaction_generation_lo: u32,
     transaction_generation_hi: u32
 });
-gpu_record!(GpuReplayCaptureIdentityRecord {
-    replay_capture_plan_digest: [u32; 8]
-});
+gpu_record!(GpuReplayCaptureIdentityRecord { replay_capture_plan_digest: [u32; 8] });
 
 pub const fn pack_replay_eligibility_sample(event_index: u16, eligibility_q15: i16) -> u32 {
     event_index as u32 | ((eligibility_q15 as u16 as u32) << 16)
@@ -484,10 +460,8 @@ pub const GPU_JOINT_SELECTION_V1_MARKER: u32 = 0x4a31_0000;
 pub const GPU_ORIENTATION_LAYOUT_V2_MARKER: u32 = 0x4a32_0000;
 pub fn valid_joint_motor_mode(mode: u32) -> bool {
     mode == 0
-        || (mode & 0xffff_ff00 == GPU_JOINT_SELECTION_V1_MARKER
-            && matches!(mode & 0xff, 1 | 5 | 13 | 29))
-        || (mode & 0xffff_ff00 == GPU_ORIENTATION_LAYOUT_V2_MARKER
-            && matches!(mode & 0xff, 1 | 3 | 7 | 15 | 31))
+        || (mode & 0xffff_ff00 == GPU_JOINT_SELECTION_V1_MARKER && matches!(mode & 0xff, 1 | 5 | 13 | 29))
+        || (mode & 0xffff_ff00 == GPU_ORIENTATION_LAYOUT_V2_MARKER && matches!(mode & 0xff, 1 | 3 | 7 | 15 | 31))
 }
 pub fn pack_joint_motor_candidates(candidates: [u16; 6]) -> [u32; 2] {
     let mut words = [0, GPU_JOINT_SELECTION_V1_MARKER];

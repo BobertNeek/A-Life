@@ -28,15 +28,8 @@ impl InspectionPanel {
     ) -> Result<(), ScaffoldContractError> {
         if self.schema_version != 1
             || kind != WorldObjectKind::ActivityToy
-            || self
-                .covered_material
-                .into_iter()
-                .chain(self.inner_material)
-                .any(|v| !(0.0..=1.0).contains(&v))
-            || visible_material
-                != self
-                    .reveal
-                    .map_or(self.covered_material, |_| self.inner_material)
+            || self.covered_material.into_iter().chain(self.inner_material).any(|v| !(0.0..=1.0).contains(&v))
+            || visible_material != self.reveal.map_or(self.covered_material, |_| self.inner_material)
         {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -68,22 +61,14 @@ impl HeadlessWorld {
         object.inspection_panel = Some(panel);
         Ok(())
     }
-
     pub(super) fn reveal_inspection_panel(&mut self, id: WorldEntityId, actor: OrganismId) {
         let Some(object) = self.objects.get_mut(&id.raw()) else {
             return;
         };
-        let Some(panel) = object
-            .inspection_panel
-            .as_mut()
-            .filter(|p| p.reveal.is_none())
-        else {
+        let Some(panel) = object.inspection_panel.as_mut().filter(|p| p.reveal.is_none()) else {
             return;
         };
         object.grounded_physical.material = panel.inner_material;
-        panel.reveal = Some(InspectionReveal {
-            actor,
-            tick: self.tick,
-        });
+        panel.reveal = Some(InspectionReveal { actor, tick: self.tick });
     }
 }

@@ -5,8 +5,6 @@ validators. Normal gameplay does not depend on this crate.
 
 ## Asset tools
 
-- [`creature_part_builder`](src/bin/creature_part_builder.rs) renders GeneForge
-  assembly preview sheets. The Blender importer in `scripts/` builds the assets.
 - [`terrain_atlas_builder`](src/bin/terrain_atlas_builder.rs) builds albedo, normal,
   and ORM atlases from a source sheet and generation configuration.
 
@@ -20,12 +18,13 @@ digests when registered outputs change.
 ## Persistence validation
 
 [`p34_persistence`](src/bin/p34_persistence.rs) validates portable save, runtime
-configuration, and asset-manifest files. It checks data contracts; it does not
-exercise the player's save/load UI.
+configuration, and asset-manifest files. The committed P34 save predates the current biochemical graph.
+The following test creates a current save in a disposable workspace, validates
+it with the CLI and confirms that the legacy save is rejected.
 
 ```text
-cargo run -p alife_tools --bin p34_persistence -- validate-fixtures crates/alife_world/tests/fixtures/p34
-cargo run -p alife_tools --bin p34_persistence -- validate-save crates/alife_world/tests/fixtures/p34/tiny_save.json crates/alife_world/tests/fixtures/p34
+cargo test --locked -p alife_tools --test save_load_configs_assets
+cargo run --locked -p alife_tools --bin p34_persistence -- validate-save SAVE.json ASSET_ROOT
 ```
 
 ## GPU diagnostics

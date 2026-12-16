@@ -10,11 +10,10 @@ use std::{
 };
 
 use alife_core::{
-    require_complete_v3_organism_state, require_version, ArchitectureMigrationError,
-    BodyEventDelta, BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset,
-    GenomeId, HomeostaticSnapshot, MemoryId, OrganismId, PackedExperienceFrame, PhenotypeCompiler,
-    PhenotypeHash, PolicyBackend, ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfile,
-    TeacherPerceptionChannel, Tick, Validate, Vec3f, WorldEntityId,
+    require_complete_v3_organism_state, require_version, ArchitectureMigrationError, BodyEventDelta,
+    BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset, GenomeId, HomeostaticSnapshot, MemoryId,
+    OrganismId, PhenotypeCompiler, PhenotypeHash, PolicyBackend, ScaffoldContractError, SchemaKind, SchemaVersions,
+    SensorProfile, TeacherPerceptionChannel, Tick, Validate, Vec3f, WorldEntityId, PACKED_EXPERIENCE_SCHEMA_VERSION,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -26,13 +25,8 @@ use crate::{
     habitat::{HabitatAuthority, HabitatAuthorityError, HabitatId},
     headless::{HeadlessWorld, WorldObject, WorldObjectKind},
     organism::{OrganismRegistryError, WorldOrganismRecord, WorldOrganismRegistry},
-    persistent_voxel::{
-        migrated_voxel_backend_for_world, PersistentVoxelProfileId, PersistentVoxelWorldSaveState,
-    },
-    tracked_objects::{
-        PhysicalTrackingKey, PhysicalTrackingProvenance,
-        PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
-    },
+    persistent_voxel::{migrated_voxel_backend_for_world, PersistentVoxelProfileId, PersistentVoxelWorldSaveState},
+    tracked_objects::{PhysicalTrackingKey, PhysicalTrackingProvenance, PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION},
     AudibleUtterance,
 };
 
@@ -56,16 +50,9 @@ pub const WORLD_OBJECT_SAVE_SCHEMA_VERSION: u16 = 2;
 #[derive(Debug, Error)]
 pub enum PersistenceError {
     #[error("schema mismatch: expected '{expected}', got '{actual}'")]
-    Schema {
-        expected: &'static str,
-        actual: String,
-    },
+    Schema { expected: &'static str, actual: String },
     #[error("schema version mismatch for {schema}: expected {expected}, got {actual}")]
-    SchemaVersion {
-        schema: &'static str,
-        expected: u16,
-        actual: u16,
-    },
+    SchemaVersion { schema: &'static str, expected: u16, actual: u16 },
     #[error("core contract violation: {0}")]
     Contract(#[from] ScaffoldContractError),
     #[error("habitat authority violation: {0}")]
@@ -75,32 +62,19 @@ pub enum PersistenceError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid config field {field}: {message}")]
-    InvalidConfig {
-        field: &'static str,
-        message: &'static str,
-    },
+    InvalidConfig { field: &'static str, message: &'static str },
     #[error("invalid asset manifest entry {asset_id}: {message}")]
-    InvalidAssetManifest {
-        asset_id: String,
-        message: &'static str,
-    },
+    InvalidAssetManifest { asset_id: String, message: &'static str },
     #[error("missing required asset {asset_id} at {path:?}")]
     MissingRequiredAsset { asset_id: String, path: PathBuf },
     #[error("digest mismatch for {asset_id}: expected {expected}, got {actual}")]
-    DigestMismatch {
-        asset_id: String,
-        expected: String,
-        actual: String,
-    },
+    DigestMismatch { asset_id: String, expected: String, actual: String },
     #[error("asset reference {asset_id} is not present in the manifest")]
     MissingAssetReference { asset_id: String },
     #[error("genetic fixed layer cannot be mutable in default portable saves")]
     GeneticLayerMutable,
     #[error("migration from {from_schema_version} to {to_schema_version} is not implemented")]
-    MigrationUnsupported {
-        from_schema_version: u16,
-        to_schema_version: u16,
-    },
+    MigrationUnsupported { from_schema_version: u16, to_schema_version: u16 },
     #[error("architecture migration failed: {0}")]
     ArchitectureMigration(#[from] ArchitectureMigrationError),
 }
@@ -108,25 +82,74 @@ pub enum PersistenceError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortableAssetDigest(pub String);
 
+pub(crate) struct Fnv1aWriter(u64);
+
+impl Fnv1aWriter {
+    pub(crate) fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn push(&mut self, byte: u8) {
+        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.push(byte);
+        }
+    }
+    pub(crate) fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::io::Write for Fnv1aWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl PortableAssetDigest {
     pub fn for_bytes(bytes: &[u8]) -> Self {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-        Self(format!("fnv1a64:{hash:016x}"))
+        let mut hash = Fnv1aWriter::new();
+        hash.update(bytes);
+        Self(format!("fnv1a64:{:016x}", hash.finish()))
     }
 
     pub fn for_file(path: &Path) -> Result<Self, PersistenceError> {
-        let bytes = fs::read(path)?;
+        use std::io::{BufRead, BufReader};
+        let mut hash = Fnv1aWriter::new();
+        let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
         if is_portable_text_asset(path) {
-            Ok(Self::for_bytes(&canonicalize_text_line_endings(&bytes)))
+            // A CR at the buffer boundary belongs to a possible CRLF pair.
+            let mut cr = false;
+            loop {
+                let bytes = reader.fill_buf()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                for &byte in bytes {
+                    if cr && byte != b'\n' {
+                        hash.push(b'\r');
+                    }
+                    cr = byte == b'\r';
+                    if !cr {
+                        hash.push(byte);
+                    }
+                }
+                let len = bytes.len();
+                reader.consume(len);
+            }
+            if cr {
+                hash.push(b'\r');
+            }
         } else {
-            Ok(Self::for_bytes(&bytes))
+            std::io::copy(&mut reader, &mut hash)?;
         }
+        Ok(Self(format!("fnv1a64:{:016x}", hash.finish())))
     }
-
     pub fn validate_format(&self) -> Result<(), PersistenceError> {
         let Some(hex) = self.0.strip_prefix("fnv1a64:") else {
             return Err(PersistenceError::InvalidAssetManifest {
@@ -147,27 +170,9 @@ impl PortableAssetDigest {
 
 fn is_portable_text_asset(path: &Path) -> bool {
     matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
+        path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref(),
         Some("json" | "toml" | "ron" | "txt" | "md")
     )
-}
-
-fn canonicalize_text_line_endings(bytes: &[u8]) -> Vec<u8> {
-    let mut canonical = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-            canonical.push(b'\n');
-            index += 2;
-        } else {
-            canonical.push(bytes[index]);
-            index += 1;
-        }
-    }
-    canonical
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,18 +223,12 @@ impl AssetManifest {
             entries: Vec::new(),
         }
     }
-
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         let text = fs::read_to_string(path)?;
-        peek_schema(
-            &text,
-            P34_ASSET_MANIFEST_SCHEMA,
-            P34_ASSET_MANIFEST_SCHEMA_VERSION,
-        )?;
+        peek_schema(&text, P34_ASSET_MANIFEST_SCHEMA, P34_ASSET_MANIFEST_SCHEMA_VERSION)?;
         let manifest: Self = serde_json::from_str(&text)?;
         Ok(manifest)
     }
-
     pub fn validate_with_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
         require_named_schema(
             &self.schema,
@@ -249,18 +248,14 @@ impl AssetManifest {
         }
         Ok(())
     }
-
     pub fn contains_asset(&self, asset_id: &str) -> bool {
         self.entries.iter().any(|entry| entry.asset_id == asset_id)
     }
-
     fn entry(&self, asset_id: &str) -> Result<&AssetManifestEntry, PersistenceError> {
         self.entries
             .iter()
             .find(|entry| entry.asset_id == asset_id)
-            .ok_or_else(|| PersistenceError::MissingAssetReference {
-                asset_id: asset_id.to_string(),
-            })
+            .ok_or_else(|| PersistenceError::MissingAssetReference { asset_id: asset_id.to_string() })
     }
 }
 
@@ -278,10 +273,9 @@ impl AssetManifestEntry {
         let path = root.join(relative);
         if !path.exists() {
             return match self.presence {
-                AssetPresence::Required => Err(PersistenceError::MissingRequiredAsset {
-                    asset_id: self.asset_id.clone(),
-                    path,
-                }),
+                AssetPresence::Required => {
+                    Err(PersistenceError::MissingRequiredAsset { asset_id: self.asset_id.clone(), path })
+                }
                 AssetPresence::Optional => Ok(()),
             };
         }
@@ -360,13 +354,7 @@ pub fn persist_creature_lifetime_state_asset(
         &bytes,
         "non-genetic creature lifetime memory and weights",
     )?;
-    Ok((
-        CreatureLifetimeStateSaveRef {
-            schema_version: 1,
-            asset_id: entry.asset_id.clone(),
-        },
-        entry,
-    ))
+    Ok((CreatureLifetimeStateSaveRef { schema_version: 1, asset_id: entry.asset_id.clone() }, entry))
 }
 
 fn persist_content_addressed_asset(
@@ -384,14 +372,10 @@ fn persist_content_addressed_asset(
         });
     }
     let digest = PortableAssetDigest::for_bytes(bytes);
-    let digest_suffix =
-        digest
-            .0
-            .strip_prefix("fnv1a64:")
-            .ok_or(PersistenceError::InvalidAssetManifest {
-                asset_id: directory.to_string(),
-                message: "content-addressed asset digest is malformed",
-            })?;
+    let digest_suffix = digest.0.strip_prefix("fnv1a64:").ok_or(PersistenceError::InvalidAssetManifest {
+        asset_id: directory.to_string(),
+        message: "content-addressed asset digest is malformed",
+    })?;
     let relative_path = format!("assets/{directory}/{digest_suffix}.{extension}");
     let path = root.join(&relative_path);
     if let Some(parent) = path.parent() {
@@ -429,17 +413,11 @@ pub struct BrainPolicyConfig {
 impl BrainPolicyConfig {
     /// Explicit offline mode. Version 1 remains the unchanged gameplay contract.
     pub const fn offline_cpu_training() -> Self {
-        Self {
-            schema_version: 2,
-            policy: PolicyBackend::NeuralClosedLoopCpu,
-        }
+        Self { schema_version: 2, policy: PolicyBackend::NeuralClosedLoopCpu }
     }
     fn validate(self) -> Result<(), PersistenceError> {
-        let expected = if self.policy == PolicyBackend::NeuralClosedLoopCpu {
-            2
-        } else {
-            BRAIN_POLICY_CONFIG_SCHEMA_VERSION
-        };
+        let expected =
+            if self.policy == PolicyBackend::NeuralClosedLoopCpu { 2 } else { BRAIN_POLICY_CONFIG_SCHEMA_VERSION };
         if self.schema_version != expected {
             return Err(PersistenceError::SchemaVersion {
                 schema: "alife.brain_policy_config.v1",
@@ -570,14 +548,10 @@ impl GpuRuntimeSaveState {
         )?;
         let backend_state_valid = self.requested_backend_mode == "GpuAuthoritative"
             && if self.authority.authoritative {
-                self.selected_backend_mode == "GpuAuthoritative"
-                    && self.unavailable_reason.is_none()
+                self.selected_backend_mode == "GpuAuthoritative" && self.unavailable_reason.is_none()
             } else {
                 self.selected_backend_mode == "Unavailable"
-                    && self
-                        .unavailable_reason
-                        .as_deref()
-                        .is_some_and(|reason| !reason.trim().is_empty())
+                    && self.unavailable_reason.as_deref().is_some_and(|reason| !reason.trim().is_empty())
             };
         if self.requested_backend_mode.trim().is_empty()
             || self.selected_backend_mode.trim().is_empty()
@@ -599,16 +573,8 @@ impl GpuRuntimeSaveState {
             });
         }
         if self.authority.authoritative
-            && (self
-                .adapter_identity
-                .adapter_name
-                .as_deref()
-                .is_none_or(str::is_empty)
-                || self
-                    .adapter_identity
-                    .backend_api
-                    .as_deref()
-                    .is_none_or(str::is_empty))
+            && (self.adapter_identity.adapter_name.as_deref().is_none_or(str::is_empty)
+                || self.adapter_identity.backend_api.as_deref().is_none_or(str::is_empty))
         {
             return Err(PersistenceError::InvalidConfig {
                 field: "gpu_runtime.adapter_identity",
@@ -622,10 +588,7 @@ impl GpuRuntimeSaveState {
         }
         if self.compact_action_readback_bytes_per_creature == 0
             || self.compact_action_readback_bytes_per_creature
-                > self
-                    .active_profile_caps
-                    .staging_readback_budget_kib
-                    .saturating_mul(1024)
+                > self.active_profile_caps.staging_readback_budget_kib.saturating_mul(1024)
         {
             return Err(PersistenceError::InvalidConfig {
                 field: "gpu_runtime.compact_action_readback_bytes_per_creature",
@@ -640,11 +603,7 @@ impl GpuRuntimeResidencySlots {
     fn validate(&self) -> Result<(), PersistenceError> {
         if self.hot_slots == 0
             || self.warm_slots == 0
-            || self
-                .hot_slots
-                .saturating_add(self.warm_slots)
-                .saturating_add(self.cold_slots)
-                == 0
+            || self.hot_slots.saturating_add(self.warm_slots).saturating_add(self.cold_slots) == 0
         {
             return Err(PersistenceError::InvalidConfig {
                 field: "gpu_runtime.brain_residency_slots",
@@ -672,11 +631,7 @@ impl GpuRuntimeClassBucketAllocation {
 
 impl GpuRuntimeActiveProfileCaps {
     fn validate(&self) -> Result<(), PersistenceError> {
-        for value in [
-            self.target_frame_ms,
-            self.renderer_reserve_ms,
-            self.gpu_neural_budget_ms,
-        ] {
+        for value in [self.target_frame_ms, self.renderer_reserve_ms, self.gpu_neural_budget_ms] {
             if !value.is_finite() || value <= 0.0 {
                 return Err(PersistenceError::InvalidConfig {
                     field: "gpu_runtime.active_profile_caps",
@@ -694,8 +649,7 @@ impl GpuRuntimeActiveProfileCaps {
         {
             return Err(PersistenceError::InvalidConfig {
                 field: "gpu_runtime.active_profile_caps",
-                message:
-                    "profile caps must record frame, heap, chunk, staging, and throttle budgets",
+                message: "profile caps must record frame, heap, chunk, staging, and throttle budgets",
             });
         }
         Ok(())
@@ -746,16 +700,8 @@ impl RuntimeConfig {
                 gpu_backend_enabled: false,
                 offline_tools_required: false,
             },
-            school: SchoolConfig {
-                teacher_enabled: false,
-                curriculum_id: None,
-                save_teacher_private_state: false,
-            },
-            semantic: SemanticAdapterConfig {
-                provider: None,
-                required: false,
-                fake_provider_allowed: true,
-            },
+            school: SchoolConfig { teacher_enabled: false, curriculum_id: None, save_teacher_private_state: false },
+            semantic: SemanticAdapterConfig { provider: None, required: false, fake_provider_allowed: true },
             gpu_limits: GpuLimitsConfig {
                 max_storage_buffers: 16,
                 neural_budget_ms: 4.0,
@@ -763,7 +709,7 @@ impl RuntimeConfig {
             },
             logging: LoggingConfig {
                 enabled: true,
-                packed_log_schema_version: PackedExperienceFrame::SCHEMA_VERSION,
+                packed_log_schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION,
                 max_side_buffer_bytes: 4 * 1024 * 1024,
                 relative_log_path: None,
             },
@@ -771,18 +717,12 @@ impl RuntimeConfig {
             save_root: "saves".to_string(),
         }
     }
-
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         let text = fs::read_to_string(path)?;
-        peek_schema(
-            &text,
-            P34_RUNTIME_CONFIG_SCHEMA,
-            P34_RUNTIME_CONFIG_SCHEMA_VERSION,
-        )?;
+        peek_schema(&text, P34_RUNTIME_CONFIG_SCHEMA, P34_RUNTIME_CONFIG_SCHEMA_VERSION)?;
         let config: Self = serde_json::from_str(&text)?;
         Ok(config)
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         require_named_schema(
             &self.schema,
@@ -809,9 +749,7 @@ impl RuntimeConfig {
             });
         }
         self.brain_policy.validate()?;
-        if self.brain_policy.policy == PolicyBackend::NeuralClosedLoopCpu
-            && self.features.gpu_backend_enabled
-        {
+        if self.brain_policy.policy == PolicyBackend::NeuralClosedLoopCpu && self.features.gpu_backend_enabled {
             return Err(PersistenceError::InvalidConfig {
                 field: "brain_policy",
                 message: "offline CPU execution cannot request a GPU backend",
@@ -858,7 +796,7 @@ impl RuntimeConfig {
         }
         require_version(
             SchemaKind::PackedLog,
-            PackedExperienceFrame::SCHEMA_VERSION,
+            PACKED_EXPERIENCE_SCHEMA_VERSION,
             self.logging.packed_log_schema_version,
         )?;
         if self.logging.max_side_buffer_bytes == 0 {
@@ -1137,62 +1075,42 @@ impl WorldObjectSaveWire {
         world_seed: u64,
         canonical_spawn_sequence: u64,
     ) -> Result<WorldObjectSaveState, &'static str> {
-        let (grounded_physical, tracking_provenance, tracking_key) = match (
-            self.schema_version,
-            self.grounded_physical,
-            self.tracking_provenance,
-            self.tracking_key,
-        ) {
-            (
-                Some(1 | WORLD_OBJECT_SAVE_SCHEMA_VERSION),
-                Some(physical),
-                Some(provenance),
-                Some(key),
-            ) => {
-                physical
-                    .validate_contract()
-                    .map_err(|_| "invalid grounded physical properties")?;
-                provenance
-                    .validate_contract()
-                    .map_err(|_| "invalid physical tracking provenance")?;
-                if provenance.world_seed != world_seed || key != provenance.canonical_key() {
-                    return Err("physical tracking provenance does not match world or key");
+        let (grounded_physical, tracking_provenance, tracking_key) =
+            match (self.schema_version, self.grounded_physical, self.tracking_provenance, self.tracking_key) {
+                (Some(1 | WORLD_OBJECT_SAVE_SCHEMA_VERSION), Some(physical), Some(provenance), Some(key)) => {
+                    physical.validate_contract().map_err(|_| "invalid grounded physical properties")?;
+                    provenance.validate_contract().map_err(|_| "invalid physical tracking provenance")?;
+                    if provenance.world_seed != world_seed || key != provenance.canonical_key() {
+                        return Err("physical tracking provenance does not match world or key");
+                    }
+                    (physical, provenance, key)
                 }
-                (physical, provenance, key)
-            }
-            (None, None, None, None) => {
-                let provenance = PhysicalTrackingProvenance {
-                    schema_version: PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
-                    world_seed,
-                    zone_id: 0,
-                    spawn_sequence: canonical_spawn_sequence,
-                    lineage_key: self.organism_id.map_or(0, OrganismId::raw),
-                };
-                let key = provenance.canonical_key();
-                (
-                    GroundedPhysicalProperties::deterministic_for_kind(
-                        self.kind,
-                        canonical_spawn_sequence,
-                    ),
-                    provenance,
-                    key,
-                )
-            }
-            (Some(_), _, _, _) => return Err("unsupported world-object save schema"),
-            _ => return Err("partial grounded world-object provenance is forbidden"),
-        };
-        let (body_yaw, head_yaw, optical_opacity) = match (
-            self.schema_version,
-            self.body_yaw,
-            self.head_yaw,
-            self.optical_opacity,
-        ) {
-            (Some(WORLD_OBJECT_SAVE_SCHEMA_VERSION), Some(body), Some(head), Some(opacity)) => {
-                (body, head, opacity)
-            }
-            (Some(1) | None, None, None, None) => (0.0, 0.0, 1.0),
-            _ => return Err("partial gaze or opacity state is forbidden"),
-        };
+                (None, None, None, None) => {
+                    let provenance = PhysicalTrackingProvenance {
+                        schema_version: PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
+                        world_seed,
+                        zone_id: 0,
+                        spawn_sequence: canonical_spawn_sequence,
+                        lineage_key: self.organism_id.map_or(0, OrganismId::raw),
+                    };
+                    let key = provenance.canonical_key();
+                    (
+                        GroundedPhysicalProperties::deterministic_for_kind(self.kind, canonical_spawn_sequence),
+                        provenance,
+                        key,
+                    )
+                }
+                (Some(_), _, _, _) => return Err("unsupported world-object save schema"),
+                _ => return Err("partial grounded world-object provenance is forbidden"),
+            };
+        let (body_yaw, head_yaw, optical_opacity) =
+            match (self.schema_version, self.body_yaw, self.head_yaw, self.optical_opacity) {
+                (Some(WORLD_OBJECT_SAVE_SCHEMA_VERSION), Some(body), Some(head), Some(opacity)) => {
+                    (body, head, opacity)
+                }
+                (Some(1) | None, None, None, None) => (0.0, 0.0, 1.0),
+                _ => return Err("partial gaze or opacity state is forbidden"),
+            };
         Ok(WorldObjectSaveState {
             schema_version: WORLD_OBJECT_SAVE_SCHEMA_VERSION,
             id: self.id,
@@ -1236,14 +1154,11 @@ impl<'de> Deserialize<'de> for WorldObjectSaveState {
             .tracking_provenance
             .map(|provenance| provenance.spawn_sequence)
             .ok_or_else(|| D::Error::custom("missing physical tracking provenance"))?;
-        wire.into_current(world_seed, spawn_sequence)
-            .map_err(D::Error::custom)
+        wire.into_current(world_seed, spawn_sequence).map_err(D::Error::custom)
     }
 }
 
-fn deserialize_present_organism_records<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<WorldOrganismRecord>>, D::Error>
+fn deserialize_present_organism_records<'de, D>(deserializer: D) -> Result<Option<Vec<WorldOrganismRecord>>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1309,14 +1224,9 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             habitats: Option<HabitatAuthority>,
         }
-
         let mut wire = Wire::deserialize(deserializer)?;
-        wire.objects.sort_by(|left, right| {
-            left.id
-                .raw()
-                .cmp(&right.id.raw())
-                .then_with(|| left.label.cmp(&right.label))
-        });
+        wire.objects
+            .sort_by(|left, right| left.id.raw().cmp(&right.id.raw()).then_with(|| left.label.cmp(&right.label)));
         if let Some(records) = &mut wire.organism_records {
             records.sort_unstable_by_key(|record| record.organism_id().raw());
         }
@@ -1326,32 +1236,19 @@ impl<'de> Deserialize<'de> for WorldSaveState {
                 .ok()
                 .and_then(|value| value.checked_add(1))
                 .ok_or_else(|| D::Error::custom("world object count exceeds identity space"))?;
-            objects.push(
-                object
-                    .into_current(wire.seed, spawn_sequence)
-                    .map_err(D::Error::custom)?,
-            );
+            objects.push(object.into_current(wire.seed, spawn_sequence).map_err(D::Error::custom)?);
         }
-        let max_spawn_sequence = objects
-            .iter()
-            .map(|object| object.tracking_provenance.spawn_sequence)
-            .max()
-            .unwrap_or(0);
+        let max_spawn_sequence =
+            objects.iter().map(|object| object.tracking_provenance.spawn_sequence).max().unwrap_or(0);
         let next_spawn_sequence = match wire.next_spawn_sequence {
             Some(value) => value,
             None => max_spawn_sequence
                 .checked_add(1)
                 .ok_or_else(|| D::Error::custom("world spawn identity space exhausted"))?,
         };
-        let max_utterance_id = wire
-            .audible_utterances
-            .iter()
-            .map(|utterance| utterance.utterance_id.raw())
-            .max()
-            .unwrap_or(0);
-        let next_utterance_id = wire
-            .next_utterance_id
-            .unwrap_or_else(|| max_utterance_id.saturating_add(1));
+        let max_utterance_id =
+            wire.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
+        let next_utterance_id = wire.next_utterance_id.unwrap_or_else(|| max_utterance_id.saturating_add(1));
         let max_present_organism_id = objects
             .iter()
             .filter(|object| object.kind == WorldObjectKind::Agent)
@@ -1403,9 +1300,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             habitats: wire.habitats.unwrap_or_default(),
             habitat_authority_was_missing,
         };
-        state
-            .validate_organism_records()
-            .map_err(|error| D::Error::custom(error.to_string()))?;
+        state.validate_organism_records().map_err(|error| D::Error::custom(error.to_string()))?;
         Ok(state)
     }
 }
@@ -1437,18 +1332,13 @@ impl PortableSaveFile {
         assets: AssetManifest,
         creatures: Vec<CreatureSaveState>,
     ) -> Result<Self, PersistenceError> {
-        let generated_weight_asset_refs = creatures
-            .iter()
-            .filter_map(|creature| creature.weights.generated_weight_asset_id.clone())
-            .collect();
+        let generated_weight_asset_refs =
+            creatures.iter().filter_map(|creature| creature.weights.generated_weight_asset_id.clone()).collect();
         let mut world_state = world.save_state();
         world_state.populate_default_habitat_memberships_if_unassigned(&creatures)?;
         world_state.voxel_backend = Some(
-            migrated_voxel_backend_for_world(
-                &world_state,
-                PersistentVoxelProfileId::MinimumSettings30x30,
-            )
-            .map_err(PersistenceError::Contract)?,
+            migrated_voxel_backend_for_world(&world_state, PersistentVoxelProfileId::MinimumSettings30x30)
+                .map_err(PersistenceError::Contract)?,
         );
         let save = Self {
             schema: P34_SAVE_FILE_SCHEMA.to_string(),
@@ -1464,22 +1354,15 @@ impl PortableSaveFile {
             adapter_remap: AdapterRemapTable::default(),
             generated_weight_asset_refs,
             etf_prototype_asset_refs: Vec::new(),
-            packed_log_schema_version: PackedExperienceFrame::SCHEMA_VERSION,
+            packed_log_schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION,
         };
         Ok(save)
     }
-
     pub fn from_json_str(text: &str) -> Result<Self, PersistenceError> {
         let value: serde_json::Value = serde_json::from_str(text)?;
-        let actual_schema = value
-            .get("schema")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+        let actual_schema = value.get("schema").and_then(serde_json::Value::as_str).unwrap_or_default();
         if actual_schema != P34_SAVE_FILE_SCHEMA {
-            return Err(PersistenceError::Schema {
-                expected: P34_SAVE_FILE_SCHEMA,
-                actual: actual_schema.to_string(),
-            });
+            return Err(PersistenceError::Schema { expected: P34_SAVE_FILE_SCHEMA, actual: actual_schema.to_string() });
         }
         let actual_version = value
             .get("schema_version")
@@ -1512,11 +1395,9 @@ impl PortableSaveFile {
         save.world.validate_organism_records()?;
         Ok(save)
     }
-
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         Self::from_json_str(&fs::read_to_string(path)?)
     }
-
     pub fn to_json_string_pretty(&self) -> Result<String, PersistenceError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
@@ -1527,23 +1408,15 @@ impl PortableSaveFile {
         atomic_save::write(path.as_ref(), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
-
     pub fn validate_with_asset_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
-        require_named_schema(
-            &self.schema,
-            P34_SAVE_FILE_SCHEMA,
-            self.schema_version,
-            P34_SAVE_FILE_SCHEMA_VERSION,
-        )?;
+        require_named_schema(&self.schema, P34_SAVE_FILE_SCHEMA, self.schema_version, P34_SAVE_FILE_SCHEMA_VERSION)?;
         if self.save_id.is_empty() || self.deterministic_seed == 0 {
             return Err(PersistenceError::InvalidConfig {
                 field: "save_id/deterministic_seed",
                 message: "save id and deterministic seed are required",
             });
         }
-        if self.deterministic_seed != self.world.seed
-            || self.deterministic_seed != self.config.deterministic_seed
-        {
+        if self.deterministic_seed != self.world.seed || self.deterministic_seed != self.config.deterministic_seed {
             return Err(PersistenceError::InvalidConfig {
                 field: "deterministic_seed",
                 message: "save, world, and config seeds must agree",
@@ -1565,11 +1438,7 @@ impl PortableSaveFile {
         self.world.validate()?;
         self.adapter_remap.validate()?;
         self.school.validate()?;
-        require_version(
-            SchemaKind::PackedLog,
-            PackedExperienceFrame::SCHEMA_VERSION,
-            self.packed_log_schema_version,
-        )?;
+        require_version(SchemaKind::PackedLog, PACKED_EXPERIENCE_SCHEMA_VERSION, self.packed_log_schema_version)?;
         for creature in &self.creatures {
             creature.validate(&self.assets, self.world.seed)?;
             if creature.composite_genetics.is_some() {
@@ -1580,28 +1449,18 @@ impl PortableSaveFile {
             }
         }
         self.validate_creature_summaries_against_organism_records()?;
-        self.world
-            .habitats
-            .validate_at_tick(&creature_ids(&self.creatures)?, self.world.tick)?;
-        for asset_id in self
-            .generated_weight_asset_refs
-            .iter()
-            .chain(self.etf_prototype_asset_refs.iter())
-        {
+        self.world.habitats.validate_at_tick(&creature_ids(&self.creatures)?, self.world.tick)?;
+        for asset_id in self.generated_weight_asset_refs.iter().chain(self.etf_prototype_asset_refs.iter()) {
             require_asset_reference(&self.assets, asset_id)?;
         }
         Ok(())
     }
-
     fn validate_creature_summaries_against_organism_records(&self) -> Result<(), PersistenceError> {
         let Some(records) = &self.world.organism_records else {
             return Ok(());
         };
-
         for creature in &self.creatures {
-            let mut matching = records
-                .iter()
-                .filter(|record| record.organism_id() == creature.organism_id);
+            let mut matching = records.iter().filter(|record| record.organism_id() == creature.organism_id);
             let Some(record) = matching.next() else {
                 return Err(PersistenceError::InvalidConfig {
                     field: "creature.organism_id",
@@ -1614,7 +1473,6 @@ impl PortableSaveFile {
                     message: "creature summary must match exactly one world organism record",
                 });
             }
-
             let biochemistry = record.biochemistry();
             if creature.genome_id != record.genome().id {
                 return Err(PersistenceError::InvalidConfig {
@@ -1622,8 +1480,7 @@ impl PortableSaveFile {
                     message: "creature summary disagrees with world organism record",
                 });
             }
-            if creature.brain_class.default_class_id() != record.genome().foundation.brain_class_id
-            {
+            if creature.brain_class.default_class_id() != record.genome().foundation.brain_class_id {
                 return Err(PersistenceError::InvalidConfig {
                     field: "creature.brain_class",
                     message: "creature summary disagrees with world organism record",
@@ -1650,45 +1507,35 @@ impl PortableSaveFile {
         }
         Ok(())
     }
-
     pub fn load_composite_genetic_birth(
         &self,
         organism_id: OrganismId,
         root: impl AsRef<Path>,
     ) -> Result<LoadedCompositeGeneticBirth, PersistenceError> {
         let creature = self.creature(organism_id)?;
-        let reference =
-            creature
-                .composite_genetics
-                .as_ref()
-                .ok_or(PersistenceError::InvalidConfig {
-                    field: "creature.composite_genetics",
-                    message: "creature has no composite genetic asset reference",
-                })?;
+        let reference = creature.composite_genetics.as_ref().ok_or(PersistenceError::InvalidConfig {
+            field: "creature.composite_genetics",
+            message: "creature has no composite genetic asset reference",
+        })?;
         reference.validate(&self.assets)?;
         let genome_entry = self.assets.entry(&reference.creature_genome_asset_id)?;
         let foundation_entry = self.assets.entry(&reference.foundation_asset_id)?;
-        if genome_entry.kind != AssetKind::CompositeGenome
-            || foundation_entry.kind != AssetKind::FoundationWeights
-        {
+        if genome_entry.kind != AssetKind::CompositeGenome || foundation_entry.kind != AssetKind::FoundationWeights {
             return Err(PersistenceError::InvalidConfig {
                 field: "creature.composite_genetics",
                 message: "composite genome and foundation asset kinds must match",
             });
         }
-        let creature_genome = serde_json::from_slice::<CreatureGenome>(&fs::read(
-            root.as_ref().join(&genome_entry.relative_path),
-        )?)?;
+        let creature_genome =
+            serde_json::from_slice::<CreatureGenome>(&fs::read(root.as_ref().join(&genome_entry.relative_path))?)?;
         creature_genome.validate_contract()?;
-        let foundation = FoundationWeightAsset::decode_canonical(&fs::read(
-            root.as_ref().join(&foundation_entry.relative_path),
-        )?)?;
+        let foundation =
+            FoundationWeightAsset::decode_canonical(&fs::read(root.as_ref().join(&foundation_entry.relative_path))?)?;
         let manifest = foundation.manifest();
         if creature_genome.id != creature.genome_id
             || creature_genome.foundation.foundation_id != manifest.foundation_id().raw()
             || u32::from(creature_genome.foundation.version) != manifest.foundation_version().raw()
-            || creature_genome.foundation.compatibility_family_id
-                != manifest.compatibility_family_id().raw()
+            || creature_genome.foundation.compatibility_family_id != manifest.compatibility_family_id().raw()
         {
             return Err(PersistenceError::InvalidConfig {
                 field: "creature.composite_genetics",
@@ -1696,11 +1543,9 @@ impl PortableSaveFile {
             });
         }
         let expressed = creature_genome.express()?;
-        let development = expressed.development_state_at(Tick::new(u64::from(
-            expressed.development.maturation_duration_ticks,
-        )))?;
-        let capacity =
-            BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?;
+        let development =
+            expressed.development_state_at(Tick::new(u64::from(expressed.development.maturation_duration_ticks)))?;
+        let capacity = BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?;
         let phenotype = if foundation.is_n2048_experimental_graph() {
             if capacity.id() != BrainCapacityClass::N2048_ID
                 || foundation.manifest().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
@@ -1728,27 +1573,18 @@ impl PortableSaveFile {
                 message: "restored composite genome phenotype hash does not match save",
             });
         }
-        Ok(LoadedCompositeGeneticBirth {
-            creature_genome,
-            foundation,
-            phenotype_hash: phenotype.phenotype_hash(),
-        })
+        Ok(LoadedCompositeGeneticBirth { creature_genome, foundation, phenotype_hash: phenotype.phenotype_hash() })
     }
-
     pub fn load_creature_lifetime_state(
         &self,
         organism_id: OrganismId,
         root: impl AsRef<Path>,
     ) -> Result<CreatureLifetimeStateAsset, PersistenceError> {
         let creature = self.creature(organism_id)?;
-        let reference =
-            creature
-                .lifetime_state_asset
-                .as_ref()
-                .ok_or(PersistenceError::InvalidConfig {
-                    field: "creature.lifetime_state_asset",
-                    message: "creature has no lifetime-state asset reference",
-                })?;
+        let reference = creature.lifetime_state_asset.as_ref().ok_or(PersistenceError::InvalidConfig {
+            field: "creature.lifetime_state_asset",
+            message: "creature has no lifetime-state asset reference",
+        })?;
         reference.validate(&self.assets)?;
         let entry = self.assets.entry(&reference.asset_id)?;
         if entry.kind != AssetKind::LifetimeState {
@@ -1757,18 +1593,12 @@ impl PortableSaveFile {
                 message: "lifetime-state reference has the wrong asset kind",
             });
         }
-        let state = serde_json::from_slice::<CreatureLifetimeStateAsset>(&fs::read(
-            root.as_ref().join(&entry.relative_path),
-        )?)?;
+        let state =
+            serde_json::from_slice::<CreatureLifetimeStateAsset>(&fs::read(root.as_ref().join(&entry.relative_path))?)?;
         state.validate()?;
-        let memory_ids = state
-            .memory_records
-            .iter()
-            .map(|record| record.memory_id)
-            .collect::<Vec<_>>();
+        let memory_ids = state.memory_records.iter().map(|record| record.memory_id).collect::<Vec<_>>();
         if state.organism_id != organism_id
-            || usize::try_from(creature.mind.memory_record_count).ok()
-                != Some(state.memory_records.len())
+            || usize::try_from(creature.mind.memory_record_count).ok() != Some(state.memory_records.len())
             || creature.mind.memory_source_ids != memory_ids
             || usize::try_from(creature.weights.lifetime_consolidated_entries).ok()
                 != Some(state.lifetime_weight_values.len())
@@ -1780,22 +1610,17 @@ impl PortableSaveFile {
         }
         Ok(state)
     }
-
     fn creature(&self, organism_id: OrganismId) -> Result<&CreatureSaveState, PersistenceError> {
-        self.creatures
-            .iter()
-            .find(|creature| creature.organism_id == organism_id)
-            .ok_or(PersistenceError::InvalidConfig {
+        self.creatures.iter().find(|creature| creature.organism_id == organism_id).ok_or(
+            PersistenceError::InvalidConfig {
                 field: "creature.organism_id",
                 message: "save has no creature with the requested organism id",
-            })
+            },
+        )
     }
-
     pub fn restore_headless_world(&self) -> Result<HeadlessWorld, PersistenceError> {
         self.validate_creature_summaries_against_organism_records()?;
-        self.world
-            .habitats
-            .validate_at_tick(&creature_ids(&self.creatures)?, self.world.tick)?;
+        self.world.habitats.validate_at_tick(&creature_ids(&self.creatures)?, self.world.tick)?;
         self.world.restore()
     }
 
@@ -1804,12 +1629,8 @@ impl PortableSaveFile {
     /// and renderer-owned voxel snapshot. GPU checkpoint publication uses this
     /// at an explicit sealed boundary so the world tick and every brain
     /// checkpoint remain one atomic portable-save generation.
-    pub fn replace_headless_world_snapshot(
-        &mut self,
-        world: &HeadlessWorld,
-    ) -> Result<(), PersistenceError> {
-        if world.seed() != self.deterministic_seed || world.seed() != self.config.deterministic_seed
-        {
+    pub fn replace_headless_world_snapshot(&mut self, world: &HeadlessWorld) -> Result<(), PersistenceError> {
+        if world.seed() != self.deterministic_seed || world.seed() != self.config.deterministic_seed {
             return Err(PersistenceError::InvalidConfig {
                 field: "deterministic_seed",
                 message: "replacement world must preserve the save seed",
@@ -1826,15 +1647,10 @@ impl PortableSaveFile {
         }
         Ok(())
     }
-
-    pub fn require_voxel_backend(
-        &self,
-    ) -> Result<&PersistentVoxelWorldSaveState, PersistenceError> {
+    pub fn require_voxel_backend(&self) -> Result<&PersistentVoxelWorldSaveState, PersistenceError> {
         match &self.world.voxel_backend {
             Some(voxel_backend) => {
-                voxel_backend
-                    .validate()
-                    .map_err(PersistenceError::Contract)?;
+                voxel_backend.validate().map_err(PersistenceError::Contract)?;
                 Ok(voxel_backend)
             }
             None => Err(PersistenceError::MigrationUnsupported {
@@ -1843,30 +1659,17 @@ impl PortableSaveFile {
             }),
         }
     }
-
-    pub fn with_migrated_voxel_backend(
-        &self,
-        profile_id: PersistentVoxelProfileId,
-    ) -> Result<Self, PersistenceError> {
+    pub fn with_migrated_voxel_backend(&self, profile_id: PersistentVoxelProfileId) -> Result<Self, PersistenceError> {
         let mut migrated = self.clone();
-        let regenerate = migrated
-            .world
-            .voxel_backend
-            .as_ref()
-            .is_none_or(|backend| backend.profile_id != profile_id);
+        let regenerate = migrated.world.voxel_backend.as_ref().is_none_or(|backend| backend.profile_id != profile_id);
         if regenerate {
             migrated.world.voxel_backend = Some(
-                migrated_voxel_backend_for_world(&migrated.world, profile_id)
-                    .map_err(PersistenceError::Contract)?,
+                migrated_voxel_backend_for_world(&migrated.world, profile_id).map_err(PersistenceError::Contract)?,
             );
         }
         Ok(migrated)
     }
-
-    pub fn with_gpu_runtime_state(
-        &self,
-        gpu_runtime: GpuRuntimeSaveState,
-    ) -> Result<Self, PersistenceError> {
+    pub fn with_gpu_runtime_state(&self, gpu_runtime: GpuRuntimeSaveState) -> Result<Self, PersistenceError> {
         gpu_runtime.validate()?;
         if gpu_runtime.last_safe_checkpoint.save_id != self.save_id
             || gpu_runtime.last_safe_checkpoint.world_tick != self.world.tick
@@ -1990,10 +1793,7 @@ impl CreatureLifetimeStateAsset {
         }
         let mut synapse_indices = BTreeSet::new();
         for weight in &self.lifetime_weight_values {
-            if !weight.value.is_finite()
-                || weight.value == 0.0
-                || !synapse_indices.insert(weight.synapse_index)
-            {
+            if !weight.value.is_finite() || weight.value == 0.0 || !synapse_indices.insert(weight.synapse_index) {
                 return Err(PersistenceError::InvalidConfig {
                     field: "creature.lifetime_state.lifetime_weight_values",
                     message: "lifetime weight identity or value is invalid",
@@ -2041,11 +1841,7 @@ impl WeightLayerSaveSummary {
 
 impl SchoolSaveState {
     fn validate(&self) -> Result<(), PersistenceError> {
-        require_version(
-            SchemaKind::TeacherSchool,
-            SchemaVersions::CURRENT.teacher_school.raw(),
-            self.schema_version,
-        )?;
+        require_version(SchemaKind::TeacherSchool, SchemaVersions::CURRENT.teacher_school.raw(), self.schema_version)?;
         if self.teacher_private_state_saved {
             return Err(PersistenceError::InvalidConfig {
                 field: "school.teacher_private_state_saved",
@@ -2083,9 +1879,7 @@ fn creature_ids(creatures: &[CreatureSaveState]) -> Result<Vec<OrganismId>, Pers
     let mut ids = Vec::with_capacity(creatures.len());
     for creature in creatures {
         if !creature.organism_id.is_valid() {
-            return Err(PersistenceError::Habitat(
-                HabitatAuthorityError::UnknownCreature(creature.organism_id),
-            ));
+            return Err(PersistenceError::Habitat(HabitatAuthorityError::UnknownCreature(creature.organism_id)));
         }
         if !seen.insert(creature.organism_id.raw()) {
             return Err(PersistenceError::InvalidConfig {
@@ -2113,21 +1907,13 @@ impl WorldSaveState {
         let ids = creature_ids(creatures)?;
         if self.habitats.is_unassigned_default() {
             for organism_id in &ids {
-                self.habitats.register_creature(
-                    *organism_id,
-                    HabitatId::DEFAULT_WILD,
-                    Tick::ZERO,
-                )?;
+                self.habitats.register_creature(*organism_id, HabitatId::DEFAULT_WILD, Tick::ZERO)?;
             }
         }
         self.habitats.validate_at_tick(&ids, self.tick)?;
         Ok(())
     }
-
-    fn migrate_legacy_habitats(
-        &mut self,
-        creatures: &[CreatureSaveState],
-    ) -> Result<(), PersistenceError> {
+    fn migrate_legacy_habitats(&mut self, creatures: &[CreatureSaveState]) -> Result<(), PersistenceError> {
         if self.habitat_authority_was_missing {
             self.habitats = HabitatAuthority::default();
             self.populate_default_habitat_memberships_if_unassigned(creatures)?;
@@ -2135,7 +1921,6 @@ impl WorldSaveState {
         }
         Ok(())
     }
-
     fn validate_organism_records(&self) -> Result<(), PersistenceError> {
         let max_present_organism_id = self
             .objects
@@ -2163,8 +1948,8 @@ impl WorldSaveState {
             }
             return Ok(());
         };
-        let registry = WorldOrganismRegistry::from_exact_records(records.clone())
-            .map_err(map_organism_registry_error)?;
+        let registry =
+            WorldOrganismRegistry::from_exact_records(records.clone()).map_err(map_organism_registry_error)?;
         let mut objects_by_entity = BTreeMap::new();
         let mut agent_bindings = BTreeMap::new();
         for object in &self.objects {
@@ -2174,21 +1959,13 @@ impl WorldSaveState {
             if object.kind != WorldObjectKind::Agent {
                 continue;
             }
-            let organism_id = object
-                .organism_id
-                .ok_or(PersistenceError::Contract(ScaffoldContractError::InvalidId))?;
+            let organism_id = object.organism_id.ok_or(PersistenceError::Contract(ScaffoldContractError::InvalidId))?;
             organism_id.validate()?;
-            if agent_bindings
-                .insert(organism_id.raw(), object.id)
-                .is_some()
-            {
+            if agent_bindings.insert(organism_id.raw(), object.id).is_some() {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
-        let registered_ids = registry
-            .iter()
-            .map(|record| record.organism_id().raw())
-            .collect::<BTreeSet<_>>();
+        let registered_ids = registry.iter().map(|record| record.organism_id().raw()).collect::<BTreeSet<_>>();
         let agent_ids = agent_bindings.keys().copied().collect::<BTreeSet<_>>();
         // An omitted biological record must never turn its Agent into a
         // teacher. Old saves without this seal are valid only if their registry
@@ -2200,20 +1977,13 @@ impl WorldSaveState {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
-        let sealed_ids = registered_ids
-            .union(&external_ids)
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let sealed_ids = registered_ids.union(&external_ids).copied().collect::<BTreeSet<_>>();
         if sealed_ids != agent_ids {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
         // Habitat membership declares biological creatures, unlike external
         // teacher objects. A present registry cannot silently lose their state.
-        if self
-            .habitats
-            .memberships()
-            .iter()
-            .any(|membership| !registered_ids.contains(&membership.organism_id.raw()))
+        if self.habitats.memberships().iter().any(|membership| !registered_ids.contains(&membership.organism_id.raw()))
         {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2221,21 +1991,15 @@ impl WorldSaveState {
             let Some(object) = objects_by_entity.get(&record.world_entity_id().raw()) else {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             };
-            if object.kind != WorldObjectKind::Agent
-                || object.organism_id != Some(record.organism_id())
-            {
+            if object.kind != WorldObjectKind::Agent || object.organism_id != Some(record.organism_id()) {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
         Ok(())
     }
-
     fn validate(&self) -> Result<(), PersistenceError> {
         if self.seed == 0 {
-            return Err(PersistenceError::InvalidConfig {
-                field: "world.seed",
-                message: "world seed must be nonzero",
-            });
+            return Err(PersistenceError::InvalidConfig { field: "world.seed", message: "world seed must be nonzero" });
         }
         let terrain = crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
         self.validate_toy_rolls()?;
@@ -2264,12 +2028,8 @@ impl WorldSaveState {
         if self.next_spawn_sequence == 0 || self.next_spawn_sequence <= max_spawn_sequence {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
-        let max_utterance_id = self
-            .audible_utterances
-            .iter()
-            .map(|utterance| utterance.utterance_id.raw())
-            .max()
-            .unwrap_or(0);
+        let max_utterance_id =
+            self.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
         if self.next_utterance_id == 0 || self.next_utterance_id <= max_utterance_id {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2288,22 +2048,17 @@ impl WorldSaveState {
         }
         for utterance in &self.audible_utterances {
             utterance.validate_contract()?;
-            if utterance.emitted_tick.raw() > self.tick.raw()
-                || utterance.expires_after_tick.raw() < self.tick.raw()
-            {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::InvalidPerceptionFrame,
-                ));
+            if utterance.emitted_tick.raw() > self.tick.raw() || utterance.expires_after_tick.raw() < self.tick.raw() {
+                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidPerceptionFrame));
             }
         }
         self.ecology.validate()?;
         for c in &self.ecology.autonomous_critters {
             if c.last_tick.raw() > self.tick.raw()
-                || !self.objects.iter().any(|o| {
-                    o.id == c.object_id
-                        && o.kind == WorldObjectKind::Food
-                        && o.organism_id.is_none()
-                })
+                || !self
+                    .objects
+                    .iter()
+                    .any(|o| o.id == c.object_id && o.kind == WorldObjectKind::Food && o.organism_id.is_none())
             {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
@@ -2315,9 +2070,7 @@ impl WorldSaveState {
                     message: "voxel backend seed must match world seed",
                 });
             }
-            voxel_backend
-                .validate()
-                .map_err(PersistenceError::Contract)?;
+            voxel_backend.validate().map_err(PersistenceError::Contract)?;
         }
         for resource in &self.ecology.resources {
             if !ids.contains(&resource.object_id.raw()) {
@@ -2327,13 +2080,16 @@ impl WorldSaveState {
         self.validate_organism_records()?;
         for (id, observation) in &self.ingestion_observations {
             observation.validate_at(self.tick)?;
-            if !self.objects.iter().any(|object| {
-                object.kind == WorldObjectKind::Agent && object.organism_id == Some(OrganismId(*id))
-            }) || self.organism_records.as_ref().is_some_and(|records| {
-                records.iter().any(|record| {
-                    record.organism_id() == OrganismId(*id) && !record.lifecycle().is_alive()
+            if !self
+                .objects
+                .iter()
+                .any(|object| object.kind == WorldObjectKind::Agent && object.organism_id == Some(OrganismId(*id)))
+                || self.organism_records.as_ref().is_some_and(|records| {
+                    records
+                        .iter()
+                        .any(|record| record.organism_id() == OrganismId(*id) && !record.lifecycle().is_alive())
                 })
-            }) {
+            {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
@@ -2343,9 +2099,7 @@ impl WorldSaveState {
         for (id, event) in &self.pending_player_care {
             event.validate_contract()?;
             if !self.organism_records.as_ref().is_some_and(|records| {
-                records.iter().any(|record| {
-                    record.organism_id().raw() == *id && record.lifecycle().is_alive()
-                })
+                records.iter().any(|record| record.organism_id().raw() == *id && record.lifecycle().is_alive())
             }) || event.energy != 0.0
                 || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
@@ -2361,17 +2115,11 @@ impl WorldSaveState {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
-        let habitat_creatures = self
-            .habitats
-            .memberships()
-            .iter()
-            .map(|membership| membership.organism_id)
-            .collect::<Vec<_>>();
-        self.habitats
-            .validate_at_tick(&habitat_creatures, self.tick)?;
+        let habitat_creatures =
+            self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
+        self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;
         Ok(())
     }
-
     fn restore(&self) -> Result<HeadlessWorld, PersistenceError> {
         self.validate()?;
         Ok(HeadlessWorld::from_save_state(self)?)
@@ -2388,10 +2136,7 @@ impl WorldObjectSaveState {
             });
         }
         self.id.validate()?;
-        crate::headless::food_consequences::validate_food_repair(
-            self.kind,
-            self.ingested_repair_v1,
-        )?;
+        crate::headless::food_consequences::validate_food_repair(self.kind, self.ingested_repair_v1)?;
         if self.label.is_empty() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2417,9 +2162,7 @@ impl WorldObjectSaveState {
             || !self.optical_opacity.is_finite()
             || !(0.0..=1.0).contains(&self.optical_opacity)
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::ScalarOutOfRange,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::ScalarOutOfRange));
         }
         self.grounded_physical.validate_contract()?;
         if let Some(panel) = self.inspection_panel {
@@ -2429,16 +2172,9 @@ impl WorldObjectSaveState {
         if self.tracking_key != self.tracking_provenance.canonical_key() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
-        for value in [
-            self.radius,
-            self.nutrition,
-            self.hazard_pain,
-            self.social_affinity,
-        ] {
+        for value in [self.radius, self.nutrition, self.hazard_pain, self.social_affinity] {
             if !value.is_finite() {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::NonFiniteFloat,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::NonFiniteFloat));
             }
         }
         if self.radius <= 0.0
@@ -2446,9 +2182,7 @@ impl WorldObjectSaveState {
             || !(0.0..=1.0).contains(&self.hazard_pain)
             || !(-1.0..=1.0).contains(&self.social_affinity)
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::ScalarOutOfRange,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::ScalarOutOfRange));
         }
         Ok(())
     }
@@ -2523,9 +2257,7 @@ fn require_asset_reference(assets: &AssetManifest, asset_id: &str) -> Result<(),
     if assets.contains_asset(asset_id) {
         Ok(())
     } else {
-        Err(PersistenceError::MissingAssetReference {
-            asset_id: asset_id.to_string(),
-        })
+        Err(PersistenceError::MissingAssetReference { asset_id: asset_id.to_string() })
     }
 }
 
@@ -2536,10 +2268,7 @@ fn require_named_schema(
     expected_version: u16,
 ) -> Result<(), PersistenceError> {
     if actual_schema != expected_schema {
-        return Err(PersistenceError::Schema {
-            expected: expected_schema,
-            actual: actual_schema.to_string(),
-        });
+        return Err(PersistenceError::Schema { expected: expected_schema, actual: actual_schema.to_string() });
     }
     if actual_version != expected_version {
         return Err(PersistenceError::SchemaVersion {
@@ -2551,45 +2280,26 @@ fn require_named_schema(
     Ok(())
 }
 
-fn peek_schema(
-    text: &str,
-    expected_schema: &'static str,
-    expected_version: u16,
-) -> Result<(), PersistenceError> {
+fn peek_schema(text: &str, expected_schema: &'static str, expected_version: u16) -> Result<(), PersistenceError> {
     let value: serde_json::Value = serde_json::from_str(text)?;
-    let actual_schema = value
-        .get("schema")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let actual_schema = value.get("schema").and_then(serde_json::Value::as_str).unwrap_or_default();
     let actual_version = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())
         .unwrap_or_default();
-    require_named_schema(
-        actual_schema,
-        expected_schema,
-        actual_version,
-        expected_version,
-    )
+    require_named_schema(actual_schema, expected_schema, actual_version, expected_version)
 }
 
-fn migrate_portable_save_v1_to_v2(
-    mut value: serde_json::Value,
-) -> Result<serde_json::Value, PersistenceError> {
+fn migrate_portable_save_v1_to_v2(mut value: serde_json::Value) -> Result<serde_json::Value, PersistenceError> {
     value
         .as_object_mut()
-        .ok_or(PersistenceError::InvalidConfig {
-            field: "save",
-            message: "portable save root must be an object",
-        })?
+        .ok_or(PersistenceError::InvalidConfig { field: "save", message: "portable save root must be an object" })?
         .insert("schema_version".to_string(), serde_json::Value::from(2));
     Ok(value)
 }
 
-fn migrate_portable_save_v2_to_v3(
-    mut value: serde_json::Value,
-) -> Result<serde_json::Value, PersistenceError> {
+fn migrate_portable_save_v2_to_v3(mut value: serde_json::Value) -> Result<serde_json::Value, PersistenceError> {
     fn contains_legacy_lobe_name(value: &serde_json::Value) -> bool {
         const LEGACY_NAMES: [&str; 17] = [
             "SensoryGrounding",
@@ -2617,17 +2327,11 @@ fn migrate_portable_save_v2_to_v3(
             _ => false,
         }
     }
-
     if contains_legacy_lobe_name(&value) {
         return Err(ArchitectureMigrationError::LearnedTopologyRemapRequired.into());
     }
-    let creature_count = value
-        .get("creatures")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    let records = value
-        .pointer("/world/organism_records")
-        .and_then(serde_json::Value::as_array);
+    let creature_count = value.get("creatures").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+    let records = value.pointer("/world/organism_records").and_then(serde_json::Value::as_array);
     if creature_count != 0 && records.is_none_or(Vec::is_empty) {
         require_complete_v3_organism_state(2, 3, false, false, false)?;
     }
@@ -2642,14 +2346,8 @@ fn migrate_portable_save_v2_to_v3(
     }
     value
         .as_object_mut()
-        .ok_or(PersistenceError::InvalidConfig {
-            field: "save",
-            message: "portable save root must be an object",
-        })?
-        .insert(
-            "schema_version".to_string(),
-            serde_json::Value::from(P34_SAVE_FILE_SCHEMA_VERSION),
-        );
+        .ok_or(PersistenceError::InvalidConfig { field: "save", message: "portable save root must be an object" })?
+        .insert("schema_version".to_string(), serde_json::Value::from(P34_SAVE_FILE_SCHEMA_VERSION));
     Ok(value)
 }
 
@@ -2689,14 +2387,9 @@ mod terrain_persistence_tests {
             obstacles: vec![[1005.0, 2000.0, 1005.1, 2010.0, 7.0, 10.0]],
             water_level: Some(3.0),
         };
-        let limits = crate::LocomotionLimits {
-            body_radius: 0.4,
-            ..Default::default()
-        };
-        let mut world = crate::HeadlessScenarioBuilder::new(71)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let limits = crate::LocomotionLimits { body_radius: 0.4, ..Default::default() };
+        let mut world =
+            crate::HeadlessScenarioBuilder::new(71).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
         world
             .enable_terrain_for_new_game(
                 crate::WorldTerrain::new(data.clone(), limits).unwrap(),
@@ -2707,16 +2400,12 @@ mod terrain_persistence_tests {
         // organism allocator during save. Start from that canonical baseline.
         world = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
         let saved = world.save_state();
-        let mut decoded: WorldSaveState =
-            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut decoded: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         let mut restored = decoded.restore().unwrap();
         assert_eq!(restored.terrain_binding(), world.terrain_binding());
         assert_eq!(restored.terrain().unwrap().surface().data(), data);
         assert_eq!(restored.terrain().unwrap().limits(), limits);
-        assert_eq!(
-            restored.canonical_signature_digest().unwrap(),
-            world.canonical_signature_digest().unwrap()
-        );
+        assert_eq!(restored.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
         let command = alife_core::ActionCommand::structured(
             OrganismId(1),
             alife_core::ActionKind::Move.canonical_id(),
@@ -2731,26 +2420,13 @@ mod terrain_persistence_tests {
             None,
         )
         .unwrap();
+        assert_eq!(world.apply_command(&command).unwrap(), restored.apply_command(&command).unwrap());
         assert_eq!(
-            world.apply_command(&command).unwrap(),
-            restored.apply_command(&command).unwrap()
-        );
-        assert_eq!(
-            world
-                .entity(world.entity_id("walker").unwrap())
-                .unwrap()
-                .position,
-            restored
-                .entity(restored.entity_id("walker").unwrap())
-                .unwrap()
-                .position
+            world.entity(world.entity_id("walker").unwrap()).unwrap().position,
+            restored.entity(restored.entity_id("walker").unwrap()).unwrap().position
         );
         let start = Vec3f::new(1004.0, 7.4, 2001.0);
-        assert!(restored
-            .terrain()
-            .unwrap()
-            .resolve_move(start, Vec3f::new(1006.0, 0.0, 2001.0))
-            .is_none());
+        assert!(restored.terrain().unwrap().resolve_move(start, Vec3f::new(1006.0, 0.0, 2001.0)).is_none());
         decoded.terrain_state.as_mut().unwrap().data.heights[0] += 1.0;
         assert!(decoded.restore().is_err());
         decoded.terrain = None;
@@ -2761,12 +2437,8 @@ mod terrain_persistence_tests {
         let mut world = crate::HeadlessScenarioBuilder::new(71).build().unwrap();
         world.enable_island_for_new_game().unwrap();
         let saved = world.save_state();
-        let mut restored: WorldSaveState =
-            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert_eq!(
-            restored.restore().unwrap().terrain_binding(),
-            world.terrain_binding()
-        );
+        let mut restored: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(restored.restore().unwrap().terrain_binding(), world.terrain_binding());
         let mut missing_state = restored.clone();
         missing_state.terrain_state = None;
         assert!(missing_state.restore().is_err());
@@ -2781,24 +2453,16 @@ mod terrain_persistence_tests {
     }
     #[test]
     fn player_carry_save_roundtrip_validates_the_release_surface() {
-        let mut world = crate::HeadlessScenarioBuilder::new(93026)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
-        world
-            .enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
-            .unwrap();
+        let mut world =
+            crate::HeadlessScenarioBuilder::new(93026).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
+        world.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0)).unwrap();
         let id = world.entity_id("walker").unwrap();
         let original = world.entity(id).unwrap().position;
         world.begin_player_hold(id).unwrap();
         let saved = world.save_state();
-        let mut decoded: WorldSaveState =
-            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut decoded: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         let mut restored = decoded.restore().unwrap();
-        assert_eq!(
-            restored.canonical_signature_digest().unwrap(),
-            world.canonical_signature_digest().unwrap()
-        );
+        assert_eq!(restored.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
         restored.release_player_hold().unwrap();
         assert_eq!(restored.entity(id).unwrap().position, original);
         decoded.player_hold.as_mut().unwrap().last_ground.y += 1.0;

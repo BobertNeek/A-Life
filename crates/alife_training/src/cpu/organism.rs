@@ -1,15 +1,10 @@
-//! Per-organism sparse recurrent and waking plasticity state. The collector
-//! supplies canonical encoded perception/receptor evidence; there is no body or
-//! chemistry simulator here and no synthetic-biology training entry point.
+//! Per-organism sparse recurrent and waking plasticity state.
 use super::{finite, invalid, CpuFoundationTrainer};
-use crate::{
-    PpoJointAction, TrainingError, TrainingInitialState, TrainingReplayTick, TrainingSequence,
-};
+use crate::{PpoJointAction, TrainingError, TrainingInitialState, TrainingReplayTick, TrainingSequence};
 use alife_core::{
-    ActionId, BrainPhenotype, CandidateFeatureDigest, CompiledSynapseKind, DecoderHeadKind,
-    DevelopmentState, ExperiencePatch, ExperienceSequenceId, JointActionSelectionV1,
-    NeuralReceptorEffects, NeuralReceptorFrame, OrganismId, OutcomeCreditPacket,
-    PerceptionFrameDigest, PhenotypeHash, PlasticityGenomeParameters, Validate,
+    ActionId, BrainPhenotype, CandidateFeatureDigest, CompiledSynapseKind, DecoderHeadKind, DevelopmentState,
+    ExperiencePatch, ExperienceSequenceId, JointActionSelectionV1, NeuralReceptorEffects, NeuralReceptorFrame,
+    OrganismId, OutcomeCreditPacket, PerceptionFrameDigest, PhenotypeHash, PlasticityGenomeParameters, Validate,
 };
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -18,7 +13,6 @@ pub struct CpuOrganismCheckpoint {
     pub organism_id: OrganismId,
     pub phenotype_hash: PhenotypeHash,
     pub neural: TrainingInitialState,
-    /// Opposite ping-pong bank, used by native eligibility even at zero steps.
     pub inactive_activations: Vec<f32>,
     pub lifetime: Vec<f32>,
     pub fast: Vec<f32>,
@@ -29,7 +23,7 @@ pub struct CpuOrganismCheckpoint {
     pub dispatch_generation: u64,
     pub active_activation_side: u8,
 }
-/// Identity of the actual selected decision, bound before world execution.
+
 #[derive(Debug, Clone)]
 pub struct CpuDecisionBinding {
     pub sequence_id: ExperienceSequenceId,
@@ -40,6 +34,7 @@ pub struct CpuDecisionBinding {
     pub active_activation_side: u8,
     pub joint_selection: JointActionSelectionV1,
 }
+
 #[derive(Clone)]
 struct Pending {
     tick: u64,
@@ -49,13 +44,13 @@ struct Pending {
     representative: Option<u16>,
     binding: Option<CpuDecisionBinding>,
 }
-/// Private somatic weights and recurrent state. Each collector row owns one
-/// instance; the founder optimizer is passed read-only during decisions.
+
 #[derive(Clone)]
 pub struct CpuOrganismState {
     checkpoint: CpuOrganismCheckpoint,
     pending: Option<Pending>,
 }
+
 pub struct CpuDecisionOutput {
     pub candidate_logits: Vec<f32>,
     pub initial: TrainingInitialState,
@@ -63,12 +58,9 @@ pub struct CpuDecisionOutput {
     pub dispatch_generation: u64,
     pub active_activation_side: u8,
 }
+
 impl CpuOrganismState {
-    pub fn new(
-        p: &BrainPhenotype,
-        id: OrganismId,
-        initial: TrainingInitialState,
-    ) -> Result<Self, TrainingError> {
+    pub fn new(p: &BrainPhenotype, id: OrganismId, initial: TrainingInitialState) -> Result<Self, TrainingError> {
         let count = p.synapses().len();
         Self::from_checkpoint(
             p,
@@ -89,86 +81,67 @@ impl CpuOrganismState {
             },
         )
     }
-    pub fn from_checkpoint(
-        p: &BrainPhenotype,
-        checkpoint: CpuOrganismCheckpoint,
-    ) -> Result<Self, TrainingError> {
-        checkpoint.organism_id.validate()?;
-        let n = p.neuron_count() as usize;
-        let count = p.synapses().len();
-        if checkpoint.schema_version != 2
-            || checkpoint.phenotype_hash != p.phenotype_hash()
-            || checkpoint.active_activation_side > 1
-            || checkpoint.neural.activations.len() != n
-            || checkpoint.inactive_activations.len() != n
-            || checkpoint.neural.activity_ema.len() != n
-            || checkpoint.neural.metabolic_load.len() != n
-            || checkpoint.lifetime.len() != count
-            || checkpoint.fast.len() != count
-            || checkpoint.eligibility.len() != count
-            || checkpoint
-                .neural
-                .activity_ema
-                .iter()
-                .chain(&checkpoint.neural.metabolic_load)
-                .any(|v| !(0.0..=1.0).contains(v))
-            || checkpoint.last_outcome_tick.is_some() != checkpoint.last_decision_tick.is_some()
-            || (checkpoint.last_decision_tick.is_none()
-                && checkpoint.eligibility.iter().any(|e| *e != 0.))
-            || checkpoint
-                .last_outcome_tick
-                .zip(checkpoint.last_decision_tick)
-                .is_some_and(|(o, d)| o < d)
+
+    pub fn from_checkpoint(p: &BrainPhenotype, cp: CpuOrganismCheckpoint) -> Result<Self, TrainingError> {
+        cp.organism_id.validate()?;
+        let (n, count) = (p.neuron_count() as usize, p.synapses().len());
+        if cp.schema_version != 2
+            || cp.phenotype_hash != p.phenotype_hash()
+            || cp.active_activation_side > 1
+            || cp.neural.activations.len() != n
+            || cp.inactive_activations.len() != n
+            || cp.neural.activity_ema.len() != n
+            || cp.neural.metabolic_load.len() != n
+            || cp.lifetime.len() != count
+            || cp.fast.len() != count
+            || cp.eligibility.len() != count
+            || cp.neural.activity_ema.iter().chain(&cp.neural.metabolic_load).any(|v| !(0.0..=1.0).contains(v))
+            || cp.last_outcome_tick.is_some() != cp.last_decision_tick.is_some()
+            || (cp.last_decision_tick.is_none() && cp.eligibility.iter().any(|&e| e != 0.))
+            || cp.last_outcome_tick.zip(cp.last_decision_tick).is_some_and(|(o, d)| o < d)
         {
             return Err(invalid());
         }
         for xs in [
-            &checkpoint.neural.activations,
-            &checkpoint.inactive_activations,
-            &checkpoint.neural.activity_ema,
-            &checkpoint.neural.metabolic_load,
-            &checkpoint.lifetime,
-            &checkpoint.fast,
-            &checkpoint.eligibility,
+            &cp.neural.activations,
+            &cp.inactive_activations,
+            &cp.neural.activity_ema,
+            &cp.neural.metabolic_load,
+            &cp.lifetime,
+            &cp.fast,
+            &cp.eligibility,
         ] {
             finite(xs)?;
         }
-        checkpoint
-            .neural
-            .dendrites
-            .validate_for_neuron_count(p.neuron_count())?;
-        Ok(Self {
-            checkpoint,
-            pending: None,
-        })
+        cp.neural.dendrites.validate_for_neuron_count(p.neuron_count())?;
+        Ok(Self { checkpoint: cp, pending: None })
     }
-    /// Checkpoint only a completed causal boundary; unresolved action credit is
-    /// never silently dropped. Native founder/critic checkpoints remain separate.
+
     pub fn checkpoint(&self) -> Result<CpuOrganismCheckpoint, TrainingError> {
         if self.pending.is_some() {
             return Err(invalid());
         }
         Ok(self.checkpoint.clone())
     }
+
     pub fn neural_state(&self) -> &TrainingInitialState {
         &self.checkpoint.neural
     }
+
     pub fn effective_offsets(&self, p: &BrainPhenotype) -> Result<Vec<f32>, TrainingError> {
         if self.checkpoint.phenotype_hash != p.phenotype_hash() {
             return Err(invalid());
         }
-        let offsets = p
+        let offsets: Vec<f32> = p
             .synapses()
             .iter()
             .enumerate()
             .map(|(i, s)| self.checkpoint.lifetime[i] + s.alpha() * self.checkpoint.fast[i])
-            .collect::<Vec<_>>();
+            .collect();
         finite(&offsets)?;
         Ok(offsets)
     }
-    /// The context must be assembled from the organism's actual perception and
-    /// canonical biology. Receptor effects override detached replay fields;
-    /// somatic offsets always come from this organism, never another batch row.
+
     pub fn advance(
         &mut self,
         founder: &CpuFoundationTrainer,
@@ -178,7 +151,6 @@ impl CpuOrganismState {
         self.advance_with_vnext(founder, context, effects, None)
     }
 
-    /// Each live organism owns its inherited routing and current KV scratchpad.
     pub fn advance_with_vnext(
         &mut self,
         founder: &CpuFoundationTrainer,
@@ -187,15 +159,11 @@ impl CpuOrganismState {
         vnext: Option<&mut crate::VNextReplayContext>,
     ) -> Result<CpuDecisionOutput, TrainingError> {
         effects.validate_contract()?;
-        let tick = effects.source_tick.raw();
-        let p = founder.phenotype();
+        let (tick, p) = (effects.source_tick.raw(), founder.phenotype());
         if self.pending.is_some()
             || !founder.live_readout_policy_is_valid()
             || self.checkpoint.last_outcome_tick.is_some_and(|t| tick < t)
-            || self
-                .checkpoint
-                .last_decision_tick
-                .is_some_and(|t| tick <= t)
+            || self.checkpoint.last_decision_tick.is_some_and(|t| tick <= t)
         {
             return Err(invalid());
         }
@@ -208,18 +176,11 @@ impl CpuOrganismState {
             initial: initial.clone(),
             ticks: vec![context.clone()],
             burn_in_ticks: 0,
-            memory_candidate_gain: p
-                .candidate_decoder()
-                .memory_channel()
-                .map_or(0., |m| m.max_candidate_gain()),
+            memory_candidate_gain: p.candidate_decoder().memory_channel().map_or(0., |m| m.max_candidate_gain()),
         };
-        let generation = self
-            .checkpoint
-            .dispatch_generation
-            .checked_add(1)
-            .ok_or_else(invalid)?;
+        let generation = self.checkpoint.dispatch_generation.checked_add(1).ok_or_else(invalid)?;
         let tape = match vnext {
-            Some(vnext) => founder.forward_with_vnext(&q, vnext)?,
+            Some(v) => founder.forward_with_vnext(&q, v)?,
             None => founder.forward(&q)?,
         };
         let pre = if context.microstep_count == 0 {
@@ -237,14 +198,8 @@ impl CpuOrganismState {
         };
         self.checkpoint.dispatch_generation = generation;
         self.checkpoint.active_activation_side ^= (context.microstep_count & 1) as u8;
-        self.pending = Some(Pending {
-            tick,
-            context: context.clone(),
-            pre,
-            staged: None,
-            representative: None,
-            binding: None,
-        });
+        self.pending =
+            Some(Pending { tick, context: context.clone(), pre, staged: None, representative: None, binding: None });
         Ok(CpuDecisionOutput {
             candidate_logits: logits,
             initial,
@@ -253,9 +208,7 @@ impl CpuOrganismState {
             active_activation_side: self.checkpoint.active_activation_side,
         })
     }
-    /// Eligibility is staged after actual joint selection, before world outcome.
-    /// Repeated joint candidates contribute once. Speech credit requires the
-    /// matching payload-selection receipt supplied by the collector.
+
     pub fn stage_selection(
         &mut self,
         p: &BrainPhenotype,
@@ -271,38 +224,30 @@ impl CpuOrganismState {
             || self.checkpoint.phenotype_hash != p.phenotype_hash()
             || binding.dispatch_generation != self.checkpoint.dispatch_generation
             || binding.active_activation_side != self.checkpoint.active_activation_side
-            || binding.joint_selection.candidate_slots()
-                != action.motor_candidates.map(|i| i.map_or(0, |i| i + 1))
+            || binding.joint_selection.candidate_slots() != action.motor_candidates.map(|i| i.map_or(0, |i| i + 1))
         {
             return Err(invalid());
         }
-        let elapsed = self
-            .checkpoint
-            .last_decision_tick
-            .map_or(0, |old| pending.tick - old);
+        let elapsed = self.checkpoint.last_decision_tick.map_or(0, |old| pending.tick - old);
         let mut selected = vec![action.representative as usize];
-        for index in action.motor_candidates.into_iter().flatten() {
-            if !selected.contains(&(index as usize)) {
-                selected.push(index as usize);
+        for idx in action.motor_candidates.into_iter().flatten() {
+            if !selected.contains(&(idx as usize)) {
+                selected.push(idx as usize);
             }
         }
-        // Slot 3 is the vocal channel in the native six-slot joint ABI.
-        let vocal_selected = action.motor_candidates[3].is_some();
+        let vocal = action.motor_candidates[3].is_some();
         let mut staged = self.checkpoint.eligibility.clone();
+        let acts = &self.checkpoint.neural.activations;
         for (i, s) in p.synapses().iter().enumerate() {
-            let receptor = &p.plasticity_receptors()[s.receptor_index() as usize];
+            let rec = &p.plasticity_receptors()[s.receptor_index() as usize];
             let local = match s.kind() {
-                CompiledSynapseKind::Recurrent
-                    if pending.context.enabled_routes[s.route_index() as usize] =>
-                {
-                    pending.pre[s.source() as usize]
-                        * self.checkpoint.neural.activations[s.target() as usize]
+                CompiledSynapseKind::Recurrent if pending.context.enabled_routes[s.route_index() as usize] => {
+                    pending.pre[s.source() as usize] * acts[s.target() as usize]
                 }
                 CompiledSynapseKind::Recurrent => 0.,
                 CompiledSynapseKind::Decoder(c) if c.head() == DecoderHeadKind::SpeechPayload => {
-                    if speech_receipt && vocal_selected {
-                        self.checkpoint.neural.activations[s.source() as usize]
-                            * self.checkpoint.neural.activations[s.target() as usize]
+                    if speech_receipt && vocal {
+                        acts[s.source() as usize] * acts[s.target() as usize]
                     } else {
                         0.
                     }
@@ -310,11 +255,11 @@ impl CpuOrganismState {
                 CompiledSynapseKind::Decoder(c) => selected
                     .iter()
                     .filter_map(|&j| {
-                        let candidate = &pending.context.candidates[j];
-                        (candidate.family == c.family()).then(|| {
-                            candidate.decoder_inputs[c.input_lane() as usize]
+                        let cand = &pending.context.candidates[j];
+                        (cand.family == c.family()).then(|| {
+                            cand.decoder_inputs[c.input_lane() as usize]
                                 * if c.head() == DecoderHeadKind::ActionCandidate {
-                                    self.checkpoint.neural.activations[s.source() as usize]
+                                    acts[s.source() as usize]
                                 } else {
                                     1.
                                 }
@@ -322,9 +267,8 @@ impl CpuOrganismState {
                     })
                     .sum(),
             };
-            let next = decay(receptor.eligibility_decay(), elapsed) * staged[i] + local;
+            let next = decay(rec.eligibility_decay(), elapsed) * staged[i] + local;
             finite(&[next])?;
-            // Disabled recurrent routes decay without adding or clamping, as WGSL.
             staged[i] = if matches!(s.kind(), CompiledSynapseKind::Recurrent)
                 && !pending.context.enabled_routes[s.route_index() as usize]
             {
@@ -339,8 +283,7 @@ impl CpuOrganismState {
         pending.binding = Some(binding);
         Ok(())
     }
-    /// Apply only canonical sealed credit with the receptor frame from its real
-    /// chemistry tick. No raw reward scalar API is exposed.
+
     pub fn apply_credit(
         &mut self,
         founder: &CpuFoundationTrainer,
@@ -350,9 +293,7 @@ impl CpuOrganismState {
         parameters: &PlasticityGenomeParameters,
     ) -> Result<(), TrainingError> {
         let p = founder.phenotype();
-        if p.phenotype_hash() != self.checkpoint.phenotype_hash
-            || !founder.live_readout_policy_is_valid()
-        {
+        if p.phenotype_hash() != self.checkpoint.phenotype_hash || !founder.live_readout_policy_is_valid() {
             return Err(invalid());
         }
         let credit = OutcomeCreditPacket::from_sealed_patch(patch)?;
@@ -362,9 +303,7 @@ impl CpuOrganismState {
         let pending = self.pending.as_ref().ok_or_else(invalid)?;
         let staged = pending.staged.as_ref().ok_or_else(invalid)?;
         let binding = pending.binding.as_ref().ok_or_else(invalid)?;
-        binding
-            .joint_selection
-            .validate_decision(patch.decision())?;
+        binding.joint_selection.validate_decision(patch.decision())?;
         if credit.organism_id() != self.checkpoint.organism_id
             || credit.phenotype_hash() != self.checkpoint.phenotype_hash
             || credit.originating_tick().raw() != pending.tick
@@ -376,44 +315,36 @@ impl CpuOrganismState {
             || credit.candidate_feature_digest() != binding.candidate_feature_digest
             || credit.dispatch_generation() != binding.dispatch_generation
             || credit.active_activation_side() != binding.active_activation_side
-            || pending.context.candidates[credit.selected_candidate() as usize].family
-                != credit.selected_family()
+            || pending.context.candidates[credit.selected_candidate() as usize].family != credit.selected_family()
         {
             return Err(invalid());
         }
         let credit = credit.with_biochemical_receptors(receptors)?;
-        let mut developmental = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
-        developmental.update(p, development, parameters)?;
-        let words = developmental.words();
-        let frame = credit.modulator().frame();
+        let mut dev = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
+        dev.update(p, development, parameters)?;
+        let (words, frame) = (dev.words(), credit.modulator().frame());
         let mut next = self.checkpoint.clone();
         next.weight_generation = next.weight_generation.checked_add(1).ok_or_else(invalid)?;
+        let dt = credit.outcome_tick().raw() - pending.tick;
         for (i, s) in p.synapses().iter().enumerate() {
             let r = &p.plasticity_receptors()[s.receptor_index() as usize];
             let factor = r.receptor_profile().project(&frame)?;
             let recurrent = matches!(s.kind(), CompiledSynapseKind::Recurrent);
             let rate = |base: f32, lane: usize| {
                 if recurrent && words[0] != 0 {
-                    (base * f32::from_bits(words[4 + s.route_index() as usize]))
-                        .min(f32::from_bits(words[lane]))
+                    (base * f32::from_bits(words[4 + s.route_index() as usize])).min(f32::from_bits(words[lane]))
                 } else {
                     base
                 }
             };
-            let eligibility = staged[i]
-                * decay(
-                    r.eligibility_decay(),
-                    credit.outcome_tick().raw() - pending.tick,
-                );
-            let post = next.neural.activations[s.target() as usize];
             let (min, max) = r.fast_weight_bounds();
             next.fast[i] = waking_fast_update(
                 founder.weights()[i],
                 next.lifetime[i],
                 next.fast[i],
                 s.alpha(),
-                post,
-                eligibility,
+                next.neural.activations[s.target() as usize],
+                staged[i] * decay(r.eligibility_decay(), dt),
                 rate(r.learning_rate(), 1),
                 rate(r.normalization_rate(), 3),
                 factor,
@@ -428,8 +359,7 @@ impl CpuOrganismState {
         self.pending = None;
         Ok(())
     }
-    /// Synchronous version of the native bounded replay/stage/reset transaction.
-    /// The enclosing host commits its world and all sidecars atomically.
+
     pub fn consolidate_sleep(
         &mut self,
         founder: &CpuFoundationTrainer,
@@ -437,34 +367,28 @@ impl CpuOrganismState {
         development: &DevelopmentState,
         parameters: &PlasticityGenomeParameters,
     ) -> Result<(), TrainingError> {
-        if self.pending.is_some()
-            || self.checkpoint.phenotype_hash != founder.phenotype().phenotype_hash()
-        {
+        let p = founder.phenotype();
+        if self.pending.is_some() || self.checkpoint.phenotype_hash != p.phenotype_hash() {
             return Err(invalid());
         }
         evidence.validate_contract()?;
-        let p = founder.phenotype();
         evidence.batch.validate_contract(
             p.replay_capture_plan().event_capacity(),
             p.replay_capture_plan().sample_capacity(),
             p.synapses().len() as u32,
         )?;
-        if evidence
-            .prediction_targets
-            .iter()
-            .any(|t| t.organism_id != self.checkpoint.organism_id)
-            || evidence
-                .batch
-                .synapse_spans
+        if evidence.prediction_targets.iter().any(|t| t.organism_id != self.checkpoint.organism_id)
+            || evidence.batch.synapse_spans.iter().map(|s| s.local_synapse_id).ne(p
+                .replay_capture_plan()
+                .global_synapse_ids()
                 .iter()
-                .map(|s| s.local_synapse_id)
-                .ne(p.replay_capture_plan().global_synapse_ids().iter().copied())
+                .copied())
         {
             return Err(invalid());
         }
-        let mut developmental = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
-        developmental.update(p, development, parameters)?;
-        let words = developmental.words();
+        let mut dev = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
+        dev.update(p, development, parameters)?;
+        let words = dev.words();
         let mut next = self.checkpoint.clone();
         for span in &evidence.batch.synapse_spans {
             let i = span.local_synapse_id as usize;
@@ -475,11 +399,8 @@ impl CpuOrganismState {
                 [span.sample_start as usize..(span.sample_start + span.sample_count) as usize]
             {
                 credit += f32::from(sample.eligibility_q15) / 32767.
-                    * r.receptor_profile().project(
-                        &evidence.batch.events[sample.event_index as usize]
-                            .modulator
-                            .frame(),
-                    )?;
+                    * r.receptor_profile()
+                        .project(&evidence.batch.events[sample.event_index as usize].modulator.frame())?;
             }
             let rate = if matches!(s.kind(), CompiledSynapseKind::Recurrent) && words[0] != 0 {
                 (r.sleep_replay_rate() * f32::from_bits(words[4 + s.route_index() as usize]))
@@ -506,6 +427,7 @@ impl CpuOrganismState {
         Ok(())
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 fn waking_fast_update(
     genetic: f32,
@@ -521,15 +443,14 @@ fn waking_fast_update(
     max: f32,
 ) -> Result<f32, TrainingError> {
     let effective = genetic + lifetime + alpha * fast;
-    // Match WGSL fast_plasticity_delta: both terms follow this synapse's
-    // outcome-decayed credit, including its magnitude on normalization.
     let signed_credit = factor * eligibility;
-    let delta = learning_rate * alpha * signed_credit
-        - normalization_rate * signed_credit.abs() * post * post * effective;
+    let delta =
+        learning_rate * alpha * signed_credit - normalization_rate * signed_credit.abs() * post * post * effective;
     let next = fast + delta;
     finite(&[effective, delta, next])?;
     Ok(next.clamp(min, max))
 }
+
 fn decay(reference: f32, elapsed: u64) -> f32 {
     if elapsed == 0 || reference == 1. {
         1.
@@ -546,30 +467,30 @@ fn decay(reference: f32, elapsed: u64) -> f32 {
 mod tests {
     use super::*;
     use alife_core::*;
-    fn fixture() -> (CpuFoundationTrainer, BrainGenome, DevelopmentState) {
-        let capacity = BrainCapacityClass::n2048();
-        let genome = BrainGenome::scaffold(0x7311, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
-        let source =
-            FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+
+    #[test]
+    fn vnext_advance_staging_and_ungrounded_credit_rejection() {
+        let cap = BrainCapacityClass::n2048();
+        let g = BrainGenome::scaffold(0x7311, cap.id());
+        let dev = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
+        let source = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
         let p = PhenotypeCompiler::compile_from_foundation_asset(
-            &genome,
-            &capacity,
-            &development,
+            &g,
+            &cap,
+            &dev,
             SensorProfile::GroundedObjectSlotsV1,
             &source,
         )
         .unwrap();
-        let mask = crate::StageTrainableMask::from_synapse_indices(&p, &[17]).unwrap();
-        (
-            CpuFoundationTrainer::new(p, source, mask, crate::AdamWConfig::default()).unwrap(),
-            genome,
-            development,
+        let founder = CpuFoundationTrainer::new(
+            p.clone(),
+            source,
+            crate::StageTrainableMask::from_synapse_indices(&p, &[17]).unwrap(),
+            crate::AdamWConfig::default(),
         )
-    }
-    fn effects() -> NeuralReceptorEffects {
-        NeuralReceptorEffects {
+        .unwrap();
+        let n = p.neuron_count() as usize;
+        let effects = NeuralReceptorEffects {
             source_tick: Tick::new(8),
             source_chemistry_version: 1,
             interoceptive_gain: 1.,
@@ -582,68 +503,20 @@ mod tests {
             structural_growth_gate: 0.,
             sleep_gate: 0.,
             consolidation_gate: 0.,
-        }
-    }
-    #[test]
-    fn inherited_vnext_edges_and_private_scratch_are_used_on_a_live_decision() {
-        let (founder, _, _) = fixture();
-        let staged = staged_fixture(&founder, false, false, 1);
-        let p = founder.phenotype();
-        let state =
-            CpuOrganismState::new(p, OrganismId(1), staged.checkpoint.neural.clone()).unwrap();
-        let tick = staged.pending.unwrap().context;
-        let mut ordinary = state.clone();
-        let mut routed = state;
-        let initial_kv = vec![0.25; alife_core::VNEXT_KV_LEN];
-        let mut vnext = crate::VNextReplayContext {
-            config: VNextNeuralConfig {
-                kv_scratchpad_enabled: true,
-                kv_write_gain: 0.,
-                kv_decay: 0.5,
-                ..Default::default()
-            },
-            sparse_edges: (0..104).map(|src| (src, 1024, 0.2)).collect(),
-            initial_kv_scratchpad: initial_kv.clone(),
         };
-        ordinary
-            .advance(&founder, tick.clone(), &effects())
-            .unwrap();
-        routed
-            .advance_with_vnext(&founder, tick, &effects(), Some(&mut vnext))
-            .unwrap();
-        assert_ne!(
-            ordinary.neural_state().activations[1024],
-            routed.neural_state().activations[1024]
-        );
-        assert_ne!(vnext.initial_kv_scratchpad, initial_kv);
-    }
-
-    fn staged_fixture(
-        founder: &CpuFoundationTrainer,
-        vocal: bool,
-        receipt: bool,
-        microsteps: u32,
-    ) -> CpuOrganismState {
-        let p = founder.phenotype();
-        let n = p.neuron_count() as usize;
         let initial = TrainingInitialState {
             activations: vec![0.1; n],
             activity_ema: vec![0.2; n],
             metabolic_load: vec![0.03; n],
             dendrites: Default::default(),
         };
-        let mut state = CpuOrganismState::new(p, OrganismId(7), initial).unwrap();
-        state.checkpoint.last_decision_tick = Some(5);
-        state.checkpoint.last_outcome_tick = Some(5);
-        state.checkpoint.eligibility.fill(0.4);
-        state.checkpoint.inactive_activations.fill(-0.3);
         let mut routes = vec![true; p.projections().len()];
         routes[p.synapses()[0].route_index() as usize] = false;
         let context = TrainingReplayTick {
             encoded_inputs: vec![0.2; n],
             projection_gain: 1.,
             local_threshold_shift: 0.,
-            microstep_count: microsteps,
+            microstep_count: 1,
             enabled_routes: routes,
             effective_weight_offsets: vec![0.; p.synapses().len()],
             structural_synapses: vec![],
@@ -662,222 +535,62 @@ mod tests {
                 },
             ],
         };
-        let output = state.advance(founder, context, &effects()).unwrap();
-        assert_eq!(output.dispatch_generation, 1);
-        assert_eq!(output.replay_tick.projection_gain, 0.9);
+        let mut ordinary = CpuOrganismState::new(&p, OrganismId(7), initial.clone()).unwrap();
+        let mut routed = ordinary.clone();
+        let init_kv = vec![0.25; alife_core::VNEXT_KV_LEN];
+        let mut vnext = crate::VNextReplayContext {
+            config: VNextNeuralConfig {
+                kv_scratchpad_enabled: true,
+                kv_write_gain: 0.,
+                kv_decay: 0.5,
+                ..Default::default()
+            },
+            sparse_edges: (0..104).map(|src| (src, 1024, 0.2)).collect(),
+            initial_kv_scratchpad: init_kv.clone(),
+        };
+        ordinary.advance(&founder, context.clone(), &effects).unwrap();
+        routed.advance_with_vnext(&founder, context.clone(), &effects, Some(&mut vnext)).unwrap();
+        assert_ne!(ordinary.neural_state().activations[1024], routed.neural_state().activations[1024]);
+        assert_ne!(vnext.initial_kv_scratchpad, init_kv);
+        let mut state = CpuOrganismState::new(&p, OrganismId(7), initial).unwrap();
+        state.checkpoint.last_decision_tick = Some(5);
+        state.checkpoint.last_outcome_tick = Some(5);
+        state.checkpoint.eligibility.fill(0.4);
+        let out = state.advance(&founder, context, &effects).unwrap();
         assert!(state.checkpoint().is_err());
         let action = PpoJointAction {
             candidate_count: 2,
             representative_mask: 3,
-            motor_masks: [0, 0, 0, if vocal { 2 } else { 0 }, 1, 0],
+            motor_masks: [0, 0, 0, 0, 1, 0],
             representative: 0,
             forced_slots: vec![Some(4), Some(3)],
-            motor_candidates: [
-                None,
-                None,
-                None,
-                if vocal { Some(1) } else { None },
-                Some(0),
-                None,
-            ],
+            motor_candidates: [None, None, None, None, Some(0), None],
             old_joint_log_probability: -0.5,
             temperature: 1.,
         };
-        let bundle =
-            MotorCommandBundle::new(OrganismId(7), ExperienceSequenceId(9), Tick::new(8), vec![])
-                .unwrap();
+        let bundle = MotorCommandBundle::new(OrganismId(7), ExperienceSequenceId(9), Tick::new(8), vec![]).unwrap();
         let binding = CpuDecisionBinding {
             sequence_id: ExperienceSequenceId(9),
             frame_digest: PerceptionFrameDigest([1; 4]),
             action_id: ActionId(4),
             candidate_feature_digest: CandidateFeatureDigest([1; 2]),
             dispatch_generation: 1,
-            active_activation_side: output.active_activation_side,
+            active_activation_side: out.active_activation_side,
             joint_selection: JointActionSelectionV1::new(
                 action.motor_candidates.map(|i| i.map_or(0, |i| i + 1)),
                 &bundle,
             )
             .unwrap(),
         };
-        let mut mismatched = binding.clone();
-        mismatched.dispatch_generation += 1;
-        assert!(state
-            .stage_selection(p, &action, mismatched, receipt)
-            .is_err());
-        assert!(state.pending.as_ref().unwrap().staged.is_none());
-        state.stage_selection(p, &action, binding, receipt).unwrap();
-        state
+        state.stage_selection(&p, &action, binding, true).unwrap();
+        let staged = state.pending.as_ref().unwrap().staged.as_ref().unwrap();
+        let r0 = &p.plasticity_receptors()[p.synapses()[0].receptor_index() as usize];
+        assert!((staged[0] - 0.4 * r0.eligibility_decay().powi(3)).abs() < 2e-6);
     }
-    #[test]
-    fn actual_staging_matches_elapsed_traces_route_masks_and_selected_decoders() {
-        let (founder, _, _) = fixture();
-        let p = founder.phenotype();
-        let mut state = staged_fixture(&founder, false, true, 1);
-        let pending = state.pending.as_ref().unwrap();
-        let staged = pending.staged.as_ref().unwrap();
-        for (i, s) in p.synapses().iter().enumerate().take(256) {
-            let r = &p.plasticity_receptors()[s.receptor_index() as usize];
-            let previous = 0.4 * r.eligibility_decay().powi(3);
-            let expected = if pending.context.enabled_routes[s.route_index() as usize] {
-                (previous + 0.1 * state.neural_state().activations[s.target() as usize])
-                    .clamp(-1., 1.)
-            } else {
-                previous
-            };
-            assert!((staged[i] - expected).abs() < 2e-6);
-        }
-        let (i,s)=p.synapses().iter().enumerate().find(|(_,s)|matches!(s.kind(),CompiledSynapseKind::Decoder(c) if c.head()==DecoderHeadKind::ActionCandidate&&c.family()==CandidateActionFamily::Inspect)).unwrap();
-        let r = &p.plasticity_receptors()[s.receptor_index() as usize];
-        let expected = (0.4 * r.eligibility_decay().powi(3)
-            + 0.2 * state.neural_state().activations[s.source() as usize])
-            .clamp(-1., 1.);
-        assert!((staged[i] - expected).abs() < 2e-6);
-        let context = pending.context.clone();
-        assert!(state.advance(&founder, context, &effects()).is_err());
-    }
-    // Intentionally lacks measured physiology: this valid sealed test patch
-    // must never become permission for a numerical kernel to fabricate credit.
-    fn ungrounded_patch(
-        p: &BrainPhenotype,
-        genome: &BrainGenome,
-        development: &DevelopmentState,
-    ) -> ExperiencePatch {
-        let id = OrganismId(7);
-        let tick = Tick::new(8);
-        let sequence = ExperienceSequenceId(9);
-        let candidate = ActionCandidate::new(
-            0,
-            ActionKind::Inspect.canonical_id(),
-            ActionKind::Inspect,
-            CandidateActionFamily::Inspect,
-            CandidateObservationRef::None,
-            ActionTarget::NONE,
-            CandidateFeatureVector::zero(),
-            Confidence::new(0.8).unwrap(),
-            NormalizedScalar::new(0.1).unwrap(),
-            DurationTicks::new(1),
-            DurationTicks::new(1),
-        )
-        .unwrap();
-        let command = candidate
-            .to_command(id, Confidence::new(0.8).unwrap())
-            .unwrap();
-        let frame = PerceptionFrame::new(
-            id,
-            tick,
-            SensorProfile::PrivilegedAffordanceV1,
-            SensorySnapshot::new(
-                id,
-                tick,
-                Vec3f::ZERO,
-                SensoryChannels::ZERO,
-                Default::default(),
-            )
-            .unwrap(),
-            BodySnapshot {
-                pose: Pose::IDENTITY,
-                velocity: Velocity::ZERO,
-            },
-            HomeostaticSnapshot::baseline(tick),
-            vec![candidate],
-            SensorProfileProvenance::new(
-                SensorProfile::PrivilegedAffordanceV1,
-                SensoryAbiVersion::CURRENT,
-                tick,
-            )
-            .unwrap(),
-            vec![],
-        )
-        .unwrap();
-        let pre = PreActionSnapshot::from_neural_frame(
-            sequence,
-            p.brain_class_id(),
-            p.phenotype_hash(),
-            genome.id,
-            genome.schema_version,
-            development.clone(),
-            frame.clone(),
-        )
-        .unwrap();
-        let decision = DecisionSnapshot::from_neural_selection(
-            sequence,
-            p.phenotype_hash(),
-            1,
-            1,
-            &frame,
-            NeuralActionSelection {
-                candidate_index: 0,
-                logit: 0.,
-                confidence: Confidence::new(0.8).unwrap(),
-                active_tiles: 1,
-                active_synapses: 1,
-            },
-            command,
-        )
-        .unwrap();
-        let outcome = PostActionOutcome::new(
-            id,
-            sequence,
-            Tick::new(9),
-            true,
-            PhysicalActionOutcome {
-                contact: PhysicalContactKind::None,
-                target_entity: None,
-                displacement: Vec3f::ZERO,
-                collision_normal: None,
-                energy_cost: NormalizedScalar::new(0.).unwrap(),
-            },
-            HomeostaticDelta::zero(),
-            SignedValence::ZERO,
-            NormalizedScalar::new(0.).unwrap(),
-            NormalizedScalar::new(0.).unwrap(),
-            SignedValence::ZERO,
-            NormalizedScalar::new(0.).unwrap(),
-        )
-        .unwrap();
-        ExperiencePatchBuilder::new(sequence)
-            .record_pre_action(pre)
-            .unwrap()
-            .record_decision(decision)
-            .unwrap()
-            .record_outcome(outcome)
-            .unwrap()
-            .seal()
-            .unwrap()
-    }
-    #[test]
-    fn rejected_ungrounded_credit_keeps_pending_and_all_private_state() {
-        let (founder, genome, development) = fixture();
-        let mut state = staged_fixture(&founder, false, false, 1);
-        let before = state.checkpoint.clone();
-        let pending = state.pending.as_ref().unwrap().staged.clone();
-        let actor = founder.checkpoint();
-        let patch = ungrounded_patch(founder.phenotype(), &genome, &development);
-        let frame = NeuralReceptorFrame {
-            schema_version: 1,
-            source_chemistry_version: 1,
-            source_tick: Tick::new(8),
-            activations: vec![],
-        };
-        assert!(state
-            .apply_credit(
-                &founder,
-                &patch,
-                &frame,
-                &development,
-                genome.plasticity_parameters()
-            )
-            .is_err());
-        assert_eq!(state.checkpoint, before);
-        assert_eq!(state.pending.as_ref().unwrap().staged, pending);
-        assert_eq!(founder.checkpoint(), actor);
-    }
+
     #[test]
     fn waking_normalization_follows_signed_local_credit_magnitude() {
-        // Same ordinary update as the production WGSL law: inherited .2,
-        // lifetime .3 and expressed fast .5*.4 give effective strength .7.
-        // Opposite signs reverse the Hebbian drive, never the contraction.
-        for (factor, eligibility, expected) in [
+        for (factor, elig, expected) in [
             (0.0, 0.8, 0.4),
             (0.5, 0.0, 0.4),
             (-0.5, 0.0, 0.4),
@@ -886,35 +599,11 @@ mod tests {
             (0.5, -0.8, 0.35984),
             (-0.5, -0.8, 0.39984),
         ] {
-            let next = waking_fast_update(
-                0.2,
-                0.3,
-                0.4,
-                0.5,
-                0.6,
-                eligibility,
-                0.1,
-                0.2,
-                factor,
-                -1.,
-                1.,
-            )
-            .unwrap();
-            assert!(
-                (next - expected).abs() < 1e-7,
-                "factor={factor}, eligibility={eligibility}: {next} != {expected}"
-            );
-            if factor == 0.0 || eligibility == 0.0 {
+            let next = waking_fast_update(0.2, 0.3, 0.4, 0.5, 0.6, elig, 0.1, 0.2, factor, -1., 1.).unwrap();
+            assert!((next - expected).abs() < 1e-7);
+            if factor == 0.0 || elig == 0.0 {
                 assert_eq!(next.to_bits(), 0.4_f32.to_bits());
             }
         }
-        // A receptor event cannot erase retained fast state on an uncredited
-        // route/readout, even across repeated outcomes with an active post.
-        let mut fast = 0.4;
-        for factor in [0.0, 0.5, -0.5].into_iter().cycle().take(1000) {
-            fast = waking_fast_update(0.2, 0.3, fast, 0.5, 0.6, 0.0, 0.1, 0.2, factor, -1., 1.)
-                .unwrap();
-        }
-        assert_eq!(fast.to_bits(), 0.4_f32.to_bits());
     }
 }

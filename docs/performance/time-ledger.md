@@ -190,11 +190,11 @@ Use existing accounting before adding new instrumentation:
   explicit unassigned remainder. Sum exclusive seconds plus remainder, never
   parent elapsed plus child elapsed. Nested legacy collection counters are not
   additional stages.
-- [The read-only summary tool](../../scripts/summarize_stage_timing.py) accepts
+- [The read-only summary tool](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/scripts/summarize_stage_timing.py) accepts
   receipt paths/directories. Missing stages are unknown; measured zero requires
   an observed call. Keep error cohorts separate and inspect mixed contexts.
   Content deduplication is a copy heuristic, not proof of unique run identity.
-- Existing [host ownership/retention tests](../../scripts/test_run_continuous_care.py)
+- Existing [host ownership/retention tests](https://github.com/BobertNeek/A-Life/blob/3629c344b21ee2246340dc70633d64c661bf6a27/scripts/test_run_continuous_care.py)
   cover inclusive admission cost, lost work and refusal to fabricate retained
   rows. Recorder tests cover nested accounting, absent vs zero and partial
   errors. Replay/cache/critic tests protect continuity and learning boundaries;
@@ -232,7 +232,7 @@ normal CPU trainer path is available as
 for fallback. New/from-checkpoint trainers default to Reference. The choice is
 process-local and is not stored in checkpoints; in-place restore keeps it and
 valid genetic rebind rebuilds the selected indices. No care CLI default changes.
-[Public-path raw results and source identity](20261103-cpu-cadence-opt-in.json)
+[Public-path raw results and source identity](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261103-cpu-cadence-opt-in.json)
 record 134.600/126.003 ms and 163.565/147.017 ms Reference/CadenceCsr medians for
 256/0 and 384/128 ticks/burn-in (seven alternating release pairs; 6.4%/10.1%
 lower medians). This scope includes validation, forward, BPTT and tape destruction,
@@ -290,7 +290,7 @@ production promotion follows from these CPU measurements alone.
 
 ### First bounded result
 
-[Raw pairs, source/binary hashes, fixture, checks and limitations](20261103-cadence-csr.json)
+[Raw pairs, source/binary hashes, fixture, checks and limitations](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261103-cadence-csr.json)
 bind this assay to implementation commit `c315fcdc55c4770b15351e8b4056c5dd76750912`,
 on main `8e807694`. Full cargo release build, Rust 1.99.1, Linux AMD EPYC 9V74,
 five visible CPUs/four-core quota and 16 GiB limit; one test thread. CPU frequency,

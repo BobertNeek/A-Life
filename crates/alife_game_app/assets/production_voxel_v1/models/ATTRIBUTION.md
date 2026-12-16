@@ -4,7 +4,7 @@ Production creatures use the approved Hearthling GLB under
 `assets/creatures/hearthling/`. GeneForge generated meshes, sockets and masks
 are retired from the production pack.
 
-The unchanged `../creature_parts/geneforge_recipes.json` retains the current
+Revision `340e9017` retains `../creature_parts/geneforge_recipes.json` with the
 family catalog and historical source attribution, hashes and offline authoring paths.
 Its generated output paths do not identify required shipped assets.
 

@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Blake3Digest, BrainClassId, ExperienceSequenceId, FoundationCompatibilityFamilyId,
-    FoundationId, FoundationVersion, GenomeId, LanguageCodebookId, LineageId, OrganismId,
-    PhenotypeHash, ScaffoldContractError, SensorProfile, Tick, Validate,
+    Blake3Digest, BrainClassId, ExperienceSequenceId, FoundationCompatibilityFamilyId, FoundationId, FoundationVersion,
+    GenomeId, LanguageCodebookId, LineageId, OrganismId, PhenotypeHash, ScaffoldContractError, SensorProfile, Tick,
+    Validate,
 };
 
 pub const CREATURE_ARCHIVE_SCHEMA_VERSION: u16 = 1;
@@ -106,19 +106,9 @@ impl Validate for ArchiveCheckpointRef {
         for page in &self.pages {
             page.validate_contract()?;
         }
-        let uncompressed = self
-            .pages
-            .iter()
-            .map(|page| u64::from(page.uncompressed_bytes))
-            .sum::<u64>();
-        let compressed = self
-            .pages
-            .iter()
-            .map(|page| u64::from(page.compressed_bytes))
-            .sum::<u64>();
-        if uncompressed != self.total_uncompressed_bytes
-            || compressed != self.total_compressed_bytes
-        {
+        let uncompressed = self.pages.iter().map(|page| u64::from(page.uncompressed_bytes)).sum::<u64>();
+        let compressed = self.pages.iter().map(|page| u64::from(page.compressed_bytes)).sum::<u64>();
+        if uncompressed != self.total_uncompressed_bytes || compressed != self.total_compressed_bytes {
             return Err(ScaffoldContractError::InvalidId);
         }
         Ok(())
@@ -138,9 +128,7 @@ impl Validate for ArchiveCheckpointDisposition {
         match self {
             Self::NotSelected => Ok(()),
             Self::Stored(checkpoint) => checkpoint.validate_contract(),
-            Self::DowngradedToGeneticOnly { reason }
-                if !reason.trim().is_empty() && reason.chars().count() <= 160 =>
-            {
+            Self::DowngradedToGeneticOnly { reason } if !reason.trim().is_empty() && reason.chars().count() <= 160 => {
                 Ok(())
             }
             Self::DowngradedToGeneticOnly { .. } => Err(ScaffoldContractError::InvalidId),
@@ -184,16 +172,8 @@ impl Validate for GeneticArchiveRecord {
             || self.source_run_id.trim().is_empty()
             || self.source_run_id.chars().count() > 96
             || self.phenotype_hash.0 == [0; 4]
-            || self
-                .persistent_address_map_digest
-                .bytes()
-                .iter()
-                .all(|byte| *byte == 0)
-            || self
-                .language_codebook_digest
-                .bytes()
-                .iter()
-                .all(|byte| *byte == 0)
+            || self.persistent_address_map_digest.bytes().iter().all(|byte| *byte == 0)
+            || self.language_codebook_digest.bytes().iter().all(|byte| *byte == 0)
         {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -306,9 +286,7 @@ impl Validate for FounderMode {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         match self {
             Self::GeneticFounder => Ok(()),
-            Self::MindStateClone { checkpoint_digest }
-                if checkpoint_digest.bytes().iter().any(|byte| *byte != 0) =>
-            {
+            Self::MindStateClone { checkpoint_digest } if checkpoint_digest.bytes().iter().any(|byte| *byte != 0) => {
                 Ok(())
             }
             Self::GeneticOffspring { mutation_seed } if *mutation_seed != 0 => Ok(()),
@@ -326,12 +304,7 @@ pub struct FounderSelection {
 
 impl Validate for FounderSelection {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self
-            .source_manifest_digest
-            .bytes()
-            .iter()
-            .all(|byte| *byte == 0)
-        {
+        if self.source_manifest_digest.bytes().iter().all(|byte| *byte == 0) {
             return Err(ScaffoldContractError::InvalidId);
         }
         self.mode.validate_contract()
@@ -383,23 +356,13 @@ impl Validate for FounderProvenance {
         }
         self.mode.validate_contract()?;
         self.remap.validate_contract()?;
-        if self
-            .source_manifest_digest
-            .bytes()
-            .iter()
-            .all(|byte| *byte == 0)
-            || self
-                .source_checkpoint_digest
-                .is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
+        if self.source_manifest_digest.bytes().iter().all(|byte| *byte == 0)
+            || self.source_checkpoint_digest.is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
         {
             return Err(ScaffoldContractError::InvalidId);
         }
         match (self.mode, self.source_checkpoint_digest) {
-            (FounderMode::MindStateClone { checkpoint_digest }, Some(actual))
-                if checkpoint_digest == actual =>
-            {
-                Ok(())
-            }
+            (FounderMode::MindStateClone { checkpoint_digest }, Some(actual)) if checkpoint_digest == actual => Ok(()),
             (FounderMode::MindStateClone { .. }, _) => Err(ScaffoldContractError::InvalidId),
             (_, None) => Ok(()),
             (_, Some(_)) => Err(ScaffoldContractError::InvalidId),
@@ -443,14 +406,8 @@ impl Validate for FounderCohortManifest {
 impl Validate for ArchiveRetirementReceipt {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.organism_id.validate()?;
-        if self
-            .committed_manifest_digest
-            .bytes()
-            .iter()
-            .all(|byte| *byte == 0)
-            || self
-                .learned_checkpoint_digest
-                .is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
+        if self.committed_manifest_digest.bytes().iter().all(|byte| *byte == 0)
+            || self.learned_checkpoint_digest.is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
         {
             return Err(ScaffoldContractError::InvalidId);
         }

@@ -71,12 +71,8 @@ impl HeadlessWorld {
             Some(&mut sources),
         )?;
         let frame = draft.finalize(PerceptionContextBlock::empty())?;
-        let receipt = GroundedAvailabilityFrameV1 {
-            owner: organism_id,
-            tick,
-            frame_digest: frame.frame_digest(),
-            sources,
-        };
+        let receipt =
+            GroundedAvailabilityFrameV1 { owner: organism_id, tick, frame_digest: frame.frame_digest(), sources };
         Ok((frame, receipt))
     }
 }
@@ -90,11 +86,7 @@ pub(super) fn capture_calibrated_sources(
     embodiment: Option<&EmbodimentState>,
 ) -> Result<(), ScaffoldContractError> {
     let gain = |cap| embodiment.map_or(1.0, |body| body.sensor_gain(cap));
-    let gains = [
-        gain(SensorCapability::Vision),
-        gain(SensorCapability::Chemical),
-        gain(SensorCapability::Touch),
-    ];
+    let gains = [gain(SensorCapability::Vision), gain(SensorCapability::Chemical), gain(SensorCapability::Touch)];
     for (slot, transport) in grounded.slots().iter().zip(grounded.transports()) {
         let raw = snapshot
             .visible

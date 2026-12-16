@@ -14,9 +14,7 @@ pub(crate) fn brain_atp_world_tick_mode(
     if completed_waiting_for_durable_permit {
         BrainAtpWorldTickMode::DurabilityHold
     } else {
-        BrainAtpWorldTickMode::Charge {
-            recover: phase_before != SleepPhase::Awake || !schedule_sleep,
-        }
+        BrainAtpWorldTickMode::Charge { recover: phase_before != SleepPhase::Awake || !schedule_sleep }
     }
 }
 

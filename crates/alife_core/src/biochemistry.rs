@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    validate_finite, BiochemicalGraphState, BiochemicalWorkReceipt, CreaturePhenotype,
-    ExperienceSequenceId, GenomeId, HomeostaticSnapshot, NeuralEmission, NeuralEmissionClass,
-    NeuralEmissionFrame, NeuralReceptorFrame, ScaffoldContractError, Tick, Validate,
+    validate_finite, BiochemicalGraphState, BiochemicalWorkReceipt, CreaturePhenotype, ExperienceSequenceId, GenomeId,
+    HomeostaticSnapshot, NeuralEmission, NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorFrame,
+    ScaffoldContractError, Tick, Validate,
 };
 
 pub const MAX_BIOCHEMISTRY_CATCH_UP_STEPS: u32 = 64;
@@ -114,7 +114,6 @@ impl BodyState {
     fn inherited_repair_capacity(phenotype: &CreaturePhenotype) -> f32 {
         clamp01(0.35 + 0.55 * phenotype.body.injury_resistance)
     }
-
     fn age_organs(&mut self, wear: f32) {
         if wear <= 0.0 {
             return;
@@ -132,7 +131,6 @@ impl BodyState {
         }
         self.refresh_compatibility_projections();
     }
-
     fn baseline(phenotype: &CreaturePhenotype) -> Self {
         let energy = clamp01(0.50 + 0.50 * phenotype.body.metabolic_efficiency);
         let organs = OrganKind::ALL.map(|kind| OrganPhysiology {
@@ -155,18 +153,10 @@ impl BodyState {
             },
             exposed_locus: kind as u16 + 1,
         });
-        let mut value = Self {
-            organs,
-            energy,
-            health: 1.0,
-            injury: 0.0,
-            temperature_stress: 0.0,
-            sleeping: false,
-        };
+        let mut value = Self { organs, energy, health: 1.0, injury: 0.0, temperature_stress: 0.0, sleeping: false };
         value.refresh_compatibility_projections();
         value
     }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit prior state and genetic physiology parameters at the body-event boundary"
@@ -187,32 +177,28 @@ impl BodyState {
         let turnover = phenotype.body.metabolic_turnover;
         let digestion = self.organ(OrganKind::Digestive).integrity;
         let recovery = event.sleep_recovery * turnover;
-        let temperature_stress = if !thermal_balance.suppress_sleep_thermal_relief
-            && thermal_balance.passive_relief == 0.0
-        {
-            // Keep the literal legacy arithmetic path, including signed zero.
-            clamp01(
-                self.temperature_stress
-                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
-                    - recovery * 0.20,
-            )
-        } else if thermal_balance.suppress_sleep_thermal_relief {
-            // Candidate V2: continued measured external exposure is not erased
-            // by the inherited sleep-cooling shortcut. Every other sleep effect
-            // still uses `recovery` and the unmodified event below.
-            clamp01(
-                self.temperature_stress
-                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
-                    - thermal_balance.passive_relief,
-            )
-        } else {
-            clamp01(
-                self.temperature_stress
-                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
-                    - recovery * 0.20
-                    - thermal_balance.passive_relief,
-            )
-        };
+        let temperature_stress =
+            if !thermal_balance.suppress_sleep_thermal_relief && thermal_balance.passive_relief == 0.0 {
+                // Keep the literal legacy arithmetic path, including signed zero.
+                clamp01(
+                    self.temperature_stress + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                        - recovery * 0.20,
+                )
+            } else if thermal_balance.suppress_sleep_thermal_relief {
+                // Candidate V2: continued measured external exposure is not erased
+                // by the inherited sleep-cooling shortcut. Every other sleep effect
+                // still uses `recovery` and the unmodified event below.
+                clamp01(
+                    self.temperature_stress + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                        - thermal_balance.passive_relief,
+                )
+            } else {
+                clamp01(
+                    self.temperature_stress + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                        - recovery * 0.20
+                        - thermal_balance.passive_relief,
+                )
+            };
         let mut organs = self.organs;
         for organ in &mut organs {
             let local_damage = match organ.kind {
@@ -228,12 +214,7 @@ impl BodyState {
         // another organ retains integrity.
         let can_repair = organs.iter().any(|organ| organ.integrity > 0.0);
         for organ in &mut organs {
-            let cadence_steps = crossed_boundaries(
-                previous_tick,
-                next_tick,
-                organ.cadence_ticks,
-                max_catch_up_steps,
-            );
+            let cadence_steps = crossed_boundaries(previous_tick, next_tick, organ.cadence_ticks, max_catch_up_steps);
             let event_share = match organ.kind {
                 OrganKind::Locomotor => event.energy * 0.35,
                 OrganKind::NeuralSupport => event.energy * 0.25,
@@ -242,9 +223,7 @@ impl BodyState {
             };
             let nutrition_gain = match organ.kind {
                 OrganKind::Digestive => event.nutrition * phenotype.body.metabolic_efficiency,
-                OrganKind::MetabolicReserve => {
-                    event.nutrition * phenotype.body.metabolic_efficiency * 0.75
-                }
+                OrganKind::MetabolicReserve => event.nutrition * phenotype.body.metabolic_efficiency * 0.75,
                 _ => event.nutrition * phenotype.body.metabolic_efficiency * 0.15,
             };
             let periodic_upkeep = organ.energetic_cost
@@ -252,21 +231,18 @@ impl BodyState {
                 * cadence_steps as f32
                 * energy_use.unwrap_or(1.0)
                 * match organ.kind {
-                    OrganKind::NeuralSupport => {
-                        (crate::ContinuousLocus::midpoint_value(0.52, 0.60)
-                            - phenotype.chemistry.brain_atp_efficiency)
-                            .exp2()
-                    }
-                    OrganKind::Locomotor => (crate::ContinuousLocus::midpoint_value(0.50, 0.57)
-                        - phenotype.body.movement_efficiency)
+                    OrganKind::NeuralSupport => (crate::ContinuousLocus::midpoint_value(0.52, 0.60)
+                        - phenotype.chemistry.brain_atp_efficiency)
                         .exp2(),
+                    OrganKind::Locomotor => {
+                        (crate::ContinuousLocus::midpoint_value(0.50, 0.57) - phenotype.body.movement_efficiency).exp2()
+                    }
                     _ => 1.0,
                 }
                 * turnover
                 * sleep_metabolic_rate;
             // Sleep is not nutrition, including for genomes without repair receptors.
-            organ.energy =
-                clamp01(organ.energy + event_share + nutrition_gain * digestion - periodic_upkeep);
+            organ.energy = clamp01(organ.energy + event_share + nutrition_gain * digestion - periodic_upkeep);
             if can_repair {
                 // Both chemical and legacy repair pay from local reserve.
                 let repair = repair_signal.map_or(recovery * organ.repair_capacity, |signal| {
@@ -277,9 +253,7 @@ impl BodyState {
                 } else {
                     repair
                 };
-                let repair = repair
-                    .min(organ.damage.max(1.0 - organ.integrity))
-                    .min(organ.energy);
+                let repair = repair.min(organ.damage.max(1.0 - organ.integrity)).min(organ.energy);
                 organ.damage = clamp01(organ.damage - repair);
                 organ.integrity = clamp01(organ.integrity + repair);
                 organ.energy -= repair;
@@ -301,15 +275,12 @@ impl BodyState {
         value.refresh_compatibility_projections();
         value
     }
-
     pub const fn organs(&self) -> &[OrganPhysiology; ORGAN_KIND_COUNT] {
         &self.organs
     }
-
     pub fn organ(&self, kind: OrganKind) -> &OrganPhysiology {
         &self.organs[kind as usize]
     }
-
     pub fn set_energy(&mut self, energy: f32) -> Result<(), ScaffoldContractError> {
         if !energy.is_finite() || !(0.0..=1.0).contains(&energy) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
@@ -324,21 +295,16 @@ impl BodyState {
     /// Debit the current body-energy projection from local organ reserves in
     /// proportion to each organ's reserve. This preserves local heterogeneity
     /// while reducing the compatibility mean by the applied debit.
-    pub fn debit_energy_pro_rata(
-        &mut self,
-        requested_debit: f32,
-    ) -> Result<f32, ScaffoldContractError> {
+    pub fn debit_energy_pro_rata(&mut self, requested_debit: f32) -> Result<f32, ScaffoldContractError> {
         validate_finite(requested_debit)?;
         if requested_debit < 0.0 {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.validate_contract()?;
-
         let applied_debit = requested_debit.min(self.energy);
         if applied_debit == 0.0 {
             return Ok(0.0);
         }
-
         let total_energy = self.organs.iter().map(|organ| organ.energy).sum::<f32>();
         let total_debit = applied_debit * ORGAN_KIND_COUNT as f32;
         let scale = (1.0 - total_debit / total_energy).max(0.0);
@@ -348,7 +314,6 @@ impl BodyState {
         self.refresh_compatibility_projections();
         Ok(applied_debit)
     }
-
     pub fn set_health(&mut self, health: f32) -> Result<(), ScaffoldContractError> {
         if !health.is_finite() || !(0.0..=1.0).contains(&health) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
@@ -360,20 +325,14 @@ impl BodyState {
         self.refresh_compatibility_projections();
         Ok(())
     }
-
     fn projected_values(&self) -> (f32, f32, f32, f32) {
         let divisor = ORGAN_KIND_COUNT as f32;
         let energy = self.organs.iter().map(|organ| organ.energy).sum::<f32>() / divisor;
         let health = self.organs.iter().map(|organ| organ.integrity).sum::<f32>() / divisor;
         let injury = self.organs.iter().map(|organ| organ.damage).sum::<f32>() / divisor;
-        let temperature_stress = self
-            .organs
-            .iter()
-            .map(|organ| organ.temperature_stress)
-            .fold(0.0, f32::max);
+        let temperature_stress = self.organs.iter().map(|organ| organ.temperature_stress).fold(0.0, f32::max);
         (energy, health, injury, temperature_stress)
     }
-
     fn refresh_compatibility_projections(&mut self) {
         let (energy, health, injury, temperature_stress) = self.projected_values();
         self.energy = energy;
@@ -381,7 +340,6 @@ impl BodyState {
         self.injury = injury;
         self.temperature_stress = temperature_stress;
     }
-
     pub fn migrate_legacy_v1(
         energy: f32,
         health: f32,
@@ -401,14 +359,7 @@ impl BodyState {
             energetic_cost: 0.1,
             exposed_locus: kind as u16 + 1,
         });
-        let mut value = Self {
-            organs,
-            energy,
-            health,
-            injury,
-            temperature_stress,
-            sleeping,
-        };
+        let mut value = Self { organs, energy, health, injury, temperature_stress, sleeping };
         value.refresh_compatibility_projections();
         value.validate_contract()?;
         Ok(value)
@@ -417,12 +368,7 @@ impl BodyState {
 
 impl Validate for BodyState {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_unit_values(&[
-            self.energy,
-            self.health,
-            self.injury,
-            self.temperature_stress,
-        ])?;
+        validate_unit_values(&[self.energy, self.health, self.injury, self.temperature_stress])?;
         for (index, organ) in self.organs.iter().enumerate() {
             organ.validate_contract()?;
             if organ.kind != OrganKind::ALL[index] {
@@ -467,11 +413,9 @@ impl AwakeRestEventV1 {
         validate_unit_values(&[dose])?;
         Ok(Self { dose })
     }
-
     pub fn dose(self) -> f32 {
         self.dose
     }
-
     pub(crate) fn validate_for(
         self,
         event: BodyEventDelta,
@@ -479,9 +423,7 @@ impl AwakeRestEventV1 {
     ) -> Result<(), ScaffoldContractError> {
         validate_unit_values(&[self.dose])?;
         if self.dose > 0.0
-            && (event.sleep_recovery != 0.0
-                || event.damage != 0.0
-                || !phenotype.supports_awake_rest_recovery_v1())
+            && (event.sleep_recovery != 0.0 || event.damage != 0.0 || !phenotype.supports_awake_rest_recovery_v1())
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -576,7 +518,6 @@ impl PassiveBodyUpkeepPolicy {
     pub const BODY_SIZE_LOAD_SPAN: f32 = 0.20;
     pub const EFFICIENCY_LOAD_BASE: f32 = 1.10;
     pub const EFFICIENCY_LOAD_SPAN: f32 = 0.20;
-
     pub fn reference_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
         let minutes = 10.0 + 50.0 * f64::from(phenotype.body.lifespan_scale.clamp(0.0, 1.0));
         rounded_ticks(minutes * 60.0 * f64::from(crate::WORLD_TICKS_PER_SECOND))
@@ -594,7 +535,6 @@ impl PassiveBodyUpkeepPolicy {
         let end = (next.raw() as f64 - onset).max(0.0);
         ((end - start) * (end + start) / (reference - onset).powi(2)) as f32
     }
-
     pub fn body_has_failed(body: &BodyState) -> bool {
         body.health <= 0.0 || body.energy <= 0.0
     }
@@ -603,11 +543,9 @@ impl PassiveBodyUpkeepPolicy {
     pub fn maximum_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
         Self::reference_lifespan_ticks(phenotype)
     }
-
     pub fn is_terminal(body: &BodyState, _age_ticks: u64, _phenotype: &CreaturePhenotype) -> bool {
         Self::body_has_failed(body)
     }
-
     pub fn is_terminal_with_age_death(
         body: &BodyState,
         _age_ticks: u64,
@@ -616,19 +554,15 @@ impl PassiveBodyUpkeepPolicy {
     ) -> bool {
         Self::body_has_failed(body)
     }
-
     pub fn body_load(phenotype: &CreaturePhenotype) -> f32 {
         (Self::BODY_SIZE_LOAD_BASE + Self::BODY_SIZE_LOAD_SPAN * phenotype.body.size_scale)
-            * (Self::EFFICIENCY_LOAD_BASE
-                - Self::EFFICIENCY_LOAD_SPAN * phenotype.body.metabolic_efficiency)
+            * (Self::EFFICIENCY_LOAD_BASE - Self::EFFICIENCY_LOAD_SPAN * phenotype.body.metabolic_efficiency)
     }
-
     pub fn reserve_horizon_ticks(phenotype: &CreaturePhenotype) -> u64 {
         let reference_ticks = f64::from(Self::REFERENCE_LIFETIME_TICKS);
         // Food reserve and maturation use their own metabolic timescale.
         let reserve_reference = rounded_ticks(
-            reference_ticks
-                * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
+            reference_ticks * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
         ) as f64;
         let body_load = f64::from(Self::body_load(phenotype).max(f32::EPSILON));
         rounded_ticks(
@@ -636,7 +570,6 @@ impl PassiveBodyUpkeepPolicy {
                 .max(f64::from(Self::NO_FOOD_RESERVE_FRACTION) * reserve_reference / body_load),
         )
     }
-
     pub fn upkeep_event(
         phenotype: &CreaturePhenotype,
         cadence: BiochemistryCadence,
@@ -647,12 +580,9 @@ impl PassiveBodyUpkeepPolicy {
         }
         let reserve_horizon_ticks = Self::reserve_horizon_ticks(phenotype).max(1) as f32;
         let baseline_energy = 0.50 + 0.50 * phenotype.body.metabolic_efficiency;
-        let cost = baseline_energy * cadence.metabolism_ticks as f32 / reserve_horizon_ticks
-            * crossed_metabolism_steps as f32;
-        BodyEventDelta {
-            energy: -cost.clamp(0.0, 1.0),
-            ..BodyEventDelta::zero()
-        }
+        let cost =
+            baseline_energy * cadence.metabolism_ticks as f32 / reserve_horizon_ticks * crossed_metabolism_steps as f32;
+        BodyEventDelta { energy: -cost.clamp(0.0, 1.0), ..BodyEventDelta::zero() }
     }
 }
 
@@ -670,27 +600,15 @@ pub struct DevelopmentReadiness {
 }
 
 impl DevelopmentReadiness {
-    fn derive(
-        phenotype: &CreaturePhenotype,
-        age: Tick,
-        last_update_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    fn derive(phenotype: &CreaturePhenotype, age: Tick, last_update_tick: Tick) -> Result<Self, ScaffoldContractError> {
         let state = phenotype.development_state_at(age)?;
         let critical_period_active = !state.open_critical_periods.is_empty();
-        let critical_period_plasticity_bias = state
-            .open_critical_periods
-            .first()
-            .map_or(0.0, |period| period.plasticity_bias.raw());
+        let critical_period_plasticity_bias =
+            state.open_critical_periods.first().map_or(0.0, |period| period.plasticity_bias.raw());
         let maturation = state.maturation.raw();
-        let biochemical_gate = phenotype
-            .development
-            .biochemical_activation_maturation
-            .raw();
-        let biochemical_expression = if biochemical_gate == 0.0 {
-            1.0
-        } else {
-            (maturation / biochemical_gate).clamp(0.0, 1.0)
-        };
+        let biochemical_gate = phenotype.development.biochemical_activation_maturation.raw();
+        let biochemical_expression =
+            if biochemical_gate == 0.0 { 1.0 } else { (maturation / biochemical_gate).clamp(0.0, 1.0) };
         let value = Self {
             last_update_tick,
             age_ticks: age,
@@ -700,11 +618,7 @@ impl DevelopmentReadiness {
             critical_period_plasticity_bias,
             biochemical_expression,
             sleep_maturation_ready: maturation
-                >= phenotype
-                    .brain_genome
-                    .developmental_schedule
-                    .sleep_pressure_maturation_gate
-                    .raw(),
+                >= phenotype.brain_genome.developmental_schedule.sleep_pressure_maturation_gate.raw(),
             migration_ready: maturation >= phenotype.development.migration_checkpoint.raw(),
         };
         value.validate_contract()?;
@@ -715,11 +629,7 @@ impl DevelopmentReadiness {
 impl Validate for DevelopmentReadiness {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         Tick::validate_monotonic(self.last_update_tick, self.age_ticks)?;
-        validate_unit_values(&[
-            self.maturation,
-            self.critical_period_plasticity_bias,
-            self.biochemical_expression,
-        ])
+        validate_unit_values(&[self.maturation, self.critical_period_plasticity_bias, self.biochemical_expression])
     }
 }
 
@@ -742,18 +652,15 @@ impl ReproductionReadiness {
     ) -> (bool, bool, bool) {
         let healthy_enough = body.health >= 0.55 && body.injury <= 0.45;
         let energy_sufficient = body.energy >= 0.35 && homeostasis.drives.brain_atp >= 0.25;
-        let hormone_ready = homeostasis.drives.reproductive_drive
-            >= phenotype.chemistry.reproductive_threshold
+        let hormone_ready = homeostasis.drives.reproductive_drive >= phenotype.chemistry.reproductive_threshold
             && homeostasis.hormones.developmental_hormone >= 0.20;
         (healthy_enough, energy_sufficient, hormone_ready)
     }
-
     fn is_fresh_at_age(&self, age: Tick, reproduction_ticks: u32) -> bool {
         reproduction_ticks > 0
             && age.raw() >= self.last_update_tick.raw()
             && age.raw() - self.last_update_tick.raw() < u64::from(reproduction_ticks)
     }
-
     fn derive(
         last_update_tick: Tick,
         body: BodyState,
@@ -804,10 +711,7 @@ struct PendingPredictionResidualV1 {
 pub struct BiochemistryState {
     // A snapshot of inherited valuation makes sealed credit reproducible without
     // a registry lookup. It cannot drift independently of the phenotype.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::chemistry::BiologicalValueProfile::is_default"
-    )]
+    #[serde(default, skip_serializing_if = "crate::chemistry::BiologicalValueProfile::is_default")]
     value_profile: crate::chemistry::BiologicalValueProfile,
     pub source_genome_id: GenomeId,
     pub tick: Tick,
@@ -826,12 +730,7 @@ impl BiochemistryState {
     pub fn new(phenotype: &CreaturePhenotype, tick: Tick) -> Result<Self, ScaffoldContractError> {
         Self::new_with_age(phenotype, tick, tick)
     }
-
-    pub fn new_with_age(
-        phenotype: &CreaturePhenotype,
-        tick: Tick,
-        age: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new_with_age(phenotype: &CreaturePhenotype, tick: Tick, age: Tick) -> Result<Self, ScaffoldContractError> {
         phenotype.brain_genome.validate_contract()?;
         phenotype.chemistry.endocrine.validate_contract()?;
         let cadence = BiochemistryCadence::early_mammal();
@@ -840,24 +739,13 @@ impl BiochemistryState {
         let development_tick = cadence_boundary(age, cadence.development_ticks);
         let development = DevelopmentReadiness::derive(phenotype, age, development_tick)?;
         let biochemical_expression = development.biochemical_expression;
-        let mut graph_state = BiochemicalGraphState::new(
-            &phenotype.chemistry.biochemical,
-            tick,
-            biochemical_expression,
-        )?;
-        let homeostasis = graph_state.developmental_homeostasis(
-            &phenotype.chemistry.biochemical,
-            development.puberty_reached,
-        )?;
+        let mut graph_state =
+            BiochemicalGraphState::new(&phenotype.chemistry.biochemical, tick, biochemical_expression)?;
+        let homeostasis =
+            graph_state.developmental_homeostasis(&phenotype.chemistry.biochemical, development.puberty_reached)?;
         let reproduction_tick = cadence_boundary(age, cadence.reproduction_ticks);
-        let reproduction = ReproductionReadiness::derive(
-            reproduction_tick,
-            body,
-            &homeostasis,
-            development,
-            0.0,
-            phenotype,
-        )?;
+        let reproduction =
+            ReproductionReadiness::derive(reproduction_tick, body, &homeostasis, development, 0.0, phenotype)?;
         let value = Self {
             source_genome_id: phenotype.source_genome_id,
             value_profile: phenotype.chemistry.biochemical.value_profile(),
@@ -874,7 +762,6 @@ impl BiochemistryState {
         value.validate_against(phenotype)?;
         Ok(value)
     }
-
     pub fn advance(
         &self,
         next_tick: Tick,
@@ -914,7 +801,6 @@ impl BiochemistryState {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub fn advance_with_age(
         &self,
         next_tick: Tick,
@@ -924,7 +810,6 @@ impl BiochemistryState {
     ) -> Result<Self, ScaffoldContractError> {
         self.advance_with_neural_emission(next_tick, next_age, event, None, phenotype)
     }
-
     pub fn advance_with_neural_emission(
         &self,
         next_tick: Tick,
@@ -933,9 +818,7 @@ impl BiochemistryState {
         neural: Option<&NeuralEmissionFrame>,
         phenotype: &CreaturePhenotype,
     ) -> Result<Self, ScaffoldContractError> {
-        self.advance_with_thermal_relief_candidate(
-            next_tick, next_age, event, neural, phenotype, 0.0,
-        )
+        self.advance_with_thermal_relief_candidate(next_tick, next_age, event, neural, phenotype, 0.0)
     }
 
     /// Explicit research input: measured passive thermal-load relief, not sleep,
@@ -955,10 +838,7 @@ impl BiochemistryState {
             event,
             neural,
             phenotype,
-            ThermalBalanceCandidate {
-                passive_relief: thermal_relief,
-                suppress_sleep_thermal_relief: false,
-            },
+            ThermalBalanceCandidate { passive_relief: thermal_relief, suppress_sleep_thermal_relief: false },
         )
     }
 
@@ -996,18 +876,8 @@ impl BiochemistryState {
         thermal_balance: ThermalBalanceCandidate,
         awake_rest: AwakeRestEventV1,
     ) -> Result<Self, ScaffoldContractError> {
-        self.advance_with_organ_aging(
-            next_tick,
-            next_age,
-            event,
-            neural,
-            phenotype,
-            thermal_balance,
-            awake_rest,
-            true,
-        )
+        self.advance_with_organ_aging(next_tick, next_age, event, neural, phenotype, thermal_balance, awake_rest, true)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn advance_with_organ_aging(
         &self,
@@ -1031,13 +901,8 @@ impl BiochemistryState {
         Tick::validate_monotonic(self.tick, next_tick)?;
         Tick::validate_monotonic(self.development.age_ticks, next_age)?;
         Tick::validate_monotonic(next_age, next_tick)?;
-
-        let metabolic_steps = crossed_boundaries(
-            self.tick,
-            next_tick,
-            self.cadence.metabolism_ticks,
-            self.cadence.max_catch_up_steps,
-        );
+        let metabolic_steps =
+            crossed_boundaries(self.tick, next_tick, self.cadence.metabolism_ticks, self.cadence.max_catch_up_steps);
         let development_steps = crossed_boundaries(
             self.development.age_ticks,
             next_age,
@@ -1052,18 +917,13 @@ impl BiochemistryState {
         );
         // Read the previous chemical state once. Body events feed the next chemistry
         // update below, closing the feedback loop without another simulation pass.
-        let (energy_use, repair_signal) = self
-            .graph_state
-            .organ_regulation(&phenotype.chemistry.biochemical)?;
-        let upkeep =
-            PassiveBodyUpkeepPolicy::upkeep_event(phenotype, self.cadence, metabolic_steps);
+        let (energy_use, repair_signal) = self.graph_state.organ_regulation(&phenotype.chemistry.biochemical)?;
+        let upkeep = PassiveBodyUpkeepPolicy::upkeep_event(phenotype, self.cadence, metabolic_steps);
         // Chemical state from the preceding interval regulates basal/organ
         // expenditure. Wake resumes normal expenditure immediately. Actual
         // measured cognitive work is debited separately, never discounted here.
         let sleep_metabolic_rate = if event.sleep_recovery > 0.0 {
-            self.graph_state
-                .sleep_metabolic_rate(&phenotype.chemistry.biochemical)?
-                .unwrap_or(1.0)
+            self.graph_state.sleep_metabolic_rate(&phenotype.chemistry.biochemical)?.unwrap_or(1.0)
         } else {
             1.0
         };
@@ -1073,8 +933,7 @@ impl BiochemistryState {
         let turnover = phenotype.body.metabolic_turnover;
         let event = BodyEventDelta {
             energy: signed_clamp(
-                (event.energy + upkeep.energy * energy_use.unwrap_or(1.0) * sleep_metabolic_rate)
-                    * turnover,
+                (event.energy + upkeep.energy * energy_use.unwrap_or(1.0) * sleep_metabolic_rate) * turnover,
             ),
             ..event
         };
@@ -1090,11 +949,7 @@ impl BiochemistryState {
             thermal_balance,
         );
         if age_organs {
-            body.age_organs(PassiveBodyUpkeepPolicy::senescence_dose(
-                self.development.age_ticks,
-                next_age,
-                phenotype,
-            ));
+            body.age_organs(PassiveBodyUpkeepPolicy::senescence_dose(self.development.age_ticks, next_age, phenotype));
         }
         body.validate_contract()?;
         let development = if development_steps > 0 {
@@ -1104,10 +959,7 @@ impl BiochemistryState {
                 cadence_boundary(next_age, self.cadence.development_ticks),
             )?
         } else {
-            DevelopmentReadiness {
-                age_ticks: next_age,
-                ..self.development
-            }
+            DevelopmentReadiness { age_ticks: next_age, ..self.development }
         };
         let biochemical_expression = development.biochemical_expression;
         let pending_frame = self
@@ -1139,28 +991,23 @@ impl BiochemistryState {
         // The readiness check below receives only actual physical encounters.
         let mut chemical_input = event;
         if event.mate_scent > 0.0 {
-            let (healthy, fueled, _) =
-                ReproductionReadiness::physiological_flags(body, &self.homeostasis, phenotype);
+            let (healthy, fueled, _) = ReproductionReadiness::physiological_flags(body, &self.homeostasis, phenotype);
             if healthy && fueled {
                 let rise = (event.mate_scent - self.homeostasis.drives.reproductive_drive).max(0.0);
-                chemical_input.mating_opportunity =
-                    (event.mating_opportunity + rise * 0.08).min(1.0);
+                chemical_input.mating_opportunity = (event.mating_opportunity + rise * 0.08).min(1.0);
             }
         }
-        let (mut graph_state, biochemical_work) =
-            self.graph_state.advance_with_awake_rest_event_v1(
-                next_tick,
-                body,
-                chemical_input,
-                pending_frame.as_ref().or(neural),
-                &phenotype.chemistry.biochemical,
-                biochemical_expression,
-                awake_rest,
-            )?;
-        let homeostasis = graph_state.developmental_homeostasis(
+        let (mut graph_state, biochemical_work) = self.graph_state.advance_with_awake_rest_event_v1(
+            next_tick,
+            body,
+            chemical_input,
+            pending_frame.as_ref().or(neural),
             &phenotype.chemistry.biochemical,
-            development.puberty_reached,
+            biochemical_expression,
+            awake_rest,
         )?;
+        let homeostasis =
+            graph_state.developmental_homeostasis(&phenotype.chemistry.biochemical, development.puberty_reached)?;
         let reproduction = if reproduction_steps > 0 {
             ReproductionReadiness::derive(
                 cadence_boundary(next_age, self.cadence.reproduction_ticks),
@@ -1180,9 +1027,7 @@ impl BiochemistryState {
                 body,
                 &homeostasis,
                 development,
-                event
-                    .mating_opportunity
-                    .max(self.reproduction.mating_opportunity),
+                event.mating_opportunity.max(self.reproduction.mating_opportunity),
                 phenotype,
             )?
         } else {
@@ -1218,9 +1063,7 @@ impl BiochemistryState {
         self.tick == current_tick
             && self.homeostasis.tick == current_tick
             && self.development.age_ticks == current_age
-            && self
-                .reproduction
-                .is_fresh_at_age(current_age, self.cadence.reproduction_ticks)
+            && self.reproduction.is_fresh_at_age(current_age, self.cadence.reproduction_ticks)
             && self.reproduction.ready
             && self.reproduction.mating_opportunity >= 0.50
             && self.development.puberty_reached
@@ -1229,33 +1072,25 @@ impl BiochemistryState {
             && hormone_ready
             && phenotype.reproduction.fertility > 0.0
     }
-
-    pub fn validate_against(
-        &self,
-        phenotype: &CreaturePhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, phenotype: &CreaturePhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         if self.source_genome_id != phenotype.source_genome_id
             || self.value_profile != phenotype.chemistry.biochemical.value_profile()
         {
             return Err(ScaffoldContractError::InvalidId);
         }
-        self.graph_state
-            .validate_against(&phenotype.chemistry.biochemical)
+        self.graph_state.validate_against(&phenotype.chemistry.biochemical)
     }
 
     /// Charge this parent once per successful conception, independently of hatchling energy.
-    pub fn pay_egg_cost(
-        &mut self,
-        phenotype: &CreaturePhenotype,
-    ) -> Result<f32, ScaffoldContractError> {
+    pub fn pay_egg_cost(&mut self, phenotype: &CreaturePhenotype) -> Result<f32, ScaffoldContractError> {
         self.validate_against(phenotype)?;
         if !self.development.puberty_reached {
             return Err(ScaffoldContractError::InvalidId);
         }
         let mut next = *self;
-        let investment = (0.20 + 0.30 * phenotype.reproduction.parental_investment)
-            .min((next.body.energy - 0.20).max(0.0));
+        let investment =
+            (0.20 + 0.30 * phenotype.reproduction.parental_investment).min((next.body.energy - 0.20).max(0.0));
         let cost = next.body.debit_energy_pro_rata(0.10 * investment)?;
         let graph = &phenotype.chemistry.biochemical;
         if next.graph_state.mating_stimulus(graph) {
@@ -1275,25 +1110,20 @@ impl BiochemistryState {
         *self = next;
         Ok(cost)
     }
-
     pub const fn graph_state(&self) -> &BiochemicalGraphState {
         &self.graph_state
     }
-
     pub const fn value_profile(&self) -> crate::chemistry::BiologicalValueProfile {
         self.value_profile
     }
-
     pub const fn biochemical_work(&self) -> BiochemicalWorkReceipt {
         self.biochemical_work
     }
-
     pub fn neural_receptor_frame(
         &self,
         phenotype: &CreaturePhenotype,
     ) -> Result<NeuralReceptorFrame, ScaffoldContractError> {
-        self.graph_state
-            .neural_receptor_frame(&phenotype.chemistry.biochemical)
+        self.graph_state.neural_receptor_frame(&phenotype.chemistry.biochemical)
     }
 
     /// Applies explicit harness/training chemical overrides while keeping the
@@ -1311,44 +1141,17 @@ impl BiochemistryState {
         let mut next = *self;
         let graph = &phenotype.chemistry.biochemical;
         let drive_targets = [
-            (
-                crate::biochemical_graph::DriveChannel::Hunger,
-                overrides.hunger,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::Fatigue,
-                overrides.fatigue,
-            ),
+            (crate::biochemical_graph::DriveChannel::Hunger, overrides.hunger),
+            (crate::biochemical_graph::DriveChannel::Fatigue, overrides.fatigue),
             (crate::biochemical_graph::DriveChannel::Fear, overrides.fear),
             (crate::biochemical_graph::DriveChannel::Pain, overrides.pain),
-            (
-                crate::biochemical_graph::DriveChannel::Loneliness,
-                overrides.loneliness,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::Curiosity,
-                overrides.curiosity,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::BrainAtp,
-                overrides.brain_atp,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::TemperatureStress,
-                overrides.temperature_stress,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::Reproductive,
-                overrides.reproductive_drive,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::Extension0,
-                overrides.boredom,
-            ),
-            (
-                crate::biochemical_graph::DriveChannel::Extension1,
-                overrides.drive_ext1,
-            ),
+            (crate::biochemical_graph::DriveChannel::Loneliness, overrides.loneliness),
+            (crate::biochemical_graph::DriveChannel::Curiosity, overrides.curiosity),
+            (crate::biochemical_graph::DriveChannel::BrainAtp, overrides.brain_atp),
+            (crate::biochemical_graph::DriveChannel::TemperatureStress, overrides.temperature_stress),
+            (crate::biochemical_graph::DriveChannel::Reproductive, overrides.reproductive_drive),
+            (crate::biochemical_graph::DriveChannel::Extension0, overrides.boredom),
+            (crate::biochemical_graph::DriveChannel::Extension1, overrides.drive_ext1),
         ];
         for (channel, value) in drive_targets {
             if let Some(level) = value {
@@ -1365,22 +1168,10 @@ impl BiochemistryState {
             (crate::EndocrineChannel::Dopamine, overrides.dopamine),
             (crate::EndocrineChannel::Oxytocin, overrides.oxytocin),
             (crate::EndocrineChannel::Serotonin, overrides.serotonin),
-            (
-                crate::EndocrineChannel::Acetylcholine,
-                overrides.acetylcholine,
-            ),
-            (
-                crate::EndocrineChannel::LearningModulator,
-                overrides.learning_modulator,
-            ),
-            (
-                crate::EndocrineChannel::DevelopmentalHormone,
-                overrides.developmental_hormone,
-            ),
-            (
-                crate::EndocrineChannel::SleepPressure,
-                overrides.sleep_pressure,
-            ),
+            (crate::EndocrineChannel::Acetylcholine, overrides.acetylcholine),
+            (crate::EndocrineChannel::LearningModulator, overrides.learning_modulator),
+            (crate::EndocrineChannel::DevelopmentalHormone, overrides.developmental_hormone),
+            (crate::EndocrineChannel::SleepPressure, overrides.sleep_pressure),
             (crate::EndocrineChannel::Extension0, overrides.praise),
             (crate::EndocrineChannel::Extension1, overrides.endo_ext1),
         ];
@@ -1393,9 +1184,7 @@ impl BiochemistryState {
                 )?;
             }
         }
-        next.homeostasis = next
-            .graph_state
-            .developmental_homeostasis(graph, next.development.puberty_reached)?;
+        next.homeostasis = next.graph_state.developmental_homeostasis(graph, next.development.puberty_reached)?;
         if let Some(v) = overrides.hunger {
             next.homeostasis.drives.hunger = v;
         }
@@ -1420,10 +1209,7 @@ impl BiochemistryState {
         if let Some(v) = overrides.temperature_stress {
             next.homeostasis.drives.temperature_stress = v;
         }
-        if let Some(v) = overrides
-            .reproductive_drive
-            .filter(|_| next.development.puberty_reached)
-        {
+        if let Some(v) = overrides.reproductive_drive.filter(|_| next.development.puberty_reached) {
             next.homeostasis.drives.reproductive_drive = v;
         }
         if let Some(v) = overrides.boredom {
@@ -1555,11 +1341,9 @@ impl ChemicalOverrides {
             self.energy,
         ]
     }
-
     pub fn is_empty(&self) -> bool {
         self.all_values().iter().all(Option::is_none)
     }
-
     pub fn merge_from(&mut self, other: &Self) {
         macro_rules! merge {
             ($($field:ident),* $(,)?) => {
@@ -1620,11 +1404,7 @@ impl Validate for BiochemistryState {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
             pulse.source_sequence_id.validate()?;
-            NeuralEmission::new(
-                NeuralEmissionClass::PredictionResidual,
-                pulse.activity,
-                pulse.confidence,
-            )?;
+            NeuralEmission::new(NeuralEmissionClass::PredictionResidual, pulse.activity, pulse.confidence)?;
             if pulse.source_tick != self.tick {
                 return Err(ScaffoldContractError::NonMonotonicTick);
             }
@@ -1695,9 +1475,7 @@ fn signed_clamp(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, MeasuredPhysiologyTransition,
-    };
+    use crate::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, MeasuredPhysiologyTransition};
 
     #[test]
     fn food_relief_is_greater_when_biology_is_hungry_than_when_sated() {
@@ -1708,12 +1486,7 @@ mod tests {
         .unwrap();
         let phenotype = genome.express().unwrap();
         let initial = BiochemistryState::new(&phenotype, Tick(600)).unwrap();
-        let food = BodyEventDelta {
-            energy: 0.3,
-            nutrition: 0.6,
-            ..BodyEventDelta::zero()
-        };
-
+        let food = BodyEventDelta { energy: 0.3, nutrition: 0.6, ..BodyEventDelta::zero() };
         // Both states emerge through the ordinary chemistry and metabolism.
         // The same food is then compared with doing nothing from each state.
         let mut sated = initial;
@@ -1721,18 +1494,13 @@ mod tests {
         hungry.body.set_energy(0.1).unwrap();
         for tick in 601..=603 {
             sated = sated.advance(Tick(tick), food, &phenotype).unwrap();
-            hungry = hungry
-                .advance(Tick(tick), BodyEventDelta::zero(), &phenotype)
-                .unwrap();
+            hungry = hungry.advance(Tick(tick), BodyEventDelta::zero(), &phenotype).unwrap();
         }
         assert!(hungry.homeostasis.drives.hunger > 0.5);
         assert!(sated.homeostasis.drives.hunger <= 0.05);
-
         let reward = |before: BiochemistryState, event: BodyEventDelta| {
             let after = before.advance(Tick(604), event, &phenotype).unwrap();
-            MeasuredPhysiologyTransition::new(before, after)
-                .unwrap()
-                .homeostatic_improvement()
+            MeasuredPhysiologyTransition::new(before, after).unwrap().homeostatic_improvement()
         };
         let sated_food_relief = reward(sated, food) - reward(sated, BodyEventDelta::zero());
         let hungry_food_relief = reward(hungry, food) - reward(hungry, BodyEventDelta::zero());
@@ -1755,11 +1523,7 @@ mod tests {
         let mut body = BodyState::baseline(&phenotype);
         body.set_health(0.01).unwrap();
         body.set_energy(0.8).unwrap();
-        let event = BodyEventDelta {
-            damage: 1.0,
-            sleep_recovery: 1.0,
-            ..BodyEventDelta::zero()
-        };
+        let event = BodyEventDelta { damage: 1.0, sleep_recovery: 1.0, ..BodyEventDelta::zero() };
         let run = |body: BodyState, event, repair| {
             body.apply_event(
                 Tick(0),
@@ -1780,16 +1544,8 @@ mod tests {
             let after = run(body, event, repair);
             assert_eq!(after, without_repair);
             assert!(PassiveBodyUpkeepPolicy::is_terminal(&after, 12, &phenotype));
-
             // Loading or advancing an already terminal body cannot revive it.
-            let after = run(
-                without_repair,
-                BodyEventDelta {
-                    sleep_recovery: 1.0,
-                    ..BodyEventDelta::zero()
-                },
-                repair,
-            );
+            let after = run(without_repair, BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() }, repair);
             assert_eq!(after.health, 0.0);
         }
     }
@@ -1803,7 +1559,6 @@ mod tests {
         .unwrap();
         let phenotype = genome.express().unwrap();
         let mut state = BiochemistryState::new(&phenotype, Tick(10)).unwrap();
-
         let overrides = ChemicalOverrides {
             hunger: Some(0.85),
             pain: Some(0.10),
@@ -1814,11 +1569,8 @@ mod tests {
             energy: Some(0.45),
             ..ChemicalOverrides::default()
         };
-        state
-            .apply_chemical_overrides(&phenotype, &overrides)
-            .unwrap();
+        state.apply_chemical_overrides(&phenotype, &overrides).unwrap();
         state.validate_against(&phenotype).unwrap();
-
         assert!((state.homeostasis.drives.hunger - 0.85).abs() < 1e-6);
         assert!((state.homeostasis.drives.pain - 0.10).abs() < 1e-6);
         assert!((state.homeostasis.drives.temperature_stress - 0.75).abs() < 1e-6);
@@ -1826,21 +1578,14 @@ mod tests {
         assert!((state.homeostasis.hormones.adrenaline - 0.90).abs() < 1e-6);
         assert!((state.homeostasis.hormones.cortisol - 0.60).abs() < 1e-6);
         assert!((state.body.energy - 0.45).abs() < 1e-6);
-
         let receptors = state.neural_receptor_frame(&phenotype).unwrap();
         assert!(
             receptors.activation_for(crate::NeuralReceptorClass::RegionalExcitability) >= 0.85,
             "adrenaline override should update underlying species concentration and neural receptors"
         );
-
-        let legacy: ChemicalOverrides =
-            serde_json::from_str(r#"{"thirst":0.65}"#).expect("legacy thirst alias");
+        let legacy: ChemicalOverrides = serde_json::from_str(r#"{"thirst":0.65}"#).expect("legacy thirst alias");
         assert_eq!(legacy.drive_ext1, Some(0.65));
-
-        let bad = ChemicalOverrides {
-            hunger: Some(1.2),
-            ..ChemicalOverrides::default()
-        };
+        let bad = ChemicalOverrides { hunger: Some(1.2), ..ChemicalOverrides::default() };
         assert!(state.apply_chemical_overrides(&phenotype, &bad).is_err());
     }
 }

@@ -5,9 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alife_core::{
-    CanonicalDigestBuilder, OrganismId, ScaffoldContractError, Tick, TrackedObjectId,
-};
+use alife_core::{CanonicalDigestBuilder, OrganismId, ScaffoldContractError, Tick, TrackedObjectId};
 use serde::{Deserialize, Serialize};
 
 pub const PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION: u16 = 1;
@@ -34,14 +32,11 @@ pub struct PhysicalTrackingProvenance {
 
 impl PhysicalTrackingProvenance {
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION
-            || self.spawn_sequence == 0
-        {
+        if self.schema_version != PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION || self.spawn_sequence == 0 {
             return Err(ScaffoldContractError::InvalidId);
         }
         Ok(())
     }
-
     pub fn canonical_key(&self) -> PhysicalTrackingKey {
         let mut bytes = Vec::with_capacity(PHYSICAL_TRACKING_DOMAIN.len() + 30);
         bytes.extend_from_slice(PHYSICAL_TRACKING_DOMAIN);
@@ -50,7 +45,6 @@ impl PhysicalTrackingProvenance {
         bytes.extend_from_slice(&self.zone_id.to_le_bytes());
         bytes.extend_from_slice(&self.spawn_sequence.to_le_bytes());
         bytes.extend_from_slice(&self.lineage_key.to_le_bytes());
-
         let mut first = TRACKING_STREAM_SEED_A;
         let mut second = TRACKING_STREAM_SEED_B;
         for chunk in bytes.chunks(8) {
@@ -74,13 +68,8 @@ pub struct StablePhysicalDescriptor(pub [f32; 15]);
 impl StablePhysicalDescriptor {
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let values = &self.0;
-        if values[..9]
-            .iter()
-            .chain(values[13..].iter())
-            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-            || values[9..13]
-                .iter()
-                .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
+        if values[..9].iter().chain(values[13..].iter()).any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            || values[9..13].iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
         {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
@@ -118,7 +107,6 @@ impl TrackedObjectRegistrySaveState {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.organism_id.validate()?;
-
         let initial_id = initial_tracked_object_id(self.world_seed, self.organism_id.raw());
         let mut previous_key = None;
         let mut seen_ids = BTreeSet::new();
@@ -141,11 +129,7 @@ impl TrackedObjectRegistrySaveState {
             }
             previous_key = Some(record.tracking_key);
         }
-
-        let highest_id = seen_ids
-            .last()
-            .copied()
-            .unwrap_or(initial_id.saturating_sub(1));
+        let highest_id = seen_ids.last().copied().unwrap_or(initial_id.saturating_sub(1));
         if self.next_id < initial_id || self.next_id <= highest_id {
             return Err(ScaffoldContractError::TrackedObjectIdentityExhausted);
         }
@@ -186,13 +170,8 @@ impl TrackedObjectRegistry {
         if !(1..=DEFAULT_TRACKED_OBJECT_CAPACITY_PER_ORGANISM).contains(&per_organism_capacity) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        Ok(Self {
-            world_seed,
-            per_organism_capacity,
-            organisms: BTreeMap::new(),
-        })
+        Ok(Self { world_seed, per_organism_capacity, organisms: BTreeMap::new() })
     }
-
     pub fn observe(
         &mut self,
         observer: OrganismId,
@@ -202,8 +181,7 @@ impl TrackedObjectRegistry {
     ) -> Result<TrackedObjectObservationReceipt, ScaffoldContractError> {
         let mut candidate = self.staged_observer(observer)?;
         let before_digest = candidate.canonical_digest();
-        let (tracked_object_id, inserted, evicted) =
-            candidate.observe(provenance, descriptor, tick)?;
+        let (tracked_object_id, inserted, evicted) = candidate.observe(provenance, descriptor, tick)?;
         let receipt = TrackedObjectObservationReceipt {
             organism_id_raw: observer.raw(),
             tracked_object_id,
@@ -217,31 +195,16 @@ impl TrackedObjectRegistry {
         self.organisms.insert(observer.raw(), candidate);
         Ok(receipt)
     }
-
-    fn staged_observer(
-        &self,
-        observer: OrganismId,
-    ) -> Result<OrganismTrackedObjects, ScaffoldContractError> {
+    fn staged_observer(&self, observer: OrganismId) -> Result<OrganismTrackedObjects, ScaffoldContractError> {
         observer.validate()?;
-        Ok(self
-            .organisms
-            .get(&observer.raw())
-            .cloned()
-            .unwrap_or_else(|| {
-                OrganismTrackedObjects::new(
-                    observer.raw(),
-                    self.world_seed,
-                    self.per_organism_capacity,
-                )
-            }))
+        Ok(self.organisms.get(&observer.raw()).cloned().unwrap_or_else(|| {
+            OrganismTrackedObjects::new(observer.raw(), self.world_seed, self.per_organism_capacity)
+        }))
     }
-
     pub(crate) fn observe_batch(
         &mut self,
         observer: OrganismId,
-        observations: impl IntoIterator<
-            Item = (PhysicalTrackingProvenance, StablePhysicalDescriptor, Tick),
-        >,
+        observations: impl IntoIterator<Item = (PhysicalTrackingProvenance, StablePhysicalDescriptor, Tick)>,
     ) -> Result<Vec<TrackedObjectId>, ScaffoldContractError> {
         let mut candidate = self.staged_observer(observer)?;
         let mut ids = Vec::new();
@@ -253,40 +216,23 @@ impl TrackedObjectRegistry {
         }
         Ok(ids)
     }
-
-    pub fn records_for(
-        &self,
-        observer: OrganismId,
-    ) -> Option<impl ExactSizeIterator<Item = &TrackedObjectRecord>> {
-        self.organisms
-            .get(&observer.raw())
-            .map(|state| state.records_by_key.values())
+    pub fn records_for(&self, observer: OrganismId) -> Option<impl ExactSizeIterator<Item = &TrackedObjectRecord>> {
+        self.organisms.get(&observer.raw()).map(|state| state.records_by_key.values())
     }
-
-    pub fn record(
-        &self,
-        observer: OrganismId,
-        tracked_object_id: TrackedObjectId,
-    ) -> Option<&TrackedObjectRecord> {
+    pub fn record(&self, observer: OrganismId, tracked_object_id: TrackedObjectId) -> Option<&TrackedObjectRecord> {
         self.organisms
             .get(&observer.raw())?
             .records_by_key
             .values()
             .find(|record| record.tracked_object_id == tracked_object_id)
     }
-
     pub const fn world_seed(&self) -> u64 {
         self.world_seed
     }
-
     pub const fn per_organism_capacity(&self) -> u32 {
         self.per_organism_capacity
     }
-
-    pub fn save_state(
-        &self,
-        observer: OrganismId,
-    ) -> Result<TrackedObjectRegistrySaveState, ScaffoldContractError> {
+    pub fn save_state(&self, observer: OrganismId) -> Result<TrackedObjectRegistrySaveState, ScaffoldContractError> {
         observer.validate()?;
         let observer_raw = observer.raw();
         let state = self.organisms.get(&observer_raw);
@@ -295,26 +241,18 @@ impl TrackedObjectRegistry {
             world_seed: self.world_seed,
             organism_id: observer,
             capacity: self.per_organism_capacity,
-            next_id: state.map_or_else(
-                || initial_tracked_object_id(self.world_seed, observer_raw),
-                |state| state.next_id,
-            ),
-            records: state.map_or_else(Vec::new, |state| {
-                state.records_by_key.values().copied().collect()
-            }),
+            next_id: state
+                .map_or_else(|| initial_tracked_object_id(self.world_seed, observer_raw), |state| state.next_id),
+            records: state.map_or_else(Vec::new, |state| state.records_by_key.values().copied().collect()),
         };
         saved.validate_contract()?;
         Ok(saved)
     }
-
-    pub fn from_save_state(
-        saved: TrackedObjectRegistrySaveState,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_save_state(saved: TrackedObjectRegistrySaveState) -> Result<Self, ScaffoldContractError> {
         let world_seed = saved.world_seed;
         let capacity = saved.capacity;
         Self::from_save_states(world_seed, capacity, [saved])
     }
-
     pub fn from_save_states(
         world_seed: u64,
         per_organism_capacity: u32,
@@ -345,11 +283,7 @@ impl TrackedObjectRegistry {
                 return Err(ScaffoldContractError::MismatchedCreatureId);
             }
         }
-        Ok(Self {
-            world_seed,
-            per_organism_capacity,
-            organisms,
-        })
+        Ok(Self { world_seed, per_organism_capacity, organisms })
     }
 }
 
@@ -363,7 +297,6 @@ impl OrganismTrackedObjects {
             records_by_key: BTreeMap::new(),
         }
     }
-
     fn observe(
         &mut self,
         provenance: PhysicalTrackingProvenance,
@@ -376,7 +309,6 @@ impl OrganismTrackedObjects {
             return Err(ScaffoldContractError::InvalidId);
         }
         let tracking_key = provenance.canonical_key();
-
         if let Some(existing) = self.records_by_key.get_mut(&tracking_key) {
             if tick.raw() < existing.last_seen_tick.raw() {
                 return Err(ScaffoldContractError::NonMonotonicTick);
@@ -386,33 +318,19 @@ impl OrganismTrackedObjects {
             let tracked_object_id = existing.tracked_object_id;
             return Ok((tracked_object_id, false, None));
         }
-
         let tracked_object_id = TrackedObjectId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::TrackedObjectIdentityExhausted)?;
-
+        self.next_id = self.next_id.checked_add(1).ok_or(ScaffoldContractError::TrackedObjectIdentityExhausted)?;
         let evicted = if self.records_by_key.len() == self.capacity as usize {
             let key = self
                 .records_by_key
                 .iter()
-                .min_by_key(|(key, record)| {
-                    (
-                        record.last_seen_tick.raw(),
-                        record.tracked_object_id.raw(),
-                        **key,
-                    )
-                })
+                .min_by_key(|(key, record)| (record.last_seen_tick.raw(), record.tracked_object_id.raw(), **key))
                 .map(|(key, _)| *key)
                 .expect("positive capacity has an eviction target");
-            self.records_by_key
-                .remove(&key)
-                .map(|record| record.tracked_object_id)
+            self.records_by_key.remove(&key).map(|record| record.tracked_object_id)
         } else {
             None
         };
-
         self.records_by_key.insert(
             tracking_key,
             TrackedObjectRecord {
@@ -425,7 +343,6 @@ impl OrganismTrackedObjects {
         );
         Ok((tracked_object_id, true, evicted))
     }
-
     fn canonical_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(TRACKED_OBJECT_STATE_DOMAIN);
         digest.write_u64(self.organism_id_raw);
@@ -444,9 +361,7 @@ impl OrganismTrackedObjects {
             digest.write_u64(record.tracking_provenance.lineage_key);
             digest.write_u64(record.last_seen_tick.raw());
             for value in record.stable_physical_descriptor.0 {
-                digest
-                    .write_f32(value)
-                    .expect("validated tracked descriptors are finite");
+                digest.write_f32(value).expect("validated tracked descriptors are finite");
             }
         }
         digest.finish256()
@@ -454,8 +369,7 @@ impl OrganismTrackedObjects {
 }
 
 pub fn initial_tracked_object_id(world_seed: u64, organism_id_raw: u64) -> u64 {
-    1 + (splitmix64(world_seed ^ organism_id_raw.rotate_left(23) ^ INITIAL_TRACKED_ID_DOMAIN)
-        & 0x0000_FFFF_FFFF_FFFF)
+    1 + (splitmix64(world_seed ^ organism_id_raw.rotate_left(23) ^ INITIAL_TRACKED_ID_DOMAIN) & 0x0000_FFFF_FFFF_FFFF)
 }
 
 fn splitmix64(mut value: u64) -> u64 {
@@ -468,7 +382,6 @@ fn splitmix64(mut value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn provenance(spawn_sequence: u64) -> PhysicalTrackingProvenance {
         PhysicalTrackingProvenance {
             schema_version: PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
@@ -478,7 +391,6 @@ mod tests {
             lineage_key: 0,
         }
     }
-
     fn descriptor() -> StablePhysicalDescriptor {
         StablePhysicalDescriptor([0.0; 15])
     }
@@ -487,18 +399,12 @@ mod tests {
     fn failed_observation_batch_preserves_the_observer_registry() {
         let observer = OrganismId(1);
         let mut registry = TrackedObjectRegistry::new(77, 4).unwrap();
-        registry
-            .observe(observer, provenance(2), descriptor(), Tick::new(10))
-            .unwrap();
+        registry.observe(observer, provenance(2), descriptor(), Tick::new(10)).unwrap();
         let before = registry.save_state(observer).unwrap();
-
         assert!(registry
             .observe_batch(
                 observer,
-                [
-                    (provenance(1), descriptor(), Tick::new(5)),
-                    (provenance(2), descriptor(), Tick::new(9)),
-                ],
+                [(provenance(1), descriptor(), Tick::new(5)), (provenance(2), descriptor(), Tick::new(9))],
             )
             .is_err());
         assert_eq!(registry.save_state(observer).unwrap(), before);

@@ -66,7 +66,7 @@ its slower timing in this run is reported rather than attributed to a learner
 change. Interleaving reduces ordering bias but does not eliminate VM variability.
 Component medians do not sum to a process median. There is no confidence interval, long-life scaling result, behavioral learning claim or GPU speed claim.
 
-[Raw samples, phase scopes, source/binary hashes and output hashes](20261103-cpu-private-seal.json)
+[Raw samples, phase scopes, source/binary hashes and output hashes](https://github.com/BobertNeek/A-Life/blob/340e9017f466ec9099a6953223c5beeb206f38ad/docs/performance/20261103-cpu-private-seal.json)
 include every CLI trial. The one-off native benchmark also preserves seven
 learner samples per profile: learner medians changed from 159.92 / 198.89 ms
 to 182.14 / 244.52 ms in those sequential runs, another reason not to attribute

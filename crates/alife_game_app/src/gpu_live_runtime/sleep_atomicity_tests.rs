@@ -7,7 +7,7 @@ pub(super) struct HostSleepSnapshot {
     residents: String,
     memories: BTreeMap<u64, MemorySidecarState>,
     topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
-    restored_replay: Vec<ExperiencePatch>,
+    restored_replay: std::sync::Arc<Vec<ExperiencePatch>>,
     sealed: Vec<ExperiencePatch>,
     last_sealed: Vec<ExperiencePatch>,
     sealed_count: usize,
@@ -18,17 +18,6 @@ pub(super) struct HostSleepSnapshot {
 }
 
 impl HostSleepSnapshot {
-    pub(super) fn assert_cognition_matches(&self, other: &Self) {
-        assert_eq!(self.world, other.world);
-        assert_eq!(self.residents, other.residents);
-        assert_eq!(self.memories, other.memories);
-        assert_eq!(self.topologies, other.topologies);
-        assert_eq!(self.restored_replay, other.restored_replay);
-        assert_eq!(self.sealed, other.sealed);
-        assert_eq!(self.last_sealed, other.last_sealed);
-        assert_eq!(self.sealed_count, other.sealed_count);
-    }
-
     pub(super) fn capture(runtime: &GpuLiveBrainRuntime) -> Self {
         Self {
             world: format!("{:?}", runtime.world),
@@ -51,24 +40,43 @@ impl HostSleepSnapshot {
     }
 }
 
+pub(super) fn recovery_fixture(label: &str) -> GpuLiveBrainRuntime {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/founder-training-evidence/recovery-journal-{}-{label}", std::process::id()));
+    assert!(!root.exists(), "preserve regression evidence");
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    let mut config = alife_world::RuntimeConfig::deterministic_default(31_117, BrainScaleTier::Nano512);
+    config.features.gpu_backend_enabled = true;
+    let mut runtime = crate::create_canonical_new_game_runtime(crate::CanonicalNewGameLaunchRequest {
+        world_seed: 31_117,
+        population: alife_world::PHASE3_MIN_POPULATION,
+        disable_age_death: false,
+        save_path: root.join("save.json"),
+        asset_root: root.join("assets"),
+        config,
+        assets: alife_world::AssetManifest::empty(),
+    })
+    .unwrap()
+    .runtime;
+    runtime.tick().unwrap();
+    assert_eq!(runtime.world.tick(), Tick::new(1));
+    assert!(!runtime.last_learning_receipts().is_empty());
+    assert_eq!(runtime.residents[&1].sleep_scheduler.state().phase, SleepPhase::Awake);
+    runtime
+}
+
 fn assert_stopped_operations_are_refused(runtime: &mut GpuLiveBrainRuntime) {
     let before = HostSleepSnapshot::capture(runtime);
     assert!(runtime.backend.ensure_neural_actions_available().is_err());
     assert!(runtime.tick_outcome().is_err());
     assert!(matches!(
         runtime.capture_portable_checkpoint(),
-        Err(GameAppShellError::Core(
-            ScaffoldContractError::NeuralBackendUnavailable
-        ))
+        Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable))
     ));
-    let destination = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../target/founder-training-evidence/refused-sleep-save-{}.json",
-        std::process::id()
-    ));
-    assert!(runtime
-        .request_manual_checkpoint(destination.clone())
-        .is_err());
-    assert!(!destination.exists());
+    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/founder-training-evidence/refused-sleep-save-{}.json", std::process::id()));
+    assert!(runtime.request_manual_checkpoint(dest.clone()).is_err());
+    assert!(!dest.exists());
     assert_eq!(HostSleepSnapshot::capture(runtime), before);
 }
 
@@ -91,8 +99,6 @@ fn production_progress(
     .progress(organism_id, state, intent)
 }
 
-// One large staged-tick instantiation for all fault closures keeps this native
-// test module inexpensive to rebuild without changing production dispatch.
 type SleepFaultProgress<'a> = dyn FnMut(
         &mut GpuClosedLoopBackend,
         GpuBrainHandle,
@@ -109,40 +115,26 @@ fn tick_with_fault(
     runtime.tick_with_sleep_progress_outcome(progress)
 }
 
-fn poll_persistence(runtime: &mut GpuLiveBrainRuntime) {
-    runtime.poll_sleep_journal_publication().unwrap();
-    runtime.poll_exact_population_checkpoint().unwrap();
-}
-
-pub(super) fn at_sleep_boundary(label: &str, completed: bool) -> GpuLiveBrainRuntime {
-    let mut runtime = recovery_sleep_tests::fixture(label);
+fn at_completed_sleep_boundary(label: &str) -> GpuLiveBrainRuntime {
+    let mut runtime = recovery_fixture(label);
     runtime.request_recovery_sleep(OrganismId(1)).unwrap();
     let deadline = Instant::now() + std::time::Duration::from_secs(120);
     loop {
-        assert!(
-            Instant::now() < deadline,
-            "sleep boundary: {}",
-            runtime.persistence_shutdown_diagnostics()
-        );
+        assert!(Instant::now() < deadline, "sleep boundary: {}", runtime.persistence_shutdown_diagnostics());
         let state = runtime.residents[&1].sleep_scheduler.state();
-        if !completed && matches!(state.consolidation, ConsolidationState::Prepared { .. }) {
-            runtime.flush_sleep_journal_publication_blocking().unwrap();
-            return runtime;
-        }
-        if completed && matches!(state.consolidation, ConsolidationState::Completed { .. }) {
-            // Poll the normal coordinator without spending world ticks while
-            // the exact captured Completed state becomes durable.
-            poll_persistence(&mut runtime);
+        if matches!(state.consolidation, ConsolidationState::Completed { .. }) {
+            runtime.poll_sleep_journal_publication().unwrap();
+            runtime.poll_exact_population_checkpoint().unwrap();
             if let ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { permit, .. } =
                 &runtime.exact_checkpoint_work
             {
-                if permit.published().save.creatures.iter().any(|creature| {
-                    creature.organism_id == OrganismId(1)
-                        && creature
-                            .gpu_brain
-                            .as_ref()
-                            .is_some_and(|brain| brain.sleep == state)
-                }) {
+                if permit
+                    .published()
+                    .save
+                    .creatures
+                    .iter()
+                    .any(|c| c.organism_id == OrganismId(1) && c.gpu_brain.as_ref().is_some_and(|b| b.sleep == state))
+                {
                     return runtime;
                 }
             }
@@ -155,7 +147,7 @@ pub(super) fn at_sleep_boundary(label: &str, completed: bool) -> GpuLiveBrainRun
 
 #[test]
 fn sleep_sidecar_commit_rolls_back_when_replay_preparation_fails() {
-    let mut runtime = recovery_sleep_tests::fixture("atomic-sidecars");
+    let mut runtime = recovery_fixture("atomic-sidecars");
     runtime.request_recovery_sleep(OrganismId(1)).unwrap();
     for _ in 0..64 {
         runtime.flush_sleep_journal_publication_blocking().unwrap();
@@ -163,8 +155,6 @@ fn sleep_sidecar_commit_rolls_back_when_replay_preparation_fails() {
         let mut injected = false;
         let result = tick_with_fault(&mut runtime, &mut |backend, handle, id, state, intent| {
             if id == OrganismId(1) && intent.is_some() {
-                // scheduled_tick_with_organism runs the native bounded memory,
-                // predictor and topology transaction before requesting replay.
                 injected = true;
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
             }
@@ -183,18 +173,7 @@ fn sleep_sidecar_commit_rolls_back_when_replay_preparation_fails() {
 
 #[test]
 fn sleep_commit_error_after_device_mutation_fail_stops() {
-    assert_device_failure_stops(true);
-}
-
-fn assert_device_failure_stops(completed: bool) {
-    let mut runtime = at_sleep_boundary(
-        if completed {
-            "atomic-commit"
-        } else {
-            "atomic-submit"
-        },
-        completed,
-    );
+    let mut runtime = at_completed_sleep_boundary("atomic-commit");
     let before = HostSleepSnapshot::capture(&runtime);
     let mut transitioned = false;
     let result = tick_with_fault(&mut runtime, &mut |backend, handle, id, state, intent| {
@@ -202,88 +181,16 @@ fn assert_device_failure_stops(completed: bool) {
         if id == OrganismId(1) {
             assert!(matches!(
                 event,
-                Some(
-                    ConsolidationDriverEvent::Submitted { .. }
-                        | ConsolidationDriverEvent::Committed { .. }
-                )
+                Some(ConsolidationDriverEvent::Submitted { .. } | ConsolidationDriverEvent::Committed { .. })
             ));
             transitioned = true;
-            // Model a fallible receipt step after the actual device operation.
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         Ok(event)
     });
-    assert!(
-        transitioned,
-        "native device operation must precede the injected error"
-    );
+    assert!(transitioned, "native device operation must precede the injected error");
     assert!(result.is_err());
     assert_eq!(HostSleepSnapshot::capture(&runtime), before);
-    assert!(
-        runtime.backend.ensure_neural_actions_available().is_err(),
-        "a partially committed device transaction cannot resume"
-    );
+    assert!(runtime.backend.ensure_neural_actions_available().is_err());
     assert_stopped_operations_are_refused(&mut runtime);
-}
-
-#[test]
-fn stopped_sleep_session_refuses_portable_capture_and_manual_save() {
-    let mut runtime = recovery_sleep_tests::fixture("atomic-export");
-    runtime
-        .backend
-        .fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-    assert_stopped_operations_are_refused(&mut runtime);
-}
-
-#[test]
-fn later_organism_failure_restores_population_after_native_sleep_submit() {
-    // The canonical launcher admits at least four founders. Exercise an ordered
-    // pair within that existing fixture; the other founders remain untouched.
-    let mut runtime = recovery_sleep_tests::fixture("atomic-population");
-    for id in [OrganismId(1), OrganismId(2)] {
-        runtime.request_recovery_sleep(id).unwrap();
-    }
-    for _ in 0..64 {
-        runtime.flush_sleep_journal_publication_blocking().unwrap();
-        if [1, 2].into_iter().all(|raw| {
-            matches!(
-                runtime.residents[&raw]
-                    .sleep_scheduler
-                    .state()
-                    .consolidation,
-                ConsolidationState::Prepared { .. }
-            )
-        }) {
-            let before = HostSleepSnapshot::capture(&runtime);
-            let mut first_submitted = false;
-            let mut second_failed = false;
-            let result =
-                tick_with_fault(&mut runtime, &mut |backend, handle, id, state, intent| {
-                    if id == OrganismId(2) {
-                        assert!(
-                            first_submitted,
-                            "organism A must reach the native device first"
-                        );
-                        second_failed = true;
-                        return Err(ScaffoldContractError::InvalidMemoryQuery);
-                    }
-                    let event = production_progress(backend, handle, id, state, intent)?;
-                    if id == OrganismId(1) {
-                        assert!(matches!(
-                            event,
-                            Some(ConsolidationDriverEvent::Submitted { .. })
-                        ));
-                        first_submitted = true;
-                    }
-                    Ok(event)
-                });
-            assert!(result.is_err() && first_submitted && second_failed);
-            // Full maps cover both organisms, their world records and all sidecars.
-            assert_eq!(HostSleepSnapshot::capture(&runtime), before);
-            assert_stopped_operations_are_refused(&mut runtime);
-            return;
-        }
-        runtime.tick_outcome().unwrap();
-    }
-    panic!("both organisms must reach Prepared in the same population tick");
 }

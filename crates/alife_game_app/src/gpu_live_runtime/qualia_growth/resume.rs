@@ -1,18 +1,15 @@
 //! Exact, explicitly selected research continuation. Normal save admission
 //! keeps its promoted-class checks.
 use alife_core::{
-    ExperiencePatch, LanguageGroundingLedger, MemoryCompactionCheckpoint, MemorySidecarState,
-    PassiveLifeStatistics, PortableMemoryBankAssetV2, PortableTopologySidecarAssetV1, SleepPhase,
-    TopologySidecar,
+    ExperiencePatch, LanguageGroundingLedger, MemoryCompactionCheckpoint, MemorySidecarState, PassiveLifeStatistics,
+    PortableMemoryBankAssetV2, PortableTopologySidecarAssetV1, SleepPhase, TopologySidecar,
 };
-use alife_world::{
-    ExactCognitiveCheckpointState, PortableSaveFile, TrackedObjectRegistrySaveState, WorldSaveState,
-};
+use alife_world::{ExactCognitiveCheckpointState, PortableSaveFile, TrackedObjectRegistrySaveState, WorldSaveState};
 
 use super::*;
 use crate::gpu_live_runtime::{
-    gpu_sleep_state_label, replay_patches_for_checkpoint, synchronize_resident_from_record,
-    GpuSleepScheduler, StoredCognitiveContext,
+    gpu_sleep_state_label, replay_patches_for_checkpoint, synchronize_resident_from_record, GpuSleepScheduler,
+    StoredCognitiveContext,
 };
 use alife_runtime::canonical_preparation::sleep_consolidation_config_for;
 use std::sync::Arc;
@@ -101,12 +98,9 @@ impl GpuLiveBrainRuntime {
         let resident = self.residents.get(&raw).ok_or_else(invalid)?;
         let memory = self.memories.get(&raw).ok_or_else(invalid)?;
         let concepts = self.topologies.get(&raw).ok_or_else(invalid)?;
-        let cognitive =
-            self.exact_cognitive_state_for_checkpoint(organism, handle, resident, tick)?;
+        let cognitive = self.exact_cognitive_state_for_checkpoint(organism, handle, resident, tick)?;
         let topology = self.backend.checkpoint_v11(handle)?;
-        if cognitive.sleep_state.phase != SleepPhase::Awake
-            || topology.pending_lifetime_synapse.is_some()
-        {
+        if cognitive.sleep_state.phase != SleepPhase::Awake || topology.pending_lifetime_synapse.is_some() {
             return Err(invalid().into());
         }
         let active = self.backend.snapshot_brain(handle, tick)?;
@@ -170,11 +164,7 @@ impl GpuLiveBrainRuntime {
         let handle = self.evidence_handle(organism)?;
         let raw = organism.raw();
         let resident = self.residents.get(&raw).ok_or_else(invalid)?;
-        let old = self
-            .world
-            .organism_registry()
-            .get(organism)
-            .ok_or_else(invalid)?;
+        let old = self.world.organism_registry().get(organism).ok_or_else(invalid)?;
         let phenotype = resident.phenotype.clone();
         let snapshot = GpuBrainCheckpointSnapshot::try_from_parts(input.snapshot)?;
         let tick = input.world.tick;
@@ -205,11 +195,7 @@ impl GpuLiveBrainRuntime {
             .world
             .organism_records
             .as_ref()
-            .and_then(|records| {
-                records
-                    .iter()
-                    .find(|record| record.organism_id() == organism)
-            })
+            .and_then(|records| records.iter().find(|record| record.organism_id() == organism))
             .ok_or_else(invalid)?;
         if body.world_entity_id() != old.world_entity_id()
             || body.genome() != old.genome()
@@ -236,10 +222,8 @@ impl GpuLiveBrainRuntime {
             input.staged_memory,
         )?;
         let concepts = TopologySidecar::restore_portable(input.concepts)?;
-        let sleep = GpuSleepScheduler::restore(
-            sleep_consolidation_config_for(&phenotype)?,
-            input.cognitive.sleep_state,
-        )?;
+        let sleep =
+            GpuSleepScheduler::restore(sleep_consolidation_config_for(&phenotype)?, input.cognitive.sleep_state)?;
 
         let mut target = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
         let restored = target.restore_research_brain_with_topology(
@@ -248,40 +232,19 @@ impl GpuLiveBrainRuntime {
             Some(input.topology),
             GpuBrainRestoreRequest::try_new(snapshot.clone())?,
         )?;
-        restore_growth_activity(
-            &mut target,
-            restored.handle,
-            &phenotype,
-            input.activity.into(),
-            tick.raw(),
-        )?;
+        restore_growth_activity(&mut target, restored.handle, &phenotype, input.activity.into(), tick.raw())?;
         if target.snapshot_brain(restored.handle, tick)? != snapshot
-            || replay_patches_for_checkpoint(
-                &mut target,
-                restored.handle,
-                organism,
-                &input.replay,
-                &[],
-                &[],
-            )? != input.replay
+            || replay_patches_for_checkpoint(&mut target, restored.handle, organism, &input.replay, &[], &[])?
+                != input.replay
         {
             return Err(invalid().into());
         }
-        self.restore_private_training_sampling(
-            organism,
-            &input.cognitive.private_training_sampling,
-        )?;
-        if let (Some(provider), Some(encoded)) = (
-            &mut self.semantic_prior,
-            &input.cognitive.private_semantic_prior,
-        ) {
+        self.restore_private_training_sampling(organism, &input.cognitive.private_training_sampling)?;
+        if let (Some(provider), Some(encoded)) = (&mut self.semantic_prior, &input.cognitive.private_semantic_prior) {
             provider.restore_life_preserving_disabled(raw, tick.raw(), encoded)?;
         }
         let resident = self.residents.get_mut(&raw).ok_or_else(invalid)?;
-        let reopened_body = world
-            .organism_registry()
-            .get(organism)
-            .ok_or_else(invalid)?;
+        let reopened_body = world.organism_registry().get(organism).ok_or_else(invalid)?;
         synchronize_resident_from_record(resident, reopened_body, tick)?;
         resident.approximate_cache = Default::default();
         resident.sleep_scheduler = sleep;
@@ -289,25 +252,21 @@ impl GpuLiveBrainRuntime {
         resident.language_grounding = input.language;
         resident.life_statistics = input.life_statistics;
         resident.attention_hysteresis = input.cognitive.cognitive_context.attention.hysteresis;
-        resident.last_cognitive_context = Some(StoredCognitiveContext::Materialized(Arc::new(
-            input.cognitive.cognitive_context,
-        )));
+        resident.last_cognitive_context =
+            Some(StoredCognitiveContext::Materialized(Arc::new(input.cognitive.cognitive_context)));
         resident.predictor = input.cognitive.predictor;
         resident.last_selected_motor_bundle = input.cognitive.selected_motor_bundle.map(Arc::new);
         resident.last_cognitive_work = input.cognitive.cognitive_work;
         resident.last_sleep_work = input.cognitive.last_sleep_work;
         resident.last_structural_edit_receipts = input.cognitive.structural_edit_receipts;
         resident.last_sleep_report = input.cognitive.last_sleep_report;
-        self.restored_replay_patches = input.replay;
+        self.restored_replay_patches = input.replay.into();
         self.sealed_patches.clear();
         self.last_sealed_patches.clear();
         self.memories.insert(raw, memory);
         self.topologies.insert(raw, Arc::new(concepts));
         self.world = world;
-        self.backend = alife_runtime::GpuAuthoritativeSession::new(
-            target,
-            self.backend.authority().consumer(),
-        );
+        self.backend = alife_runtime::GpuAuthoritativeSession::new(target, self.backend.authority().consumer());
         self.handles.insert(raw, restored.handle);
         Ok(json!({"schema":1, "tick":tick, "organism":organism,
                  "readback_digest":input.snapshot_digest, "world_digest":input.world_digest}))

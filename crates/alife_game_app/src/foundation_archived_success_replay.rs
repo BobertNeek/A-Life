@@ -1,38 +1,53 @@
 //! Offline imitation of immutable successful learner records from older actors.
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::Read,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Instant,
 };
 
-use crate::{
-    FoundationCycleReceipt, FoundationReplayBudget, FoundationReplayRecordRef,
-    FoundationReplaySource,
-};
+use crate::{FoundationCycleReceipt, FoundationReplayBudget, FoundationReplayRecordRef, FoundationReplaySource};
 use alife_core::{
-    Blake3Digest, BrainPhenotype, BrainScaleTier, FoundationWeightAsset, MotorChannel,
-    PhysicalContactKind, ScaffoldContractError,
+    Blake3Digest, BrainCapacityClass, BrainPhenotype, BrainScaleTier, FoundationWeightAsset, MotorChannel as Chan,
+    PhenotypeCompiler, PhenotypeCompilerInputs, PhysicalContactKind as Ct, ScaffoldContractError, Tick,
 };
 use alife_training::{
-    train_recurrent_imitation, FoundationTrainer, FoundationTrainerCheckpoint, ImitationExample,
-    ImitationTarget, ImitationTrainingWindow, PpoTrainingState,
+    train_recurrent_imitation, FoundationTrainer, FoundationTrainerCheckpoint, ImitationExample, ImitationTarget,
+    ImitationTrainingWindow, PpoTrainingState, PpoValueHeadCheckpoint, TrainingError,
+};
+use alife_world::{
+    create_canonical_new_game_with_n2048_candidate, CanonicalNewGameConfig as NewGameCfg, HeadlessActionIds as Id,
 };
 use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Entry = ArchivedSuccessEntry;
+type Receipt = FoundationCycleReceipt;
+type RecRef = FoundationReplayRecordRef;
+type Validated = (Receipt, Blake3Digest, u32, u32, BrainPhenotype, Vec<FoundationCheckpointFileDigest>);
 const MAX_EXAMPLES: usize = 128;
 const MAX_EPOCHS: u32 = 128;
 const BATCH_SIZE: usize = 8;
 
-pub(crate) fn read_archive_bytes(path: &Path) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("archived success manifest exceeds 1 MiB".into());
+fn chk(ok: bool, msg: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(msg.into())
     }
-    Ok(bytes)
+}
+fn hex(d: Blake3Digest) -> String {
+    d.bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn read_json<T: serde::de::DeserializeOwned>(p: PathBuf) -> Result<T> {
+    Ok(serde_json::from_slice(&std::fs::read(p)?)?)
+}
+pub(crate) fn read_archive_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(1024 * 1024 + 1).read_to_end(&mut b)?;
+    chk(b.len() <= 1024 * 1024, "archived success manifest exceeds 1 MiB")?;
+    Ok(b)
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -69,8 +84,6 @@ pub struct ArchivedSuccessReplayReceipt {
     pub examples: Vec<ArchivedSuccessEntry>,
 }
 
-/// Read-only native validation of an archive against one sealed trained source.
-/// No GPU device, trainer, forward pass, or optimizer update is created.
 #[derive(Debug, serde::Serialize)]
 pub struct ArchivedSuccessInspection {
     pub manifest_digest: Blake3Digest,
@@ -83,8 +96,6 @@ pub struct ArchivedSuccessInspection {
     pub weights_modified: bool,
 }
 
-/// Exact-file evidence from read-only checkpoint admission, not a promotion or
-/// behavioral receipt. File digests bind the bytes that were actually checked.
 #[derive(Debug, serde::Serialize)]
 pub struct FoundationCheckpointInspection {
     pub expected_policy_version: u64,
@@ -104,283 +115,178 @@ pub struct FoundationCheckpointFileDigest {
     pub file_name: &'static str,
     pub encoded_bytes: usize,
     pub digest: Blake3Digest,
-    /// Portable binding for report consumers using the standard SHA-256 API.
     pub sha256: String,
 }
 
-fn read_checkpoint_file(directory: &Path, file_name: &str) -> Result<Vec<u8>> {
-    Ok(std::fs::read(directory.join(file_name)).map_err(|error| {
-        std::io::Error::new(error.kind(), format!("cannot read {file_name}: {error}"))
-    })?)
+fn read_ckpt(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    std::fs::read(dir.join(name)).map_err(|e| std::io::Error::new(e.kind(), format!("cannot read {name}: {e}")).into())
 }
 
-/// Validate one exact sealed-cycle checkpoint without an archive, GPU session,
-/// neural execution, optimizer updates, runtime stepping or input writes.
-/// Founder construction below compiles CPU metadata only, as in archive inspection.
-pub fn inspect_foundation_checkpoint(
-    source_cycle: &Path,
-    expected_policy_version: u64,
-) -> Result<FoundationCheckpointInspection> {
-    for marker in ["adaptation.json", "warmup.json"] {
-        match std::fs::symlink_metadata(source_cycle.join(marker)) {
-            Ok(_) => {
-                return Err(format!("checkpoint inspection rejects route marker {marker}").into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+fn validate_source(
+    dir: &Path,
+    exp_pol: Option<u64>,
+    exp_fnd: Option<u64>,
+    prog: Option<Instant>,
+    digests: bool,
+) -> Result<Validated> {
+    let cb = read_ckpt(dir, "cycle.json")?;
+    let cyc: Receipt = serde_json::from_slice(&cb)?;
+    if let Some(e) = exp_pol {
+        if cyc.policy_version != e {
+            return Err(format!("checkpoint policy mismatch: expected {e}, found {}", cyc.policy_version).into());
         }
     }
-    let cycle_bytes = read_checkpoint_file(source_cycle, "cycle.json")?;
-    let cycle: FoundationCycleReceipt = serde_json::from_slice(&cycle_bytes)?;
-    if cycle.policy_version != expected_policy_version {
-        return Err(format!(
-            "checkpoint policy mismatch: expected {expected_policy_version}, found {}",
-            cycle.policy_version
-        )
-        .into());
+    cyc.policy_version.checked_add(1).ok_or("policy version overflow")?;
+    let ok = cyc.biological_objective_version == 2
+        && !cyc.objective_state_reset
+        && cyc.founder_seed_base != 0
+        && exp_fnd.is_none_or(|f| f == cyc.founder_seed_base);
+    chk(ok, "checkpoint requires a compatible sealed objective2 source with a nonzero founder")?;
+    let ab = read_ckpt(dir, "trained.alife-foundation")?;
+    let asset = FoundationWeightAsset::decode_canonical(&ab)?;
+    let ad = asset.digest();
+    chk(hex(ad) == cyc.new_asset_digest, "checkpoint export digest disagrees with its cycle")?;
+    let acb = read_ckpt(dir, "actor-checkpoint.json")?;
+    let act: FoundationTrainerCheckpoint = serde_json::from_slice(&acb)?;
+    let vb = read_ckpt(dir, "value-checkpoint.json")?;
+    let val: PpoValueHeadCheckpoint = serde_json::from_slice(&vb)?;
+    crate::foundation_critic_correction::validate_cycle_optimizer_handoff_at(dir, &cyc, &asset, &act, &val)?;
+    if let Some(t) = prog {
+        eprintln!(
+            "archive inspection: source handoff checked at {:.3}s; compiling source graph",
+            t.elapsed().as_secs_f64()
+        );
     }
-    cycle
-        .policy_version
-        .checked_add(1)
-        .ok_or("policy version overflow")?;
-    if cycle.biological_objective_version != 2
-        || cycle.objective_state_reset
-        || cycle.founder_seed_base == 0
-    {
-        return Err("checkpoint inspection requires an objective2 source with a nonzero founder and no state reset".into());
+    let ph = compile_source(asset, cyc.seed, cyc.founder_seed_base)?;
+    act.validate_for(&ph, ad)?;
+    chk(val.feature_count == ph.neuron_count(), "checkpoint value head is bound to a different feature count")?;
+    let vstep = val.optimizer_step;
+    PpoTrainingState::from_checkpoint(val)?;
+    let fds = if digests {
+        [
+            ("cycle.json", cb),
+            ("trained.alife-foundation", ab),
+            ("actor-checkpoint.json", acb),
+            ("value-checkpoint.json", vb),
+        ]
+        .into_iter()
+        .map(|(file_name, b)| FoundationCheckpointFileDigest {
+            file_name,
+            encoded_bytes: b.len(),
+            digest: Blake3Digest::from_bytes(*blake3::hash(&b).as_bytes()),
+            sha256: format!("{:x}", Sha256::digest(&b)),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((cyc, ad, act.optimizer_step, vstep, ph, fds))
+}
+
+pub fn inspect_foundation_checkpoint(
+    src: &Path,
+    expected_policy_version: u64,
+) -> Result<FoundationCheckpointInspection> {
+    for m in ["adaptation.json", "warmup.json"] {
+        match std::fs::symlink_metadata(src.join(m)) {
+            Ok(_) => return Err(format!("checkpoint inspection rejects route marker {m}").into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    let asset_bytes = read_checkpoint_file(source_cycle, "trained.alife-foundation")?;
-    let asset = FoundationWeightAsset::decode_canonical(&asset_bytes)?;
-    let asset_digest = asset.digest();
-    let digest_hex: String = asset_digest
-        .bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if digest_hex != cycle.new_asset_digest {
-        return Err("checkpoint export digest disagrees with its cycle".into());
-    }
-    let actor_bytes = read_checkpoint_file(source_cycle, "actor-checkpoint.json")?;
-    let actor: FoundationTrainerCheckpoint = serde_json::from_slice(&actor_bytes)?;
-    let value_bytes = read_checkpoint_file(source_cycle, "value-checkpoint.json")?;
-    let value: alife_training::PpoValueHeadCheckpoint = serde_json::from_slice(&value_bytes)?;
-    crate::foundation_critic_correction::validate_cycle_optimizer_handoff_at(
-        source_cycle,
-        &cycle,
-        &asset,
-        &actor,
-        &value,
-    )?;
-    let current = compile_source(asset, cycle.seed, cycle.founder_seed_base)?;
-    actor.validate_for(&current, asset_digest)?;
-    if value.feature_count != current.neuron_count() {
-        return Err("checkpoint value head is bound to a different feature count".into());
-    }
-    let value_optimizer_step = value.optimizer_step;
-    PpoTrainingState::from_checkpoint(value)?;
-    let file_digests = [
-        ("cycle.json", cycle_bytes),
-        ("trained.alife-foundation", asset_bytes),
-        ("actor-checkpoint.json", actor_bytes),
-        ("value-checkpoint.json", value_bytes),
-    ]
-    .into_iter()
-    .map(|(file_name, bytes)| FoundationCheckpointFileDigest {
-        file_name,
-        encoded_bytes: bytes.len(),
-        digest: Blake3Digest::from_bytes(*blake3::hash(&bytes).as_bytes()),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
-    })
-    .collect();
+    let (cyc, ad, astep, vstep, _, fds) = validate_source(src, Some(expected_policy_version), None, None, true)?;
     Ok(FoundationCheckpointInspection {
         expected_policy_version,
-        policy_version: cycle.policy_version,
-        founder_seed_base: cycle.founder_seed_base,
-        foundation_digest: asset_digest,
-        actor_optimizer_step: actor.optimizer_step,
-        value_optimizer_step,
-        file_digests,
+        policy_version: cyc.policy_version,
+        founder_seed_base: cyc.founder_seed_base,
+        foundation_digest: ad,
+        actor_optimizer_step: astep,
+        value_optimizer_step: vstep,
+        file_digests: fds,
         neural_execution: false,
         weights_modified: false,
         archive_checked: false,
     })
 }
 
-/// Validate the same native source, graph, replay and action-label contracts
-/// used by archived rehearsal, without allocating its GPU training state.
-pub fn inspect_archived_successes(
-    source_cycle: &Path,
-    manifest_path: &Path,
-) -> Result<ArchivedSuccessInspection> {
-    let progress = std::env::var_os("ALIFE_ARCHIVE_INSPECT_PROGRESS").is_some();
-    let started = std::time::Instant::now();
-    if progress {
+pub fn inspect_archived_successes(src: &Path, manifest_path: &Path) -> Result<ArchivedSuccessInspection> {
+    let prog = std::env::var_os("ALIFE_ARCHIVE_INSPECT_PROGRESS").map(|_| Instant::now());
+    if prog.is_some() {
         eprintln!("archive inspection: reading selected source");
     }
     let bytes = read_archive_bytes(manifest_path)?;
-    let manifest: ArchivedSuccessManifest = serde_json::from_slice(&bytes)?;
-    validate_archive_request(&manifest, 1)?;
-    let cycle: FoundationCycleReceipt =
-        serde_json::from_slice(&std::fs::read(source_cycle.join("cycle.json"))?)?;
-    if cycle.biological_objective_version != 2
-        || cycle.objective_state_reset
-        || cycle.founder_seed_base == 0
-        || manifest.founder_seed_base != cycle.founder_seed_base
-    {
-        return Err(
-            "archive inspection requires a compatible sealed objective2 source of the same founder"
-                .into(),
-        );
-    }
-    // The sealed source P resumes as P+1. Match rehearsal's episode ordering,
-    // while keeping each archived record bound to its original collection P.
-    let continuation_policy_version = cycle
-        .policy_version
-        .checked_add(1)
-        .ok_or("policy version overflow")?;
-    let asset = FoundationWeightAsset::decode_canonical(&std::fs::read(
-        source_cycle.join("trained.alife-foundation"),
-    )?)?;
-    let asset_digest: String = asset
-        .digest()
-        .bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if asset_digest != cycle.new_asset_digest {
-        return Err("inspection source export digest disagrees with its cycle".into());
-    }
-    let actor: FoundationTrainerCheckpoint =
-        serde_json::from_slice(&std::fs::read(source_cycle.join("actor-checkpoint.json"))?)?;
-    let value: alife_training::PpoValueHeadCheckpoint =
-        serde_json::from_slice(&std::fs::read(source_cycle.join("value-checkpoint.json"))?)?;
-    crate::foundation_critic_correction::validate_cycle_optimizer_handoff_at(
-        source_cycle,
-        &cycle,
-        &asset,
-        &actor,
-        &value,
-    )?;
-    if progress {
-        eprintln!(
-            "archive inspection: source handoff checked at {:.3}s; compiling source graph",
-            started.elapsed().as_secs_f64()
-        );
-    }
-    let source_foundation_digest = asset.digest();
-    let current = compile_source(asset, cycle.seed, cycle.founder_seed_base)?;
-    actor.validate_for(&current, source_foundation_digest)?;
-    if value.feature_count != current.neuron_count() {
-        return Err("inspection source value head is bound to a different feature count".into());
-    }
-    // This validates the value payload and holds a pending restore only. No
-    // replay buffers or GPU objective are created by this constructor.
-    PpoTrainingState::from_checkpoint(value)?;
+    let man: ArchivedSuccessManifest = serde_json::from_slice(&bytes)?;
+    validate_archive_request(&man, 1)?;
+    let (cyc, _, _, _, ph, _) = validate_source(src, None, Some(man.founder_seed_base), prog, false)?;
+    let cont_pol = cyc.policy_version.checked_add(1).ok_or("policy version overflow")?;
     let mut grabs = 0;
-    for (index, entry) in manifest.entries.iter().enumerate() {
-        if progress {
+    for (i, e) in man.entries.iter().enumerate() {
+        if let Some(t) = prog {
             eprintln!(
                 "archive inspection: preparing example {}/{} at {:.3}s",
-                index + 1,
-                manifest.entries.len(),
-                started.elapsed().as_secs_f64()
+                i + 1,
+                man.entries.len(),
+                t.elapsed().as_secs_f64()
             );
         }
-        let prepared = prepare(
-            entry,
-            cycle.founder_seed_base,
-            &current,
-            continuation_policy_version,
-        )?;
-        if progress {
-            eprintln!(
-                "archive inspection: loading example {} at {:.3}s",
-                index + 1,
-                started.elapsed().as_secs_f64()
-            );
+        let prep = prepare(e, cyc.founder_seed_base, &ph, cont_pol)?;
+        if let Some(t) = prog {
+            eprintln!("archive inspection: loading example {} at {:.3}s", i + 1, t.elapsed().as_secs_f64());
         }
-        load(entry, &prepared, &current)?;
-        grabs += usize::from(entry.action == 211);
+        load(e, &prep, &ph)?;
+        grabs += usize::from(e.action == 211);
     }
     Ok(ArchivedSuccessInspection {
         manifest_digest: Blake3Digest::from_bytes(*blake3::hash(&bytes).as_bytes()),
-        source_policy_version: cycle.policy_version,
-        founder_seed_base: cycle.founder_seed_base,
-        checked_examples: manifest.entries.len(),
+        source_policy_version: cyc.policy_version,
+        founder_seed_base: cyc.founder_seed_base,
+        checked_examples: man.entries.len(),
         grab_examples: grabs,
-        eating_examples: manifest.entries.len() - grabs,
+        eating_examples: man.entries.len() - grabs,
         neural_execution: false,
         weights_modified: false,
     })
 }
 
-pub(crate) fn validate_archive_request(
-    manifest: &ArchivedSuccessManifest,
-    epochs: u32,
-) -> Result<()> {
-    if manifest.schema != 1
-        || manifest.founder_seed_base == 0
-        || manifest.entries.is_empty()
-        || manifest.entries.len() > MAX_EXAMPLES
-        || !(1..=MAX_EPOCHS).contains(&epochs)
-    {
-        return Err(
-            "archived success replay requires schema1, 1..128 examples and 1..128 epochs".into(),
-        );
-    }
-    let mut identities = HashSet::new();
-    for entry in &manifest.entries {
-        if !matches!(entry.action, 210 | 211) || !identities.insert(entry.record_digest) {
-            return Err("archived replay requires distinct genuine Grab/Eat records".into());
-        }
+pub(crate) fn validate_archive_request(m: &ArchivedSuccessManifest, epochs: u32) -> Result<()> {
+    let ok = m.schema == 1
+        && m.founder_seed_base != 0
+        && !m.entries.is_empty()
+        && m.entries.len() <= MAX_EXAMPLES
+        && (1..=MAX_EPOCHS).contains(&epochs);
+    chk(ok, "archived success replay requires schema1, 1..128 examples and 1..128 epochs")?;
+    let mut seen = HashSet::new();
+    for e in &m.entries {
+        let ok = matches!(e.action, 210 | 211) && seen.insert(e.record_digest);
+        chk(ok, "archived replay requires distinct genuine Grab/Eat records")?;
     }
     Ok(())
 }
 
-fn graph_without_weights(phenotype: &BrainPhenotype) -> Result<serde_json::Value> {
-    let mut value: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(phenotype)?)?;
-    let object = value.as_object_mut().ok_or("phenotype is not an object")?;
-    object.remove("phenotype_hash");
-    object.remove("compiler_inputs_digest");
-    let abi = object
-        .get_mut("foundation_abi_selection")
-        .ok_or("foundation ABI missing")?;
-    if abi["abi_selection"] != "CanonicalV2" {
-        return Err("archived replay requires the native canonical foundation ABI".into());
+fn graph_without_weights(p: &BrainPhenotype) -> Result<serde_json::Value> {
+    let mut v: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(p)?)?;
+    let o = v.as_object_mut().ok_or("phenotype is not an object")?;
+    o.remove("phenotype_hash");
+    o.remove("compiler_inputs_digest");
+    let abi = o.get_mut("foundation_abi_selection").ok_or("foundation ABI missing")?;
+    chk(abi["abi_selection"] == "CanonicalV2", "archived replay requires the native canonical foundation ABI")?;
+    abi["contract"]["weight_asset"].as_object_mut().ok_or("foundation weight asset binding missing")?.remove("digest");
+    for s in o.get_mut("synapses").and_then(serde_json::Value::as_array_mut).ok_or("synapses missing")? {
+        s.as_object_mut().ok_or("synapse is not an object")?.remove("genetic_weight");
     }
-    // Payload identity changes with weights/training provenance. Its actual
-    // original asset is checked separately; keep weight count and every ABI field.
-    abi["contract"]["weight_asset"]
-        .as_object_mut()
-        .ok_or("foundation weight asset binding missing")?
-        .remove("digest");
-    for synapse in object
-        .get_mut("synapses")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("synapses missing")?
-    {
-        synapse
-            .as_object_mut()
-            .ok_or("synapse is not an object")?
-            .remove("genetic_weight");
-    }
-    Ok(value)
+    Ok(v)
 }
 
-struct PreparedExample {
+struct Prepared {
     phenotype: BrainPhenotype,
-    references: Vec<FoundationReplayRecordRef>,
-    cycle: FoundationCycleReceipt,
+    refs: Vec<RecRef>,
+    cycle: Receipt,
     burn_start: usize,
     end: usize,
     weight: f32,
 }
 
-pub(crate) fn compile_source(
-    asset: FoundationWeightAsset,
-    seed: u64,
-    founder: u64,
-) -> Result<BrainPhenotype> {
+pub(crate) fn compile_source(asset: FoundationWeightAsset, seed: u64, founder: u64) -> Result<BrainPhenotype> {
     Ok(compile_source_with_inputs(asset, seed, founder)?.0)
 }
 
@@ -388,248 +294,156 @@ pub(crate) fn compile_source_with_inputs(
     asset: FoundationWeightAsset,
     seed: u64,
     founder: u64,
-) -> Result<(BrainPhenotype, alife_core::PhenotypeCompilerInputs)> {
-    use std::collections::VecDeque;
-    use std::sync::{Mutex, OnceLock};
-
-    type CachedSourceEntry = (
-        u64,
-        u64,
-        alife_core::Blake3Digest,
-        FoundationWeightAsset,
-        BrainPhenotype,
-        alife_core::PhenotypeCompilerInputs,
-    );
-    static CACHE: OnceLock<Mutex<VecDeque<CachedSourceEntry>>> = OnceLock::new();
-    let digest = asset.digest();
+) -> Result<(BrainPhenotype, PhenotypeCompilerInputs)> {
+    type Item = (u64, u64, Blake3Digest, FoundationWeightAsset, BrainPhenotype, PhenotypeCompilerInputs);
+    static CACHE: OnceLock<Mutex<VecDeque<Item>>> = OnceLock::new();
+    let d = asset.digest();
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(s, f, d, a, _, _)| {
-            *s == seed && *f == founder && *d == digest && *a == asset
-        }) {
-            let entry = guard.remove(pos).expect("checked cache index");
-            let result = (entry.4.clone(), entry.5.clone());
-            guard.push_back(entry);
-            return Ok(result);
+    let same = |e: &Item| e.0 == seed && e.1 == founder && e.2 == d && e.3 == asset;
+    if let Ok(mut g) = cache.lock() {
+        if let Some(pos) = g.iter().position(same) {
+            let e = g.remove(pos).expect("checked cache index");
+            let res = (e.4.clone(), e.5.clone());
+            g.push_back(e);
+            return Ok(res);
         }
     }
-
-    let mut config = alife_world::CanonicalNewGameConfig::phase3(seed, 1)?;
-    config.brain_class = BrainScaleTier::Standard2048;
-    config.founder_seed_base = founder;
-    config.sensor_profile = asset.manifest().sensor_profile();
-    let game = alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?;
-    let organism = game
-        .world
-        .organism_registry()
-        .iter()
-        .next()
-        .ok_or("archived founder missing")?;
-    let genome = organism.phenotype().brain_genome.clone();
-    let development = crate::gpu_live_runtime::foundation_construction_development(
-        &genome,
-        &alife_core::BrainCapacityClass::n2048(),
-        &organism
-            .phenotype()
-            .development_state_at(alife_core::Tick::ZERO)?,
+    let mut cfg = NewGameCfg::phase3(seed, 1)?;
+    cfg.brain_class = BrainScaleTier::Standard2048;
+    cfg.founder_seed_base = founder;
+    cfg.sensor_profile = asset.manifest().sensor_profile();
+    let game = create_canonical_new_game_with_n2048_candidate(&cfg, &asset)?;
+    let org = game.world.organism_registry().iter().next().ok_or("archived founder missing")?;
+    let g = org.phenotype().brain_genome.clone();
+    let dev = crate::gpu_live_runtime::foundation_construction_development(
+        &g,
+        &BrainCapacityClass::n2048(),
+        &org.phenotype().development_state_at(Tick::ZERO)?,
     )?;
-    let compiled = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
-        genome,
-        development,
-        asset.clone(),
-    )?;
-    if let Ok(mut guard) = cache.lock() {
-        if !guard
-            .iter()
-            .any(|(s, f, d, a, _, _)| *s == seed && *f == founder && *d == digest && *a == asset)
-        {
-            if guard.len() >= 8 {
-                guard.pop_front();
+    let out = PhenotypeCompiler::compile_n2048_foundation_candidate(g, dev, asset.clone())?;
+    if let Ok(mut g) = cache.lock() {
+        if !g.iter().any(same) {
+            if g.len() >= 8 {
+                g.pop_front();
             }
-            guard.push_back((
-                seed,
-                founder,
-                digest,
-                asset,
-                compiled.0.clone(),
-                compiled.1.clone(),
-            ));
+            g.push_back((seed, founder, d, asset, out.0.clone(), out.1.clone()));
         }
     }
-    Ok(compiled)
+    Ok(out)
 }
 
-fn prepare(
-    entry: &ArchivedSuccessEntry,
-    founder: u64,
-    current: &BrainPhenotype,
-    current_policy: u64,
-) -> Result<PreparedExample> {
-    let cycle: FoundationCycleReceipt =
-        serde_json::from_slice(&std::fs::read(entry.episode.join("cycle.json"))?)?;
-    let parent: FoundationCycleReceipt =
-        serde_json::from_slice(&std::fs::read(entry.previous.join("cycle.json"))?)?;
-    if cycle.biological_objective_version != 2
-        || cycle.objective_state_reset
-        || cycle.founder_seed_base != founder
-        || !cycle.next_cohort_tick_captured
-        || !cycle.next_cohort_optimizer_rebound
-        || cycle.policy_version >= current_policy
-        || entry.source.policy_version != cycle.policy_version
-        || parent.policy_version.checked_add(1) != Some(cycle.policy_version)
-    {
-        return Err("archived episode is not a sealed older continuation of this founder".into());
-    }
-    let asset = FoundationWeightAsset::decode_canonical(&std::fs::read(
-        entry.episode.join("initial.alife-foundation"),
-    )?)?;
-    let parent_asset = FoundationWeightAsset::decode_canonical(&std::fs::read(
-        entry.previous.join("trained.alife-foundation"),
-    )?)?;
-    let actor: FoundationTrainerCheckpoint = serde_json::from_slice(&std::fs::read(
-        entry.previous.join("actor-checkpoint.json"),
-    )?)?;
-    if parent_asset.digest() != asset.digest()
-        || entry.source.foundation_asset_digest != asset.digest()
-        || entry.source.actor_checkpoint_digest.bytes()
-            != blake3::hash(&serde_json::to_vec(&actor)?).as_bytes()
-    {
-        return Err("archived replay source disagrees with its actual frozen parent actor".into());
-    }
-    let phenotype = compile_source(asset, cycle.seed, founder)?;
-    if entry.source.phenotype_hash != phenotype.phenotype_hash()
-        || entry.source.compiler_inputs_digest != phenotype.compiler_inputs_digest()
-        || graph_without_weights(&phenotype)? != graph_without_weights(current)?
-    {
-        return Err("archived replay requires the same complete graph, encoder and decoder, allowing only changed genetic weights".into());
-    }
-    let references: Vec<FoundationReplayRecordRef> =
-        serde_json::from_slice(&std::fs::read(entry.episode.join("replay-manifest.json"))?)?;
-    if references
-        .get(entry.row)
-        .is_none_or(|row| row.digest != entry.record_digest)
-    {
-        return Err("archived selection disagrees with the sealed replay manifest".into());
-    }
-    let (burn_start, end) = crate::foundation_acquisition_rehearsal::rehearsal_window(
-        &references,
-        cycle.trained_replay_rows,
-        entry.row,
+fn prepare(e: &Entry, founder: u64, cur: &BrainPhenotype, cur_pol: u64) -> Result<Prepared> {
+    let cyc: Receipt = read_json(e.episode.join("cycle.json"))?;
+    let par: Receipt = read_json(e.previous.join("cycle.json"))?;
+    let ok = cyc.biological_objective_version == 2
+        && !cyc.objective_state_reset
+        && cyc.founder_seed_base == founder
+        && cyc.next_cohort_tick_captured
+        && cyc.next_cohort_optimizer_rebound
+        && cyc.policy_version < cur_pol
+        && e.source.policy_version == cyc.policy_version
+        && par.policy_version.checked_add(1) == Some(cyc.policy_version);
+    chk(ok, "archived episode is not a sealed older continuation of this founder")?;
+    let asset = FoundationWeightAsset::decode_canonical(&std::fs::read(e.episode.join("initial.alife-foundation"))?)?;
+    let par_a = FoundationWeightAsset::decode_canonical(&std::fs::read(e.previous.join("trained.alife-foundation"))?)?;
+    let act: FoundationTrainerCheckpoint = read_json(e.previous.join("actor-checkpoint.json"))?;
+    let par_ok = par_a.digest() == asset.digest()
+        && e.source.foundation_asset_digest == asset.digest()
+        && e.source.actor_checkpoint_digest.bytes() == blake3::hash(&serde_json::to_vec(&act)?).as_bytes();
+    chk(par_ok, "archived replay source disagrees with its actual frozen parent actor")?;
+    let ph = compile_source(asset, cyc.seed, founder)?;
+    let g_ok = e.source.phenotype_hash == ph.phenotype_hash()
+        && e.source.compiler_inputs_digest == ph.compiler_inputs_digest()
+        && graph_without_weights(&ph)? == graph_without_weights(cur)?;
+    chk(
+        g_ok,
+        "archived replay requires the same complete graph, encoder and decoder, allowing only changed genetic weights",
     )?;
-    Ok(PreparedExample {
-        phenotype,
-        references,
-        cycle,
-        burn_start,
-        end,
-        weight: 1.0,
-    })
+    let refs: Vec<RecRef> = read_json(e.episode.join("replay-manifest.json"))?;
+    chk(
+        refs.get(e.row).is_some_and(|r| r.digest == e.record_digest),
+        "archived selection disagrees with the sealed replay manifest",
+    )?;
+    let (burn_start, end) =
+        crate::foundation_acquisition_rehearsal::rehearsal_window(&refs, cyc.trained_replay_rows, e.row)?;
+    Ok(Prepared { phenotype: ph, refs, cycle: cyc, burn_start, end, weight: 1.0 })
 }
 
-fn load(
-    entry: &ArchivedSuccessEntry,
-    prepared: &PreparedExample,
-    current: &BrainPhenotype,
-) -> Result<ImitationTrainingWindow> {
-    let replay = crate::load_foundation_replay_window(
-        &entry.episode.join("replay"),
-        &prepared.references[prepared.burn_start..prepared.end],
-        entry.row - prepared.burn_start,
-        &entry.source,
-        &prepared.phenotype,
+fn load(e: &Entry, prep: &Prepared, cur: &BrainPhenotype) -> Result<ImitationTrainingWindow> {
+    let rep = crate::load_foundation_replay_window(
+        &e.episode.join("replay"),
+        &prep.refs[prep.burn_start..prep.end],
+        e.row - prep.burn_start,
+        &e.source,
+        &prep.phenotype,
         FoundationReplayBudget::default(),
     )?;
-    let behavior = replay.behavior.last().ok_or("archived behavior missing")?;
-    let patch = replay.patches.last().ok_or("archived patch missing")?;
-    let example = if entry.action == 211 {
-        let event = prepared
+    let (b, p) =
+        (rep.behavior.last().ok_or("archived behavior missing")?, rep.patches.last().ok_or("archived patch missing")?);
+    let example = if e.action == 211 {
+        let ev = prep
             .cycle
             .grab_food_acquisitions
             .iter()
-            .find(|event| event.row == entry.row)
+            .find(|x| x.row == e.row)
             .ok_or("selected row is not a genuine acquisition")?;
-        if patch.header().sequence_id.raw() != event.sequence_id
-            || patch.outcome().outcome_tick.raw() != event.outcome_tick
-            || !patch.selected_bundle().is_some_and(|bundle| {
-                bundle
-                    .channels
-                    .iter()
-                    .any(|command| command == &event.selected_command)
-            })
-            || !patch.outcome().joint.as_ref().is_some_and(|joint| {
-                joint.channel_outcomes.iter().any(|outcome| {
-                    outcome.channel == MotorChannel::Manipulation
-                        && outcome.physical == event.physical
-                })
-            })
-        {
-            return Err("archived Grab label disagrees with the original sealed outcome".into());
-        }
-        crate::foundation_acquisition_rehearsal::acquisition_target(behavior, event)?
+        let has_cmd = p.selected_bundle().is_some_and(|x| x.channels.iter().any(|c| c == &ev.selected_command));
+        let has_ph = p.outcome().joint.as_ref().is_some_and(|j| {
+            j.channel_outcomes.iter().any(|o| o.channel == Chan::Manipulation && o.physical == ev.physical)
+        });
+        let ok = p.header().sequence_id.raw() == ev.sequence_id
+            && p.outcome().outcome_tick.raw() == ev.outcome_tick
+            && has_cmd
+            && has_ph;
+        chk(ok, "archived Grab label disagrees with the original sealed outcome")?;
+        crate::foundation_acquisition_rehearsal::acquisition_target(b, ev)?
     } else {
-        behavior.on_policy_log_probability()?; // authenticates original collection; never used as current PPO data.
-        let target = prepared
-            .cycle
-            .grab_food_setup
-            .as_ref()
-            .ok_or("archived eating has no acquisition setup")?
-            .target;
-        if !prepared
-            .cycle
-            .grab_food_acquisitions
-            .iter()
-            .any(|event| event.row < entry.row && event.target == target)
-            || !patch.selected_bundle().is_some_and(|bundle| {
-                bundle.channels.iter().any(|command| {
-                    command.channel == MotorChannel::Manipulation
-                        && command.primitive == alife_world::HeadlessActionIds::EAT
-                        && command.target.and_then(|target| target.entity) == Some(target)
-                })
+        b.on_policy_log_probability()?;
+        let tgt = prep.cycle.grab_food_setup.as_ref().ok_or("archived eating has no acquisition setup")?.target;
+        let prior = prep.cycle.grab_food_acquisitions.iter().any(|x| x.row < e.row && x.target == tgt);
+        let has_eat = p.selected_bundle().is_some_and(|x| {
+            x.channels.iter().any(|c| {
+                c.channel == Chan::Manipulation
+                    && c.primitive == Id::EAT
+                    && c.target.and_then(|t| t.entity) == Some(tgt)
             })
-            || !patch.outcome().joint.as_ref().is_some_and(|joint| {
-                joint.channel_outcomes.iter().any(|outcome| {
-                    outcome.channel == MotorChannel::Manipulation
-                        && outcome.physical.contact == PhysicalContactKind::Consumed
-                        && outcome.physical.target_entity == Some(target)
-                })
+        });
+        let cons = p.outcome().joint.as_ref().is_some_and(|j| {
+            j.channel_outcomes.iter().any(|o| {
+                o.channel == Chan::Manipulation
+                    && o.physical.contact == Ct::Consumed
+                    && o.physical.target_entity == Some(tgt)
             })
-        {
-            return Err("archived eating label lacks a real acquisition followed by consumption of the same target".into());
-        }
-        let index = usize::from(behavior.motor_indices[2]);
-        if index >= 32 || behavior.forced_motor_slots.get(index) != Some(&2) {
-            return Err("archived meal has no corresponding manipulation action".into());
-        }
+        });
+        chk(
+            prior && has_eat && cons,
+            "archived eating label lacks a real acquisition followed by consumption of the same target",
+        )?;
+        let idx = usize::from(b.motor_indices[2]);
+        chk(
+            idx < 32 && b.forced_motor_slots.get(idx) == Some(&2),
+            "archived meal has no corresponding manipulation action",
+        )?;
         let mut motors = [None; 6];
-        motors[2] = Some(1u32 << index);
-        let example = ImitationExample {
-            candidate_count: u16::try_from(behavior.forced_motor_slots.len())?,
-            representative_mask: behavior.representative_mask,
-            motor_masks: behavior.motor_masks,
-            forced_slots: behavior
-                .forced_motor_slots
-                .iter()
-                .copied()
-                .map(Some)
-                .collect(),
-            target: ImitationTarget {
-                representative: None,
-                motors,
-            },
+        motors[2] = Some(1u32 << idx);
+        let ex = ImitationExample {
+            candidate_count: u16::try_from(b.forced_motor_slots.len())?,
+            representative_mask: b.representative_mask,
+            motor_masks: b.motor_masks,
+            forced_slots: b.forced_motor_slots.iter().copied().map(Some).collect(),
+            target: ImitationTarget { representative: None, motors },
         };
-        example.validate()?;
-        example
+        ex.validate()?;
+        ex
     };
-    // Typed validation above uses the original phenotype and immutable source.
-    // Only this in-memory training view is rebound after complete graph equality.
-    let mut sequence = replay.sequence;
-    sequence.phenotype_hash = current.phenotype_hash();
-    sequence.validate_for(current)?;
+    let mut seq = rep.sequence;
+    seq.phenotype_hash = cur.phenotype_hash();
+    seq.validate_for(cur)?;
     Ok(ImitationTrainingWindow {
-        speech_targets: vec![None; replay.behavior.len()],
-        sequence,
+        speech_targets: vec![None; rep.behavior.len()],
+        sequence: seq,
         examples: vec![example],
-        episode_weight: prepared.weight,
+        episode_weight: prep.weight,
     })
 }
 
@@ -643,63 +457,35 @@ pub(crate) fn rehearse_archived_successes(
     current_policy: u64,
 ) -> Result<ArchivedSuccessReplayReceipt> {
     let bytes = read_archive_bytes(manifest_path)?;
-    let manifest: ArchivedSuccessManifest = serde_json::from_slice(&bytes)?;
-    validate_archive_request(&manifest, epochs)?;
-    if manifest.founder_seed_base != founder {
-        return Err("archived manifest belongs to another founder".into());
-    }
-    let mut prepared = manifest
-        .entries
-        .iter()
-        .map(|entry| prepare(entry, founder, current, current_policy))
-        .collect::<Result<Vec<_>>>()?;
-    let grabs = manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.action == 211)
-        .count();
-    let eating = manifest.entries.len() - grabs;
-    for (entry, prepared) in manifest.entries.iter().zip(&mut prepared) {
-        // Equal aggregate weight for acquisition and eating when both exist.
-        prepared.weight = if grabs > 0 && eating > 0 {
-            manifest.entries.len() as f32
-                / (2 * if entry.action == 211 { grabs } else { eating }) as f32
+    let man: ArchivedSuccessManifest = serde_json::from_slice(&bytes)?;
+    validate_archive_request(&man, epochs)?;
+    chk(man.founder_seed_base == founder, "archived manifest belongs to another founder")?;
+    let mut preps: Vec<_> =
+        man.entries.iter().map(|e| prepare(e, founder, current, current_policy)).collect::<Result<_>>()?;
+    let grabs = man.entries.iter().filter(|e| e.action == 211).count();
+    let eating = man.entries.len() - grabs;
+    for (e, pr) in man.entries.iter().zip(&mut preps) {
+        pr.weight = if grabs > 0 && eating > 0 {
+            man.entries.len() as f32 / (2 * if e.action == 211 { grabs } else { eating }) as f32
         } else {
             1.0
         };
-        load(entry, prepared, current)?; // reject false labels before any extra actor update.
+        load(e, pr, current)?;
     }
     let before = trainer.optimizer_step();
-    let value_before = serde_json::to_vec(&value.checkpoint(trainer.session())?)?;
-    let batch = BATCH_SIZE.min(manifest.entries.len());
-    let losses = train_recurrent_imitation(
-        trainer,
-        value,
-        manifest.entries.len(),
-        batch,
-        epochs,
-        1.0,
-        1.0,
-        |index| {
-            load(&manifest.entries[index], &prepared[index], current).map_err(|_| {
-                alife_training::TrainingError::from(ScaffoldContractError::InvalidDecisionEvidence)
-            })
-        },
-    )?;
-    let expected = epochs
-        .checked_mul(u32::try_from(manifest.entries.len().div_ceil(batch))?)
-        .ok_or("archive update overflow")?;
+    let v_before = serde_json::to_vec(&value.checkpoint(trainer.session())?)?;
+    let batch = BATCH_SIZE.min(man.entries.len());
+    let losses = train_recurrent_imitation(trainer, value, man.entries.len(), batch, epochs, 1.0, 1.0, |i| {
+        load(&man.entries[i], &preps[i], current)
+            .map_err(|_| TrainingError::from(ScaffoldContractError::InvalidDecisionEvidence))
+    })?;
+    let exp = epochs.checked_mul(u32::try_from(man.entries.len().div_ceil(batch))?).ok_or("archive update overflow")?;
     let after = trainer.optimizer_step();
-    if after.checked_sub(before) != Some(expected)
-        || losses.len() != expected as usize
-        || losses.iter().any(|loss| !loss.is_finite())
-        || serde_json::to_vec(&value.checkpoint(trainer.session())?)? != value_before
-    {
-        return Err(
-            "archived replay did not preserve value state or complete its reported actor dose"
-                .into(),
-        );
-    }
+    let ok = after.checked_sub(before) == Some(exp)
+        && losses.len() == exp as usize
+        && losses.iter().all(|l| l.is_finite())
+        && serde_json::to_vec(&value.checkpoint(trainer.session())?)? == v_before;
+    chk(ok, "archived replay did not preserve value state or complete its reported actor dose")?;
     Ok(ArchivedSuccessReplayReceipt {
         manifest_digest: Blake3Digest::from_bytes(*blake3::hash(&bytes).as_bytes()),
         requested_epochs: epochs,
@@ -713,6 +499,6 @@ pub(crate) fn rehearse_archived_successes(
         value_checkpoint_unchanged: true,
         original_rewards_preserved: true,
         action_losses: losses,
-        examples: manifest.entries,
+        examples: man.entries,
     })
 }

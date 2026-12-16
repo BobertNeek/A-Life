@@ -4,15 +4,14 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    ensure_current_version, ActionCommand, ActionId, ActionKind, ActionTarget,
-    CanonicalDigestBuilder, CompressedSemanticCode, Confidence, ContextStreams, DriveSnapshot,
-    DurationTicks, EndocrineSnapshot, EnvironmentStreamEntry, GaussianContextRef,
-    GaussianSalienceEntry, GroundedObjectSlotV1, HeardToken, HomeostaticSnapshot, Intensity,
-    LanguageContextSnapshot, NormalizedScalar, OrganismId, Pose, Quatf, ScaffoldContractError,
-    SchemaKind, SchemaVersions, SemanticContextRef, SemanticSalienceEntry, SensorProfileProvenance,
-    SensoryChannels, SensorySnapshot, SocialAgentSnapshot, SocialContextSnapshot,
-    SocialProximityEntry, TeacherPerceptionChannel, Tick, Validate, Vec3f, Velocity,
-    VocalizedToken, MAX_GROUNDED_OBJECT_SLOTS,
+    ensure_current_version, ActionCommand, ActionId, ActionKind, ActionTarget, CanonicalDigestBuilder,
+    CompressedSemanticCode, Confidence, ContextStreams, DriveSnapshot, DurationTicks, EndocrineSnapshot,
+    EnvironmentStreamEntry, GaussianContextRef, GaussianSalienceEntry, GroundedObjectSlotV1, HeardToken,
+    HomeostaticSnapshot, Intensity, LanguageContextSnapshot, NormalizedScalar, OrganismId, Pose, Quatf,
+    ScaffoldContractError, SchemaKind, SchemaVersions, SemanticContextRef, SemanticSalienceEntry,
+    SensorProfileProvenance, SensoryChannels, SensorySnapshot, SocialAgentSnapshot, SocialContextSnapshot,
+    SocialProximityEntry, TeacherPerceptionChannel, Tick, Validate, Vec3f, Velocity, VocalizedToken,
+    MAX_GROUNDED_OBJECT_SLOTS,
 };
 
 pub const CANDIDATE_FEATURE_COUNT: usize = 24;
@@ -45,15 +44,7 @@ impl CandidateOpportunityCoverageV1 {
         selected_slots: Vec<u16>,
         work_units: u64,
     ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            observed_slots,
-            capacity,
-            contact_slot,
-            focal_slot,
-            phase,
-            selected_slots,
-            work_units,
-        };
+        let value = Self { observed_slots, capacity, contact_slot, focal_slot, phase, selected_slots, work_units };
         value.validate_contract()?;
         Ok(value)
     }
@@ -109,11 +100,7 @@ impl CandidateOpportunityCoverageV1 {
                 *mask |= bit;
             }
         }
-        if self
-            .selected_slots
-            .iter()
-            .any(|&slot| masks[usize::from(slot)] != 63)
-        {
+        if self.selected_slots.iter().any(|&slot| masks[usize::from(slot)] != 63) {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         Ok(())
@@ -135,11 +122,7 @@ impl Validate for CandidateOpportunityCoverageV1 {
             }
             seen[usize::from(slot)] = true;
         }
-        if [self.contact_slot, self.focal_slot]
-            .into_iter()
-            .flatten()
-            .any(|slot| !self.selected_slots.contains(&slot))
-        {
+        if [self.contact_slot, self.focal_slot].into_iter().flatten().any(|slot| !self.selected_slots.contains(&slot)) {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         Ok(())
@@ -159,16 +142,8 @@ impl<'de> Deserialize<'de> for CandidateOpportunityCoverageV1 {
             work_units: u64,
         }
         let w = Wire::deserialize(deserializer)?;
-        Self::new(
-            w.observed_slots,
-            w.capacity,
-            w.contact_slot,
-            w.focal_slot,
-            w.phase,
-            w.selected_slots,
-            w.work_units,
-        )
-        .map_err(D::Error::custom)
+        Self::new(w.observed_slots, w.capacity, w.contact_slot, w.focal_slot, w.phase, w.selected_slots, w.work_units)
+            .map_err(D::Error::custom)
     }
 }
 
@@ -183,16 +158,8 @@ pub struct GripProprioceptionV1 {
 }
 
 impl GripProprioceptionV1 {
-    pub fn new(
-        inspected_objects: u64,
-        held: bool,
-        touch_gain: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            inspected_objects,
-            held,
-            touch_gain,
-        };
+    pub fn new(inspected_objects: u64, held: bool, touch_gain: f32) -> Result<Self, ScaffoldContractError> {
+        let value = Self { inspected_objects, held, touch_gain };
         value.validate()?;
         Ok(value)
     }
@@ -252,14 +219,9 @@ impl SensorProfile {
     pub const fn raw(self) -> u16 {
         self as u16
     }
-
     pub const fn has_terrain_vision(self) -> bool {
-        matches!(
-            self,
-            Self::GroundedTerrainVisionV1 | Self::GroundedTerrainObjectPortsV2
-        )
+        matches!(self, Self::GroundedTerrainVisionV1 | Self::GroundedTerrainObjectPortsV2)
     }
-
     pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
         match raw {
             1 => Ok(Self::PrivilegedAffordanceV1),
@@ -303,7 +265,6 @@ impl CandidateActionFamily {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::Idle),
@@ -317,7 +278,6 @@ impl CandidateActionFamily {
             _ => Err(ScaffoldContractError::InvalidActionCandidate),
         }
     }
-
     pub const fn is_compatible_with(self, kind: ActionKind) -> bool {
         matches!(
             (self, kind),
@@ -336,7 +296,6 @@ impl CandidateActionFamily {
                 )
         )
     }
-
     pub const fn baseline_for_kind(kind: ActionKind) -> Self {
         match kind {
             ActionKind::Idle => Self::Idle,
@@ -344,9 +303,7 @@ impl CandidateActionFamily {
             ActionKind::Inspect | ActionKind::Look => Self::Inspect,
             ActionKind::Move => Self::Approach,
             ActionKind::Interact => Self::Contact,
-            ActionKind::Hold | ActionKind::Gesture | ActionKind::Vocalize | ActionKind::Write => {
-                Self::Other
-            }
+            ActionKind::Hold | ActionKind::Gesture | ActionKind::Vocalize | ActionKind::Write => Self::Other,
         }
     }
 }
@@ -388,7 +345,6 @@ pub struct CandidateFeatureVector(pub [f32; CANDIDATE_FEATURE_COUNT]);
 
 impl CandidateFeatureVector {
     pub const INTRINSIC_ACTION_BASIS_LANE: usize = 23;
-
     pub const fn zero() -> Self {
         Self([0.0; CANDIDATE_FEATURE_COUNT])
     }
@@ -401,7 +357,6 @@ impl CandidateFeatureVector {
         self.0[22] = f32::from(kind == ActionKind::Vocalize);
         self
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
@@ -415,11 +370,7 @@ impl Default for CandidateFeatureVector {
 
 impl Validate for CandidateFeatureVector {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self
-            .0
-            .iter()
-            .all(|value| value.is_finite() && (-1.0..=1.0).contains(value))
-        {
+        if self.0.iter().all(|value| value.is_finite() && (-1.0..=1.0).contains(value)) {
             Ok(())
         } else {
             Err(ScaffoldContractError::InvalidActionCandidate)
@@ -485,18 +436,15 @@ impl ActionCandidate {
         candidate.validate_contract()?;
         Ok(candidate)
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
-
     pub fn feature_digest(self) -> Result<CandidateFeatureDigest, ScaffoldContractError> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(CANDIDATE_FEATURE_DOMAIN);
         encode_candidate_feature(&mut builder, &self)?;
         Ok(CandidateFeatureDigest(builder.finish128()))
     }
-
     pub fn to_command(
         self,
         organism_id: OrganismId,
@@ -521,17 +469,11 @@ impl ActionCandidate {
 
 impl Validate for ActionCandidate {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.action_id
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
-        self.target
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
+        self.action_id.validate().map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
+        self.target.validate().map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
         self.features.validate_contract()?;
-        Confidence::new(self.sensor_confidence.raw())
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
-        NormalizedScalar::new(self.required_effort.raw())
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
+        Confidence::new(self.sensor_confidence.raw()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
+        NormalizedScalar::new(self.required_effort.raw()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
         if self.min_duration.raw() == 0
             || self.max_duration.raw() == 0
             || self.min_duration.raw() > self.max_duration.raw()
@@ -554,7 +496,6 @@ impl PerceptionContextKind {
     pub const fn raw(self) -> u16 {
         self as u16
     }
-
     pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::None),
@@ -586,25 +527,14 @@ impl MazeBlockedSense2346 {
         blocked: bool,
         touch_gain: f32,
     ) -> Result<Self, ScaffoldContractError> {
-        let r = Self {
-            organism_id,
-            source_tick,
-            source_sequence,
-            source_frame_digest,
-            primitive,
-            blocked,
-            touch_gain,
-        };
+        let r = Self { organism_id, source_tick, source_sequence, source_frame_digest, primitive, blocked, touch_gain };
         r.validate()?;
         Ok(r)
     }
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.organism_id.validate()?;
         self.source_sequence.validate()?;
-        if !matches!(self.primitive.raw(), 101 | 102 | 105)
-            || !self.touch_gain.is_finite()
-            || self.touch_gain < 0.
-        {
+        if !matches!(self.primitive.raw(), 101 | 102 | 105) || !self.touch_gain.is_finite() || self.touch_gain < 0. {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         Ok(())
@@ -624,9 +554,7 @@ impl MazeBlockedSense2346 {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum OrientationRepertoireProvenance {
     GroundedOrientationV3,
-    ResearchHeading2346 {
-        blocked: Option<MazeBlockedSense2346>,
-    },
+    ResearchHeading2346 { blocked: Option<MazeBlockedSense2346> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -705,7 +633,6 @@ impl PerceptionFrameDraft {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_grounded_orientation_v3(
         organism_id: OrganismId,
@@ -738,7 +665,6 @@ impl PerceptionFrameDraft {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_maze_heading2346(
         organism_id: OrganismId,
@@ -766,7 +692,6 @@ impl PerceptionFrameDraft {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn new_with_orientation_repertoire(
         organism_id: OrganismId,
@@ -830,7 +755,6 @@ impl PerceptionFrameDraft {
             base_digest,
         })
     }
-
     pub fn candidate_opportunity_coverage(&self) -> Option<&CandidateOpportunityCoverageV1> {
         self.candidate_opportunity_coverage.as_ref()
     }
@@ -856,10 +780,7 @@ impl PerceptionFrameDraft {
     }
 
     /// Bind a measured observation without altering any input or candidate.
-    pub fn with_grip_proprioception(
-        mut self,
-        receipt: GripProprioceptionV1,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_grip_proprioception(mut self, receipt: GripProprioceptionV1) -> Result<Self, ScaffoldContractError> {
         self.grip_proprioception = Some(receipt);
         Self::new_with_orientation_repertoire(
             self.organism_id,
@@ -876,17 +797,13 @@ impl PerceptionFrameDraft {
             self.candidate_opportunity_coverage,
         )
     }
-    pub fn with_maze_blocked_sense2346(
-        mut self,
-        receipt: MazeBlockedSense2346,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_maze_blocked_sense2346(mut self, receipt: MazeBlockedSense2346) -> Result<Self, ScaffoldContractError> {
         if !self.maze_heading2346() {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         self.sensory.channels.tactile_contact[7] = receipt.calibrated_output();
-        self.orientation_repertoire = Some(OrientationRepertoireProvenance::ResearchHeading2346 {
-            blocked: Some(receipt),
-        });
+        self.orientation_repertoire =
+            Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked: Some(receipt) });
         Self::new_with_orientation_repertoire(
             self.organism_id,
             self.tick,
@@ -914,92 +831,63 @@ impl PerceptionFrameDraft {
         }
     }
     pub const fn maze_heading2346(&self) -> bool {
-        matches!(
-            self.orientation_repertoire,
-            Some(OrientationRepertoireProvenance::ResearchHeading2346 { .. })
-        )
+        matches!(self.orientation_repertoire, Some(OrientationRepertoireProvenance::ResearchHeading2346 { .. }))
     }
     pub const fn maze_blocked_sense2346(&self) -> Option<&MazeBlockedSense2346> {
         match &self.orientation_repertoire {
-            Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) => {
-                blocked.as_ref()
-            }
+            Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) => blocked.as_ref(),
             _ => None,
         }
     }
     pub const fn grip_proprioception(&self) -> Option<GripProprioceptionV1> {
         self.grip_proprioception
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
-
     pub const fn grounded_orientation_repertoire(&self) -> bool {
         self.orientation_repertoire.is_some()
     }
-
     pub const fn organism_id(&self) -> OrganismId {
         self.organism_id
     }
-
     pub const fn tick(&self) -> Tick {
         self.tick
     }
-
     pub const fn sensor_profile(&self) -> SensorProfile {
         self.sensor_profile
     }
-
     pub fn sensory(&self) -> &SensorySnapshot {
         &self.sensory
     }
-
     pub const fn body(&self) -> BodySnapshot {
         self.body
     }
-
     pub fn homeostasis(&self) -> &HomeostaticSnapshot {
         &self.homeostasis
     }
-
     pub fn candidates(&self) -> &[ActionCandidate] {
         &self.candidates
     }
-
     pub const fn profile_provenance(&self) -> SensorProfileProvenance {
         self.profile_provenance
     }
-
     pub fn grounded_object_slots(&self) -> &[GroundedObjectSlotV1] {
         &self.grounded_object_slots
     }
-
     pub const fn base_digest(&self) -> PerceptionBaseDigest {
         self.base_digest
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
-
-    pub fn finalize(
-        self,
-        context: PerceptionContextBlock,
-    ) -> Result<PerceptionFrame, ScaffoldContractError> {
+    pub fn finalize(self, context: PerceptionContextBlock) -> Result<PerceptionFrame, ScaffoldContractError> {
         let frame_digest = compute_frame_digest(self.base_digest, &context);
-        Ok(PerceptionFrame(std::sync::Arc::new(PerceptionFrameInner {
-            base: self,
-            context,
-            frame_digest,
-        })))
+        Ok(PerceptionFrame(std::sync::Arc::new(PerceptionFrameInner { base: self, context, frame_digest })))
     }
 
     /// Rebind candidates without dropping the authenticated self-capability.
-    pub fn with_candidates(
-        self,
-        candidates: Vec<ActionCandidate>,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_candidates(self, candidates: Vec<ActionCandidate>) -> Result<Self, ScaffoldContractError> {
         Self::new_with_orientation_repertoire(
             self.organism_id,
             self.tick,
@@ -1038,7 +926,6 @@ impl PerceptionFrameDraft {
             self.candidate_opportunity_coverage,
         )
     }
-
     pub fn with_remembered_novelty(mut self, novelty: f32) -> Result<Self, ScaffoldContractError> {
         let next = crate::NormalizedScalar::new(novelty)?;
         if self.sensory.channels.novelty_signal.raw().to_bits() == next.raw().to_bits() {
@@ -1120,7 +1007,6 @@ impl<'de> Deserialize<'de> for PerceptionFrameDraft {
             candidate_opportunity_coverage: Option<CandidateOpportunityCoverageV1>,
             base_digest: PerceptionBaseDigest,
         }
-
         let wire = Wire::deserialize(deserializer)?;
         validate_frame_base(
             wire.schema_version,
@@ -1177,14 +1063,9 @@ impl<'de> Deserialize<'de> for PerceptionFrameDraft {
 
 impl PerceptionContextBlock {
     pub fn empty() -> Self {
-        Self::try_new(
-            SchemaVersions::CURRENT.perception.raw(),
-            PerceptionContextKind::None,
-            Vec::new(),
-        )
-        .expect("the versioned empty perception context is valid")
+        Self::try_new(SchemaVersions::CURRENT.perception.raw(), PerceptionContextKind::None, Vec::new())
+            .expect("the versioned empty perception context is valid")
     }
-
     pub fn try_new(
         schema_version: u16,
         context_kind: PerceptionContextKind,
@@ -1192,30 +1073,20 @@ impl PerceptionContextBlock {
     ) -> Result<Self, ScaffoldContractError> {
         validate_context(schema_version, context_kind, &values)?;
         let canonical_digest = compute_context_digest(schema_version, context_kind, &values);
-        Ok(Self {
-            schema_version,
-            context_kind,
-            values,
-            canonical_digest,
-        })
+        Ok(Self { schema_version, context_kind, values, canonical_digest })
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
-
     pub const fn context_kind(&self) -> PerceptionContextKind {
         self.context_kind
     }
-
     pub const fn canonical_digest(&self) -> PerceptionContextDigest {
         self.canonical_digest
     }
-
     pub fn values(&self) -> &[f32] {
         &self.values
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
@@ -1241,10 +1112,8 @@ impl<'de> Deserialize<'de> for PerceptionContextBlock {
             values: Vec<f32>,
             canonical_digest: PerceptionContextDigest,
         }
-
         let wire = Wire::deserialize(deserializer)?;
-        validate_context(wire.schema_version, wire.context_kind, &wire.values)
-            .map_err(D::Error::custom)?;
+        validate_context(wire.schema_version, wire.context_kind, &wire.values).map_err(D::Error::custom)?;
         let expected = compute_context_digest(wire.schema_version, wire.context_kind, &wire.values);
         if expected != wire.canonical_digest {
             return Err(D::Error::custom("perception context digest mismatch"));
@@ -1287,11 +1156,9 @@ impl PerceptionFrame {
         )?
         .finalize(PerceptionContextBlock::empty())
     }
-
     pub fn grip_proprioception(&self) -> Option<GripProprioceptionV1> {
         self.0.base.grip_proprioception()
     }
-
     pub fn maze_heading_work_units(&self) -> u64 {
         self.0.base.maze_heading_work_units()
     }
@@ -1304,55 +1171,42 @@ impl PerceptionFrame {
     pub fn grounded_orientation_repertoire(&self) -> bool {
         self.0.base.grounded_orientation_repertoire()
     }
-
     pub fn organism_id(&self) -> OrganismId {
         self.0.base.organism_id
     }
-
     pub fn tick(&self) -> Tick {
         self.0.base.tick
     }
-
     pub fn sensor_profile(&self) -> SensorProfile {
         self.0.base.sensor_profile
     }
-
     pub fn sensory(&self) -> &SensorySnapshot {
         &self.0.base.sensory
     }
-
     pub fn body(&self) -> BodySnapshot {
         self.0.base.body
     }
-
     pub fn homeostasis(&self) -> &HomeostaticSnapshot {
         &self.0.base.homeostasis
     }
-
     pub fn candidates(&self) -> &[ActionCandidate] {
         &self.0.base.candidates
     }
-
     pub fn profile_provenance(&self) -> SensorProfileProvenance {
         self.0.base.profile_provenance
     }
-
     pub fn grounded_object_slots(&self) -> &[GroundedObjectSlotV1] {
         &self.0.base.grounded_object_slots
     }
-
     pub fn context(&self) -> &PerceptionContextBlock {
         &self.0.context
     }
-
     pub fn base_digest(&self) -> PerceptionBaseDigest {
         self.0.base.base_digest
     }
-
     pub fn frame_digest(&self) -> PerceptionFrameDigest {
         self.0.frame_digest
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
@@ -1377,7 +1231,6 @@ impl<'de> Deserialize<'de> for PerceptionFrame {
             context: PerceptionContextBlock,
             frame_digest: PerceptionFrameDigest,
         }
-
         let wire = Wire::deserialize(deserializer)?;
         let expected = compute_frame_digest(wire.base.base_digest, &wire.context);
         if expected != wire.frame_digest {
@@ -1405,8 +1258,7 @@ impl Validate for NeuralActionSelection {
         if !self.logit.is_finite() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        Confidence::new(self.confidence.raw())
-            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        Confidence::new(self.confidence.raw()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
         Ok(())
     }
 }
@@ -1433,8 +1285,7 @@ fn validate_frame_base(
     if let Some(receipt) = grip_proprioception {
         receipt.validate()?;
         if sensor_profile != SensorProfile::GroundedObjectSlotsV1
-            || sensory.channels.tactile_contact[2].to_bits()
-                != receipt.calibrated_output().to_bits()
+            || sensory.channels.tactile_contact[2].to_bits() != receipt.calibrated_output().to_bits()
         {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
@@ -1442,13 +1293,8 @@ fn validate_frame_base(
     if orientation_repertoire.is_some() && sensor_profile != SensorProfile::GroundedObjectSlotsV1 {
         return Err(ScaffoldContractError::InvalidPerceptionFrame);
     }
-    if let Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) =
-        orientation_repertoire
-    {
-        if candidates
-            .iter()
-            .any(|c| matches!(c.action_id.raw(), 601 | 602 | 603 | 606))
-        {
+    if let Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) = orientation_repertoire {
+        if candidates.iter().any(|c| matches!(c.action_id.raw(), 601 | 602 | 603 | 606)) {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         let output = if let Some(r) = blocked {
@@ -1466,20 +1312,11 @@ fn validate_frame_base(
     }
     ensure_current_version(SchemaKind::Perception, schema_version)
         .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    organism_id
-        .validate()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    sensory
-        .validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    body.validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    homeostasis
-        .validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    profile_provenance
-        .validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    organism_id.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    sensory.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    body.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    homeostasis.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    profile_provenance.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
     if sensory.organism_id != organism_id
         || sensory.tick != tick
         || homeostasis.tick != tick
@@ -1507,9 +1344,7 @@ fn validate_frame_base(
     match sensor_profile {
         SensorProfile::PrivilegedAffordanceV1 => {
             if !grounded_object_slots.is_empty()
-                || candidates
-                    .iter()
-                    .any(|candidate| candidate.observation != CandidateObservationRef::None)
+                || candidates.iter().any(|candidate| candidate.observation != CandidateObservationRef::None)
             {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
@@ -1518,11 +1353,7 @@ fn validate_frame_base(
         | SensorProfile::GroundedTerrainVisionV1
         | SensorProfile::GroundedTerrainObjectPortsV2 => {
             if (sensor_profile == SensorProfile::GroundedObjectSlotsV1
-                && sensory
-                    .channels
-                    .visual_affordance
-                    .iter()
-                    .any(|value| *value != 0.0))
+                && sensory.channels.visual_affordance.iter().any(|value| *value != 0.0))
                 || sensory.channels.nearby_affordances.raw() != 0
             {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -1530,11 +1361,9 @@ fn validate_frame_base(
             for candidate in candidates {
                 let mut intrinsic_grounding = candidate.features;
                 if candidate.observation == CandidateObservationRef::None
-                    && intrinsic_grounding.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE]
-                        == 1.0
+                    && intrinsic_grounding.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE] == 1.0
                 {
-                    let basis =
-                        CandidateFeatureVector::zero().with_intrinsic_action_basis(candidate.kind);
+                    let basis = CandidateFeatureVector::zero().with_intrinsic_action_basis(candidate.kind);
                     if intrinsic_grounding.0[21..] != basis.0[21..] {
                         return Err(ScaffoldContractError::InvalidPerceptionFrame);
                     }
@@ -1561,51 +1390,36 @@ fn validate_frame_base(
                             && candidate.target == ActionTarget::NONE
                             && intrinsic_grounding == CandidateFeatureVector::zero() => {}
                     (CandidateActionFamily::Approach, CandidateObservationRef::None)
-                        if (sensor_profile.has_terrain_vision()
-                            || orientation_repertoire.is_some())
+                        if (sensor_profile.has_terrain_vision() || orientation_repertoire.is_some())
                             && candidate.kind == ActionKind::Move
                             && candidate.target == ActionTarget::NONE
                             && intrinsic_grounding.0[0] == 0.0
                             && intrinsic_grounding.0[1] == 1.0
-                            && intrinsic_grounding.0[2..19]
-                                .iter()
-                                .all(|value| *value == 0.0)
+                            && intrinsic_grounding.0[2..19].iter().all(|value| *value == 0.0)
                             && intrinsic_grounding.0[19] == 1.0
-                            && intrinsic_grounding.0[20..]
-                                .iter()
-                                .all(|value| *value == 0.0) => {}
+                            && intrinsic_grounding.0[20..].iter().all(|value| *value == 0.0) => {}
                     (CandidateActionFamily::Other, CandidateObservationRef::None)
                         if candidate.kind == ActionKind::Hold
                             && candidate.target == ActionTarget::NONE
                             && intrinsic_grounding == CandidateFeatureVector::zero() => {}
                     (CandidateActionFamily::Inspect, CandidateObservationRef::None)
-                        if (sensor_profile.has_terrain_vision()
-                            || orientation_repertoire.is_some())
+                        if (sensor_profile.has_terrain_vision() || orientation_repertoire.is_some())
                             && candidate.kind == ActionKind::Look
                             && candidate.target == ActionTarget::NONE
                             && intrinsic_grounding.0[18] == 1.0
-                            && intrinsic_grounding.0[2..18]
-                                .iter()
-                                .all(|value| *value == 0.0)
-                            && intrinsic_grounding.0[19..]
-                                .iter()
-                                .all(|value| *value == 0.0)
+                            && intrinsic_grounding.0[2..18].iter().all(|value| *value == 0.0)
+                            && intrinsic_grounding.0[19..].iter().all(|value| *value == 0.0)
                             && matches!(
                                 (intrinsic_grounding.0[0], intrinsic_grounding.0[1]),
                                 (1.0, 0.0) | (-1.0, 0.0) | (0.0, 1.0) | (0.0, 0.0)
                             ) => {}
                     (CandidateActionFamily::Inspect, CandidateObservationRef::None)
-                        if (sensor_profile.has_terrain_vision()
-                            || orientation_repertoire.is_some())
+                        if (sensor_profile.has_terrain_vision() || orientation_repertoire.is_some())
                             && candidate.kind == ActionKind::Look
                             && candidate.target == ActionTarget::NONE
-                            && intrinsic_grounding.0[2..19]
-                                .iter()
-                                .all(|value| *value == 0.0)
+                            && intrinsic_grounding.0[2..19].iter().all(|value| *value == 0.0)
                             && intrinsic_grounding.0[19] == 1.0
-                            && intrinsic_grounding.0[20..]
-                                .iter()
-                                .all(|value| *value == 0.0)
+                            && intrinsic_grounding.0[20..].iter().all(|value| *value == 0.0)
                             && matches!(
                                 (intrinsic_grounding.0[0], intrinsic_grounding.0[1]),
                                 (1.0, 0.0) | (-1.0, 0.0)
@@ -1643,18 +1457,13 @@ fn validate_context(
             }
         }
         PerceptionContextKind::EpisodicCandidateV1 => {
-            let (rows, remainder) =
-                values.as_chunks::<{ crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE }>();
+            let (rows, remainder) = values.as_chunks::<{ crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE }>();
             if rows.is_empty() || !remainder.is_empty() {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
             for row in rows {
-                if row[..14]
-                    .iter()
-                    .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
-                    || row[14..]
-                        .iter()
-                        .any(|value| !value.is_finite() || !(0.0..=u16::MAX as f32).contains(value))
+                if row[..14].iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
+                    || row[14..].iter().any(|value| !value.is_finite() || !(0.0..=u16::MAX as f32).contains(value))
                 {
                     return Err(ScaffoldContractError::InvalidPerceptionFrame);
                 }
@@ -1686,10 +1495,8 @@ fn compute_base_digest(
     builder.write_u64(tick.raw());
     builder.write_u16(sensor_profile.raw());
     encode_profile_provenance(&mut builder, profile_provenance);
-    encode_sensory_snapshot(&mut builder, sensory)
-        .expect("validated sensory snapshots have canonical finite fields");
-    encode_body_snapshot(&mut builder, body)
-        .expect("validated body snapshots have canonical finite fields");
+    encode_sensory_snapshot(&mut builder, sensory).expect("validated sensory snapshots have canonical finite fields");
+    encode_body_snapshot(&mut builder, body).expect("validated body snapshots have canonical finite fields");
     encode_homeostatic_snapshot(&mut builder, homeostasis)
         .expect("validated homeostatic snapshots have canonical finite fields");
     builder.write_sequence_len(candidates.len());
@@ -1706,9 +1513,7 @@ fn compute_base_digest(
         builder.write_u64(0x6d6f746f725f7633);
         builder.write_u16(3);
     }
-    if let Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) =
-        orientation_repertoire
-    {
+    if let Some(OrientationRepertoireProvenance::ResearchHeading2346 { blocked }) = orientation_repertoire {
         builder.write_u64(0x6d617a655f323334);
         builder.write_u16(1);
         builder.write_bool(blocked.is_some());
@@ -1729,9 +1534,7 @@ fn compute_base_digest(
         builder.write_u64(0x677269705f763031);
         builder.write_u64(receipt.inspected_objects);
         builder.write_u16(u16::from(receipt.held));
-        builder
-            .write_f32(receipt.touch_gain)
-            .expect("validated grip calibration");
+        builder.write_f32(receipt.touch_gain).expect("validated grip calibration");
     }
     if let Some(receipt) = candidate_opportunity_coverage {
         builder.write_u64(0x6f7070636f763031);
@@ -1753,10 +1556,7 @@ fn compute_base_digest(
     PerceptionBaseDigest(builder.finish256())
 }
 
-fn encode_profile_provenance(
-    builder: &mut CanonicalDigestBuilder,
-    provenance: SensorProfileProvenance,
-) {
+fn encode_profile_provenance(builder: &mut CanonicalDigestBuilder, provenance: SensorProfileProvenance) {
     builder.write_u16(provenance.schema_version);
     builder.write_u16(provenance.profile.raw());
     builder.write_u16(provenance.sensory_abi_version.raw());
@@ -1795,19 +1595,11 @@ fn compute_context_digest(
     PerceptionContextDigest(builder.finish256())
 }
 
-fn compute_frame_digest(
-    base_digest: PerceptionBaseDigest,
-    context: &PerceptionContextBlock,
-) -> PerceptionFrameDigest {
+fn compute_frame_digest(base_digest: PerceptionBaseDigest, context: &PerceptionContextBlock) -> PerceptionFrameDigest {
     let mut builder = CanonicalDigestBuilder::new(PERCEPTION_FRAME_DOMAIN);
     encode_u64_words(&mut builder, &base_digest.0);
-    encode_context_fields(
-        &mut builder,
-        context.schema_version,
-        context.context_kind,
-        &context.values,
-    )
-    .expect("validated perception contexts have canonical finite fields");
+    encode_context_fields(&mut builder, context.schema_version, context.context_kind, &context.values)
+        .expect("validated perception contexts have canonical finite fields");
     PerceptionFrameDigest(builder.finish256())
 }
 
@@ -1844,10 +1636,7 @@ fn encode_action_candidate(
     Ok(())
 }
 
-fn encode_candidate_observation(
-    builder: &mut CanonicalDigestBuilder,
-    observation: CandidateObservationRef,
-) {
+fn encode_candidate_observation(builder: &mut CanonicalDigestBuilder, observation: CandidateObservationRef) {
     match observation {
         CandidateObservationRef::None => builder.write_none(),
         CandidateObservationRef::ObjectSlot(slot) => {
@@ -1905,7 +1694,6 @@ fn encode_context_streams(
     builder.write_f32(streams.ambient_light.raw())?;
     builder.write_f32(streams.energy_intake_trend.raw())?;
     builder.write_f32(streams.blood_sugar_trend.raw())?;
-
     builder.write_sequence_len(streams.vocal_tokens.len());
     for token in &streams.vocal_tokens {
         encode_optional_heard_token(builder, token.as_ref())?;
@@ -2101,26 +1889,17 @@ fn encode_gaussian_salience_entry(
     Ok(())
 }
 
-fn encode_body_snapshot(
-    builder: &mut CanonicalDigestBuilder,
-    body: BodySnapshot,
-) -> Result<(), ScaffoldContractError> {
+fn encode_body_snapshot(builder: &mut CanonicalDigestBuilder, body: BodySnapshot) -> Result<(), ScaffoldContractError> {
     encode_pose(builder, body.pose)?;
     encode_velocity(builder, body.velocity)
 }
 
-fn encode_pose(
-    builder: &mut CanonicalDigestBuilder,
-    pose: Pose,
-) -> Result<(), ScaffoldContractError> {
+fn encode_pose(builder: &mut CanonicalDigestBuilder, pose: Pose) -> Result<(), ScaffoldContractError> {
     encode_vec3(builder, pose.translation)?;
     encode_quat(builder, pose.rotation)
 }
 
-fn encode_velocity(
-    builder: &mut CanonicalDigestBuilder,
-    velocity: Velocity,
-) -> Result<(), ScaffoldContractError> {
+fn encode_velocity(builder: &mut CanonicalDigestBuilder, velocity: Velocity) -> Result<(), ScaffoldContractError> {
     encode_vec3(builder, velocity.linear)?;
     encode_vec3(builder, velocity.angular)
 }
@@ -2188,10 +1967,7 @@ fn encode_optional_organism(builder: &mut CanonicalDigestBuilder, organism: Opti
     }
 }
 
-fn encode_optional_world_entity(
-    builder: &mut CanonicalDigestBuilder,
-    entity: Option<crate::WorldEntityId>,
-) {
+fn encode_optional_world_entity(builder: &mut CanonicalDigestBuilder, entity: Option<crate::WorldEntityId>) {
     match entity {
         Some(entity) => {
             builder.write_some();
@@ -2213,10 +1989,7 @@ fn encode_optional_vec3(
     encode_vec3(builder, value)
 }
 
-fn encode_optional_teacher_channel(
-    builder: &mut CanonicalDigestBuilder,
-    channel: Option<TeacherPerceptionChannel>,
-) {
+fn encode_optional_teacher_channel(builder: &mut CanonicalDigestBuilder, channel: Option<TeacherPerceptionChannel>) {
     match channel {
         Some(channel) => {
             builder.write_some();
@@ -2226,29 +1999,20 @@ fn encode_optional_teacher_channel(
     }
 }
 
-fn encode_vec3(
-    builder: &mut CanonicalDigestBuilder,
-    value: Vec3f,
-) -> Result<(), ScaffoldContractError> {
+fn encode_vec3(builder: &mut CanonicalDigestBuilder, value: Vec3f) -> Result<(), ScaffoldContractError> {
     builder.write_f32(value.x)?;
     builder.write_f32(value.y)?;
     builder.write_f32(value.z)
 }
 
-fn encode_quat(
-    builder: &mut CanonicalDigestBuilder,
-    value: Quatf,
-) -> Result<(), ScaffoldContractError> {
+fn encode_quat(builder: &mut CanonicalDigestBuilder, value: Quatf) -> Result<(), ScaffoldContractError> {
     builder.write_f32(value.x)?;
     builder.write_f32(value.y)?;
     builder.write_f32(value.z)?;
     builder.write_f32(value.w)
 }
 
-fn encode_f32_values(
-    builder: &mut CanonicalDigestBuilder,
-    values: &[f32],
-) -> Result<(), ScaffoldContractError> {
+fn encode_f32_values(builder: &mut CanonicalDigestBuilder, values: &[f32]) -> Result<(), ScaffoldContractError> {
     builder.write_sequence_len(values.len());
     for value in values {
         builder.write_f32(*value)?;
@@ -2291,10 +2055,7 @@ mod grip_proprioception_tests {
             tick,
             profile,
             SensorySnapshot::new(owner, tick, Vec3f::ZERO, channels, Default::default()).unwrap(),
-            BodySnapshot {
-                pose: Pose::IDENTITY,
-                velocity: Velocity::ZERO,
-            },
+            BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
             HomeostaticSnapshot::baseline(tick),
             vec![candidate],
             SensorProfileProvenance::new(profile, crate::SensoryAbiVersion::CURRENT, tick).unwrap(),
@@ -2316,24 +2077,14 @@ mod grip_proprioception_tests {
             rebuilt.validate().unwrap();
         }
         let bytes = serde_json::to_vec(&d).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<PerceptionFrameDraft>(&bytes).unwrap(),
-            d
-        );
-        assert_eq!(
-            d.clone()
-                .finalize(PerceptionContextBlock::empty())
-                .unwrap()
-                .grip_proprioception(),
-            Some(r)
-        );
+        assert_eq!(serde_json::from_slice::<PerceptionFrameDraft>(&bytes).unwrap(), d);
+        assert_eq!(d.clone().finalize(PerceptionContextBlock::empty()).unwrap().grip_proprioception(), Some(r));
         let mut v = serde_json::to_value(&d).unwrap();
         v["grip_proprioception"]["inspected_objects"] = 8.into();
         assert!(serde_json::from_value::<PerceptionFrameDraft>(v).is_err());
         let mut v = serde_json::to_value(&d).unwrap();
         v["sensory"]["channels"]["tactile_contact"][2] = serde_json::json!(0.0);
         assert!(serde_json::from_value::<PerceptionFrameDraft>(v).is_err());
-
         assert_ne!(
             d.base_digest(),
             fixture(0.5)
@@ -2403,10 +2154,7 @@ mod candidate_opportunity_coverage_tests {
             tick,
             profile,
             SensorySnapshot::new(owner, tick, Vec3f::ZERO, channels, Default::default()).unwrap(),
-            BodySnapshot {
-                pose: Pose::IDENTITY,
-                velocity: Velocity::ZERO,
-            },
+            BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
             HomeostaticSnapshot::baseline(tick),
             candidates,
             SensorProfileProvenance::new(profile, crate::SensoryAbiVersion::CURRENT, tick).unwrap(),
@@ -2420,21 +2168,13 @@ mod candidate_opportunity_coverage_tests {
     fn coverage_absence_preserves_legacy_serialized_fields_and_digest() {
         let d = fixture();
         let bytes = serde_json::to_vec(&d).unwrap();
-        assert!(!std::str::from_utf8(&bytes)
-            .unwrap()
-            .contains("candidate_opportunity_coverage"));
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("candidate_opportunity_coverage"));
         let mut v = serde_json::to_value(&d).unwrap();
         v["candidate_opportunity_coverage"] = serde_json::Value::Null;
         let decoded = serde_json::from_value::<PerceptionFrameDraft>(v).unwrap();
         assert_eq!(decoded, d);
         assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
-        assert_eq!(
-            d.clone()
-                .with_candidates(d.candidates().to_vec())
-                .unwrap()
-                .base_digest(),
-            d.base_digest()
-        );
+        assert_eq!(d.clone().with_candidates(d.candidates().to_vec()).unwrap().base_digest(), d.base_digest());
         #[derive(Serialize)]
         struct Legacy<'a> {
             schema_version: u16,

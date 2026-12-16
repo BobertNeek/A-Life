@@ -5,16 +5,14 @@
 use alife_core::predictive::GroundedSuccessorPredictor;
 use alife_core::sleep::SleepWorkReceipt;
 use alife_core::{
-    ActionId, AttentionFrame, BrainActivityPolicyV1, BrainCapacityClass, BrainClassId,
-    CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, CognitiveContextFrame,
-    CognitiveWorkReceipt, ConsolidationState, DendriticBranchSet, LanguageGroundingLedger,
-    LegacyNano512CompatibilityReceipt, MemoryCompactionCheckpoint, MemoryCompactionPhase,
-    MemorySidecarState, MotorCommandBundle, OrganismId, OutcomeCreditReplayKey,
+    ActionId, AttentionFrame, BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, CandidateActionFamily,
+    CandidateFeatureDigest, CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConsolidationState,
+    DendriticBranchSet, LanguageGroundingLedger, LegacyNano512CompatibilityReceipt, MemoryCompactionCheckpoint,
+    MemoryCompactionPhase, MemorySidecarState, MotorCommandBundle, OrganismId, OutcomeCreditReplayKey,
     PassiveLifeStatistics, PerceptionFrameDigest, PhenotypeHash, PortableTopologySidecarAssetV1,
-    ReplayEligibilitySample, ReplaySynapseSpan, ScaffoldContractError, SensorProfileIdentity,
-    SleepConsolidationReport, SleepReplayEvent, SleepState, StructuralEditBatch,
-    StructuralPlasticityState, Tick, TopologyCounts, TopologySidecar, Validate,
-    MAX_CANDIDATES_PER_REGION, MAX_REGIONS_PER_STATE, MAX_REPLAY_CAPTURE_SYNAPSES,
+    ReplayEligibilitySample, ReplaySynapseSpan, ScaffoldContractError, SensorProfileIdentity, SleepConsolidationReport,
+    SleepReplayEvent, SleepState, StructuralEditBatch, StructuralPlasticityState, Tick, TopologyCounts,
+    TopologySidecar, Validate, MAX_CANDIDATES_PER_REGION, MAX_REGIONS_PER_STATE, MAX_REPLAY_CAPTURE_SYNAPSES,
     MAX_STRUCTURAL_EDGES,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
@@ -79,13 +77,11 @@ impl ExactCognitiveCheckpointState {
         self.validate()?;
         Ok(serde_json::to_vec(self)?)
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let candidate: Self = serde_json::from_slice(bytes)?;
         candidate.validate()?;
         Ok(candidate)
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         if self.schema_version != V11_EXACT_COGNITIVE_STATE_SCHEMA_VERSION {
             return Err(PersistenceError::SchemaVersion {
@@ -94,40 +90,24 @@ impl ExactCognitiveCheckpointState {
                 actual: self.schema_version,
             });
         }
-        if self
-            .private_semantic_prior
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() > 16_384)
-        {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidSparseProjectionSchema,
-            ));
+        if self.private_semantic_prior.as_ref().is_some_and(|bytes| bytes.len() > 16_384) {
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidSparseProjectionSchema));
         }
-        if self
-            .private_training_sampling
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() > 4096)
-        {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidDecisionEvidence,
-            ));
+        if self.private_training_sampling.as_ref().is_some_and(|bytes| bytes.len() > 4096) {
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
         }
         self.organism_id.validate()?;
         self.cognitive_context.validate_contract()?;
         if self.cognitive_context.organism_id != self.organism_id
             || self.cognitive_context.world_tick != self.checkpoint_tick
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::BrainOwnershipMismatch,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::BrainOwnershipMismatch));
         }
         self.predictor.validate_contract()?;
         if let Some(bundle) = &self.selected_motor_bundle {
             bundle.validate_contract()?;
             if bundle.organism_id != self.organism_id || bundle.tick != self.checkpoint_tick {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::BrainOwnershipMismatch,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::BrainOwnershipMismatch));
             }
         }
         self.cognitive_work.validate_contract()?;
@@ -135,9 +115,7 @@ impl ExactCognitiveCheckpointState {
         validate_dendritic_branches(&self.dendritic_branches)?;
         validate_structural_plasticity(&self.structural_plasticity)?;
         if self.structural_edit_receipts.len() > 64 {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidSparseProjectionSchema,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidSparseProjectionSchema));
         }
         for receipt in &self.structural_edit_receipts {
             receipt.validate_contract()?;
@@ -148,9 +126,7 @@ impl ExactCognitiveCheckpointState {
         if let Some(report) = &self.last_sleep_report {
             report.validate_contract()?;
             if report.tick.raw() > self.checkpoint_tick.raw() {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::NonMonotonicTick,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::NonMonotonicTick));
             }
         }
         Ok(())
@@ -170,7 +146,6 @@ impl ExactCognitiveCheckpointState {
             structural_plasticity: self.structural_plasticity.clone(),
         })
     }
-
     pub const fn attention(&self) -> &AttentionFrame {
         &self.cognitive_context.attention
     }
@@ -193,13 +168,11 @@ impl DurableFounderCognitiveState {
         self.validate()?;
         Ok(serde_json::to_vec(self)?)
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let candidate: Self = serde_json::from_slice(bytes)?;
         candidate.validate()?;
         Ok(candidate)
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         if self.schema_version != V11_DURABLE_FOUNDER_COGNITIVE_STATE_SCHEMA_VERSION {
             return Err(PersistenceError::SchemaVersion {
@@ -224,9 +197,7 @@ fn validate_dendritic_branches(branches: &DendriticBranchSet) -> Result<(), Pers
     Ok(())
 }
 
-fn validate_structural_plasticity(
-    state: &StructuralPlasticityState,
-) -> Result<(), PersistenceError> {
+fn validate_structural_plasticity(state: &StructuralPlasticityState) -> Result<(), PersistenceError> {
     let encoded = serde_json::to_vec(state)?;
     let decoded: StructuralPlasticityState = serde_json::from_slice(&encoded)?;
     if decoded != *state
@@ -246,10 +217,7 @@ pub struct GpuBrainAssetRef {
 
 impl GpuBrainAssetRef {
     pub fn validate(&self) -> Result<(), PersistenceError> {
-        if self.asset_id.trim().is_empty()
-            || self.asset_id.len() > 256
-            || self.asset_id.chars().any(char::is_control)
-        {
+        if self.asset_id.trim().is_empty() || self.asset_id.len() > 256 || self.asset_id.chars().any(char::is_control) {
             return Err(PersistenceError::InvalidAssetManifest {
                 asset_id: self.asset_id.clone(),
                 message: "GPU brain asset id must be non-empty, bounded UTF-8",
@@ -274,11 +242,7 @@ pub struct MemorySidecarSaveSummary {
 }
 
 impl MemorySidecarSaveSummary {
-    fn validate_for(
-        &self,
-        organism_id: OrganismId,
-        profile: SensorProfileIdentity,
-    ) -> Result<(), PersistenceError> {
+    fn validate_for(&self, organism_id: OrganismId, profile: SensorProfileIdentity) -> Result<(), PersistenceError> {
         self.profile.validate_contract()?;
         if self.schema_version != MEMORY_SIDECAR_SAVE_SCHEMA_VERSION
             || self.organism_id_raw != organism_id.raw()
@@ -287,9 +251,7 @@ impl MemorySidecarSaveSummary {
             || self.record_count > self.capacity
             || self.active_digest == [0; 4]
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidMemoryQuery,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery));
         }
         Ok(())
     }
@@ -310,39 +272,27 @@ impl MemoryCompactionSaveState {
             asset.validate()?;
         }
         if self.checkpoint.organism_id_raw != summary.organism_id_raw {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidMemoryQuery,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery));
         }
-
-        let active_matches_checkpoint = self.checkpoint.active_generation
-            == summary.active_generation
+        let active_matches_checkpoint = self.checkpoint.active_generation == summary.active_generation
             && self.checkpoint.active_digest == summary.active_digest;
         let valid = match self.checkpoint.phase {
             MemoryCompactionPhase::Idle | MemoryCompactionPhase::Pending { .. } => {
                 active_matches_checkpoint && self.staged_bank_asset.is_none()
             }
             MemoryCompactionPhase::Staged {
-                input_generation,
-                output_generation,
-                input_digest,
-                output_digest,
-                ..
+                input_generation, output_generation, input_digest, output_digest, ..
             } => {
-                let active_is_input = summary.active_generation == input_generation
-                    && summary.active_digest == input_digest;
-                let active_is_output = summary.active_generation == output_generation
-                    && summary.active_digest == output_digest;
+                let active_is_input =
+                    summary.active_generation == input_generation && summary.active_digest == input_digest;
+                let active_is_output =
+                    summary.active_generation == output_generation && summary.active_digest == output_digest;
                 self.staged_bank_asset.is_some() && (active_is_input || active_is_output)
             }
-            MemoryCompactionPhase::Committed { .. } => {
-                active_matches_checkpoint && self.staged_bank_asset.is_none()
-            }
+            MemoryCompactionPhase::Committed { .. } => active_matches_checkpoint && self.staged_bank_asset.is_none(),
         };
         if !valid {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::MemoryCompactionConflict,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::MemoryCompactionConflict));
         }
         Ok(())
     }
@@ -370,14 +320,10 @@ impl RetainedLearningRecoverySaveState {
             || self.organism_id_raw != organism_id.raw()
             || !matches!(
                 self.last_error_code.as_str(),
-                "learning-evidence-mismatch"
-                    | "neural-backend-unavailable"
-                    | "other-contract-failure"
+                "learning-evidence-mismatch" | "neural-backend-unavailable" | "other-contract-failure"
             )
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::LearningEvidenceMismatch,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::LearningEvidenceMismatch));
         }
         Ok(())
     }
@@ -400,9 +346,7 @@ impl MemorySidecarSaveState {
         let active = sidecar.export_active_bank()?;
         let has_staged_bank = sidecar.export_staged_bank()?.is_some();
         if has_staged_bank != staged_bank_asset.is_some() {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::MemoryCompactionConflict,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::MemoryCompactionConflict));
         }
         let checkpoint = *sidecar.compaction_checkpoint();
         let summary = MemorySidecarSaveSummary {
@@ -410,9 +354,8 @@ impl MemorySidecarSaveState {
             organism_id_raw: sidecar.organism_id().raw(),
             profile: sidecar.profile(),
             capacity: active.capacity,
-            record_count: u32::try_from(active.records.len()).map_err(|_| {
-                PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery)
-            })?,
+            record_count: u32::try_from(active.records.len())
+                .map_err(|_| PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery))?,
             merge_count: active.merge_count,
             eviction_count: active.eviction_count,
             compaction_count: checkpoint.last_committed_cycle_id.unwrap_or(0),
@@ -421,17 +364,12 @@ impl MemorySidecarSaveState {
         };
         let state = Self {
             summary,
-            compaction: MemoryCompactionSaveState {
-                checkpoint,
-                active_bank_asset,
-                staged_bank_asset,
-            },
+            compaction: MemoryCompactionSaveState { checkpoint, active_bank_asset, staged_bank_asset },
             retained_learning,
         };
         state.validate_for(sidecar.organism_id(), sidecar.profile())?;
         Ok(state)
     }
-
     pub fn validate_for(
         &self,
         organism_id: OrganismId,
@@ -467,14 +405,10 @@ pub struct TopologySidecarSaveSummary {
 }
 
 impl TopologySidecarSaveSummary {
-    pub fn from_sidecar(
-        sidecar: &TopologySidecar,
-        summary_asset: GpuBrainAssetRef,
-    ) -> Result<Self, PersistenceError> {
+    pub fn from_sidecar(sidecar: &TopologySidecar, summary_asset: GpuBrainAssetRef) -> Result<Self, PersistenceError> {
         let asset = sidecar.export_portable()?;
         Self::from_asset(&asset, summary_asset)
     }
-
     pub fn from_asset(
         asset: &PortableTopologySidecarAssetV1,
         summary_asset: GpuBrainAssetRef,
@@ -485,18 +419,14 @@ impl TopologySidecarSaveSummary {
             organism_id_raw: asset.organism_id_raw,
             profile: asset.profile,
             counts: TopologyCounts {
-                concepts: u32::try_from(asset.concepts.len()).map_err(|_| {
-                    PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery)
-                })?,
-                edges: u32::try_from(asset.edges.len()).map_err(|_| {
-                    PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery)
-                })?,
-                simplexes: u32::try_from(asset.simplexes.len()).map_err(|_| {
-                    PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery)
-                })?,
-                unresolved_gaps: u32::try_from(asset.gaps.len()).map_err(|_| {
-                    PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery)
-                })?,
+                concepts: u32::try_from(asset.concepts.len())
+                    .map_err(|_| PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery))?,
+                edges: u32::try_from(asset.edges.len())
+                    .map_err(|_| PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery))?,
+                simplexes: u32::try_from(asset.simplexes.len())
+                    .map_err(|_| PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery))?,
+                unresolved_gaps: u32::try_from(asset.gaps.len())
+                    .map_err(|_| PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery))?,
             },
             next_concept_id_raw: asset.next_concept_id_raw,
             next_edge_id_raw: asset.next_edge_id_raw,
@@ -514,7 +444,6 @@ impl TopologySidecarSaveSummary {
         state.validate_for(OrganismId(asset.organism_id_raw), asset.profile)?;
         Ok(state)
     }
-
     pub fn validate_for(
         &self,
         organism_id: OrganismId,
@@ -522,8 +451,7 @@ impl TopologySidecarSaveSummary {
     ) -> Result<(), PersistenceError> {
         self.profile.validate_contract()?;
         self.summary_asset.validate()?;
-        let last_observation_valid = self.has_last_observation
-            == (self.last_observed_sequence_id_raw != 0)
+        let last_observation_valid = self.has_last_observation == (self.last_observed_sequence_id_raw != 0)
             && self.has_last_observation == (self.last_observed_key_digest != [0; 4]);
         if self.schema_version != TOPOLOGY_SIDECAR_SAVE_SCHEMA_VERSION
             || self.organism_id_raw != organism_id.raw()
@@ -536,9 +464,7 @@ impl TopologySidecarSaveSummary {
             || !last_observation_valid
             || self.canonical_digest == [0; 4]
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidMemoryQuery,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidMemoryQuery));
         }
         Ok(())
     }
@@ -568,7 +494,6 @@ impl PortableActivationBanksV1 {
         write_float_bits(&mut digest, &self.activation_b_bits)?;
         Ok(digest.finish256())
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let neuron_count = checked_count(self.neuron_count)?;
         if self.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
@@ -605,7 +530,6 @@ impl PortableNeuronHomeostasisV1 {
         write_float_bits(&mut digest, &self.value_bits)?;
         Ok(digest.finish256())
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let expected = checked_count(self.neuron_count)?
             .checked_mul(usize::from(GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON))
@@ -648,14 +572,10 @@ impl PortableDualWeightBankV1 {
         write_float_bits(&mut digest, &self.bank_1_bits)?;
         Ok(digest.finish256())
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let synapse_count = checked_count(self.synapse_count)?;
         if self.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
-            || !matches!(
-                self.layer_raw,
-                GPU_BRAIN_WEIGHT_LAYER_LIFETIME | GPU_BRAIN_WEIGHT_LAYER_FAST
-            )
+            || !matches!(self.layer_raw, GPU_BRAIN_WEIGHT_LAYER_LIFETIME | GPU_BRAIN_WEIGHT_LAYER_FAST)
             || self.phenotype_hash == PhenotypeHash([0; 4])
             || self.active_generation == 0
             || self.active_bank > 1
@@ -701,7 +621,6 @@ impl PortableEligibilityBanksV1 {
         write_float_bits(&mut digest, &self.decoder_bank_1_bits)?;
         Ok(digest.finish256())
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let recurrent_count = checked_count(self.recurrent_count)?;
         let decoder_count = checked_count(self.decoder_count)?;
@@ -709,8 +628,7 @@ impl PortableEligibilityBanksV1 {
         if self.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
             || self.phenotype_hash == PhenotypeHash([0; 4])
             || self.active_generation == 0
-            || (self.inactive_generation != 0
-                && Some(self.inactive_generation) != expected_inactive)
+            || (self.inactive_generation != 0 && Some(self.inactive_generation) != expected_inactive)
             || self.active_bank > 1
             || self.recurrent_bank_0_bits.len() != recurrent_count
             || self.recurrent_bank_1_bits.len() != recurrent_count
@@ -771,7 +689,6 @@ impl PortableReplayJournalV1 {
         }
         Ok(digest.finish256())
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let span_count = u32::try_from(self.synapse_spans.len())
             .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
@@ -779,10 +696,8 @@ impl PortableReplayJournalV1 {
             .event_capacity
             .checked_mul(span_count)
             .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-        let expected_live_samples = self
-            .event_count
-            .checked_mul(span_count)
-            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        let expected_live_samples =
+            self.event_count.checked_mul(span_count).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         if self.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
             || self.phenotype_hash == PhenotypeHash([0; 4])
             || self.replay_capture_plan_digest == [0; 4]
@@ -797,28 +712,15 @@ impl PortableReplayJournalV1 {
             || span_count > MAX_REPLAY_CAPTURE_SYNAPSES
             || self.sample_capacity != expected_sample_capacity
             || self.eligibility_samples.len() != checked_count_allow_zero(expected_live_samples)?
-            || self
-                .events
-                .windows(2)
-                .any(|pair| pair[0].sequence_id.raw() >= pair[1].sequence_id.raw())
-            || self
-                .events
-                .iter()
-                .any(|event| validate_replay_event(event).is_err())
-            || self
-                .synapse_spans
-                .windows(2)
-                .any(|pair| pair[0].local_synapse_id >= pair[1].local_synapse_id)
+            || self.events.windows(2).any(|pair| pair[0].sequence_id.raw() >= pair[1].sequence_id.raw())
+            || self.events.iter().any(|event| validate_replay_event(event).is_err())
+            || self.synapse_spans.windows(2).any(|pair| pair[0].local_synapse_id >= pair[1].local_synapse_id)
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-
         let mut expected_start = 0_u32;
         for span in &self.synapse_spans {
-            if span.reserved != 0
-                || span.sample_start != expected_start
-                || span.sample_count != self.event_count
-            {
+            if span.reserved != 0 || span.sample_start != expected_start || span.sample_count != self.event_count {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
             }
             let end = span
@@ -831,16 +733,16 @@ impl PortableReplayJournalV1 {
                 .eligibility_samples
                 .get(start_usize..end_usize)
                 .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            if samples.iter().enumerate().any(|(index, sample)| {
-                sample.event_index as usize != index || sample.eligibility_q15 == i16::MIN
-            }) {
+            if samples
+                .iter()
+                .enumerate()
+                .any(|(index, sample)| sample.event_index as usize != index || sample.eligibility_q15 == i16::MIN)
+            {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
             }
             expected_start = end;
         }
-        if expected_start != expected_live_samples
-            || self.canonical_digest != self.recompute_canonical_digest()?
-        {
+        if expected_start != expected_live_samples || self.canonical_digest != self.recompute_canonical_digest()? {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         Ok(())
@@ -901,7 +803,6 @@ impl PendingEligibilityCheckpoint {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.action_id.validate()?;
         if usize::from(self.candidate_index) >= alife_core::MAX_ACTION_CANDIDATES {
@@ -910,10 +811,7 @@ impl PendingEligibilityCheckpoint {
         if let Some(joint) = self.joint_selection {
             joint.validate()?;
             if !joint.candidate_slots().contains(
-                &(self
-                    .candidate_index
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?),
+                &(self.candidate_index.checked_add(1).ok_or(ScaffoldContractError::LearningEvidenceMismatch)?),
             ) {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
@@ -957,14 +855,12 @@ impl GpuSleepAssetState {
         }
         Ok(())
     }
-
     fn has_any_staging(&self) -> bool {
         self.lifetime_staging.is_some()
             || self.fast_staging.is_some()
             || self.eligibility_staging.is_some()
             || self.replay_journal_staging.is_some()
     }
-
     fn has_all_staging(&self) -> bool {
         self.lifetime_staging.is_some()
             && self.fast_staging.is_some()
@@ -1033,34 +929,24 @@ impl GpuBrainSaveState {
                 actual: self.schema_version,
             });
         }
-        if (self.schema_version == GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION)
-            != self.live_structural_topology.is_some()
-        {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::InvalidSparseProjectionSchema,
-            ));
+        if (self.schema_version == GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION) != self.live_structural_topology.is_some() {
+            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidSparseProjectionSchema));
         }
         self.organism_id.validate()?;
         BrainCapacityClass::production_for_id(self.capacity_class_id)?;
         self.sensor_profile.validate_contract()?;
-        self.memory
-            .validate_for(self.organism_id, self.sensor_profile)?;
-        self.topology
-            .validate_for(self.organism_id, self.sensor_profile)?;
+        self.memory.validate_for(self.organism_id, self.sensor_profile)?;
+        self.topology.validate_for(self.organism_id, self.sensor_profile)?;
         self.tracked_objects.validate_contract()?;
         self.language_grounding.validate_contract()?;
         if let Some(statistics) = &self.life_statistics {
             statistics.validate_contract()?;
             if statistics.organism_id() != self.organism_id {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::BrainOwnershipMismatch,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::BrainOwnershipMismatch));
             }
         }
         if self.tracked_objects.organism_id != self.organism_id {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::BrainOwnershipMismatch,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::BrainOwnershipMismatch));
         }
         if self.phenotype_hash == PhenotypeHash([0; 4])
             || self.active_weight_generation == 0
@@ -1069,11 +955,8 @@ impl GpuBrainSaveState {
             || self.learning_transaction_generation == 0
             || self.replay_journal_generation == 0
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::ConsolidationGenerationMismatch,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch));
         }
-
         for asset in [
             &self.immutable_phenotype,
             &self.phenotype_compiler_inputs,
@@ -1099,17 +982,12 @@ impl GpuBrainSaveState {
         self.sleep.validate_contract()?;
         self.backend_provenance.validate()?;
         self.throttle_replay.validate()?;
-
         let activity_policy = BrainActivityPolicyV1::production_v1();
-        let throttle_binding_matches =
-            self.throttle_replay
-                .last_checkpoint
-                .as_ref()
-                .is_none_or(|checkpoint| {
-                    checkpoint.organism_id_raw == self.organism_id.raw()
-                        && checkpoint.class_id_raw == self.capacity_class_id.raw()
-                        && checkpoint.tick <= self.checkpoint_tick.raw()
-                });
+        let throttle_binding_matches = self.throttle_replay.last_checkpoint.as_ref().is_none_or(|checkpoint| {
+            checkpoint.organism_id_raw == self.organism_id.raw()
+                && checkpoint.class_id_raw == self.capacity_class_id.raw()
+                && checkpoint.tick <= self.checkpoint_tick.raw()
+        });
         if self.runtime_profile_id == 0
             || self.runtime_profile_digest == [0; 4]
             || self.activity_policy_version != activity_policy.policy_version
@@ -1118,18 +996,13 @@ impl GpuBrainSaveState {
             || self.throttle_replay.policy_digest != self.activity_policy_digest
             || !throttle_binding_matches
         {
-            return Err(PersistenceError::Contract(
-                ScaffoldContractError::BrainActivitySequenceMismatch,
-            ));
+            return Err(PersistenceError::Contract(ScaffoldContractError::BrainActivitySequenceMismatch));
         }
-
         if let Some(last) = self.last_learning_replay_key {
             last.organism_id.validate()?;
             last.sequence_id.validate()?;
             if last.organism_id != self.organism_id || last.phenotype_hash != self.phenotype_hash {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::LearningEvidenceMismatch,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::LearningEvidenceMismatch));
             }
         }
         if let Some(pending) = self.pending_eligibility {
@@ -1143,12 +1016,9 @@ impl GpuBrainSaveState {
             (None, None, None) | (Some(_), Some(_), None) => {}
             (Some(pending), None, Some(recovery)) if recovery.pending == pending => {}
             _ => {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::LearningEvidenceMismatch,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::LearningEvidenceMismatch));
             }
         }
-
         self.validate_sleep_transaction()
     }
 
@@ -1160,34 +1030,16 @@ impl GpuBrainSaveState {
         let (request, staged) = match self.sleep.consolidation {
             ConsolidationState::Completed { request, staged } => (request, staged),
             _ => {
-                return Err(PersistenceError::Contract(
-                    ScaffoldContractError::ConsolidationGenerationMismatch,
-                ));
+                return Err(PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch));
             }
         };
-        let missing =
-            || PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch);
-        let lifetime_weights = self
-            .sleep_assets
-            .lifetime_staging
-            .clone()
-            .ok_or_else(missing)?;
+        let missing = || PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch);
+        let lifetime_weights = self.sleep_assets.lifetime_staging.clone().ok_or_else(missing)?;
         let fast_weights = self.sleep_assets.fast_staging.clone().ok_or_else(missing)?;
-        let eligibility = self
-            .sleep_assets
-            .eligibility_staging
-            .clone()
-            .ok_or_else(missing)?;
-        let replay_journal = self
-            .sleep_assets
-            .replay_journal_staging
-            .clone()
-            .ok_or_else(missing)?;
-        let learning_transaction_generation = self
-            .learning_transaction_generation
-            .checked_add(1)
-            .ok_or_else(missing)?;
-
+        let eligibility = self.sleep_assets.eligibility_staging.clone().ok_or_else(missing)?;
+        let replay_journal = self.sleep_assets.replay_journal_staging.clone().ok_or_else(missing)?;
+        let learning_transaction_generation =
+            self.learning_transaction_generation.checked_add(1).ok_or_else(missing)?;
         let mut promoted = self.clone();
         promoted.active_weight_generation = staged.output_generation;
         promoted.active_weight_bank = staged.output_weight_bank;
@@ -1228,18 +1080,8 @@ impl GpuBrainSaveState {
         refs.push(&self.memory.compaction.active_bank_asset);
         refs.extend(self.memory.compaction.staged_bank_asset.iter());
         refs.push(&self.topology.summary_asset);
-        refs.extend(
-            self.memory
-                .retained_learning
-                .iter()
-                .map(|recovery| &recovery.sealed_patch_asset),
-        );
-        refs.extend(
-            self.memory
-                .retained_learning
-                .iter()
-                .map(|recovery| &recovery.neural_receptor_frame_asset),
-        );
+        refs.extend(self.memory.retained_learning.iter().map(|recovery| &recovery.sealed_patch_asset));
+        refs.extend(self.memory.retained_learning.iter().map(|recovery| &recovery.neural_receptor_frame_asset));
         refs.extend(self.sleep_assets.replay_batch.iter());
         refs.extend(self.sleep_assets.lifetime_staging.iter());
         refs.extend(self.sleep_assets.fast_staging.iter());
@@ -1251,22 +1093,13 @@ impl GpuBrainSaveState {
 
     /// Verifies that every bulk checkpoint reference is present exactly once
     /// in the enclosing portable-save manifest and binds the same digest.
-    pub fn validate_asset_manifest(
-        &self,
-        manifest: &AssetManifest,
-    ) -> Result<(), PersistenceError> {
+    pub fn validate_asset_manifest(&self, manifest: &AssetManifest) -> Result<(), PersistenceError> {
         self.validate()?;
-
         for asset in self.asset_references() {
-            let mut matches = manifest
-                .entries
-                .iter()
-                .filter(|entry| entry.asset_id == asset.asset_id);
+            let mut matches = manifest.entries.iter().filter(|entry| entry.asset_id == asset.asset_id);
             let entry = matches
                 .next()
-                .ok_or_else(|| PersistenceError::MissingAssetReference {
-                    asset_id: asset.asset_id.clone(),
-                })?;
+                .ok_or_else(|| PersistenceError::MissingAssetReference { asset_id: asset.asset_id.clone() })?;
             if matches.next().is_some() {
                 return Err(PersistenceError::InvalidAssetManifest {
                     asset_id: asset.asset_id.clone(),
@@ -1283,10 +1116,8 @@ impl GpuBrainSaveState {
         }
         Ok(())
     }
-
     fn validate_sleep_transaction(&self) -> Result<(), PersistenceError> {
-        let invalid =
-            || PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch);
+        let invalid = || PersistenceError::Contract(ScaffoldContractError::ConsolidationGenerationMismatch);
         match self.sleep.consolidation {
             ConsolidationState::None => {
                 if self.sleep_assets.replay_batch.is_some() || self.sleep_assets.has_any_staging() {
@@ -1298,8 +1129,7 @@ impl GpuBrainSaveState {
                     return Err(invalid());
                 }
             }
-            ConsolidationState::Prepared { request }
-            | ConsolidationState::Submitted { request, .. } => {
+            ConsolidationState::Prepared { request } | ConsolidationState::Submitted { request, .. } => {
                 if self.sleep_assets.replay_batch.is_none()
                     || self.sleep_assets.has_any_staging()
                     || request.phenotype_hash != self.phenotype_hash
@@ -1318,9 +1148,7 @@ impl GpuBrainSaveState {
                     return Err(invalid());
                 }
             }
-            ConsolidationState::Committed {
-                output_generation, ..
-            } => {
+            ConsolidationState::Committed { output_generation, .. } => {
                 if self.sleep_assets.replay_batch.is_some()
                     || self.sleep_assets.has_any_staging()
                     || output_generation != self.active_weight_generation
@@ -1451,19 +1279,13 @@ fn checked_count_allow_zero(value: u32) -> Result<usize, ScaffoldContractError> 
 }
 
 fn validate_float_bits(bits: &[u32]) -> Result<(), ScaffoldContractError> {
-    if bits
-        .iter()
-        .any(|bits| *bits == 0x8000_0000 || !f32::from_bits(*bits).is_finite())
-    {
+    if bits.iter().any(|bits| *bits == 0x8000_0000 || !f32::from_bits(*bits).is_finite()) {
         return Err(ScaffoldContractError::NonFiniteFloat);
     }
     Ok(())
 }
 
-fn write_float_bits(
-    digest: &mut CanonicalDigestBuilder,
-    bits: &[u32],
-) -> Result<(), ScaffoldContractError> {
+fn write_float_bits(digest: &mut CanonicalDigestBuilder, bits: &[u32]) -> Result<(), ScaffoldContractError> {
     validate_float_bits(bits)?;
     digest.write_sequence_len(bits.len());
     for bits in bits {
@@ -1478,9 +1300,7 @@ fn validate_replay_event(event: &SleepReplayEvent) -> Result<(), ScaffoldContrac
     let values = *event.modulator.frame().lanes();
     if event.frame_digest == PerceptionFrameDigest([0; 4])
         || event.candidate_feature_digest == CandidateFeatureDigest([0; 2])
-        || values
-            .iter()
-            .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
+        || values.iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
     {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }

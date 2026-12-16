@@ -10,30 +10,20 @@ impl HeadlessWorld {
         mut event: BodyEventDelta,
         unlocalized_damage: f32,
     ) -> Result<(BodyEventDelta, Option<BodyOnlyContactResponse>), ScaffoldContractError> {
-        let record = self
-            .organism_registry
-            .get(organism)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let record = self.organism_registry.get(organism).ok_or(ScaffoldContractError::InvalidId)?;
         let biology = record.biochemistry();
         let phenotype = record.phenotype();
-        let capacity = biology
-            .graph_state()
-            .locomotor_capacity(&phenotype.chemistry.biochemical)?
-            .map(|chemical| {
-                let organ = biology.body.organ(alife_core::OrganKind::Locomotor);
-                let reserve = (organ.energy / (0.5 + 0.5 * phenotype.body.metabolic_efficiency))
-                    .clamp(0.0, 1.0);
-                chemical * reserve * organ.integrity
-            });
-        let gain = record
-            .embodiment()
-            .effector_gain(alife_core::EffectorCapability::Translation);
+        let capacity = biology.graph_state().locomotor_capacity(&phenotype.chemistry.biochemical)?.map(|chemical| {
+            let organ = biology.body.organ(alife_core::OrganKind::Locomotor);
+            let reserve = (organ.energy / (0.5 + 0.5 * phenotype.body.metabolic_efficiency)).clamp(0.0, 1.0);
+            chemical * reserve * organ.integrity
+        });
+        let gain = record.embodiment().effector_gain(alife_core::EffectorCapability::Translation);
         let carried_positions = self.carried_interval_positions(organism, None);
         // Do not convert self-carried surface damage into an invented external
         // normal or a runaway fallback. Only separately supplied acute damage
         // is unlocalized; actual non-carried contacts are recomputed below.
-        let withdrawal =
-            self.apply_contact_withdrawal(organism, own, capacity, gain, unlocalized_damage)?;
+        let withdrawal = self.apply_contact_withdrawal(organism, own, capacity, gain, unlocalized_damage)?;
         let requested_sleep_recovery = event.sleep_recovery;
         if let Some(reflex) = &withdrawal {
             event.energy = (event.energy - reflex.energy_cost).clamp(-1.0, 1.0);
@@ -43,8 +33,7 @@ impl HeadlessWorld {
             self.commit_current_interval_velocity(organism, reflex.displacement)?;
             self.commit_carried_interval_velocity(organism, &carried_positions);
         }
-        event =
-            normalize_sleep_recovery_for_motion(event, withdrawal.iter().map(|r| r.displacement));
+        event = normalize_sleep_recovery_for_motion(event, withdrawal.iter().map(|r| r.displacement));
         let sleep_recovery_interrupted = event.damage > 0.0 && requested_sleep_recovery > 0.0;
         // Fresh physical dose interrupts recovery even when motion is blocked.
         // Chronic accumulated injury alone never triggers this response.
@@ -68,7 +57,6 @@ impl HeadlessWorld {
             }),
         ))
     }
-
     pub(super) fn apply_contact_withdrawal(
         &mut self,
         organism: OrganismId,
@@ -87,7 +75,6 @@ impl HeadlessWorld {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_contact_withdrawal_for_interval(
         &mut self,
@@ -102,10 +89,7 @@ impl HeadlessWorld {
         if !interval_fraction.is_finite() || !(0.0..=1.0).contains(&interval_fraction) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        let body = self
-            .objects
-            .get(&own.raw())
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let body = self.objects.get(&own.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         let start = body.position;
         let yaw = body.body_yaw;
         let mut sources = self
@@ -123,10 +107,7 @@ impl HeadlessWorld {
             .collect::<Vec<_>>();
         if let Some(swept) = swept_sources {
             for id in swept {
-                let object = self
-                    .objects
-                    .get(&id.raw())
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+                let object = self.objects.get(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
                 if object.id == own
                     || object.consumed
                     || object.carried_by == Some(organism)
@@ -182,24 +163,17 @@ impl HeadlessWorld {
             return Ok(Some(receipt));
         }
         let norm = direction.x.hypot(direction.z);
-        let capacity =
-            locomotor_capacity.unwrap_or(1.0).clamp(0.0, 1.0) * effector_gain.clamp(0.0, 1.0);
+        let capacity = locomotor_capacity.unwrap_or(1.0).clamp(0.0, 1.0) * effector_gain.clamp(0.0, 1.0);
         if norm <= 1e-6 || capacity <= 0.0 || self.player_held_object() == Some(own) {
             return Ok(Some(receipt));
         }
         // One short interval, never a path search, repeated escape plan or teleport.
         let step = MOVE_STEP * capacity * interval_fraction;
-        let proposed = add(
-            start,
-            Vec3f::new(direction.x / norm * step, 0.0, direction.z / norm * step),
-        );
+        let proposed = add(start, Vec3f::new(direction.x / norm * step, 0.0, direction.z / norm * step));
         receipt.energy_cost = 0.02 * capacity * interval_fraction;
-        let Some(proposed) = self.bounded_translation_endpoint(
-            start,
-            proposed,
-            MOVE_STEP * capacity,
-            interval_fraction,
-        ) else {
+        let Some(proposed) =
+            self.bounded_translation_endpoint(start, proposed, MOVE_STEP * capacity, interval_fraction)
+        else {
             return Ok(Some(receipt));
         };
         let destination = if let Some(terrain) = &self.terrain {
@@ -210,12 +184,9 @@ impl HeadlessWorld {
         } else {
             proposed
         };
-        let Some(destination) = self.bounded_translation_endpoint(
-            start,
-            destination,
-            MOVE_STEP * capacity,
-            interval_fraction,
-        ) else {
+        let Some(destination) =
+            self.bounded_translation_endpoint(start, destination, MOVE_STEP * capacity, interval_fraction)
+        else {
             return Ok(Some(receipt));
         };
         // Conflicting contact normals cannot be resolved by inventing a route.
@@ -245,20 +216,13 @@ impl HeadlessWorld {
                     && !receipt.sources.contains(&other.id))
             {
                 let radius = other.radius
-                    + if other.kind == WorldObjectKind::Agent {
-                        self.locomotion_body_radius()
-                    } else {
-                        0.0
-                    };
+                    + if other.kind == WorldObjectKind::Agent { self.locomotion_body_radius() } else { 0.0 };
                 if motion_sphere_entry(start, destination, other.position, radius).is_some() {
                     return Ok(Some(receipt));
                 }
             }
         }
-        self.objects
-            .get_mut(&own.raw())
-            .ok_or(ScaffoldContractError::InvalidId)?
-            .position = destination;
+        self.objects.get_mut(&own.raw()).ok_or(ScaffoldContractError::InvalidId)?.position = destination;
         self.sync_carried_pose(organism)?;
         receipt.displacement = subtract(destination, start);
         receipt.blocked = false;

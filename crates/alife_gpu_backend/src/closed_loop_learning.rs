@@ -1,9 +1,9 @@
 //! GPU eligibility transaction ABI and bounded public receipts.
 
 use alife_core::{
-    validate_outcome_credit_schema, ActionId, CandidateActionFamily, CandidateFeatureDigest,
-    CanonicalDigestBuilder, ExperienceSequenceId, OrganismId, OutcomeCreditPacket,
-    PerceptionFrameDigest, PhenotypeHash, ScaffoldContractError, SchemaVersions, Tick,
+    validate_outcome_credit_schema, ActionId, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder,
+    ExperienceSequenceId, OrganismId, OutcomeCreditPacket, PerceptionFrameDigest, PhenotypeHash, ScaffoldContractError,
+    SchemaVersions, Tick,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -16,8 +16,7 @@ pub const GPU_FAST_PLASTICITY_COMMIT_WORDS: usize = 16;
 pub const GPU_FAST_PLASTICITY_COMMIT_BYTES: usize = GPU_FAST_PLASTICITY_COMMIT_WORDS * 4;
 const GPU_FAST_PLASTICITY_GUARD_REJECTED_STATUS: u32 = 512;
 pub const GPU_CLOSED_LOOP_TICK_READBACK_BYTES: usize =
-    std::mem::size_of::<crate::GpuSelectionRecord>()
-        + std::mem::size_of::<crate::GpuSpeechPayloadRecord>();
+    std::mem::size_of::<crate::GpuSelectionRecord>() + std::mem::size_of::<crate::GpuSpeechPayloadRecord>();
 pub const GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES: usize =
     if GPU_FAST_PLASTICITY_COMMIT_BYTES > GPU_CLOSED_LOOP_TICK_READBACK_BYTES {
         GPU_FAST_PLASTICITY_COMMIT_BYTES
@@ -91,10 +90,7 @@ impl TryFrom<&OutcomeCreditPacket> for GpuOutcomeCreditRecord {
         }
         Ok(Self {
             schema_version: u32::from(packet.schema_version()),
-            selected_candidate_and_family: pack_candidate_index_and_family(
-                packet.selected_candidate(),
-                family,
-            ),
+            selected_candidate_and_family: pack_candidate_index_and_family(packet.selected_candidate(), family),
             organism_id: split_u64(packet.organism_id().raw()),
             phenotype_hash: split_u64x4(packet.phenotype_hash().0),
             sequence_id: split_u64(packet.sequence_id().raw()),
@@ -169,17 +165,11 @@ impl GpuFastPlasticityCommitRecord {
     }
 
     pub(crate) const fn output_fast_generation(&self) -> u64 {
-        join_u64(
-            self.output_fast_generation[0],
-            self.output_fast_generation[1],
-        )
+        join_u64(self.output_fast_generation[0], self.output_fast_generation[1])
     }
 
     pub(crate) const fn output_eligibility_generation(&self) -> u64 {
-        join_u64(
-            self.output_eligibility_generation[0],
-            self.output_eligibility_generation[1],
-        )
+        join_u64(self.output_eligibility_generation[0], self.output_eligibility_generation[1])
     }
 
     pub(crate) const fn replay_generation(&self) -> u64 {
@@ -187,10 +177,7 @@ impl GpuFastPlasticityCommitRecord {
     }
 
     pub(crate) const fn transaction_generation(&self) -> u64 {
-        join_u64(
-            self.transaction_generation[0],
-            self.transaction_generation[1],
-        )
+        join_u64(self.transaction_generation[0], self.transaction_generation[1])
     }
 
     pub(crate) const fn max_abs_delta(&self) -> f32 {
@@ -295,14 +282,7 @@ impl GpuAuthorityReceiptV1 {
                 pending_receipt_digest: pending.receipt_digest(),
             },
         };
-        Self::from_evidence(
-            handle,
-            pending,
-            sequence_id,
-            outcome_tick,
-            patch_digest,
-            evidence,
-        )
+        Self::from_evidence(handle, pending, sequence_id, outcome_tick, patch_digest, evidence)
     }
 
     #[cfg(feature = "hot-weight-workbench")]
@@ -411,8 +391,7 @@ impl GpuAuthorityReceiptV1 {
                 hardware_receipt_generation,
                 pending_receipt_digest,
             } if active_eligibility_generation > 0
-                && active_eligibility_generation.checked_add(1)
-                    == Some(staging_eligibility_generation)
+                && active_eligibility_generation.checked_add(1) == Some(staging_eligibility_generation)
                 && transaction_generation > 0
                 && hardware_receipt_generation > 0
                 && pending_receipt_digest != [0; 4] =>
@@ -424,10 +403,7 @@ impl GpuAuthorityReceiptV1 {
                 transaction_generation,
                 hardware_receipt_generation,
                 pending_receipt_digest,
-            } if transaction_generation > 0
-                && hardware_receipt_generation > 0
-                && pending_receipt_digest != [0; 4] =>
-            {
+            } if transaction_generation > 0 && hardware_receipt_generation > 0 && pending_receipt_digest != [0; 4] => {
                 Ok(())
             }
             _ => Err(ScaffoldContractError::LearningEvidenceMismatch),
@@ -587,24 +563,15 @@ impl GpuEligibilityDiscardRecord {
     }
 
     pub const fn active_eligibility_generation(&self) -> u64 {
-        join_u64(
-            self.active_eligibility_generation[0],
-            self.active_eligibility_generation[1],
-        )
+        join_u64(self.active_eligibility_generation[0], self.active_eligibility_generation[1])
     }
 
     pub const fn discarded_staging_generation(&self) -> u64 {
-        join_u64(
-            self.discarded_staging_generation[0],
-            self.discarded_staging_generation[1],
-        )
+        join_u64(self.discarded_staging_generation[0], self.discarded_staging_generation[1])
     }
 
     pub const fn transaction_generation(&self) -> u64 {
-        join_u64(
-            self.transaction_generation[0],
-            self.transaction_generation[1],
-        )
+        join_u64(self.transaction_generation[0], self.transaction_generation[1])
     }
 }
 
@@ -634,9 +601,8 @@ impl GpuPendingEligibilityRecord {
         staging_eligibility_generation: u64,
     ) -> Result<Self, ScaffoldContractError> {
         organism_id.validate()?;
-        let expected_staging_generation = active_eligibility_generation
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let expected_staging_generation =
+            active_eligibility_generation.checked_add(1).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         if slot_generation == 0
             || active_activation_side > 1
             || dispatch_generation == 0
@@ -796,35 +762,25 @@ impl PendingEligibilityReceipt {
         let schema = u32::from(SchemaVersions::CURRENT.learning.raw());
         let phenotype_hash = PhenotypeHash(join_u32x8(record.phenotype_hash));
         let organism_id = OrganismId(join_u64(record.organism_id[0], record.organism_id[1]));
-        let dispatch_generation =
-            join_u64(record.dispatch_generation[0], record.dispatch_generation[1]);
-        let originating_tick = Tick::new(join_u64(
-            record.originating_tick[0],
-            record.originating_tick[1],
-        ));
+        let dispatch_generation = join_u64(record.dispatch_generation[0], record.dispatch_generation[1]);
+        let originating_tick = Tick::new(join_u64(record.originating_tick[0], record.originating_tick[1]));
         let frame_digest = PerceptionFrameDigest(join_u32x8(record.frame_digest));
         let candidate_index = record.candidate_index_and_family & 0xffff;
         let family_raw = (record.candidate_index_and_family >> 16) & 0xff;
         let reserved = record.candidate_index_and_family >> 24;
-        let candidate_index = u16::try_from(candidate_index)
-            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
-        let family_raw =
-            u8::try_from(family_raw).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let candidate_index =
+            u16::try_from(candidate_index).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let family_raw = u8::try_from(family_raw).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
         let action_family = CandidateActionFamily::try_from_raw(family_raw)?;
         let action_id = ActionId(record.action_id);
         action_id.validate()?;
-        let candidate_feature_digest =
-            CandidateFeatureDigest(join_u32x4(record.candidate_feature_digest));
-        let active_eligibility_generation = join_u64(
-            record.active_eligibility_generation[0],
-            record.active_eligibility_generation[1],
-        );
-        let staging_eligibility_generation = join_u64(
-            record.staging_eligibility_generation[0],
-            record.staging_eligibility_generation[1],
-        );
-        let active_activation_side = u8::try_from(record.active_activation_side)
-            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let candidate_feature_digest = CandidateFeatureDigest(join_u32x4(record.candidate_feature_digest));
+        let active_eligibility_generation =
+            join_u64(record.active_eligibility_generation[0], record.active_eligibility_generation[1]);
+        let staging_eligibility_generation =
+            join_u64(record.staging_eligibility_generation[0], record.staging_eligibility_generation[1]);
+        let active_activation_side =
+            u8::try_from(record.active_activation_side).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
         if record.schema_version != schema
             || record.slot != expected_slot
             || record.slot_generation == 0
@@ -837,9 +793,7 @@ impl PendingEligibilityReceipt {
             || candidate_feature_digest == CandidateFeatureDigest([0; 2])
             || active_eligibility_generation == 0
             || staging_eligibility_generation
-                != active_eligibility_generation
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?
+                != active_eligibility_generation.checked_add(1).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -860,10 +814,7 @@ impl PendingEligibilityReceipt {
         };
         let mut digest = CanonicalDigestBuilder::new(PENDING_RECEIPT_DOMAIN);
         identity.write_canonical(&mut digest);
-        Ok(Self {
-            identity,
-            receipt_digest: digest.finish256(),
-        })
+        Ok(Self { identity, receipt_digest: digest.finish256() })
     }
 }
 
@@ -876,10 +827,7 @@ pub struct PendingEligibilityDiscardReceipt {
 }
 
 impl PendingEligibilityDiscardReceipt {
-    pub(crate) fn new(
-        identity: PendingEligibilityIdentity,
-        hardware_receipt_generation: u64,
-    ) -> Self {
+    pub(crate) fn new(identity: PendingEligibilityIdentity, hardware_receipt_generation: u64) -> Self {
         let mut digest = CanonicalDigestBuilder::new(DISCARD_RECEIPT_DOMAIN);
         identity.write_canonical(&mut digest);
         digest.write_u64(identity.staging_eligibility_generation);
@@ -893,10 +841,7 @@ impl PendingEligibilityDiscardReceipt {
     }
 }
 
-pub const fn pack_candidate_index_and_family(
-    candidate_index: u16,
-    family: CandidateActionFamily,
-) -> u32 {
+pub const fn pack_candidate_index_and_family(candidate_index: u16, family: CandidateActionFamily) -> u32 {
     candidate_index as u32 | ((family.raw() as u32) << 16)
 }
 
@@ -941,31 +886,20 @@ fn join_u32x4(values: [u32; 4]) -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use alife_core::{
-        ActionId, BrainClassId, CandidateActionFamily, CandidateFeatureDigest,
-        ExperienceSequenceId, OrganismId, PerceptionFrameDigest, PhenotypeHash, Tick,
+        ActionId, BrainClassId, CandidateActionFamily, CandidateFeatureDigest, ExperienceSequenceId, OrganismId,
+        PerceptionFrameDigest, PhenotypeHash, Tick,
     };
 
     use super::{
-        GpuAuthorityReceiptV1, GpuLearningReceipt, PendingEligibilityIdentity,
-        PendingEligibilityReceipt, PENDING_RECEIPT_DOMAIN,
+        GpuAuthorityReceiptV1, GpuLearningReceipt, PendingEligibilityIdentity, PendingEligibilityReceipt,
+        PENDING_RECEIPT_DOMAIN,
     };
     use crate::GpuBrainHandle;
 
-    fn authority_fixture() -> (
-        GpuBrainHandle,
-        PendingEligibilityReceipt,
-        GpuLearningReceipt,
-        GpuAuthorityReceiptV1,
-    ) {
+    fn authority_fixture() -> (GpuBrainHandle, PendingEligibilityReceipt, GpuLearningReceipt, GpuAuthorityReceiptV1) {
         let phenotype_hash = PhenotypeHash([31, 32, 33, 34]);
         let organism_id = OrganismId(9);
-        let handle = GpuBrainHandle::authority_receipt_test_fixture(
-            BrainClassId(1),
-            2,
-            3,
-            organism_id,
-            phenotype_hash,
-        );
+        let handle = GpuBrainHandle::authority_receipt_test_fixture(BrainClassId(1), 2, 3, organism_id, phenotype_hash);
         let identity = PendingEligibilityIdentity {
             joint_selection: None,
             handle_generation: 3,
@@ -983,10 +917,7 @@ mod tests {
         };
         let mut pending_digest = alife_core::CanonicalDigestBuilder::new(PENDING_RECEIPT_DOMAIN);
         identity.write_canonical(&mut pending_digest);
-        let pending = PendingEligibilityReceipt {
-            identity,
-            receipt_digest: pending_digest.finish256(),
-        };
+        let pending = PendingEligibilityReceipt { identity, receipt_digest: pending_digest.finish256() };
         let learning = GpuLearningReceipt {
             handle,
             sequence_id: ExperienceSequenceId(13),

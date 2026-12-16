@@ -1,56 +1,58 @@
 //! Player speech and cross-save lineage selection for the production frontend.
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
 };
 
-use alife_archive::{
-    LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ResolvedFounder,
-};
+use alife_archive::{LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ResolvedFounder};
 use alife_core::{
-    ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest, BrainCapacityClass,
-    BrainClassId, FoundationWeightAsset, FounderMode, FounderSelection, GenomeId,
-    LanguageCodebookV1, LineageId, MetricReading, N512FounderFoundationProjection, OrganismId,
-    PassiveLifeStatistics, PassiveMetricKind, PolicyBackend, SensorProfile, SpeechTranslationInput,
-    SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId,
-    UtteranceSourceKind, Validate, Vec3f, WorldEntityId,
+    basic_vocabulary_bindings, ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest,
+    BrainCapacityClass, BrainClassId, FoundationWeightAsset, FounderMode, FounderSelection, GenomeId,
+    LanguageCodebookV1, LineageId, MetricReading, N512FounderFoundationProjection, OrganismId, PassiveLifeStatistics,
+    PassiveMetricKind, PolicyBackend, ScaffoldContractError, SensorProfile, SpeechTranslationInput,
+    SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind,
+    Validate, Vec3f, WorldEntityId, SPEECH_TRANSLATION_MAX_BINDINGS,
 };
 use alife_semantic::{
-    BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator,
-    TranslationAssistance,
+    BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator, TranslationAssistance,
 };
 use alife_world::{
-    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthorityError,
-    HabitatAuthorityKind, HabitatBreedingReceipt, HabitatCreaturePresentation, HabitatId,
-    HabitatMembership, HabitatMode, HabitatOperation, HabitatOperationRequest,
-    HabitatPermissionReceipt, HabitatTagRecord, HabitatTransferProvenance, HabitatTransferRecord,
-    HabitatTransferRequest, HeadlessWorld, PossessionProvenance, PresentationEvidence,
-    QuarantineProvenance, SelectionExposureProvenance, StableVoxelRefKind, WorldObjectKind,
+    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthority, HabitatAuthorityError,
+    HabitatAuthorityKind, HabitatBreedingReceipt, HabitatCreaturePresentation, HabitatId, HabitatMembership,
+    HabitatMode, HabitatOperation, HabitatOperationRequest, HabitatPermissionReceipt, HabitatTagRecord,
+    HabitatTransferProvenance, HabitatTransferRecord, HabitatTransferRequest, HeadlessWorld, PossessionProvenance,
+    PresentationEvidence, QuarantineProvenance, SelectionExposureProvenance, StableVoxelRefKind, WorldObjectKind,
 };
 use bevy::{
     ecs::schedule::IntoScheduleConfigs,
     input::{keyboard::KeyboardInput, ButtonState},
     prelude::{
-        App, BackgroundColor, ButtonInput, ChildOf, Color, Component, DetectChanges, FlexDirection,
-        FlexWrap, GlobalZIndex, KeyCode, MessageReader, MessageWriter, Name, Node, NonSend,
-        NonSendMut, ParamSet, PositionType, Res, ResMut, Resource, Text, Text2d, TextColor,
-        TextFont, Transform, UiRect, Update, Val, Visibility, With,
+        default, App, BackgroundColor, ButtonInput, ChildOf, Color, Component, DetectChanges, DetectChangesMut, Entity,
+        FlexDirection, FlexWrap, GlobalZIndex, KeyCode, MessageReader, MessageWriter, Name, Node, NonSend, NonSendMut,
+        ParamSet, PositionType, Query, Res, ResMut, Resource, Text, Text2d, TextColor, TextFont, Transform, UiRect,
+        Update, Val, Vec2, Vec3, Visibility, With, Without, World,
     },
 };
 
-use crate::bevy_shell::{
-    LiveBrainPresentationFrameResource, ProductionCuratedFounderResetCommand,
-    ProductionCuratedFounderResetResultResource, ProductionGpuBrainRuntimeResource,
-};
 use crate::{
-    curated_founder_reset::CuratedFounderAgentInput,
-    gpu_live_runtime::{
-        CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent,
+    bevy_shell::{
+        LiveBrainPresentationFrameResource, ProductionCuratedFounderResetCommand,
+        ProductionCuratedFounderResetResultResource, ProductionGpuBrainRuntimeResource,
     },
-    Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
-    Fvr05ProductionUxStateResource, GameAppShellError, ProductionVoxelLaunchSummary,
+    curated_founder_reset::CuratedFounderAgentInput,
+    gpu_live_runtime::{CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent},
+    player_settings::{GameAction, SpeechFrequencySetting, SubtitlesMode},
+    production_voxel_renderer::{
+        care_dock, menu, sanctuary_audio,
+        settings_runtime::{self, PlayerSettingsState},
+        ui_kit::{self, set_text_if_changed},
+        ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
+    },
+    BevyEntityMap, Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
+    Fvr05ProductionUxStateResource, GameAppShellError, GpuLiveBrainRuntime, ProductionVoxelLaunchSummary,
 };
 
 mod bubbles;
@@ -63,6 +65,7 @@ const MAX_COHORT_SIZE: usize = 16;
 const MIN_COHORT_SIZE: usize = 4;
 const MAX_LIST_ROW_NODES: usize = 12;
 const SLM_TRANSLATION_TIMEOUT_MS: u64 = 5_000;
+const LINEAGE_FOOTER_KEYS: &str = "S source  D/Tab data  O sort  Up/Down archive  A add  X remove  H habitat  P partner  1-4 operate  Enter archive reset  V current live Agents  T retry  Y/Esc close";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeechTranslationJobKey {
@@ -75,37 +78,21 @@ struct SpeechRuntimeIdentity {
     authority: crate::gpu_live_runtime::LiveRuntimeSaveAuthorityView,
     started_at_tick: Tick,
 }
-
 impl SpeechRuntimeIdentity {
-    fn capture(runtime: &crate::GpuLiveBrainRuntime) -> Result<Self, GameAppShellError> {
-        Ok(Self {
-            authority: runtime.live_save_authority_view()?,
-            started_at_tick: runtime.world().tick(),
-        })
+    fn capture(rt: &GpuLiveBrainRuntime) -> Result<Self, GameAppShellError> {
+        Ok(Self { authority: rt.live_save_authority_view()?, started_at_tick: rt.world().tick() })
     }
-
-    fn still_matches(&self, runtime: &crate::GpuLiveBrainRuntime) -> bool {
-        runtime.world().tick() >= self.started_at_tick
-            && runtime
-                .live_save_authority_view()
-                .is_ok_and(|current| current == self.authority)
+    fn still_matches(&self, rt: &GpuLiveBrainRuntime) -> bool {
+        rt.world().tick() >= self.started_at_tick
+            && rt.live_save_authority_view().is_ok_and(|cur| cur == self.authority)
     }
 }
 
 #[derive(Debug, Clone)]
 enum SpeechTranslationJobContext {
-    Player {
-        addressee: Option<OrganismId>,
-        source_position: Vec3f,
-        runtime_identity: SpeechRuntimeIdentity,
-    },
-    Creature {
-        utterance_id: UtteranceId,
-        speaker_id: Option<OrganismId>,
-        runtime_identity: SpeechRuntimeIdentity,
-    },
+    Player { addressee: Option<OrganismId>, source_position: Vec3f, runtime_identity: SpeechRuntimeIdentity },
+    Creature { utterance_id: UtteranceId, speaker_id: Option<OrganismId>, runtime_identity: SpeechRuntimeIdentity },
 }
-
 impl SpeechTranslationJobContext {
     const fn key(&self) -> SpeechTranslationJobKey {
         match self {
@@ -113,15 +100,9 @@ impl SpeechTranslationJobContext {
             Self::Creature { utterance_id, .. } => SpeechTranslationJobKey::Creature(*utterance_id),
         }
     }
-
     const fn runtime_identity(&self) -> &SpeechRuntimeIdentity {
         match self {
-            Self::Player {
-                runtime_identity, ..
-            }
-            | Self::Creature {
-                runtime_identity, ..
-            } => runtime_identity,
+            Self::Player { runtime_identity, .. } | Self::Creature { runtime_identity, .. } => runtime_identity,
         }
     }
 }
@@ -130,21 +111,13 @@ struct SpeechTranslationJobCompletion {
     context: SpeechTranslationJobContext,
     result: Result<(SpeechTranslationReceipt, Option<String>), String>,
 }
-
 struct ActiveSpeechTranslationJob {
     context: SpeechTranslationJobContext,
     handle: JoinHandle<SpeechTranslationJobCompletion>,
 }
-
-// This callback exists only in CPU tests. It replaces translation completion,
-// never the worker lifecycle or the production spatial-speech emission path.
 #[cfg(test)]
-type SyntheticSpeechTranslation = Box<
-    dyn FnOnce(
-            &SpeechTranslationRequest,
-        ) -> Result<(SpeechTranslationReceipt, Option<String>), String>
-        + Send,
->;
+type SyntheticSpeechTranslation =
+    Box<dyn FnOnce(&SpeechTranslationRequest) -> Result<(SpeechTranslationReceipt, Option<String>), String> + Send>;
 
 #[derive(Default)]
 pub(crate) struct ProductionSpeechTranslationWorker {
@@ -152,12 +125,10 @@ pub(crate) struct ProductionSpeechTranslationWorker {
     #[cfg(test)]
     synthetic_translation: Option<SyntheticSpeechTranslation>,
 }
-
 impl ProductionSpeechTranslationWorker {
     fn active_key(&self) -> Option<SpeechTranslationJobKey> {
-        self.active.as_ref().map(|job| job.context.key())
+        self.active.as_ref().map(|j| j.context.key())
     }
-
     fn start(
         &mut self,
         request: &SpeechTranslationRequest,
@@ -166,49 +137,36 @@ impl ProductionSpeechTranslationWorker {
         if self.active.is_some() {
             return Ok(false);
         }
-        let request = request.clone();
-        let worker_context = context.clone();
+        let (request, worker_ctx) = (request.clone(), context.clone());
         #[cfg(test)]
-        let synthetic_translation = self.synthetic_translation.take();
+        let synthetic = self.synthetic_translation.take();
         let handle = thread::Builder::new()
-            .name("alife-speech-slm".to_string())
+            .name("alife-speech-slm".into())
             .spawn(move || {
                 #[cfg(test)]
-                if let Some(translate) = synthetic_translation {
-                    return SpeechTranslationJobCompletion {
-                        context: worker_context,
-                        result: translate(&request),
-                    };
+                if let Some(translate) = synthetic {
+                    return SpeechTranslationJobCompletion { context: worker_ctx, result: translate(&request) };
                 }
                 SpeechTranslationJobCompletion {
-                    context: worker_context,
+                    context: worker_ctx,
                     result: translate_speech_assisted_with_fallback(&request),
                 }
             })
-            .map_err(|error| format!("could not start local SLM translation: {error}"))?;
+            .map_err(|e| format!("could not start local SLM translation: {e}"))?;
         self.active = Some(ActiveSpeechTranslationJob { context, handle });
         Ok(true)
     }
-
     fn poll(&mut self) -> Option<SpeechTranslationJobCompletion> {
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|job| job.handle.is_finished())
-        {
+        if !self.active.as_ref().is_some_and(|j| j.handle.is_finished()) {
             return None;
         }
         let job = self.active.take().expect("finished job remains owned");
-        Some(match job.handle.join() {
-            Ok(completion) => completion,
-            Err(_) => SpeechTranslationJobCompletion {
-                context: job.context,
-                result: Err("local SLM translation worker panicked".to_string()),
-            },
-        })
+        Some(job.handle.join().unwrap_or_else(|_| SpeechTranslationJobCompletion {
+            context: job.context,
+            result: Err("local SLM translation worker panicked".into()),
+        }))
     }
 }
-
 impl Drop for ProductionSpeechTranslationWorker {
     fn drop(&mut self) {
         if let Some(job) = self.active.take() {
@@ -217,14 +175,14 @@ impl Drop for ProductionSpeechTranslationWorker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum NarrationDisplayFrequency {
     Off,
     Sparse,
+    #[default]
     Normal,
     Frequent,
 }
-
 impl NarrationDisplayFrequency {
     const fn next(self) -> Self {
         match self {
@@ -234,7 +192,6 @@ impl NarrationDisplayFrequency {
             Self::Frequent => Self::Off,
         }
     }
-
     const fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -243,14 +200,38 @@ impl NarrationDisplayFrequency {
             Self::Frequent => "frequent",
         }
     }
+    pub(super) const fn allows(self, id: UtteranceId) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Sparse => id.raw().is_multiple_of(4),
+            Self::Normal => id.raw().is_multiple_of(2),
+            Self::Frequent => true,
+        }
+    }
+    const fn from_setting(s: SpeechFrequencySetting) -> Self {
+        match s {
+            SpeechFrequencySetting::Off => Self::Off,
+            SpeechFrequencySetting::Sparse => Self::Sparse,
+            SpeechFrequencySetting::Normal => Self::Normal,
+            SpeechFrequencySetting::Frequent => Self::Frequent,
+        }
+    }
+    const fn to_setting(self) -> SpeechFrequencySetting {
+        match self {
+            Self::Off => SpeechFrequencySetting::Off,
+            Self::Sparse => SpeechFrequencySetting::Sparse,
+            Self::Normal => SpeechFrequencySetting::Normal,
+            Self::Frequent => SpeechFrequencySetting::Frequent,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum LineageDataFilter {
+    #[default]
     All,
     LearnedCheckpoints,
 }
-
 impl LineageDataFilter {
     const fn next(self) -> Self {
         match self {
@@ -258,7 +239,6 @@ impl LineageDataFilter {
             Self::LearnedCheckpoints => Self::All,
         }
     }
-
     const fn label(self) -> &'static str {
         match self {
             Self::All => "all evidence",
@@ -267,12 +247,12 @@ impl LineageDataFilter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum LineageSourceFilter {
+    #[default]
     All,
     Run(String),
 }
-
 impl LineageSourceFilter {
     fn label(&self) -> &str {
         match self {
@@ -282,15 +262,15 @@ impl LineageSourceFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum LineageSort {
+    #[default]
     Overall,
     Survival,
     ProblemSolving,
     Language,
     Creature,
 }
-
 impl LineageSort {
     const fn next(self) -> Self {
         match self {
@@ -301,7 +281,6 @@ impl LineageSort {
             Self::Creature => Self::Overall,
         }
     }
-
     const fn label(self) -> &'static str {
         match self {
             Self::Overall => "Overall evidence",
@@ -322,17 +301,14 @@ struct LineageUiRow {
     deceased: bool,
     checkpoint: Option<(Blake3Digest, ArchiveCheckpointRetention)>,
     survival_ticks: Option<u64>,
-    survival: String,
     problem_q16: Option<u32>,
-    problem_solving: String,
     language_unaided_q16: Option<u32>,
-    language_unaided: String,
-    language_assisted: String,
+    language_assisted_q16: Option<u32>,
     overall_q16: Option<u32>,
-    genome_id: Option<GenomeId>,
+    genome_id: GenomeId,
     lineage_id: Option<LineageId>,
-    brain_class_id: Option<BrainClassId>,
-    birth_tick: Option<Tick>,
+    brain_class_id: BrainClassId,
+    birth_tick: Tick,
     death_tick: Option<Tick>,
 }
 
@@ -345,7 +321,6 @@ struct HabitatLabView {
     tagged_for_focus: bool,
     last_transfer: Option<HabitatTransferRecord>,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HabitatLabCommand {
     Tag,
@@ -356,7 +331,6 @@ enum HabitatLabCommand {
     StructuredEducation,
     ExplicitBreed,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HabitatLabOutcome {
     Tagged(HabitatTagRecord),
@@ -367,159 +341,105 @@ enum HabitatLabOutcome {
 
 fn habitat_lab_view(
     world: &HeadlessWorld,
-    organism_id: OrganismId,
+    org: OrganismId,
     focus_id: Option<HabitatId>,
 ) -> Result<HabitatLabView, String> {
-    let authority = world.habitat_authority();
-    let membership = authority.membership(organism_id).cloned().ok_or_else(|| {
-        format!(
-            "missing habitat membership for creature {}",
-            organism_id.raw()
-        )
-    })?;
-    let focus_id = focus_id.unwrap_or(membership.habitat_id);
-    let focus = authority
-        .habitat(focus_id)
+    let auth = world.habitat_authority();
+    let membership = auth
+        .membership(org)
         .cloned()
-        .ok_or_else(|| format!("unknown habitat {}", focus_id.raw()))?;
+        .ok_or_else(|| format!("missing habitat membership for creature {}", org.raw()))?;
+    let focus_id = focus_id.unwrap_or(membership.habitat_id);
+    let focus = auth.habitat(focus_id).cloned().ok_or_else(|| format!("unknown habitat {}", focus_id.raw()))?;
     let presentation = world
         .habitat_presentation_projection()
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .creatures
         .into_iter()
-        .find(|creature| creature.organism_id == organism_id)
-        .ok_or_else(|| {
-            format!(
-                "missing habitat presentation for creature {}",
-                organism_id.raw()
-            )
-        })?;
-    let tagged_for_focus = authority
-        .tags()
-        .iter()
-        .any(|tag| tag.reserve_id == focus_id && tag.organism_id == organism_id);
-    let last_transfer = authority
-        .transfers()
-        .iter()
-        .rev()
-        .find(|transfer| transfer.organism_id == organism_id)
-        .cloned();
-
+        .find(|c| c.organism_id == org)
+        .ok_or_else(|| format!("missing habitat presentation for creature {}", org.raw()))?;
     Ok(HabitatLabView {
         focus,
         membership,
-        policy: authority
-            .cognition_policy(focus_id)
-            .map_err(|error| error.to_string())?,
+        policy: auth.cognition_policy(focus_id).map_err(|e| e.to_string())?,
         presentation,
-        tagged_for_focus,
-        last_transfer,
+        tagged_for_focus: auth.tags().iter().any(|t| t.reserve_id == focus_id && t.organism_id == org),
+        last_transfer: auth.transfers().iter().rev().find(|t| t.organism_id == org).cloned(),
     })
-}
-
-fn habitat_transfer_provenance(
-    authority: HabitatAuthorityKind,
-    assistance: AssistanceProvenance,
-) -> HabitatTransferProvenance {
-    HabitatTransferProvenance {
-        actor: Some(HabitatActor::Player),
-        authority: Some(authority),
-        quarantine: Some(QuarantineProvenance::NotRequired),
-        assistance: Some(assistance),
-        foundation: Some(FoundationProvenance::Unknown),
-        possession: Some(PossessionProvenance::NotPossessed),
-        selection_exposure: Some(SelectionExposureProvenance::Unknown),
-    }
 }
 
 fn transfer_with_authority(
-    authority: &mut alife_world::HabitatAuthority,
+    auth: &mut HabitatAuthority,
     organism_id: OrganismId,
-    target_id: HabitatId,
+    new_habitat_id: HabitatId,
     tick: Tick,
-    authority_kind: HabitatAuthorityKind,
+    kind: HabitatAuthorityKind,
     assistance: AssistanceProvenance,
 ) -> Result<HabitatTransferRecord, HabitatAuthorityError> {
-    let prior_id = authority
-        .membership(organism_id)
-        .ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?
-        .habitat_id;
-    authority.transfer(HabitatTransferRequest {
+    let expected_prior_habitat_id =
+        auth.membership(organism_id).ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?.habitat_id;
+    auth.transfer(HabitatTransferRequest {
         organism_id,
-        expected_prior_habitat_id: prior_id,
-        new_habitat_id: target_id,
+        expected_prior_habitat_id,
+        new_habitat_id,
         tick,
-        provenance: habitat_transfer_provenance(authority_kind, assistance),
+        provenance: HabitatTransferProvenance {
+            actor: Some(HabitatActor::Player),
+            authority: Some(kind),
+            quarantine: Some(QuarantineProvenance::NotRequired),
+            assistance: Some(assistance),
+            foundation: Some(FoundationProvenance::Unknown),
+            possession: Some(PossessionProvenance::NotPossessed),
+            selection_exposure: Some(SelectionExposureProvenance::Unknown),
+        },
     })
-}
-
-fn habitat_mode_authority(mode: HabitatMode) -> Option<HabitatAuthorityKind> {
-    match mode {
-        HabitatMode::Wild => None,
-        HabitatMode::Reserve => Some(HabitatAuthorityKind::ReserveKeeper),
-        HabitatMode::Managed => Some(HabitatAuthorityKind::ManagedController),
-        HabitatMode::School => Some(HabitatAuthorityKind::SchoolAdministrator),
-    }
 }
 
 fn apply_habitat_lab_command(
     world: &mut HeadlessWorld,
-    organism_id: OrganismId,
+    org: OrganismId,
     focus_id: HabitatId,
-    partner_id: Option<OrganismId>,
+    partner: Option<OrganismId>,
     command: HabitatLabCommand,
 ) -> Result<HabitatLabOutcome, HabitatAuthorityError> {
     let tick = world.tick();
-    let mut authority = world.habitat_authority().clone();
-    let focus = authority
-        .habitat(focus_id)
-        .cloned()
-        .ok_or(HabitatAuthorityError::UnknownHabitat(focus_id))?;
-    let actor = HabitatActor::Player;
-
+    let mut auth = world.habitat_authority().clone();
+    let focus = auth.habitat(focus_id).cloned().ok_or(HabitatAuthorityError::UnknownHabitat(focus_id))?;
+    let first_wild = |a: &HabitatAuthority| a.habitats().iter().find(|h| h.mode == HabitatMode::Wild).map(|h| h.id);
     let outcome = match command {
         HabitatLabCommand::Tag => {
-            HabitatLabOutcome::Tagged(authority.tag_creature(focus_id, organism_id, tick, actor)?)
+            HabitatLabOutcome::Tagged(auth.tag_creature(focus_id, org, tick, HabitatActor::Player)?)
         }
         HabitatLabCommand::ExplicitBreed => {
-            let partner_id = partner_id.ok_or(HabitatAuthorityError::MalformedOperation(
-                "explicit breeding requires a selected partner",
-            ))?;
-            HabitatLabOutcome::Breeding(crate::produce_habitat_lab_explicit_breed_receipt(
-                world,
-                organism_id,
-                focus_id,
-                partner_id,
-            )?)
+            let p = partner
+                .ok_or(HabitatAuthorityError::MalformedOperation("explicit breeding requires a selected partner"))?;
+            HabitatLabOutcome::Breeding(crate::produce_habitat_lab_explicit_breed_receipt(world, org, focus_id, p)?)
         }
-        operation => {
-            let operation = match operation {
+        op => {
+            let operation = match op {
                 HabitatLabCommand::Capture => HabitatOperation::Capture,
                 HabitatLabCommand::Test => HabitatOperation::Test,
                 HabitatLabCommand::Reintroduce => HabitatOperation::Reintroduce,
                 HabitatLabCommand::MembershipControl => HabitatOperation::MembershipControl,
                 HabitatLabCommand::StructuredEducation => HabitatOperation::StructuredEducation,
-                HabitatLabCommand::Tag | HabitatLabCommand::ExplicitBreed => unreachable!(),
+                _ => unreachable!(),
             };
-            let receipt = authority.authorize_operation(HabitatOperationRequest {
+            let receipt = auth.authorize_operation(HabitatOperationRequest {
                 habitat_id: focus_id,
-                organism_id,
+                organism_id: org,
                 operation,
-                actor,
+                actor: HabitatActor::Player,
                 tick,
             })?;
-            match command {
+            match op {
                 HabitatLabCommand::Capture => {
-                    let current_id = authority
-                        .membership(organism_id)
-                        .ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?
-                        .habitat_id;
-                    if current_id == focus_id {
+                    let cur = auth.membership(org).ok_or(HabitatAuthorityError::UnknownCreature(org))?.habitat_id;
+                    if cur == focus_id {
                         HabitatLabOutcome::Authorized(receipt)
                     } else {
                         HabitatLabOutcome::Transferred(transfer_with_authority(
-                            &mut authority,
-                            organism_id,
+                            &mut auth,
+                            org,
                             focus_id,
                             tick,
                             HabitatAuthorityKind::ReserveKeeper,
@@ -528,111 +448,78 @@ fn apply_habitat_lab_command(
                     }
                 }
                 HabitatLabCommand::Reintroduce => {
-                    let membership = authority
-                        .membership(organism_id)
-                        .cloned()
-                        .ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?;
-                    let target_id = authority
-                        .habitat(membership.origin_habitat_id)
-                        .filter(|habitat| habitat.mode == HabitatMode::Wild)
-                        .map(|habitat| habitat.id)
-                        .or_else(|| {
-                            authority
-                                .habitats()
-                                .iter()
-                                .find(|habitat| habitat.mode == HabitatMode::Wild)
-                                .map(|habitat| habitat.id)
-                        })
-                        .ok_or(HabitatAuthorityError::MalformedOperation(
-                            "reintroduction requires a wild habitat",
-                        ))?;
+                    let m = auth.membership(org).cloned().ok_or(HabitatAuthorityError::UnknownCreature(org))?;
+                    let target = auth
+                        .habitat(m.origin_habitat_id)
+                        .filter(|h| h.mode == HabitatMode::Wild)
+                        .map(|h| h.id)
+                        .or_else(|| first_wild(&auth))
+                        .ok_or(HabitatAuthorityError::MalformedOperation("reintroduction requires a wild habitat"))?;
                     HabitatLabOutcome::Transferred(transfer_with_authority(
-                        &mut authority,
-                        organism_id,
-                        target_id,
+                        &mut auth,
+                        org,
+                        target,
                         tick,
                         HabitatAuthorityKind::ReserveKeeper,
                         AssistanceProvenance::Unassisted,
                     )?)
                 }
                 HabitatLabCommand::MembershipControl => {
-                    let current_id = authority
-                        .membership(organism_id)
-                        .ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?
-                        .habitat_id;
-                    let target_id = if current_id == focus_id {
-                        authority
-                            .habitats()
-                            .iter()
-                            .find(|habitat| habitat.mode == HabitatMode::Wild)
-                            .map(|habitat| habitat.id)
-                            .ok_or(HabitatAuthorityError::MalformedOperation(
-                                "membership release requires a wild habitat",
-                            ))?
+                    let cur = auth.membership(org).ok_or(HabitatAuthorityError::UnknownCreature(org))?.habitat_id;
+                    let target = if cur == focus_id {
+                        first_wild(&auth).ok_or(HabitatAuthorityError::MalformedOperation(
+                            "membership release requires a wild habitat",
+                        ))?
                     } else {
                         focus_id
                     };
+                    let kind = match focus.mode {
+                        HabitatMode::Reserve => HabitatAuthorityKind::ReserveKeeper,
+                        HabitatMode::Managed => HabitatAuthorityKind::ManagedController,
+                        HabitatMode::School => HabitatAuthorityKind::SchoolAdministrator,
+                        HabitatMode::Wild => {
+                            return Err(HabitatAuthorityError::IllegalModeOperation { mode: focus.mode, operation })
+                        }
+                    };
                     HabitatLabOutcome::Transferred(transfer_with_authority(
-                        &mut authority,
-                        organism_id,
-                        target_id,
+                        &mut auth,
+                        org,
+                        target,
                         tick,
-                        habitat_mode_authority(focus.mode).ok_or(
-                            HabitatAuthorityError::IllegalModeOperation {
-                                mode: focus.mode,
-                                operation: HabitatOperation::MembershipControl,
-                            },
-                        )?,
+                        kind,
                         AssistanceProvenance::Unassisted,
                     )?)
                 }
-                HabitatLabCommand::Test | HabitatLabCommand::StructuredEducation => {
-                    HabitatLabOutcome::Authorized(receipt)
-                }
-                HabitatLabCommand::Tag | HabitatLabCommand::ExplicitBreed => unreachable!(),
+                _ => HabitatLabOutcome::Authorized(receipt),
             }
         }
     };
-
-    world.replace_habitat_authority(authority)?;
+    world.replace_habitat_authority(auth)?;
     Ok(outcome)
 }
 
-fn habitat_operation_status(result: &Result<HabitatLabOutcome, HabitatAuthorityError>) -> String {
-    match result {
-        Ok(HabitatLabOutcome::Tagged(record)) => format!(
-            "Reserve tag recorded for creature {} (tag {})",
-            record.organism_id.raw(),
-            record.sequence
-        ),
-        Ok(HabitatLabOutcome::Authorized(receipt)) => format!(
-            "Authorized {:?} for creature {} in {:?}",
-            receipt.operation,
-            receipt.organism_id.raw(),
-            receipt.mode
-        ),
-        Ok(HabitatLabOutcome::Transferred(record)) => format!(
+fn habitat_operation_status(res: &Result<HabitatLabOutcome, HabitatAuthorityError>) -> String {
+    match res {
+        Ok(HabitatLabOutcome::Tagged(r)) => {
+            format!("Reserve tag recorded for creature {} (tag {})", r.organism_id.raw(), r.sequence)
+        }
+        Ok(HabitatLabOutcome::Authorized(r)) => {
+            format!("Authorized {:?} for creature {} in {:?}", r.operation, r.organism_id.raw(), r.mode)
+        }
+        Ok(HabitatLabOutcome::Transferred(r)) => format!(
             "Transferred creature {} from habitat {} to {}",
-            record.organism_id.raw(),
-            record.prior_habitat_id.raw(),
-            record.new_habitat_id.raw()
+            r.organism_id.raw(),
+            r.prior_habitat_id.raw(),
+            r.new_habitat_id.raw()
         ),
-        Ok(HabitatLabOutcome::Breeding(receipt)) => format!(
+        Ok(HabitatLabOutcome::Breeding(r)) => format!(
             "Authorized explicit breeding for creatures {} and {} in {:?}",
-            receipt.first_parent.raw(),
-            receipt.second_parent.raw(),
-            receipt.mode
+            r.first_parent.raw(),
+            r.second_parent.raw(),
+            r.mode
         ),
-        Err(error) => format!("Rejected: {error}"),
+        Err(e) => format!("Rejected: {e}"),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct LineageLabRect {
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,67 +536,22 @@ enum LineageLabSectionKind {
 struct LineageLabLayout {
     critical_font_size: f32,
     visible_rows: usize,
-    filters: LineageLabRect,
-    list: LineageLabRect,
-    details: LineageLabRect,
-    habitat: LineageLabRect,
-    founder: LineageLabRect,
-    cohort: LineageLabRect,
+    sections: [(f32, f32, f32, f32); 6],
 }
-
 impl LineageLabLayout {
     fn for_resolution(width: u32, height: u32) -> Self {
         let compact = width < 1_600 || height < 900;
         Self {
             critical_font_size: if compact { 12.0 } else { 14.0 },
             visible_rows: if compact { 8 } else { MAX_LIST_ROW_NODES },
-            filters: LineageLabRect {
-                left: 1.0,
-                top: 9.0,
-                width: 20.0,
-                height: 63.0,
-            },
-            list: LineageLabRect {
-                left: 22.0,
-                top: 9.0,
-                width: 48.0,
-                height: 63.0,
-            },
-            details: LineageLabRect {
-                left: 71.0,
-                top: 9.0,
-                width: 28.0,
-                height: 21.0,
-            },
-            habitat: LineageLabRect {
-                left: 71.0,
-                top: 31.0,
-                width: 28.0,
-                height: 25.0,
-            },
-            founder: LineageLabRect {
-                left: 71.0,
-                top: 57.0,
-                width: 28.0,
-                height: 15.0,
-            },
-            cohort: LineageLabRect {
-                left: 1.0,
-                top: 73.0,
-                width: 98.0,
-                height: 22.0,
-            },
-        }
-    }
-
-    const fn section(self, kind: LineageLabSectionKind) -> LineageLabRect {
-        match kind {
-            LineageLabSectionKind::Filters => self.filters,
-            LineageLabSectionKind::List => self.list,
-            LineageLabSectionKind::Details => self.details,
-            LineageLabSectionKind::Habitat => self.habitat,
-            LineageLabSectionKind::Founder => self.founder,
-            LineageLabSectionKind::Cohort => self.cohort,
+            sections: [
+                (1., 9., 20., 63.),
+                (22., 9., 48., 63.),
+                (71., 9., 28., 21.),
+                (71., 31., 28., 25.),
+                (71., 57., 28., 15.),
+                (1., 73., 98., 22.),
+            ],
         }
     }
 }
@@ -719,24 +561,16 @@ enum CohortEditError {
     Duplicate,
     Full,
 }
-
-fn add_founder_selection(
-    cohort: &mut Vec<FounderSelection>,
-    selection: FounderSelection,
-) -> Result<(), CohortEditError> {
-    if cohort
-        .iter()
-        .any(|existing| existing.source_manifest_digest == selection.source_manifest_digest)
-    {
+fn add_founder_selection(cohort: &mut Vec<FounderSelection>, sel: FounderSelection) -> Result<(), CohortEditError> {
+    if cohort.iter().any(|e| e.source_manifest_digest == sel.source_manifest_digest) {
         return Err(CohortEditError::Duplicate);
     }
     if cohort.len() >= MAX_COHORT_SIZE {
         return Err(CohortEditError::Full);
     }
-    cohort.push(selection);
+    cohort.push(sel);
     Ok(())
 }
-
 fn founder_cohort_ready(cohort: &[FounderSelection]) -> bool {
     (MIN_COHORT_SIZE..=MAX_COHORT_SIZE).contains(&cohort.len())
 }
@@ -750,14 +584,13 @@ pub(crate) enum SpeechInputCue {
     Failed,
     Unavailable,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayerSpeechCompletionOrigin {
     Inline,
     Worker,
 }
 
-#[derive(Debug, Clone, Resource)]
+#[derive(Debug, Clone, Default, Resource)]
 pub struct ProductionConversationLineageUiState {
     input_open: bool,
     naming: Option<naming::Draft>,
@@ -791,6 +624,7 @@ pub struct ProductionConversationLineageUiState {
     lineage_sort: LineageSort,
     lineage_loaded: bool,
     lineage_rows: Vec<LineageUiRow>,
+    lineage_indices: Vec<usize>,
     lineage_cursor: usize,
     cohort: Vec<FounderSelection>,
     habitat_focus_id: Option<HabitatId>,
@@ -799,86 +633,34 @@ pub struct ProductionConversationLineageUiState {
 
 impl ProductionConversationLineageUiState {
     pub(crate) fn new(summary: &ProductionVoxelLaunchSummary) -> Self {
-        let lineage_root = default_lineage_root();
         Self {
-            input_open: false,
-            naming: None,
-            name_pointer_capture: false,
-            input_capture_held: false,
-            input_help_open: false,
-            input_cue: SpeechInputCue::None,
-            input_error: None,
-            input: String::new(),
-            address_selected: false,
-            muted: false,
-            narration: NarrationDisplayFrequency::Normal,
             rendered_translation_visible: true,
             raw_tokens_visible: summary.developer_overlay,
             slm_off: true,
             developer_overlay: summary.developer_overlay,
-            bindings: alife_core::basic_vocabulary_bindings(),
-            last_player_emission: None,
-            last_player_receipt: None,
-            last_creature_receipt: None,
-            last_creature_utterance_id: None,
-            last_creature_speaker: None,
-            creature_utterance_active: false,
-            status: "Lineage Library loads when opened".to_string(),
-            lineage_root,
-            lineage_open: false,
-            family_open: false,
-            family_capture: false,
-            lineage_source_filter: LineageSourceFilter::All,
-            lineage_data_filter: LineageDataFilter::All,
-            lineage_sort: LineageSort::Overall,
-            lineage_loaded: false,
-            lineage_rows: Vec::new(),
-            lineage_cursor: 0,
-            cohort: Vec::new(),
-            habitat_focus_id: None,
-            habitat_partner_id: None,
+            bindings: basic_vocabulary_bindings(),
+            status: "Lineage Library loads when opened".into(),
+            lineage_root: default_lineage_root(),
+            ..Default::default()
         }
     }
-
     pub const fn blocks_world_shortcuts(&self) -> bool {
         self.captures_menu_input() || self.name_pointer_capture
     }
-
     pub(crate) const fn captures_menu_input(&self) -> bool {
-        self.input_open
-            || self.lineage_open
-            || self.input_capture_held
-            || self.family_open
-            || self.family_capture
+        self.input_open || self.lineage_open || self.input_capture_held || self.family_open || self.family_capture
     }
-
     pub(crate) fn speech_input_cue(&self) -> SpeechInputCue {
         self.input_cue
     }
-
-    pub(crate) fn active_subtitle_receipt(
-        &self,
-    ) -> Option<(Option<OrganismId>, &SpeechTranslationReceipt)> {
-        if !self.creature_utterance_active {
+    pub(crate) fn active_subtitle_receipt(&self) -> Option<(Option<OrganismId>, &SpeechTranslationReceipt)> {
+        if !self.creature_utterance_active
+            || !self.last_creature_utterance_id.is_none_or(|id| self.narration.allows(id))
+        {
             return None;
         }
-        let show_for_frequency =
-            self.last_creature_utterance_id
-                .map_or(true, |id| match self.narration {
-                    NarrationDisplayFrequency::Off => false,
-                    NarrationDisplayFrequency::Sparse => id.raw() % 4 == 0,
-                    NarrationDisplayFrequency::Normal => id.raw() % 2 == 0,
-                    NarrationDisplayFrequency::Frequent => true,
-                });
-        if !show_for_frequency {
-            return None;
-        }
-        self.last_creature_receipt
-            .as_ref()
-            .map(|receipt| (self.last_creature_speaker, receipt))
+        self.last_creature_receipt.as_ref().map(|r| (self.last_creature_speaker, r))
     }
-
-    /// Shared mouse/Enter opening path; address mode and speech routing stay unchanged.
     pub(crate) fn open_player_speech_input(&mut self) {
         self.naming = None;
         self.input_cue = SpeechInputCue::None;
@@ -886,75 +668,77 @@ impl ProductionConversationLineageUiState {
         self.input_open = true;
         self.input_help_open = false;
         self.input.clear();
-        self.status = "Player speech input opened at the Hand".to_string();
+        self.status = "Player speech input opened at the Hand".into();
     }
-
     fn accept_player_speech_translation(&mut self) {
         self.input.clear();
         self.input_open = false;
         self.input_help_open = false;
         self.input_cue = SpeechInputCue::Pending;
-        self.status = "Translating player speech".to_string();
+        self.status = "Translating player speech".into();
     }
-
     fn complete_player_speech_input(&mut self, origin: PlayerSpeechCompletionOrigin) {
-        // Accepted worker submission already released its draft. The composer
-        // may now belong to a newer draft, even if it has since been closed.
         if origin == PlayerSpeechCompletionOrigin::Inline {
             self.input_cue = SpeechInputCue::None;
             self.input.clear();
             self.input_open = false;
             self.input_help_open = false;
         } else if self.input_cue == SpeechInputCue::Pending {
-            // Consume the completed job's cue without clearing a newer draft's
-            // busy rejection or other non-pending cue.
             self.input_cue = SpeechInputCue::None;
         }
     }
-
     #[cfg(test)]
     pub(crate) fn prepare_typed_speech_fixture(&mut self, text: &str) {
         assert!(text.chars().count() <= MAX_TYPED_CHARS);
         self.open_player_speech_input();
-        self.input = text.to_string();
+        self.input = text.into();
     }
-
     pub(crate) fn prepare_recorded_speech_capture(&mut self) {
         self.lineage_open = false;
         self.input_open = true;
         self.address_selected = true;
-        self.input = "what are you doing?".to_string();
-        self.status = "Player speech is spatial perception at the Hand".to_string();
+        self.input = "what are you doing?".into();
+        self.status = "Player speech is spatial perception at the Hand".into();
     }
-
     pub(crate) fn prepare_recorded_lineage_capture(&mut self) {
         self.ensure_lineage_loaded();
         self.input_open = false;
         self.lineage_open = true;
-        self.status = "Choose archived founders from this run or earlier simulations".to_string();
+        self.status = "Choose archived founders from this run or earlier simulations".into();
     }
-
     pub(crate) fn clear_recorded_capture(&mut self) {
         self.input_open = false;
         self.lineage_open = false;
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
-        filtered_lineage_indices(
-            &self.lineage_rows,
-            &self.lineage_source_filter,
-            self.lineage_data_filter,
-            self.lineage_sort,
-        )
+    // The archive and filters change on user actions. Reuse the order for input and rendering.
+    fn rebuild_lineage_index(&mut self) {
+        let indices = &mut self.lineage_indices;
+        self.lineage_cursor = 0;
+        indices.clear();
+        indices.extend(self.lineage_rows.iter().enumerate().filter_map(|(i, row)| {
+            let src_ok = match &self.lineage_source_filter {
+                LineageSourceFilter::All => true,
+                LineageSourceFilter::Run(r) => row.source_run_id == *r,
+            };
+            (src_ok && (self.lineage_data_filter == LineageDataFilter::All || row.checkpoint.is_some())).then_some(i)
+        }));
+        indices.sort_by(|&l, &r| {
+            let (a, b) = (&self.lineage_rows[l], &self.lineage_rows[r]);
+            let ord = match self.lineage_sort {
+                LineageSort::Overall => b.overall_q16.cmp(&a.overall_q16),
+                LineageSort::Survival => b.survival_ticks.cmp(&a.survival_ticks),
+                LineageSort::ProblemSolving => b.problem_q16.cmp(&a.problem_q16),
+                LineageSort::Language => b.language_unaided_q16.cmp(&a.language_unaided_q16),
+                LineageSort::Creature => a.organism_id.raw().cmp(&b.organism_id.raw()),
+            };
+            ord.then_with(|| a.source_run_id.cmp(&b.source_run_id))
+                .then_with(|| a.organism_id.raw().cmp(&b.organism_id.raw()))
+        });
     }
-
     fn current_row(&self) -> Option<&LineageUiRow> {
-        let filtered = self.filtered_indices();
-        filtered
-            .get(self.lineage_cursor.min(filtered.len().saturating_sub(1)))
-            .and_then(|index| self.lineage_rows.get(*index))
+        self.lineage_indices.get(self.lineage_cursor).map(|&i| &self.lineage_rows[i])
     }
-
     fn ensure_lineage_loaded(&mut self) {
         if self.lineage_loaded {
             return;
@@ -964,91 +748,25 @@ impl ProductionConversationLineageUiState {
                 self.status = format!("Lineage Library: {} current archives", rows.len());
                 self.lineage_rows = rows;
             }
-            Err(error) => {
-                self.status = format!("Lineage Library unavailable: {error}");
+            Err(e) => {
+                self.status = format!("Lineage Library unavailable: {e}");
                 self.lineage_rows.clear();
             }
         }
         self.lineage_loaded = true;
+        self.rebuild_lineage_index();
     }
-
     fn cycle_source_filter(&mut self) {
-        let mut runs = self
-            .lineage_rows
-            .iter()
-            .map(|row| row.source_run_id.clone())
-            .collect::<Vec<_>>();
-        runs.sort();
-        runs.dedup();
-        self.lineage_source_filter = match &self.lineage_source_filter {
-            LineageSourceFilter::All => runs
-                .first()
-                .cloned()
-                .map(LineageSourceFilter::Run)
-                .unwrap_or(LineageSourceFilter::All),
-            LineageSourceFilter::Run(current) => runs
-                .iter()
-                .position(|run| run == current)
-                .and_then(|index| runs.get(index + 1))
-                .cloned()
-                .map(LineageSourceFilter::Run)
-                .unwrap_or(LineageSourceFilter::All),
+        let runs = self.lineage_rows.iter().map(|r| &r.source_run_id);
+        let next = match &self.lineage_source_filter {
+            LineageSourceFilter::All => runs.min(),
+            LineageSourceFilter::Run(current) if runs.clone().any(|run| run == current) => {
+                runs.filter(|&run| run > current).min()
+            }
+            LineageSourceFilter::Run(_) => None,
         };
-        self.lineage_cursor = 0;
+        self.lineage_source_filter = next.cloned().map_or(LineageSourceFilter::All, LineageSourceFilter::Run);
     }
-}
-
-fn compare_optional_desc<T: Ord>(left: Option<T>, right: Option<T>) -> std::cmp::Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => right.cmp(&left),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
-fn filtered_lineage_indices(
-    rows: &[LineageUiRow],
-    source_filter: &LineageSourceFilter,
-    data_filter: LineageDataFilter,
-    sort: LineageSort,
-) -> Vec<usize> {
-    let mut indices = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            let source_matches = match source_filter {
-                LineageSourceFilter::All => true,
-                LineageSourceFilter::Run(run) => row.source_run_id == *run,
-            };
-            let data_matches = match data_filter {
-                LineageDataFilter::All => true,
-                LineageDataFilter::LearnedCheckpoints => row.checkpoint.is_some(),
-            };
-            (source_matches && data_matches).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    indices.sort_by(|left_index, right_index| {
-        let left = &rows[*left_index];
-        let right = &rows[*right_index];
-        let ordering = match sort {
-            LineageSort::Overall => compare_optional_desc(left.overall_q16, right.overall_q16),
-            LineageSort::Survival => {
-                compare_optional_desc(left.survival_ticks, right.survival_ticks)
-            }
-            LineageSort::ProblemSolving => {
-                compare_optional_desc(left.problem_q16, right.problem_q16)
-            }
-            LineageSort::Language => {
-                compare_optional_desc(left.language_unaided_q16, right.language_unaided_q16)
-            }
-            LineageSort::Creature => left.organism_id.raw().cmp(&right.organism_id.raw()),
-        };
-        ordering
-            .then_with(|| left.source_run_id.cmp(&right.source_run_id))
-            .then_with(|| left.organism_id.raw().cmp(&right.organism_id.raw()))
-    });
-    indices
 }
 
 #[derive(Component)]
@@ -1063,7 +781,6 @@ struct ProductionSpeechDeveloperPanel;
 struct ProductionCreatureSpeechBubble;
 #[derive(Component)]
 struct ProductionLineageLibraryPanel;
-
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum LineageLabTextRole {
     Header,
@@ -1091,29 +808,26 @@ enum LineageLabTextRole {
     Footer,
 }
 
-pub fn install_production_conversation_lineage_ui(
-    app: &mut App,
-    summary: &ProductionVoxelLaunchSummary,
-) {
-    app.insert_resource(ProductionConversationLineageUiState::new(summary));
-    app.insert_non_send_resource(ProductionSpeechTranslationWorker::default());
+pub fn install_production_conversation_lineage_ui(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let layout = LineageLabLayout::for_resolution(summary.resolution.0, summary.resolution.1);
-    app.insert_resource(layout);
-    spawn_ui(app, layout);
+    app.insert_resource(ProductionConversationLineageUiState::new(summary))
+        .insert_non_send_resource(ProductionSpeechTranslationWorker::default())
+        .insert_resource(layout);
+    spawn_ui(app.world_mut(), layout);
     bubbles::install(app);
     kinship::install(app);
     app.add_systems(
         Update,
         composer::collect_input
-            .after(crate::production_voxel_renderer::care_dock::collect_input)
-            .before(crate::production_voxel_renderer::menu::handle_input)
-            .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::Input),
+            .after(care_dock::collect_input)
+            .before(menu::handle_input)
+            .in_set(ProductionVoxelPresentationSet::Input),
     )
     .add_systems(
         Update,
         handle_production_conversation_lineage_input
-            .after(crate::production_voxel_renderer::menu::handle_input)
-            .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::Input),
+            .after(menu::handle_input)
+            .in_set(ProductionVoxelPresentationSet::Input),
     )
     .add_systems(
         Update,
@@ -1125,71 +839,57 @@ pub fn install_production_conversation_lineage_ui(
             sync_production_lineage_laboratory_ui,
         )
             .chain()
-            .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::RootReaders),
+            .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
 }
 
-pub(crate) fn spawn_speech_entry(world: &mut bevy::prelude::World) {
+pub(crate) fn spawn_speech_entry(world: &mut World) {
     composer::spawn(world);
 }
 
-fn spawn_ui(app: &mut App, layout: LineageLabLayout) {
-    spawn_speech_entry(app.world_mut());
-    app.world_mut().spawn((
+fn spawn_ui(world: &mut World, layout: LineageLabLayout) {
+    spawn_speech_entry(world);
+    world.spawn((
         Name::new("A-Life conversation controls"),
-        Text::new("Enter speak | Y Lineage Library"),
-        TextFont {
-            font_size: 12.0,
-            ..Default::default()
-        },
-        TextColor(Color::srgb(0.86, 0.93, 0.82)),
+        ui_kit::live_label("Enter speak | Y Lineage Library", 12.0, Color::srgb(0.86, 0.93, 0.82)),
         Node {
             position_type: PositionType::Absolute,
             left: Val::Px(18.0),
             bottom: Val::Px(100.0),
-            padding: bevy::ui::UiRect::all(Val::Px(8.0)),
-            ..Default::default()
+            padding: UiRect::all(Val::Px(8.0)),
+            ..default()
         },
         BackgroundColor(Color::srgba(0.015, 0.026, 0.018, 0.76)),
         GlobalZIndex(70),
         Visibility::Hidden,
         ProductionSpeechControlsPanel,
     ));
-    app.world_mut().spawn((
+    world.spawn((
         Name::new("A-Life developer speech inspector"),
-        Text::new("Speech Inspector [DEV ONLY]"),
-        TextFont {
-            font_size: 13.0,
-            ..Default::default()
-        },
-        TextColor(Color::srgb(0.88, 0.96, 0.80)),
+        ui_kit::live_label("Speech Inspector [DEV ONLY]", 13.0, Color::srgb(0.88, 0.96, 0.80)),
         Node {
             position_type: PositionType::Absolute,
             top: Val::Px(54.0),
             right: Val::Px(18.0),
             width: Val::Px(340.0),
-            padding: bevy::ui::UiRect::all(Val::Px(12.0)),
-            ..Default::default()
+            padding: UiRect::all(Val::Px(12.0)),
+            ..default()
         },
         BackgroundColor(Color::srgba(0.010, 0.025, 0.014, 0.92)),
         GlobalZIndex(90),
         Visibility::Hidden,
         ProductionSpeechDeveloperPanel,
     ));
-    app.world_mut().spawn((
+    world.spawn((
         Name::new("A-Life literal creature speech bubble"),
         Text2d::new(""),
-        TextFont {
-            font_size: 18.0,
-            ..Default::default()
-        },
+        TextFont::from_font_size(18.0),
         TextColor(Color::srgb(0.18, 0.15, 0.09)),
         Transform::from_xyz(0.0, 3.0, 0.0),
         Visibility::Hidden,
         ProductionCreatureSpeechBubble,
     ));
-    let root = app
-        .world_mut()
+    let root = world
         .spawn((
             Name::new("A-Life Lineage Library"),
             Node {
@@ -1198,8 +898,8 @@ fn spawn_ui(app: &mut App, layout: LineageLabLayout) {
                 left: Val::Percent(1.0),
                 right: Val::Percent(1.0),
                 bottom: Val::Percent(1.0),
-                padding: bevy::ui::UiRect::all(Val::Px(18.0)),
-                ..Default::default()
+                padding: UiRect::all(Val::Px(18.0)),
+                ..default()
             },
             BackgroundColor(Color::srgba(0.014, 0.028, 0.020, 1.0)),
             GlobalZIndex(100),
@@ -1208,299 +908,156 @@ fn spawn_ui(app: &mut App, layout: LineageLabLayout) {
         ))
         .id();
 
-    spawn_lab_text(
-        app,
-        root,
-        LineageLabTextRole::Header,
-        "LINEAGE LIBRARY",
-        layout.critical_font_size + 8.0,
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(1.0),
-            top: Val::Percent(1.0),
-            width: Val::Percent(98.0),
-            height: Val::Percent(6.0),
-            ..Default::default()
-        },
-    );
-
-    let filters = spawn_lab_section(app, root, layout, LineageLabSectionKind::Filters);
-    for (role, text) in [
-        (LineageLabTextRole::FilterTitle, "FIND CREATURES"),
-        (LineageLabTextRole::FilterSource, "Source: All runs"),
-        (LineageLabTextRole::FilterData, "Data: all evidence"),
-        (LineageLabTextRole::FilterSort, "Sort: Overall evidence"),
-    ] {
-        spawn_lab_text(
-            app,
-            filters,
+    let fs = layout.critical_font_size;
+    let abs = |l, t, w, h| Node {
+        position_type: PositionType::Absolute,
+        left: Val::Percent(l),
+        top: Val::Percent(t),
+        width: Val::Percent(w),
+        height: Val::Percent(h),
+        ..default()
+    };
+    let flow = || Node {
+        width: Val::Percent(100.0),
+        min_height: Val::Px(18.0),
+        padding: UiRect::axes(Val::Px(3.0), Val::Px(2.0)),
+        ..default()
+    };
+    let spawn_txt = |w: &mut World, p, role, val: &str, sz, node| {
+        w.spawn((
+            Name::new(format!("Lineage laboratory {role:?}")),
+            ui_kit::live_label(val, sz, Color::srgb(0.92, 0.90, 0.74)),
+            node,
+            Visibility::Inherited,
+            ChildOf(p),
             role,
-            text,
-            layout.critical_font_size,
-            lab_flow_text_node(),
-        );
-    }
-
-    let list = spawn_lab_section(app, root, layout, LineageLabSectionKind::List);
-    spawn_lab_text(
-        app,
-        list,
-        LineageLabTextRole::ListTitle,
-        "CREATURE ARCHIVES",
-        layout.critical_font_size + 2.0,
-        lab_flow_text_node(),
-    );
-    spawn_lab_text(
-        app,
-        list,
-        LineageLabTextRole::ListHeader,
-        "CREATURE      RUN          SURVIVAL   PROBLEM   LANGUAGE   CHECKPOINT",
-        layout.critical_font_size - 1.0,
-        lab_flow_text_node(),
-    );
-    for index in 0..MAX_LIST_ROW_NODES {
-        spawn_lab_text(
-            app,
-            list,
-            LineageLabTextRole::ListRow(index),
-            "",
-            layout.critical_font_size,
-            lab_flow_text_node(),
-        );
-    }
-
-    let details = spawn_lab_section(app, root, layout, LineageLabSectionKind::Details);
-    for (role, text) in [
-        (LineageLabTextRole::DetailTitle, "SELECTED CREATURE"),
-        (LineageLabTextRole::DetailIdentity, "No archive selected"),
-        (LineageLabTextRole::DetailProvenance, "Provenance: Unknown"),
-        (LineageLabTextRole::DetailMetrics, "Evidence: Unknown"),
-    ] {
-        spawn_lab_text(
-            app,
-            details,
-            role,
-            text,
-            layout.critical_font_size,
-            lab_flow_text_node(),
-        );
-    }
-
-    let habitat = spawn_lab_section(app, root, layout, LineageLabSectionKind::Habitat);
-    for (role, text) in [
-        (LineageLabTextRole::HabitatTitle, "HABITAT LABORATORY"),
-        (
-            LineageLabTextRole::HabitatMembership,
-            "Selected world creature: None",
-        ),
-        (
-            LineageLabTextRole::HabitatProvenance,
-            "Transfer provenance: Unknown",
-        ),
-        (
-            LineageLabTextRole::HabitatRelationships,
-            "Relationships: Unknown",
-        ),
-        (
-            LineageLabTextRole::HabitatSpeech,
-            "Grounded utterance: Unknown",
-        ),
-        (
-            LineageLabTextRole::HabitatControls,
-            "No habitat operations available",
-        ),
-    ] {
-        spawn_lab_text(
-            app,
-            habitat,
-            role,
-            text,
-            layout.critical_font_size - 1.0,
-            lab_flow_text_node(),
-        );
-    }
-
-    let founder = spawn_lab_section(app, root, layout, LineageLabSectionKind::Founder);
-    for (role, text) in [
-        (LineageLabTextRole::FounderTitle, "GENETIC FOUNDERS"),
-        (LineageLabTextRole::FounderGenetic, "Genetic Founder"),
-    ] {
-        spawn_lab_text(
-            app,
-            founder,
-            role,
-            text,
-            layout.critical_font_size,
-            lab_flow_text_node(),
-        );
-    }
-
-    let cohort = spawn_lab_section(app, root, layout, LineageLabSectionKind::Cohort);
-    spawn_lab_text(
-        app,
-        cohort,
-        LineageLabTextRole::CohortHeader,
-        "FOUNDER COHORT 0/16  /  4 required  [A add] [X remove] [Enter reset] [V live] [T retry]",
-        layout.critical_font_size,
-        Node {
-            width: Val::Percent(100.0),
-            height: Val::Percent(20.0),
-            ..Default::default()
-        },
-    );
-    for index in 0..MAX_COHORT_SIZE {
-        spawn_lab_text(
-            app,
-            cohort,
-            LineageLabTextRole::CohortSlot(index),
-            &format!("{}  Empty", index + 1),
-            layout.critical_font_size - 1.0,
-            Node {
-                width: Val::Percent(12.5),
-                height: Val::Percent(38.0),
-                padding: UiRect::all(Val::Px(3.0)),
-                ..Default::default()
-            },
-        );
-    }
-
-    spawn_lab_text(
-        app,
-        root,
-        LineageLabTextRole::Footer,
-        "S source  D/Tab data  O sort  Up/Down archive  A add  X remove  H habitat  P partner  1-4 operate  Enter archive reset  V current live Agents  T retry  Y/Esc close",
-        layout.critical_font_size,
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(1.0),
-            top: Val::Percent(95.0),
-            width: Val::Percent(98.0),
-            height: Val::Percent(4.0),
-            ..Default::default()
-        },
-    );
-}
-
-fn spawn_lab_section(
-    app: &mut App,
-    root: bevy::prelude::Entity,
-    layout: LineageLabLayout,
-    kind: LineageLabSectionKind,
-) -> bevy::prelude::Entity {
-    let rect = layout.section(kind);
-    let is_cohort = kind == LineageLabSectionKind::Cohort;
-    app.world_mut()
-        .spawn((
+        ));
+    };
+    let spawn_sec = |w: &mut World, kind: LineageLabSectionKind| {
+        let (l, t, wi, h) = layout.sections[kind as usize];
+        let is_c = kind == LineageLabSectionKind::Cohort;
+        let mut node = abs(l, t, wi, h);
+        node.flex_direction = if is_c { FlexDirection::Row } else { FlexDirection::Column };
+        node.flex_wrap = if is_c { FlexWrap::Wrap } else { FlexWrap::NoWrap };
+        node.padding = UiRect::all(Val::Px(10.0));
+        node.row_gap = Val::Px(4.0);
+        w.spawn((
             Name::new(format!("Lineage laboratory {kind:?} section")),
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Percent(rect.left),
-                top: Val::Percent(rect.top),
-                width: Val::Percent(rect.width),
-                height: Val::Percent(rect.height),
-                flex_direction: if is_cohort {
-                    FlexDirection::Row
-                } else {
-                    FlexDirection::Column
-                },
-                flex_wrap: if is_cohort {
-                    FlexWrap::Wrap
-                } else {
-                    FlexWrap::NoWrap
-                },
-                padding: UiRect::all(Val::Px(10.0)),
-                row_gap: Val::Px(4.0),
-                ..Default::default()
-            },
+            node,
             BackgroundColor(Color::srgba(0.028, 0.050, 0.035, 0.92)),
             ChildOf(root),
         ))
         .id()
-}
+    };
 
-fn spawn_lab_text(
-    app: &mut App,
-    parent: bevy::prelude::Entity,
-    role: LineageLabTextRole,
-    value: &str,
-    font_size: f32,
-    node: Node,
-) {
-    app.world_mut().spawn((
-        Name::new(format!("Lineage laboratory {role:?}")),
-        Text::new(value),
-        TextFont {
-            font_size,
-            ..Default::default()
-        },
-        TextColor(Color::srgb(0.92, 0.90, 0.74)),
-        node,
-        Visibility::Inherited,
-        ChildOf(parent),
-        role,
-    ));
-}
+    spawn_txt(world, root, LineageLabTextRole::Header, "LINEAGE LIBRARY", fs + 8.0, abs(1., 1., 98., 6.));
+    spawn_txt(world, root, LineageLabTextRole::Footer, LINEAGE_FOOTER_KEYS, fs, abs(1., 95., 98., 4.));
+    for &(kind, sz, entries) in &[
+        (
+            LineageLabSectionKind::Filters,
+            fs,
+            &[
+                (LineageLabTextRole::FilterTitle, "FIND CREATURES"),
+                (LineageLabTextRole::FilterSource, "Source: All runs"),
+                (LineageLabTextRole::FilterData, "Data: all evidence"),
+                (LineageLabTextRole::FilterSort, "Sort: Overall evidence"),
+            ][..],
+        ),
+        (
+            LineageLabSectionKind::Details,
+            fs,
+            &[
+                (LineageLabTextRole::DetailTitle, "SELECTED CREATURE"),
+                (LineageLabTextRole::DetailIdentity, "No archive selected"),
+                (LineageLabTextRole::DetailProvenance, "Provenance: Unknown"),
+                (LineageLabTextRole::DetailMetrics, "Evidence: Unknown"),
+            ][..],
+        ),
+        (
+            LineageLabSectionKind::Habitat,
+            fs - 1.0,
+            &[
+                (LineageLabTextRole::HabitatTitle, "HABITAT LABORATORY"),
+                (LineageLabTextRole::HabitatMembership, "Selected world creature: None"),
+                (LineageLabTextRole::HabitatProvenance, "Transfer provenance: Unknown"),
+                (LineageLabTextRole::HabitatRelationships, "Relationships: Unknown"),
+                (LineageLabTextRole::HabitatSpeech, "Grounded utterance: Unknown"),
+                (LineageLabTextRole::HabitatControls, "No habitat operations available"),
+            ][..],
+        ),
+        (
+            LineageLabSectionKind::Founder,
+            fs,
+            &[
+                (LineageLabTextRole::FounderTitle, "GENETIC FOUNDERS"),
+                (LineageLabTextRole::FounderGenetic, "Genetic Founder"),
+            ][..],
+        ),
+    ] {
+        let sec = spawn_sec(world, kind);
+        for &(role, txt) in entries {
+            spawn_txt(world, sec, role, txt, sz, flow());
+        }
+    }
+    let list = spawn_sec(world, LineageLabSectionKind::List);
+    spawn_txt(world, list, LineageLabTextRole::ListTitle, "CREATURE ARCHIVES", fs + 2.0, flow());
+    spawn_txt(
+        world,
+        list,
+        LineageLabTextRole::ListHeader,
+        "CREATURE      RUN          SURVIVAL   PROBLEM   LANGUAGE   CHECKPOINT",
+        fs - 1.0,
+        flow(),
+    );
+    for i in 0..MAX_LIST_ROW_NODES {
+        spawn_txt(world, list, LineageLabTextRole::ListRow(i), "", fs, flow());
+    }
 
-fn lab_flow_text_node() -> Node {
-    Node {
-        width: Val::Percent(100.0),
-        min_height: Val::Px(18.0),
-        padding: UiRect::axes(Val::Px(3.0), Val::Px(2.0)),
-        ..Default::default()
+    let cohort = spawn_sec(world, LineageLabSectionKind::Cohort);
+    spawn_txt(
+        world,
+        cohort,
+        LineageLabTextRole::CohortHeader,
+        "FOUNDER COHORT 0/16  /  4 required  [A add] [X remove] [Enter reset] [V live] [T retry]",
+        fs,
+        Node { width: Val::Percent(100.0), height: Val::Percent(20.0), ..default() },
+    );
+    for i in 0..MAX_COHORT_SIZE {
+        spawn_txt(
+            world,
+            cohort,
+            LineageLabTextRole::CohortSlot(i),
+            &format!("{}  Empty", i + 1),
+            fs - 1.0,
+            Node {
+                width: Val::Percent(12.5),
+                height: Val::Percent(38.0),
+                padding: UiRect::all(Val::Px(3.0)),
+                ..default()
+            },
+        );
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LineageResetMappingError {
-    CohortSize {
-        actual: usize,
-    },
-    ArchiveOpen {
-        reason: String,
-    },
-    ArchiveManifest {
-        digest: Blake3Digest,
-        reason: String,
-    },
-    FounderMode {
-        digest: Blake3Digest,
-    },
-    SensorProfileMismatch {
-        digest: Blake3Digest,
-    },
-    FoundationMismatch {
-        digest: Blake3Digest,
-        field: &'static str,
-    },
-    MissingLiveAgent {
-        organism_id: OrganismId,
-    },
-    AmbiguousLiveAgent {
-        organism_id: OrganismId,
-        count: usize,
-    },
-    NonAgentBinding {
-        organism_id: OrganismId,
-    },
-    MissingOrganismBinding {
-        world_entity_id: WorldEntityId,
-    },
-    DuplicateWorldEntityId {
-        world_entity_id: WorldEntityId,
-    },
-    DuplicateOrganismId {
-        organism_id: OrganismId,
-    },
+    CohortSize { actual: usize },
+    ArchiveOpen { reason: String },
+    ArchiveManifest { digest: Blake3Digest, reason: String },
+    FounderMode { digest: Blake3Digest },
+    SensorProfileMismatch { digest: Blake3Digest },
+    FoundationMismatch { digest: Blake3Digest, field: &'static str },
+    MissingLiveAgent { organism_id: OrganismId },
+    AmbiguousLiveAgent { organism_id: OrganismId, count: usize },
+    NonAgentBinding { organism_id: OrganismId },
+    MissingOrganismBinding { world_entity_id: WorldEntityId },
+    DuplicateWorldEntityId { world_entity_id: WorldEntityId },
+    DuplicateOrganismId { organism_id: OrganismId },
     NoLiveAgents,
-    ArchiveCohort {
-        reason: String,
-    },
-    RuntimeCompatibility {
-        reason: String,
-    },
+    ArchiveCohort { reason: String },
+    RuntimeCompatibility { reason: String },
     PopulationOverflow,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeSaveAuthority {
     save_id: String,
@@ -1508,72 +1065,55 @@ struct RuntimeSaveAuthority {
     sensor_profile: SensorProfile,
 }
 
-fn runtime_save_authority(
-    runtime: &crate::GpuLiveBrainRuntime,
-    world: &HeadlessWorld,
-) -> Result<RuntimeSaveAuthority, LineageResetMappingError> {
-    let authority = runtime.live_save_authority_view().map_err(|error| {
-        LineageResetMappingError::RuntimeCompatibility {
-            reason: format!("current GPU runtime authority is unavailable: {error}"),
-        }
+fn runtime_save_authority(rt: &GpuLiveBrainRuntime) -> Result<RuntimeSaveAuthority, LineageResetMappingError> {
+    use LineageResetMappingError as E;
+    let auth = rt.live_save_authority_view().map_err(|e| E::RuntimeCompatibility {
+        reason: format!("current GPU runtime authority is unavailable: {e}"),
     })?;
-    let mut current_agents = BTreeSet::new();
-    for object in world.object_snapshots() {
-        if object.kind != WorldObjectKind::Agent {
-            continue;
-        }
-        let Some(organism_id) = object.organism_id else {
-            return Err(LineageResetMappingError::MissingOrganismBinding {
-                world_entity_id: object.id,
-            });
-        };
-        if !current_agents.insert(organism_id.raw()) {
-            return Err(LineageResetMappingError::AmbiguousLiveAgent {
-                organism_id,
-                count: 2,
-            });
+    let mut cur = BTreeSet::new();
+    for obj in rt.world().object_snapshot_map().values().filter(|o| o.kind == WorldObjectKind::Agent) {
+        let organism_id = obj.organism_id.ok_or(E::MissingOrganismBinding { world_entity_id: obj.id })?;
+        if !cur.insert(organism_id.raw()) {
+            return Err(E::AmbiguousLiveAgent { organism_id, count: 2 });
         }
     }
-    if current_agents.is_empty() {
-        return Err(LineageResetMappingError::NoLiveAgents);
+    if cur.is_empty() {
+        return Err(E::NoLiveAgents);
     }
-    if authority.organism_ids.len() != current_agents.len() {
-        return Err(LineageResetMappingError::RuntimeCompatibility {
+    if auth.organism_ids.len() != cur.len() {
+        return Err(E::RuntimeCompatibility {
             reason: format!(
                 "current runtime authority has {} creatures for {} current Agents",
-                authority.organism_ids.len(),
-                current_agents.len()
+                auth.organism_ids.len(),
+                cur.len()
             ),
         });
     }
-    let mut save_agents = BTreeSet::new();
-    for organism_id in authority.organism_ids {
-        if !current_agents.contains(&organism_id.raw()) {
-            return Err(LineageResetMappingError::RuntimeCompatibility {
+    let mut saved = BTreeSet::new();
+    for org in auth.organism_ids {
+        if !cur.contains(&org.raw()) {
+            return Err(E::RuntimeCompatibility {
                 reason: format!(
                     "runtime authority contains organism {} absent from the current Agent world",
-                    organism_id.raw()
+                    org.raw()
                 ),
             });
         }
-        if !save_agents.insert(organism_id.raw()) {
-            return Err(LineageResetMappingError::RuntimeCompatibility {
-                reason: format!(
-                    "current runtime authority contains duplicate organism {}",
-                    organism_id.raw()
-                ),
+        if !saved.insert(org.raw()) {
+            return Err(E::RuntimeCompatibility {
+                reason: format!("current runtime authority contains duplicate organism {}", org.raw()),
             });
         }
     }
-    if save_agents != current_agents {
-        return Err(LineageResetMappingError::RuntimeCompatibility {
-            reason: "current runtime save does not cover every current Agent".to_string(),
+    if saved != cur {
+        return Err(E::RuntimeCompatibility {
+            reason: "current runtime save does not cover every current Agent".into(),
         });
     }
     Ok(RuntimeSaveAuthority {
-        save_id: authority.save_id,
-        deterministic_seed: authority.deterministic_seed,
-        sensor_profile: authority.sensor_profile,
+        save_id: auth.save_id,
+        deterministic_seed: auth.deterministic_seed,
+        sensor_profile: auth.sensor_profile,
     })
 }
 
@@ -1585,192 +1125,104 @@ fn map_lineage_cohort(
     deterministic_seed: u64,
     sensor_profile: SensorProfile,
 ) -> Result<LiveAgentResetIntent, LineageResetMappingError> {
+    use LineageResetMappingError as E;
     if !founder_cohort_ready(cohort) {
-        return Err(LineageResetMappingError::CohortSize {
-            actual: cohort.len(),
-        });
+        return Err(E::CohortSize { actual: cohort.len() });
     }
-    if let Some(selection) = cohort
-        .iter()
-        .find(|selection| selection.mode != FounderMode::GeneticFounder)
-    {
-        return Err(LineageResetMappingError::FounderMode {
-            digest: selection.source_manifest_digest,
-        });
+    if let Some(s) = cohort.iter().find(|s| s.mode != FounderMode::GeneticFounder) {
+        return Err(E::FounderMode { digest: s.source_manifest_digest });
     }
-    let library =
-        LineageLibrary::open(LineageLibraryConfig::profile_default(root)).map_err(|error| {
-            LineageResetMappingError::ArchiveOpen {
-                reason: error.to_string(),
-            }
-        })?;
-    let foundation_asset =
-        FoundationWeightAsset::builtin_nano512_v1(sensor_profile).map_err(|error| {
-            LineageResetMappingError::RuntimeCompatibility {
-                reason: format!("checked Nano512 foundation is unavailable: {error}"),
-            }
-        })?;
-    let foundation_bytes = foundation_asset.encode_canonical().map_err(|error| {
-        LineageResetMappingError::RuntimeCompatibility {
-            reason: format!("checked Nano512 foundation cannot be encoded: {error}"),
-        }
+    let lib = LineageLibrary::open(LineageLibraryConfig::profile_default(root))
+        .map_err(|e| E::ArchiveOpen { reason: e.to_string() })?;
+    let f_asset = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)
+        .map_err(|e| E::RuntimeCompatibility { reason: format!("checked Nano512 foundation is unavailable: {e}") })?;
+    let f_bytes = f_asset.encode_canonical().map_err(|e| E::RuntimeCompatibility {
+        reason: format!("checked Nano512 foundation cannot be encoded: {e}"),
     })?;
-    let resolved = library
-        .resolve_founder_cohort(target_save_id.to_string(), deterministic_seed, cohort)
-        .map_err(|error| LineageResetMappingError::ArchiveCohort {
-            reason: error.to_string(),
-        })?;
+    let resolved = lib
+        .resolve_founder_cohort(target_save_id, deterministic_seed, cohort)
+        .map_err(|e| E::ArchiveCohort { reason: e.to_string() })?;
+    let snapshots = world.object_snapshot_map();
     let mut bindings = Vec::with_capacity(cohort.len());
-    let snapshots = world.object_snapshots();
-
     for founder in &resolved.founders {
         let digest = founder.selection.source_manifest_digest;
         if founder.selection.mode != FounderMode::GeneticFounder {
-            return Err(LineageResetMappingError::FounderMode { digest });
+            return Err(E::FounderMode { digest });
         }
-        validate_resolved_genetic_founder(
-            &library,
-            founder,
-            sensor_profile,
-            &foundation_asset,
-            &foundation_bytes,
-        )?;
+        validate_resolved_genetic_founder(&lib, founder, sensor_profile, &f_asset, &f_bytes)?;
         let organism_id = founder.manifest.genetic.organism_id;
-        let matching = snapshots
-            .iter()
-            .filter(|object| object.organism_id == Some(organism_id))
-            .collect::<Vec<_>>();
-        if matching.is_empty() {
-            return Err(LineageResetMappingError::MissingLiveAgent { organism_id });
+        let mut matching = snapshots.values().filter(|o| o.organism_id == Some(organism_id));
+        let agent = matching.next().ok_or(E::MissingLiveAgent { organism_id })?;
+        let count = 1 + matching.count();
+        if count > 1 {
+            return Err(E::AmbiguousLiveAgent { organism_id, count });
         }
-        if matching.len() != 1 {
-            return Err(LineageResetMappingError::AmbiguousLiveAgent {
-                organism_id,
-                count: matching.len(),
-            });
+        if agent.kind != WorldObjectKind::Agent {
+            return Err(E::NonAgentBinding { organism_id });
         }
-        let object = matching.into_iter().next().expect("one matching object");
-        if object.kind != WorldObjectKind::Agent {
-            return Err(LineageResetMappingError::NonAgentBinding { organism_id });
-        }
-        bindings.push((object.id, organism_id));
+        bindings.push((agent.id, organism_id));
     }
-
     ordered_live_agent_intent(bindings)
 }
 
 fn validate_resolved_genetic_founder(
-    library: &LineageLibrary,
+    lib: &LineageLibrary,
     founder: &ResolvedFounder,
     sensor_profile: SensorProfile,
     expected_foundation: &FoundationWeightAsset,
-    expected_foundation_bytes: &[u8],
+    expected_bytes: &[u8],
 ) -> Result<(), LineageResetMappingError> {
+    use LineageResetMappingError as E;
     let digest = founder.selection.source_manifest_digest;
-    let genetic = &founder.manifest.genetic;
-    if genetic.sensor_profile != sensor_profile {
-        return Err(LineageResetMappingError::SensorProfileMismatch { digest });
+    let mm = |field| E::FoundationMismatch { digest, field };
+    let me = |msg: &str, e: &dyn std::fmt::Display| E::ArchiveManifest { digest, reason: format!("{msg}: {e}") };
+    let g = &founder.manifest.genetic;
+    if g.sensor_profile != sensor_profile {
+        return Err(E::SensorProfileMismatch { digest });
     }
-    if genetic.brain_class_id != BrainCapacityClass::N512_ID
-        || founder.genome.brain_class_id != BrainCapacityClass::N512_ID
+    if g.brain_class_id != BrainCapacityClass::N512_ID || founder.genome.brain_class_id != BrainCapacityClass::N512_ID {
+        return Err(mm("architecture/brain class"));
+    }
+    let cap = BrainCapacityClass::production_for_id(g.brain_class_id).map_err(|_| mm("architecture/brain class"))?;
+    let fb = founder.foundation_bytes.as_deref().ok_or_else(|| mm("foundation asset presence"))?;
+    let f = FoundationWeightAsset::decode_canonical(fb).map_err(|e| me("foundation asset is invalid", &e))?;
+    if fb != expected_bytes || &f != expected_foundation {
+        return Err(mm("exact checked Nano512 foundation payload"));
+    }
+    let fm = f.manifest();
+    if g.foundation_id != Some(fm.foundation_id())
+        || g.foundation_version != Some(fm.foundation_version())
+        || g.compatibility_family_id != Some(fm.compatibility_family_id())
+        || g.foundation_payload_digest != Some(f.digest())
     {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "architecture/brain class",
-        });
+        return Err(mm("foundation identity/version/compatibility/payload"));
     }
-    let capacity =
-        BrainCapacityClass::production_for_id(genetic.brain_class_id).map_err(|_error| {
-            LineageResetMappingError::FoundationMismatch {
-                digest,
-                field: "architecture/brain class",
-            }
-        })?;
-    let Some(foundation_bytes) = founder.foundation_bytes.as_deref() else {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "foundation asset presence",
-        });
-    };
-    let foundation =
-        FoundationWeightAsset::decode_canonical(foundation_bytes).map_err(|error| {
-            LineageResetMappingError::ArchiveManifest {
-                digest,
-                reason: format!("foundation asset is invalid: {error}"),
-            }
-        })?;
-    if foundation_bytes != expected_foundation_bytes || &foundation != expected_foundation {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "exact checked Nano512 foundation payload",
-        });
-    }
-    let manifest = foundation.manifest();
-    if genetic.foundation_id != Some(manifest.foundation_id())
-        || genetic.foundation_version != Some(manifest.foundation_version())
-        || genetic.compatibility_family_id != Some(manifest.compatibility_family_id())
-        || genetic.foundation_payload_digest != Some(foundation.digest())
-    {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "foundation identity/version/compatibility/payload",
-        });
-    }
-    let genome = library
+    let expressed = lib
         .load_creature_genome(&founder.manifest)
-        .map_err(|error| LineageResetMappingError::ArchiveManifest {
-            digest,
-            reason: format!("archived composite founder genotype is invalid: {error}"),
-        })?;
-    let expressed =
-        genome
-            .express()
-            .map_err(|error| LineageResetMappingError::ArchiveManifest {
-                digest,
-                reason: format!("archived composite founder cannot express: {error}"),
-            })?;
+        .map_err(|e| me("archived composite founder genotype is invalid", &e))?
+        .express()
+        .map_err(|e| me("archived composite founder cannot express", &e))?;
     if expressed.brain_genome != founder.genome {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "composite/source brain genome",
-        });
+        return Err(mm("composite/source brain genome"));
     }
-    let projection =
-        N512FounderFoundationProjection::compile(&expressed, sensor_profile, &foundation).map_err(
-            |error| LineageResetMappingError::ArchiveManifest {
-                digest,
-                reason: format!("archived genetic founder cannot project against Nano512: {error}"),
-            },
-        )?;
-    let phenotype = projection.compiled_phenotype();
-    phenotype.validate_against(&capacity).map_err(|error| {
-        LineageResetMappingError::ArchiveManifest {
-            digest,
-            reason: format!("compiled genetic founder phenotype is invalid: {error}"),
-        }
-    })?;
-    foundation.validate_against(phenotype).map_err(|_error| {
-        LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "foundation ABI/route/plasticity/address-map contract",
-        }
-    })?;
-    let abi = phenotype.foundation_abi();
-    if genetic.genome_id != founder.genome.id
-        || genetic.lineage_id != founder.genome.lineage_id
-        || genetic.phenotype_hash != phenotype.phenotype_hash()
-        || genetic.foundation_id != abi.foundation_id()
-        || genetic.foundation_version != abi.foundation_version()
-        || genetic.compatibility_family_id != abi.compatibility_family_id()
-        || genetic.foundation_payload_digest != abi.foundation_payload_digest()
-        || genetic.persistent_address_map_digest != phenotype.persistent_address_map().digest()
-        || genetic.language_codebook_id != phenotype.language_codebook().id()
-        || genetic.language_codebook_digest != phenotype.language_codebook().canonical_digest()
+    let proj = N512FounderFoundationProjection::compile(&expressed, sensor_profile, &f)
+        .map_err(|e| me("archived genetic founder cannot project against Nano512", &e))?;
+    let pheno = proj.compiled_phenotype();
+    pheno.validate_against(&cap).map_err(|e| me("compiled genetic founder phenotype is invalid", &e))?;
+    f.validate_against(pheno).map_err(|_| mm("foundation ABI/route/plasticity/address-map contract"))?;
+    let abi = pheno.foundation_abi();
+    if g.genome_id != founder.genome.id
+        || g.lineage_id != founder.genome.lineage_id
+        || g.phenotype_hash != pheno.phenotype_hash()
+        || g.foundation_id != abi.foundation_id()
+        || g.foundation_version != abi.foundation_version()
+        || g.compatibility_family_id != abi.compatibility_family_id()
+        || g.foundation_payload_digest != abi.foundation_payload_digest()
+        || g.persistent_address_map_digest != pheno.persistent_address_map().digest()
+        || g.language_codebook_id != pheno.language_codebook().id()
+        || g.language_codebook_digest != pheno.language_codebook().canonical_digest()
     {
-        return Err(LineageResetMappingError::FoundationMismatch {
-            digest,
-            field: "manifest phenotype/ABI/address-map/language compatibility",
-        });
+        return Err(mm("manifest phenotype/ABI/address-map/language compatibility"));
     }
     Ok(())
 }
@@ -1779,71 +1231,45 @@ fn map_lineage_enter_command(
     root: &Path,
     cohort: &[FounderSelection],
     world: &HeadlessWorld,
-    target_save_id: &str,
-    deterministic_seed: u64,
-    sensor_profile: SensorProfile,
+    save_id: &str,
+    seed: u64,
+    profile: SensorProfile,
 ) -> Result<ProductionCuratedFounderResetCommand, LineageResetMappingError> {
-    map_lineage_cohort(
-        root,
-        cohort,
-        world,
-        target_save_id,
-        deterministic_seed,
-        sensor_profile,
-    )
-    .map(ProductionCuratedFounderResetCommand::Attempt)
+    map_lineage_cohort(root, cohort, world, save_id, seed, profile).map(ProductionCuratedFounderResetCommand::Attempt)
 }
 
 fn map_current_live_command(
     world: &HeadlessWorld,
 ) -> Result<ProductionCuratedFounderResetCommand, LineageResetMappingError> {
-    map_current_live_agents(world).map(ProductionCuratedFounderResetCommand::Attempt)
-}
-
-fn map_current_live_agents(
-    world: &HeadlessWorld,
-) -> Result<LiveAgentResetIntent, LineageResetMappingError> {
-    let mut bindings = Vec::new();
-    for object in world.object_snapshots() {
-        if object.kind != WorldObjectKind::Agent {
-            continue;
-        }
-        let Some(organism_id) = object.organism_id else {
-            return Err(LineageResetMappingError::MissingOrganismBinding {
-                world_entity_id: object.id,
-            });
-        };
-        bindings.push((object.id, organism_id));
-    }
+    let bindings = world
+        .object_snapshot_map()
+        .values()
+        .filter(|o| o.kind == WorldObjectKind::Agent)
+        .map(|o| {
+            o.organism_id
+                .map(|id| (o.id, id))
+                .ok_or(LineageResetMappingError::MissingOrganismBinding { world_entity_id: o.id })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if bindings.is_empty() {
         return Err(LineageResetMappingError::NoLiveAgents);
     }
-    ordered_live_agent_intent(bindings)
+    ordered_live_agent_intent(bindings).map(ProductionCuratedFounderResetCommand::Attempt)
 }
 
 fn ordered_live_agent_intent(
     mut bindings: Vec<(WorldEntityId, OrganismId)>,
 ) -> Result<LiveAgentResetIntent, LineageResetMappingError> {
-    let mut world_entity_ids = BTreeSet::new();
-    let mut organism_ids = BTreeSet::new();
-    for (world_entity_id, organism_id) in &bindings {
-        if !world_entity_ids.insert(world_entity_id.raw()) {
-            return Err(LineageResetMappingError::DuplicateWorldEntityId {
-                world_entity_id: *world_entity_id,
-            });
+    let (mut wids, mut oids) = (BTreeSet::new(), BTreeSet::new());
+    for &(wid, oid) in &bindings {
+        if !wids.insert(wid.raw()) {
+            return Err(LineageResetMappingError::DuplicateWorldEntityId { world_entity_id: wid });
         }
-        if !organism_ids.insert(organism_id.raw()) {
-            return Err(LineageResetMappingError::DuplicateOrganismId {
-                organism_id: *organism_id,
-            });
+        if !oids.insert(oid.raw()) {
+            return Err(LineageResetMappingError::DuplicateOrganismId { organism_id: oid });
         }
     }
-    bindings.sort_unstable_by(|left, right| {
-        left.0
-            .raw()
-            .cmp(&right.0.raw())
-            .then_with(|| left.1.raw().cmp(&right.1.raw()))
-    });
+    bindings.sort_unstable_by(|a, b| a.0.raw().cmp(&b.0.raw()).then_with(|| a.1.raw().cmp(&b.1.raw())));
     let final_agents = bindings
         .into_iter()
         .enumerate()
@@ -1851,113 +1277,54 @@ fn ordered_live_agent_intent(
             Ok(CuratedFounderAgentInput {
                 world_entity_id,
                 organism_id: Some(organism_id),
-                final_population_slot: u32::try_from(slot)
-                    .map_err(|_| LineageResetMappingError::PopulationOverflow)?,
+                final_population_slot: u32::try_from(slot).map_err(|_| LineageResetMappingError::PopulationOverflow)?,
                 legacy_genome_id: None,
             })
         })
-        .collect::<Result<Vec<_>, LineageResetMappingError>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(LiveAgentResetIntent { final_agents })
 }
 
-fn reset_result_is_retryable(result: &CuratedFounderResetDispatchResult) -> bool {
+fn retry_command_if_available(r: &CuratedFounderResetDispatchResult) -> Option<ProductionCuratedFounderResetCommand> {
     matches!(
-        result,
-        CuratedFounderResetDispatchResult::Conflict {
-            retryable: true,
-            ..
-        } | CuratedFounderResetDispatchResult::Unknown {
-            retryable: true,
-            ..
-        }
+        r,
+        CuratedFounderResetDispatchResult::Conflict { retryable: true, .. }
+            | CuratedFounderResetDispatchResult::Unknown { retryable: true, .. }
     )
+    .then_some(ProductionCuratedFounderResetCommand::Retry)
 }
 
-fn retry_command_if_available(
-    result: &CuratedFounderResetDispatchResult,
-) -> Option<ProductionCuratedFounderResetCommand> {
-    reset_result_is_retryable(result).then_some(ProductionCuratedFounderResetCommand::Retry)
-}
-
-fn curated_founder_reset_status(result: &CuratedFounderResetDispatchResult) -> String {
-    match result {
-        CuratedFounderResetDispatchResult::Idle => "Curated reset: idle".to_string(),
-        CuratedFounderResetDispatchResult::PreCommitRejected { rejection } => format!(
-            "Curated reset rejected before durable publication: {rejection:?}; live reset not claimed"
-        ),
-        CuratedFounderResetDispatchResult::Published {
-            status,
-            save_state,
-            gpu_residency,
-            ..
-        } => format!(
-            "Durable publication verified ({status:?}; save {save_state:?}); GPU residency {}; live reset not claimed",
-            gpu_residency_label(*gpu_residency)
-        ),
-        CuratedFounderResetDispatchResult::Conflict {
-            expected_save_digest,
-            actual_save_digest,
-            proposed_save_digest,
-            retryable,
-            gpu_residency,
-            ..
-        } => format!(
-            "Durable publication conflict (expected {expected_save_digest}, actual {actual_save_digest}, proposed {proposed_save_digest}); GPU residency {}; {}",
-            gpu_residency_label(*gpu_residency),
-            retry_label(*retryable)
-        ),
-        CuratedFounderResetDispatchResult::Unknown {
-            cause,
-            proposed_save_digest,
-            retryable,
-            gpu_residency,
-            ..
-        } => format!(
-            "Durable publication state unknown ({cause}; proposed {proposed_save_digest}); GPU residency {}; {}",
-            gpu_residency_label(*gpu_residency),
-            retry_label(*retryable)
-        ),
-    }
-}
-
-const fn gpu_residency_label(state: CuratedFounderGpuResidencyState) -> &'static str {
-    match state {
+fn curated_founder_reset_status(r: &CuratedFounderResetDispatchResult) -> String {
+    let res = |s| match s {
         CuratedFounderGpuResidencyState::NotStarted => "Not started",
         CuratedFounderGpuResidencyState::Pending => "Pending",
         CuratedFounderGpuResidencyState::Committed => "Committed",
         CuratedFounderGpuResidencyState::Unknown => "Unknown",
+    };
+    let ret = |b| if b { "Retry [T] available" } else { "Retry unavailable" };
+    match r {
+        CuratedFounderResetDispatchResult::Idle => "Curated reset: idle".into(),
+        CuratedFounderResetDispatchResult::PreCommitRejected { rejection } => format!("Curated reset rejected before durable publication: {rejection:?}; live reset not claimed"),
+        CuratedFounderResetDispatchResult::Published { status, save_state, gpu_residency, .. } => format!("Durable publication verified ({status:?}; save {save_state:?}); GPU residency {}; live reset not claimed", res(*gpu_residency)),
+        CuratedFounderResetDispatchResult::Conflict { expected_save_digest, actual_save_digest, proposed_save_digest, retryable, gpu_residency, .. } => format!("Durable publication conflict (expected {expected_save_digest}, actual {actual_save_digest}, proposed {proposed_save_digest}); GPU residency {}; {}", res(*gpu_residency), ret(*retryable)),
+        CuratedFounderResetDispatchResult::Unknown { cause, proposed_save_digest, retryable, gpu_residency, .. } => format!("Durable publication state unknown ({cause}; proposed {proposed_save_digest}); GPU residency {}; {}", res(*gpu_residency), ret(*retryable)),
     }
 }
 
-const fn retry_label(retryable: bool) -> &'static str {
-    if retryable {
-        "Retry [T] available"
-    } else {
-        "Retry unavailable"
-    }
+fn lineage_mapping_rejection_status(e: &LineageResetMappingError) -> String {
+    format!("Archive selection cannot construct a live reset ({e:?}); use V for current live Agents")
 }
 
-fn lineage_mapping_rejection_status(error: &LineageResetMappingError) -> String {
-    format!(
-        "Archive selection cannot construct a live reset ({error:?}); use V for current live Agents"
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Bevy injects independent ECS system parameters."
-)]
+#[allow(clippy::too_many_arguments, reason = "Bevy injects independent ECS system parameters.")]
 pub(crate) fn handle_production_conversation_lineage_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut key_messages: MessageReader<KeyboardInput>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     ux: Res<Fvr05ProductionUxStateResource>,
-    menu: Option<Res<crate::production_voxel_renderer::menu::MenuState>>,
-    dock: Option<Res<crate::production_voxel_renderer::care_dock::State>>,
-    mut settings: Option<
-        ResMut<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
-    >,
+    menu: Option<Res<menu::MenuState>>,
+    dock: Option<Res<care_dock::State>>,
+    mut settings: Option<ResMut<PlayerSettingsState>>,
     reset_result: Res<ProductionCuratedFounderResetResultResource>,
     mut reset_commands: MessageWriter<ProductionCuratedFounderResetCommand>,
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
@@ -1968,34 +1335,20 @@ pub(crate) fn handle_production_conversation_lineage_input(
     if let Some(ref ps) = settings {
         if ps.is_changed() {
             let iface = &ps.live_preview().interface;
-            state.narration = match iface.speech_frequency {
-                crate::player_settings::SpeechFrequencySetting::Off => {
-                    NarrationDisplayFrequency::Off
-                }
-                crate::player_settings::SpeechFrequencySetting::Sparse => {
-                    NarrationDisplayFrequency::Sparse
-                }
-                crate::player_settings::SpeechFrequencySetting::Normal => {
-                    NarrationDisplayFrequency::Normal
-                }
-                crate::player_settings::SpeechFrequencySetting::Frequent => {
-                    NarrationDisplayFrequency::Frequent
-                }
-            };
-            state.rendered_translation_visible =
-                iface.subtitles_mode == crate::player_settings::SubtitlesMode::FullWithTranslation;
+            let narration = NarrationDisplayFrequency::from_setting(iface.speech_frequency);
+            let translated = iface.subtitles_mode == SubtitlesMode::FullWithTranslation;
+            if state.narration != narration || state.rendered_translation_visible != translated {
+                state.narration = narration;
+                state.rendered_translation_visible = translated;
+            }
         }
     }
     let pointer = composer_input.pending.take();
-    if state.family_open || state.family_capture {
-        key_messages.clear();
-        return;
-    }
-    if crate::production_voxel_renderer::menu::captures_input(menu) {
-        key_messages.clear();
-        return;
-    }
-    if dock.as_ref().is_some_and(|dock| dock.speech_opened) {
+    if state.family_open
+        || state.family_capture
+        || menu::captures_input(menu)
+        || dock.as_ref().is_some_and(|d| d.speech_opened)
+    {
         key_messages.clear();
         return;
     }
@@ -2015,88 +1368,67 @@ pub(crate) fn handle_production_conversation_lineage_input(
     if state.developer_overlay != ux.debug_mode {
         state.developer_overlay = ux.debug_mode;
     }
-    if !state.input_open && state.input_capture_held {
-        key_messages.clear();
+    if pointer.is_none() && key_messages.is_empty() && keyboard.get_just_pressed().next().is_none() {
         return;
     }
-    if !state.input_open && !state.lineage_open && keyboard.get_just_pressed().next().is_none() {
+    if (!state.input_open && state.input_capture_held)
+        || (!state.input_open && !state.lineage_open && keyboard.get_just_pressed().next().is_none())
+    {
         key_messages.clear();
         return;
     }
     if state.lineage_open {
         key_messages.clear();
-        if keyboard.get_just_pressed().next().is_none() {
-            return;
+        if keyboard.get_just_pressed().next().is_some() {
+            handle_lineage_input(
+                &keyboard,
+                &selection,
+                &creatures,
+                &mut runtime.runtime,
+                &mut state,
+                &reset_result,
+                &mut reset_commands,
+            );
         }
-        handle_lineage_input(
-            &keyboard,
-            &selection,
-            &creatures,
-            &mut runtime.runtime,
-            &mut state,
-            &reset_result,
-            &mut reset_commands,
-        );
         return;
     }
     if !state.input_open {
-        let open_speech =
-            crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
-                settings.as_deref(),
-                &keyboard,
-                crate::player_settings::GameAction::OpenSpeech,
-            );
-        if open_speech {
+        if settings_runtime::is_action_just_pressed(settings.as_deref(), &keyboard, GameAction::OpenSpeech) {
             state.open_player_speech_input();
-            let action = crate::player_settings::GameAction::OpenSpeech;
             let slot = settings.as_deref().map_or_else(
-                || action.default_slot(),
-                |s| s.live_preview().kbm.slot_for(action),
+                || GameAction::OpenSpeech.default_slot(),
+                |s| s.live_preview().kbm.slot_for(GameAction::OpenSpeech),
             );
-            let mut messages = key_messages.read();
-            messages.find(|message| {
-                message.state == ButtonState::Pressed
-                    && !message.repeat
+            let mut msgs = key_messages.read();
+            msgs.find(|m| {
+                m.state == ButtonState::Pressed
+                    && !m.repeat
                     && [slot.primary, slot.secondary]
                         .into_iter()
                         .flatten()
-                        .any(|k| {
-                            crate::production_voxel_renderer::settings_runtime::bindable_to_keycode(
-                                k,
-                            ) == message.key_code
-                        })
+                        .any(|k| settings_runtime::bindable_to_keycode(k) == m.key_code)
             });
-            append_player_speech_key_text(&mut state.input, messages, false);
+            append_player_speech_key_text(&mut state.input, msgs, false);
         } else if state.developer_overlay && keyboard.just_pressed(KeyCode::KeyY) {
             state.ensure_lineage_loaded();
             state.lineage_open = true;
             state.input_open = false;
-            state.status = "Lineage Library opened".to_string();
+            state.status = "Lineage Library opened".into();
         } else {
             handle_speech_setting_keys(&keyboard, &mut state, settings.as_deref_mut());
         }
         key_messages.clear();
         return;
     }
-
     if edit_player_speech_input(&mut state, &keyboard, key_messages.read(), pointer) {
-        if let Err(error) = send_player_speech(
-            &selection,
-            &creatures,
-            &mut runtime.runtime,
-            &mut speech_worker,
-            &mut state,
-        ) {
+        if let Err(e) = send_player_speech(&selection, &creatures, &mut runtime.runtime, &mut speech_worker, &mut state)
+        {
             state.input_cue = SpeechInputCue::Failed;
-            state.status = format!("Player speech failed: {error}");
+            state.status = format!("Player speech failed: {e}");
         }
     }
 }
 
-/// Resolve one open speech-composer batch before the runtime dispatch boundary.
-/// Pointer/AccessKit collection precedes the separately ordered keyboard stream;
-/// a captured Send freezes the collected draft and drains those raw key copies.
-/// Cancel/Escape wins even over Send. Blank Send also drains, without dispatch.
 fn edit_player_speech_input<'a>(
     state: &mut ProductionConversationLineageUiState,
     keyboard: &ButtonInput<KeyCode>,
@@ -2113,137 +1445,100 @@ fn edit_player_speech_input<'a>(
         return !state.input.trim().is_empty();
     }
     composer::apply_controls(state, keyboard, control);
-    let previous_input = state.input.clone();
-    let mut backspace_pressed = false;
-    let submit_enter = append_player_speech_key_text(
+    let previous_len = state.input.len();
+    let mut bs = false;
+    let submit = append_player_speech_key_text(
         &mut state.input,
-        messages.inspect(|message| {
-            backspace_pressed |=
-                message.state == ButtonState::Pressed && message.key_code == KeyCode::Backspace;
-        }),
+        messages.inspect(|m| bs |= m.state == ButtonState::Pressed && m.key_code == KeyCode::Backspace),
         false,
     );
-    if state.input != previous_input || backspace_pressed {
+    if bs || state.input.len() != previous_len {
         state.input_help_open = false;
         state.input_error = None;
     }
-    submit_enter && speech_enter_just_pressed(keyboard) && !state.input.trim().is_empty()
+    submit && speech_enter_just_pressed(keyboard) && !state.input.trim().is_empty()
 }
 
 fn is_enter_key(key: KeyCode) -> bool {
     matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
 }
-
-fn speech_enter_just_pressed(keyboard: &ButtonInput<KeyCode>) -> bool {
-    keyboard.get_just_pressed().copied().any(is_enter_key)
+fn speech_enter_just_pressed(kb: &ButtonInput<KeyCode>) -> bool {
+    kb.get_just_pressed().copied().any(is_enter_key)
 }
 
-// KeyboardInput retains order; ButtonInput's per-frame edge set does not.
-// Consume the entire opening frame so pre-Enter shortcuts cannot leak into typing.
-// Text and Backspace edits follow raw order, including repeated Backspace.
-// Only a fresh raw Enter in an already-open composer requests submission.
-// Freeze the submitted draft at that boundary, while draining the rest of the
-// batch so later edits cannot change this utterance or replay into another one.
 fn append_player_speech_key_text<'a>(
     input: &mut String,
     messages: impl Iterator<Item = &'a KeyboardInput>,
-    opened_this_frame: bool,
+    opened: bool,
 ) -> bool {
-    let mut after_opening_enter = !opened_this_frame;
-    let mut submit_enter = false;
-    for message in messages {
-        if message.state != ButtonState::Pressed || submit_enter {
+    let (mut after_open, mut submit) = (!opened, false);
+    for m in messages {
+        if m.state != ButtonState::Pressed || submit {
             continue;
         }
-        if !after_opening_enter {
-            after_opening_enter = is_enter_key(message.key_code) && !message.repeat;
+        if !after_open {
+            after_open = is_enter_key(m.key_code) && !m.repeat;
             continue;
         }
-        if message.key_code == KeyCode::Backspace {
+        if m.key_code == KeyCode::Backspace {
             input.pop();
             continue;
         }
-        if !opened_this_frame && is_enter_key(message.key_code) && !message.repeat {
-            submit_enter = true;
+        if !opened && is_enter_key(m.key_code) && !m.repeat {
+            submit = true;
             continue;
         }
-        if let Some(text) = &message.text {
-            for character in text.chars().filter(|character| !character.is_control()) {
-                if input.chars().count() < MAX_TYPED_CHARS {
-                    input.push(character);
-                }
-            }
+        if let Some(t) = &m.text {
+            let rem = MAX_TYPED_CHARS.saturating_sub(input.chars().count());
+            input.extend(t.chars().filter(|c| !c.is_control()).take(rem));
         }
     }
-    submit_enter
+    submit
 }
-
-#[cfg(test)]
-#[path = "production_conversation_lineage_ui/speech_input_tests.rs"]
-mod speech_input_tests;
-
-#[cfg(test)]
-#[path = "production_conversation_lineage_ui/speech_worker_tests.rs"]
-mod speech_worker_tests;
 
 #[cfg(test)]
 #[path = "production_conversation_lineage_ui/speech_completion_state_tests.rs"]
 mod speech_completion_state_tests;
+#[cfg(test)]
+#[path = "production_conversation_lineage_ui/speech_input_tests.rs"]
+mod speech_input_tests;
+#[cfg(test)]
+#[path = "production_conversation_lineage_ui/speech_worker_tests.rs"]
+mod speech_worker_tests;
 
 fn handle_speech_setting_keys(
-    keyboard: &ButtonInput<KeyCode>,
+    kb: &ButtonInput<KeyCode>,
     state: &mut ProductionConversationLineageUiState,
-    settings: Option<&mut crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
+    settings: Option<&mut PlayerSettingsState>,
 ) {
     let s_ref = settings.as_deref();
-    if state.developer_overlay && keyboard.just_pressed(KeyCode::F6) {
+    if state.developer_overlay && kb.just_pressed(KeyCode::F6) {
         state.muted = !state.muted;
     }
-    let next_narration = crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
-        s_ref,
-        keyboard,
-        crate::player_settings::GameAction::SpeechNarration,
-    );
-    let next_trans = crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
-        s_ref,
-        keyboard,
-        crate::player_settings::GameAction::SpeechTranslation,
-    );
-    if next_narration {
+    let next_nar = settings_runtime::is_action_just_pressed(s_ref, kb, GameAction::SpeechNarration);
+    let next_tr = settings_runtime::is_action_just_pressed(s_ref, kb, GameAction::SpeechTranslation);
+    if next_nar {
         state.narration = state.narration.next();
     }
-    if next_trans {
+    if next_tr {
         state.rendered_translation_visible = !state.rendered_translation_visible;
     }
     if let Some(ps) = settings {
-        if next_narration {
-            ps.draft.interface.speech_frequency = match state.narration {
-                NarrationDisplayFrequency::Off => {
-                    crate::player_settings::SpeechFrequencySetting::Off
-                }
-                NarrationDisplayFrequency::Sparse => {
-                    crate::player_settings::SpeechFrequencySetting::Sparse
-                }
-                NarrationDisplayFrequency::Normal => {
-                    crate::player_settings::SpeechFrequencySetting::Normal
-                }
-                NarrationDisplayFrequency::Frequent => {
-                    crate::player_settings::SpeechFrequencySetting::Frequent
-                }
-            };
+        if next_nar {
+            ps.draft.interface.speech_frequency = state.narration.to_setting();
         }
-        if next_trans {
+        if next_tr {
             ps.draft.interface.subtitles_mode = if state.rendered_translation_visible {
-                crate::player_settings::SubtitlesMode::FullWithTranslation
+                SubtitlesMode::FullWithTranslation
             } else {
-                crate::player_settings::SubtitlesMode::SpeechOnly
+                SubtitlesMode::SpeechOnly
             };
         }
     }
-    if state.developer_overlay && keyboard.just_pressed(KeyCode::F10) {
+    if state.developer_overlay && kb.just_pressed(KeyCode::F10) {
         state.raw_tokens_visible = !state.raw_tokens_visible;
     }
-    if state.developer_overlay && keyboard.just_pressed(KeyCode::F11) {
+    if state.developer_overlay && kb.just_pressed(KeyCode::F11) {
         state.slm_off = !state.slm_off;
     }
 }
@@ -2251,246 +1546,212 @@ fn handle_speech_setting_keys(
 fn send_player_speech(
     selection: &Fvr03ProductionVoxelSelectionResource,
     creatures: &Fvr04ProductionCreatureSceneResource,
-    runtime: &mut crate::GpuLiveBrainRuntime,
-    speech_worker: &mut ProductionSpeechTranslationWorker,
+    runtime: &mut GpuLiveBrainRuntime,
+    worker: &mut ProductionSpeechTranslationWorker,
     state: &mut ProductionConversationLineageUiState,
 ) -> Result<(), GameAppShellError> {
     let text = state.input.trim().to_string();
-    let explicit_addressee = match named_addressee(&text, runtime.world()) {
-        Ok(addressee) => addressee,
-        Err(message) => {
+    let explicit = match named_addressee(&text, runtime.world()) {
+        Ok(a) => a,
+        Err(msg) => {
             state.input_cue = SpeechInputCue::Failed;
-            state.input_error = Some(message);
-            state.status = message.into();
+            state.input_error = Some(msg);
+            state.status = msg.into();
             return Ok(());
         }
     };
-    let selected_addressee = state
-        .address_selected
-        .then(|| selected_organism(selection, creatures))
-        .flatten();
-    let addressee = explicit_addressee.or(selected_addressee);
-    let source_position = match player_speech_position(selection, runtime.world()) {
-        Ok(position) => position,
-        Err(message) => {
+    let addressee =
+        explicit.or_else(|| state.address_selected.then(|| selected_organism(selection, creatures)).flatten());
+    let pos = match player_speech_position(selection, runtime.world()) {
+        Ok(p) => p,
+        Err(msg) => {
             state.input_cue = SpeechInputCue::Failed;
-            state.status = format!("Speech failed: {message}");
+            state.status = format!("Speech failed: {msg}");
             return Ok(());
         }
     };
-    let request = SpeechTranslationRequest::try_new(
+    let req = SpeechTranslationRequest::try_new(
         UtteranceId::new(1)?,
         addressee,
-        SpeechTranslationInput::PlayerText { text: text.clone() },
+        SpeechTranslationInput::PlayerText { text },
         state.bindings.clone(),
     )?;
     if !state.slm_off {
-        let context = SpeechTranslationJobContext::Player {
+        let ctx = SpeechTranslationJobContext::Player {
             addressee,
-            source_position,
+            source_position: pos,
             runtime_identity: SpeechRuntimeIdentity::capture(runtime)?,
         };
-        match speech_worker.start(&request, context) {
+        match worker.start(&req, ctx) {
             Ok(true) => {
                 state.accept_player_speech_translation();
+                return Ok(());
             }
             Ok(false) => {
                 state.input_cue = SpeechInputCue::Failed;
-                state.status = "Local SLM translation is busy; speech was not emitted".to_string();
+                state.status = "Local SLM translation is busy; speech was not emitted".into();
+                return Ok(());
             }
-            Err(error) => {
-                let receipt = translate_speech_unaided(&request)?;
+            Err(e) => {
                 return complete_player_speech(
                     runtime,
                     state,
                     addressee,
-                    source_position,
-                    receipt,
+                    pos,
+                    translate_speech_unaided(&req)?,
                     PlayerSpeechCompletionOrigin::Inline,
-                    Some(format!(
-                        "Local SLM worker failed to start ({error}); used bounded unaided translation"
-                    )),
-                );
+                    Some(format!("Local SLM worker failed to start ({e}); used bounded unaided translation")),
+                )
             }
         }
-        return Ok(());
     }
-    let receipt = translate_speech_unaided(&request)?;
     complete_player_speech(
         runtime,
         state,
         addressee,
-        source_position,
-        receipt,
+        pos,
+        translate_speech_unaided(&req)?,
         PlayerSpeechCompletionOrigin::Inline,
         None,
     )
 }
 
 fn player_speech_position(
-    selection: &Fvr03ProductionVoxelSelectionResource,
+    sel: &Fvr03ProductionVoxelSelectionResource,
     world: &HeadlessWorld,
 ) -> Result<Vec3f, &'static str> {
-    let selected = selection
-        .selected
-        .ok_or("Select a creature, object, or ground tile to place the Hand before speaking.")?;
-    if matches!(
-        selected.kind,
-        StableVoxelRefKind::Creature | StableVoxelRefKind::Resource | StableVoxelRefKind::Hazard
-    ) {
-        // Selection follows this entity, even when its cached tile is stale.
-        return selected
+    let s = sel.selected.ok_or("Select a creature, object, or ground tile to place the Hand before speaking.")?;
+    if matches!(s.kind, StableVoxelRefKind::Creature | StableVoxelRefKind::Resource | StableVoxelRefKind::Hazard) {
+        return s
             .stable_id
             .and_then(|id| world.entity(id))
-            .filter(|object| !object.consumed)
-            .map(|object| object.position)
+            .filter(|o| !o.consumed)
+            .map(|o| o.position)
             .ok_or("The selected object is no longer present. Select another place for the Hand.");
     }
-    let tile = selected
+    let tile = s
         .tile
-        .filter(|_| selected.kind == StableVoxelRefKind::Tile)
+        .filter(|_| s.kind == StableVoxelRefKind::Tile)
         .ok_or("Select a ground tile or object to place the Hand before speaking.")?;
-    let x = tile.x as f32 + 0.5;
-    let z = tile.z as f32 + 0.5;
+    let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
     match world.terrain() {
-        Some(terrain) => terrain
+        Some(t) => t
             .surface()
             .height(x, z)
-            .map(|height| Vec3f::new(x, height, z))
+            .map(|h| Vec3f::new(x, h, z))
             .ok_or("The selected tile is outside the terrain. Select a place inside the habitat."),
-        // Legacy flat worlds use X/Y ground coordinates and Z for height.
         None => Ok(Vec3f::new(x, z, 0.0)),
     }
 }
 
 fn complete_player_speech(
-    runtime: &mut crate::GpuLiveBrainRuntime,
+    rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
     addressee: Option<OrganismId>,
-    source_position: Vec3f,
+    pos: Vec3f,
     mut receipt: SpeechTranslationReceipt,
     origin: PlayerSpeechCompletionOrigin,
-    translation_warning: Option<String>,
+    warning: Option<String>,
 ) -> Result<(), GameAppShellError> {
-    let audible =
-        runtime.emit_player_tokens(addressee, source_position, receipt.literal_tokens.clone())?;
+    let audible = rt.emit_player_tokens(addressee, pos, receipt.literal_tokens.clone())?;
     receipt.utterance_id = audible.utterance_id;
     receipt.validate_contract()?;
     for novel in &receipt.novel_tokens {
-        if state.bindings.len() >= alife_core::SPEECH_TRANSLATION_MAX_BINDINGS {
+        if state.bindings.len() >= SPEECH_TRANSLATION_MAX_BINDINGS {
             break;
         }
-        if !state
-            .bindings
-            .iter()
-            .any(|binding| binding.token == novel.token)
-        {
-            state
-                .bindings
-                .push(SurfaceTokenBinding::try_new(&novel.surface, novel.token)?);
+        if !state.bindings.iter().any(|b| b.token == novel.token) {
+            state.bindings.push(SurfaceTokenBinding::try_new(&novel.surface, novel.token)?);
         }
     }
     state.last_player_emission = Some((audible.utterance_id.raw(), audible.source_position));
     state.last_player_receipt = Some(receipt);
     state.complete_player_speech_input(origin);
-    state.status = translation_warning.unwrap_or_else(|| match addressee {
-        Some(organism) => format!("Spoke spatially to creature {}", organism.raw()),
-        None => "Spoke spatially to every creature in hearing range".to_string(),
+    state.status = warning.unwrap_or_else(|| {
+        addressee.map_or_else(
+            || "Spoke spatially to every creature in hearing range".into(),
+            |o| format!("Spoke spatially to creature {}", o.raw()),
+        )
     });
     Ok(())
 }
 
-fn named_addressee(
-    text: &str,
-    world: &alife_world::HeadlessWorld,
-) -> Result<Option<OrganismId>, &'static str> {
-    let normalized = text.trim().to_lowercase();
-    let matches = world
-        .object_snapshots()
-        .into_iter()
-        .filter(|object| object.kind == WorldObjectKind::Agent && !object.consumed)
-        .filter_map(|object| {
-            let organism = object.organism_id?;
+fn named_addressee(text: &str, world: &HeadlessWorld) -> Result<Option<OrganismId>, &'static str> {
+    let norm = text.trim().to_lowercase();
+    let matches: BTreeSet<_> = world
+        .object_snapshot_map()
+        .values()
+        .filter(|o| o.kind == WorldObjectKind::Agent && !o.consumed)
+        .filter_map(|o| {
+            let org = o.organism_id?;
             if world
                 .organism_registry()
-                .get(organism)
-                .is_some_and(|record| {
-                    !record.lifecycle().is_alive() || record.world_entity_id() != object.id
-                })
+                .get(org)
+                .is_some_and(|r| !r.lifecycle().is_alive() || r.world_entity_id() != o.id)
             {
                 return None;
             }
-            let labels = [
-                object.label.to_lowercase(),
-                format!("creature {}", organism.raw()),
-            ];
-            labels
+            [o.label.to_lowercase(), format!("creature {}", org.raw())]
                 .into_iter()
-                .any(|label| {
-                    normalized == label
-                        || normalized.strip_prefix(&label).is_some_and(|rest| {
-                            rest.chars()
-                                .next()
-                                .is_some_and(|character| matches!(character, ',' | ':' | ' '))
-                        })
+                .any(|lbl| {
+                    norm == lbl
+                        || norm
+                            .strip_prefix(&lbl)
+                            .is_some_and(|r| r.chars().next().is_some_and(|c| matches!(c, ',' | ':' | ' ')))
                 })
-                .then_some(organism.raw())
+                .then_some(org.raw())
         })
-        .collect::<BTreeSet<_>>();
+        .collect();
     match matches.len() {
-        0 => Ok(None),
-        1 => Ok(matches.into_iter().next().map(OrganismId)),
+        0 => Ok(None), 1 => Ok(matches.into_iter().next().map(OrganismId)),
         _ => Err("Speech failed: that name matches more than one individual. Use a unique name or select one and omit the name."),
     }
 }
 
 fn selected_organism(
-    selection: &Fvr03ProductionVoxelSelectionResource,
+    sel: &Fvr03ProductionVoxelSelectionResource,
     creatures: &Fvr04ProductionCreatureSceneResource,
 ) -> Option<OrganismId> {
-    let selected = selection.selected?;
-    if selected.kind != StableVoxelRefKind::Creature {
-        return None;
-    }
     creatures
-        .sample_for_stable_id(selected.stable_id?)
-        .map(|sample| sample.organism_id)
+        .sample_for_stable_id(sel.selected.filter(|s| s.kind == StableVoxelRefKind::Creature)?.stable_id?)
+        .map(|s| s.organism_id)
 }
 
-fn emit_creature_voice_cue(
-    audio: &mut Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
-    utterance_id: UtteranceId,
+fn record_creature_receipt(
+    state: &mut ProductionConversationLineageUiState,
+    audio: &mut Option<ResMut<sanctuary_audio::AudioEventQueue>>,
+    id: UtteranceId,
     speaker: Option<OrganismId>,
+    receipt: SpeechTranslationReceipt,
 ) {
-    if let Some(queue) = audio.as_deref_mut() {
-        let seed = utterance_id.raw() ^ speaker.map_or(0, |s| s.raw().wrapping_mul(31));
-        let pitch_hz = 320 + ((seed % 7) as u16) * 55;
-        let pan_tenths = ((seed % 9) as i8) - 4;
-        queue.push(
-            crate::production_voxel_renderer::sanctuary_audio::AudioCue::CreatureVoice {
-                pitch_hz,
-                pan_tenths,
-            },
-        );
+    state.last_creature_utterance_id = Some(id);
+    state.last_creature_speaker = speaker;
+    state.last_creature_receipt = Some(receipt);
+    if let Some(q) = audio.as_deref_mut() {
+        let seed = id.raw() ^ speaker.map_or(0, |s| s.raw().wrapping_mul(31));
+        q.push(sanctuary_audio::AudioCue::CreatureVoice {
+            pitch_hz: 320 + ((seed % 7) as u16) * 55,
+            pan_tenths: ((seed % 9) as i8) - 4,
+        });
     }
 }
 
 fn refresh_creature_speech_receipt(
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
     frame: Res<LiveBrainPresentationFrameResource>,
-    mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
+    mut worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
-    mut audio: Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
+    mut audio: Option<ResMut<sanctuary_audio::AudioEventQueue>>,
 ) {
     if !frame.is_changed() {
         return;
     }
-    let Some(utterance) = runtime
+    let Some(u) = runtime
         .runtime
         .active_utterances()
         .into_iter()
-        .filter(|utterance| utterance.source_kind == UtteranceSourceKind::Creature)
-        .max_by_key(|utterance| utterance.utterance_id.raw())
+        .filter(|u| u.source_kind == UtteranceSourceKind::Creature)
+        .max_by_key(|u| u.utterance_id.raw())
     else {
         if state.creature_utterance_active {
             state.creature_utterance_active = false;
@@ -2500,762 +1761,466 @@ fn refresh_creature_speech_receipt(
     if !state.creature_utterance_active {
         state.creature_utterance_active = true;
     }
-    if state.last_creature_utterance_id == Some(utterance.utterance_id) {
+    if state.last_creature_utterance_id == Some(u.utterance_id)
+        || (!state.slm_off && worker.active_key() == Some(SpeechTranslationJobKey::Creature(u.utterance_id)))
+    {
         return;
     }
-    let request = SpeechTranslationRequest::try_new(
-        utterance.utterance_id,
-        utterance.addressee,
-        SpeechTranslationInput::CreatureTokens {
-            tokens: utterance.tokens.clone(),
-        },
+    let req = match SpeechTranslationRequest::try_new(
+        u.utterance_id,
+        u.addressee,
+        SpeechTranslationInput::CreatureTokens { tokens: u.tokens },
         state.bindings.clone(),
-    );
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => {
-            state.status = format!("Creature speech translation failed: {error}");
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            state.status = format!("Creature speech translation failed: {e}");
             return;
         }
     };
     if !state.slm_off {
-        let key = SpeechTranslationJobKey::Creature(utterance.utterance_id);
-        if speech_worker.active_key() == Some(key) {
+        let Ok(runtime_identity) = SpeechRuntimeIdentity::capture(&runtime.runtime) else {
+            state.status = "Creature speech authority unavailable".into();
             return;
-        }
-        let context = SpeechTranslationJobContext::Creature {
-            utterance_id: utterance.utterance_id,
-            speaker_id: utterance.speaker_id,
-            runtime_identity: match SpeechRuntimeIdentity::capture(&runtime.runtime) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    state.status = format!("Creature speech authority unavailable: {error}");
-                    return;
-                }
-            },
         };
-        match speech_worker.start(&request, context) {
-            Ok(true) => {
-                state.status = "Translating creature speech".to_string();
-            }
+        let ctx = SpeechTranslationJobContext::Creature {
+            utterance_id: u.utterance_id,
+            speaker_id: u.speaker_id,
+            runtime_identity,
+        };
+        match worker.start(&req, ctx) {
+            Ok(true) => state.status = "Translating creature speech".into(),
             Ok(false) => {}
-            Err(error) => match translate_speech_unaided(&request) {
-                Ok(receipt) => {
-                    state.last_creature_utterance_id = Some(utterance.utterance_id);
-                    state.last_creature_speaker = utterance.speaker_id;
-                    state.last_creature_receipt = Some(receipt);
-                    emit_creature_voice_cue(
-                        &mut audio,
-                        utterance.utterance_id,
-                        utterance.speaker_id,
-                    );
-                    state.status = format!(
-                        "Creature SLM worker failed to start ({error}); used bounded unaided translation"
-                    );
+            Err(e) => match translate_speech_unaided(&req) {
+                Ok(r) => {
+                    record_creature_receipt(&mut state, &mut audio, u.utterance_id, u.speaker_id, r);
+                    state.status =
+                        format!("Creature SLM worker failed to start ({e}); used bounded unaided translation");
                 }
-                Err(fallback) => {
-                    state.status = format!(
-                        "Creature SLM translation could not start ({error}); bounded fallback failed: {fallback}"
-                    );
+                Err(fb) => {
+                    state.status =
+                        format!("Creature SLM translation could not start ({e}); bounded fallback failed: {fb}")
                 }
             },
         }
         return;
     }
-    match translate_speech_unaided(&request) {
-        Ok(receipt) => {
-            state.last_creature_utterance_id = Some(utterance.utterance_id);
-            state.last_creature_speaker = utterance.speaker_id;
-            state.last_creature_receipt = Some(receipt);
-            emit_creature_voice_cue(&mut audio, utterance.utterance_id, utterance.speaker_id);
-        }
-        Err(error) => state.status = format!("Creature speech translation failed: {error}"),
+    match translate_speech_unaided(&req) {
+        Ok(r) => record_creature_receipt(&mut state, &mut audio, u.utterance_id, u.speaker_id, r),
+        Err(e) => state.status = format!("Creature speech translation failed: {e}"),
     }
 }
 
 fn poll_speech_translation_worker(
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
-    mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
+    mut worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
-    mut audio: Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
+    mut audio: Option<ResMut<sanctuary_audio::AudioEventQueue>>,
 ) {
-    let Some(completion) = speech_worker.poll() else {
-        return;
-    };
-    let SpeechTranslationJobCompletion { context, result } = completion;
+    let Some(SpeechTranslationJobCompletion { context, result }) = worker.poll() else { return };
     if !context.runtime_identity().still_matches(&runtime.runtime) {
         if matches!(context, SpeechTranslationJobContext::Player { .. }) {
             state.input_cue = SpeechInputCue::Unavailable;
         }
-        state.status = "Discarded stale speech translation after runtime replacement".to_string();
+        state.status = "Discarded stale speech translation after runtime replacement".into();
         return;
     }
     match (context, result) {
-        (
-            SpeechTranslationJobContext::Player {
-                addressee,
-                source_position,
-                ..
-            },
-            Ok((receipt, warning)),
-        ) => {
-            if let Err(error) = complete_player_speech(
+        (SpeechTranslationJobContext::Player { addressee, source_position, .. }, Ok((r, w))) => {
+            if let Err(e) = complete_player_speech(
                 &mut runtime.runtime,
                 &mut state,
                 addressee,
                 source_position,
-                receipt,
+                r,
                 PlayerSpeechCompletionOrigin::Worker,
-                warning,
+                w,
             ) {
                 state.input_cue = SpeechInputCue::Failed;
-                state.status = format!("Player speech failed after translation: {error}");
+                state.status = format!("Player speech failed after translation: {e}");
             }
         }
-        (
-            SpeechTranslationJobContext::Creature {
-                utterance_id,
-                speaker_id,
-                ..
-            },
-            Ok((receipt, warning)),
-        ) => {
-            if !runtime
-                .runtime
-                .active_utterances()
-                .iter()
-                .any(|utterance| utterance.utterance_id == utterance_id)
-            {
+        (SpeechTranslationJobContext::Creature { utterance_id, speaker_id, .. }, Ok((r, w))) => {
+            if !runtime.runtime.active_utterances().iter().any(|u| u.utterance_id == utterance_id) {
                 state.creature_utterance_active = false;
-                state.status = "Discarded expired creature speech translation".to_string();
+                state.status = "Discarded expired creature speech translation".into();
                 return;
             }
-            state.last_creature_utterance_id = Some(utterance_id);
-            state.last_creature_speaker = speaker_id;
-            state.last_creature_receipt = Some(receipt);
-            emit_creature_voice_cue(&mut audio, utterance_id, speaker_id);
-            state.status = warning.unwrap_or_else(|| "Creature speech translated".to_string());
+            record_creature_receipt(&mut state, &mut audio, utterance_id, speaker_id, r);
+            state.status = w.unwrap_or_else(|| "Creature speech translated".into());
         }
-        (SpeechTranslationJobContext::Player { .. }, Err(error)) => {
+        (SpeechTranslationJobContext::Player { .. }, Err(e)) => {
             state.input_cue = SpeechInputCue::Failed;
-            state.status =
-                format!("Player SLM translation failed; speech was not emitted: {error}");
+            state.status = format!("Player SLM translation failed; speech was not emitted: {e}");
         }
-        (SpeechTranslationJobContext::Creature { .. }, Err(error)) => {
-            state.status = format!("Creature SLM translation failed: {error}");
+        (SpeechTranslationJobContext::Creature { .. }, Err(e)) => {
+            state.status = format!("Creature SLM translation failed: {e}")
         }
     }
 }
 
-fn translate_speech_unaided(
-    request: &SpeechTranslationRequest,
-) -> Result<SpeechTranslationReceipt, alife_core::ScaffoldContractError> {
-    let translator =
-        BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)?;
-    translator.translate(request)
+fn translate_speech_unaided(req: &SpeechTranslationRequest) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)?.translate(req)
 }
 
 fn translate_speech_assisted_with_fallback(
-    request: &SpeechTranslationRequest,
+    req: &SpeechTranslationRequest,
 ) -> Result<(SpeechTranslationReceipt, Option<String>), String> {
-    let config = LlamaCppSpeechTranslationConfig {
+    match LlamaCppSpeechTranslator::new(LlamaCppSpeechTranslationConfig {
         timeout_ms: SLM_TRANSLATION_TIMEOUT_MS,
-        ..Default::default()
-    };
-    let assisted = LlamaCppSpeechTranslator::new(config)
-        .map_err(|error| format!("invalid local SLM configuration: {error:?}"))
-        .and_then(|translator| translator.translate(request));
-    match assisted {
-        Ok(receipt) => Ok((receipt, None)),
-        Err(error) => {
-            let receipt = translate_speech_unaided(request)
-                .map_err(|fallback| format!("{error}; bounded fallback failed: {fallback:?}"))?;
-            Ok((
-                receipt,
-                Some(format!(
-                    "Local SLM failed ({error}); used bounded unaided translation"
-                )),
-            ))
-        }
+        ..default()
+    })
+    .map_err(|e| format!("invalid local SLM configuration: {e:?}"))
+    .and_then(|t| t.translate(req))
+    {
+        Ok(r) => Ok((r, None)),
+        Err(e) => Ok((
+            translate_speech_unaided(req).map_err(|fb| format!("{e}; bounded fallback failed: {fb:?}"))?,
+            Some(format!("Local SLM failed ({e}); used bounded unaided translation")),
+        )),
     }
 }
 
 fn handle_lineage_input(
-    keyboard: &ButtonInput<KeyCode>,
-    selection: &Fvr03ProductionVoxelSelectionResource,
+    kb: &ButtonInput<KeyCode>,
+    sel: &Fvr03ProductionVoxelSelectionResource,
     creatures: &Fvr04ProductionCreatureSceneResource,
-    runtime: &mut crate::GpuLiveBrainRuntime,
+    rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
     reset_result: &ProductionCuratedFounderResetResultResource,
-    reset_commands: &mut MessageWriter<ProductionCuratedFounderResetCommand>,
+    reset_cmds: &mut MessageWriter<ProductionCuratedFounderResetCommand>,
 ) {
-    if keyboard.just_pressed(KeyCode::Escape) || keyboard.just_pressed(KeyCode::KeyY) {
+    if kb.just_pressed(KeyCode::Escape) || kb.just_pressed(KeyCode::KeyY) {
         state.lineage_open = false;
-        state.status = "Lineage Library closed".to_string();
+        state.status = "Lineage Library closed".into();
         return;
     }
-    handle_habitat_lab_input(keyboard, selection, creatures, runtime, state);
-    if keyboard.just_pressed(KeyCode::KeyS) {
+    handle_habitat_lab_input(kb, sel, creatures, rt, state);
+    let source = kb.just_pressed(KeyCode::KeyS);
+    let data = kb.just_pressed(KeyCode::Tab) || kb.just_pressed(KeyCode::KeyD);
+    let sort = kb.just_pressed(KeyCode::KeyO);
+    if source {
         state.cycle_source_filter();
     }
-    if keyboard.just_pressed(KeyCode::Tab) || keyboard.just_pressed(KeyCode::KeyD) {
+    if data {
         state.lineage_data_filter = state.lineage_data_filter.next();
-        state.lineage_cursor = 0;
     }
-    if keyboard.just_pressed(KeyCode::KeyO) {
+    if sort {
         state.lineage_sort = state.lineage_sort.next();
-        state.lineage_cursor = 0;
     }
-    let count = state.filtered_indices().len();
-    if keyboard.just_pressed(KeyCode::ArrowDown) && count != 0 {
-        state.lineage_cursor = (state.lineage_cursor + 1) % count;
+    if source || data || sort {
+        state.rebuild_lineage_index();
     }
-    if keyboard.just_pressed(KeyCode::ArrowUp) && count != 0 {
-        state.lineage_cursor = state.lineage_cursor.checked_sub(1).unwrap_or(count - 1);
+    let n = state.lineage_indices.len();
+    if n != 0 {
+        if kb.just_pressed(KeyCode::ArrowDown) {
+            state.lineage_cursor = (state.lineage_cursor + 1) % n;
+        }
+        if kb.just_pressed(KeyCode::ArrowUp) {
+            state.lineage_cursor = state.lineage_cursor.checked_sub(1).unwrap_or(n - 1);
+        }
     }
-    if keyboard.just_pressed(KeyCode::KeyA) {
-        if let Some((digest, display_abi)) = state
-            .current_row()
-            .map(|row| (row.digest, row.genome_display_abi))
-        {
-            if !display_abi.runtime_admissible() {
-                state.status = format!(
-                    "{} cannot be added to a live founder cohort",
-                    display_abi.label()
-                );
+    if kb.just_pressed(KeyCode::KeyA) {
+        if let Some((digest, abi)) = state.current_row().map(|r| (r.digest, r.genome_display_abi)) {
+            state.status = if !abi.runtime_admissible() {
+                format!("{} cannot be added to a live founder cohort", abi.label())
             } else {
                 match add_founder_selection(
                     &mut state.cohort,
-                    FounderSelection {
-                        source_manifest_digest: digest,
-                        mode: FounderMode::GeneticFounder,
-                    },
+                    FounderSelection { source_manifest_digest: digest, mode: FounderMode::GeneticFounder },
                 ) {
-                    Ok(()) => {
-                        state.status = format!(
-                            "Added creature to founder cohort ({}/{MAX_COHORT_SIZE})",
-                            state.cohort.len()
-                        )
-                    }
-                    Err(CohortEditError::Duplicate) => {
-                        state.status = "Founder cohort rejected duplicate creature".to_string()
-                    }
-                    Err(CohortEditError::Full) => {
-                        state.status = "Founder cohort is already at 16 creatures".to_string()
-                    }
+                    Ok(()) => format!("Added creature to founder cohort ({}/{MAX_COHORT_SIZE})", state.cohort.len()),
+                    Err(CohortEditError::Duplicate) => "Founder cohort rejected duplicate creature".into(),
+                    Err(CohortEditError::Full) => "Founder cohort is already at 16 creatures".into(),
                 }
-            }
+            };
         }
     }
-    if keyboard.just_pressed(KeyCode::KeyX) {
+    if kb.just_pressed(KeyCode::KeyX) {
         state.cohort.pop();
     }
-    if keyboard.just_pressed(KeyCode::KeyR) {
+    if kb.just_pressed(KeyCode::KeyR) {
         match load_lineage_rows(&state.lineage_root) {
             Ok(rows) => {
                 state.lineage_rows = rows;
                 state.lineage_loaded = true;
-                state.lineage_cursor = 0;
-                state.status = "Lineage Library refreshed".to_string();
+                state.rebuild_lineage_index();
+                state.status = "Lineage Library refreshed".into();
             }
-            Err(error) => state.status = format!("Lineage refresh failed: {error}"),
+            Err(e) => state.status = format!("Lineage refresh failed: {e}"),
         }
     }
-    if keyboard.just_pressed(KeyCode::KeyT) {
-        if let Some(command) = retry_command_if_available(&reset_result.outcome) {
-            reset_commands.write(command);
-            state.status =
-                "Curated reset retry submitted; durable result remains authoritative".to_string();
+    if kb.just_pressed(KeyCode::KeyT) {
+        if let Some(cmd) = retry_command_if_available(&reset_result.outcome) {
+            reset_cmds.write(cmd);
+            state.status = "Curated reset retry submitted; durable result remains authoritative".into();
         } else {
-            state.status =
-                "Retry is unavailable until the typed result marks it retryable".to_string();
+            state.status = "Retry is unavailable until the typed result marks it retryable".into();
         }
         return;
     }
-    if keyboard.just_pressed(KeyCode::KeyV) {
-        let world = runtime.world_snapshot();
-        match runtime_save_authority(runtime, &world).and_then(|_| map_current_live_command(&world))
-        {
-            Ok(intent) => {
-                reset_commands.write(intent);
+    if kb.just_pressed(KeyCode::KeyV) {
+        match runtime_save_authority(rt).and_then(|_| map_current_live_command(rt.world())) {
+            Ok(cmd) => {
+                reset_cmds.write(cmd);
                 state.status =
-                    "Current live-Agent reset submitted; durable publication and GPU residency are pending"
-                        .to_string();
+                    "Current live-Agent reset submitted; durable publication and GPU residency are pending".into();
             }
-            Err(error) => state.status = lineage_mapping_rejection_status(&error),
+            Err(e) => state.status = lineage_mapping_rejection_status(&e),
         }
         return;
     }
-    if keyboard.just_pressed(KeyCode::Enter) {
-        if founder_cohort_ready(&state.cohort) {
-            let world = runtime.world_snapshot();
-            match runtime_save_authority(runtime, &world).and_then(|authority| {
-                map_lineage_enter_command(
-                    &state.lineage_root,
-                    &state.cohort,
-                    &world,
-                    &authority.save_id,
-                    authority.deterministic_seed,
-                    authority.sensor_profile,
-                )
-            }) {
-                Ok(command) => {
-                    reset_commands.write(command);
-                    state.status =
-                        "Lineage selection mapped to current live Agents; durable publication and GPU residency are pending"
-                            .to_string();
-                }
-                Err(error) => state.status = lineage_mapping_rejection_status(&error),
+    if kb.just_pressed(KeyCode::Enter) {
+        if !founder_cohort_ready(&state.cohort) {
+            state.status = format!("Founder cohort needs {MIN_COHORT_SIZE}-{MAX_COHORT_SIZE} distinct creatures");
+            return;
+        }
+        match runtime_save_authority(rt).and_then(|a| {
+            map_lineage_enter_command(
+                &state.lineage_root,
+                &state.cohort,
+                rt.world(),
+                &a.save_id,
+                a.deterministic_seed,
+                a.sensor_profile,
+            )
+        }) {
+            Ok(cmd) => {
+                reset_cmds.write(cmd);
+                state.status = "Lineage selection mapped to current live Agents; durable publication and GPU residency are pending".into();
             }
-        } else {
-            state.status = format!(
-                "Founder cohort needs {MIN_COHORT_SIZE}-{MAX_COHORT_SIZE} distinct creatures"
-            );
+            Err(e) => state.status = lineage_mapping_rejection_status(&e),
         }
     }
 }
 
 fn handle_habitat_lab_input(
-    keyboard: &ButtonInput<KeyCode>,
-    selection: &Fvr03ProductionVoxelSelectionResource,
+    kb: &ButtonInput<KeyCode>,
+    sel: &Fvr03ProductionVoxelSelectionResource,
     creatures: &Fvr04ProductionCreatureSceneResource,
-    runtime: &mut crate::GpuLiveBrainRuntime,
+    rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
 ) {
-    let Some(organism_id) = selected_organism(selection, creatures) else {
-        if keyboard.just_pressed(KeyCode::KeyH)
-            || keyboard.just_pressed(KeyCode::KeyP)
-            || habitat_number_pressed(keyboard)
-        {
-            state.status =
-                "Rejected: select a live world creature for habitat operations".to_string();
+    let digit = [(KeyCode::Digit1, 1u8), (KeyCode::Digit2, 2), (KeyCode::Digit3, 3), (KeyCode::Digit4, 4)]
+        .into_iter()
+        .find_map(|(k, d)| kb.just_pressed(k).then_some(d));
+    let Some(org) = selected_organism(sel, creatures) else {
+        if kb.just_pressed(KeyCode::KeyH) || kb.just_pressed(KeyCode::KeyP) || digit.is_some() {
+            state.status = "Rejected: select a live world creature for habitat operations".into();
         }
         return;
     };
-    let snapshot = runtime.world_snapshot();
-    let authority = snapshot.habitat_authority();
-    let Some(membership) = authority.membership(organism_id) else {
+    let snapshot = rt.world();
+    let auth = snapshot.habitat_authority();
+    let Some(m) = auth.membership(org) else {
         state.habitat_focus_id = None;
-        if habitat_number_pressed(keyboard) {
-            state.status = format!(
-                "Rejected: missing habitat membership for creature {}",
-                organism_id.raw()
-            );
+        if digit.is_some() {
+            state.status = format!("Rejected: missing habitat membership for creature {}", org.raw());
         }
         return;
     };
-    if state
-        .habitat_focus_id
-        .is_none_or(|focus_id| authority.habitat(focus_id).is_none())
-    {
-        state.habitat_focus_id = Some(membership.habitat_id);
+    if state.habitat_focus_id.is_none_or(|id| auth.habitat(id).is_none()) {
+        state.habitat_focus_id = Some(m.habitat_id);
         state.habitat_partner_id = None;
     }
-
-    if keyboard.just_pressed(KeyCode::KeyH) {
-        let habitats = authority.habitats();
-        let current = state.habitat_focus_id.unwrap_or(membership.habitat_id);
-        let next_index = habitats
+    if kb.just_pressed(KeyCode::KeyH) {
+        let hs = auth.habitats();
+        let next = hs
             .iter()
-            .position(|habitat| habitat.id == current)
-            .map_or(0, |index| (index + 1) % habitats.len());
-        state.habitat_focus_id = habitats.get(next_index).map(|habitat| habitat.id);
+            .position(|h| h.id == state.habitat_focus_id.unwrap_or(m.habitat_id))
+            .map_or(0, |i| (i + 1) % hs.len());
+        state.habitat_focus_id = hs.get(next).map(|h| h.id);
         state.habitat_partner_id = None;
-        if let Some(focus) = habitats.get(next_index) {
-            state.status = format!("Habitat focus: {} / {:?}", focus.label, focus.mode);
+        if let Some(f) = hs.get(next) {
+            state.status = format!("Habitat focus: {} / {:?}", f.label, f.mode);
         }
     }
-
-    let focus_id = state.habitat_focus_id.unwrap_or(membership.habitat_id);
-    if keyboard.just_pressed(KeyCode::KeyP) {
-        let candidates = authority
+    let focus_id = state.habitat_focus_id.unwrap_or(m.habitat_id);
+    if kb.just_pressed(KeyCode::KeyP) {
+        let cands: Vec<_> = auth
             .memberships()
             .iter()
-            .filter(|candidate| {
-                candidate.habitat_id == focus_id
-                    && snapshot
-                        .breeding_pair(organism_id, candidate.organism_id)
-                        .is_some()
-            })
-            .map(|candidate| candidate.organism_id)
-            .collect::<Vec<_>>();
-        state.habitat_partner_id = if candidates.is_empty() {
-            None
-        } else {
-            let next_index = state
+            .filter(|c| c.habitat_id == focus_id && snapshot.breeding_pair(org, c.organism_id).is_some())
+            .map(|c| c.organism_id)
+            .collect();
+        state.habitat_partner_id = (!cands.is_empty()).then(|| {
+            cands[state
                 .habitat_partner_id
-                .and_then(|current| {
-                    candidates
-                        .iter()
-                        .position(|candidate| *candidate == current)
-                })
-                .map_or(0, |index| (index + 1) % candidates.len());
-            candidates.get(next_index).copied()
-        };
+                .and_then(|cur| cands.iter().position(|&c| c == cur))
+                .map_or(0, |i| (i + 1) % cands.len())]
+        });
         state.status = state.habitat_partner_id.map_or_else(
-            || "No eligible breeding partner in the focused habitat".to_string(),
-            |partner| format!("Breeding partner: creature {}", partner.raw()),
+            || "No eligible breeding partner in the focused habitat".into(),
+            |p| format!("Breeding partner: creature {}", p.raw()),
         );
     }
-
-    let Some(focus) = authority.habitat(focus_id) else {
-        return;
-    };
-    let command = match habitat_command_for_input(keyboard, focus.mode) {
-        Ok(Some(command)) => command,
-        Ok(None) => return,
-        Err(error) => {
-            state.status = format!("Rejected: {error}");
+    let (Some(focus), Some(d)) = (auth.habitat(focus_id), digit) else { return };
+    let cmd = match (focus.mode, d) {
+        (HabitatMode::Wild, _) => {
+            state.status =
+                "Rejected: malformed habitat operation: player habitat operations are unavailable in Wild mode".into();
             return;
         }
+        (HabitatMode::Reserve, 1) => HabitatLabCommand::Tag,
+        (HabitatMode::Reserve, 2) => HabitatLabCommand::Capture,
+        (HabitatMode::Reserve, 3) => HabitatLabCommand::Test,
+        (HabitatMode::Reserve, 4) => HabitatLabCommand::Reintroduce,
+        (HabitatMode::Managed, 1) => HabitatLabCommand::MembershipControl,
+        (HabitatMode::Managed, 2) => HabitatLabCommand::Test,
+        (HabitatMode::Managed, 3) => HabitatLabCommand::StructuredEducation,
+        (HabitatMode::Managed, 4) => HabitatLabCommand::ExplicitBreed,
+        (HabitatMode::School, 1) => HabitatLabCommand::MembershipControl,
+        (HabitatMode::School, 2) => HabitatLabCommand::StructuredEducation,
+        _ => return,
     };
-
-    let mut working = snapshot;
-    let result = apply_habitat_lab_command(
-        &mut working,
-        organism_id,
-        focus_id,
-        state.habitat_partner_id,
-        command,
-    );
-    match result {
-        Ok(HabitatLabOutcome::Breeding(receipt)) => {
-            state.status = match runtime.begin_managed_pregnancy(receipt) {
-                Ok(mother) => format!("Creature {} is pregnant", mother.raw()),
-                Err(error) => format!("Rejected: {error}"),
-            };
+    // Browsing the lineage panel is read-only. Stage only explicit operations.
+    let mut working = snapshot.clone();
+    match apply_habitat_lab_command(&mut working, org, focus_id, state.habitat_partner_id, cmd) {
+        Ok(HabitatLabOutcome::Breeding(r)) => {
+            state.status = rt
+                .begin_managed_pregnancy(r)
+                .map_or_else(|e| format!("Rejected: {e}"), |m| format!("Creature {} is pregnant", m.raw()))
         }
-        Ok(HabitatLabOutcome::Authorized(receipt))
-            if receipt.operation == HabitatOperation::StructuredEducation =>
-        {
-            state.status = match runtime.execute_structured_education(receipt) {
-                Ok(summaries) => summaries
-                    .iter()
-                    .find(|summary| summary.organism_id == organism_id)
-                    .map_or_else(
-                        || "Structured education executed on the live GPU runtime".to_string(),
-                        |summary| {
-                            format!(
-                                "Structured education executed for learner {} on live GPU tick {} -> {}; sealed experience patch",
-                                organism_id.raw(),
-                                summary.tick_before.raw(),
-                                summary.tick_after.raw()
-                            )
-                        },
-                    ),
-                Err(error) => format!("Rejected: {error}"),
-            };
+        Ok(HabitatLabOutcome::Authorized(r)) if r.operation == HabitatOperation::StructuredEducation => {
+            state.status = rt.execute_structured_education(r).map_or_else(|e| format!("Rejected: {e}"), |sums| {
+                sums.iter().find(|s| s.organism_id == org).map_or_else(|| "Structured education executed on the live GPU runtime".into(), |s| format!("Structured education executed for learner {} on live GPU tick {} -> {}; sealed experience patch", org.raw(), s.tick_before.raw(), s.tick_after.raw()))
+            });
         }
         Ok(outcome) => {
             state.status = habitat_operation_status(&Ok(outcome));
-            if let Err(error) =
-                runtime.replace_habitat_authority(working.habitat_authority().clone())
-            {
-                state.status = format!("Rejected: {error}");
+            if let Err(e) = rt.replace_habitat_authority(working.habitat_authority().clone()) {
+                state.status = format!("Rejected: {e}");
             }
         }
-        Err(error) => state.status = format!("Rejected: {error}"),
+        Err(e) => state.status = format!("Rejected: {e}"),
     }
-}
-
-fn habitat_number_pressed(keyboard: &ButtonInput<KeyCode>) -> bool {
-    [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-    ]
-    .into_iter()
-    .any(|key| keyboard.just_pressed(key))
-}
-
-fn habitat_command_for_input(
-    keyboard: &ButtonInput<KeyCode>,
-    mode: HabitatMode,
-) -> Result<Option<HabitatLabCommand>, HabitatAuthorityError> {
-    let command = match mode {
-        HabitatMode::Wild if habitat_number_pressed(keyboard) => {
-            return Err(HabitatAuthorityError::MalformedOperation(
-                "player habitat operations are unavailable in Wild mode",
-            ));
-        }
-        HabitatMode::Wild => None,
-        HabitatMode::Reserve if keyboard.just_pressed(KeyCode::Digit1) => {
-            Some(HabitatLabCommand::Tag)
-        }
-        HabitatMode::Reserve if keyboard.just_pressed(KeyCode::Digit2) => {
-            Some(HabitatLabCommand::Capture)
-        }
-        HabitatMode::Reserve if keyboard.just_pressed(KeyCode::Digit3) => {
-            Some(HabitatLabCommand::Test)
-        }
-        HabitatMode::Reserve if keyboard.just_pressed(KeyCode::Digit4) => {
-            Some(HabitatLabCommand::Reintroduce)
-        }
-        HabitatMode::Managed if keyboard.just_pressed(KeyCode::Digit1) => {
-            Some(HabitatLabCommand::MembershipControl)
-        }
-        HabitatMode::Managed if keyboard.just_pressed(KeyCode::Digit2) => {
-            Some(HabitatLabCommand::Test)
-        }
-        HabitatMode::Managed if keyboard.just_pressed(KeyCode::Digit3) => {
-            Some(HabitatLabCommand::StructuredEducation)
-        }
-        HabitatMode::Managed if keyboard.just_pressed(KeyCode::Digit4) => {
-            Some(HabitatLabCommand::ExplicitBreed)
-        }
-        HabitatMode::School if keyboard.just_pressed(KeyCode::Digit1) => {
-            Some(HabitatLabCommand::MembershipControl)
-        }
-        HabitatMode::School if keyboard.just_pressed(KeyCode::Digit2) => {
-            Some(HabitatLabCommand::StructuredEducation)
-        }
-        _ => None,
-    };
-    Ok(command)
 }
 
 pub(crate) fn speech_entry_text(state: &ProductionConversationLineageUiState) -> String {
-    match state
-        .naming
-        .as_ref()
-        .and_then(|draft| draft.error)
-        .or(state.input_error)
-    {
-        Some(error) => format!("{}|\n{error}", state.input),
+    match state.naming.as_ref().and_then(|d| d.error).or(state.input_error) {
+        Some(err) => format!("{}|\n{err}", state.input),
         None => format!("{}|", state.input),
     }
 }
-pub(crate) fn speech_composer_height(
-    world: &bevy::prelude::World,
-    size: bevy::prelude::Vec2,
-) -> Option<f32> {
+pub(crate) fn speech_composer_height(world: &World, size: Vec2) -> Option<f32> {
     composer::composer_height(world, size)
 }
-
-pub(crate) fn speech_composer_bottom(
-    world: &bevy::prelude::World,
-    size: bevy::prelude::Vec2,
-) -> f32 {
-    let dock_top = crate::production_voxel_renderer::care_dock::dock_top_from_bottom(world, size);
-    if world
-        .get_resource::<Fvr05ProductionUxStateResource>()
-        .is_some_and(|u| u.last_error.is_some())
-    {
-        dock_top + 24.0
-    } else {
-        dock_top + 8.0
-    }
+pub(crate) fn speech_composer_bottom(world: &World, size: Vec2) -> f32 {
+    care_dock::dock_top_from_bottom(world, size)
+        + if world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.last_error.is_some()) {
+            24.0
+        } else {
+            8.0
+        }
 }
-/// Keep controls fixed while the clipped draft follows its end caret.
-pub(crate) fn adapt_speech_composer(world: &mut bevy::prelude::World) {
+pub(crate) fn adapt_speech_composer(world: &mut World) {
     composer::adapt(world);
 }
 
 #[allow(clippy::type_complexity)]
 fn sync_production_conversation_lineage_ui(
     state: Res<ProductionConversationLineageUiState>,
-    map: Option<Res<crate::BevyEntityMap>>,
-    roots: bevy::prelude::Query<
-        (
-            &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot,
-            &Transform,
-        ),
-        bevy::prelude::Without<ProductionCreatureSpeechBubble>,
-    >,
+    map: Option<Res<BevyEntityMap>>,
+    roots: Query<(&ProductionCreatureAssemblyRoot, &Transform), Without<ProductionCreatureSpeechBubble>>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     mut panels: ParamSet<(
-        bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechEntryPanel>>,
-        bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechControlsPanel>>,
-        bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechDeveloperPanel>>,
-        bevy::prelude::Query<
-            (&mut Text2d, &mut Transform, &mut Visibility),
-            With<ProductionCreatureSpeechBubble>,
-        >,
+        Query<(&mut Text, &mut Visibility), With<ProductionSpeechEntryPanel>>,
+        Query<(&mut Text, &mut Visibility), With<ProductionSpeechControlsPanel>>,
+        Query<(&mut Text, &mut Visibility), With<ProductionSpeechDeveloperPanel>>,
+        Query<(&mut Text2d, &mut Transform, &mut Visibility), With<ProductionCreatureSpeechBubble>>,
     )>,
 ) {
-    if !state.is_changed() && !state.creature_utterance_active {
+    let changed = state.is_changed();
+    if !changed && !state.creature_utterance_active {
         return;
     }
-    for (mut text, mut visibility) in &mut panels.p0() {
-        let next_visibility = if state.input_open {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
-        }
-        if !state.input_open {
-            continue;
-        }
-        let next_text = speech_entry_text(&state);
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-    }
-    for (mut text, mut visibility) in &mut panels.p1() {
-        if !state.developer_overlay {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
+    if changed {
+        for (mut text, mut vis) in &mut panels.p0() {
+            vis.set_if_neq(if state.input_open { Visibility::Visible } else { Visibility::Hidden });
+            if state.input_open {
+                set_text_if_changed(&mut text, &speech_entry_text(&state));
             }
-            continue;
         }
-        *visibility = Visibility::Visible;
-        let next_text = format!(
-            "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
-            if state.muted { "off" } else { "on" },
-            state.narration.label(),
-            on_off(state.rendered_translation_visible),
-            on_off(state.raw_tokens_visible),
-            if state.slm_off { "off" } else { "assisted" },
-            state.status
-        );
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-    }
-    for (mut text, mut visibility) in &mut panels.p2() {
-        if !state.developer_overlay {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
+        for (mut text, mut vis) in &mut panels.p1() {
+            if !state.developer_overlay {
+                vis.set_if_neq(Visibility::Hidden);
+                continue;
             }
-            continue;
+            vis.set_if_neq(Visibility::Visible);
+            let next = format!(
+                "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
+                on_off(!state.muted), state.narration.label(), on_off(state.rendered_translation_visible),
+                on_off(state.raw_tokens_visible), if state.slm_off { "off" } else { "assisted" }, state.status,
+            );
+            set_text_if_changed(&mut text, &next);
         }
-        let receipt = state
-            .last_creature_receipt
-            .as_ref()
-            .or(state.last_player_receipt.as_ref());
-        let next_text = receipt.map_or_else(
-            || "Speech Inspector [DEV ONLY]\nNo utterance receipt".to_string(),
-            |receipt| {
-                let raw_tokens = if state.raw_tokens_visible {
-                    receipt
-                        .literal_tokens
-                        .iter()
-                        .map(|token| token.raw().to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    "hidden".to_string()
-                };
+        for (mut text, mut vis) in &mut panels.p2() {
+            if !state.developer_overlay {
+                vis.set_if_neq(Visibility::Hidden);
+                continue;
+            }
+            let receipt = state.last_creature_receipt.as_ref().or(state.last_player_receipt.as_ref());
+            let next = receipt.map_or_else(|| "Speech Inspector [DEV ONLY]\nNo utterance receipt".into(), |r| {
+                let raw = if state.raw_tokens_visible { r.literal_tokens.iter().map(|t| t.raw().to_string()).collect::<Vec<_>>().join(" ") } else { "hidden".into() };
                 format!(
                     "Speech Inspector [DEV ONLY]\nutterance {} | addressee {}\nraw tokens: {}\nliteral: {}\nrendered: {}\nconfidence {:.2} | SLM-assisted {} | uncertain {}",
-                    receipt.utterance_id.raw(),
-                    receipt
-                        .addressee
-                        .map(|id| id.raw().to_string())
-                        .unwrap_or_else(|| "broadcast".to_string()),
-                    raw_tokens,
-                    receipt.literal_text,
-                    receipt.rendered_text,
-                    receipt.confidence.raw(),
-                    receipt.assisted,
-                    receipt.uncertain,
+                    r.utterance_id.raw(), r.addressee.map_or_else(|| "broadcast".into(), |id| id.raw().to_string()),
+                    raw, r.literal_text, r.rendered_text, r.confidence.raw(), r.assisted, r.uncertain,
                 )
-            },
-        );
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-        let next_visibility = if receipt.is_some() {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
+            });
+            set_text_if_changed(&mut text, &next);
+            vis.set_if_neq(if receipt.is_some() { Visibility::Visible } else { Visibility::Hidden });
         }
     }
-    for (mut text, mut transform, mut visibility) in &mut panels.p3() {
+    for (mut text, mut xf, mut vis) in &mut panels.p3() {
         let receipt = state.last_creature_receipt.as_ref();
-        let stable_id = state.last_creature_speaker.and_then(|speaker| {
-            creatures
-                .expression_buffer
-                .iter()
-                .find(|sample| sample.organism_id == speaker)
-                .map(|sample| sample.stable_id)
-        });
-        let position = stable_id.and_then(|id| {
-            let (root, pose) = roots.get(map.as_ref()?.bevy_entity(id)?).ok()?;
-            (root.stable_id == id).then_some(pose.translation)
-        });
-        let show_for_frequency =
-            state
-                .last_creature_utterance_id
-                .is_some_and(|id| match state.narration {
-                    NarrationDisplayFrequency::Off => false,
-                    NarrationDisplayFrequency::Sparse => id.raw() % 4 == 0,
-                    NarrationDisplayFrequency::Normal => id.raw() % 2 == 0,
-                    NarrationDisplayFrequency::Frequent => true,
-                });
-        if !creature_speech_visible(
-            state.muted,
-            state.creature_utterance_active,
-            show_for_frequency,
-            receipt.is_some(),
-            position.is_some(),
-        ) {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
+        let pos = state
+            .last_creature_speaker
+            .and_then(|sp| creatures.expression_buffer.iter().find(|s| s.organism_id == sp).map(|s| s.stable_id))
+            .and_then(|id| {
+                let (r, p) = roots.get(map.as_ref()?.bevy_entity(id)?).ok()?;
+                (r.stable_id == id).then_some(p.translation)
+            });
+        let allowed = state.last_creature_utterance_id.is_some_and(|id| state.narration.allows(id));
+        if state.muted || !state.creature_utterance_active || !allowed || receipt.is_none() || pos.is_none() {
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
-        let receipt = receipt.expect("checked above");
-        let mut next_text = if state.rendered_translation_visible {
-            format!("{}\n{}", receipt.literal_text, receipt.rendered_text)
-        } else {
-            receipt.literal_text.clone()
-        };
-        if state.developer_overlay && state.raw_tokens_visible {
-            let codebook = LanguageCodebookV1::canonical();
-            next_text.push_str(&format!(
-                "\n[{}]",
-                receipt
-                    .literal_tokens
-                    .iter()
-                    .map(|token| codebook.pronounceable_symbol(*token))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
-        }
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-        if let Some(position) = position {
-            let next_translation = position + bevy::prelude::Vec3::Y * 1.95;
-            if transform.translation != next_translation {
-                transform.translation = next_translation;
+        if changed || text.0.is_empty() || *vis == Visibility::Hidden {
+            let r = receipt.unwrap();
+            let mut next = if state.rendered_translation_visible {
+                format!("{}\n{}", r.literal_text, r.rendered_text)
+            } else {
+                r.literal_text.clone()
+            };
+            if state.developer_overlay && state.raw_tokens_visible {
+                let cb = LanguageCodebookV1::canonical();
+                next.push_str(&format!(
+                    "\n[{}]",
+                    r.literal_tokens.iter().map(|t| cb.pronounceable_symbol(*t)).collect::<Vec<_>>().join(" ")
+                ));
+            }
+            if text.0 != next {
+                text.0 = next;
             }
         }
-        if *visibility != Visibility::Visible {
-            *visibility = Visibility::Visible;
+        let next_pos = pos.unwrap() + Vec3::Y * 1.95;
+        if xf.translation != next_pos {
+            xf.translation = next_pos;
         }
+        vis.set_if_neq(Visibility::Visible);
     }
 }
 
-const fn creature_speech_visible(
-    muted: bool,
-    utterance_active: bool,
-    frequency_allows: bool,
-    receipt_available: bool,
-    speaker_visible: bool,
-) -> bool {
-    !muted && utterance_active && frequency_allows && receipt_available && speaker_visible
-}
-
-const fn on_off(enabled: bool) -> &'static str {
-    if enabled {
+const fn on_off(b: bool) -> &'static str {
+    if b {
         "on"
     } else {
         "off"
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Bevy injects independent ECS system parameters."
-)]
+#[allow(clippy::too_many_arguments, reason = "Bevy injects independent ECS system parameters.")]
 fn sync_production_lineage_laboratory_ui(
     state: Res<ProductionConversationLineageUiState>,
     layout: Res<LineageLabLayout>,
@@ -3263,495 +2228,300 @@ fn sync_production_lineage_laboratory_ui(
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     reset_result: Res<ProductionCuratedFounderResetResultResource>,
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
-    mut roots: bevy::prelude::Query<
-        &mut Visibility,
-        (
-            With<ProductionLineageLibraryPanel>,
-            bevy::prelude::Without<LineageLabTextRole>,
-        ),
-    >,
-    mut texts: bevy::prelude::Query<
-        (&LineageLabTextRole, &mut Text, &mut Visibility),
-        With<LineageLabTextRole>,
-    >,
+    mut roots: Query<&mut Visibility, (With<ProductionLineageLibraryPanel>, Without<LineageLabTextRole>)>,
+    mut texts: Query<(&LineageLabTextRole, &mut Text, &mut Visibility), With<LineageLabTextRole>>,
 ) {
     if !state.lineage_open {
         if state.is_changed() {
-            for mut visibility in &mut roots {
-                *visibility = Visibility::Hidden;
+            for mut vis in &mut roots {
+                vis.set_if_neq(Visibility::Hidden);
             }
         }
         return;
     }
-    if !state.is_changed()
-        && !selection.is_changed()
-        && !creatures.is_changed()
-        && !reset_result.is_changed()
-    {
+    if !state.is_changed() && !selection.is_changed() && !creatures.is_changed() && !reset_result.is_changed() {
         return;
     }
-    for mut visibility in &mut roots {
-        *visibility = Visibility::Visible;
+    for mut vis in &mut roots {
+        vis.set_if_neq(Visibility::Visible);
     }
 
-    let filtered = state.filtered_indices();
-    let cursor = state.lineage_cursor.min(filtered.len().saturating_sub(1));
-    let visible_count = layout.visible_rows.min(MAX_LIST_ROW_NODES);
-    let window_start = if cursor >= visible_count {
-        cursor + 1 - visible_count
-    } else {
-        0
-    };
+    let filtered = &state.lineage_indices;
+    let cursor = state.lineage_cursor;
+    let vis_count = layout.visible_rows.min(MAX_LIST_ROW_NODES);
+    let win_start = cursor.saturating_add(1).saturating_sub(vis_count);
     let selected = state.current_row();
     let world = runtime.runtime.world();
     let reset_status = curated_founder_reset_status(&reset_result.outcome);
-    let live_selected = selected_organism(&selection, &creatures);
-    let habitat_view = live_selected
-        .map(|organism_id| habitat_lab_view(world, organism_id, state.habitat_focus_id));
+    let hab_res =
+        selected_organism(&selection, &creatures).map(|id| habitat_lab_view(world, id, state.habitat_focus_id));
+    let hv = hab_res.as_ref().and_then(|r| r.as_ref().ok());
 
-    for (role, mut text, mut visibility) in &mut texts {
-        *visibility = Visibility::Inherited;
-        text.0 = match *role {
-            LineageLabTextRole::Header => {
-                "LINEAGE LIBRARY".to_string()
+    for (role, mut text, mut vis) in &mut texts {
+        if let LineageLabTextRole::ListRow(slot) = *role {
+            if let Some(&idx) = (slot < vis_count).then(|| filtered.get(win_start + slot)).flatten() {
+                let r = &state.lineage_rows[idx];
+                let run: String = r.source_run_id.chars().take(12).collect();
+                let line = format!(
+                    "{} Creature {:<5} {:<12} {:>8} {:>9} {:>10}   {}",
+                    if win_start + slot == cursor { ">" } else { " " },
+                    r.organism_id.raw(),
+                    run,
+                    opt_u64(r.survival_ticks),
+                    opt_q16(r.problem_q16),
+                    opt_q16(r.language_unaided_q16),
+                    checkpoint_label(r.checkpoint),
+                );
+                vis.set_if_neq(Visibility::Inherited);
+                set_text_if_changed(&mut text, &line);
+            } else {
+                vis.set_if_neq(Visibility::Hidden);
+                set_text_if_changed(&mut text, "");
             }
-            LineageLabTextRole::FilterTitle => "FIND CREATURES".to_string(),
-            LineageLabTextRole::FilterSource => format!(
-                "Source run [S]\n{}",
-                state.lineage_source_filter.label()
-            ),
+            continue;
+        }
+        vis.set_if_neq(Visibility::Inherited);
+        let next: Cow<'_, str> = match *role {
+            LineageLabTextRole::Header => "LINEAGE LIBRARY".into(),
+            LineageLabTextRole::FilterTitle => "FIND CREATURES".into(),
+            LineageLabTextRole::FilterSource => {
+                format!("Source run [S]\n{}", state.lineage_source_filter.label()).into()
+            }
             LineageLabTextRole::FilterData => {
-                format!("Data type [D/Tab]\n{}", state.lineage_data_filter.label())
+                format!("Data type [D/Tab]\n{}", state.lineage_data_filter.label()).into()
             }
-            LineageLabTextRole::FilterSort => {
-                format!("Sort by [O]\n{}", state.lineage_sort.label())
-            }
-            LineageLabTextRole::ListTitle => {
-                format!("CREATURE ARCHIVES  /  {} shown", filtered.len())
-            }
+            LineageLabTextRole::FilterSort => format!("Sort by [O]\n{}", state.lineage_sort.label()).into(),
+            LineageLabTextRole::ListTitle => format!("CREATURE ARCHIVES  /  {} shown", filtered.len()).into(),
             LineageLabTextRole::ListHeader => {
-                "CREATURE      RUN          SURVIVAL   PROBLEM   LANGUAGE   CHECKPOINT".to_string()
+                "CREATURE      RUN          SURVIVAL   PROBLEM   LANGUAGE   CHECKPOINT".into()
             }
-            LineageLabTextRole::ListRow(slot) => {
-                if slot >= visible_count {
-                    *visibility = Visibility::Hidden;
-                    text.0.clear();
-                    continue;
-                }
-                let visible_index = window_start + slot;
-                let Some(row_index) = filtered.get(visible_index) else {
-                    *visibility = Visibility::Hidden;
-                    text.0.clear();
-                    continue;
-                };
-                let row = &state.lineage_rows[*row_index];
-                format_lineage_row(row, visible_index == cursor)
-            }
-            LineageLabTextRole::DetailTitle => "SELECTED CREATURE".to_string(),
-            LineageLabTextRole::DetailIdentity => selected.map_or_else(
-                || "No archive selected".to_string(),
-                |row| {
+            LineageLabTextRole::DetailTitle => "SELECTED CREATURE".into(),
+            LineageLabTextRole::DetailIdentity => selected.map_or("No archive selected".into(), |r| {
+                format!(
+                    "Creature {}  /  {}\nRun {}  /  {}",
+                    r.organism_id.raw(),
+                    if r.deceased { "Deceased" } else { "Archived" },
+                    r.source_run_id,
+                    checkpoint_label(r.checkpoint)
+                )
+                .into()
+            }),
+            LineageLabTextRole::DetailProvenance => selected.map_or(
+                "Genome ABI: Unknown\nManifest: Unknown\nGenome: Unknown\nLineage: Unknown".into(),
+                |r| {
                     format!(
-                        "Creature {}  /  {}\nRun {}  /  {}",
-                        row.organism_id.raw(),
-                        if row.deceased { "Deceased" } else { "Archived" },
-                        row.source_run_id,
-                        checkpoint_label(row.checkpoint),
+                        "Genome ABI: {}\nManifest {}\nGenome {:?}  /  Lineage {}\nBrain {:?}  /  Born {}  /  Died {}",
+                        r.genome_display_abi.label(),
+                        short_digest(r.digest),
+                        r.genome_id,
+                        dbg_opt(r.lineage_id),
+                        r.brain_class_id,
+                        r.birth_tick.raw(),
+                        opt_u64(r.death_tick.map(Tick::raw))
                     )
+                    .into()
                 },
             ),
-            LineageLabTextRole::DetailProvenance => selected.map_or_else(
-                || "Genome ABI: Unknown\nManifest: Unknown\nGenome: Unknown\nLineage: Unknown".to_string(),
-                |row| {
-                    format!(
-                        "Genome ABI: {}\nManifest {}\nGenome {}  /  Lineage {}\nBrain {}  /  Born {}  /  Died {}",
-                        row.genome_display_abi.label(),
-                        short_digest(row.digest),
-                        debug_option(row.genome_id),
-                        debug_option(row.lineage_id),
-                        debug_option(row.brain_class_id),
-                        tick_option(row.birth_tick),
-                        tick_option(row.death_tick),
-                    )
-                },
-            ),
-            LineageLabTextRole::DetailMetrics => selected.map_or_else(
-                || "Overall Unknown\nSurvival Unknown\nProblem Unknown\nLanguage Unknown / Unknown".to_string(),
-                |row| {
+            LineageLabTextRole::DetailMetrics => selected.map_or(
+                "Overall Unknown\nSurvival Unknown\nProblem Unknown\nLanguage Unknown / Unknown".into(),
+                |r| {
                     format!(
                         "Overall {}\nSurvival {}\nProblem {}\nLanguage unaided {} / SLM {}",
-                        option_q16(row.overall_q16),
-                        row.survival,
-                        row.problem_solving,
-                        row.language_unaided,
-                        row.language_assisted,
+                        opt_q16(r.overall_q16),
+                        opt_u64(r.survival_ticks),
+                        opt_q16(r.problem_q16),
+                        opt_q16(r.language_unaided_q16),
+                        opt_q16(r.language_assisted_q16)
                     )
+                    .into()
                 },
             ),
-            LineageLabTextRole::HabitatTitle => habitat_view.as_ref().map_or_else(
-                || "HABITAT  /  SELECT A CREATURE".to_string(),
-                |result| match result {
-                    Ok(view) => format!(
-                        "HABITAT  /  {}  /  {:?}",
-                        view.focus.label, view.focus.mode
-                    ),
-                    Err(_) => "HABITAT  /  UNAVAILABLE".to_string(),
-                },
-            ),
-            LineageLabTextRole::HabitatMembership => habitat_view.as_ref().map_or_else(
-                || "Selected world creature: None".to_string(),
-                |result| match result {
-                    Ok(view) => habitat_membership_text(view, world),
-                    Err(error) => format!("Selected world creature: {error}"),
-                },
-            ),
-            LineageLabTextRole::HabitatProvenance => habitat_view.as_ref().map_or_else(
-                || "Transfer provenance: Unknown".to_string(),
-                |result| match result {
-                    Ok(view) => habitat_provenance_text(view),
-                    Err(_) => "Transfer provenance: Unknown".to_string(),
-                },
-            ),
-            LineageLabTextRole::HabitatRelationships => habitat_view.as_ref().map_or_else(
-                || "Relationships: Unknown".to_string(),
-                |result| match result {
-                    Ok(view) => habitat_relationships_text(view),
-                    Err(_) => "Relationships: Unknown".to_string(),
-                },
-            ),
-            LineageLabTextRole::HabitatSpeech => habitat_view.as_ref().map_or_else(
-                || "Grounded utterance: Unknown".to_string(),
-                |result| match result {
-                    Ok(view) => habitat_speech_text(view),
-                    Err(_) => "Grounded utterance: Unknown".to_string(),
-                },
-            ),
-            LineageLabTextRole::HabitatControls => habitat_view.as_ref().map_or_else(
-                || "No habitat operations available".to_string(),
-                |result| match result {
-                    Ok(view) => habitat_controls_text(view.focus.mode, state.habitat_partner_id),
-                    Err(_) => "No habitat operations available".to_string(),
-                },
-            ),
-            LineageLabTextRole::FounderTitle => "GENETIC FOUNDERS".to_string(),
-            LineageLabTextRole::FounderGenetic => "Genetic Founder\nGenome + foundation only".to_string(),
+            LineageLabTextRole::HabitatTitle => match &hab_res {
+                None => "HABITAT  /  SELECT A CREATURE".into(),
+                Some(Ok(v)) => format!("HABITAT  /  {}  /  {:?}", v.focus.label, v.focus.mode).into(),
+                Some(Err(_)) => "HABITAT  /  UNAVAILABLE".into(),
+            },
+            LineageLabTextRole::HabitatMembership => match &hab_res {
+                None => "Selected world creature: None".into(),
+                Some(Err(e)) => format!("Selected world creature: {e}").into(),
+                Some(Ok(v)) => {
+                    let cur = world
+                        .habitat_authority()
+                        .habitat(v.membership.habitat_id)
+                        .map_or_else(|| "Unknown".into(), |h| format!("{} / {:?}", h.label, h.mode));
+                    let quar =
+                        v.membership.quarantine_until.map_or_else(|| "None".into(), |t| format!("until {}", t.raw()));
+                    format!(
+                        "Creature {} / world {} / member {}\nQuarantine {} / tagged here {} / policy {:?}",
+                        v.membership.organism_id.raw(),
+                        opt_u64(v.presentation.stable_world_entity_id.map(WorldEntityId::raw)),
+                        cur,
+                        quar,
+                        v.tagged_for_focus,
+                        v.policy
+                    )
+                    .into()
+                }
+            },
+            LineageLabTextRole::HabitatProvenance => {
+                hv.map_or("Transfer provenance: Unknown".into(), |v| match &v.last_transfer {
+                    None => format!(
+                        "Transfer provenance: Unknown / origin habitat {} at tick {}",
+                        v.membership.origin_habitat_id.raw(),
+                        v.membership.origin_tick.raw()
+                    )
+                    .into(),
+                    Some(t) => format!(
+                        "Transfer {}: {} -> {} / actor {} / authority {} / quarantine {} / assistance {}",
+                        t.sequence,
+                        t.prior_habitat_id.raw(),
+                        t.new_habitat_id.raw(),
+                        dbg_opt(t.provenance.actor.as_ref()),
+                        dbg_opt(t.provenance.authority.as_ref()),
+                        dbg_opt(t.provenance.quarantine.as_ref()),
+                        dbg_opt(t.provenance.assistance.as_ref())
+                    )
+                    .into(),
+                })
+            }
+            LineageLabTextRole::HabitatRelationships => hv.map_or("Relationships: Unknown".into(), |v| {
+                if v.presentation.relationships.is_empty() {
+                    return "Relationships: Unknown".into();
+                }
+                v.presentation
+                    .relationships
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "Creature {} / world {}: affinity {} / trust {} / fear {}",
+                            e.target_organism_id.raw(),
+                            opt_u64(e.target_stable_world_entity_id.map(WorldEntityId::raw)),
+                            ev_f32(&e.affinity, |x| x.raw()),
+                            ev_f32(&e.trust, |x| x.raw()),
+                            ev_f32(&e.fear, |x| x.raw())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .into()
+            }),
+            LineageLabTextRole::HabitatSpeech => {
+                hv.map_or("Grounded utterance: Unknown".into(), |v| match &v.presentation.latest_grounded_utterance {
+                    PresentationEvidence::Observed { value, tick } => format!(
+                        "Grounded utterance @{}: [{}]",
+                        tick.raw(),
+                        value.iter().map(|t| t.raw().to_string()).collect::<Vec<_>>().join(" ")
+                    )
+                    .into(),
+                    PresentationEvidence::Unknown => "Grounded utterance: Unknown".into(),
+                })
+            }
+            LineageLabTextRole::HabitatControls => {
+                hv.map_or("No habitat operations available".into(), |v| match v.focus.mode {
+                    HabitatMode::Wild => "Wild: creature-chosen breeding only / player operations unavailable".into(),
+                    HabitatMode::Reserve => "Reserve: [1] tag [2] capture [3] test [4] reintroduce".into(),
+                    HabitatMode::Managed => format!(
+                        "Managed: [1] membership [2] test [3] education [4] breed / partner {}",
+                        state.habitat_partner_id.map_or_else(|| "None".into(), |id| format!("Creature {}", id.raw()))
+                    )
+                    .into(),
+                    HabitatMode::School => {
+                        "School: [1] membership [2] structured education / breeding unavailable".into()
+                    }
+                })
+            }
+            LineageLabTextRole::FounderTitle => "GENETIC FOUNDERS".into(),
+            LineageLabTextRole::FounderGenetic => "Genetic Founder\nGenome + foundation only".into(),
             LineageLabTextRole::CohortHeader => format!(
                 "FOUNDER COHORT {}/{}  /  {}  [A add] [X remove] [Enter reset] [V live] [T retry]",
                 state.cohort.len(),
                 MAX_COHORT_SIZE,
-                if founder_cohort_ready(&state.cohort) {
-                    "Ready"
-                } else {
-                    "4 required"
-                }
-            ),
+                if founder_cohort_ready(&state.cohort) { "Ready" } else { "4 required" }
+            )
+            .into(),
             LineageLabTextRole::CohortSlot(slot) => state.cohort.get(slot).map_or_else(
-                || format!("{}  Empty", slot + 1),
-                |selection| {
-                    let row = state
-                        .lineage_rows
-                        .iter()
-                        .find(|row| row.digest == selection.source_manifest_digest);
-                    format!(
-                        "{}  {}\nGenetic Founder",
-                        slot + 1,
-                        row.map(|row| format!("Creature {}", row.organism_id.raw()))
-                            .unwrap_or_else(|| short_digest(selection.source_manifest_digest)),
-                    )
+                || format!("{}  Empty", slot + 1).into(),
+                |sel| {
+                    let who = state.lineage_rows.iter().find(|r| r.digest == sel.source_manifest_digest).map_or_else(
+                        || short_digest(sel.source_manifest_digest),
+                        |r| format!("Creature {}", r.organism_id.raw()),
+                    );
+                    format!("{}  {who}\nGenetic Founder", slot + 1).into()
                 },
             ),
-            LineageLabTextRole::Footer => format!(
-                "S source  D/Tab data  O sort  Up/Down archive  A add  X remove  H habitat  P partner  1-4 operate  Enter archive reset  V current live Agents  T retry  Y/Esc close\n{}\n{}",
-                state.status, reset_status
-            ),
+            LineageLabTextRole::Footer => format!("{LINEAGE_FOOTER_KEYS}\n{}\n{reset_status}", state.status).into(),
+            LineageLabTextRole::ListRow(_) => unreachable!(),
         };
+        set_text_if_changed(&mut text, &next);
     }
 }
 
-fn habitat_membership_text(view: &HabitatLabView, world: &HeadlessWorld) -> String {
-    let current = world
-        .habitat_authority()
-        .habitat(view.membership.habitat_id)
-        .map(|habitat| format!("{} / {:?}", habitat.label, habitat.mode))
-        .unwrap_or_else(|| "Unknown".to_string());
-    let stable = view
-        .presentation
-        .stable_world_entity_id
-        .map(|id| id.raw().to_string())
-        .unwrap_or_else(|| "Unknown".to_string());
-    let quarantine = view
-        .membership
-        .quarantine_until
-        .map(|tick| format!("until {}", tick.raw()))
-        .unwrap_or_else(|| "None".to_string());
-    format!(
-        "Creature {} / world {} / member {}\nQuarantine {} / tagged here {} / policy {:?}",
-        view.membership.organism_id.raw(),
-        stable,
-        current,
-        quarantine,
-        view.tagged_for_focus,
-        view.policy
-    )
-}
-
-fn habitat_provenance_text(view: &HabitatLabView) -> String {
-    let Some(transfer) = &view.last_transfer else {
-        return format!(
-            "Transfer provenance: Unknown / origin habitat {} at tick {}",
-            view.membership.origin_habitat_id.raw(),
-            view.membership.origin_tick.raw()
-        );
-    };
-    format!(
-        "Transfer {}: {} -> {} / actor {} / authority {} / quarantine {} / assistance {}",
-        transfer.sequence,
-        transfer.prior_habitat_id.raw(),
-        transfer.new_habitat_id.raw(),
-        provenance_value(transfer.provenance.actor.as_ref()),
-        provenance_value(transfer.provenance.authority.as_ref()),
-        provenance_value(transfer.provenance.quarantine.as_ref()),
-        provenance_value(transfer.provenance.assistance.as_ref()),
-    )
-}
-
-fn provenance_value<T: std::fmt::Debug>(value: Option<&T>) -> String {
-    value
-        .map(|value| format!("{value:?}"))
-        .unwrap_or_else(|| "Unknown".to_string())
-}
-
-fn habitat_relationships_text(view: &HabitatLabView) -> String {
-    if view.presentation.relationships.is_empty() {
-        return "Relationships: Unknown".to_string();
-    }
-    view.presentation
-        .relationships
-        .iter()
-        .map(|edge| {
-            let stable = edge
-                .target_stable_world_entity_id
-                .map(|id| id.raw().to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
-            format!(
-                "Creature {} / world {}: affinity {} / trust {} / fear {}",
-                edge.target_organism_id.raw(),
-                stable,
-                signed_evidence(&edge.affinity),
-                signed_evidence(&edge.trust),
-                normalized_evidence(&edge.fear),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-fn signed_evidence(evidence: &PresentationEvidence<alife_core::SignedValence>) -> String {
-    match evidence {
-        PresentationEvidence::Observed { value, tick } => {
-            format!("{:.2} @{}", value.raw(), tick.raw())
-        }
-        PresentationEvidence::Unknown => "Unknown".to_string(),
+fn ev_f32<T>(ev: &PresentationEvidence<T>, raw: impl FnOnce(&T) -> f32) -> String {
+    match ev {
+        PresentationEvidence::Observed { value, tick } => format!("{:.2} @{}", raw(value), tick.raw()),
+        PresentationEvidence::Unknown => "Unknown".into(),
     }
 }
-
-fn normalized_evidence(evidence: &PresentationEvidence<alife_core::NormalizedScalar>) -> String {
-    match evidence {
-        PresentationEvidence::Observed { value, tick } => {
-            format!("{:.2} @{}", value.raw(), tick.raw())
-        }
-        PresentationEvidence::Unknown => "Unknown".to_string(),
-    }
-}
-
-fn habitat_speech_text(view: &HabitatLabView) -> String {
-    match &view.presentation.latest_grounded_utterance {
-        PresentationEvidence::Observed { value, tick } => format!(
-            "Grounded utterance @{}: [{}]",
-            tick.raw(),
-            value
-                .iter()
-                .map(|token| token.raw().to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-        PresentationEvidence::Unknown => "Grounded utterance: Unknown".to_string(),
-    }
-}
-
-fn habitat_controls_text(mode: HabitatMode, partner: Option<OrganismId>) -> String {
-    let partner = partner
-        .map(|id| format!("Creature {}", id.raw()))
-        .unwrap_or_else(|| "None".to_string());
-    match mode {
-        HabitatMode::Wild => {
-            "Wild: creature-chosen breeding only / player operations unavailable".to_string()
-        }
-        HabitatMode::Reserve => "Reserve: [1] tag [2] capture [3] test [4] reintroduce".to_string(),
-        HabitatMode::Managed => {
-            format!("Managed: [1] membership [2] test [3] education [4] breed / partner {partner}")
-        }
-        HabitatMode::School => {
-            "School: [1] membership [2] structured education / breeding unavailable".to_string()
-        }
-    }
-}
-
-fn format_lineage_row(row: &LineageUiRow, selected: bool) -> String {
-    format!(
-        "{} Creature {:<5} {:<12} {:>8} {:>9} {:>10}   {}",
-        if selected { ">" } else { " " },
-        row.organism_id.raw(),
-        bounded_text(&row.source_run_id, 12),
-        row.survival,
-        row.problem_solving,
-        row.language_unaided,
-        checkpoint_label(row.checkpoint),
-    )
-}
-
-fn bounded_text(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
-}
-
-fn checkpoint_label(
-    checkpoint: Option<(Blake3Digest, ArchiveCheckpointRetention)>,
-) -> &'static str {
-    checkpoint.map_or("Genetic", |(_, retention)| match retention {
+fn checkpoint_label(cp: Option<(Blake3Digest, ArchiveCheckpointRetention)>) -> &'static str {
+    cp.map_or("Genetic", |(_, r)| match r {
         ArchiveCheckpointRetention::Pinned => "Pinned",
         ArchiveCheckpointRetention::AutomaticPermanent => "Learned",
         ArchiveCheckpointRetention::TemporaryPeak => "Temporary",
     })
 }
-
-fn option_q16(value: Option<u32>) -> String {
-    value.map(q16_text).unwrap_or_else(|| "Unknown".to_string())
+fn opt_q16(v: Option<u32>) -> String {
+    v.map_or_else(|| "Unknown".into(), |q| format!("{:.2}", q as f32 / 65_535.0))
 }
-
-fn debug_option<T: std::fmt::Debug>(value: Option<T>) -> String {
-    value
-        .map(|value| format!("{value:?}"))
-        .unwrap_or_else(|| "Unknown".to_string())
+fn opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "Unknown".into(), |n| n.to_string())
 }
-
-fn tick_option(value: Option<Tick>) -> String {
-    value
-        .map(|tick| tick.raw().to_string())
-        .unwrap_or_else(|| "Unknown".to_string())
+fn dbg_opt<T: std::fmt::Debug>(v: Option<T>) -> String {
+    v.map_or_else(|| "Unknown".into(), |x| format!("{x:?}"))
+}
+fn short_digest(d: Blake3Digest) -> String {
+    d.bytes()[..5].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn load_lineage_rows(root: &Path) -> Result<Vec<LineageUiRow>, alife_archive::ArchiveError> {
-    let library = LineageLibrary::open(LineageLibraryConfig::profile_default(root))?;
+    let lib = LineageLibrary::open(LineageLibraryConfig::profile_default(root))?;
     let mut rows = Vec::new();
-    for digest in library.latest_manifest_digests()? {
-        let manifest = library.load_manifest(digest)?;
-        let genome_display_abi = library.lineage_genome_display_abi(&manifest)?;
-        let statistics = manifest
-            .life
-            .as_ref()
-            .map(|_| library.load_life_statistics(&manifest))
-            .transpose()?;
-        let checkpoint = manifest
-            .life
-            .as_ref()
-            .and_then(|life| match &life.checkpoint {
-                ArchiveCheckpointDisposition::Stored(reference) => {
-                    Some((reference.digest, reference.retention))
-                }
-                _ => None,
-            });
-        let survival_ticks = statistics.as_ref().map(|stats| stats.survival_ticks());
-        let problem_q16 = combined_metric_value(
-            statistics.as_ref(),
-            &[
-                PassiveMetricKind::LearningSlope,
-                PassiveMetricKind::ReversalRecovery,
-            ],
-        );
-        let language_unaided_q16 =
-            metric_value(statistics.as_ref(), PassiveMetricKind::UnaidedComprehension);
-        let language_assisted_q16 = metric_value(
-            statistics.as_ref(),
-            PassiveMetricKind::SlmAssistedComprehension,
-        );
+    for digest in lib.latest_manifest_digests()? {
+        let m = lib.load_manifest(digest)?;
+        let abi = lib.lineage_genome_display_abi(&m)?;
+        let stats = m.life.as_ref().map(|_| lib.load_life_statistics(&m)).transpose()?;
+        let checkpoint = m.life.as_ref().and_then(|l| match &l.checkpoint {
+            ArchiveCheckpointDisposition::Stored(r) => Some((r.digest, r.retention)),
+            _ => None,
+        });
+        let avg = |kinds: &[PassiveMetricKind]| -> Option<u32> {
+            let stats = stats.as_ref()?;
+            let (sum, count) = kinds
+                .iter()
+                .map(|&kind| stats.metric(kind))
+                .filter_map(MetricReading::value_q16)
+                .fold((0u64, 0u64), |(sum, n), value| (sum + u64::from(value), n + 1));
+            sum.checked_div(count).map(|mean| mean as u32)
+        };
         rows.push(LineageUiRow {
             digest,
-            genome_display_abi,
-            source_run_id: manifest.genetic.source_run_id.clone(),
-            organism_id: manifest.genetic.organism_id,
-            deceased: manifest.life.is_some(),
+            genome_display_abi: abi,
+            source_run_id: m.genetic.source_run_id.clone(),
+            organism_id: m.genetic.organism_id,
+            deceased: m.life.is_some(),
             checkpoint,
-            survival_ticks,
-            survival: survival_ticks
-                .map(|ticks| ticks.to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
-            problem_q16,
-            problem_solving: option_q16(problem_q16),
-            language_unaided_q16,
-            language_unaided: option_q16(language_unaided_q16),
-            language_assisted: option_q16(language_assisted_q16),
-            overall_q16: overall_score(statistics.as_ref()),
-            genome_id: Some(manifest.genetic.genome_id),
-            lineage_id: manifest.genetic.lineage_id,
-            brain_class_id: Some(manifest.genetic.brain_class_id),
-            birth_tick: Some(manifest.genetic.birth_tick),
-            death_tick: manifest.life.as_ref().map(|life| life.death_tick),
+            survival_ticks: stats.as_ref().map(PassiveLifeStatistics::survival_ticks),
+            problem_q16: avg(&[PassiveMetricKind::LearningSlope, PassiveMetricKind::ReversalRecovery]),
+            language_unaided_q16: avg(&[PassiveMetricKind::UnaidedComprehension]),
+            language_assisted_q16: avg(&[PassiveMetricKind::SlmAssistedComprehension]),
+            overall_q16: avg(&PassiveMetricKind::ALL),
+            genome_id: m.genetic.genome_id,
+            lineage_id: m.genetic.lineage_id,
+            brain_class_id: m.genetic.brain_class_id,
+            birth_tick: m.genetic.birth_tick,
+            death_tick: m.life.as_ref().map(|l| l.death_tick),
         });
     }
-    rows.sort_by(|left, right| {
-        right
-            .overall_q16
-            .cmp(&left.overall_q16)
-            .then_with(|| left.source_run_id.cmp(&right.source_run_id))
-            .then_with(|| left.organism_id.raw().cmp(&right.organism_id.raw()))
-    });
     Ok(rows)
-}
-
-fn overall_score(statistics: Option<&PassiveLifeStatistics>) -> Option<u32> {
-    let statistics = statistics?;
-    let values = PassiveMetricKind::ALL
-        .iter()
-        .filter_map(|kind| statistics.metric(*kind).value_q16())
-        .collect::<Vec<_>>();
-    (!values.is_empty()).then(|| {
-        let sum = values.iter().map(|value| u64::from(*value)).sum::<u64>();
-        (sum / values.len() as u64) as u32
-    })
-}
-
-fn combined_metric_value(
-    statistics: Option<&PassiveLifeStatistics>,
-    kinds: &[PassiveMetricKind],
-) -> Option<u32> {
-    let values = statistics
-        .into_iter()
-        .flat_map(|statistics| kinds.iter().map(|kind| statistics.metric(*kind)))
-        .filter_map(MetricReading::value_q16)
-        .collect::<Vec<_>>();
-    if values.is_empty() {
-        None
-    } else {
-        Some(values.iter().sum::<u32>() / values.len() as u32)
-    }
-}
-
-fn metric_value(
-    statistics: Option<&PassiveLifeStatistics>,
-    kind: PassiveMetricKind,
-) -> Option<u32> {
-    statistics.and_then(|statistics| statistics.metric(kind).value_q16())
-}
-
-fn q16_text(value: u32) -> String {
-    format!("{:.2}", value as f32 / 65_535.0)
-}
-
-fn short_digest(digest: Blake3Digest) -> String {
-    digest.bytes()[..5]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 pub(crate) fn default_lineage_root() -> PathBuf {
@@ -3765,103 +2535,141 @@ pub(crate) fn default_lineage_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::SystemTime};
-
+    use crate::{
+        curated_founder_staging::CuratedFounderSaveState, gpu_live_runtime::compile_gpu_components_from_genome,
+    };
     use alife_archive::GeneticArchiveInput;
     use alife_core::{
-        BrainCapacityClass, BrainGenome, DevelopmentState, NormalizedScalar, SensorProfile, Vec3f,
+        BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity, LanguageTokenId, NormalizedScalar,
+        PhenotypeHash, LEGACY_NANO512_V1_COORDINATE_SEED,
     };
     use alife_world::{
-        Habitat, HabitatAuthority, HabitatAuthorityError, HabitatId, HabitatMode,
-        HeadlessScenarioBuilder,
+        HabitatBreedingKind, HeadlessScenarioBuilder, LocomotionLimits, StableVoxelObjectRef, TerrainData,
+        VoxelChunkCoord, VoxelTileCoord, WorldTerrain,
     };
+    use std::{fs, time::SystemTime};
 
-    use crate::curated_founder_staging::CuratedFounderSaveState;
-    use crate::gpu_live_runtime::compile_gpu_components_from_genome;
+    fn temp_root(label: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("alife-game-app-lineage-{label}-{}-{n}", std::process::id()))
+    }
+    fn hab(raw: u64) -> HabitatId {
+        HabitatId::new(raw).unwrap()
+    }
+
+    fn archive_record(
+        lib: &mut LineageLibrary,
+        org: OrganismId,
+        cap: &BrainCapacityClass,
+        f: &FoundationWeightAsset,
+        p: SensorProfile,
+    ) -> Blake3Digest {
+        let bytes = f.encode_canonical().unwrap();
+        if cap.id() == BrainCapacityClass::N512_ID {
+            let fm = f.manifest();
+            let id = FoundationGeneticIdentity::new(
+                fm.foundation_id().raw(),
+                fm.foundation_version().raw() as u16,
+                fm.compatibility_family_id().raw(),
+                cap.id(),
+            )
+            .unwrap();
+            let g = CreatureGenome::early_mammal_founder(812_100 + org.raw(), id).unwrap();
+            let proj = N512FounderFoundationProjection::compile(&g.express().unwrap(), p, f).unwrap();
+            let prep = lib
+                .prepare_composite_birth_batch(&[alife_archive::CompositeGeneticArchiveBatchInput {
+                    source_run_id: "lineage-causal-test-run",
+                    organism_id: org,
+                    genome_id: g.id,
+                    lineage_id: g.lineage_id,
+                    birth_tick: Tick::new(4),
+                    foundation: g.foundation,
+                    foundation_content_digest: f.digest(),
+                    sensor_profile: p,
+                    projection_receipt: Some(proj.receipt()),
+                    phenotype_hash: proj.compiled_phenotype().phenotype_hash(),
+                    creature_genome: &g,
+                    phenotype: proj.compiled_phenotype(),
+                    foundation_asset_bytes: &bytes,
+                }])
+                .unwrap();
+            let d = prep.manifest_digests()[0];
+            lib.commit_composite_birth_batch(prep).unwrap();
+            return d;
+        }
+        let g = BrainGenome::scaffold(812_100 + org.raw(), cap.id());
+        let (ph, _) = compile_gpu_components_from_genome(
+            g.clone(),
+            DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(0.25).unwrap()),
+            p,
+        )
+        .unwrap();
+        lib.archive_birth(GeneticArchiveInput {
+            source_run_id: "lineage-causal-test-run",
+            organism_id: org,
+            birth_tick: Tick::new(4),
+            genome: &g,
+            phenotype: &ph,
+            foundation_asset_bytes: Some(&bytes),
+        })
+        .unwrap()
+    }
 
     #[test]
     fn selected_hand_speech_reaches_nearby_listeners_in_flat_and_elevated_worlds() {
-        use alife_core::LanguageTokenId;
-        use alife_world::{
-            LocomotionLimits, StableVoxelObjectRef, TerrainData, VoxelChunkCoord, VoxelTileCoord,
-            WorldTerrain,
-        };
-
-        let near = OrganismId::new(1).unwrap();
-        let far = OrganismId::new(2).unwrap();
+        let (near, far) = (OrganismId::new(1).unwrap(), OrganismId::new(2).unwrap());
         for elevated in [false, true] {
-            let mut world = HeadlessScenarioBuilder::new(913_778)
+            let mut w = HeadlessScenarioBuilder::new(913_778)
                 .agent("near", near, Vec3f::new(1.5, 20.5, 0.0))
                 .agent("far", far, Vec3f::new(15.5, 20.5, 0.0))
                 .build()
                 .unwrap();
             if elevated {
-                let terrain = WorldTerrain::new(
+                let t = WorldTerrain::new(
                     TerrainData {
                         width: 3,
                         depth: 3,
-                        origin_x: 0.0,
-                        origin_z: 0.0,
-                        spacing: 16.0,
-                        heights: vec![12.0; 9],
+                        origin_x: 0.,
+                        origin_z: 0.,
+                        spacing: 16.,
+                        heights: vec![12.; 9],
                         obstacles: vec![],
                         water_level: None,
                     },
                     LocomotionLimits::default(),
                 )
                 .unwrap();
-                world
-                    .enable_terrain_for_new_game(terrain, Vec3f::ZERO)
-                    .unwrap();
+                w.enable_terrain_for_new_game(t, Vec3f::ZERO).unwrap();
             }
-            let mut selection = Fvr03ProductionVoxelSelectionResource {
-                hovered: None,
-                selected: None,
-            };
-            assert!(player_speech_position(&selection, &world).is_err());
+            let mut sel = Fvr03ProductionVoxelSelectionResource { hovered: None, selected: None };
+            assert!(player_speech_position(&sel, &w).is_err());
             let tile = StableVoxelObjectRef {
                 kind: StableVoxelRefKind::Tile,
                 stable_id: None,
                 chunk: VoxelChunkCoord::new(0, 1),
                 tile: Some(VoxelTileCoord::new(1, 20)),
             };
-            let entity = StableVoxelObjectRef {
+            let ent = StableVoxelObjectRef {
                 kind: StableVoxelRefKind::Creature,
-                stable_id: world.entity_id("near"),
-                // A moving selection's cached tile must not determine the source.
+                stable_id: w.entity_id("near"),
                 tile: Some(VoxelTileCoord::new(1000, 1000)),
                 ..tile
             };
-            let expected_position = if elevated {
-                Vec3f::new(1.5, 12.0, 20.5)
-            } else {
-                Vec3f::new(1.5, 20.5, 0.0)
-            };
-            for selected in [tile, entity] {
-                selection.selected = Some(selected);
-                let position = player_speech_position(&selection, &world).unwrap();
-                assert_eq!(position, expected_position);
-                let mut speaking_world = world.clone();
-                speaking_world
-                    .emit_player_tokens(None, position, vec![LanguageTokenId::new(1).unwrap()])
-                    .unwrap();
-                let heard = speaking_world
-                    .sensory_report(near, speaking_world.tick())
-                    .unwrap()
-                    .core_snapshot
-                    .language_context
-                    .heard_tokens;
-                assert_eq!(heard.iter().flatten().count(), 1);
-                assert_eq!(
-                    heard.iter().flatten().next().unwrap().source_position,
-                    position
+            let exp = if elevated { Vec3f::new(1.5, 12.0, 20.5) } else { Vec3f::new(1.5, 20.5, 0.0) };
+            for s in [tile, ent] {
+                sel.selected = Some(s);
+                let pos = player_speech_position(&sel, &w).unwrap();
+                assert_eq!(pos, exp);
+                let mut sw = w.clone();
+                sw.emit_player_tokens(None, pos, vec![LanguageTokenId::new(1).unwrap()]).unwrap();
+                let heard = sw.sensory_report(near, sw.tick()).unwrap().core_snapshot.language_context.heard_tokens;
+                assert!(
+                    heard.iter().flatten().count() == 1
+                        && heard.iter().flatten().next().unwrap().source_position == pos
                 );
-                // Naming a distant creature still cannot bypass proximity.
-                speaking_world
-                    .emit_player_tokens(Some(far), position, vec![LanguageTokenId::new(2).unwrap()])
-                    .unwrap();
-                assert!(speaking_world
-                    .sensory_report(far, speaking_world.tick())
+                sw.emit_player_tokens(Some(far), pos, vec![LanguageTokenId::new(2).unwrap()]).unwrap();
+                assert!(sw
+                    .sensory_report(far, sw.tick())
                     .unwrap()
                     .core_snapshot
                     .language_context
@@ -3869,583 +2677,214 @@ mod tests {
                     .iter()
                     .all(Option::is_none));
             }
-            selection.selected = Some(StableVoxelObjectRef {
-                stable_id: Some(WorldEntityId::new(u64::MAX).unwrap()),
-                ..entity
-            });
-            assert!(player_speech_position(&selection, &world).is_err());
+            sel.selected = Some(StableVoxelObjectRef { stable_id: Some(WorldEntityId::new(u64::MAX).unwrap()), ..ent });
+            assert!(player_speech_position(&sel, &w).is_err());
             if elevated {
-                selection.selected = Some(StableVoxelObjectRef {
-                    tile: Some(VoxelTileCoord::new(1000, 1000)),
-                    ..tile
-                });
-                assert!(player_speech_position(&selection, &world).is_err());
+                sel.selected = Some(StableVoxelObjectRef { tile: Some(VoxelTileCoord::new(1000, 1000)), ..tile });
+                assert!(player_speech_position(&sel, &w).is_err());
             }
         }
     }
 
-    fn temp_lineage_root(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "alife-game-app-lineage-{label}-{}-{nonce}",
-            std::process::id()
-        ))
-    }
-
-    fn habitat(raw: u64) -> HabitatId {
-        HabitatId::new(raw).unwrap()
-    }
-
-    fn habitat_world() -> alife_world::HeadlessWorld {
-        let first = OrganismId::new(1).unwrap();
-        let second = OrganismId::new(2).unwrap();
-        let mut world = HeadlessScenarioBuilder::new(913_001)
-            .agent("first", first, Vec3f::ZERO)
-            .social_agent("second", second, Vec3f::new(2.0, 0.0, 0.0), 0.75)
+    #[test]
+    fn habitat_lab_commands_enforce_reserve_managed_school_and_wild_authority() {
+        let (a, b) = (OrganismId::new(1).unwrap(), OrganismId::new(2).unwrap());
+        let mut w = HeadlessScenarioBuilder::new(913_001)
+            .agent("first", a, Vec3f::ZERO)
+            .social_agent("second", b, Vec3f::new(2., 0., 0.), 0.75)
             .build()
             .unwrap();
-        let mut authority = HabitatAuthority::new(vec![
-            Habitat::new(habitat(1), "Wild North", HabitatMode::Wild).unwrap(),
-            Habitat::new(habitat(2), "Oak Reserve", HabitatMode::Reserve).unwrap(),
-            Habitat::new(habitat(3), "Managed Meadow", HabitatMode::Managed).unwrap(),
-            Habitat::new(habitat(4), "Nursery School", HabitatMode::School).unwrap(),
+        let mut auth = HabitatAuthority::new(vec![
+            Habitat::new(hab(1), "Wild North", HabitatMode::Wild).unwrap(),
+            Habitat::new(hab(2), "Oak Reserve", HabitatMode::Reserve).unwrap(),
+            Habitat::new(hab(3), "Managed Meadow", HabitatMode::Managed).unwrap(),
+            Habitat::new(hab(4), "Nursery School", HabitatMode::School).unwrap(),
         ])
         .unwrap();
-        authority
-            .register_creature(first, habitat(1), Tick::ZERO)
-            .unwrap();
-        authority
-            .register_creature(second, habitat(1), Tick::ZERO)
-            .unwrap();
-        world.replace_habitat_authority(authority).unwrap();
-        world
-    }
+        auth.register_creature(a, hab(1), Tick::ZERO).unwrap();
+        auth.register_creature(b, hab(1), Tick::ZERO).unwrap();
+        w.replace_habitat_authority(auth).unwrap();
 
-    fn lineage_test_world(organism_ids: &[u64]) -> alife_world::HeadlessWorld {
-        let mut builder = HeadlessScenarioBuilder::new(913_777);
-        for (index, raw) in organism_ids.iter().copied().enumerate() {
-            let label = format!("lineage-agent-{index}");
-            builder = builder.agent(
-                &label,
-                OrganismId::new(raw).unwrap(),
-                Vec3f::new(index as f32, 0.0, 0.0),
-            );
-        }
-        builder.build().unwrap()
-    }
+        let rej = apply_habitat_lab_command(&mut w, a, hab(2), None, HabitatLabCommand::Capture);
+        assert!(
+            rej == Err(HabitatAuthorityError::CreatureNotTagged { organism_id: a, reserve_id: hab(2) })
+                && habitat_operation_status(&rej).starts_with("Rejected:")
+        );
+        apply_habitat_lab_command(&mut w, a, hab(2), None, HabitatLabCommand::Tag).unwrap();
+        apply_habitat_lab_command(&mut w, a, hab(2), None, HabitatLabCommand::Capture).unwrap();
+        assert_eq!(w.habitat_authority().membership(a).unwrap().habitat_id, hab(2));
+        apply_habitat_lab_command(&mut w, a, hab(2), None, HabitatLabCommand::Reintroduce).unwrap();
+        assert_eq!(w.habitat_authority().membership(a).unwrap().habitat_id, hab(1));
 
-    fn archive_agent_record(
-        library: &mut LineageLibrary,
-        organism_id: OrganismId,
-        capacity: &BrainCapacityClass,
-        foundation: &FoundationWeightAsset,
-        sensor_profile: SensorProfile,
-    ) -> Blake3Digest {
-        if capacity.id() == BrainCapacityClass::N512_ID {
-            let manifest = foundation.manifest();
-            let identity = alife_core::FoundationGeneticIdentity::new(
-                manifest.foundation_id().raw(),
-                manifest.foundation_version().raw() as u16,
-                manifest.compatibility_family_id().raw(),
-                capacity.id(),
-            )
-            .unwrap();
-            let genome = alife_core::CreatureGenome::early_mammal_founder(
-                812_100 + organism_id.raw(),
-                identity,
-            )
-            .unwrap();
-            let expressed = genome.express().unwrap();
-            let projection = alife_core::N512FounderFoundationProjection::compile(
-                &expressed,
-                sensor_profile,
-                foundation,
-            )
-            .unwrap();
-            let foundation_bytes = foundation.encode_canonical().unwrap();
-            let prepared = library
-                .prepare_composite_birth_batch(&[
-                    alife_archive::CompositeGeneticArchiveBatchInput {
-                        source_run_id: "lineage-causal-test-run",
-                        organism_id,
-                        genome_id: genome.id,
-                        lineage_id: genome.lineage_id,
-                        birth_tick: Tick::new(4),
-                        foundation: genome.foundation,
-                        foundation_content_digest: foundation.digest(),
-                        sensor_profile,
-                        projection_receipt: Some(projection.receipt()),
-                        phenotype_hash: projection.compiled_phenotype().phenotype_hash(),
-                        creature_genome: &genome,
-                        phenotype: projection.compiled_phenotype(),
-                        foundation_asset_bytes: &foundation_bytes,
-                    },
-                ])
-                .unwrap();
-            let digest = prepared.manifest_digests()[0];
-            library.commit_composite_birth_batch(prepared).unwrap();
-            return digest;
+        for org in [a, b] {
+            apply_habitat_lab_command(&mut w, org, hab(3), None, HabitatLabCommand::MembershipControl).unwrap();
         }
-        let genome = BrainGenome::scaffold(812_100 + organism_id.raw(), capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.25).unwrap());
-        let (phenotype, _) =
-            compile_gpu_components_from_genome(genome.clone(), development, sensor_profile)
-                .unwrap();
-        let foundation_bytes = foundation.encode_canonical().unwrap();
-        library
-            .archive_birth(GeneticArchiveInput {
-                source_run_id: "lineage-causal-test-run",
-                organism_id,
-                birth_tick: Tick::new(4),
-                genome: &genome,
-                phenotype: &phenotype,
-                foundation_asset_bytes: Some(&foundation_bytes),
+        apply_habitat_lab_command(&mut w, a, hab(3), None, HabitatLabCommand::Test).unwrap();
+        apply_habitat_lab_command(&mut w, a, hab(3), None, HabitatLabCommand::StructuredEducation).unwrap();
+        assert!(matches!(
+            apply_habitat_lab_command(&mut w, a, hab(3), Some(b), HabitatLabCommand::ExplicitBreed).unwrap(),
+            HabitatLabOutcome::Breeding(_)
+        ));
+        apply_habitat_lab_command(&mut w, a, hab(4), None, HabitatLabCommand::MembershipControl).unwrap();
+        apply_habitat_lab_command(&mut w, a, hab(4), None, HabitatLabCommand::StructuredEducation).unwrap();
+        assert_eq!(
+            apply_habitat_lab_command(&mut w, a, hab(4), None, HabitatLabCommand::Capture),
+            Err(HabitatAuthorityError::IllegalModeOperation {
+                mode: HabitatMode::School,
+                operation: HabitatOperation::Capture
             })
-            .unwrap()
+        );
+        apply_habitat_lab_command(&mut w, a, hab(4), None, HabitatLabCommand::MembershipControl).unwrap();
+        apply_habitat_lab_command(&mut w, b, hab(3), None, HabitatLabCommand::MembershipControl).unwrap();
+        let before = w.habitat_authority().transfers().len();
+        assert_eq!(
+            apply_habitat_lab_command(&mut w, a, hab(1), Some(b), HabitatLabCommand::ExplicitBreed),
+            Err(HabitatAuthorityError::IllegalBreeding {
+                mode: HabitatMode::Wild,
+                kind: HabitatBreedingKind::Explicit
+            })
+        );
+        assert_eq!(w.habitat_authority().transfers().len(), before);
     }
 
     #[test]
-    fn lineage_composite_founder_preserves_source_and_rejects_identity_or_hash_mismatch() {
-        let root = temp_lineage_root("composite-admission");
-        let mut library =
-            LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
-        let profile = SensorProfile::PrivilegedAffordanceV1;
-        let capacity = BrainCapacityClass::n512();
-        let foundation = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
-        let bytes = foundation.encode_canonical().unwrap();
-        let digest = archive_agent_record(
-            &mut library,
-            OrganismId::new(77).unwrap(),
-            &capacity,
-            &foundation,
-            profile,
+    fn lineage_founder_validation_and_enter_mapping_enforce_live_bindings() {
+        let root = temp_root("founder-enter");
+        let (ids, p) = ([4_003, 4_001, 4_002, 4_004], SensorProfile::PrivilegedAffordanceV1);
+        let (n512, n512_f) = (BrainCapacityClass::n512(), FoundationWeightAsset::builtin_nano512_v1(p).unwrap());
+        let (n2048, n2048_f) = (
+            BrainCapacityClass::production_for_id(BrainCapacityClass::N2048_ID).unwrap(),
+            FoundationWeightAsset::builtin_n2048_v1(p).unwrap(),
         );
-        let resolved = library
+        let bytes = n512_f.encode_canonical().unwrap();
+        let mut lib = LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
+        let digests: Vec<_> =
+            ids.iter().map(|&r| archive_record(&mut lib, OrganismId::new(r).unwrap(), &n512, &n512_f, p)).collect();
+        let mm_digest = archive_record(&mut lib, OrganismId::new(ids[0]).unwrap(), &n2048, &n2048_f, p);
+
+        let f = lib
             .resolve_founder_cohort(
-                "composite-admission-target",
+                "t",
                 913_777,
-                &[FounderSelection {
-                    source_manifest_digest: digest,
-                    mode: FounderMode::GeneticFounder,
-                }],
+                &[FounderSelection { source_manifest_digest: digests[0], mode: FounderMode::GeneticFounder }],
             )
-            .unwrap();
-        let founder = &resolved.founders[0];
-        let source = library.load_creature_genome(&founder.manifest).unwrap();
-        assert_eq!(source.express().unwrap().brain_genome, founder.genome);
-        validate_resolved_genetic_founder(&library, founder, profile, &foundation, &bytes).unwrap();
-
-        let mut wrong_source = founder.clone();
-        wrong_source.genome =
-            BrainGenome::scaffold(alife_core::LEGACY_NANO512_V1_COORDINATE_SEED, capacity.id());
-        wrong_source.genome.id = founder.genome.id;
-        wrong_source.genome.lineage_id = founder.genome.lineage_id;
+            .unwrap()
+            .founders
+            .remove(0);
+        assert_eq!(lib.load_creature_genome(&f.manifest).unwrap().express().unwrap().brain_genome, f.genome);
+        validate_resolved_genetic_founder(&lib, &f, p, &n512_f, &bytes).unwrap();
+        let mut ws = f.clone();
+        ws.genome = BrainGenome::scaffold(LEGACY_NANO512_V1_COORDINATE_SEED, n512.id());
+        ws.genome.id = f.genome.id;
+        ws.genome.lineage_id = f.genome.lineage_id;
         assert!(matches!(
-            validate_resolved_genetic_founder(
-                &library,
-                &wrong_source,
-                profile,
-                &foundation,
-                &bytes
-            ),
-            Err(LineageResetMappingError::FoundationMismatch {
-                field: "composite/source brain genome",
-                ..
-            })
+            validate_resolved_genetic_founder(&lib, &ws, p, &n512_f, &bytes),
+            Err(LineageResetMappingError::FoundationMismatch { field: "composite/source brain genome", .. })
         ));
-
-        let mut wrong_hash = founder.clone();
-        wrong_hash.manifest.genetic.phenotype_hash = alife_core::PhenotypeHash([1, 2, 3, 4]);
+        let mut wh = f.clone();
+        wh.manifest.genetic.phenotype_hash = PhenotypeHash([1, 2, 3, 4]);
         assert!(matches!(
-            validate_resolved_genetic_founder(&library, &wrong_hash, profile, &foundation, &bytes),
+            validate_resolved_genetic_founder(&lib, &wh, p, &n512_f, &bytes),
             Err(LineageResetMappingError::FoundationMismatch {
                 field: "manifest phenotype/ABI/address-map/language compatibility",
                 ..
             })
         ));
-
-        let mut missing_composite = founder.clone();
-        missing_composite.manifest.genetic.composite_genome_asset = None;
+        let mut nc = f.clone();
+        nc.manifest.genetic.composite_genome_asset = None;
         assert!(matches!(
-            validate_resolved_genetic_founder(
-                &library,
-                &missing_composite,
-                profile,
-                &foundation,
-                &bytes
-            ),
+            validate_resolved_genetic_founder(&lib, &nc, p, &n512_f, &bytes),
             Err(LineageResetMappingError::ArchiveManifest { .. })
         ));
-        drop(library);
-        fs::remove_dir_all(root).unwrap();
-    }
+        drop(lib);
 
-    #[test]
-    fn reserve_commands_route_through_authority_and_rejections_are_explicit() {
-        let selected = OrganismId::new(1).unwrap();
-        let mut world = habitat_world();
+        let mut ui = ProductionConversationLineageUiState { lineage_root: root.clone(), ..default() };
+        ui.ensure_lineage_loaded();
+        assert_eq!(ui.current_row().unwrap().organism_id.raw(), 4_001);
+        ui.lineage_data_filter = LineageDataFilter::LearnedCheckpoints;
+        ui.rebuild_lineage_index();
+        assert!(ui.current_row().is_none());
 
-        let rejected = apply_habitat_lab_command(
-            &mut world,
-            selected,
-            habitat(2),
-            None,
-            HabitatLabCommand::Capture,
-        );
-        assert_eq!(
-            rejected,
-            Err(HabitatAuthorityError::CreatureNotTagged {
-                organism_id: selected,
-                reserve_id: habitat(2),
-            })
-        );
-        assert!(habitat_operation_status(&rejected).starts_with("Rejected:"));
-
-        apply_habitat_lab_command(
-            &mut world,
-            selected,
-            habitat(2),
-            None,
-            HabitatLabCommand::Tag,
-        )
-        .unwrap();
-        apply_habitat_lab_command(
-            &mut world,
-            selected,
-            habitat(2),
-            None,
-            HabitatLabCommand::Capture,
-        )
-        .unwrap();
-        assert_eq!(
-            world
-                .habitat_authority()
-                .membership(selected)
+        let mk_w = |os: &[u64]| {
+            os.iter()
+                .enumerate()
+                .fold(HeadlessScenarioBuilder::new(913_777), |b, (i, &r)| {
+                    b.agent(&format!("lineage-agent-{i}"), OrganismId::new(r).unwrap(), Vec3f::new(i as f32, 0., 0.))
+                })
+                .build()
                 .unwrap()
-                .habitat_id,
-            habitat(2)
-        );
-        apply_habitat_lab_command(
-            &mut world,
-            selected,
-            habitat(2),
-            None,
-            HabitatLabCommand::Reintroduce,
-        )
-        .unwrap();
-        assert_eq!(
-            world
-                .habitat_authority()
-                .membership(selected)
-                .unwrap()
-                .habitat_id,
-            habitat(1)
-        );
-    }
-
-    #[test]
-    fn managed_school_and_wild_commands_preserve_mode_authority() {
-        let first = OrganismId::new(1).unwrap();
-        let second = OrganismId::new(2).unwrap();
-        let mut world = habitat_world();
-
-        for organism in [first, second] {
-            apply_habitat_lab_command(
-                &mut world,
-                organism,
-                habitat(3),
-                None,
-                HabitatLabCommand::MembershipControl,
-            )
-            .unwrap();
-        }
-        apply_habitat_lab_command(&mut world, first, habitat(3), None, HabitatLabCommand::Test)
-            .unwrap();
-        apply_habitat_lab_command(
-            &mut world,
-            first,
-            habitat(3),
-            None,
-            HabitatLabCommand::StructuredEducation,
-        )
-        .unwrap();
-        let breeding = apply_habitat_lab_command(
-            &mut world,
-            first,
-            habitat(3),
-            Some(second),
-            HabitatLabCommand::ExplicitBreed,
-        )
-        .unwrap();
-        assert!(matches!(breeding, HabitatLabOutcome::Breeding(_)));
-
-        apply_habitat_lab_command(
-            &mut world,
-            first,
-            habitat(4),
-            None,
-            HabitatLabCommand::MembershipControl,
-        )
-        .unwrap();
-        apply_habitat_lab_command(
-            &mut world,
-            first,
-            habitat(4),
-            None,
-            HabitatLabCommand::StructuredEducation,
-        )
-        .unwrap();
-        assert_eq!(
-            apply_habitat_lab_command(
-                &mut world,
-                first,
-                habitat(4),
-                None,
-                HabitatLabCommand::Capture,
-            ),
-            Err(HabitatAuthorityError::IllegalModeOperation {
-                mode: HabitatMode::School,
-                operation: alife_world::HabitatOperation::Capture,
-            })
-        );
-
-        apply_habitat_lab_command(
-            &mut world,
-            first,
-            habitat(4),
-            None,
-            HabitatLabCommand::MembershipControl,
-        )
-        .unwrap();
-        apply_habitat_lab_command(
-            &mut world,
-            second,
-            habitat(3),
-            None,
-            HabitatLabCommand::MembershipControl,
-        )
-        .unwrap();
-        let transfers_before = world.habitat_authority().transfers().len();
-        assert_eq!(
-            apply_habitat_lab_command(
-                &mut world,
-                first,
-                habitat(1),
-                Some(second),
-                HabitatLabCommand::ExplicitBreed,
-            ),
-            Err(HabitatAuthorityError::IllegalBreeding {
-                mode: HabitatMode::Wild,
-                kind: alife_world::HabitatBreedingKind::Explicit,
-            })
-        );
-        assert_eq!(
-            world.habitat_authority().transfers().len(),
-            transfers_before,
-            "player breeding in Wild must not change authority state"
-        );
-    }
-
-    #[test]
-    fn lineage_enter_maps_only_current_live_agent_bindings() {
-        let root = temp_lineage_root("enter-current-live");
-        let organism_ids = [4_003, 4_001, 4_002, 4_004];
-        let sensor_profile = SensorProfile::PrivilegedAffordanceV1;
-        let n512 = BrainCapacityClass::production_for_id(BrainCapacityClass::N512_ID).unwrap();
-        let n512_foundation = FoundationWeightAsset::builtin_nano512_v1(sensor_profile).unwrap();
-        let n2048 = BrainCapacityClass::production_for_id(BrainCapacityClass::N2048_ID).unwrap();
-        let n2048_foundation = FoundationWeightAsset::builtin_n2048_v1(sensor_profile).unwrap();
-        let mut library =
-            LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
-        let digests = organism_ids
-            .iter()
-            .copied()
-            .map(|raw| {
-                archive_agent_record(
-                    &mut library,
-                    OrganismId::new(raw).unwrap(),
-                    &n512,
-                    &n512_foundation,
-                    sensor_profile,
-                )
-            })
-            .collect::<Vec<_>>();
-        let foundation_mismatch_digest = archive_agent_record(
-            &mut library,
-            OrganismId::new(organism_ids[0]).unwrap(),
-            &n2048,
-            &n2048_foundation,
-            sensor_profile,
-        );
-        drop(library);
-
-        let world = lineage_test_world(&organism_ids);
-        let selections = digests
-            .iter()
-            .copied()
-            .map(|source_manifest_digest| FounderSelection {
-                source_manifest_digest,
-                mode: FounderMode::GeneticFounder,
-            })
-            .collect::<Vec<_>>();
-        let enter_command = map_lineage_enter_command(
-            &root,
-            &selections,
-            &world,
-            "causal-runtime-save",
-            913_777,
-            sensor_profile,
-        )
-        .unwrap();
-        let ProductionCuratedFounderResetCommand::Attempt(intent) = enter_command else {
-            panic!("Enter action core emitted a non-attempt command");
         };
-        assert_eq!(intent.final_agents.len(), organism_ids.len());
-        assert_eq!(
-            intent
-                .final_agents
-                .iter()
-                .map(|agent| agent.organism_id.unwrap().raw())
-                .collect::<Vec<_>>(),
-            organism_ids
-        );
-        assert_eq!(
-            intent
-                .final_agents
-                .iter()
-                .map(|agent| agent.final_population_slot)
-                .collect::<Vec<_>>(),
-            (0..organism_ids.len() as u32).collect::<Vec<_>>()
-        );
-        assert!(intent
-            .final_agents
+        let w = mk_w(&ids);
+        let sels: Vec<_> = digests
             .iter()
-            .all(|agent| agent.legacy_genome_id.is_none()));
-
-        let absent_world = lineage_test_world(&organism_ids[..3]);
-        let absent = map_lineage_enter_command(
-            &root,
-            &selections,
-            &absent_world,
-            "causal-runtime-save",
-            913_777,
-            sensor_profile,
+            .map(|&d| FounderSelection { source_manifest_digest: d, mode: FounderMode::GeneticFounder })
+            .collect();
+        let ProductionCuratedFounderResetCommand::Attempt(intent) =
+            map_lineage_enter_command(&root, &sels, &w, "save", 913_777, p).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(intent.final_agents.iter().map(|a| a.organism_id.unwrap().raw()).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            intent.final_agents.iter().map(|a| a.final_population_slot).collect::<Vec<_>>(),
+            (0..4).collect::<Vec<_>>()
         );
+        assert!(intent.final_agents.iter().all(|a| a.legacy_genome_id.is_none()));
         assert!(matches!(
-            absent,
+            map_lineage_enter_command(&root, &sels, &mk_w(&ids[..3]), "save", 913_777, p),
             Err(LineageResetMappingError::MissingLiveAgent { .. })
         ));
-
-        let mut non_founder = selections.clone();
-        non_founder[0].mode = FounderMode::GeneticOffspring { mutation_seed: 1 };
-        let rejected_mode = map_lineage_enter_command(
-            &root,
-            &non_founder,
-            &world,
-            "causal-runtime-save",
-            913_777,
-            sensor_profile,
-        );
+        let mut bm = sels.clone();
+        bm[0].mode = FounderMode::GeneticOffspring { mutation_seed: 1 };
         assert!(matches!(
-            rejected_mode,
+            map_lineage_enter_command(&root, &bm, &w, "save", 913_777, p),
             Err(LineageResetMappingError::FounderMode { .. })
         ));
-
-        let mut duplicate = selections.clone();
-        duplicate[1] = duplicate[0].clone();
-        let rejected_duplicate = map_lineage_enter_command(
-            &root,
-            &duplicate,
-            &world,
-            "causal-runtime-save",
-            913_777,
-            sensor_profile,
-        );
+        let mut dp = sels.clone();
+        dp[1] = dp[0].clone();
         assert!(matches!(
-            rejected_duplicate,
-            Err(LineageResetMappingError::DuplicateWorldEntityId { .. })
-                | Err(LineageResetMappingError::DuplicateOrganismId { .. })
+            map_lineage_enter_command(&root, &dp, &w, "save", 913_777, p),
+            Err(LineageResetMappingError::DuplicateWorldEntityId { .. }
+                | LineageResetMappingError::DuplicateOrganismId { .. })
         ));
-
-        let sensor_mismatch = map_lineage_enter_command(
-            &root,
-            &selections,
-            &world,
-            "causal-runtime-save",
-            913_777,
-            SensorProfile::GroundedObjectSlotsV1,
-        );
         assert!(matches!(
-            sensor_mismatch,
+            map_lineage_enter_command(&root, &sels, &w, "save", 913_777, SensorProfile::GroundedObjectSlotsV1),
             Err(LineageResetMappingError::SensorProfileMismatch { .. })
         ));
-
-        let mut foundation_mismatch = selections.clone();
-        foundation_mismatch[0].source_manifest_digest = foundation_mismatch_digest;
-        let foundation_mismatch = map_lineage_enter_command(
-            &root,
-            &foundation_mismatch,
-            &world,
-            "causal-runtime-save",
-            913_777,
-            sensor_profile,
-        );
+        let mut fm = sels.clone();
+        fm[0].source_manifest_digest = mm_digest;
         assert!(matches!(
-            foundation_mismatch,
+            map_lineage_enter_command(&root, &fm, &w, "save", 913_777, p),
             Err(LineageResetMappingError::FoundationMismatch { .. })
         ));
-
-        let non_agent_world = HeadlessScenarioBuilder::new(913_778)
-            .food("lineage-food", Vec3f::ZERO, 1.0)
-            .build()
-            .unwrap();
         assert!(matches!(
-            map_current_live_command(&non_agent_world),
+            map_current_live_command(
+                &HeadlessScenarioBuilder::new(913_778).food("f", Vec3f::ZERO, 1.0).build().unwrap()
+            ),
             Err(LineageResetMappingError::NoLiveAgents)
         ));
-
-        let live_command = map_current_live_command(&world).unwrap();
-        let ProductionCuratedFounderResetCommand::Attempt(live_intent) = live_command else {
-            panic!("current-live action core emitted a non-attempt command");
+        let ProductionCuratedFounderResetCommand::Attempt(live) = map_current_live_command(&w).unwrap() else {
+            panic!()
         };
-        assert_eq!(live_intent.final_agents, intent.final_agents);
-        assert!(live_intent
-            .final_agents
-            .iter()
-            .all(|agent| agent.legacy_genome_id.is_none()));
+        assert_eq!(live.final_agents, intent.final_agents);
 
-        let retryable = CuratedFounderResetDispatchResult::Unknown {
-            cause: "durable save conflict".to_string(),
-            proposed_save_digest: "proposed".to_string(),
-            archive_count: organism_ids.len(),
+        let unk = |retryable| CuratedFounderResetDispatchResult::Unknown {
+            cause: "conflict".into(),
+            proposed_save_digest: "p".into(),
+            archive_count: 4,
             save_state: CuratedFounderSaveState::Unknown,
             gpu_residency: CuratedFounderGpuResidencyState::Pending,
-            retryable: true,
+            retryable,
         };
-        assert_eq!(
-            retry_command_if_available(&retryable),
-            Some(ProductionCuratedFounderResetCommand::Retry)
+        assert_eq!(retry_command_if_available(&unk(true)), Some(ProductionCuratedFounderResetCommand::Retry));
+        let st = curated_founder_reset_status(&unk(true));
+        assert!(
+            st.contains("Durable publication")
+                && st.contains("GPU residency Pending")
+                && st.contains("Retry [T] available")
+                && !st.contains("live reset complete")
         );
-        let status = curated_founder_reset_status(&retryable);
-        assert!(status.contains("Durable publication"));
-        assert!(status.contains("GPU residency Pending"));
-        assert!(status.contains("Retry [T] available"));
-        assert!(!status.contains("live reset complete"));
-
-        let non_retryable = CuratedFounderResetDispatchResult::Unknown {
-            cause: "manual recovery required".to_string(),
-            proposed_save_digest: "proposed".to_string(),
-            archive_count: organism_ids.len(),
-            save_state: CuratedFounderSaveState::Unknown,
-            gpu_residency: CuratedFounderGpuResidencyState::Pending,
-            retryable: false,
-        };
-        assert_eq!(retry_command_if_available(&non_retryable), None);
-
+        assert_eq!(retry_command_if_available(&unk(false)), None);
         fs::remove_dir_all(root).unwrap();
     }
 }

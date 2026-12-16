@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{
-    BrainGenome, DevelopmentState, LobeKind, LobeLayout, LobeRatioPlan, LobeRegion,
-    ScaffoldContractError,
-};
+use crate::{BrainGenome, DevelopmentState, LobeKind, LobeLayout, LobeRatioPlan, LobeRegion, ScaffoldContractError};
 
 pub(super) fn compile_layout(
     genome: &BrainGenome,
@@ -18,9 +15,7 @@ pub(super) fn compile_layout(
         LobeKind::ActionPlanning,
         LobeKind::FlexibleReserve,
     ];
-    if matches!(genome.lobe_ratios, LobeRatioPlan::ClassDefault)
-        && development.enabled_lobes.is_empty()
-    {
+    if matches!(genome.lobe_ratios, LobeRatioPlan::ClassDefault) && development.enabled_lobes.is_empty() {
         return LobeLayout::reference_for_neuron_count(neurons);
     }
     let reference = LobeLayout::reference_for_neuron_count(neurons)?;
@@ -41,11 +36,7 @@ pub(super) fn compile_layout(
             }
         }
     }
-    if !development.enabled_lobes.is_empty()
-        && ESSENTIAL
-            .iter()
-            .any(|kind| !development.enabled_lobes.contains(kind))
-    {
+    if !development.enabled_lobes.is_empty() && ESSENTIAL.iter().any(|kind| !development.enabled_lobes.contains(kind)) {
         return Err(compile_error());
     }
     for kind in LobeKind::ALL {
@@ -53,10 +44,7 @@ pub(super) fn compile_layout(
             weights.insert(kind.raw(), 0.0);
         }
     }
-    if ESSENTIAL
-        .iter()
-        .any(|kind| weights.get(&kind.raw()).copied().unwrap_or(0.0) <= 0.0)
-    {
+    if ESSENTIAL.iter().any(|kind| weights.get(&kind.raw()).copied().unwrap_or(0.0) <= 0.0) {
         return Err(compile_error());
     }
     let block_count = neurons / 16;

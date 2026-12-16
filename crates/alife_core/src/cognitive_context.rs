@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::predictive::SuccessorPrediction;
 use crate::{
-    AttentionFrame, CandidateFeatureDigest, CanonicalDigestBuilder, ConceptCellId,
-    ExperienceSequenceId, HysteresisState, MemoryId, NormalizedScalar, OrganismId,
-    PerceptionBaseDigest, SalienceComponents, ScaffoldContractError, SemanticStateVector,
-    SignedValence, StableFocusIdentity, Tick, TrackedObjectId, UnresolvedGapId, Validate,
-    MAX_ACTION_CANDIDATES, MAX_FOCAL_TARGETS, MAX_PERIPHERAL_SUMMARIES, MAX_SEMANTIC_STATE_VALUES,
+    AttentionFrame, CandidateFeatureDigest, CanonicalDigestBuilder, ConceptCellId, ExperienceSequenceId,
+    HysteresisState, MemoryId, NormalizedScalar, OrganismId, PerceptionBaseDigest, SalienceComponents,
+    ScaffoldContractError, SemanticStateVector, SignedValence, StableFocusIdentity, Tick, TrackedObjectId,
+    UnresolvedGapId, Validate, MAX_ACTION_CANDIDATES, MAX_FOCAL_TARGETS, MAX_PERIPHERAL_SUMMARIES,
+    MAX_SEMANTIC_STATE_VALUES,
 };
 
 pub const COGNITIVE_CONTEXT_SCHEMA_VERSION: u16 = 2;
@@ -49,12 +49,7 @@ impl Validate for CognitiveFocalView {
         for identity in &self.identities {
             validate_focus_identity(*identity)?;
         }
-        if self
-            .identities
-            .iter()
-            .enumerate()
-            .any(|(index, identity)| self.identities[..index].contains(identity))
-        {
+        if self.identities.iter().enumerate().any(|(index, identity)| self.identities[..index].contains(identity)) {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         for salience in &self.salience {
@@ -90,14 +85,7 @@ impl Default for CognitiveInteroceptiveView {
 
 impl Validate for CognitiveInteroceptiveView {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for value in [
-            self.hunger,
-            self.fatigue,
-            self.pain,
-            self.temperature_stress,
-            self.sleep_pressure,
-            self.energy,
-        ] {
+        for value in [self.hunger, self.fatigue, self.pain, self.temperature_stress, self.sleep_pressure, self.energy] {
             NormalizedScalar::new(value.raw())?;
         }
         Ok(())
@@ -195,10 +183,7 @@ pub struct CognitiveGapView {
 
 impl Default for CognitiveGapView {
     fn default() -> Self {
-        Self {
-            active_gaps: Vec::new(),
-            gap_voltage: NormalizedScalar(0.0),
-        }
+        Self { active_gaps: Vec::new(), gap_voltage: NormalizedScalar(0.0) }
     }
 }
 
@@ -367,8 +352,7 @@ impl Validate for CognitiveCandidateInput {
             if !self.forecast_available
                 || next.candidate_index == self.candidate_index
                 || next.prediction.source_state.values != self.prediction.predicted_successor
-                || next.prediction.source_digest
-                    != next.prediction.source_state.canonical_digest()?
+                || next.prediction.source_digest != next.prediction.source_state.canonical_digest()?
                 || next.prediction.predicted_successor.len() != next.prediction.source_state.len()
             {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -419,10 +403,7 @@ impl Validate for CognitiveProjectionFrame {
             }
         }
         if self.objects.len() > MAX_PERIPHERAL_SUMMARIES
-            || self
-                .objects
-                .windows(2)
-                .any(|pair| pair[0].tracked_object_id >= pair[1].tracked_object_id)
+            || self.objects.windows(2).any(|pair| pair[0].tracked_object_id >= pair[1].tracked_object_id)
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -478,7 +459,6 @@ impl CognitiveContextFrame {
         frame.validate_contract()?;
         Ok(frame)
     }
-
     pub fn apply_topology_context(
         &mut self,
         contribution: &crate::topology::TopologyContextContribution,
@@ -488,13 +468,10 @@ impl CognitiveContextFrame {
             active_concepts: contribution.active_concepts.clone(),
             topology_digest: contribution.topology_digest,
         };
-        self.gap = CognitiveGapView {
-            active_gaps: contribution.active_gaps.clone(),
-            gap_voltage: contribution.gap_voltage,
-        };
+        self.gap =
+            CognitiveGapView { active_gaps: contribution.active_gaps.clone(), gap_voltage: contribution.gap_voltage };
         self.validate_contract()
     }
-
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
         self.canonical_digest_validated()
@@ -617,11 +594,7 @@ impl CognitiveContextFrame {
                     None => builder.write_none(),
                 }
                 builder.write_bool(candidate.forecast_available);
-                for value in [
-                    candidate.concept_match,
-                    candidate.gap_match,
-                    candidate.prior_residual,
-                ] {
+                for value in [candidate.concept_match, candidate.gap_match, candidate.prior_residual] {
                     builder.write_f32(value.raw())?;
                 }
                 for word in candidate.prediction.source_digest {
@@ -645,11 +618,7 @@ impl CognitiveContextFrame {
             builder.write_sequence_len(projection.objects.len());
             for object in &projection.objects {
                 builder.write_u64(object.tracked_object_id.raw());
-                for value in [
-                    object.concept_match,
-                    object.gap_match,
-                    object.prior_residual,
-                ] {
+                for value in [object.concept_match, object.gap_match, object.prior_residual] {
                     builder.write_f32(value.raw())?;
                 }
             }
@@ -665,11 +634,7 @@ impl CognitiveContextFrame {
     pub fn validate_contract_with_validated_projection(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract_inner(false)
     }
-
-    fn validate_contract_inner(
-        &self,
-        validate_projection: bool,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate_contract_inner(&self, validate_projection: bool) -> Result<(), ScaffoldContractError> {
         if self.schema_version != COGNITIVE_CONTEXT_SCHEMA_VERSION {
             return Err(ScaffoldContractError::IncompatibleAbi {
                 kind: crate::SchemaKind::Experience,
@@ -745,14 +710,7 @@ fn write_interoceptive(
     builder: &mut CanonicalDigestBuilder,
     view: CognitiveInteroceptiveView,
 ) -> Result<(), ScaffoldContractError> {
-    for value in [
-        view.hunger,
-        view.fatigue,
-        view.pain,
-        view.temperature_stress,
-        view.sleep_pressure,
-        view.energy,
-    ] {
+    for value in [view.hunger, view.fatigue, view.pain, view.temperature_stress, view.sleep_pressure, view.energy] {
         builder.write_f32(value.raw())?;
     }
     Ok(())
@@ -772,7 +730,6 @@ impl FocusIdentityEncoding for StableFocusIdentity {
             StableFocusIdentity::NeuralStructural(_) => 3,
         }
     }
-
     fn raw(self) -> u64 {
         match self {
             StableFocusIdentity::TrackedObject(id) => id.raw(),

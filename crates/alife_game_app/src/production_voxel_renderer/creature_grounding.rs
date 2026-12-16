@@ -55,17 +55,10 @@ impl RenderedTerrainSurface {
                 quads.insert(tile, [quad[0], quad[1], quad[2], quad[3]]);
             }
         }
-        Self {
-            stride,
-            quads,
-            surface: None,
-        }
+        Self { stride, quads, surface: None }
     }
 
-    pub(super) fn set_surface(
-        &mut self,
-        surface: Option<std::sync::Arc<alife_world::TerrainSurface>>,
-    ) {
+    pub(super) fn set_surface(&mut self, surface: Option<std::sync::Arc<alife_world::TerrainSurface>>) {
         self.surface = surface;
     }
 
@@ -74,12 +67,9 @@ impl RenderedTerrainSurface {
             return surface.height(position.x, position.z);
         }
         let cell = |coordinate: f32| {
-            ((coordinate + self.stride * 0.5 - 0.5) / self.stride).floor() as i32
-                * self.stride as i32
+            ((coordinate + self.stride * 0.5 - 0.5) / self.stride).floor() as i32 * self.stride as i32
         };
-        let [a, b, c, d] = *self
-            .quads
-            .get(&VoxelTileCoord::new(cell(position.x), cell(position.z)))?;
+        let [a, b, c, d] = *self.quads.get(&VoxelTileCoord::new(cell(position.x), cell(position.z)))?;
         let u = ((position.x - a[0]) / self.stride).clamp(0.0, 1.0);
         let v = ((position.z - a[2]) / self.stride).clamp(0.0, 1.0);
         // Match the terrain mesh's two triangles, including corner relief.
@@ -95,27 +85,17 @@ pub(super) fn ground_creatures(
     hand: Option<Res<god_hand::HandInteraction>>,
     surface_mesh: Res<RenderedTerrainSurface>,
     mut roots: bevy::prelude::Query<
-        (
-            &mut Transform,
-            &Fvr04ProductionCreatureVisualMarker,
-            &Children,
-            Option<&hearthling::HearthlingVisual>,
-        ),
+        (&mut Transform, &Fvr04ProductionCreatureVisualMarker, &Children, Option<&hearthling::HearthlingVisual>),
         With<ProductionCreatureAssemblyRoot>,
     >,
     parts: bevy::prelude::Query<(&Transform, &Aabb), Without<ProductionCreatureAssemblyRoot>>,
 ) {
     for (mut root, visual, children, hearthling) in &mut roots {
-        if hand
-            .as_ref()
-            .is_some_and(|h| h.held == Some(visual.stable_id))
-        {
+        if hand.as_ref().is_some_and(|h| h.held == Some(visual.stable_id)) {
             continue;
         }
         let mut lowest = f32::INFINITY;
-        let mut surface = surface_mesh
-            .height(root.translation)
-            .unwrap_or(visual.surface_height);
+        let mut surface = surface_mesh.height(root.translation).unwrap_or(visual.surface_height);
         if let Some(hearthling) = hearthling {
             // The Blender clips keep their lowest deformed vertex at local Y=0.
             // Sample both contacts on the same triangles used by the terrain renderer.
@@ -136,8 +116,7 @@ pub(super) fn ground_creatures(
             };
             let bounds = CreatureVisualBounds::new(aabb.min().to_array(), aabb.max().to_array());
             for corner in bounds.corners() {
-                let point =
-                    root.rotation * (root.scale * part.transform_point(Vec3::from_array(corner)));
+                let point = root.rotation * (root.scale * part.transform_point(Vec3::from_array(corner)));
                 lowest = lowest.min(point.y);
                 if let Some(height) = surface_mesh.height(root.translation + point) {
                     surface = surface.max(height);

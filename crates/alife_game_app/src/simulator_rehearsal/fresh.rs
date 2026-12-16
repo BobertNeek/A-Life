@@ -19,11 +19,7 @@ struct SetupError {
 }
 
 impl SetupContext {
-    pub(super) fn stage<T, E>(
-        &self,
-        stage: &'static str,
-        result: std::result::Result<T, E>,
-    ) -> Result<T>
+    pub(super) fn stage<T, E>(&self, stage: &'static str, result: std::result::Result<T, E>) -> Result<T>
     where
         E: Into<Box<dyn std::error::Error>>,
     {
@@ -43,10 +39,8 @@ pub(super) fn prepare_scene(
     asset: &FoundationWeightAsset,
     context: &SetupContext,
 ) -> Result<(alife_world::CanonicalNewGame, WorldEntityId)> {
-    let mut config = context.stage(
-        "new-game configuration",
-        alife_world::CanonicalNewGameConfig::phase3(context.seed, 1),
-    )?;
+    let mut config =
+        context.stage("new-game configuration", alife_world::CanonicalNewGameConfig::phase3(context.seed, 1))?;
     config.brain_class = BrainScaleTier::Standard2048;
     config.founder_seed_base = context.founder;
     config.sensor_profile = asset.manifest().sensor_profile();

@@ -11,11 +11,7 @@ impl HeadlessWorld {
         speed: f32,
         duration: f32,
     ) -> Option<Vec3f> {
-        if !speed.is_finite()
-            || speed < 0.0
-            || !duration.is_finite()
-            || !(0.0..=1.0).contains(&duration)
-        {
+        if !speed.is_finite() || speed < 0.0 || !duration.is_finite() || !(0.0..=1.0).contains(&duration) {
             return None;
         }
         let length = |p| {

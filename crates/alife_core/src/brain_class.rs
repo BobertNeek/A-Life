@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    require_current_version, BrainClassId, LobeKind, LobeLayout, RoutingMatrix,
-    ScaffoldContractError, SchemaKind, SchemaVersions,
+    require_current_version, BrainClassId, LobeKind, LobeLayout, RoutingMatrix, ScaffoldContractError, SchemaKind,
+    SchemaVersions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,7 +34,6 @@ impl BrainScaleTier {
             BrainScaleTier::ResearchCustom => None,
         }
     }
-
     pub const fn default_class_id(self) -> BrainClassId {
         BrainClassId(match self {
             BrainScaleTier::Nano512 => 1,
@@ -48,7 +47,6 @@ impl BrainScaleTier {
             BrainScaleTier::ResearchCustom => 65_535,
         })
     }
-
     pub const fn is_near_term_gpu_class(self) -> bool {
         matches!(
             self,
@@ -91,11 +89,8 @@ impl BrainClassSpec {
     pub fn for_tier(tier: BrainScaleTier) -> Self {
         Self::try_for_tier(tier).expect("ResearchCustom requires BrainClassSpec::research_custom")
     }
-
     pub fn try_for_tier(tier: BrainScaleTier) -> Result<Self, ScaffoldContractError> {
-        let neuron_count = tier
-            .neuron_count()
-            .ok_or(ScaffoldContractError::MissingCanonicalNeuronCount)?;
+        let neuron_count = tier.neuron_count().ok_or(ScaffoldContractError::MissingCanonicalNeuronCount)?;
         let lobe_layout = LobeLayout::reference_for_neuron_count(neuron_count)?;
         Self::from_parts(
             tier.default_class_id(),
@@ -105,11 +100,7 @@ impl BrainClassSpec {
             lobe_layout,
         )
     }
-
-    pub fn research_custom(
-        id: BrainClassId,
-        neuron_count: u32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn research_custom(id: BrainClassId, neuron_count: u32) -> Result<Self, ScaffoldContractError> {
         let lobe_layout = LobeLayout::reference_for_neuron_count(neuron_count)?;
         let spec = Self::from_parts(
             id,
@@ -121,7 +112,6 @@ impl BrainClassSpec {
         spec.validate()?;
         Ok(spec)
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.id.validate()?;
         if self.neuron_count < 512 {
@@ -138,15 +128,10 @@ impl BrainClassSpec {
         {
             return Err(ScaffoldContractError::BrainClassAlignment);
         }
-
-        self.lobe_layout
-            .validate_for_neuron_count(self.neuron_count)?;
+        self.lobe_layout.validate_for_neuron_count(self.neuron_count)?;
         self.routing_matrix.validate_for_layout(&self.lobe_layout)?;
-
-        let motor_region = self
-            .lobe_layout
-            .region(LobeKind::ActionPlanning)
-            .ok_or(ScaffoldContractError::LobeRangeCoverage)?;
+        let motor_region =
+            self.lobe_layout.region(LobeKind::ActionPlanning).ok_or(ScaffoldContractError::LobeRangeCoverage)?;
         if !motor_region.enabled
             || self.motor_logical_nodes != motor_region.len
             || self.motor_logical_nodes == 0
@@ -156,23 +141,18 @@ impl BrainClassSpec {
         {
             return Err(ScaffoldContractError::LobeAlignment);
         }
-
         require_current_version(SchemaKind::NeuralProjection, self.routing_schema_version)?;
         Ok(())
     }
-
     pub fn lobe_by_neuron_index(&self, neuron_index: u32) -> Option<&crate::LobeRegion> {
         self.lobe_layout.lobe_by_neuron_index(neuron_index)
     }
-
     pub fn lobe_regions(&self) -> impl Iterator<Item = &crate::LobeRegion> {
         self.lobe_layout.iter_regions()
     }
-
     pub fn routing_masks(&self) -> &[crate::RoutingMask] {
         self.routing_matrix.masks()
     }
-
     fn from_parts(
         id: BrainClassId,
         tier: BrainScaleTier,
@@ -180,10 +160,8 @@ impl BrainClassSpec {
         compute_budget: BrainComputeBudget,
         lobe_layout: LobeLayout,
     ) -> Result<Self, ScaffoldContractError> {
-        let motor_logical_nodes = lobe_layout
-            .region(LobeKind::ActionPlanning)
-            .ok_or(ScaffoldContractError::LobeRangeCoverage)?
-            .len;
+        let motor_logical_nodes =
+            lobe_layout.region(LobeKind::ActionPlanning).ok_or(ScaffoldContractError::LobeRangeCoverage)?.len;
         let routing_matrix = RoutingMatrix::canonical_for_layout(&lobe_layout);
         let spec = Self {
             id,
@@ -212,11 +190,7 @@ impl BrainComputeBudget {
             BrainScaleTier::Nano512 => (
                 8_192,
                 64,
-                vec![
-                    LobeKind::InteroceptiveMotivational,
-                    LobeKind::PerceptualIntegration,
-                    LobeKind::ActionPlanning,
-                ],
+                vec![LobeKind::InteroceptiveMotivational, LobeKind::PerceptualIntegration, LobeKind::ActionPlanning],
             ),
             BrainScaleTier::Small1024 => (
                 16_384,
@@ -270,7 +244,6 @@ impl BrainComputeBudget {
                 return Self::for_custom(neuron_count);
             }
         };
-
         Self {
             max_active_synapses,
             max_active_tiles,
@@ -278,7 +251,6 @@ impl BrainComputeBudget {
             max_replay_events: replay_events_for_neuron_count(neuron_count),
         }
     }
-
     pub fn for_custom(neuron_count: u32) -> Self {
         Self {
             max_active_synapses: neuron_count.saturating_mul(16),
@@ -295,10 +267,7 @@ impl BrainComputeBudget {
 }
 
 fn padded_motor_stride(logical_nodes: u32) -> u32 {
-    logical_nodes
-        .checked_next_power_of_two()
-        .unwrap_or_else(|| logical_nodes.div_ceil(16) * 16)
-        .max(16)
+    logical_nodes.checked_next_power_of_two().unwrap_or_else(|| logical_nodes.div_ceil(16) * 16).max(16)
 }
 
 fn replay_events_for_neuron_count(neuron_count: u32) -> u32 {

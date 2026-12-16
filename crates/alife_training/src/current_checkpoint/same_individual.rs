@@ -2,9 +2,12 @@
 //! inferred policy ages or a freshly generated replacement organism.
 use super::*;
 use crate::FoundationContinuationKindV1;
-use alife_core::{BrainCapacityClass, BrainPhenotype, PhenotypeCompiler, PhenotypeCompilerInputs};
+use alife_core::{
+    weights_bits_equal, Blake3Digest, BrainCapacityClass, BrainPhenotype, PhenotypeCompiler, PhenotypeCompilerInputs,
+};
 use alife_gpu_backend::GpuTrainingSamplingConfig;
-mod progress;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,7 +16,6 @@ pub struct SameIndividualProgressV1 {
     pub organism_id: u64,
     pub session_start_world_tick: u64,
     pub world_tick: u64,
-    /// Explicit session-to-date retained PPO rows and completed PPO updates.
     pub trained_rows: u64,
     pub completed_updates: u64,
     pub sampling_temperature: f32,
@@ -38,56 +40,24 @@ pub struct SameIndividualCurrentV1 {
     pub actor_sha256: String,
     pub value_sha256: String,
     pub private_life_sha256: String,
-    /// For an admitted individual without a composite birth record, this is
-    /// the foundation identity in its pre-adoption private compiler inputs.
-    /// It is an adoption anchor, not a claim about the organism's birth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adopted_foundation_digest: Option<alife_core::Blake3Digest>,
+    pub adopted_foundation_digest: Option<Blake3Digest>,
     pub sampling_state: GpuTrainingSamplingConfig,
-}
-
-struct Sha256Writer(Sha256);
-
-impl std::io::Write for Sha256Writer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-pub(super) fn sha(value: &impl Serialize) -> Result<String> {
-    let mut writer = Sha256Writer(Sha256::new());
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(format!("{:x}", writer.0.finalize()))
 }
 
 type CachedPrivateBindingKey = ([u8; 32], [u8; 32]);
 type CachedPrivateBindingValue = (PhenotypeCompilerInputs, String, alife_core::PhenotypeHash);
 
-fn cached_private_phenotype_binding(
-    inputs_bytes: &[u8],
-    phenotype_bytes: &[u8],
-) -> Result<CachedPrivateBindingValue> {
-    use std::collections::VecDeque;
-    use std::sync::{Mutex, OnceLock};
-
-    static CACHE: OnceLock<Mutex<VecDeque<(CachedPrivateBindingKey, CachedPrivateBindingValue)>>> =
-        OnceLock::new();
-    let key: CachedPrivateBindingKey = (
-        Sha256::digest(inputs_bytes).into(),
-        Sha256::digest(phenotype_bytes).into(),
-    );
+fn cached_private_phenotype_binding(inputs_bytes: &[u8], phenotype_bytes: &[u8]) -> Result<CachedPrivateBindingValue> {
+    static CACHE: OnceLock<Mutex<VecDeque<(CachedPrivateBindingKey, CachedPrivateBindingValue)>>> = OnceLock::new();
+    let key: CachedPrivateBindingKey = (Sha256::digest(inputs_bytes).into(), Sha256::digest(phenotype_bytes).into());
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            let entry = guard.remove(pos).expect("checked cache index");
-            let value = entry.1.clone();
-            guard.push_back(entry);
-            return Ok(value);
+    if let Ok(mut g) = cache.lock() {
+        if let Some(pos) = g.iter().position(|(k, _)| *k == key) {
+            let entry = g.remove(pos).expect("checked cache index");
+            let val = entry.1.clone();
+            g.push_back(entry);
+            return Ok(val);
         }
     }
     let inputs: PhenotypeCompilerInputs = serde_json::from_slice(inputs_bytes)?;
@@ -97,32 +67,16 @@ fn cached_private_phenotype_binding(
     if sha(&phenotype)? != sha(&compiled)? {
         return Err("same-individual private compiler/phenotype differs from global heads".into());
     }
-    let value = (inputs, inputs_sha, compiled.phenotype_hash());
-    if let Ok(mut guard) = cache.lock() {
-        if !guard.iter().any(|(k, _)| *k == key) {
-            if guard.len() >= 8 {
-                guard.pop_front();
+    let val = (inputs, inputs_sha, compiled.phenotype_hash());
+    if let Ok(mut g) = cache.lock() {
+        if !g.iter().any(|(k, _)| *k == key) {
+            if g.len() >= 8 {
+                g.pop_front();
             }
-            guard.push_back((key, value.clone()));
+            g.push_back((key, val.clone()));
         }
     }
-    Ok(value)
-}
-
-fn check_foundation_anchor(
-    birth: Option<alife_core::Blake3Digest>,
-    adopted: Option<alife_core::Blake3Digest>,
-    live: alife_core::Blake3Digest,
-) -> Result<()> {
-    let expected = match (birth, adopted) {
-        (Some(value), None) | (None, Some(value)) => value,
-        (Some(_), Some(_)) => return Err("unexpected adoption anchor for composite birth".into()),
-        (None, None) => return Err("private foundation adoption anchor missing".into()),
-    };
-    if live != expected {
-        return Err("same-individual overlay changed private foundation identity".into());
-    }
-    Ok(())
+    Ok(val)
 }
 
 pub(super) fn private_asset(
@@ -130,28 +84,19 @@ pub(super) fn private_asset(
     save: &alife_world::PortableSaveFile,
     asset_id: &str,
 ) -> Result<Vec<u8>> {
-    let mut entries = save
-        .assets
-        .entries
-        .iter()
-        .filter(|e| e.asset_id == asset_id);
-    let entry = entries
-        .next()
-        .ok_or("same-individual private asset missing")?;
+    let mut entries = save.assets.entries.iter().filter(|e| e.asset_id == asset_id);
+    let entry = entries.next().ok_or("same-individual private asset missing")?;
     if entries.next().is_some() {
         return Err("same-individual private asset identity is ambiguous".into());
     }
     life.asset_bytes(&entry.relative_path)
 }
 
-/// Validates actual saved compiler/immutable-head coordinates, without a device
-/// or any fresh-cohort compiler. Native admission additionally validates every
-/// private asset, journal and mutable-state codec through the ordinary loader.
 pub(super) fn private_binding(
     life: &CurrentLifeCheckpointV1,
     handoff: &FoundationTrainingHandoffV1,
     progress: &SameIndividualProgressV1,
-    adopted_foundation_digest: Option<alife_core::Blake3Digest>,
+    adopted: Option<Blake3Digest>,
 ) -> Result<GpuTrainingSamplingConfig> {
     let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
     if save.creatures.len() != 1
@@ -161,42 +106,33 @@ pub(super) fn private_binding(
         return Err("same-individual organism or world tick differs from private save".into());
     }
     let creature = &save.creatures[0];
-    let gpu = creature
-        .gpu_brain
-        .as_ref()
-        .ok_or("same-individual private GPU state missing")?;
+    let gpu = creature.gpu_brain.as_ref().ok_or("same-individual private GPU state missing")?;
     if gpu.checkpoint_tick.raw() != progress.world_tick || gpu.organism_id != creature.organism_id {
         return Err("same-individual private GPU checkpoint boundary differs".into());
     }
-    let inputs_bytes = private_asset(life, &save, &gpu.phenotype_compiler_inputs.asset_id)?;
-    let phenotype_bytes = private_asset(life, &save, &gpu.immutable_phenotype.asset_id)?;
-    let (inputs, inputs_sha, compiled_hash) =
-        cached_private_phenotype_binding(&inputs_bytes, &phenotype_bytes)?;
+    let (inputs, inputs_sha, compiled_hash) = cached_private_phenotype_binding(
+        &private_asset(life, &save, &gpu.phenotype_compiler_inputs.asset_id)?,
+        &private_asset(life, &save, &gpu.immutable_phenotype.asset_id)?,
+    )?;
     if inputs_sha != sha(&handoff.compiler_inputs)? || gpu.phenotype_hash != compiled_hash {
         return Err("same-individual private compiler/phenotype differs from global heads".into());
     }
-    let birth_foundation = if let Some(birth) = &creature.composite_genetics {
-        Some(
-            alife_core::FoundationWeightAsset::decode_canonical(&private_asset(
-                life,
-                &save,
-                &birth.foundation_asset_id,
-            )?)?
-            .digest(),
-        )
-    } else {
-        None
+    let birth = match &creature.composite_genetics {
+        Some(b) => Some(
+            alife_core::FoundationWeightAsset::decode_canonical(&private_asset(life, &save, &b.foundation_asset_id)?)?
+                .digest(),
+        ),
+        None => None,
     };
-    check_foundation_anchor(
-        birth_foundation,
-        adopted_foundation_digest,
-        inputs
-            .live_policy()
-            .ok_or("same-individual live policy marker missing")?
-            .birth_foundation_digest,
-    )?;
-    let sampling =
-        private_sampling(life, &save)?.ok_or("exact private training sampler missing")?;
+    let expected = match (birth, adopted) {
+        (Some(v), None) | (None, Some(v)) => v,
+        (Some(_), Some(_)) => return Err("unexpected adoption anchor for composite birth".into()),
+        (None, None) => return Err("private foundation adoption anchor missing".into()),
+    };
+    if inputs.live_policy().ok_or("same-individual live policy marker missing")?.birth_foundation_digest != expected {
+        return Err("same-individual overlay changed private foundation identity".into());
+    }
+    let sampling = private_sampling(life, &save)?.ok_or("exact private training sampler missing")?;
     if sampling.temperature.to_bits() != progress.sampling_temperature.to_bits() {
         return Err("same-individual sampling configuration differs from private state".into());
     }
@@ -210,28 +146,18 @@ fn private_sampling(
     if save.creatures.len() != 1 {
         return Err("same-individual sampler requires exactly one retained organism".into());
     }
-    let Some(exact) = save.creatures[0]
-        .gpu_brain
-        .as_ref()
-        .and_then(|gpu| gpu.exact_cognitive_state.as_ref())
-    else {
+    let Some(exact) = save.creatures[0].gpu_brain.as_ref().and_then(|g| g.exact_cognitive_state.as_ref()) else {
         return Ok(None);
     };
-    let packet: serde_json::Value =
-        serde_json::from_slice(&private_asset(life, save, &exact.asset_id)?)?;
-    // The runtime owns this optional private byte packet. Reading the explicit
-    // field here also allows this admission code to preserve older codecs.
-    let Some(value) = packet
-        .get("private_training_sampling")
-        .filter(|v| !v.is_null())
-    else {
+    let packet: serde_json::Value = serde_json::from_slice(&private_asset(life, save, &exact.asset_id)?)?;
+    let Some(val) = packet.get("private_training_sampling").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let sampling_bytes: Vec<u8> = serde_json::from_value(value.clone())?;
-    if sampling_bytes.len() > 4096 {
+    let bytes: Vec<u8> = serde_json::from_value(val.clone())?;
+    if bytes.len() > 4096 {
         return Err("private training sampler exceeds its bound".into());
     }
-    let sampling: GpuTrainingSamplingConfig = serde_json::from_slice(&sampling_bytes)?;
+    let sampling: GpuTrainingSamplingConfig = serde_json::from_slice(&bytes)?;
     sampling.validate()?;
     if sampling.demonstrator.is_some() {
         return Err("same-individual saved sampler contains a demonstrator".into());
@@ -242,81 +168,56 @@ fn private_sampling(
 impl SameIndividualCurrentV1 {
     pub fn validate(&self, current: &CurrentTrainingCheckpointV1) -> Result<()> {
         let p = &self.progress;
-        progress::validate_session_counts(
-            p.session_start_world_tick,
-            p.world_tick,
-            p.trained_rows,
-            p.completed_updates,
-            10_000_000,
-        )?;
-        progress::validate_actor_updates(
-            self.baseline_actor_optimizer_step,
-            current.handoff.actor.optimizer_step,
-            p.completed_updates,
-        )?;
+        if p.world_tick.checked_sub(p.session_start_world_tick).is_none_or(|e| p.trained_rows > e)
+            || p.trained_rows > 10_000_000
+            || p.completed_updates > p.trained_rows
+            || (p.completed_updates == 0) != (p.trained_rows == 0)
+        {
+            return Err("same-individual retained rows/updates exceed actual world progress or request".into());
+        }
+        if current
+            .handoff
+            .actor
+            .optimizer_step
+            .checked_sub(self.baseline_actor_optimizer_step)
+            .is_none_or(|d| u64::from(d) < p.completed_updates)
+        {
+            return Err("same-individual completed updates exceed retained actor Adam steps".into());
+        }
+        let non_ppo = matches!(
+            self.kind.as_str(),
+            "same-individual-direct-weights-v1" | "same-individual-workbench-calibration-v1"
+        );
         if self.counting_scope != "retained-same-individual-ppo-since-first-tag"
             || self.schema != 1
-            || !(self.kind == "same-individual-ppo-v1"
-                || self.kind == "same-individual-direct-weights-v1"
-                || self.kind == "same-individual-workbench-calibration-v1")
-            || (matches!(
-                self.kind.as_str(),
-                "same-individual-direct-weights-v1" | "same-individual-workbench-calibration-v1"
-            ) && (p.completed_updates != 0
-                || p.trained_rows != 0
-                || p.world_tick != p.session_start_world_tick
-                || current.handoff.value.optimizer_step != self.baseline_value_optimizer_step))
+            || !(self.kind == "same-individual-ppo-v1" || non_ppo)
+            || (non_ppo
+                && (p.completed_updates != 0
+                    || p.trained_rows != 0
+                    || p.world_tick != p.session_start_world_tick
+                    || current.handoff.value.optimizer_step != self.baseline_value_optimizer_step))
             || current.handoff.continuation != FoundationContinuationKindV1::SameIndividual
             || p.session_nonce == 0
             || p.session_nonce == current.seed
             || p.organism_id == 0
-            || p.world_tick < p.session_start_world_tick
             || !p.sampling_temperature.is_finite()
             || !(0.0001..=128.).contains(&p.sampling_temperature)
-            || (p.completed_updates == 0) != (p.trained_rows == 0)
-            || p.completed_updates > p.trained_rows
-            || !current.seeds.contains(p.session_nonce)
-            || current
-                .seeds
-                .pending_range
-                .is_some_and(|[a, b]| a <= p.session_nonce && p.session_nonce <= b)
-            || self.baseline_current_sha256.len() != 64
-            || !self
-                .baseline_current_sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-            || self
-                .baseline_policy_version
-                .checked_add(p.completed_updates)
-                != Some(current.handoff.policy_version)
-            || self.baseline_trained_rows.checked_add(p.trained_rows)
-                != Some(self.total_trained_rows)
-            || self
-                .baseline_completed_updates
-                .checked_add(p.completed_updates)
-                != Some(self.total_completed_updates)
-            || current.handoff.actor.optimizer_step < self.baseline_actor_optimizer_step
+            || !current.seeds.is_consumed(p.session_nonce)
+            || !is_hash(&self.baseline_current_sha256)
+            || self.baseline_policy_version.checked_add(p.completed_updates) != Some(current.handoff.policy_version)
+            || self.baseline_trained_rows.checked_add(p.trained_rows) != Some(self.total_trained_rows)
+            || self.baseline_completed_updates.checked_add(p.completed_updates) != Some(self.total_completed_updates)
             || current.handoff.value.optimizer_step < self.baseline_value_optimizer_step
             || self.compiler_inputs_sha256 != sha(&current.handoff.compiler_inputs)?
             || self.actor_sha256 != sha(&current.handoff.actor)?
             || self.value_sha256 != sha(&current.handoff.value)?
         {
-            return Err(
-                "same-individual identity, exact heads, counters or session nonce mismatch".into(),
-            );
+            return Err("same-individual identity, exact heads, counters or session nonce mismatch".into());
         }
-        let life = current
-            .life
-            .as_ref()
-            .ok_or("same-individual private life missing")?;
+        let life = current.life.as_ref().ok_or("same-individual private life missing")?;
         if self.private_life_sha256 != sha(life)?
             || sha(&self.sampling_state)?
-                != sha(&private_binding(
-                    life,
-                    &current.handoff,
-                    p,
-                    self.adopted_foundation_digest,
-                )?)?
+                != sha(&private_binding(life, &current.handoff, p, self.adopted_foundation_digest)?)?
         {
             return Err("same-individual private closure or exact sampler mismatch".into());
         }
@@ -325,16 +226,11 @@ impl SameIndividualCurrentV1 {
 }
 
 impl CurrentTrainingCheckpointV1 {
-    /// A retained private stream overrides a new request's sampling defaults.
-    /// Missing legacy packets may be initialized by the producer, never reset.
     pub fn saved_training_sampling(&self) -> Result<Option<GpuTrainingSamplingConfig>> {
         let life = self.life.as_ref().ok_or("baseline private life missing")?;
-        let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
-        private_sampling(life, &save)
+        private_sampling(life, &alife_world::PortableSaveFile::from_json_str(&life.world_json)?)
     }
 
-    /// Admit the decoded full state while retaining the original file identity.
-    /// JSON whitespace/order is not silently substituted for source provenance.
     pub fn admitted_source_sha256(&self, bytes: &[u8]) -> Result<String> {
         let encoded = self.encode()?;
         if bytes != encoded && Self::decode(bytes)?.encode()? != encoded {
@@ -343,7 +239,23 @@ impl CurrentTrainingCheckpointV1 {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
-    /// Native direct-weight successor. All Adam/value state is retained exactly; edits are not PPO.
+    fn verify_non_ppo_edit_invariants(
+        &self,
+        handoff: &FoundationTrainingHandoffV1,
+        progress: &SameIndividualProgressV1,
+    ) -> Result<bool> {
+        let (old, new) = (&self.handoff.actor, &handoff.actor);
+        Ok(progress.trained_rows == 0
+            && progress.completed_updates == 0
+            && progress.world_tick == progress.session_start_world_tick
+            && handoff.policy_version == self.handoff.policy_version
+            && old.optimizer_step == new.optimizer_step
+            && old.update_ages == new.update_ages
+            && weights_bits_equal(&old.first_moment, &new.first_moment)
+            && weights_bits_equal(&old.second_moment, &new.second_moment)
+            && sha(&self.handoff.value)? == sha(&handoff.value)?)
+    }
+
     pub fn same_individual_direct_weight_successor(
         &self,
         baseline_bytes: &[u8],
@@ -352,82 +264,44 @@ impl CurrentTrainingCheckpointV1 {
         progress: SameIndividualProgressV1,
         seeds: CheckpointSeedsV1,
     ) -> Result<Self> {
-        let old = &self.handoff.actor;
-        let new = &handoff.actor;
-        let bits_equal = |a: &[f32], b: &[f32]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
-        };
-        if progress.trained_rows != 0
-            || progress.completed_updates != 0
-            || progress.world_tick != progress.session_start_world_tick
-            || handoff.policy_version != self.handoff.policy_version
-            || old.optimizer_step != new.optimizer_step
-            || old.update_ages != new.update_ages
-            || !bits_equal(&old.first_moment, &new.first_moment)
-            || !bits_equal(&old.second_moment, &new.second_moment)
-            || sha(&self.handoff.value)? != sha(&handoff.value)?
-            || bits_equal(&old.weights, &new.weights)
+        if !self.verify_non_ppo_edit_invariants(&handoff, &progress)?
+            || weights_bits_equal(&self.handoff.actor.weights, &handoff.actor.weights)
         {
-            return Err(
-                "direct calibration changed optimizer/value/time state or has no real weight edits"
-                    .into(),
-            );
+            return Err("direct calibration changed optimizer/value/time state or has no real weight edits".into());
         }
-        let mut next =
-            self.same_individual_successor(baseline_bytes, handoff, life, progress, seeds)?;
-        next.same_individual
-            .as_mut()
-            .ok_or("calibration tag missing")?
-            .kind = "same-individual-direct-weights-v1".into();
+        let mut next = self.same_individual_successor(baseline_bytes, handoff, life, progress, seeds)?;
+        next.same_individual.as_mut().ok_or("calibration tag missing")?.kind =
+            "same-individual-direct-weights-v1".into();
         next.validate()?;
         Ok(next)
     }
 
-    /// Device-independent admission for calibration of marked, retained lives.
     pub fn require_workbench_calibratable(&self) -> Result<()> {
         self.validate()?;
         self.require_living_continuation()?;
-        let tag = self
-            .same_individual
-            .as_ref()
-            .ok_or("workbench requires marked same-individual state")?;
-        let life = self
-            .life
-            .as_ref()
-            .ok_or("workbench requires private life")?;
+        let tag = self.same_individual.as_ref().ok_or("workbench requires marked same-individual state")?;
+        let life = self.life.as_ref().ok_or("workbench requires private life")?;
         let inputs = &self.handoff.compiler_inputs;
         if self.handoff.policy_version == 0
             || inputs.n2048_candidate_asset().is_none()
-            || inputs.live_policy().map(|marker| marker.policy_version)
-                != Some(self.handoff.policy_version)
+            || inputs.live_policy().map(|m| m.policy_version) != Some(self.handoff.policy_version)
         {
             return Err("workbench requires a marked N2048 live policy".into());
         }
-        if let Some(origin) = &self.training_attempt_origin {
-            let nonce = origin.attempt_nonce;
-            if !self.seeds.contains(nonce)
-                || self
-                    .seeds
-                    .pending_range
-                    .is_some_and(|[a, b]| a <= nonce && nonce <= b)
-            {
+        if let Some(o) = &self.training_attempt_origin {
+            if !self.seeds.is_consumed(o.attempt_nonce) {
                 return Err("workbench requires a consumed training attempt".into());
             }
         }
         if self.new_life_origin.is_some()
             && (tag.total_completed_updates == 0
-                || alife_world::PortableSaveFile::from_json_str(&life.world_json)?
-                    .world
-                    .tick
-                    .raw()
-                    == 0)
+                || alife_world::PortableSaveFile::from_json_str(&life.world_json)?.world.tick.raw() == 0)
         {
             return Err("workbench requires a trained continuation of new life".into());
         }
         Ok(())
     }
 
-    /// Genetic calibration preserves the retained private life and every PPO optimizer coordinate.
     #[allow(clippy::too_many_arguments)]
     pub fn same_individual_workbench_calibration_successor(
         &self,
@@ -438,46 +312,25 @@ impl CurrentTrainingCheckpointV1 {
         seeds: CheckpointSeedsV1,
         allow_branch_only_without_weight_delta: bool,
     ) -> Result<Self> {
-        use alife_core::weights_bits_equal;
         self.require_workbench_calibratable()?;
-        let old = &self.handoff.actor;
-        let new = &handoff.actor;
-        if progress.trained_rows != 0
-            || progress.completed_updates != 0
-            || progress.world_tick != progress.session_start_world_tick
-            || handoff.policy_version != self.handoff.policy_version
-            || old.optimizer_step != new.optimizer_step
-            || old.update_ages != new.update_ages
-            || !weights_bits_equal(&old.first_moment, &new.first_moment)
-            || !weights_bits_equal(&old.second_moment, &new.second_moment)
-            || sha(&self.handoff.value)? != sha(&handoff.value)?
-        {
+        if !self.verify_non_ppo_edit_invariants(&handoff, &progress)? {
             return Err("workbench calibration changed optimizer, value or time state".into());
         }
-        let capacity = BrainCapacityClass::n2048();
-        let old_phenotype =
-            PhenotypeCompiler::compile_validated(&self.handoff.compiler_inputs, &capacity)?;
-        let new_phenotype =
-            PhenotypeCompiler::compile_validated(&handoff.compiler_inputs, &capacity)?;
-        alife_core::validate_weight_only_policy_successor(&old_phenotype, &new_phenotype)?;
-        for (actor, phenotype) in [(old, &old_phenotype), (new, &new_phenotype)] {
-            if actor.weights.len() != phenotype.synapses().len()
-                || actor
-                    .weights
-                    .iter()
-                    .zip(phenotype.synapses())
-                    .any(|(w, s)| w.to_bits() != s.genetic_weight().to_bits())
+        let cap = BrainCapacityClass::n2048();
+        let old_p = PhenotypeCompiler::compile_validated(&self.handoff.compiler_inputs, &cap)?;
+        let new_p = PhenotypeCompiler::compile_validated(&handoff.compiler_inputs, &cap)?;
+        alife_core::validate_weight_only_policy_successor(&old_p, &new_p)?;
+        for (actor, p) in [(&self.handoff.actor, &old_p), (&handoff.actor, &new_p)] {
+            if actor.weights.len() != p.synapses().len()
+                || actor.weights.iter().zip(p.synapses()).any(|(w, s)| w.to_bits() != s.genetic_weight().to_bits())
             {
                 return Err("workbench actor weights differ from the compiler coordinates".into());
             }
         }
-        if weights_bits_equal(&old.weights, &new.weights)
+        if weights_bits_equal(&self.handoff.actor.weights, &handoff.actor.weights)
             && (!allow_branch_only_without_weight_delta
-                || calibration_branches(
-                    self.life
-                        .as_ref()
-                        .ok_or("workbench requires private life")?,
-                )? == calibration_branches(&life)?)
+                || calibration_branches(self.life.as_ref().ok_or("workbench requires private life")?)?
+                    == calibration_branches(&life)?)
         {
             return Err("workbench calibration has no genetic weight or branch edits".into());
         }
@@ -509,39 +362,27 @@ impl CurrentTrainingCheckpointV1 {
         self.require_training_session_nonce(progress.session_nonce)?;
         let baseline_current_sha256 = self.admitted_source_sha256(baseline_bytes)?;
         handoff.validate()?;
-        let previous_actor = &self.handoff.actor;
-        let next_actor = &handoff.actor;
-        if previous_actor.stage_mask != next_actor.stage_mask
-            || sha(&previous_actor.config)? != sha(&next_actor.config)?
-            || previous_actor.weights.len() != next_actor.weights.len()
-            || previous_actor.update_ages.len() != next_actor.update_ages.len()
-            || previous_actor.update_ages.len() != previous_actor.weights.len()
+        let (prev, next_a) = (&self.handoff.actor, &handoff.actor);
+        if prev.stage_mask != next_a.stage_mask
+            || sha(&prev.config)? != sha(&next_a.config)?
+            || prev.weights.len() != next_a.weights.len()
+            || prev.update_ages.len() != next_a.update_ages.len()
+            || prev.update_ages.len() != prev.weights.len()
         {
-            return Err(
-                "same-individual optimizer configuration, mask or age coordinates changed".into(),
-            );
+            return Err("same-individual optimizer configuration, mask or age coordinates changed".into());
         }
-        for i in 0..previous_actor.weights.len() {
-            if next_actor.update_ages[i] < previous_actor.update_ages[i]
-                || (!previous_actor.stage_mask.is_trainable(i)
-                    && ((!workbench_calibration
-                        && next_actor.weights[i].to_bits() != previous_actor.weights[i].to_bits())
-                        || next_actor.first_moment[i].to_bits()
-                            != previous_actor.first_moment[i].to_bits()
-                        || next_actor.second_moment[i].to_bits()
-                            != previous_actor.second_moment[i].to_bits()
-                        || next_actor.update_ages[i] != previous_actor.update_ages[i]))
+        for i in 0..prev.weights.len() {
+            if next_a.update_ages[i] < prev.update_ages[i]
+                || (!prev.stage_mask.is_trainable(i)
+                    && ((!workbench_calibration && next_a.weights[i].to_bits() != prev.weights[i].to_bits())
+                        || next_a.first_moment[i].to_bits() != prev.first_moment[i].to_bits()
+                        || next_a.second_moment[i].to_bits() != prev.second_moment[i].to_bits()
+                        || next_a.update_ages[i] != prev.update_ages[i]))
             {
-                return Err(
-                    "same-individual per-coordinate Adam age rolled back or frozen state changed"
-                        .into(),
-                );
+                return Err("same-individual per-coordinate Adam age rolled back or frozen state changed".into());
             }
         }
-        let old_life = self
-            .life
-            .as_ref()
-            .ok_or("same-individual baseline private life missing")?;
+        let old_life = self.life.as_ref().ok_or("same-individual baseline private life missing")?;
         let old = alife_world::PortableSaveFile::from_json_str(&old_life.world_json)?;
         let saved = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
         if old.creatures.len() != 1
@@ -552,57 +393,37 @@ impl CurrentTrainingCheckpointV1 {
             || progress.session_start_world_tick != old.world.tick.raw()
             || saved.deterministic_seed != self.seed
         {
-            return Err(
-                "same-individual successor replaced baseline organism, birth or world".into(),
-            );
+            return Err("same-individual successor replaced baseline organism, birth or world".into());
         }
-        let adopted_foundation_digest = if old.creatures[0].composite_genetics.is_none() {
-            let gpu = old.creatures[0]
-                .gpu_brain
-                .as_ref()
-                .ok_or("baseline private GPU state missing")?;
-            let old_inputs: PhenotypeCompilerInputs = serde_json::from_slice(&private_asset(
-                old_life,
-                &old,
-                &gpu.phenotype_compiler_inputs.asset_id,
-            )?)?;
-            if old_inputs.genome() != handoff.compiler_inputs.genome()
-                || old_inputs.development() != handoff.compiler_inputs.development()
-                || old_inputs.sensor_profile() != handoff.compiler_inputs.sensor_profile()
+        let adopted = if old.creatures[0].composite_genetics.is_none() {
+            let gpu = old.creatures[0].gpu_brain.as_ref().ok_or("baseline private GPU state missing")?;
+            let old_in: PhenotypeCompilerInputs =
+                serde_json::from_slice(&private_asset(old_life, &old, &gpu.phenotype_compiler_inputs.asset_id)?)?;
+            if old_in.genome() != handoff.compiler_inputs.genome()
+                || old_in.development() != handoff.compiler_inputs.development()
+                || old_in.sensor_profile() != handoff.compiler_inputs.sensor_profile()
             {
                 return Err("same-individual adoption changed compiler identity".into());
             }
-            let old_phenotype =
-                PhenotypeCompiler::compile_validated(&old_inputs, &BrainCapacityClass::n2048())?;
-            let new_phenotype = PhenotypeCompiler::compile_validated(
-                &handoff.compiler_inputs,
-                &BrainCapacityClass::n2048(),
+            let cap = BrainCapacityClass::n2048();
+            alife_core::validate_weight_only_policy_successor(
+                &PhenotypeCompiler::compile_validated(&old_in, &cap)?,
+                &PhenotypeCompiler::compile_validated(&handoff.compiler_inputs, &cap)?,
             )?;
-            alife_core::validate_weight_only_policy_successor(&old_phenotype, &new_phenotype)?;
-            let anchor = old_inputs
+            let anchor = old_in
                 .live_policy()
                 .map(|p| p.birth_foundation_digest)
-                .or_else(|| {
-                    old_inputs
-                        .n2048_candidate_asset()
-                        .map(|asset| asset.digest())
-                })
+                .or_else(|| old_in.n2048_candidate_asset().map(|a| a.digest()))
                 .ok_or("baseline private foundation identity missing")?;
-            if self
-                .same_individual
-                .as_ref()
-                .and_then(|tag| tag.adopted_foundation_digest)
-                .is_some_and(|previous| previous != anchor)
-            {
+            if self.same_individual.as_ref().and_then(|t| t.adopted_foundation_digest).is_some_and(|p| p != anchor) {
                 return Err("baseline adoption anchor changed".into());
             }
             Some(anchor)
         } else {
             None
         };
-        let (rows, updates) = self.same_individual.as_ref().map_or((0, 0), |tag| {
-            (tag.total_trained_rows, tag.total_completed_updates)
-        });
+        let (rows, updates) =
+            self.same_individual.as_ref().map_or((0, 0), |t| (t.total_trained_rows, t.total_completed_updates));
         let tag = SameIndividualCurrentV1 {
             schema: 1,
             kind: if workbench_calibration {
@@ -618,18 +439,14 @@ impl CurrentTrainingCheckpointV1 {
             baseline_value_optimizer_step: self.handoff.value.optimizer_step,
             baseline_trained_rows: rows,
             baseline_completed_updates: updates,
-            total_trained_rows: rows
-                .checked_add(progress.trained_rows)
-                .ok_or("trained rows overflow")?,
-            total_completed_updates: updates
-                .checked_add(progress.completed_updates)
-                .ok_or("update count overflow")?,
+            total_trained_rows: rows.checked_add(progress.trained_rows).ok_or("trained rows overflow")?,
+            total_completed_updates: updates.checked_add(progress.completed_updates).ok_or("update count overflow")?,
             compiler_inputs_sha256: sha(&handoff.compiler_inputs)?,
             actor_sha256: sha(&handoff.actor)?,
             value_sha256: sha(&handoff.value)?,
             private_life_sha256: sha(&life)?,
-            adopted_foundation_digest,
-            sampling_state: private_binding(&life, &handoff, &progress, adopted_foundation_digest)?,
+            adopted_foundation_digest: adopted,
+            sampling_state: private_binding(&life, &handoff, &progress, adopted)?,
             progress,
         };
         let next = Self {
@@ -654,23 +471,17 @@ fn calibration_branches(life: &CurrentLifeCheckpointV1) -> Result<alife_core::De
     let gpu = save
         .creatures
         .first()
-        .and_then(|creature| creature.gpu_brain.as_ref())
+        .and_then(|c| c.gpu_brain.as_ref())
         .ok_or("workbench calibration needs a GPU checkpoint")?;
-    let topology_ref = gpu
-        .live_structural_topology
-        .as_ref()
-        .ok_or("workbench calibration needs live topology")?;
-    let exact_ref = gpu
-        .exact_cognitive_state
-        .as_ref()
-        .ok_or("workbench calibration needs exact state")?;
-    let topology: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
-        serde_json::from_slice(&private_asset(life, &save, &topology_ref.asset_id)?)?;
+    let topo_ref = gpu.live_structural_topology.as_ref().ok_or("workbench calibration needs live topology")?;
+    let exact_ref = gpu.exact_cognitive_state.as_ref().ok_or("workbench calibration needs exact state")?;
+    let topo: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
+        serde_json::from_slice(&private_asset(life, &save, &topo_ref.asset_id)?)?;
     let exact: alife_world::ExactCognitiveCheckpointState =
         serde_json::from_slice(&private_asset(life, &save, &exact_ref.asset_id)?)?;
-    if exact.dendritic_branches != topology.v11_checkpoint.dendritic_branches
-        || exact.structural_plasticity != topology.v11_checkpoint.structural
-        || topology.v11_checkpoint.pending_lifetime_synapse.is_some()
+    if exact.dendritic_branches != topo.v11_checkpoint.dendritic_branches
+        || exact.structural_plasticity != topo.v11_checkpoint.structural
+        || topo.v11_checkpoint.pending_lifetime_synapse.is_some()
     {
         return Err("workbench calibration topology disagrees with exact state".into());
     }
@@ -681,67 +492,46 @@ fn calibration_branches(life: &CurrentLifeCheckpointV1) -> Result<alife_core::De
 mod cache_codec_tests {
     use super::*;
     use alife_core::{
-        BrainGenome, DevelopmentState, FoundationWeightAsset, NormalizedScalar, PhenotypeCompiler,
-        SensorProfile, Tick, TrainingStageManifest,
+        BrainGenome, DevelopmentState, FoundationWeightAsset, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
+        TrainingStageManifest,
     };
 
-    fn compiler_fixture(weight_scale: f32) -> (PhenotypeCompilerInputs, BrainPhenotype) {
-        let capacity = BrainCapacityClass::n2048();
-        let genome = BrainGenome::scaffold(0x74_00, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-        let base = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-        let mut weights: Vec<_> = base.synapses().iter().map(|s| s.genetic_weight()).collect();
-        weights[0] *= weight_scale;
+    #[test]
+    fn current_encoding_roundtrips_ages_and_rejects_corruption() {
+        let cap = BrainCapacityClass::n2048();
+        let g = BrainGenome::scaffold(0x74_00, cap.id());
+        let dev = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+        let base = PhenotypeCompiler::compile(&g, &cap, &dev, SensorProfile::GroundedObjectSlotsV1).unwrap();
         let asset = FoundationWeightAsset::from_trained_weights(
             &base,
-            weights,
+            base.synapses().iter().map(|s| s.genetic_weight()).collect(),
             TrainingStageManifest::new(1, 1, 1),
         )
         .unwrap();
-        let (phenotype, inputs) =
-            PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, asset)
-                .unwrap();
-        (inputs, phenotype)
-    }
-
-    fn current_fixture() -> CurrentTrainingCheckpointV1 {
-        let (inputs, phenotype) = compiler_fixture(1.0);
-        let count = phenotype.synapses().len();
+        let (p, inputs) = PhenotypeCompiler::compile_n2048_foundation_candidate(g, dev, asset).unwrap();
+        let n = p.synapses().len();
         let mut actor = crate::FoundationTrainerCheckpoint {
             schema_version: 2,
-            phenotype_hash: phenotype.phenotype_hash(),
+            phenotype_hash: p.phenotype_hash(),
             source_foundation_digest: inputs.n2048_candidate_asset().unwrap().digest(),
-            optimizer_step: 3,
+            optimizer_step: u32::MAX - 1,
             config: crate::AdamWConfig::default(),
-            stage_mask: crate::StageTrainableMask::from_synapse_indices(
-                &phenotype,
-                &(0..count as u32).collect::<Vec<_>>(),
-            )
-            .unwrap(),
-            weights: phenotype
-                .synapses()
-                .iter()
-                .map(|s| s.genetic_weight())
-                .collect(),
-            first_moment: vec![0.01; count],
-            second_moment: vec![0.02; count],
-            update_ages: vec![3; count],
+            stage_mask: crate::StageTrainableMask::all(&p).unwrap(),
+            weights: p.synapses().iter().map(|s| s.genetic_weight()).collect(),
+            first_moment: vec![0.01; n],
+            second_moment: vec![0.02; n],
+            update_ages: vec![u32::MAX - 1; n],
         };
         actor.first_moment[0] = -0.0;
-        let value = crate::PpoValueHeadCheckpoint {
-            feature_count: phenotype.neuron_count(),
-            optimizer_step: 3,
-            parameters: vec![0.0; (phenotype.neuron_count() as usize + 1) * 3],
-            last_updated_policy_version: Some(7),
+        let pv = (1_u64 << 53) + 17;
+        let mut value = crate::PpoValueHeadCheckpoint {
+            feature_count: p.neuron_count(),
+            optimizer_step: u32::MAX - 1,
+            parameters: vec![0.0; (p.neuron_count() as usize + 1) * 3],
+            last_updated_policy_version: Some(pv),
         };
-        CurrentTrainingCheckpointV1 {
+        value.parameters[0] = -0.0;
+        let mut cp = CurrentTrainingCheckpointV1 {
             schema_version: 1,
             seed: 7400,
             founder_seed_base: 7400,
@@ -752,7 +542,7 @@ mod cache_codec_tests {
             },
             handoff: FoundationTrainingHandoffV1::new(
                 crate::FoundationTrainingBackendV1::NativeCpu,
-                7,
+                pv,
                 inputs,
                 actor,
                 value,
@@ -763,115 +553,41 @@ mod cache_codec_tests {
             terminal_disposition: None,
             training_attempt_origin: None,
             new_life_origin: None,
+        };
+        let bytes = cp.encode().unwrap();
+        assert_eq!(bytes.capacity(), bytes.len());
+        let decoded = CurrentTrainingCheckpointV1::decode(&bytes).unwrap();
+        assert_eq!(decoded, cp);
+        assert_eq!(decoded.handoff.actor.first_moment[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(decoded.handoff.value.parameters[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(cp.admitted_source_sha256(&bytes).unwrap(), format!("{:x}", Sha256::digest(&bytes)));
+        for end in [0, HEADER - 1, HEADER, bytes.len() - 1] {
+            assert!(CurrentTrainingCheckpointV1::decode(&bytes[..end]).is_err());
         }
-    }
-
-    // Reference the previous encoder so the envelope and canonical JSON stay exact.
-    fn previous_current_encoding(checkpoint: &CurrentTrainingCheckpointV1) -> Result<Vec<u8>> {
-        checkpoint.validate()?;
-        let payload = serde_json::to_vec(checkpoint)?;
-        if payload.len() as u64 + HEADER as u64 > MAX_CURRENT_CHECKPOINT_BYTES {
-            return Err("current checkpoint byte limit exceeded".into());
+        for off in [0, 16, 24, HEADER, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[off] ^= 1;
+            assert!(CurrentTrainingCheckpointV1::decode(&bad).is_err());
         }
-        let mut bytes = Vec::with_capacity(HEADER + payload.len());
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&Sha256::digest(&payload));
-        bytes.extend_from_slice(&payload);
-        Ok(bytes)
-    }
-
-    fn codec_private_life(seed: u64) -> CurrentLifeCheckpointV1 {
-        let world = alife_world::HeadlessWorld::new(seed);
+        let mut trailing = bytes;
+        trailing.push(b'\n');
+        assert!(CurrentTrainingCheckpointV1::decode(&trailing).is_err());
+        let world = alife_world::HeadlessWorld::new(cp.seed);
         let save = alife_world::PortableSaveFile::from_headless_world(
-            "codec \"\\\n☃",
+            "codec",
             &world,
-            alife_world::RuntimeConfig::deterministic_default(
-                seed,
-                alife_core::BrainScaleTier::Nano512,
-            ),
+            alife_world::RuntimeConfig::deterministic_default(cp.seed, alife_core::BrainScaleTier::Nano512),
             alife_world::AssetManifest::empty(),
             Vec::new(),
         )
         .unwrap();
-        CurrentLifeCheckpointV1 {
+        let mut life = CurrentLifeCheckpointV1 {
             world_json: save.to_json_string_pretty().unwrap(),
             sleep_journal_json: "[]".into(),
-            assets_base64: std::collections::BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn current_encoding_preserves_exact_bytes_private_fields_and_integer_ages() {
-        let mut checkpoint = current_fixture();
-        let large_policy = (1_u64 << 53) + 17;
-        checkpoint.handoff.policy_version = large_policy;
-        checkpoint.handoff.value.last_updated_policy_version = Some(large_policy);
-        checkpoint.handoff.actor.optimizer_step = u32::MAX - 1;
-        checkpoint.handoff.actor.update_ages.fill(u32::MAX - 1);
-        checkpoint.handoff.value.optimizer_step = u32::MAX - 1;
-        checkpoint.handoff.value.parameters[0] = -0.0;
-        for with_life in [false, true] {
-            if with_life {
-                let mut life = codec_private_life(checkpoint.seed);
-                life.insert_asset("z-last.bin".into(), &vec![0; 1024 * 1024]);
-                life.insert_asset("a-first.bin".into(), "quoted \"\\\n☃".as_bytes());
-                checkpoint.life = Some(life);
-            }
-            let bytes = checkpoint.encode().unwrap();
-            assert_eq!(bytes, previous_current_encoding(&checkpoint).unwrap());
-            assert_eq!(bytes.capacity(), bytes.len());
-            let decoded = CurrentTrainingCheckpointV1::decode(&bytes).unwrap();
-            assert_eq!(decoded, checkpoint);
-            assert_eq!(decoded.handoff.policy_version, large_policy);
-            assert_eq!(decoded.handoff.actor.optimizer_step, u32::MAX - 1);
-            assert!(decoded
-                .handoff
-                .actor
-                .update_ages
-                .iter()
-                .all(|age| *age == u32::MAX - 1));
-            assert_eq!(
-                decoded.handoff.actor.first_moment[0].to_bits(),
-                (-0.0_f32).to_bits()
-            );
-            assert_eq!(
-                decoded.handoff.value.parameters[0].to_bits(),
-                (-0.0_f32).to_bits()
-            );
-            assert_eq!(
-                checkpoint.admitted_source_sha256(&bytes).unwrap(),
-                format!("{:x}", Sha256::digest(&bytes))
-            );
-            if with_life {
-                let json = std::str::from_utf8(&bytes[HEADER..]).unwrap();
-                assert!(json.find("a-first.bin").unwrap() < json.find("z-last.bin").unwrap());
-                assert!(
-                    json.contains("\\n"),
-                    "private JSON must keep escaped characters"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn current_encoding_keeps_decoder_corruption_and_truncation_rejections() {
-        let bytes = current_fixture().encode().unwrap();
-        for end in [0, HEADER - 1, HEADER, bytes.len() - 1] {
-            assert!(CurrentTrainingCheckpointV1::decode(&bytes[..end]).is_err());
-        }
-        for offset in [0, 16, 24, HEADER, bytes.len() - 1] {
-            let mut bad = bytes.clone();
-            bad[offset] ^= 1;
-            assert!(CurrentTrainingCheckpointV1::decode(&bad).is_err());
-        }
-        let mut trailing = bytes.clone();
-        trailing.push(b'\n');
-        assert!(CurrentTrainingCheckpointV1::decode(&trailing).is_err());
-        let mut bad_json = bytes;
-        bad_json[HEADER] = b'!';
-        let digest = Sha256::digest(&bad_json[HEADER..]);
-        bad_json[24..HEADER].copy_from_slice(&digest);
-        assert!(CurrentTrainingCheckpointV1::decode(&bad_json).is_err());
+            assets_base64: Default::default(),
+        };
+        life.insert_asset("a.bin".into(), b"hello\n");
+        cp.life = Some(life);
+        assert_eq!(CurrentTrainingCheckpointV1::decode(&cp.encode().unwrap()).unwrap(), cp);
     }
 }

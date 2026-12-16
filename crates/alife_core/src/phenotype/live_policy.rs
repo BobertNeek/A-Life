@@ -13,10 +13,7 @@ pub struct N2048LivePolicyProvenanceV1 {
 
 impl N2048LivePolicyProvenanceV1 {
     pub(super) fn validate(self) -> Result<(), ScaffoldContractError> {
-        if self.schema != 1
-            || self.policy_version == 0
-            || self.birth_foundation_digest.bytes() == &[0; 32]
-        {
+        if self.schema != 1 || self.policy_version == 0 || self.birth_foundation_digest.bytes() == &[0; 32] {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
@@ -39,15 +36,8 @@ impl N2048LivePolicyTransition {
         previous_policy: u64,
         next_asset: FoundationWeightAsset,
     ) -> Result<Self, ScaffoldContractError> {
-        let next_policy = previous_policy
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        Self::prepare_bound(
-            previous_inputs,
-            Some(previous_policy),
-            next_policy,
-            next_asset,
-        )
+        let next_policy = previous_policy.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        Self::prepare_bound(previous_inputs, Some(previous_policy), next_policy, next_asset)
     }
 
     /// Explicit research calibration: change immutable weight identity without inventing a PPO update.
@@ -57,19 +47,10 @@ impl N2048LivePolicyTransition {
         policy_version: u64,
         next_asset: FoundationWeightAsset,
     ) -> Result<Self, ScaffoldContractError> {
-        if previous_inputs
-            .live_policy()
-            .map(|marker| marker.policy_version)
-            != Some(policy_version)
-        {
+        if previous_inputs.live_policy().map(|marker| marker.policy_version) != Some(policy_version) {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        Self::prepare_bound(
-            previous_inputs,
-            Some(policy_version),
-            policy_version,
-            next_asset,
-        )
+        Self::prepare_bound(previous_inputs, Some(policy_version), policy_version, next_asset)
     }
 
     /// A legacy private packet predates explicit runtime policy provenance.
@@ -84,7 +65,6 @@ impl N2048LivePolicyTransition {
         }
         Self::prepare_bound(previous_inputs, None, policy_version, next_asset)
     }
-
     fn prepare_bound(
         previous_inputs: &PhenotypeCompilerInputs,
         previous_policy: Option<u64>,
@@ -93,42 +73,25 @@ impl N2048LivePolicyTransition {
     ) -> Result<Self, ScaffoldContractError> {
         let capacity = BrainCapacityClass::n2048();
         previous_inputs.validate_against(&capacity)?;
-        let previous_asset = previous_inputs
-            .n2048_candidate_asset()
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        if previous_inputs
-            .live_policy()
-            .is_some_and(|p| Some(p.policy_version) != previous_policy)
-        {
+        let previous_asset = previous_inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        if previous_inputs.live_policy().is_some_and(|p| Some(p.policy_version) != previous_policy) {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        let birth_foundation_digest = previous_inputs
-            .live_policy()
-            .map_or(previous_asset.digest(), |p| p.birth_foundation_digest);
+        let birth_foundation_digest =
+            previous_inputs.live_policy().map_or(previous_asset.digest(), |p| p.birth_foundation_digest);
         let next_inputs = PhenotypeCompilerInputs::try_new_with_live_n2048_policy(
             previous_inputs.genome().clone(),
             &capacity,
             previous_inputs.development().clone(),
             previous_inputs.sensor_profile(),
             next_asset,
-            N2048LivePolicyProvenanceV1 {
-                schema: 1,
-                birth_foundation_digest,
-                policy_version,
-            },
+            N2048LivePolicyProvenanceV1 { schema: 1, birth_foundation_digest, policy_version },
         )?;
         let previous_phenotype = PhenotypeCompiler::compile_validated(previous_inputs, &capacity)?;
         let next_phenotype = PhenotypeCompiler::compile_validated(&next_inputs, &capacity)?;
         validate_weight_only_policy_successor(&previous_phenotype, &next_phenotype)?;
-        Ok(Self {
-            previous_phenotype,
-            next_phenotype,
-            next_inputs,
-            previous_policy,
-            next_policy: policy_version,
-        })
+        Ok(Self { previous_phenotype, next_phenotype, next_inputs, previous_policy, next_policy: policy_version })
     }
-
     pub const fn previous_phenotype(&self) -> &BrainPhenotype {
         &self.previous_phenotype
     }
@@ -160,8 +123,7 @@ pub fn validate_weight_only_policy_successor(
         || a.sensor_profile() != b.sensor_profile()
         || a.foundation_abi().foundation_id() != b.foundation_abi().foundation_id()
         || a.foundation_abi().foundation_version() != b.foundation_abi().foundation_version()
-        || a.foundation_abi().compatibility_family_id()
-            != b.foundation_abi().compatibility_family_id()
+        || a.foundation_abi().compatibility_family_id() != b.foundation_abi().compatibility_family_id()
         || a.lobe_layout() != b.lobe_layout()
         || a.language_codebook() != b.language_codebook()
         || a.cognitive_architecture() != b.cognitive_architecture()

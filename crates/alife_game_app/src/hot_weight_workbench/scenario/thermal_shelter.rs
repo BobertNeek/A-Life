@@ -14,14 +14,8 @@ pub(super) struct ThermalShelter {
 }
 
 impl ThermalShelter {
-    pub(super) fn resolve(
-        spec: &ThermalShelterSpec,
-        resolver: &RoomTargetResolver,
-    ) -> Result<Self> {
-        Ok(Self {
-            source: resolver.resolve(&spec.source)?,
-            shelter: resolver.resolve(&spec.shelter)?,
-        })
+    pub(super) fn resolve(spec: &ThermalShelterSpec, resolver: &RoomTargetResolver) -> Result<Self> {
+        Ok(Self { source: resolver.resolve(&spec.source)?, shelter: resolver.resolve(&spec.shelter)? })
     }
 
     pub(super) fn apply(self, room: &mut WorkbenchRoom) -> Result<f32> {
@@ -29,18 +23,13 @@ impl ThermalShelter {
             return Ok(0.0);
         }
         let world = &mut room.world;
-        let contacts = world
-            .sensory_report(room.actor, world.tick())
-            .map_err(Error::request)?
-            .contact_entities;
+        let contacts = world.sensory_report(room.actor, world.tick()).map_err(Error::request)?.contact_entities;
         if !contacts.contains(&self.shelter) || contacts.contains(&self.source) {
             return Ok(0.0);
         }
-        let (Some(source), Some(shelter), Some(record)) = (
-            world.entity(self.source),
-            world.entity(self.shelter),
-            world.organism_registry().get(room.actor),
-        ) else {
+        let (Some(source), Some(shelter), Some(record)) =
+            (world.entity(self.source), world.entity(self.shelter), world.organism_registry().get(room.actor))
+        else {
             return Ok(0.0);
         };
         let stress = record.biochemistry().homeostasis.drives.temperature_stress;
@@ -53,15 +42,8 @@ impl ThermalShelter {
             return Ok(0.0);
         }
         let new_stress = stress - relief;
-        world
-            .apply_organism_chemical_overrides(
-                room.actor,
-                &alife_core::ChemicalOverrides {
-                    temperature_stress: Some(new_stress),
-                    ..Default::default()
-                },
-            )
-            .map_err(Error::request)?;
+        let overrides = alife_core::ChemicalOverrides { temperature_stress: Some(new_stress), ..Default::default() };
+        world.apply_organism_chemical_overrides(room.actor, &overrides).map_err(Error::request)?;
         Ok(stress - new_stress)
     }
 }

@@ -17,15 +17,11 @@ pub(crate) fn cached_island_v2_terrain() -> Option<&'static WorldTerrain> {
 }
 
 pub fn island_terrain() -> WorldTerrain {
-    TERRAIN
-        .get_or_init(|| decode(include_bytes!("../assets/island-v1.bin")))
-        .clone()
+    TERRAIN.get_or_init(|| decode(include_bytes!("../assets/island-v1.bin"))).clone()
 }
 
 pub fn island_v2_terrain() -> WorldTerrain {
-    TERRAIN_V2
-        .get_or_init(|| decode(include_bytes!("../assets/island-v2.bin")))
-        .clone()
+    TERRAIN_V2.get_or_init(|| decode(include_bytes!("../assets/island-v2.bin"))).clone()
 }
 
 fn decode(bytes: &[u8]) -> WorldTerrain {
@@ -57,7 +53,6 @@ fn decode(bytes: &[u8]) -> WorldTerrain {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::HeadlessScenarioBuilder;
     use alife_core::{OrganismId, Vec3f};
 
@@ -70,27 +65,13 @@ mod tests {
         assert!(surface.height(28.0, -275.0).unwrap() > 200.0);
         assert!(terrain.walkable(80.0, 250.0));
         assert_eq!(terrain.binding().version, 2);
-        let mut world = HeadlessScenarioBuilder::new(93026)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
-        world
-            .enable_terrain_for_new_game(terrain.clone(), Vec3f::new(80.0, 0.0, 250.0))
-            .unwrap();
+        let mut world =
+            HeadlessScenarioBuilder::new(93026).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
+        world.enable_terrain_for_new_game(terrain.clone(), Vec3f::new(80.0, 0.0, 250.0)).unwrap();
         let object = world.entity(world.entity_id("walker").unwrap()).unwrap();
-        assert_eq!(
-            object.position.y,
-            surface
-                .height(object.position.x, object.position.z)
-                .unwrap()
-        );
-        let restored = WorldTerrain::restore(Some(terrain.binding()), Some(&terrain.state()))
-            .unwrap()
-            .unwrap();
+        assert_eq!(object.position.y, surface.height(object.position.x, object.position.z).unwrap());
+        let restored = WorldTerrain::restore(Some(terrain.binding()), Some(&terrain.state())).unwrap().unwrap();
         assert_eq!(restored.binding(), terrain.binding());
-        assert_eq!(
-            restored.surface().height(28.0, -275.0),
-            surface.height(28.0, -275.0)
-        );
+        assert_eq!(restored.surface().height(28.0, -275.0), surface.height(28.0, -275.0));
     }
 }

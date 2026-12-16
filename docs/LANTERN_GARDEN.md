@@ -23,29 +23,17 @@ Wordless player UX and nursery presentation direction for the ordinary game: the
 ![Waykeeper behind rattle and emberstone beside Hearthling](media/grounded-landmarks/emberstone-clearing.png)
 ![Field camera print shelf reopened in a fresh process](media/field-camera/shelf.png)
 
-## Asset rebuild & GPU QA examples
-
-Rebuild editable assets under `crates/alife_game_app/assets/care/` (update `production_asset_manifest.json` digests whenever a shipping GLB changes):
-
-| Subsystem | Rebuild command |
-| --- | --- |
-| Care keepsakes | `blender --background --python scripts/build_care_keepsakes.py` |
-| Kinship cameo & signs | `blender --background --python scripts/render_hearthling_cameo.py` and `python scripts/build_kinship_signs.py` |
-| Lantern orchard & signs | `blender --background --python scripts/build_lantern_orchard.py` and `python scripts/build_orchard_signs.py` |
-| Garden survey plates | `blender --background --python scripts/render_garden_specimens.py` |
-| Nursery understory | `python scripts/paint_nursery_floor.py` then `blender --background --factory-startup --python-exit-code 1 --python scripts/build_nursery_understory.py` |
-| Sanctuary landmarks | `blender --background --factory-startup --python-exit-code 1 --python scripts/build_sanctuary_landmarks.py` |
-
-Verification & GPU playthrough examples (Windows MSVC debug builds require a 16 MiB stack: `cargo rustc --locked -p alife_game_app --features production-voxel-frontend --example NAME -- -C link-arg=/STACK:16777216`, then run from repo root):
+## Verification and asset rebuilds
 
 ```powershell
-cargo run --locked -p alife_game_app --features production-voxel-frontend --bin alife_game_app -- validate-production-assets
-cargo test --locked -p alife_world --test canonical_new_game player_familiarity
-cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer
-cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui
-python -m unittest scripts/test_nursery_understory.py scripts/test_sanctuary_landmarks.py
+cargo test --locked -p alife_world --test integration canonical_new_game::player_familiarity
+cargo test --locked -p alife_game_app --features production-voxel-frontend --lib -- production_voxel_renderer:: production_conversation_lineage_ui::
+python -B scripts/test_hearthling_skin_bounds.py
 ```
 
-Available GPU smoke examples (`crates/alife_game_app/examples/`): `lantern_garden_playtest`, `orchard_watch`, `orchard_resume`, `garden_survey_walk`, `field_signs_walk`, `field_camera_walk`, `rattle_walk`, `landmark_walk`, `groundlight_study`.
+The offline Blender recipes, authoring tests, and scripted GPU walks are
+[archived at revision 340e9017](../README.md#reproducing-older-builds).
+Use that revision's guide with its matching builders. Update the production
+asset manifest digests whenever a shipping GLB changes.
 
 **Open work:** Human first-time playtesting, physical assistive-device audit, wider island art beyond the nursery clearing, and long-session playthroughs with born descendants.

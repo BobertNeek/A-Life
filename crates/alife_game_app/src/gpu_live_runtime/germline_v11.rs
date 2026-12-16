@@ -14,16 +14,10 @@ impl GpuLiveBrainRuntime {
         vnext_config: alife_core::VNextNeuralConfig,
         vnext_sparse_edges: Vec<alife_gpu_backend::GpuV11SparseEdge>,
     ) -> Result<(), GameAppShellError> {
-        let handle = self
-            .handles
-            .get(&organism_id.raw())
-            .copied()
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let phenotype = &self
-            .residents
-            .get(&organism_id.raw())
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-            .phenotype;
+        let handle =
+            self.handles.get(&organism_id.raw()).copied().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let phenotype =
+            &self.residents.get(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?.phenotype;
         let mut causal = alife_gpu_backend::GpuV11CausalState::for_phenotype(phenotype)?;
         causal.set_dendritic_branches(dendritic_branches)?;
         causal.set_vnext_config(vnext_config)?;

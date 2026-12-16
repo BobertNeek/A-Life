@@ -1,5 +1,7 @@
 # Hearthling production model
 
+For the original Blender commands below, use the [builders from revision `340e9017`](../../../../../README.md#reproducing-older-builds).
+
 `hearthling.blend` is the editable biped. The renderer samples the skinned
 `hearthling.glb` and its detail and age variants between committed world poses.
 Walk and Carry walk cover 0.36 model units per cycle. Run covers 0.704.

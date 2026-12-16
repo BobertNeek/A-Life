@@ -49,10 +49,7 @@ pub fn preference(
     candidates: &[ActionCandidate],
 ) -> Result<GoalRouteDecision, String> {
     let mut work = map.validate_counted()?;
-    if candidates.len() > 32
-        || slots.len() > alife_core::MAX_GROUNDED_OBJECT_SLOTS
-        || !gaze.is_finite()
-    {
+    if candidates.len() > 32 || slots.len() > alife_core::MAX_GROUNDED_OBJECT_SLOTS || !gaze.is_finite() {
         return Err("invalid goal-route input".into());
     }
     let mut goal = None;
@@ -102,9 +99,7 @@ pub fn preference(
             if done[i] || !costs[i].is_finite() {
                 continue;
             }
-            if selected.is_none_or(|j| {
-                costs[i] < costs[j] || (costs[i] == costs[j] && nodes[i].id < nodes[j].id)
-            }) {
+            if selected.is_none_or(|j| costs[i] < costs[j] || (costs[i] == costs[j] && nodes[i].id < nodes[j].id)) {
                 selected = Some(i);
                 work += 1
             }
@@ -144,8 +139,7 @@ pub fn preference(
                 continue;
             }
             if !done[v]
-                && (total < costs[v]
-                    || (total == costs[v] && previous[v].is_none_or(|p| nodes[u].id < nodes[p].id)))
+                && (total < costs[v] || (total == costs[v] && previous[v].is_none_or(|p| nodes[u].id < nodes[p].id)))
             {
                 costs[v] = total;
                 previous[v] = Some(u);
@@ -166,9 +160,7 @@ pub fn preference(
         if d + super::observed_map2349::LOOP_RADIUS >= current_distance {
             continue;
         }
-        if d < best_distance
-            || target
-                .is_some_and(|j| d == best_distance && (costs[i], n.id) < (costs[j], nodes[j].id))
+        if d < best_distance || target.is_some_and(|j| d == best_distance && (costs[i], n.id) < (costs[j], nodes[j].id))
         {
             target = Some(i);
             best_distance = d;
@@ -246,13 +238,8 @@ impl GoalRouteDecision {
             || self.path.len() > 32
             || self.candidate_bias.len() > 32
             || self.candidate_bias.is_empty()
-            || !self
-                .candidate_bias
-                .iter()
-                .all(|x| x.is_finite() && x.abs() <= 4.)
-            || self
-                .target_heading_body
-                .is_some_and(|h| !h.is_finite() || h.abs() > std::f32::consts::PI)
+            || !self.candidate_bias.iter().all(|x| x.is_finite() && x.abs() <= 4.)
+            || self.target_heading_body.is_some_and(|h| !h.is_finite() || h.abs() > std::f32::consts::PI)
         {
             return Err("invalid bounded goal route".into());
         }
@@ -264,15 +251,8 @@ impl GoalRouteDecision {
                 || !self.path.is_empty()
                 || self.path_cost.is_some()
                 || f.target_heading_body != self.target_heading_body
-                || f.candidate_bias
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>()
-                    != self
-                        .candidate_bias
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>()
+                || f.candidate_bias.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    != self.candidate_bias.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             {
                 return Err("invalid route fallback".into());
             }

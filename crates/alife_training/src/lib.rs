@@ -9,22 +9,20 @@ mod current_checkpoint;
 #[cfg(feature = "receipt-lineage")]
 pub use current_checkpoint::*;
 #[cfg(feature = "cpu-backend")]
-pub mod connection_budget_experiment;
-#[cfg(feature = "cpu-backend")]
 pub mod cpu;
-mod founder_demonstrations;
 mod founder_merge;
 mod founder_readout;
+pub(crate) mod gpu_util;
 mod memory_binding;
 #[cfg(feature = "receipt-lineage")]
 pub mod native_receipt;
 mod ppo;
+pub mod rehearsal;
 mod trainer;
 mod types;
 pub use memory_binding::*;
 
 pub use backend_handoff::*;
-pub use founder_demonstrations::*;
 pub use founder_merge::*;
 pub use founder_readout::*;
 pub use ppo::*;
@@ -42,5 +40,3 @@ pub enum TrainingError {
     #[error("GPU training readback was malformed")]
     MalformedReadback,
 }
-
-pub mod rehearsal;

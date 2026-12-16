@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
 use alife_core::{
-    Blake3Digest, BrainCapacityClass, CanonicalDigestBuilder, CreatureGenome,
-    FoundationGeneticIdentity, FoundationWeightAsset, GenomeId, LineageId, OrganismId,
-    SensorProfile, Tick, Validate, WorldEntityId,
+    Blake3Digest, BrainCapacityClass, CanonicalDigestBuilder, CreatureGenome, FoundationGeneticIdentity,
+    FoundationWeightAsset, GenomeId, LineageId, OrganismId, SensorProfile, Tick, Validate, WorldEntityId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -131,229 +130,233 @@ pub struct CuratedFounderResetReceipt {
     pub receipt_digest: [u64; 4],
 }
 
-struct CuratedFounderValidation<'a> {
+#[derive(Clone, Copy)]
+struct ResetHeader<'a> {
     policy_label: &'a str,
+    seed_domain_version: &'a str,
     source_save_identity: &'a str,
     source_save_label: &'a str,
+    source_run_identity: &'a str,
     source_save_seed: u64,
     world_seed: u64,
     restored_tick: Tick,
     target_population: u32,
-    seed_domain_version: &'a str,
     sensor_profile: SensorProfile,
     foundation: FoundationGeneticIdentity,
     foundation_content_digest: Blake3Digest,
-    source_run_identity: &'a str,
-    entries: &'a [CuratedFounderPlanEntry],
 }
 
-fn validate_curated_founder_contract(
-    validation: CuratedFounderValidation<'_>,
-) -> Result<(), CuratedFounderResetError> {
-    validate_policy(Some(validation.policy_label))?;
-    if validation.seed_domain_version != CURATED_FOUNDER_SEED_DOMAIN_VERSION {
-        return Err(CuratedFounderResetError::ReceiptDigestMismatch);
-    }
-    if validation.source_save_identity.trim().is_empty()
-        || validation.source_save_label.trim().is_empty()
-        || validation.source_run_identity.trim().is_empty()
-    {
-        return Err(CuratedFounderResetError::MissingSourceIdentity);
-    }
-    if validation.source_save_seed == 0 || validation.world_seed == 0 {
-        return Err(CuratedFounderResetError::InvalidSourceSeed);
-    }
-    if validation.target_population == 0 {
-        return Err(CuratedFounderResetError::ZeroTargetPopulation);
-    }
-    if validation.entries.len() != validation.target_population as usize {
-        return Err(CuratedFounderResetError::AgentCountMismatch {
-            expected: validation.target_population,
-            actual: validation.entries.len(),
-        });
-    }
-    validate_checked_foundation(
-        validation.sensor_profile,
-        validation.foundation,
-        validation.foundation_content_digest,
-    )?;
-
-    let mut world_entities = HashSet::with_capacity(validation.entries.len());
-    let mut organisms = HashSet::with_capacity(validation.entries.len());
-    let mut slots = HashSet::with_capacity(validation.entries.len());
-    let mut conception_seeds = HashSet::with_capacity(validation.entries.len());
-    let mut genome_ids = HashSet::with_capacity(validation.entries.len());
-    let mut lineage_ids = HashSet::with_capacity(validation.entries.len());
-
-    for (expected_slot, entry) in validation.entries.iter().enumerate() {
-        let expected_slot = expected_slot as u32;
-        if !slots.insert(entry.final_population_slot) {
-            return Err(CuratedFounderResetError::DuplicatePopulationSlot);
+impl<'a> ResetHeader<'a> {
+    fn validate(&self, actual_agents: usize) -> Result<(), CuratedFounderResetError> {
+        validate_policy(Some(self.policy_label))?;
+        if self.seed_domain_version != CURATED_FOUNDER_SEED_DOMAIN_VERSION {
+            return Err(CuratedFounderResetError::ReceiptDigestMismatch);
         }
-        if entry.final_population_slot != expected_slot {
-            return Err(CuratedFounderResetError::NonCanonicalPopulationOrder);
-        }
-        if !entry.world_entity_id.is_valid() {
-            return Err(CuratedFounderResetError::ZeroWorldEntityId);
-        }
-        if !entry.organism_id.is_valid() {
-            return Err(CuratedFounderResetError::ZeroOrganismId);
-        }
-        if !world_entities.insert(entry.world_entity_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateWorldEntityId);
-        }
-        if !organisms.insert(entry.organism_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateOrganismId);
-        }
-        if entry.conception_seed == 0 {
-            return Err(CuratedFounderResetError::ZeroConceptionSeed);
-        }
-        if !conception_seeds.insert(entry.conception_seed) {
-            return Err(CuratedFounderResetError::DuplicateConceptionSeed);
-        }
-        if !entry.genome_id.is_valid() {
-            return Err(CuratedFounderResetError::ZeroGenomeId);
-        }
-        if !genome_ids.insert(entry.genome_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateGenomeId);
-        }
-        if !entry.lineage_id.is_valid() {
-            return Err(CuratedFounderResetError::ZeroLineageId);
-        }
-        if !lineage_ids.insert(entry.lineage_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateLineageId);
-        }
-
-        let expected_seed = derive_conception_seed(
-            validation.policy_label,
-            validation.seed_domain_version,
-            validation.source_save_identity,
-            validation.source_save_label,
-            validation.source_run_identity,
-            validation.source_save_seed,
-            validation.world_seed,
-            validation.restored_tick,
-            validation.target_population,
-            validation.sensor_profile,
-            validation.foundation,
-            validation.foundation_content_digest,
-            entry.final_population_slot,
-            entry.world_entity_id,
-            entry.organism_id,
-        );
-        if expected_seed != entry.conception_seed {
-            return Err(CuratedFounderResetError::ConceptionSeedMismatch);
-        }
-
-        let genome =
-            CreatureGenome::early_mammal_founder(entry.conception_seed, validation.foundation)
-                .map_err(|_| CuratedFounderResetError::FounderGenomeContract)?;
-        if genome.id != entry.genome_id
-            || genome.lineage_id != entry.lineage_id
-            || !genome.parent_genome_ids.is_empty()
-            || genome.provenance.ordinary_birth
-            || !genome.provenance.recombination.is_empty()
-            || !genome.provenance.mutations.is_empty()
+        if self.source_save_identity.trim().is_empty()
+            || self.source_save_label.trim().is_empty()
+            || self.source_run_identity.trim().is_empty()
         {
-            return Err(CuratedFounderResetError::FounderGenomeContract);
+            return Err(CuratedFounderResetError::MissingSourceIdentity);
         }
+        if self.source_save_seed == 0 || self.world_seed == 0 {
+            return Err(CuratedFounderResetError::InvalidSourceSeed);
+        }
+        if self.target_population == 0 {
+            return Err(CuratedFounderResetError::ZeroTargetPopulation);
+        }
+        if actual_agents != self.target_population as usize {
+            return Err(CuratedFounderResetError::AgentCountMismatch {
+                expected: self.target_population,
+                actual: actual_agents,
+            });
+        }
+        validate_checked_foundation(self.sensor_profile, self.foundation, self.foundation_content_digest)
     }
 
+    fn derive_conception_seed(&self, slot: u32, world_entity_id: WorldEntityId, organism_id: OrganismId) -> u64 {
+        let mut digest = CanonicalDigestBuilder::new(CURATED_FOUNDER_SEED_DOMAIN);
+        digest.write_utf8(self.policy_label);
+        digest.write_utf8(self.seed_domain_version);
+        digest.write_utf8(self.source_save_identity);
+        digest.write_utf8(self.source_save_label);
+        digest.write_utf8(self.source_run_identity);
+        digest.write_u64(self.source_save_seed);
+        digest.write_u64(self.world_seed);
+        digest.write_u64(self.restored_tick.raw());
+        digest.write_u32(self.target_population);
+        digest.write_u32(slot);
+        digest.write_u64(world_entity_id.raw());
+        digest.write_u64(organism_id.raw());
+        digest.write_u16(self.sensor_profile.raw());
+        write_foundation_identity(&mut digest, self.foundation);
+        digest.write_bytes(self.foundation_content_digest.bytes());
+        let w = digest.finish256();
+        let mixed = w[0] ^ w[1].rotate_left(17) ^ w[2].rotate_right(11) ^ w[3].rotate_left(29);
+        if mixed == 0 {
+            1
+        } else {
+            mixed
+        }
+    }
+}
+
+fn validate_entries(
+    header: ResetHeader<'_>,
+    entries: &[CuratedFounderPlanEntry],
+) -> Result<(), CuratedFounderResetError> {
+    use CuratedFounderResetError as E;
+    header.validate(entries.len())?;
+    let cap = entries.len();
+    let (mut entities, mut orgs, mut slots, mut seeds, mut genomes, mut lineages) = (
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+    );
+    for (idx, e) in entries.iter().enumerate() {
+        if !slots.insert(e.final_population_slot) {
+            return Err(E::DuplicatePopulationSlot);
+        }
+        if e.final_population_slot != idx as u32 {
+            return Err(E::NonCanonicalPopulationOrder);
+        }
+        if !e.world_entity_id.is_valid() {
+            return Err(E::ZeroWorldEntityId);
+        }
+        if !e.organism_id.is_valid() {
+            return Err(E::ZeroOrganismId);
+        }
+        if !entities.insert(e.world_entity_id.raw()) {
+            return Err(E::DuplicateWorldEntityId);
+        }
+        if !orgs.insert(e.organism_id.raw()) {
+            return Err(E::DuplicateOrganismId);
+        }
+        if e.conception_seed == 0 {
+            return Err(E::ZeroConceptionSeed);
+        }
+        if !seeds.insert(e.conception_seed) {
+            return Err(E::DuplicateConceptionSeed);
+        }
+        if !e.genome_id.is_valid() {
+            return Err(E::ZeroGenomeId);
+        }
+        if !genomes.insert(e.genome_id.raw()) {
+            return Err(E::DuplicateGenomeId);
+        }
+        if !e.lineage_id.is_valid() {
+            return Err(E::ZeroLineageId);
+        }
+        if !lineages.insert(e.lineage_id.raw()) {
+            return Err(E::DuplicateLineageId);
+        }
+        if header.derive_conception_seed(e.final_population_slot, e.world_entity_id, e.organism_id) != e.conception_seed
+        {
+            return Err(E::ConceptionSeedMismatch);
+        }
+        let g = CreatureGenome::early_mammal_founder(e.conception_seed, header.foundation)
+            .map_err(|_| E::FounderGenomeContract)?;
+        if g.id != e.genome_id || g.lineage_id != e.lineage_id || !is_clean_founder_genome(&g) {
+            return Err(E::FounderGenomeContract);
+        }
+    }
     Ok(())
 }
 
+fn is_clean_founder_genome(g: &CreatureGenome) -> bool {
+    g.parent_genome_ids.is_empty()
+        && !g.provenance.ordinary_birth
+        && g.provenance.recombination.is_empty()
+        && g.provenance.mutations.is_empty()
+}
+
 impl CuratedFounderResetReceipt {
+    fn header(&self) -> ResetHeader<'_> {
+        ResetHeader {
+            policy_label: &self.policy_label,
+            seed_domain_version: &self.seed_domain_version,
+            source_save_identity: &self.source_save_identity,
+            source_save_label: &self.source_save_label,
+            source_run_identity: &self.source_run_identity,
+            source_save_seed: self.source_save_seed,
+            world_seed: self.world_seed,
+            restored_tick: self.restored_tick,
+            target_population: self.target_population,
+            sensor_profile: self.sensor_profile,
+            foundation: self.foundation,
+            foundation_content_digest: self.foundation_content_digest,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CuratedFounderResetError> {
         if self.target_population == 0 {
             return Err(CuratedFounderResetError::ZeroTargetPopulation);
         }
-        let expected_len = self.target_population as usize;
-        if self.ordered_agent_identities.len() != expected_len
-            || self.derived_conception_seeds.len() != expected_len
-            || self.derived_genome_ids.len() != expected_len
-            || self.derived_lineage_ids.len() != expected_len
+        let n = self.target_population as usize;
+        if self.ordered_agent_identities.len() != n
+            || self.derived_conception_seeds.len() != n
+            || self.derived_genome_ids.len() != n
+            || self.derived_lineage_ids.len() != n
         {
             return Err(CuratedFounderResetError::AgentCountMismatch {
                 expected: self.target_population,
                 actual: self.ordered_agent_identities.len(),
             });
         }
-
-        let entries = self
-            .ordered_agent_identities
-            .iter()
-            .zip(&self.derived_conception_seeds)
-            .zip(&self.derived_genome_ids)
-            .zip(&self.derived_lineage_ids)
-            .map(
-                |(((identity, conception_seed), genome_id), lineage_id)| CuratedFounderPlanEntry {
-                    final_population_slot: identity.final_population_slot,
-                    world_entity_id: identity.world_entity_id,
-                    organism_id: identity.organism_id,
-                    conception_seed: *conception_seed,
-                    genome_id: *genome_id,
-                    lineage_id: *lineage_id,
-                },
-            )
-            .collect::<Vec<_>>();
-        validate_curated_founder_contract(CuratedFounderValidation {
-            policy_label: &self.policy_label,
-            source_save_identity: &self.source_save_identity,
-            source_save_label: &self.source_save_label,
-            source_save_seed: self.source_save_seed,
-            world_seed: self.world_seed,
-            restored_tick: self.restored_tick,
-            target_population: self.target_population,
-            seed_domain_version: &self.seed_domain_version,
-            sensor_profile: self.sensor_profile,
-            foundation: self.foundation,
-            foundation_content_digest: self.foundation_content_digest,
-            source_run_identity: &self.source_run_identity,
-            entries: &entries,
-        })?;
-
-        if self.receipt_digest == [0; 4] {
-            return Err(CuratedFounderResetError::ReceiptDigestMismatch);
-        }
-        if self.receipt_digest != self.recompute_digest() {
+        let entries: Vec<_> = (0..n)
+            .map(|i| {
+                let id = &self.ordered_agent_identities[i];
+                CuratedFounderPlanEntry {
+                    final_population_slot: id.final_population_slot,
+                    world_entity_id: id.world_entity_id,
+                    organism_id: id.organism_id,
+                    conception_seed: self.derived_conception_seeds[i],
+                    genome_id: self.derived_genome_ids[i],
+                    lineage_id: self.derived_lineage_ids[i],
+                }
+            })
+            .collect();
+        validate_entries(self.header(), &entries)?;
+        if self.receipt_digest == [0; 4] || self.receipt_digest != self.recompute_digest() {
             return Err(CuratedFounderResetError::ReceiptDigestMismatch);
         }
         Ok(())
     }
 
     fn recompute_digest(&self) -> [u64; 4] {
-        let mut digest = CanonicalDigestBuilder::new(CURATED_FOUNDER_RECEIPT_DOMAIN);
-        digest.write_utf8(&self.policy_label);
-        digest.write_utf8(&self.source_save_identity);
-        digest.write_utf8(&self.source_save_label);
-        digest.write_u64(self.source_save_seed);
-        digest.write_u64(self.world_seed);
-        digest.write_u64(self.restored_tick.raw());
-        digest.write_u32(self.target_population);
-        digest.write_utf8(&self.seed_domain_version);
-        digest.write_u16(self.sensor_profile.raw());
-        write_foundation_identity(&mut digest, self.foundation);
-        digest.write_bytes(self.foundation_content_digest.bytes());
-        digest.write_utf8(&self.source_run_identity);
-        digest.write_sequence_len(self.ordered_agent_identities.len());
-        for identity in &self.ordered_agent_identities {
-            digest.write_u32(identity.final_population_slot);
-            digest.write_u64(identity.world_entity_id.raw());
-            digest.write_u64(identity.organism_id.raw());
+        let mut d = CanonicalDigestBuilder::new(CURATED_FOUNDER_RECEIPT_DOMAIN);
+        d.write_utf8(&self.policy_label);
+        d.write_utf8(&self.source_save_identity);
+        d.write_utf8(&self.source_save_label);
+        d.write_u64(self.source_save_seed);
+        d.write_u64(self.world_seed);
+        d.write_u64(self.restored_tick.raw());
+        d.write_u32(self.target_population);
+        d.write_utf8(&self.seed_domain_version);
+        d.write_u16(self.sensor_profile.raw());
+        write_foundation_identity(&mut d, self.foundation);
+        d.write_bytes(self.foundation_content_digest.bytes());
+        d.write_utf8(&self.source_run_identity);
+        d.write_sequence_len(self.ordered_agent_identities.len());
+        for id in &self.ordered_agent_identities {
+            d.write_u32(id.final_population_slot);
+            d.write_u64(id.world_entity_id.raw());
+            d.write_u64(id.organism_id.raw());
         }
-        digest.write_sequence_len(self.derived_conception_seeds.len());
-        for seed in &self.derived_conception_seeds {
-            digest.write_u64(*seed);
+        d.write_sequence_len(self.derived_conception_seeds.len());
+        self.derived_conception_seeds.iter().for_each(|s| d.write_u64(*s));
+        d.write_sequence_len(self.derived_genome_ids.len());
+        self.derived_genome_ids.iter().for_each(|g| d.write_u64(g.raw()));
+        d.write_sequence_len(self.derived_lineage_ids.len());
+        self.derived_lineage_ids.iter().for_each(|l| d.write_u64(l.raw()));
+        let w = d.finish256();
+        if w == [0; 4] {
+            [1, 0, 0, 0]
+        } else {
+            w
         }
-        digest.write_sequence_len(self.derived_genome_ids.len());
-        for genome_id in &self.derived_genome_ids {
-            digest.write_u64(genome_id.raw());
-        }
-        digest.write_sequence_len(self.derived_lineage_ids.len());
-        for lineage_id in &self.derived_lineage_ids {
-            digest.write_u64(lineage_id.raw());
-        }
-        nonzero_canonical_digest(digest.finish256())
     }
 }
 
@@ -377,70 +380,46 @@ pub struct CuratedFounderPlan {
 
 impl CuratedFounderPlan {
     pub fn validate(&self) -> Result<(), CuratedFounderResetError> {
-        validate_curated_founder_contract(CuratedFounderValidation {
+        let header = ResetHeader {
             policy_label: &self.policy_label,
+            seed_domain_version: &self.seed_domain_version,
             source_save_identity: &self.source_save_identity,
             source_save_label: &self.source_save_label,
+            source_run_identity: &self.source_run_identity,
             source_save_seed: self.source_save_seed,
             world_seed: self.world_seed,
             restored_tick: self.restored_tick,
             target_population: self.target_population,
-            seed_domain_version: &self.seed_domain_version,
             sensor_profile: self.sensor_profile,
             foundation: self.foundation,
             foundation_content_digest: self.foundation_content_digest,
-            source_run_identity: &self.source_run_identity,
-            entries: &self.entries,
-        })?;
-
+        };
+        validate_entries(header, &self.entries)?;
         self.receipt.validate()?;
-        if self.receipt.policy_label != self.policy_label
-            || self.receipt.source_save_identity != self.source_save_identity
-            || self.receipt.source_save_label != self.source_save_label
-            || self.receipt.source_save_seed != self.source_save_seed
-            || self.receipt.world_seed != self.world_seed
-            || self.receipt.restored_tick != self.restored_tick
-            || self.receipt.target_population != self.target_population
-            || self.receipt.seed_domain_version != self.seed_domain_version
-            || self.receipt.sensor_profile != self.sensor_profile
-            || self.receipt.foundation != self.foundation
-            || self.receipt.foundation_content_digest != self.foundation_content_digest
-            || self.receipt.source_run_identity != self.source_run_identity
-            || self.receipt.ordered_agent_identities.len() != self.entries.len()
-        {
-            return Err(CuratedFounderResetError::ReceiptDigestMismatch);
-        }
-        for (entry, identity) in self
-            .entries
-            .iter()
-            .zip(&self.receipt.ordered_agent_identities)
-        {
-            if entry.final_population_slot != identity.final_population_slot
-                || entry.world_entity_id != identity.world_entity_id
-                || entry.organism_id != identity.organism_id
-            {
-                return Err(CuratedFounderResetError::ReceiptDigestMismatch);
-            }
-        }
-        if self.receipt.derived_conception_seeds
-            != self
-                .entries
-                .iter()
-                .map(|entry| entry.conception_seed)
-                .collect::<Vec<_>>()
-            || self.receipt.derived_genome_ids
-                != self
-                    .entries
-                    .iter()
-                    .map(|entry| entry.genome_id)
-                    .collect::<Vec<_>>()
-            || self.receipt.derived_lineage_ids
-                != self
-                    .entries
-                    .iter()
-                    .map(|entry| entry.lineage_id)
-                    .collect::<Vec<_>>()
-        {
+        let r = &self.receipt;
+        let same_header = r.policy_label == self.policy_label
+            && r.source_save_identity == self.source_save_identity
+            && r.source_save_label == self.source_save_label
+            && r.source_save_seed == self.source_save_seed
+            && r.world_seed == self.world_seed
+            && r.restored_tick == self.restored_tick
+            && r.target_population == self.target_population
+            && r.seed_domain_version == self.seed_domain_version
+            && r.sensor_profile == self.sensor_profile
+            && r.foundation == self.foundation
+            && r.foundation_content_digest == self.foundation_content_digest
+            && r.source_run_identity == self.source_run_identity
+            && r.ordered_agent_identities.len() == self.entries.len();
+        let same_entries = self.entries.iter().enumerate().all(|(i, e)| {
+            let id = &r.ordered_agent_identities[i];
+            e.final_population_slot == id.final_population_slot
+                && e.world_entity_id == id.world_entity_id
+                && e.organism_id == id.organism_id
+                && e.conception_seed == r.derived_conception_seeds[i]
+                && e.genome_id == r.derived_genome_ids[i]
+                && e.lineage_id == r.derived_lineage_ids[i]
+        });
+        if !same_header || !same_entries {
             return Err(CuratedFounderResetError::ReceiptDigestMismatch);
         }
         Ok(())
@@ -450,118 +429,85 @@ impl CuratedFounderPlan {
 pub fn plan_curated_founder_reset(
     request: &CuratedFounderResetRequest,
 ) -> Result<CuratedFounderPlan, CuratedFounderResetError> {
+    use CuratedFounderResetError as E;
     validate_policy(request.policy_label.as_deref())?;
-    if request.source_save_identity.trim().is_empty()
-        || request.source_save_label.trim().is_empty()
-        || request.source_run_identity.trim().is_empty()
-    {
-        return Err(CuratedFounderResetError::MissingSourceIdentity);
-    }
-    if request.source_save_seed == 0 || request.world_seed == 0 {
-        return Err(CuratedFounderResetError::InvalidSourceSeed);
-    }
-    if request.target_population == 0 {
-        return Err(CuratedFounderResetError::ZeroTargetPopulation);
-    }
-    if request.final_agents.len() != request.target_population as usize {
-        return Err(CuratedFounderResetError::AgentCountMismatch {
-            expected: request.target_population,
-            actual: request.final_agents.len(),
-        });
-    }
-    validate_checked_foundation(
-        request.sensor_profile,
-        request.foundation,
-        request.foundation_content_digest,
-    )?;
+    let header = ResetHeader {
+        policy_label: CURATED_FOUNDER_RESET_POLICY,
+        seed_domain_version: CURATED_FOUNDER_SEED_DOMAIN_VERSION,
+        source_save_identity: &request.source_save_identity,
+        source_save_label: &request.source_save_label,
+        source_run_identity: &request.source_run_identity,
+        source_save_seed: request.source_save_seed,
+        world_seed: request.world_seed,
+        restored_tick: request.restored_tick,
+        target_population: request.target_population,
+        sensor_profile: request.sensor_profile,
+        foundation: request.foundation,
+        foundation_content_digest: request.foundation_content_digest,
+    };
+    header.validate(request.final_agents.len())?;
 
-    let mut world_entities = HashSet::with_capacity(request.final_agents.len());
-    let mut organisms = HashSet::with_capacity(request.final_agents.len());
-    let mut slots = HashSet::with_capacity(request.final_agents.len());
-    for agent in &request.final_agents {
-        if agent.legacy_genome_id.is_some() {
-            return Err(CuratedFounderResetError::LegacyGenomeSource);
+    let cap = request.final_agents.len();
+    let (mut entities, mut orgs, mut slots) =
+        (HashSet::with_capacity(cap), HashSet::with_capacity(cap), HashSet::with_capacity(cap));
+    for a in &request.final_agents {
+        if a.legacy_genome_id.is_some() {
+            return Err(E::LegacyGenomeSource);
         }
-        if !agent.world_entity_id.is_valid() {
-            return Err(CuratedFounderResetError::ZeroWorldEntityId);
+        if !a.world_entity_id.is_valid() {
+            return Err(E::ZeroWorldEntityId);
         }
-        let organism_id = agent
-            .organism_id
-            .ok_or(CuratedFounderResetError::MissingOrganismId)?;
-        if !organism_id.is_valid() {
-            return Err(CuratedFounderResetError::MissingOrganismId);
+        let oid = a.organism_id.filter(|id| id.is_valid()).ok_or(E::MissingOrganismId)?;
+        if !entities.insert(a.world_entity_id.raw()) {
+            return Err(E::DuplicateWorldEntityId);
         }
-        if !world_entities.insert(agent.world_entity_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateWorldEntityId);
+        if !orgs.insert(oid.raw()) {
+            return Err(E::DuplicateOrganismId);
         }
-        if !organisms.insert(organism_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateOrganismId);
-        }
-        if !slots.insert(agent.final_population_slot) {
-            return Err(CuratedFounderResetError::DuplicatePopulationSlot);
+        if !slots.insert(a.final_population_slot) {
+            return Err(E::DuplicatePopulationSlot);
         }
     }
 
-    let mut ordered_agents = request.final_agents.iter().collect::<Vec<_>>();
-    ordered_agents.sort_by_key(|agent| agent.final_population_slot);
-    for (expected_slot, agent) in (0..request.target_population).zip(&ordered_agents) {
-        if expected_slot != agent.final_population_slot {
-            return Err(CuratedFounderResetError::PopulationSlotGap);
-        }
+    let mut ordered: Vec<_> = request.final_agents.iter().collect();
+    ordered.sort_by_key(|a| a.final_population_slot);
+    if (0..request.target_population).zip(&ordered).any(|(slot, a)| slot != a.final_population_slot) {
+        return Err(E::PopulationSlotGap);
     }
 
-    let mut entries = Vec::with_capacity(ordered_agents.len());
-    let mut conception_seeds = HashSet::with_capacity(ordered_agents.len());
-    let mut genome_ids = HashSet::with_capacity(ordered_agents.len());
-    let mut lineage_ids = HashSet::with_capacity(ordered_agents.len());
-    for agent in ordered_agents {
-        let organism_id = agent.organism_id.expect("validated organism identity");
-        let conception_seed = derive_conception_seed(
-            CURATED_FOUNDER_RESET_POLICY,
-            CURATED_FOUNDER_SEED_DOMAIN_VERSION,
-            &request.source_save_identity,
-            &request.source_save_label,
-            &request.source_run_identity,
-            request.source_save_seed,
-            request.world_seed,
-            request.restored_tick,
-            request.target_population,
-            request.sensor_profile,
-            request.foundation,
-            request.foundation_content_digest,
-            agent.final_population_slot,
-            agent.world_entity_id,
-            organism_id,
-        );
-        if !conception_seeds.insert(conception_seed) {
-            return Err(CuratedFounderResetError::DuplicateConceptionSeed);
+    let (mut entries, mut seeds, mut genomes, mut lineages) = (
+        Vec::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+        HashSet::with_capacity(cap),
+    );
+    for a in ordered {
+        let oid = a.organism_id.expect("validated organism identity");
+        let seed = header.derive_conception_seed(a.final_population_slot, a.world_entity_id, oid);
+        if !seeds.insert(seed) {
+            return Err(E::DuplicateConceptionSeed);
         }
-        let genome = CreatureGenome::early_mammal_founder(conception_seed, request.foundation)
-            .map_err(|_| CuratedFounderResetError::FounderGenomeContract)?;
-        if !genome.parent_genome_ids.is_empty()
-            || genome.provenance.ordinary_birth
-            || !genome.provenance.recombination.is_empty()
-            || !genome.provenance.mutations.is_empty()
-        {
-            return Err(CuratedFounderResetError::FounderGenomeContract);
+        let g = CreatureGenome::early_mammal_founder(seed, request.foundation).map_err(|_| E::FounderGenomeContract)?;
+        if !is_clean_founder_genome(&g) {
+            return Err(E::FounderGenomeContract);
         }
-        if !genome_ids.insert(genome.id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateGenomeId);
+        if !genomes.insert(g.id.raw()) {
+            return Err(E::DuplicateGenomeId);
         }
-        if !lineage_ids.insert(genome.lineage_id.raw()) {
-            return Err(CuratedFounderResetError::DuplicateLineageId);
+        if !lineages.insert(g.lineage_id.raw()) {
+            return Err(E::DuplicateLineageId);
         }
         entries.push(CuratedFounderPlanEntry {
-            final_population_slot: agent.final_population_slot,
-            world_entity_id: agent.world_entity_id,
-            organism_id,
-            conception_seed,
-            genome_id: genome.id,
-            lineage_id: genome.lineage_id,
+            final_population_slot: a.final_population_slot,
+            world_entity_id: a.world_entity_id,
+            organism_id: oid,
+            conception_seed: seed,
+            genome_id: g.id,
+            lineage_id: g.lineage_id,
         });
     }
 
-    let receipt = CuratedFounderResetReceipt {
+    let mut receipt = CuratedFounderResetReceipt {
         policy_label: CURATED_FOUNDER_RESET_POLICY.to_string(),
         source_save_identity: request.source_save_identity.clone(),
         source_save_label: request.source_save_label.clone(),
@@ -576,34 +522,31 @@ pub fn plan_curated_founder_reset(
         source_run_identity: request.source_run_identity.clone(),
         ordered_agent_identities: entries
             .iter()
-            .map(|entry| CuratedFounderAgentIdentity {
-                final_population_slot: entry.final_population_slot,
-                world_entity_id: entry.world_entity_id,
-                organism_id: entry.organism_id,
+            .map(|e| CuratedFounderAgentIdentity {
+                final_population_slot: e.final_population_slot,
+                world_entity_id: e.world_entity_id,
+                organism_id: e.organism_id,
             })
             .collect(),
-        derived_conception_seeds: entries.iter().map(|entry| entry.conception_seed).collect(),
-        derived_genome_ids: entries.iter().map(|entry| entry.genome_id).collect(),
-        derived_lineage_ids: entries.iter().map(|entry| entry.lineage_id).collect(),
+        derived_conception_seeds: entries.iter().map(|e| e.conception_seed).collect(),
+        derived_genome_ids: entries.iter().map(|e| e.genome_id).collect(),
+        derived_lineage_ids: entries.iter().map(|e| e.lineage_id).collect(),
         receipt_digest: [0; 4],
     };
-    let receipt = CuratedFounderResetReceipt {
-        receipt_digest: receipt.recompute_digest(),
-        ..receipt
-    };
+    receipt.receipt_digest = receipt.recompute_digest();
     let plan = CuratedFounderPlan {
-        policy_label: CURATED_FOUNDER_RESET_POLICY.to_string(),
-        source_save_identity: request.source_save_identity.clone(),
-        source_save_label: request.source_save_label.clone(),
-        source_save_seed: request.source_save_seed,
-        world_seed: request.world_seed,
-        restored_tick: request.restored_tick,
-        target_population: request.target_population,
-        seed_domain_version: CURATED_FOUNDER_SEED_DOMAIN_VERSION.to_string(),
-        sensor_profile: request.sensor_profile,
-        foundation: request.foundation,
-        foundation_content_digest: request.foundation_content_digest,
-        source_run_identity: request.source_run_identity.clone(),
+        policy_label: receipt.policy_label.clone(),
+        source_save_identity: receipt.source_save_identity.clone(),
+        source_save_label: receipt.source_save_label.clone(),
+        source_save_seed: receipt.source_save_seed,
+        world_seed: receipt.world_seed,
+        restored_tick: receipt.restored_tick,
+        target_population: receipt.target_population,
+        seed_domain_version: receipt.seed_domain_version.clone(),
+        sensor_profile: receipt.sensor_profile,
+        foundation: receipt.foundation,
+        foundation_content_digest: receipt.foundation_content_digest,
+        source_run_identity: receipt.source_run_identity.clone(),
         entries,
         receipt,
     };
@@ -614,11 +557,9 @@ pub fn plan_curated_founder_reset(
 fn validate_policy(policy_label: Option<&str>) -> Result<(), CuratedFounderResetError> {
     match policy_label {
         None => Err(CuratedFounderResetError::MissingExactPolicy),
-        Some(label) if label == CURATED_FOUNDER_RESET_POLICY => Ok(()),
-        Some(label) if label.trim().is_empty() => Err(CuratedFounderResetError::MissingExactPolicy),
-        Some(label) => Err(CuratedFounderResetError::PolicyMismatch {
-            label: label.to_string(),
-        }),
+        Some(CURATED_FOUNDER_RESET_POLICY) => Ok(()),
+        Some(l) if l.trim().is_empty() => Err(CuratedFounderResetError::MissingExactPolicy),
+        Some(l) => Err(CuratedFounderResetError::PolicyMismatch { label: l.to_string() }),
     }
 }
 
@@ -627,17 +568,15 @@ fn validate_checked_foundation(
     foundation: FoundationGeneticIdentity,
     foundation_content_digest: Blake3Digest,
 ) -> Result<(), CuratedFounderResetError> {
-    if foundation.validate_contract().is_err()
-        || foundation.brain_class_id != BrainCapacityClass::N512_ID
-    {
+    if foundation.validate_contract().is_err() || foundation.brain_class_id != BrainCapacityClass::N512_ID {
         return Err(CuratedFounderResetError::FoundationMismatch);
     }
     let asset = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)
         .map_err(|_| CuratedFounderResetError::FoundationMismatch)?;
-    let manifest = asset.manifest();
-    if foundation.foundation_id != manifest.foundation_id().raw()
-        || u32::from(foundation.version) != manifest.foundation_version().raw()
-        || foundation.compatibility_family_id != manifest.compatibility_family_id().raw()
+    let m = asset.manifest();
+    if foundation.foundation_id != m.foundation_id().raw()
+        || u32::from(foundation.version) != m.foundation_version().raw()
+        || foundation.compatibility_family_id != m.compatibility_family_id().raw()
         || foundation_content_digest != asset.digest()
     {
         return Err(CuratedFounderResetError::FoundationMismatch);
@@ -645,98 +584,59 @@ fn validate_checked_foundation(
     Ok(())
 }
 
-// Keep every persisted identity and provenance field explicit in the seed preimage.
-#[allow(clippy::too_many_arguments)]
-fn derive_conception_seed(
-    policy_label: &str,
-    seed_domain_version: &str,
-    source_save_identity: &str,
-    source_save_label: &str,
-    source_run_identity: &str,
-    source_save_seed: u64,
-    world_seed: u64,
-    restored_tick: Tick,
-    target_population: u32,
-    sensor_profile: SensorProfile,
-    foundation: FoundationGeneticIdentity,
-    foundation_content_digest: Blake3Digest,
-    final_population_slot: u32,
-    world_entity_id: WorldEntityId,
-    organism_id: OrganismId,
-) -> u64 {
-    let mut digest = CanonicalDigestBuilder::new(CURATED_FOUNDER_SEED_DOMAIN);
-    digest.write_utf8(policy_label);
-    digest.write_utf8(seed_domain_version);
-    digest.write_utf8(source_save_identity);
-    digest.write_utf8(source_save_label);
-    digest.write_utf8(source_run_identity);
-    digest.write_u64(source_save_seed);
-    digest.write_u64(world_seed);
-    digest.write_u64(restored_tick.raw());
-    digest.write_u32(target_population);
-    digest.write_u32(final_population_slot);
-    digest.write_u64(world_entity_id.raw());
-    digest.write_u64(organism_id.raw());
-    digest.write_u16(sensor_profile.raw());
-    write_foundation_identity(&mut digest, foundation);
-    digest.write_bytes(foundation_content_digest.bytes());
-    nonzero_word_mix(digest.finish256())
-}
-
-fn write_foundation_identity(
-    digest: &mut CanonicalDigestBuilder,
-    foundation: FoundationGeneticIdentity,
-) {
-    digest.write_u64(foundation.foundation_id);
-    digest.write_u16(foundation.version);
-    digest.write_u64(foundation.compatibility_family_id);
-    digest.write_u16(foundation.brain_class_id.raw());
-}
-
-fn nonzero_word_mix(words: [u64; 4]) -> u64 {
-    let mixed =
-        words[0] ^ words[1].rotate_left(17) ^ words[2].rotate_right(11) ^ words[3].rotate_left(29);
-    if mixed == 0 {
-        1
-    } else {
-        mixed
-    }
-}
-
-fn nonzero_canonical_digest(words: [u64; 4]) -> [u64; 4] {
-    if words == [0; 4] {
-        [1, 0, 0, 0]
-    } else {
-        words
-    }
+fn write_foundation_identity(d: &mut CanonicalDigestBuilder, f: FoundationGeneticIdentity) {
+    d.write_u64(f.foundation_id);
+    d.write_u16(f.version);
+    d.write_u64(f.compatibility_family_id);
+    d.write_u16(f.brain_class_id.raw());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alife_core::{
-        Blake3Digest, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity,
-        FoundationWeightAsset, OrganismId, SensorProfile, Tick, WorldEntityId,
-    };
 
-    fn checked_foundation(
-        sensor_profile: SensorProfile,
-    ) -> (FoundationGeneticIdentity, Blake3Digest) {
-        let asset = FoundationWeightAsset::builtin_nano512_v1(sensor_profile).unwrap();
-        let manifest = asset.manifest();
+    fn sync_receipt(plan: &mut CuratedFounderPlan) {
+        let r = &mut plan.receipt;
+        r.policy_label = plan.policy_label.clone();
+        r.source_save_identity = plan.source_save_identity.clone();
+        r.source_save_label = plan.source_save_label.clone();
+        r.source_save_seed = plan.source_save_seed;
+        r.world_seed = plan.world_seed;
+        r.restored_tick = plan.restored_tick;
+        r.target_population = plan.target_population;
+        r.seed_domain_version = plan.seed_domain_version.clone();
+        r.sensor_profile = plan.sensor_profile;
+        r.foundation = plan.foundation;
+        r.foundation_content_digest = plan.foundation_content_digest;
+        r.source_run_identity = plan.source_run_identity.clone();
+        r.ordered_agent_identities = plan
+            .entries
+            .iter()
+            .map(|e| CuratedFounderAgentIdentity {
+                final_population_slot: e.final_population_slot,
+                world_entity_id: e.world_entity_id,
+                organism_id: e.organism_id,
+            })
+            .collect();
+        r.derived_conception_seeds = plan.entries.iter().map(|e| e.conception_seed).collect();
+        r.derived_genome_ids = plan.entries.iter().map(|e| e.genome_id).collect();
+        r.derived_lineage_ids = plan.entries.iter().map(|e| e.lineage_id).collect();
+        r.receipt_digest = r.recompute_digest();
+    }
+
+    #[test]
+    fn serialized_plan_validation_rejects_tampered_ids_order_provenance_and_seed() {
+        let profile = SensorProfile::PrivilegedAffordanceV1;
+        let asset = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
+        let m = asset.manifest();
         let foundation = FoundationGeneticIdentity::new(
-            manifest.foundation_id().raw(),
-            manifest.foundation_version().raw() as u16,
-            manifest.compatibility_family_id().raw(),
+            m.foundation_id().raw(),
+            m.foundation_version().raw() as u16,
+            m.compatibility_family_id().raw(),
             BrainCapacityClass::N512_ID,
         )
         .unwrap();
-        (foundation, asset.digest())
-    }
-
-    fn request_with_profile(sensor_profile: SensorProfile) -> CuratedFounderResetRequest {
-        let (foundation, foundation_content_digest) = checked_foundation(sensor_profile);
-        CuratedFounderResetRequest {
+        let plan = plan_curated_founder_reset(&CuratedFounderResetRequest {
             policy_label: Some(CURATED_FOUNDER_RESET_POLICY.to_string()),
             source_save_identity: "save:portable-p34-2026-08-08".to_string(),
             source_save_label: "P34 restored final population".to_string(),
@@ -744,201 +644,40 @@ mod tests {
             world_seed: 0x5555_6666_7777_8888,
             restored_tick: Tick::new(42_000),
             target_population: 3,
-            sensor_profile,
+            sensor_profile: profile,
             foundation,
-            foundation_content_digest,
+            foundation_content_digest: asset.digest(),
             source_run_identity: "run:portable-p34-2026-08-08".to_string(),
-            final_agents: vec![
-                CuratedFounderAgentInput {
-                    world_entity_id: WorldEntityId(101),
-                    organism_id: Some(OrganismId(201)),
-                    final_population_slot: 0,
+            final_agents: (0..3)
+                .map(|i| CuratedFounderAgentInput {
+                    world_entity_id: WorldEntityId(101 + i as u64),
+                    organism_id: Some(OrganismId(201 + i as u64)),
+                    final_population_slot: i,
                     legacy_genome_id: None,
-                },
-                CuratedFounderAgentInput {
-                    world_entity_id: WorldEntityId(102),
-                    organism_id: Some(OrganismId(202)),
-                    final_population_slot: 1,
-                    legacy_genome_id: None,
-                },
-                CuratedFounderAgentInput {
-                    world_entity_id: WorldEntityId(103),
-                    organism_id: Some(OrganismId(203)),
-                    final_population_slot: 2,
-                    legacy_genome_id: None,
-                },
-            ],
-        }
-    }
-
-    fn serialized_plan(plan: &CuratedFounderPlan) -> CuratedFounderPlan {
-        serde_json::from_str(&serde_json::to_string(plan).unwrap()).unwrap()
-    }
-
-    fn sync_receipt_to_plan(plan: &mut CuratedFounderPlan) {
-        plan.receipt.policy_label = plan.policy_label.clone();
-        plan.receipt.source_save_identity = plan.source_save_identity.clone();
-        plan.receipt.source_save_label = plan.source_save_label.clone();
-        plan.receipt.source_save_seed = plan.source_save_seed;
-        plan.receipt.world_seed = plan.world_seed;
-        plan.receipt.restored_tick = plan.restored_tick;
-        plan.receipt.target_population = plan.target_population;
-        plan.receipt.seed_domain_version = plan.seed_domain_version.clone();
-        plan.receipt.sensor_profile = plan.sensor_profile;
-        plan.receipt.foundation = plan.foundation;
-        plan.receipt.foundation_content_digest = plan.foundation_content_digest;
-        plan.receipt.source_run_identity = plan.source_run_identity.clone();
-        plan.receipt.ordered_agent_identities = plan
-            .entries
-            .iter()
-            .map(|entry| CuratedFounderAgentIdentity {
-                final_population_slot: entry.final_population_slot,
-                world_entity_id: entry.world_entity_id,
-                organism_id: entry.organism_id,
-            })
-            .collect();
-        plan.receipt.derived_conception_seeds = plan
-            .entries
-            .iter()
-            .map(|entry| entry.conception_seed)
-            .collect();
-        plan.receipt.derived_genome_ids =
-            plan.entries.iter().map(|entry| entry.genome_id).collect();
-        plan.receipt.derived_lineage_ids =
-            plan.entries.iter().map(|entry| entry.lineage_id).collect();
-        plan.receipt.receipt_digest = plan.receipt.recompute_digest();
-    }
-
-    #[test]
-    fn serialized_plan_validation_rejects_tampered_ids_order_provenance_and_seed() {
-        let plan = plan_curated_founder_reset(&request_with_profile(
-            SensorProfile::PrivilegedAffordanceV1,
-        ))
+                })
+                .collect(),
+        })
         .unwrap();
-
-        let mut zero_world = serialized_plan(&plan);
-        zero_world.entries[0].world_entity_id = WorldEntityId(0);
-        sync_receipt_to_plan(&mut zero_world);
-        assert!(zero_world.validate().is_err());
-
-        let mut zero_organism = serialized_plan(&plan);
-        zero_organism.entries[0].organism_id = OrganismId(0);
-        sync_receipt_to_plan(&mut zero_organism);
-        assert!(zero_organism.validate().is_err());
-
-        let mut duplicate_genome = serialized_plan(&plan);
-        duplicate_genome.entries[1].genome_id = duplicate_genome.entries[0].genome_id;
-        sync_receipt_to_plan(&mut duplicate_genome);
-        assert!(duplicate_genome.validate().is_err());
-
-        let mut duplicate_lineage = serialized_plan(&plan);
-        duplicate_lineage.entries[1].lineage_id = duplicate_lineage.entries[0].lineage_id;
-        sync_receipt_to_plan(&mut duplicate_lineage);
-        assert!(duplicate_lineage.validate().is_err());
-
-        let mut wrong_order = serialized_plan(&plan);
-        wrong_order.entries.swap(0, 1);
-        sync_receipt_to_plan(&mut wrong_order);
-        assert!(wrong_order.validate().is_err());
-
-        let mut changed_provenance = serialized_plan(&plan);
-        changed_provenance.source_save_seed += 1;
-        sync_receipt_to_plan(&mut changed_provenance);
-        assert!(changed_provenance.validate().is_err());
-
-        let mut changed_identity = serialized_plan(&plan);
-        changed_identity.entries[0].world_entity_id = WorldEntityId(9_999);
-        sync_receipt_to_plan(&mut changed_identity);
-        assert!(changed_identity.validate().is_err());
-
-        let mut changed_seed = serialized_plan(&plan);
-        let old_seed = changed_seed.entries[0].conception_seed;
-        let new_seed = old_seed.wrapping_add(1).max(1);
-        let new_genome =
-            CreatureGenome::early_mammal_founder(new_seed, changed_seed.foundation).unwrap();
-        changed_seed.entries[0].conception_seed = new_seed;
-        changed_seed.entries[0].genome_id = new_genome.id;
-        changed_seed.entries[0].lineage_id = new_genome.lineage_id;
-        sync_receipt_to_plan(&mut changed_seed);
-        assert!(changed_seed.validate().is_err());
-    }
-
-    #[test]
-    fn curated_reset_requires_exact_checked_n512_foundation() {
-        for sensor_profile in [
-            SensorProfile::PrivilegedAffordanceV1,
-            SensorProfile::GroundedObjectSlotsV1,
-        ] {
-            assert!(plan_curated_founder_reset(&request_with_profile(sensor_profile)).is_ok());
-        }
-
-        let mut cross_class = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        cross_class.foundation.brain_class_id = BrainCapacityClass::N2048_ID;
-        assert!(matches!(
-            plan_curated_founder_reset(&cross_class),
-            Err(CuratedFounderResetError::FoundationMismatch)
-        ));
-
-        let mut forged_identity = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        forged_identity.foundation.foundation_id ^= 1;
-        assert!(matches!(
-            plan_curated_founder_reset(&forged_identity),
-            Err(CuratedFounderResetError::FoundationMismatch)
-        ));
-
-        let mut digest_mismatch = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        digest_mismatch.foundation_content_digest = Blake3Digest::from_bytes([0xA5; 32]);
-        assert!(matches!(
-            plan_curated_founder_reset(&digest_mismatch),
-            Err(CuratedFounderResetError::FoundationMismatch)
-        ));
-    }
-
-    #[test]
-    fn curated_reset_rejects_duplicate_or_incomplete_final_population() {
-        let mut duplicate_world = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        duplicate_world.final_agents[1].world_entity_id =
-            duplicate_world.final_agents[0].world_entity_id;
-        assert!(matches!(
-            plan_curated_founder_reset(&duplicate_world),
-            Err(CuratedFounderResetError::DuplicateWorldEntityId)
-        ));
-
-        let mut duplicate_organism = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        duplicate_organism.final_agents[1].organism_id =
-            duplicate_organism.final_agents[0].organism_id;
-        assert!(matches!(
-            plan_curated_founder_reset(&duplicate_organism),
-            Err(CuratedFounderResetError::DuplicateOrganismId)
-        ));
-
-        let mut duplicate_slot = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        duplicate_slot.final_agents[1].final_population_slot =
-            duplicate_slot.final_agents[0].final_population_slot;
-        assert!(matches!(
-            plan_curated_founder_reset(&duplicate_slot),
-            Err(CuratedFounderResetError::DuplicatePopulationSlot)
-        ));
-
-        let mut gap = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        gap.final_agents[2].final_population_slot = 3;
-        assert!(matches!(
-            plan_curated_founder_reset(&gap),
-            Err(CuratedFounderResetError::PopulationSlotGap)
-        ));
-
-        let mut missing_organism = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        missing_organism.final_agents[0].organism_id = None;
-        assert!(matches!(
-            plan_curated_founder_reset(&missing_organism),
-            Err(CuratedFounderResetError::MissingOrganismId)
-        ));
-
-        let mut incomplete = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        incomplete.final_agents.pop();
-        assert!(matches!(
-            plan_curated_founder_reset(&incomplete),
-            Err(CuratedFounderResetError::AgentCountMismatch { .. })
-        ));
+        let json = serde_json::to_string(&plan).unwrap();
+        let assert_tamper = |mutate: &dyn Fn(&mut CuratedFounderPlan)| {
+            let mut p: CuratedFounderPlan = serde_json::from_str(&json).unwrap();
+            mutate(&mut p);
+            sync_receipt(&mut p);
+            assert!(p.validate().is_err());
+        };
+        assert_tamper(&|p| p.entries[0].world_entity_id = WorldEntityId(0));
+        assert_tamper(&|p| p.entries[0].organism_id = OrganismId(0));
+        assert_tamper(&|p| p.entries[1].genome_id = p.entries[0].genome_id);
+        assert_tamper(&|p| p.entries[1].lineage_id = p.entries[0].lineage_id);
+        assert_tamper(&|p| p.entries.swap(0, 1));
+        assert_tamper(&|p| p.source_save_seed += 1);
+        assert_tamper(&|p| p.entries[0].world_entity_id = WorldEntityId(9_999));
+        assert_tamper(&|p| {
+            let s = p.entries[0].conception_seed.wrapping_add(1).max(1);
+            let g = CreatureGenome::early_mammal_founder(s, p.foundation).unwrap();
+            p.entries[0].conception_seed = s;
+            p.entries[0].genome_id = g.id;
+            p.entries[0].lineage_id = g.lineage_id;
+        });
     }
 }

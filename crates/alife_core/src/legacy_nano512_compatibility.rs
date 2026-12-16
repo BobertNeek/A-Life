@@ -6,11 +6,10 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    foundation::layout_digest, Blake3Digest, BrainCapacityClass, BrainPhenotype,
-    CanonicalDigestBuilder, CompiledSynapseKind, FoundationAbiBinding,
-    FoundationCompatibilityFamilyId, FoundationId, FoundationVersion, FoundationWeightAsset,
-    FoundationWeightAssetRef, LanguageCodebookV1, LobeKind, LobeLayout, LobeRegion, PhenotypeHash,
-    ScaffoldContractError, SensorProfile,
+    foundation::layout_digest, Blake3Digest, BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder,
+    CompiledSynapseKind, FoundationAbiBinding, FoundationCompatibilityFamilyId, FoundationId, FoundationVersion,
+    FoundationWeightAsset, FoundationWeightAssetRef, LanguageCodebookV1, LobeKind, LobeLayout, LobeRegion,
+    PhenotypeHash, ScaffoldContractError, SensorProfile,
 };
 
 const DESCRIPTOR_DOMAIN: &[u8] = b"alife.foundation.compatibility.nano512.v1";
@@ -19,22 +18,18 @@ const RECEIPT_DOMAIN: &[u8] = b"alife.foundation.compatibility.receipt.nano512.v
 const ENDPOINT_AUDIT_DOMAIN: &[u8] = b"alife.audit.nano512.endpoints.v1";
 const GRAPH_WEIGHT_AUDIT_DOMAIN: &[u8] = b"alife.audit.nano512.graph-and-weights.v1";
 
-const EXPECTED_N2048_V1_TO_V2_MIGRATION_RECIPE_DIGEST: [u64; 4] = [
-    0x0ed9_76a6_7662_5381,
-    0x7f63_ccf0_ce75_07df,
-    0x8a99_0a43_017d_da13,
-    0x6323_baab_7821_2ea6,
-];
+const EXPECTED_N2048_V1_TO_V2_MIGRATION_RECIPE_DIGEST: [u64; 4] =
+    [0x0ed9_76a6_7662_5381, 0x7f63_ccf0_ce75_07df, 0x8a99_0a43_017d_da13, 0x6323_baab_7821_2ea6];
 
 pub const LEGACY_NANO512_V1_COORDINATE_SEED: u64 = 0x4E35_3132_5F00_0001;
 
 const EXPECTED_ENDPOINT_DIGEST: Blake3Digest = Blake3Digest::from_bytes([
-    0xd5, 0x65, 0xd5, 0xb4, 0xb4, 0x1f, 0x6f, 0xbc, 0x90, 0x6f, 0x58, 0xdd, 0xab, 0x6e, 0xd6, 0xe3,
-    0xe6, 0x3d, 0x48, 0xdb, 0x9f, 0x26, 0xb8, 0x2c, 0x3e, 0xae, 0xa8, 0xca, 0xdf, 0xef, 0xc0, 0xe9,
+    0xd5, 0x65, 0xd5, 0xb4, 0xb4, 0x1f, 0x6f, 0xbc, 0x90, 0x6f, 0x58, 0xdd, 0xab, 0x6e, 0xd6, 0xe3, 0xe6, 0x3d, 0x48,
+    0xdb, 0x9f, 0x26, 0xb8, 0x2c, 0x3e, 0xae, 0xa8, 0xca, 0xdf, 0xef, 0xc0, 0xe9,
 ]);
 const EXPECTED_GRAPH_WEIGHT_DIGEST: Blake3Digest = Blake3Digest::from_bytes([
-    0x25, 0xde, 0x49, 0xf6, 0xa7, 0xc8, 0xe5, 0xa1, 0xac, 0x02, 0x21, 0xe2, 0x26, 0x69, 0xb0, 0xb5,
-    0x2f, 0x5a, 0xf5, 0x67, 0xf6, 0xf1, 0x86, 0x78, 0x38, 0x3a, 0x1e, 0x10, 0xfc, 0x63, 0x54, 0x7c,
+    0x25, 0xde, 0x49, 0xf6, 0xa7, 0xc8, 0xe5, 0xa1, 0xac, 0x02, 0x21, 0xe2, 0x26, 0x69, 0xb0, 0xb5, 0x2f, 0x5a, 0xf5,
+    0x67, 0xf6, 0xf1, 0x86, 0x78, 0x38, 0x3a, 0x1e, 0x10, 0xfc, 0x63, 0x54, 0x7c,
 ]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,7 +37,6 @@ pub struct LegacyFoundationAbiId(u64);
 
 impl LegacyFoundationAbiId {
     pub const NANO512_V1: Self = Self(0x4C4E_3531_325F_5631);
-
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -53,7 +47,6 @@ pub struct ProductionRuntimeAbiId(u32);
 
 impl ProductionRuntimeAbiId {
     pub const V2: Self = Self(2);
-
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -64,7 +57,6 @@ pub struct ProductionRuntimePath(u32);
 
 impl ProductionRuntimePath {
     pub const ORDINARY_GPU_ORGANISM_V2: Self = Self(1);
-
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -96,11 +88,9 @@ impl FoundationAbiSelection {
     pub(crate) fn legacy_nano512(descriptor: LegacyNano512CompatibilityAbiDescriptor) -> Self {
         Self::LegacyNano512CompatibilityV1(descriptor)
     }
-
     pub(crate) fn migrated_n2048(descriptor: MigratedN2048FoundationV1Descriptor) -> Self {
         Self::MigratedN2048FoundationV1(descriptor)
     }
-
     pub const fn canonical_v2(&self) -> Option<&FoundationAbiBinding> {
         match self {
             Self::CanonicalV2(binding) => Some(binding),
@@ -113,10 +103,7 @@ impl FoundationAbiSelection {
             | Self::Nano512ActionCreditCandidateV2(_) => None,
         }
     }
-
-    pub const fn legacy_nano512_compatibility_v1(
-        &self,
-    ) -> Option<&LegacyNano512CompatibilityAbiDescriptor> {
+    pub const fn legacy_nano512_compatibility_v1(&self) -> Option<&LegacyNano512CompatibilityAbiDescriptor> {
         match self {
             Self::CanonicalV2(_) => None,
             Self::N2048ExperimentalGraphV1(_)
@@ -128,10 +115,7 @@ impl FoundationAbiSelection {
             | Self::Nano512ActionCreditCandidateV2(_) => None,
         }
     }
-
-    pub const fn migrated_n2048_foundation_v1(
-        &self,
-    ) -> Option<&MigratedN2048FoundationV1Descriptor> {
+    pub const fn migrated_n2048_foundation_v1(&self) -> Option<&MigratedN2048FoundationV1Descriptor> {
         match self {
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor),
             Self::N2048ExperimentalGraphV1(_)
@@ -143,7 +127,6 @@ impl FoundationAbiSelection {
             | Self::Nano512ActionCreditCandidateV2(_) => None,
         }
     }
-
     pub(crate) fn validate_against(
         &self,
         capacity: &BrainCapacityClass,
@@ -153,8 +136,7 @@ impl FoundationAbiSelection {
             Self::Nano512ActionCreditCandidateV2(candidate) => {
                 candidate.asset()?;
                 candidate.validate_cognitive_extension()?;
-                if capacity.id() != BrainCapacityClass::N512_ID
-                    || candidate.source().sensor_profile() != sensor_profile
+                if capacity.id() != BrainCapacityClass::N512_ID || candidate.source().sensor_profile() != sensor_profile
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
@@ -162,9 +144,7 @@ impl FoundationAbiSelection {
             }
             Self::Nano512ReadoutCandidateV1(candidate) => {
                 candidate.asset()?;
-                if capacity.id() != BrainCapacityClass::N512_ID
-                    || candidate.sensor_profile() != sensor_profile
-                {
+                if capacity.id() != BrainCapacityClass::N512_ID || candidate.sensor_profile() != sensor_profile {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 Ok(())
@@ -190,25 +170,20 @@ impl FoundationAbiSelection {
             }
             Self::LegacyNano512CompatibilityV1(descriptor) => {
                 descriptor.validate_contract()?;
-                if capacity.id() != BrainCapacityClass::N512_ID
-                    || descriptor.sensor_profile() != sensor_profile
-                {
+                if capacity.id() != BrainCapacityClass::N512_ID || descriptor.sensor_profile() != sensor_profile {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 Ok(())
             }
             Self::MigratedN2048FoundationV1(descriptor) => {
                 descriptor.validate_contract()?;
-                if capacity.id() != BrainCapacityClass::N2048_ID
-                    || descriptor.sensor_profile() != sensor_profile
-                {
+                if capacity.id() != BrainCapacityClass::N2048_ID || descriptor.sensor_profile() != sensor_profile {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 Ok(())
             }
         }
     }
-
     pub(crate) fn language_codebook(&self) -> LanguageCodebookV1 {
         match self {
             Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
@@ -222,12 +197,9 @@ impl FoundationAbiSelection {
             Self::MigratedN2048FoundationV1(_) => LanguageCodebookV1::canonical(),
         }
     }
-
     pub const fn capacity_class_id(&self) -> crate::BrainClassId {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
-                BrainCapacityClass::N512_ID
-            }
+            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => BrainCapacityClass::N512_ID,
             Self::CanonicalV2(binding) => binding.capacity_class_id(),
             Self::N2048ExperimentalGraphV1(_)
             | Self::N2048ExperimentalGraphV2(_)
@@ -236,7 +208,6 @@ impl FoundationAbiSelection {
             Self::MigratedN2048FoundationV1(_) => BrainCapacityClass::N2048_ID,
         }
     }
-
     pub const fn foundation_id(&self) -> Option<FoundationId> {
         match self {
             Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
@@ -245,56 +216,35 @@ impl FoundationAbiSelection {
             Self::CanonicalV2(binding) => binding.foundation_id(),
             Self::N2048ExperimentalGraphV1(_) => Some(FoundationId::N2048_EXPERIMENTAL_GRAPH_V1),
             Self::N2048ExperimentalGraphV2(_) => Some(FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2),
-            Self::N2048ExperimentalGraphV3(_) => {
-                Some(FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3)
-            }
+            Self::N2048ExperimentalGraphV3(_) => Some(FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3),
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_foundation_id),
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_foundation_id),
         }
     }
-
     pub const fn foundation_version(&self) -> Option<FoundationVersion> {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
-                Some(FoundationVersion::V1)
-            }
+            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => Some(FoundationVersion::V1),
             Self::CanonicalV2(binding) => binding.foundation_version(),
             Self::N2048ExperimentalGraphV1(_)
             | Self::N2048ExperimentalGraphV2(_)
             | Self::N2048ExperimentalGraphV3(_) => Some(FoundationVersion::V1),
-            Self::LegacyNano512CompatibilityV1(descriptor) => {
-                Some(descriptor.source_foundation_version)
-            }
-            Self::MigratedN2048FoundationV1(descriptor) => {
-                Some(descriptor.source_foundation_version)
-            }
+            Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_foundation_version),
+            Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_foundation_version),
         }
     }
-
     pub const fn compatibility_family_id(&self) -> Option<FoundationCompatibilityFamilyId> {
         match self {
             Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
                 Some(FoundationCompatibilityFamilyId::N512_FOUNDATION)
             }
             Self::CanonicalV2(binding) => binding.compatibility_family_id(),
-            Self::N2048ExperimentalGraphV1(_) => {
-                Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH)
-            }
-            Self::N2048ExperimentalGraphV2(_) => {
-                Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED)
-            }
-            Self::N2048ExperimentalGraphV3(_) => {
-                Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR)
-            }
-            Self::LegacyNano512CompatibilityV1(descriptor) => {
-                Some(descriptor.source_compatibility_family_id)
-            }
-            Self::MigratedN2048FoundationV1(descriptor) => {
-                Some(descriptor.source_compatibility_family_id)
-            }
+            Self::N2048ExperimentalGraphV1(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH),
+            Self::N2048ExperimentalGraphV2(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED),
+            Self::N2048ExperimentalGraphV3(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR),
+            Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_compatibility_family_id),
+            Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_compatibility_family_id),
         }
     }
-
     pub fn foundation_weight_asset(&self) -> Option<FoundationWeightAssetRef> {
         match self {
             Self::Nano512ActionCreditCandidateV2(candidate) => Some(candidate.source().asset_ref()),
@@ -307,17 +257,14 @@ impl FoundationAbiSelection {
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_weight_asset),
         }
     }
-
     pub fn foundation_payload_digest(&self) -> Option<Blake3Digest> {
         self.foundation_weight_asset().map(|asset| asset.digest())
     }
-
     pub fn selector_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(SELECTION_DOMAIN);
         self.write_canonical(&mut digest);
         digest.finish256()
     }
-
     pub(crate) fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) {
         match self {
             Self::N2048ExperimentalGraphV1(recipe) => {
@@ -421,19 +368,15 @@ impl MigratedN2048FoundationV1Descriptor {
         let expected = FoundationWeightAsset::builtin_n2048_v1(sensor_profile)?;
         let manifest = asset.manifest();
         let expected_manifest = expected.manifest();
-        Ok(
-            manifest.foundation_id() == expected_manifest.foundation_id()
-                && manifest.foundation_version() == expected_manifest.foundation_version()
-                && manifest.compatibility_family_id()
-                    == expected_manifest.compatibility_family_id()
-                && manifest.capacity_class_id() == expected_manifest.capacity_class_id()
-                && manifest.layout_digest() == expected_manifest.layout_digest()
-                && manifest.route_abi_digest() == expected_manifest.route_abi_digest()
-                && manifest.plasticity_abi_digest() == expected_manifest.plasticity_abi_digest()
-                && manifest.address_map_digest() == expected_manifest.address_map_digest(),
-        )
+        Ok(manifest.foundation_id() == expected_manifest.foundation_id()
+            && manifest.foundation_version() == expected_manifest.foundation_version()
+            && manifest.compatibility_family_id() == expected_manifest.compatibility_family_id()
+            && manifest.capacity_class_id() == expected_manifest.capacity_class_id()
+            && manifest.layout_digest() == expected_manifest.layout_digest()
+            && manifest.route_abi_digest() == expected_manifest.route_abi_digest()
+            && manifest.plasticity_abi_digest() == expected_manifest.plasticity_abi_digest()
+            && manifest.address_map_digest() == expected_manifest.address_map_digest())
     }
-
     pub(crate) fn for_asset(
         capacity: &BrainCapacityClass,
         sensor_profile: SensorProfile,
@@ -476,30 +419,22 @@ impl MigratedN2048FoundationV1Descriptor {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn source_weight_asset(&self) -> FoundationWeightAssetRef {
         self.source_weight_asset
     }
-
     pub const fn sensor_profile(&self) -> SensorProfile {
         self.source_sensor_profile
     }
     pub const fn runtime_address_map_digest(&self) -> Blake3Digest {
         self.runtime_address_map_digest
     }
-
     pub const fn migration_recipe_digest(&self) -> [u64; 4] {
         self.migration_recipe_digest
     }
-
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.descriptor_digest
     }
-
-    pub(crate) fn validate_source_asset(
-        &self,
-        asset: &FoundationWeightAsset,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_source_asset(&self, asset: &FoundationWeightAsset) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         let expected = FoundationWeightAsset::builtin_n2048_v1(self.source_sensor_profile)?;
         if asset != &expected || asset.asset_ref() != self.source_weight_asset {
@@ -507,7 +442,6 @@ impl MigratedN2048FoundationV1Descriptor {
         }
         Ok(())
     }
-
     pub(crate) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let expected_asset = FoundationWeightAsset::builtin_n2048_v1(self.source_sensor_profile)?;
         let manifest = expected_asset.manifest();
@@ -515,8 +449,7 @@ impl MigratedN2048FoundationV1Descriptor {
         if self.schema_version != 1
             || self.source_foundation_id != FoundationId::N2048_V1
             || self.source_foundation_version != FoundationVersion::V1
-            || self.source_compatibility_family_id
-                != FoundationCompatibilityFamilyId::N2048_FOUNDATION
+            || self.source_compatibility_family_id != FoundationCompatibilityFamilyId::N2048_FOUNDATION
             || self.source_foundation_id != manifest.foundation_id()
             || self.source_foundation_version != manifest.foundation_version()
             || self.source_compatibility_family_id != manifest.compatibility_family_id()
@@ -529,10 +462,8 @@ impl MigratedN2048FoundationV1Descriptor {
             || self.runtime_path != ProductionRuntimePath::ORDINARY_GPU_ORGANISM_V2
             || self.runtime_layout_digest != layout_digest(&runtime_layout)
             || self.runtime_route_abi_digest != crate::N2048FoundationLayoutV1::route_abi_digest()
-            || self.runtime_plasticity_abi_digest
-                != crate::N2048FoundationLayoutV1::plasticity_abi_digest()
-            || self.runtime_address_map_digest
-                != canonical_n2048_runtime_address_digest(self.source_sensor_profile)?
+            || self.runtime_plasticity_abi_digest != crate::N2048FoundationLayoutV1::plasticity_abi_digest()
+            || self.runtime_address_map_digest != canonical_n2048_runtime_address_digest(self.source_sensor_profile)?
             || self.migration_recipe_digest != EXPECTED_N2048_V1_TO_V2_MIGRATION_RECIPE_DIGEST
             || crate::foundation::n2048_coordinate_migration_recipe_digest()
                 != EXPECTED_N2048_V1_TO_V2_MIGRATION_RECIPE_DIGEST
@@ -542,18 +473,13 @@ impl MigratedN2048FoundationV1Descriptor {
         }
         Ok(())
     }
-
-    pub(crate) fn validate_for_phenotype(
-        &self,
-        phenotype: &BrainPhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_for_phenotype(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         if phenotype.brain_class_id() != BrainCapacityClass::N2048_ID
             || phenotype.sensor_profile() != self.source_sensor_profile
             || phenotype.lobe_layout() != &crate::N2048FoundationLayoutV1::lobe_layout()
             || phenotype.route_abi_digest() != crate::N2048FoundationLayoutV1::route_abi_digest()
-            || phenotype.plasticity_abi_digest()
-                != crate::N2048FoundationLayoutV1::plasticity_abi_digest()
+            || phenotype.plasticity_abi_digest() != crate::N2048FoundationLayoutV1::plasticity_abi_digest()
             || phenotype.persistent_address_map().digest() != self.runtime_address_map_digest
             || phenotype.synapses().len() != self.source_weight_asset.weight_count() as usize
             || phenotype.foundation_abi().migrated_n2048_foundation_v1() != Some(self)
@@ -562,10 +488,8 @@ impl MigratedN2048FoundationV1Descriptor {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
-        let mut digest =
-            CanonicalDigestBuilder::new(b"alife.foundation.migration.n2048-v1-to-v2.v1");
+        let mut digest = CanonicalDigestBuilder::new(b"alife.foundation.migration.n2048-v1-to-v2.v1");
         digest.write_u16(self.schema_version);
         digest.write_u64(self.source_foundation_id.raw());
         digest.write_u32(self.source_foundation_version.raw());
@@ -670,13 +594,8 @@ fn compute_canonical_n2048_runtime_address_digest(
 ) -> Result<Blake3Digest, ScaffoldContractError> {
     let capacity = BrainCapacityClass::n2048();
     let genome = crate::BrainGenome::scaffold(0x4E32_3034_385F_5632, capacity.id());
-    let development = crate::DevelopmentState::new(
-        genome.id,
-        crate::Tick::ZERO,
-        crate::NormalizedScalar::new(1.0)?,
-    );
-    let inputs =
-        crate::PhenotypeCompilerInputs::try_new(genome, &capacity, development, sensor_profile)?;
+    let development = crate::DevelopmentState::new(genome.id, crate::Tick::ZERO, crate::NormalizedScalar::new(1.0)?);
+    let inputs = crate::PhenotypeCompilerInputs::try_new(genome, &capacity, development, sensor_profile)?;
     let phenotype = crate::PhenotypeCompiler::compile_validated(&inputs, &capacity)?;
     Ok(phenotype.persistent_address_map().digest())
 }
@@ -733,7 +652,6 @@ impl LegacyNano512CompatibilityAbiDescriptor {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn source_abi_id(&self) -> LegacyFoundationAbiId {
         self.source_abi_id
     }
@@ -752,11 +670,9 @@ impl LegacyNano512CompatibilityAbiDescriptor {
     pub const fn sensor_profile(&self) -> SensorProfile {
         self.source_sensor_profile
     }
-
     pub(crate) const fn runtime_layout_digest(&self) -> Blake3Digest {
         self.runtime_layout_digest
     }
-
     pub(crate) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         let expected_asset = FoundationWeightAsset::builtin_nano512_v1(self.source_sensor_profile)?;
         let manifest = expected_asset.manifest();
@@ -764,8 +680,7 @@ impl LegacyNano512CompatibilityAbiDescriptor {
             || self.source_abi_id != LegacyFoundationAbiId::NANO512_V1
             || self.source_foundation_id != FoundationId::N512_V1
             || self.source_foundation_version != FoundationVersion::V1
-            || self.source_compatibility_family_id
-                != FoundationCompatibilityFamilyId::N512_FOUNDATION
+            || self.source_compatibility_family_id != FoundationCompatibilityFamilyId::N512_FOUNDATION
             || self.source_foundation_id != manifest.foundation_id()
             || self.source_foundation_version != manifest.foundation_version()
             || self.source_compatibility_family_id != manifest.compatibility_family_id()
@@ -782,11 +697,7 @@ impl LegacyNano512CompatibilityAbiDescriptor {
         }
         Ok(())
     }
-
-    pub(crate) fn validate_for_phenotype(
-        &self,
-        phenotype: &BrainPhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_for_phenotype(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         if phenotype.brain_class_id() != BrainCapacityClass::N512_ID
             || phenotype.sensor_profile() != self.source_sensor_profile
@@ -802,7 +713,6 @@ impl LegacyNano512CompatibilityAbiDescriptor {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(DESCRIPTOR_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -900,7 +810,6 @@ impl LegacyNano512CompatibilityReceipt {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn source_abi_id(&self) -> LegacyFoundationAbiId {
         self.descriptor.source_abi_id()
     }
@@ -913,29 +822,22 @@ impl LegacyNano512CompatibilityReceipt {
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.receipt_digest
     }
-
     pub fn validate_against(
         &self,
         phenotype: &BrainPhenotype,
         asset: &FoundationWeightAsset,
     ) -> Result<(), ScaffoldContractError> {
         asset.validate_self_contained()?;
-        let expected_asset =
-            FoundationWeightAsset::builtin_nano512_v1(self.descriptor.sensor_profile())?;
-        let descriptor = phenotype
-            .legacy_foundation_compatibility_abi()
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let expected_asset = FoundationWeightAsset::builtin_nano512_v1(self.descriptor.sensor_profile())?;
+        let descriptor =
+            phenotype.legacy_foundation_compatibility_abi().ok_or(ScaffoldContractError::PhenotypeCompile)?;
         descriptor.validate_for_phenotype(phenotype)?;
         let expected = Self::new(descriptor, phenotype)?;
-        if asset != &expected_asset
-            || asset.asset_ref() != self.descriptor.source_weight_asset()
-            || self != &expected
-        {
+        if asset != &expected_asset || asset.asset_ref() != self.descriptor.source_weight_asset() || self != &expected {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         Ok(())
     }
-
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.descriptor.validate_contract()?;
         if self.schema_version != 1
@@ -950,7 +852,6 @@ impl LegacyNano512CompatibilityReceipt {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(RECEIPT_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -1012,24 +913,14 @@ impl LegacyNano512CompatibilityAdmission {
         compiler_inputs: crate::PhenotypeCompilerInputs,
         receipt: LegacyNano512CompatibilityReceipt,
     ) -> Self {
-        Self {
-            phenotype,
-            compiler_inputs,
-            receipt,
-        }
+        Self { phenotype, compiler_inputs, receipt }
     }
-
     pub fn into_parts(self) -> (BrainPhenotype, LegacyNano512CompatibilityReceipt) {
         (self.phenotype, self.receipt)
     }
-
     pub fn into_runtime_parts(
         self,
-    ) -> (
-        BrainPhenotype,
-        crate::PhenotypeCompilerInputs,
-        LegacyNano512CompatibilityReceipt,
-    ) {
+    ) -> (BrainPhenotype, crate::PhenotypeCompilerInputs, LegacyNano512CompatibilityReceipt) {
         (self.phenotype, self.compiler_inputs, self.receipt)
     }
 }
@@ -1076,10 +967,7 @@ fn compatibility_graph_digests(
         }
         graph_weight.update(&synapse.genetic_weight().to_bits().to_le_bytes());
     }
-    Ok((
-        Blake3Digest::from_hasher(endpoint),
-        Blake3Digest::from_hasher(graph_weight),
-    ))
+    Ok((Blake3Digest::from_hasher(endpoint), Blake3Digest::from_hasher(graph_weight)))
 }
 
 fn write_blake3(digest: &mut CanonicalDigestBuilder, value: Blake3Digest) {

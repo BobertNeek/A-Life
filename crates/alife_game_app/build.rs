@@ -1,4 +1,8 @@
 fn main() {
+    // Cargo tracks the target and profile. Editing a scene or a test should
+    // never rerun this script and invalidate every app binary.
+    println!("cargo:rerun-if-changed=build.rs");
+
     // Cargo-reported settings for this package, not an effective compiler-flags
     // fingerprint. Keep the values compiled into diagnostics, never read them
     // from the executable's runtime environment.

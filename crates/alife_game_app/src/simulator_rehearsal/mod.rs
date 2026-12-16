@@ -6,8 +6,8 @@ use crate::{FoundationTrainingStep, GpuCheckpointAssetStore, GpuLiveBrainRuntime
 use alife_core::{BrainScaleTier, FoundationWeightAsset, OrganismId, WorldEntityId};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile, GpuTrainingSamplingConfig};
 use alife_training::{
-    rehearsal::*, AdamWConfig, FoundationTrainer, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction,
-    PpoTrainingState, PpoTrainingWindow, PpoTransition,
+    rehearsal::*, AdamWConfig, FoundationTrainer, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState,
+    PpoTrainingWindow, PpoTransition,
 };
 use alife_world::{AssetManifest, HeadlessWorld};
 
@@ -42,28 +42,18 @@ impl SimulatorRehearsalConfig {
             || !(1..=8).contains(&self.burn_in)
             || !(1..=3600).contains(&self.collection_wall_limit_seconds)
         {
-            return Err("invalid rehearsal budget (4..32 attempts, 8..32 decisions, 1..8 burn-in, 1..3600 seconds)".into());
-        }
-        if self
-            .qualification_wall_limit_seconds
-            .is_some_and(|seconds| {
-                seconds == 0
-                    || Instant::now()
-                        .checked_add(std::time::Duration::from_secs(seconds))
-                        .is_none()
-            })
-        {
             return Err(
-                "total rehearsal allowance must be positive and fit the monotonic clock".into(),
+                "invalid rehearsal budget (4..32 attempts, 8..32 decisions, 1..8 burn-in, 1..3600 seconds)".into()
             );
         }
-        self.expected_source_policy
-            .checked_add(2)
-            .ok_or("policy version overflow")?;
+        if self.qualification_wall_limit_seconds.is_some_and(|seconds| {
+            seconds == 0 || Instant::now().checked_add(std::time::Duration::from_secs(seconds)).is_none()
+        }) {
+            return Err("total rehearsal allowance must be positive and fit the monotonic clock".into());
+        }
+        self.expected_source_policy.checked_add(2).ok_or("policy version overflow")?;
         rehearsal_loss_range(self.decisions_per_attempt, self.burn_in, false)?;
-        self.seed
-            .checked_add(1_000_000 + self.attempts as u64)
-            .ok_or("seed overflow")?;
+        self.seed.checked_add(1_000_000 + self.attempts as u64).ok_or("seed overflow")?;
         Ok(())
     }
 }
@@ -130,23 +120,15 @@ pub fn run_simulator_rehearsal(
     config: SimulatorRehearsalConfig,
 ) -> Result<SimulatorRehearsalReceipt> {
     config.validate()?;
-    let timing = RunTiming::new(
-        config.collection_wall_limit_seconds,
-        config.qualification_wall_limit_seconds,
-    );
+    let timing = RunTiming::new(config.collection_wall_limit_seconds, config.qualification_wall_limit_seconds);
     // The inner function owns all GPU/archive resources. Its return (including
     // Drop) precedes finalization, so a completion marker cannot outrun teardown.
     let result = timing
-        .stage("execution_and_resource_release", || {
-            run_with_resources(source, output, config, &timing)
-        })
+        .stage("execution_and_resource_release", || run_with_resources(source, output, config, &timing))
         .and_then(|mut receipt| {
             receipt.elapsed_seconds = timing.elapsed().as_secs_f64();
             timing.stage("completion_publication", || {
-                std::fs::write(
-                    output.join("rehearsal.json"),
-                    serde_json::to_vec_pretty(&receipt)?,
-                )?;
+                std::fs::write(output.join("rehearsal.json"), serde_json::to_vec_pretty(&receipt)?)?;
                 continuation::publish(
                     output,
                     receipt.collection_policy,
@@ -173,30 +155,20 @@ fn run_with_resources(
             "trained.alife-foundation",
             &inspection,
         )?)?;
-        let actor: alife_training::FoundationTrainerCheckpoint = serde_json::from_slice(
-            &continuation::read_verified(source, "actor-checkpoint.json", &inspection)?,
-        )?;
-        let value_checkpoint: alife_training::PpoValueHeadCheckpoint = serde_json::from_slice(
-            &continuation::read_verified(source, "value-checkpoint.json", &inspection)?,
-        )?;
+        let actor: alife_training::FoundationTrainerCheckpoint =
+            serde_json::from_slice(&continuation::read_verified(source, "actor-checkpoint.json", &inspection)?)?;
+        let value_checkpoint: alife_training::PpoValueHeadCheckpoint =
+            serde_json::from_slice(&continuation::read_verified(source, "value-checkpoint.json", &inspection)?)?;
         Ok((inspection, asset, actor, value_checkpoint))
     })?;
-    let policy = config
-        .expected_source_policy
-        .checked_add(1)
-        .ok_or("policy overflow")?;
+    let policy = config.expected_source_policy.checked_add(1).ok_or("policy overflow")?;
     let digest = *asset.digest().bytes();
-    let train_seeds: Vec<_> = (0..config.attempts)
-        .map(|i| config.seed + i as u64)
-        .collect();
+    let train_seeds: Vec<_> = (0..config.attempts).map(|i| config.seed + i as u64).collect();
     let holdout_seeds = [config.seed + 1_000_000, config.seed + 1_000_001];
     validate_scene_partition(&train_seeds, &holdout_seeds)?;
     // Check GPU availability before creating any run output.
-    let device = timing.stage("cold_device_setup", || {
-        Ok(GpuClosedLoopBackend::new_required(
-            GpuRuntimeProfile::production_v1(),
-        )?)
-    })?;
+    let device = timing
+        .stage("cold_device_setup", || Ok(GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?))?;
     std::fs::create_dir(output)?;
     timing.own_output(output)?;
     let checkpoint_root = output.join("snapshot-assets");
@@ -264,17 +236,9 @@ fn run_with_resources(
                             let mut base = parent.save.clone();
                             base.save_id = format!("simulator-rehearsal-{attempt}");
                             base.replace_headless_world_snapshot(runtime.world())?;
-                            let setup_save =
-                                timing.stage("branch/initial_durable_capture", || {
-                                    attach_durable(
-                                        &mut runtime,
-                                        output,
-                                        &checkpoint_root,
-                                        attempt as u64,
-                                        base,
-                                        true,
-                                    )
-                                })?;
+                            let setup_save = timing.stage("branch/initial_durable_capture", || {
+                                attach_durable(&mut runtime, output, &checkpoint_root, attempt as u64, base, true)
+                            })?;
                             let lineage = RehearsalLineage {
                                 rollout: attempt as u64,
                                 parent_rollout: Some(parent.lineage.rollout),
@@ -324,13 +288,8 @@ fn run_with_resources(
         let mut setup_save = Some(setup_save);
         lineage.validate()?;
         let organism = learner(runtime.world())?;
-        let organism_phenotype = runtime
-            .world()
-            .organism_registry()
-            .get(organism)
-            .ok_or("missing learner")?
-            .phenotype()
-            .clone();
+        let organism_phenotype =
+            runtime.world().organism_registry().get(organism).ok_or("missing learner")?.phenotype().clone();
         let attempt_started = Instant::now();
         let mut snapshot = None;
         let mut successful_snapshot = None;
@@ -347,29 +306,13 @@ fn run_with_resources(
             }
             // Captures precede observed successes and contain the learned state
             // acquired in all preceding ticks. No success is manufactured.
-            if decision.is_multiple_of(8)
-                && pool_snapshot_count < 128
-                && can_capture(output, &checkpoint_root, 2)?
-            {
-                snapshot = Some(Arc::new(timing.stage(
-                    format!("train-{attempt}/capture-{decision}"),
-                    || {
-                        let save = save_for_pool_snapshot(
-                            &mut setup_save,
-                            decision,
-                            runtime.world().tick(),
-                            || capture_exact(&mut runtime, output, &checkpoint_root),
-                        )?;
-                        snapshot_from_save(
-                            save,
-                            &store,
-                            pool_snapshot_count as u64,
-                            target,
-                            lineage.clone(),
-                            output,
-                        )
-                    },
-                )?));
+            if decision.is_multiple_of(8) && pool_snapshot_count < 128 && can_capture(output, &checkpoint_root, 2)? {
+                snapshot = Some(Arc::new(timing.stage(format!("train-{attempt}/capture-{decision}"), || {
+                    let save = save_for_pool_snapshot(&mut setup_save, decision, runtime.world().tick(), || {
+                        capture_exact(&mut runtime, output, &checkpoint_root)
+                    })?;
+                    snapshot_from_save(save, &store, pool_snapshot_count as u64, target, lineage.clone(), output)
+                })?));
                 pool_snapshot_count += 1;
                 if directory_bytes(&checkpoint_root)? > 512 * 1024 * 1024 {
                     return Err("snapshot asset budget exceeded".into());
@@ -382,22 +325,16 @@ fn run_with_resources(
             let deadline = timing.collection_deadline();
             let Some((advanced, terminal, mut captured)) =
                 timing.stage(format!("train-{attempt}/decision-{decision}"), || {
-                    let Some(advanced) =
-                        progress_tick(&mut runtime, deadline, &mut no_progress_polls)?
-                    else {
+                    let Some(advanced) = progress_tick(&mut runtime, deadline, &mut no_progress_polls)? else {
                         return Ok(None);
                     };
-                    let terminal =
+                    let terminal = runtime.take_foundation_terminal_biology(organism).or_else(|| {
                         runtime
-                            .take_foundation_terminal_biology(organism)
-                            .or_else(|| {
-                                runtime.world().organism_registry().get(organism).and_then(
-                                    |record| {
-                                        (!record.lifecycle().is_alive())
-                                            .then_some(*record.biochemistry())
-                                    },
-                                )
-                            });
+                            .world()
+                            .organism_registry()
+                            .get(organism)
+                            .and_then(|record| (!record.lifecycle().is_alive()).then_some(*record.biochemistry()))
+                    });
                     let captured = runtime.take_foundation_training_steps();
                     // Persist actual work before the post-stage wall check: a
                     // slow atomic GPU call still consumed these decisions.
@@ -455,203 +392,175 @@ fn run_with_resources(
             )?;
             continue;
         }
-        timing.stage(
-            format!("train-{attempt}/replay_and_value_preparation"),
-            || {
-                let burn_in = config
-                    .burn_in
-                    .min(steps.len() - if terminated { 1 } else { 2 });
-                let mut sequence = crate::foundation_replay_sequence(&steps, burn_in)?;
-                let phenotype = steps[0].before.phenotype.as_ref().clone();
-                asset.validate_against(&phenotype)?;
-                if trainer.is_none() {
-                    let mut next = FoundationTrainer::from_session(
-                        alife_runtime::GpuAuthoritativeSession::new(
-                            device.new_staging_like_live()?,
-                            alife_runtime::GpuSessionConsumerKind::Training,
-                        ),
-                        phenotype,
-                        asset.clone(),
-                        actor.stage_mask.clone(),
-                        AdamWConfig::default(),
-                    )?;
-                    next.restore_checkpoint(&actor)?;
-                    if serde_json::to_vec(&next.checkpoint()?)? != serde_json::to_vec(&actor)? {
-                        return Err("actor changed before training".into());
-                    }
-                    trainer = Some(next);
-                }
-                let trainer = trainer.as_mut().ok_or("missing trainer")?;
-                // Predict every value with the unmodified source head before any update.
-                let values = value.predict_values(trainer, &sequence)?;
-                if windows.is_empty()
-                    && serde_json::to_vec(&value.checkpoint(trainer.session())?)?
-                        != serde_json::to_vec(&value_checkpoint)?
-                {
-                    return Err("value head changed before training".into());
-                }
-                let replay_dir = output.join(format!("replay-{attempt:03}"));
-                let replay_source = crate::foundation_training::foundation_replay_source(
-                    &steps[0].before.phenotype,
-                    &asset,
-                    policy,
-                    &serde_json::to_vec(&actor)?,
+        timing.stage(format!("train-{attempt}/replay_and_value_preparation"), || {
+            let burn_in = config.burn_in.min(steps.len() - if terminated { 1 } else { 2 });
+            let mut sequence = crate::foundation_replay_sequence(&steps, burn_in)?;
+            let phenotype = steps[0].before.phenotype.as_ref().clone();
+            asset.validate_against(&phenotype)?;
+            if trainer.is_none() {
+                let mut next = FoundationTrainer::from_session(
+                    alife_runtime::GpuAuthoritativeSession::new(
+                        device.new_staging_like_live()?,
+                        alife_runtime::GpuSessionConsumerKind::Training,
+                    ),
+                    phenotype,
+                    asset.clone(),
+                    actor.stage_mask.clone(),
+                    AdamWConfig::default(),
                 )?;
-                let mut writer = crate::FoundationReplayWriter::new(
-                    &replay_dir,
-                    replay_source,
-                    steps[0].before.phenotype.as_ref().clone(),
-                    &asset,
-                    crate::FoundationReplayBudget::default(),
-                )?;
-                let references = steps
-                    .iter()
-                    .map(|step| writer.append(step))
-                    .collect::<Result<Vec<_>>>()?;
-                std::fs::write(
-                    replay_dir.join("manifest.json"),
-                    serde_json::to_vec_pretty(&references)?,
-                )?;
-                let feature_base = critic_features.len();
-                for step in &steps {
-                    critic_features.push(crate::foundation_training::snapshot_activation(
-                        &step.after_inference,
-                    )?);
+                next.restore_checkpoint(&actor)?;
+                if serde_json::to_vec(&next.checkpoint()?)? != serde_json::to_vec(&actor)? {
+                    return Err("actor changed before training".into());
                 }
-                let range = rehearsal_loss_range(steps.len(), burn_in, terminated)?;
-                let mut transitions = Vec::new();
-                let mut reward_sum = 0.0;
-                for index in range.clone() {
-                    let step = &steps[index];
-                    let mut reward = biological_reward(step, &organism_phenotype)?;
-                    let terminal = terminated && index + 1 == range.end;
-                    let mut elapsed_seconds = if terminal {
-                        0.05
-                    } else {
-                        (steps[index + 1].frame.tick().raw() - step.frame.tick().raw()) as f32
-                            / 20.0
-                    };
-                    if terminal {
-                        let after = step
-                            .patch
-                            .outcome()
-                            .measured_physiology
-                            .ok_or("terminal action missing physiology")?
-                            .after;
-                        let final_state = terminal_biology.ok_or("missing terminal biology")?;
-                        let (elapsed, tail_discount) = terminal_credit_timing(
-                            step.frame.tick().raw(),
-                            after.tick.raw(),
-                            final_state.tick.raw(),
-                            ppo.discount_half_life_seconds,
-                        )?;
-                        elapsed_seconds = elapsed;
-                        if final_state.tick > after.tick {
-                            let gap =
-                                alife_core::MeasuredPhysiologyTransition::new(after, final_state)?;
-                            reward = (reward
-                                + biological_gap_reward(&gap, &organism_phenotype)?
-                                    * tail_discount)
-                                .clamp(-1.0, 1.0);
-                        }
-                    }
-                    reward_sum += reward;
-                    critic_rows.push(alife_training::CriticResidualRow {
-                        current: (feature_base + index) as u32,
-                        next: (feature_base + if terminal { index } else { index + 1 }) as u32,
-                        reward,
-                        discount: if terminal {
-                            0.0
-                        } else {
-                            (-std::f64::consts::LN_2 * f64::from(elapsed_seconds)
-                                / f64::from(ppo.discount_half_life_seconds))
-                            .exp() as f32
-                        },
-                    });
-                    transitions.push(PpoTransition {
-                        policy_version: policy,
-                        trajectory_id: attempt as u64,
-                        step: index as u64,
-                        action: joint_action(&step.behavior)?,
-                        reward,
-                        old_value: values[index],
-                        next_value: if terminal { 0.0 } else { values[index + 1] },
-                        elapsed_seconds,
-                        boundary: if terminal {
-                            PpoBoundary::Terminated
-                        } else if index + 1 == range.end {
-                            PpoBoundary::Truncated
-                        } else {
-                            PpoBoundary::Continuing
-                        },
-                    });
-                }
-                // The final real decision bootstraps truncation; it has no loss.
-                if !terminated {
-                    sequence.ticks.pop();
-                }
-                let batch = PpoBatch::from_rollout(policy, transitions, ppo)?;
-                windows.push(PpoTrainingWindow {
-                    speech_targets: vec![None; sequence.ticks.len()],
-                    sequence,
-                    batch,
-                    auxiliary: None,
-                });
-                let difficult = terminated
-                    || steps.iter().any(|step| {
-                        let outcome = step.patch.outcome();
-                        let blocked = |physical: &alife_core::PhysicalActionOutcome| {
-                            matches!(
-                                physical.contact,
-                                alife_core::PhysicalContactKind::Blocked
-                                    | alife_core::PhysicalContactKind::Collision
-                            )
-                        };
-                        blocked(&outcome.physical)
-                            || outcome.joint.as_ref().is_some_and(|joint| {
-                                joint
-                                    .channel_outcomes
-                                    .iter()
-                                    .any(|channel| blocked(&channel.physical))
-                            })
-                            || outcome
-                                .measured_physiology
-                                .is_some_and(|transition| transition.aversive_value() > 0.0)
-                    });
-                let retained = if useful > 0 {
-                    successful_snapshot
-                } else if difficult {
-                    snapshot
+                trainer = Some(next);
+            }
+            let trainer = trainer.as_mut().ok_or("missing trainer")?;
+            // Predict every value with the unmodified source head before any update.
+            let values = value.predict_values(trainer, &sequence)?;
+            if windows.is_empty()
+                && serde_json::to_vec(&value.checkpoint(trainer.session())?)? != serde_json::to_vec(&value_checkpoint)?
+            {
+                return Err("value head changed before training".into());
+            }
+            let replay_dir = output.join(format!("replay-{attempt:03}"));
+            let replay_source = crate::foundation_training::foundation_replay_source(
+                &steps[0].before.phenotype,
+                &asset,
+                policy,
+                &serde_json::to_vec(&actor)?,
+            )?;
+            let mut writer = crate::FoundationReplayWriter::new(
+                &replay_dir,
+                replay_source,
+                steps[0].before.phenotype.as_ref().clone(),
+                &asset,
+                crate::FoundationReplayBudget::default(),
+            )?;
+            let references = steps.iter().map(|step| writer.append(step)).collect::<Result<Vec<_>>>()?;
+            std::fs::write(replay_dir.join("manifest.json"), serde_json::to_vec_pretty(&references)?)?;
+            let feature_base = critic_features.len();
+            for step in &steps {
+                critic_features.push(crate::foundation_training::snapshot_activation(&step.after_inference)?);
+            }
+            let range = rehearsal_loss_range(steps.len(), burn_in, terminated)?;
+            let mut transitions = Vec::new();
+            let mut reward_sum = 0.0;
+            for index in range.clone() {
+                let step = &steps[index];
+                let mut reward = biological_reward(step, &organism_phenotype)?;
+                let terminal = terminated && index + 1 == range.end;
+                let mut elapsed_seconds = if terminal {
+                    0.05
                 } else {
-                    None
+                    (steps[index + 1].frame.tick().raw() - step.frame.tick().raw()) as f32 / 20.0
                 };
-                let retained_id = retained.as_ref().map(|s| s.id);
-                if let Some(snapshot) = retained {
-                    if useful > 0 {
-                        successes.retain(lineage.world_seed, lineage.variation, snapshot);
-                    } else {
-                        failures.retain(lineage.world_seed, lineage.variation, snapshot);
+                if terminal {
+                    let after =
+                        step.patch.outcome().measured_physiology.ok_or("terminal action missing physiology")?.after;
+                    let final_state = terminal_biology.ok_or("missing terminal biology")?;
+                    let (elapsed, tail_discount) = terminal_credit_timing(
+                        step.frame.tick().raw(),
+                        after.tick.raw(),
+                        final_state.tick.raw(),
+                        ppo.discount_half_life_seconds,
+                    )?;
+                    elapsed_seconds = elapsed;
+                    if final_state.tick > after.tick {
+                        let gap = alife_core::MeasuredPhysiologyTransition::new(after, final_state)?;
+                        reward = (reward + biological_gap_reward(&gap, &organism_phenotype)? * tail_discount)
+                            .clamp(-1.0, 1.0);
                     }
                 }
-                let receipt = SimulatorAttemptReceipt {
-                    lineage,
-                    variation,
-                    decisions: steps.len(),
-                    world_ticks,
-                    no_progress_polls,
-                    stopped_for_sleep,
-                    terminated,
-                    train_rows: range.len(),
-                    useful_successes: useful,
-                    training_reward_sum: Some(reward_sum),
-                    elapsed_seconds: attempt_started.elapsed().as_secs_f64(),
-                    retained_snapshot: retained_id,
-                };
-                write_attempt(output, attempt, &receipt)?;
-                receipts.push(receipt);
-                Ok(())
-            },
-        )?;
+                reward_sum += reward;
+                critic_rows.push(alife_training::CriticResidualRow {
+                    current: (feature_base + index) as u32,
+                    next: (feature_base + if terminal { index } else { index + 1 }) as u32,
+                    reward,
+                    discount: if terminal {
+                        0.0
+                    } else {
+                        (-std::f64::consts::LN_2 * f64::from(elapsed_seconds)
+                            / f64::from(ppo.discount_half_life_seconds))
+                        .exp() as f32
+                    },
+                });
+                transitions.push(PpoTransition {
+                    policy_version: policy,
+                    trajectory_id: attempt as u64,
+                    step: index as u64,
+                    action: joint_action(&step.behavior)?,
+                    reward,
+                    old_value: values[index],
+                    next_value: if terminal { 0.0 } else { values[index + 1] },
+                    elapsed_seconds,
+                    boundary: if terminal {
+                        PpoBoundary::Terminated
+                    } else if index + 1 == range.end {
+                        PpoBoundary::Truncated
+                    } else {
+                        PpoBoundary::Continuing
+                    },
+                });
+            }
+            // The final real decision bootstraps truncation; it has no loss.
+            if !terminated {
+                sequence.ticks.pop();
+            }
+            let batch = PpoBatch::from_rollout(policy, transitions, ppo)?;
+            windows.push(PpoTrainingWindow {
+                speech_targets: vec![None; sequence.ticks.len()],
+                sequence,
+                batch,
+                auxiliary: None,
+            });
+            let difficult = terminated
+                || steps.iter().any(|step| {
+                    let outcome = step.patch.outcome();
+                    let blocked = |physical: &alife_core::PhysicalActionOutcome| {
+                        matches!(
+                            physical.contact,
+                            alife_core::PhysicalContactKind::Blocked | alife_core::PhysicalContactKind::Collision
+                        )
+                    };
+                    blocked(&outcome.physical)
+                        || outcome.joint.as_ref().is_some_and(|joint| {
+                            joint.channel_outcomes.iter().any(|channel| blocked(&channel.physical))
+                        })
+                        || outcome.measured_physiology.is_some_and(|transition| transition.aversive_value() > 0.0)
+                });
+            let retained = if useful > 0 {
+                successful_snapshot
+            } else if difficult {
+                snapshot
+            } else {
+                None
+            };
+            let retained_id = retained.as_ref().map(|s| s.id);
+            if let Some(snapshot) = retained {
+                if useful > 0 {
+                    successes.retain(lineage.world_seed, lineage.variation, snapshot);
+                } else {
+                    failures.retain(lineage.world_seed, lineage.variation, snapshot);
+                }
+            }
+            let receipt = SimulatorAttemptReceipt {
+                lineage,
+                variation,
+                decisions: steps.len(),
+                world_ticks,
+                no_progress_polls,
+                stopped_for_sleep,
+                terminated,
+                train_rows: range.len(),
+                useful_successes: useful,
+                training_reward_sum: Some(reward_sum),
+                elapsed_seconds: attempt_started.elapsed().as_secs_f64(),
+                retained_snapshot: retained_id,
+            };
+            write_attempt(output, attempt, &receipt)?;
+            receipts.push(receipt);
+            Ok(())
+        })?;
         release_runtime(
             runtime,
             timing,
@@ -713,18 +622,9 @@ fn run_with_resources(
             inspection.founder_seed_base,
         )?;
         trainer.rebind_for_next_cohort(next_phenotype, trained.clone())?;
-        std::fs::write(
-            output.join("trained.alife-foundation"),
-            trained.encode_canonical()?,
-        )?;
-        std::fs::write(
-            output.join("actor-checkpoint.json"),
-            serde_json::to_vec(&trainer.checkpoint()?)?,
-        )?;
-        std::fs::write(
-            output.join("value-checkpoint.json"),
-            serde_json::to_vec(&final_value)?,
-        )?;
+        std::fs::write(output.join("trained.alife-foundation"), trained.encode_canonical()?)?;
+        std::fs::write(output.join("actor-checkpoint.json"), serde_json::to_vec(&trainer.checkpoint()?)?)?;
+        std::fs::write(output.join("value-checkpoint.json"), serde_json::to_vec(&final_value)?)?;
         Ok(trained)
     })?;
     let update_seconds = update_started.elapsed().as_secs_f64();
@@ -755,14 +655,11 @@ fn run_with_resources(
             let mut stopped_for_sleep = false;
             for decision in 0..config.decisions_per_attempt {
                 let unheld_before = unheld(runtime.world(), target);
-                let deadline = timing.deadline(
-                    time + std::time::Duration::from_secs(config.collection_wall_limit_seconds),
-                );
+                let deadline =
+                    timing.deadline(time + std::time::Duration::from_secs(config.collection_wall_limit_seconds));
                 let Some((advanced, terminal, steps)) =
                     timing.stage(format!("holdout-{index}/decision-{decision}"), || {
-                        let Some(advanced) =
-                            progress_tick(&mut runtime, deadline, &mut no_progress_polls)?
-                        else {
+                        let Some(advanced) = progress_tick(&mut runtime, deadline, &mut no_progress_polls)? else {
                             return Ok(None);
                         };
                         let terminal = runtime.take_foundation_terminal_biology(organism).is_some();
@@ -789,12 +686,7 @@ fn run_with_resources(
                     }
                     next_cohort_checked = true;
                     decisions += 1;
-                    useful += usize::from(useful_success(
-                        &step,
-                        target,
-                        unheld_before,
-                        runtime.world(),
-                    ));
+                    useful += usize::from(useful_success(&step, target, unheld_before, runtime.world()));
                 }
                 if terminated {
                     break;
@@ -814,10 +706,7 @@ fn run_with_resources(
                 elapsed_seconds: time.elapsed().as_secs_f64(),
                 retained_snapshot: None,
             };
-            std::fs::write(
-                output.join(format!("holdout-{index:03}.json")),
-                serde_json::to_vec_pretty(&receipt)?,
-            )?;
+            std::fs::write(output.join(format!("holdout-{index:03}.json")), serde_json::to_vec_pretty(&receipt)?)?;
             holdouts.push(receipt);
             release_runtime(
                 runtime,
@@ -863,17 +752,13 @@ fn run_with_resources(
         elapsed_seconds: timing.elapsed().as_secs_f64(),
         collection_stopped_for_budget: stopped,
         historical_freshness: "unknown",
-        generalization_evidence:
-            "within-run disjoint holdouts only; historical unseen-scene generalization unknown",
+        generalization_evidence: "within-run disjoint holdouts only; historical unseen-scene generalization unknown",
     };
     Ok(receipt)
 }
 
 fn write_attempt(output: &Path, attempt: usize, receipt: &SimulatorAttemptReceipt) -> Result<()> {
-    std::fs::write(
-        output.join(format!("attempt-{attempt:03}.json")),
-        serde_json::to_vec_pretty(receipt)?,
-    )?;
+    std::fs::write(output.join(format!("attempt-{attempt:03}.json")), serde_json::to_vec_pretty(receipt)?)?;
     Ok(())
 }
 
@@ -885,8 +770,7 @@ fn release_runtime(
 ) -> Result<()> {
     timing.stage(name, || {
         let tick = runtime.world().tick();
-        let deadline =
-            timing.deadline(Instant::now() + std::time::Duration::from_secs(fallback_seconds));
+        let deadline = timing.deadline(Instant::now() + std::time::Duration::from_secs(fallback_seconds));
         while !runtime.persistence_idle_for_shutdown() {
             if runtime.persistence_failed_for_shutdown() || Instant::now() >= deadline {
                 return Err(format!(
@@ -908,9 +792,7 @@ fn release_runtime(
 
 fn sampling(seed: u64, attempt: u64) -> GpuTrainingSamplingConfig {
     GpuTrainingSamplingConfig {
-        seed: ((seed ^ (seed >> 32)) as u32)
-            .wrapping_add((attempt as u32).wrapping_mul(0x9e37_79b9))
-            .max(1),
+        seed: ((seed ^ (seed >> 32)) as u32).wrapping_add((attempt as u32).wrapping_mul(0x9e37_79b9)).max(1),
         counter: 0,
         temperature: 1.0,
         demonstrator: None,
@@ -920,12 +802,7 @@ fn learner(world: &HeadlessWorld) -> Result<OrganismId> {
     if world.organism_registry().len() != 1 {
         return Err("rehearsal currently requires one private organism".into());
     }
-    Ok(world
-        .organism_registry()
-        .iter()
-        .next()
-        .ok_or("missing learner")?
-        .organism_id())
+    Ok(world.organism_registry().iter().next().ok_or("missing learner")?.organism_id())
 }
 #[allow(clippy::too_many_arguments)]
 fn fresh_runtime(
@@ -946,34 +823,27 @@ fn fresh_runtime(
     Option<AppliedSceneVariation>,
     alife_world::PortableSaveFile,
 )> {
-    let context = fresh::SetupContext {
-        founder,
-        seed,
-        rollout,
-    };
-    let (game, target) = timing::optional_stage(timing, "fresh/scene_configuration", || {
-        fresh::prepare_scene(asset, &context)
-    })?;
+    let context = fresh::SetupContext { founder, seed, rollout };
+    let (game, target) =
+        timing::optional_stage(timing, "fresh/scene_configuration", || fresh::prepare_scene(asset, &context))?;
     let creatures = game.creatures;
-    let mut runtime =
-        timing::optional_stage(timing, "fresh/resident_and_archive_construction", || {
-            let staging =
-                context.stage("GPU staging allocation", device.new_staging_like_live())?;
-            context.stage(
-                "GPU resident construction",
-                GpuLiveBrainRuntime::new_profiled_foundation_training(
-                    staging,
-                    game.world,
-                    seed,
-                    BrainScaleTier::Standard2048,
-                    asset.manifest().sensor_profile(),
-                    alife_archive::LineageLibraryConfig::profile_default(output.join("lineage")),
-                    format!("simulator-rehearsal-{rollout}"),
-                    alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
-                    sampling,
-                ),
-            )
-        })?;
+    let mut runtime = timing::optional_stage(timing, "fresh/resident_and_archive_construction", || {
+        let staging = context.stage("GPU staging allocation", device.new_staging_like_live())?;
+        context.stage(
+            "GPU resident construction",
+            GpuLiveBrainRuntime::new_profiled_foundation_training(
+                staging,
+                game.world,
+                seed,
+                BrainScaleTier::Standard2048,
+                asset.manifest().sensor_profile(),
+                alife_archive::LineageLibraryConfig::profile_default(output.join("lineage")),
+                format!("simulator-rehearsal-{rollout}"),
+                alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
+                sampling,
+            ),
+        )
+    })?;
     let mut creatures = creatures;
     for creature in &mut creatures {
         let biology = runtime
@@ -986,8 +856,7 @@ fn fresh_runtime(
         creature.mind.tick = biology.tick;
         creature.mind.homeostasis = biology.homeostasis;
     }
-    let mut runtime_config =
-        alife_world::RuntimeConfig::deterministic_default(seed, BrainScaleTier::Standard2048);
+    let mut runtime_config = alife_world::RuntimeConfig::deterministic_default(seed, BrainScaleTier::Standard2048);
     runtime_config.features.gpu_backend_enabled = true;
     let base = context.stage(
         "portable base construction",
@@ -999,23 +868,12 @@ fn fresh_runtime(
             creatures,
         ),
     )?;
-    let setup_save = timing::optional_stage(
-        timing,
-        "fresh/initial_durable_capture_and_publication",
-        || {
-            context.stage(
-                "initial durable snapshot",
-                attach_durable(
-                    &mut runtime,
-                    output,
-                    &output.join("snapshot-assets"),
-                    rollout,
-                    base,
-                    false,
-                ),
-            )
-        },
-    )?;
+    let setup_save = timing::optional_stage(timing, "fresh/initial_durable_capture_and_publication", || {
+        context.stage(
+            "initial durable snapshot",
+            attach_durable(&mut runtime, output, &output.join("snapshot-assets"), rollout, base, false),
+        )
+    })?;
     let lineage = RehearsalLineage {
         rollout,
         parent_rollout: None,
@@ -1030,31 +888,18 @@ fn fresh_runtime(
     };
     Ok((runtime, target, lineage, None, setup_save))
 }
-fn biological_reward(
-    step: &FoundationTrainingStep,
-    phenotype: &alife_core::CreaturePhenotype,
-) -> Result<f32> {
-    let transition = step
-        .patch
-        .outcome()
-        .measured_physiology
-        .ok_or("missing canonical physiology")?;
+fn biological_reward(step: &FoundationTrainingStep, phenotype: &alife_core::CreaturePhenotype) -> Result<f32> {
+    let transition = step.patch.outcome().measured_physiology.ok_or("missing canonical physiology")?;
     let receptors = transition.before.neural_receptor_frame(phenotype)?;
-    let modulator = step
-        .outcome_credit
-        .with_biochemical_receptors(&receptors)?
-        .modulator();
+    let modulator = step.outcome_credit.with_biochemical_receptors(&receptors)?.modulator();
     let genes = phenotype.brain_genome.plasticity_parameters();
-    let profile = genes.action_candidate_credit_profile().map_or_else(
-        || genes.receptor_profile(),
-        |profile| profile.receptor_profile(),
-    );
+    let profile = genes
+        .action_candidate_credit_profile()
+        .map_or_else(|| genes.receptor_profile(), |profile| profile.receptor_profile());
     Ok(profile.project(&modulator.frame())?)
 }
 fn unheld(world: &HeadlessWorld, target: WorldEntityId) -> bool {
-    world
-        .entity(target)
-        .is_some_and(|food| !food.consumed && food.carried_by.is_none())
+    world.entity(target).is_some_and(|food| !food.consumed && food.carried_by.is_none())
 }
 fn useful_success(
     step: &FoundationTrainingStep,
@@ -1071,8 +916,7 @@ fn useful_success(
         return false;
     };
     let Some(command) = bundle.channels.iter().find(|command| {
-        command.channel == MotorChannel::Manipulation
-            && command.target.and_then(|target| target.entity) == Some(target)
+        command.channel == MotorChannel::Manipulation && command.target.and_then(|target| target.entity) == Some(target)
     }) else {
         return false;
     };
@@ -1081,8 +925,7 @@ fn useful_success(
         .as_ref()
         .and_then(|joint| {
             joint.channel_outcomes.iter().find(|channel| {
-                channel.channel == MotorChannel::Manipulation
-                    && channel.physical.target_entity == Some(target)
+                channel.channel == MotorChannel::Manipulation && channel.physical.target_entity == Some(target)
             })
         })
         .map(|channel| channel.physical)
@@ -1092,20 +935,16 @@ fn useful_success(
     let acquired = command.primitive == alife_world::HeadlessActionIds::GRAB
         && physical.contact == PhysicalContactKind::Touch
         && unheld_before
-        && world.entity(target).is_some_and(|food| {
-            !food.consumed && food.carried_by == Some(step.frame.organism_id())
-        });
+        && world.entity(target).is_some_and(|food| !food.consumed && food.carried_by == Some(step.frame.organism_id()));
     let nourished = command.primitive == alife_world::HeadlessActionIds::EAT
         && physical.contact == PhysicalContactKind::Consumed
         && world.entity(target).is_some_and(|food| food.consumed)
         && outcome.measured_physiology.is_some_and(|transition| {
             (transition.after.body.energy > transition.before.body.energy
-                || transition.after.homeostasis.drives.hunger
-                    < transition.before.homeostasis.drives.hunger)
+                || transition.after.homeostasis.drives.hunger < transition.before.homeostasis.drives.hunger)
                 && transition.after.body.health >= transition.before.body.health
                 && transition.after.body.injury <= transition.before.body.injury
-                && transition.after.homeostasis.drives.pain
-                    <= transition.before.homeostasis.drives.pain
+                && transition.after.homeostasis.drives.pain <= transition.before.homeostasis.drives.pain
         });
     acquired || nourished
 }
@@ -1115,12 +954,7 @@ fn joint_action(behavior: &alife_gpu_backend::GpuTrainingRolloutReceipt) -> Resu
         representative_mask: behavior.representative_mask,
         motor_masks: behavior.motor_masks,
         representative: behavior.representative_index,
-        forced_slots: behavior
-            .forced_motor_slots
-            .iter()
-            .copied()
-            .map(Some)
-            .collect(),
+        forced_slots: behavior.forced_motor_slots.iter().copied().map(Some).collect(),
         motor_candidates: behavior.motor_indices.map(|i| (i != u16::MAX).then_some(i)),
         old_joint_log_probability: behavior.on_policy_log_probability()?,
         temperature: behavior.sampling.temperature,
@@ -1143,10 +977,9 @@ fn biological_gap_reward(
     )?
     .with_biochemical_receptors(&receptors)?;
     let genes = phenotype.brain_genome.plasticity_parameters();
-    let profile = genes.action_candidate_credit_profile().map_or_else(
-        || genes.receptor_profile(),
-        |profile| profile.receptor_profile(),
-    );
+    let profile = genes
+        .action_candidate_credit_profile()
+        .map_or_else(|| genes.receptor_profile(), |profile| profile.receptor_profile());
     Ok(profile.project(&sample.frame())?)
 }
 
@@ -1169,26 +1002,18 @@ pub fn compare_simulator_rehearsal(
         let discovered = receipt
             .attempts
             .iter()
-            .filter(|attempt| {
-                attempt.lineage.source == RehearsalSource::Fresh && attempt.useful_successes > 0
-            })
+            .filter(|attempt| attempt.lineage.source == RehearsalSource::Fresh && attempt.useful_successes > 0)
             .count();
         let retries = receipt
             .attempts
             .iter()
             .filter(|attempt| attempt.lineage.source == RehearsalSource::Success)
             .collect::<Vec<_>>();
-        let retained = retries
-            .iter()
-            .filter(|attempt| attempt.useful_successes > 0)
-            .count();
+        let retained = retries.iter().filter(|attempt| attempt.useful_successes > 0).count();
         serde_json::json!({"fresh_scene_discoveries":discovered,"successful_rehearsal_attempts":retained,"success_rehearsal_attempts":retries.len(),"success_rehearsal_fraction":if retries.is_empty(){None}else{Some(retained as f64/retries.len() as f64)},"useful_successes":receipt.attempts.iter().map(|attempt|attempt.useful_successes).sum::<usize>(),"collection_decisions":receipt.decisions,"trained_decisions":receipt.trained_decisions,"holdout_decisions":receipt.holdout_decisions,"within_run_disjoint_holdout_successes":receipt.holdouts.iter().map(|attempt|attempt.useful_successes).sum::<usize>(),"collection_seconds":receipt.collection_seconds,"update_seconds":receipt.update_seconds,"holdout_seconds":receipt.holdout_seconds,"total_seconds":receipt.elapsed_seconds,"snapshot_seconds":receipt.snapshot_seconds,"invalid_variations":receipt.invalid_variations,"collection_stopped_for_budget":receipt.collection_stopped_for_budget})
     };
     let comparison = serde_json::json!({"schema":"alife.simulator-rehearsal-comparison.v1","same_source_files":control.source.file_digests.iter().map(|file|(&file.file_name,file.digest)).collect::<Vec<_>>()==varied.source.file_digests.iter().map(|file|(&file.file_name,file.digest)).collect::<Vec<_>>(),"same_collection_decisions":control.decisions==varied.decisions,"same_trainable_decisions":control.trained_decisions==varied.trained_decisions,"arm_order":["fresh_control","varied_rehearsal"],"fresh_control":metrics(&control),"varied_rehearsal":metrics(&varied),"historical_freshness":"unknown","unseen_scene_generalization":"unknown; only within-run disjoint holdouts are measured","rehearsal_is_correlated_evidence":true});
-    std::fs::write(
-        output.join("comparison.json"),
-        serde_json::to_vec_pretty(&comparison)?,
-    )?;
+    std::fs::write(output.join("comparison.json"), serde_json::to_vec_pretty(&comparison)?)?;
     Ok(comparison)
 }
 
@@ -1222,9 +1047,7 @@ fn tick_delta(before: u64, after: u64, progressed: bool) -> Result<Option<usize>
         }
         return Ok(None);
     }
-    let delta = after
-        .checked_sub(before)
-        .filter(|delta| *delta > 0)
-        .ok_or("progressed tick did not advance world time")?;
+    let delta =
+        after.checked_sub(before).filter(|delta| *delta > 0).ok_or("progressed tick did not advance world time")?;
     Ok(Some(usize::try_from(delta)?))
 }

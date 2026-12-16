@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BiologicalPriority, BrainExecutionBudget, BrainPhenotype, CanonicalDigestBuilder,
-    CompiledProjection, LobeKind, ProjectionType, ScaffoldContractError,
+    BiologicalPriority, BrainExecutionBudget, BrainPhenotype, CanonicalDigestBuilder, CompiledProjection, LobeKind,
+    ProjectionType, ScaffoldContractError,
 };
 
 pub const BRAIN_ACTIVITY_SCHEMA_VERSION: u16 = 1;
@@ -25,26 +25,10 @@ const PRESSURE_DOMAIN: &[u8] = b"alife.brain.activity.pressure.v1";
 const DECISION_DOMAIN: &[u8] = b"alife.brain.activity.decision.v1";
 const WORK_RECEIPT_DOMAIN: &[u8] = b"alife.brain.activity.work_receipt.v1";
 
-const ROUTE_DIGEST_SEEDS: [u32; 8] = [
-    0x811c_9dc5,
-    0x9e37_79b9,
-    0x243f_6a88,
-    0xb7e1_5163,
-    0xa409_3822,
-    0x299f_31d0,
-    0x082e_fa98,
-    0xec4e_6c89,
-];
-const ROUTE_DIGEST_SALTS: [u32; 8] = [
-    0x0000_0000,
-    0x85eb_ca6b,
-    0xc2b2_ae35,
-    0x27d4_eb2f,
-    0x1656_67b1,
-    0xd3a2_646c,
-    0xfd70_46c5,
-    0xb55a_4f09,
-];
+const ROUTE_DIGEST_SEEDS: [u32; 8] =
+    [0x811c_9dc5, 0x9e37_79b9, 0x243f_6a88, 0xb7e1_5163, 0xa409_3822, 0x299f_31d0, 0x082e_fa98, 0xec4e_6c89];
+const ROUTE_DIGEST_SALTS: [u32; 8] =
+    [0x0000_0000, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f, 0x1656_67b1, 0xd3a2_646c, 0xfd70_46c5, 0xb55a_4f09];
 const ROUTE_DIGEST_PRIME: u32 = 16_777_619;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,46 +66,29 @@ impl BrainAtpCostModel {
             memory_context_op_q24: 64,
         }
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if *self != Self::production_v1() {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
         Ok(())
     }
-
-    pub fn neural_cost_q24(
-        &self,
-        counters: &BrainWorkCounters,
-    ) -> Result<u64, ScaffoldContractError> {
+    pub fn neural_cost_q24(&self, counters: &BrainWorkCounters) -> Result<u64, ScaffoldContractError> {
         self.validate_contract()?;
         let terms = [
             (counters.neuron_updates, self.neuron_update_q24),
             (counters.tile_visits, self.tile_visit_q24),
             (counters.synapse_ops, self.synapse_op_q24),
-            (
-                counters.decoder_candidate_ops,
-                self.decoder_candidate_op_q24,
-            ),
+            (counters.decoder_candidate_ops, self.decoder_candidate_op_q24),
             (counters.memory_context_ops, self.memory_context_op_q24),
         ];
-        let total = terms.iter().try_fold(0_u128, |sum, (count, rate)| {
-            sum.checked_add(u128::from(*count).checked_mul(u128::from(*rate))?)
-        });
-        total
-            .and_then(|value| u64::try_from(value).ok())
-            .ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)
+        let total = terms
+            .iter()
+            .try_fold(0_u128, |sum, (count, rate)| sum.checked_add(u128::from(*count).checked_mul(u128::from(*rate))?));
+        total.and_then(|value| u64::try_from(value).ok()).ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)
     }
-
-    pub fn q24_to_atp_q16_round_half_up(
-        &self,
-        cost_q24: u64,
-    ) -> Result<u32, ScaffoldContractError> {
+    pub fn q24_to_atp_q16_round_half_up(&self, cost_q24: u64) -> Result<u32, ScaffoldContractError> {
         self.validate_contract()?;
-        let rounded = cost_q24
-            .checked_add(0x80)
-            .ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)?
-            >> 8;
+        let rounded = cost_q24.checked_add(0x80).ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)? >> 8;
         u32::try_from(rounded).map_err(|_| ScaffoldContractError::BrainActivityPolicyMismatch)
     }
 }
@@ -156,14 +123,12 @@ impl BrainActivityPolicyV1 {
             policy
         })
     }
-
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if *self != Self::production_v1() {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(POLICY_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -287,24 +252,14 @@ impl GpuPressureSample {
         {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
-        let logical_heap_pressure_q16 =
-            q16_fraction(input.logical_heap_used, input.logical_heap_capacity)?;
-        let brain_atp_fraction_q16 = q16_fraction(
-            u64::from(input.brain_atp_remaining_q16),
-            u64::from(input.brain_atp_capacity_q16),
-        )?;
-        let completed_gpu_time_bucket =
-            threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns);
-        let queue_depth_bucket =
-            threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds);
-        let neural_heap_pressure_bucket = threshold_bucket_u32(
-            logical_heap_pressure_q16,
-            policy.logical_heap_pressure_thresholds_q16,
-        );
-        let brain_atp_bucket = descending_atp_bucket(
-            brain_atp_fraction_q16,
-            policy.atp_remaining_thresholds_q16_desc,
-        );
+        let logical_heap_pressure_q16 = q16_fraction(input.logical_heap_used, input.logical_heap_capacity)?;
+        let brain_atp_fraction_q16 =
+            q16_fraction(u64::from(input.brain_atp_remaining_q16), u64::from(input.brain_atp_capacity_q16))?;
+        let completed_gpu_time_bucket = threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns);
+        let queue_depth_bucket = threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds);
+        let neural_heap_pressure_bucket =
+            threshold_bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16);
+        let brain_atp_bucket = descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc);
         let mut sample = Self {
             schema_version: policy.schema_version,
             policy_version: policy.policy_version,
@@ -332,7 +287,6 @@ impl GpuPressureSample {
         sample.validate_for(policy)?;
         Ok(sample)
     }
-
     pub fn dispatch_identity(self) -> BrainDispatchIdentity {
         BrainDispatchIdentity {
             organism_id_raw: self.organism_id_raw,
@@ -345,7 +299,6 @@ impl GpuPressureSample {
             frame_digest: self.frame_digest,
         }
     }
-
     pub fn throttle_level(self) -> NeuralThrottleLevel {
         match self
             .completed_gpu_time_bucket
@@ -358,11 +311,7 @@ impl GpuPressureSample {
             _ => NeuralThrottleLevel::EssentialOnly,
         }
     }
-
-    pub fn validate_for(
-        &self,
-        policy: &BrainActivityPolicyV1,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for(&self, policy: &BrainActivityPolicyV1) -> Result<(), ScaffoldContractError> {
         policy.validate_contract()?;
         self.dispatch_identity().validate_contract()?;
         let source_binding_valid = self.source_dispatch_generation < self.dispatch_generation
@@ -372,22 +321,12 @@ impl GpuPressureSample {
             || self.logical_heap_pressure_q16 > BRAIN_ATP_Q16_MAX
             || self.brain_atp_fraction_q16 > BRAIN_ATP_Q16_MAX
             || self.completed_gpu_time_bucket
-                != u16::from(threshold_bucket_u64(
-                    self.completed_gpu_time_ns,
-                    policy.gpu_time_threshold_ns,
-                ))
-            || self.queue_depth_bucket
-                != threshold_bucket_u32(self.queue_depth, policy.queue_depth_thresholds)
+                != u16::from(threshold_bucket_u64(self.completed_gpu_time_ns, policy.gpu_time_threshold_ns))
+            || self.queue_depth_bucket != threshold_bucket_u32(self.queue_depth, policy.queue_depth_thresholds)
             || self.neural_heap_pressure_bucket
-                != threshold_bucket_u32(
-                    self.logical_heap_pressure_q16,
-                    policy.logical_heap_pressure_thresholds_q16,
-                )
+                != threshold_bucket_u32(self.logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16)
             || self.brain_atp_bucket
-                != descending_atp_bucket(
-                    self.brain_atp_fraction_q16,
-                    policy.atp_remaining_thresholds_q16_desc,
-                )
+                != descending_atp_bucket(self.brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc)
             || !source_binding_valid
             || self.sample_digest == [0; 4]
             || self.sample_digest != self.recompute_digest()
@@ -396,7 +335,6 @@ impl GpuPressureSample {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(PRESSURE_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -455,7 +393,6 @@ impl NeuralThrottleDecision {
     ) -> Result<Self, ScaffoldContractError> {
         Self::derive_with_ponder(policy, phenotype, execution, identity, pressure, None)
     }
-
     pub fn derive_with_ponder(
         policy: &BrainActivityPolicyV1,
         phenotype: &BrainPhenotype,
@@ -466,35 +403,18 @@ impl NeuralThrottleDecision {
     ) -> Result<Self, ScaffoldContractError> {
         policy.validate_contract()?;
         pressure.validate_for(policy)?;
-        if identity != pressure.dispatch_identity()
-            || identity.class_id_raw != phenotype.brain_class_id().raw()
-        {
+        if identity != pressure.dispatch_identity() || identity.class_id_raw != phenotype.brain_class_id().raw() {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
-        Self::derive_unchecked(
-            policy,
-            phenotype,
-            execution,
-            identity,
-            pressure,
-            ponder_microsteps,
-        )
+        Self::derive_unchecked(policy, phenotype, execution, identity, pressure, ponder_microsteps)
     }
-
     pub const fn route_is_mandatory(route: &CompiledProjection) -> bool {
-        matches!(
-            route.source_lobe(),
-            LobeKind::PerceptualIntegration | LobeKind::SocialCommunication
-        ) || matches!(route.source_lobe(), LobeKind::FlexibleReserve)
-            || matches!(
-                route.target_lobe(),
-                LobeKind::FlexibleReserve | LobeKind::ActionPlanning
-            )
+        matches!(route.source_lobe(), LobeKind::PerceptualIntegration | LobeKind::SocialCommunication)
+            || matches!(route.source_lobe(), LobeKind::FlexibleReserve)
+            || matches!(route.target_lobe(), LobeKind::FlexibleReserve | LobeKind::ActionPlanning)
             || matches!(
                 route.projection_type(),
-                ProjectionType::MotorProposal
-                    | ProjectionType::Homeostatic
-                    | ProjectionType::LateralInhibition
+                ProjectionType::MotorProposal | ProjectionType::Homeostatic | ProjectionType::LateralInhibition
             )
     }
 
@@ -513,7 +433,6 @@ impl NeuralThrottleDecision {
             (digest[3] >> 32) as u32,
         ]
     }
-
     pub fn validate_for(
         &self,
         phenotype: &BrainPhenotype,
@@ -540,14 +459,8 @@ impl NeuralThrottleDecision {
         } else {
             None
         };
-        let expected = Self::derive_unchecked(
-            &policy,
-            phenotype,
-            execution,
-            identity,
-            self.pressure,
-            requested_ponder,
-        )?;
+        let expected =
+            Self::derive_unchecked(&policy, phenotype, execution, identity, self.pressure, requested_ponder)?;
         if self.schema_version != policy.schema_version
             || self.policy_version != policy.policy_version
             || self.class_id_raw != phenotype.brain_class_id().raw()
@@ -565,7 +478,6 @@ impl NeuralThrottleDecision {
         }
         Ok(())
     }
-
     fn derive_unchecked(
         policy: &BrainActivityPolicyV1,
         phenotype: &BrainPhenotype,
@@ -601,12 +513,8 @@ impl NeuralThrottleDecision {
             }
             let enabled = match level {
                 NeuralThrottleLevel::Full => true,
-                NeuralThrottleLevel::Reduced => {
-                    route.priority() != BiologicalPriority::NonEssential
-                }
-                NeuralThrottleLevel::EssentialOnly => {
-                    route.priority() == BiologicalPriority::Essential || mandatory
-                }
+                NeuralThrottleLevel::Reduced => route.priority() != BiologicalPriority::NonEssential,
+                NeuralThrottleLevel::EssentialOnly => route.priority() == BiologicalPriority::Essential || mandatory,
             };
             if enabled {
                 enabled_route_ids.push(route.route_index());
@@ -617,8 +525,7 @@ impl NeuralThrottleDecision {
         if enabled_route_ids.is_empty() {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
-        let route_schedule_digest =
-            route_schedule_digest(phenotype, microsteps, &enabled_route_ids);
+        let route_schedule_digest = route_schedule_digest(phenotype, microsteps, &enabled_route_ids);
         let mut decision = Self {
             schema_version: policy.schema_version,
             policy_version: policy.policy_version,
@@ -645,7 +552,6 @@ impl NeuralThrottleDecision {
         }
         Ok(decision)
     }
-
     pub fn validate_runtime_binding(
         &self,
         handle_slot: u32,
@@ -674,8 +580,7 @@ impl NeuralThrottleDecision {
         self.validate_for(previous, execution)?;
         work.validate_for(policy, self)?;
         let mut rebound = self.clone();
-        rebound.route_schedule_digest =
-            route_schedule_digest(next, self.microsteps, &self.enabled_route_ids);
+        rebound.route_schedule_digest = route_schedule_digest(next, self.microsteps, &self.enabled_route_ids);
         rebound.decision_digest = rebound.recompute_digest();
         rebound.validate_for(next, execution)?;
         let mut rebound_work = work.clone();
@@ -684,7 +589,6 @@ impl NeuralThrottleDecision {
         rebound_work.validate_for(policy, &rebound)?;
         Ok((rebound, rebound_work))
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(DECISION_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -738,16 +642,13 @@ impl BrainWorkReceipt {
         atp_before_q16: u32,
     ) -> Result<Self, ScaffoldContractError> {
         policy.validate_contract()?;
-        if counters.microsteps != u32::from(decision.microsteps)
-            || atp_before_q16 > BRAIN_ATP_Q16_MAX
-        {
+        if counters.microsteps != u32::from(decision.microsteps) || atp_before_q16 > BRAIN_ATP_Q16_MAX {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
         let neural_cost_q24 = policy.cost.neural_cost_q24(&counters)?;
         let atp_debit_q16 = policy.cost.q24_to_atp_q16_round_half_up(neural_cost_q24)?;
-        let atp_after_q16 = atp_before_q16
-            .checked_sub(atp_debit_q16)
-            .ok_or(ScaffoldContractError::BrainAtpExhausted)?;
+        let atp_after_q16 =
+            atp_before_q16.checked_sub(atp_debit_q16).ok_or(ScaffoldContractError::BrainAtpExhausted)?;
         let mut receipt = Self {
             schema_version: policy.schema_version,
             class_id_raw: decision.class_id_raw,
@@ -770,7 +671,6 @@ impl BrainWorkReceipt {
         receipt.validate_for(policy, decision)?;
         Ok(receipt)
     }
-
     pub fn validate_for(
         &self,
         policy: &BrainActivityPolicyV1,
@@ -801,7 +701,6 @@ impl BrainWorkReceipt {
         }
         Ok(())
     }
-
     pub fn validate_runtime_binding(
         &self,
         handle_slot: u32,
@@ -812,7 +711,6 @@ impl BrainWorkReceipt {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(WORK_RECEIPT_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -839,25 +737,13 @@ impl BrainWorkReceipt {
     }
 }
 
-fn route_schedule_digest(
-    phenotype: &BrainPhenotype,
-    microsteps: u8,
-    enabled_route_ids: &[u16],
-) -> [u64; 4] {
+fn route_schedule_digest(phenotype: &BrainPhenotype, microsteps: u8, enabled_route_ids: &[u16]) -> [u64; 4] {
     let mut digest = ROUTE_DIGEST_SEEDS;
-    for word in phenotype
-        .phenotype_hash()
-        .0
-        .into_iter()
-        .flat_map(|word| [word as u32, (word >> 32) as u32])
-    {
+    for word in phenotype.phenotype_hash().0.into_iter().flat_map(|word| [word as u32, (word >> 32) as u32]) {
         mix_route_digest_word(&mut digest, word);
     }
     mix_route_digest_word(&mut digest, u32::from(microsteps));
-    mix_route_digest_word(
-        &mut digest,
-        u32::try_from(enabled_route_ids.len()).unwrap_or(u32::MAX),
-    );
+    mix_route_digest_word(&mut digest, u32::try_from(enabled_route_ids.len()).unwrap_or(u32::MAX));
     for route in enabled_route_ids {
         mix_route_digest_word(&mut digest, u32::from(*route));
     }
@@ -871,8 +757,7 @@ fn route_schedule_digest(
 
 fn mix_route_digest_word(digest: &mut [u32; 8], word: u32) {
     for (lane, value) in digest.iter_mut().enumerate() {
-        *value =
-            (value.wrapping_add(ROUTE_DIGEST_SALTS[lane]) ^ word).wrapping_mul(ROUTE_DIGEST_PRIME);
+        *value = (value.wrapping_add(ROUTE_DIGEST_SALTS[lane]) ^ word).wrapping_mul(ROUTE_DIGEST_PRIME);
     }
 }
 
@@ -880,9 +765,7 @@ fn q16_fraction(numerator: u64, denominator: u64) -> Result<u32, ScaffoldContrac
     if denominator == 0 || numerator > denominator {
         return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
     }
-    let scaled = u128::from(numerator)
-        .checked_shl(16)
-        .ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)?
+    let scaled = u128::from(numerator).checked_shl(16).ok_or(ScaffoldContractError::BrainActivityPolicyMismatch)?
         / u128::from(denominator);
     u32::try_from(scaled.min(u128::from(BRAIN_ATP_Q16_MAX)))
         .map_err(|_| ScaffoldContractError::BrainActivityPolicyMismatch)

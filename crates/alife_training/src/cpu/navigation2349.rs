@@ -26,10 +26,7 @@ pub struct OwnPose2349 {
     pub body_yaw: f32,
     pub head_yaw: f32,
 }
-fn own_pose(
-    world: &alife_world::HeadlessWorld,
-    id: OrganismId,
-) -> Result<(OwnPose2349, u64), CpuHostError> {
+fn own_pose(world: &alife_world::HeadlessWorld, id: OrganismId) -> Result<(OwnPose2349, u64), CpuHostError> {
     let snapshots = world.object_snapshots();
     let mut work = 1;
     let mut result = None;
@@ -50,10 +47,7 @@ fn own_pose(
         }
     }
     let pose = result.ok_or_else(|| err("missing own body"))?;
-    if !pose.position.iter().all(|x| x.is_finite())
-        || !pose.body_yaw.is_finite()
-        || !pose.head_yaw.is_finite()
-    {
+    if !pose.position.iter().all(|x| x.is_finite()) || !pose.body_yaw.is_finite() || !pose.head_yaw.is_finite() {
         return Err(err("invalid own pose"));
     }
     Ok((pose, work + 1))
@@ -106,12 +100,7 @@ impl NavigationReceipt2349 {
         if let Some(g) = &self.goal_route {
             g.validate_projection(&self.route).map_err(err)?;
         }
-        for ((base, out), bias) in self
-            .base_bits
-            .iter()
-            .zip(&self.output_bits)
-            .zip(&self.route.candidate_bias)
-        {
+        for ((base, out), bias) in self.base_bits.iter().zip(&self.output_bits).zip(&self.route.candidate_bias) {
             let b = f32::from_bits(*base);
             if !b.is_finite()
                 || !bias.is_finite()
@@ -145,20 +134,12 @@ impl NavigationReceipt2349 {
             return Err(err("graph row frame binding"));
         }
         if let Some(id) = self.route.observed_landmark {
-            if !frame
-                .grounded_object_slots()
-                .iter()
-                .any(|s| s.tracked_object_id == id)
-            {
+            if !frame.grounded_object_slots().iter().any(|s| s.tracked_object_id == id) {
                 return Err(err("graph route unseen landmark"));
             }
         }
-        for (index, ((c, r), bits)) in frame
-            .candidates()
-            .iter()
-            .zip(&context.candidates)
-            .zip(&self.output_bits)
-            .enumerate()
+        for (index, ((c, r), bits)) in
+            frame.candidates().iter().zip(&context.candidates).zip(&self.output_bits).enumerate()
         {
             let bias = self.route.candidate_bias[index];
             let expected = if let Some(h) = self.route.target_heading_body {
@@ -174,10 +155,8 @@ impl NavigationReceipt2349 {
             } else {
                 0.0
             };
-            let legal = matches!(
-                (c.action_id.raw(), c.kind),
-                (105, ActionKind::Move) | (604 | 605, ActionKind::Look)
-            ) && c.observation == CandidateObservationRef::None
+            let legal = matches!((c.action_id.raw(), c.kind), (105, ActionKind::Move) | (604 | 605, ActionKind::Look))
+                && c.observation == CandidateObservationRef::None
                 && c.target == ActionTarget::NONE;
             if bias.to_bits() != expected.to_bits()
                 || (!legal && bias != 0.)
@@ -251,10 +230,7 @@ impl NavigationState2349 {
             return Err(err("graph map chronology"));
         }
         if let Some(p) = &self.previous_pose {
-            if !p.position.iter().all(|x| x.is_finite())
-                || !p.body_yaw.is_finite()
-                || !p.head_yaw.is_finite()
-            {
+            if !p.position.iter().all(|x| x.is_finite()) || !p.body_yaw.is_finite() || !p.head_yaw.is_finite() {
                 return Err(err("graph previous pose"));
             }
         }
@@ -264,9 +240,10 @@ impl NavigationState2349 {
             if !pending.displacement_world.iter().all(|x| x.is_finite())
                 || p.organism_id != id
                 || p.source_sequence.raw() >= next_sequence
-                || self.last_receipt.as_ref().is_none_or(|r| {
-                    r.sequence != p.source_sequence || r.frame_digest != p.source_frame
-                })
+                || self
+                    .last_receipt
+                    .as_ref()
+                    .is_none_or(|r| r.sequence != p.source_sequence || r.frame_digest != p.source_frame)
             {
                 return Err(err("graph pending provenance"));
             }
@@ -326,12 +303,8 @@ impl NavigationState2349 {
             // Only an authenticated actual Locomotion displacement may create a traversed
             // edge. Own-pose differences from passive movement/transport remain odometry.
             if let Some(old) = &self.previous_pose {
-                let net = [
-                    pose.position[0] - old.position[0],
-                    pose.position[1] - old.position[1],
-                ];
-                motion.executed_traversal =
-                    net.map(f32::to_bits) == pending.displacement_world.map(f32::to_bits);
+                let net = [pose.position[0] - old.position[0], pose.position[1] - old.position[1]];
+                motion.executed_traversal = net.map(f32::to_bits) == pending.displacement_world.map(f32::to_bits);
             }
             work += 14;
         }
@@ -407,13 +380,8 @@ impl NavigationState2349 {
             let r = if let Some(r) = optimized_route {
                 r
             } else {
-                route_policy2349::preference(
-                    &self.map,
-                    frame.grounded_object_slots(),
-                    slot_offset,
-                    frame.candidates(),
-                )
-                .map_err(err)?
+                route_policy2349::preference(&self.map, frame.grounded_object_slots(), slot_offset, frame.candidates())
+                    .map_err(err)?
             };
             work += r.work.units();
             r
@@ -422,12 +390,7 @@ impl NavigationState2349 {
             return Err(err("graph candidate alignment"));
         }
         let (mut bases, mut outputs) = (Vec::new(), Vec::new());
-        for ((dst, c), bias) in context
-            .candidates
-            .iter_mut()
-            .zip(frame.candidates())
-            .zip(&route.candidate_bias)
-        {
+        for ((dst, c), bias) in context.candidates.iter_mut().zip(frame.candidates()).zip(&route.candidate_bias) {
             let family = p
                 .candidate_decoder()
                 .families()
@@ -455,8 +418,7 @@ impl NavigationState2349 {
         // Hashing tariff counts serialized source bytes, plus bounded receipt field writes.
         let (candidate_digest, candidate_hash_work) =
             digest_counted(b"ALIFE-GRAPH-CANDIDATES-2349", &frame.candidates())?;
-        let (map_observed, map_hash_work) =
-            digest_counted(b"ALIFE-OBSERVED-GRAPH-2349", &self.map)?;
+        let (map_observed, map_hash_work) = digest_counted(b"ALIFE-OBSERVED-GRAPH-2349", &self.map)?;
         work += candidate_hash_work + map_hash_work + 14;
         // Receipt checksum/validation/cloning: bounded field and candidate entries,
         // separate from variable-size source map/candidate byte hashing above.
@@ -509,8 +471,7 @@ impl NavigationState2349 {
             }
             Some(NavigationMotion2349 {
                 source,
-                displacement_world: displacement
-                    .ok_or_else(|| err("missing graph displacement"))?,
+                displacement_world: displacement.ok_or_else(|| err("missing graph displacement"))?,
             })
         } else {
             None
@@ -518,10 +479,7 @@ impl NavigationState2349 {
         work += 3;
         // Nomination follows actual selected locomotion; no future action enters prepare.
         if let Some(index) = action.motor_candidates[0] {
-            let c = frame
-                .candidates()
-                .get(index as usize)
-                .ok_or_else(|| err("graph selected index"))?;
+            let c = frame.candidates().get(index as usize).ok_or_else(|| err("graph selected index"))?;
             work += 2;
             if c.action_id.raw() == 101 {
                 if let CandidateObservationRef::ObjectSlot(slot) = c.observation {
@@ -530,10 +488,8 @@ impl NavigationState2349 {
                         .get(slot as usize)
                         .ok_or_else(|| err("graph selected slot"))?
                         .tracked_object_id;
-                    let (map, w) = self
-                        .map
-                        .record_actual_approach(sequence, frame.grounded_object_slots(), id)
-                        .map_err(err)?;
+                    let (map, w) =
+                        self.map.record_actual_approach(sequence, frame.grounded_object_slots(), id).map_err(err)?;
                     self.map = map;
                     self.goal_source = Some(NavigationGoal2349 {
                         sequence,
@@ -553,10 +509,7 @@ impl NavigationState2349 {
             if let Some(goal) = self.goal_source.clone() {
                 work += 5;
                 if ch.physical.target_entity == Some(goal.entity) {
-                    let (map, w) = self
-                        .map
-                        .release_consumed_goal(sequence, goal.tracked_id)
-                        .map_err(err)?;
+                    let (map, w) = self.map.release_consumed_goal(sequence, goal.tracked_id).map_err(err)?;
                     self.map = map;
                     self.goal_source = None;
                     work += w.units() + 2;

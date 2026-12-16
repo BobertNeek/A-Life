@@ -44,17 +44,8 @@ pub struct EffectorPortDescriptor {
     pub safety_class: u8,
 }
 
-const fn sensor_port(
-    port_id: u16,
-    capability: SensorCapability,
-    value_lanes: u8,
-) -> SensorPortDescriptor {
-    SensorPortDescriptor {
-        port_id,
-        capability,
-        value_lanes,
-        sample_period_ticks: 1,
-    }
+const fn sensor_port(port_id: u16, capability: SensorCapability, value_lanes: u8) -> SensorPortDescriptor {
+    SensorPortDescriptor { port_id, capability, value_lanes, sample_period_ticks: 1 }
 }
 
 const fn effector_port(
@@ -63,12 +54,7 @@ const fn effector_port(
     command_lanes: u8,
     safety_class: u8,
 ) -> EffectorPortDescriptor {
-    EffectorPortDescriptor {
-        port_id,
-        capability,
-        command_lanes,
-        safety_class,
-    }
+    EffectorPortDescriptor { port_id, capability, command_lanes, safety_class }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,28 +93,17 @@ impl EmbodimentState {
             effector_port(5, EffectorCapability::Ingestion, 1, 2),
             effector_port(6, EffectorCapability::Rest, 1, 1),
         ];
-        let sensor_lane_count = sensors
-            .iter()
-            .map(|port| usize::from(port.value_lanes))
-            .sum::<usize>();
-        let effector_lane_count = effectors
-            .iter()
-            .map(|port| usize::from(port.command_lanes))
-            .sum::<usize>();
-        if sensor_lane_count > MAX_BODY_SCHEMA_VALUES
-            || effector_lane_count > MAX_BODY_SCHEMA_VALUES
-        {
+        let sensor_lane_count = sensors.iter().map(|port| usize::from(port.value_lanes)).sum::<usize>();
+        let effector_lane_count = effectors.iter().map(|port| usize::from(port.command_lanes)).sum::<usize>();
+        if sensor_lane_count > MAX_BODY_SCHEMA_VALUES || effector_lane_count > MAX_BODY_SCHEMA_VALUES {
             return Err(ScaffoldContractError::InvalidGeneticBounds);
         }
-        let body_schema_len = (8.0 + phenotype.body.size_scale * 16.0)
-            .round()
-            .clamp(8.0, MAX_BODY_SCHEMA_VALUES as f32) as usize;
+        let body_schema_len =
+            (8.0 + phenotype.body.size_scale * 16.0).round().clamp(8.0, MAX_BODY_SCHEMA_VALUES as f32) as usize;
         let adapter_id = phenotype.source_genome_id.0 ^ entity_id.raw().rotate_left(23);
         let sensory_calibration = (phenotype.body.sensory_acuity * 2.0 - 1.0).clamp(-1.0, 1.0);
         let effector_controllability = ((phenotype.body.movement_efficiency
-            * (phenotype.predisposition.reflex_strength
-                - crate::ContinuousLocus::midpoint_value(0.44, 0.52))
-            .exp2())
+            * (phenotype.predisposition.reflex_strength - crate::ContinuousLocus::midpoint_value(0.44, 0.52)).exp2())
             * 2.0
             - 1.0)
             .clamp(-1.0, 1.0);
@@ -148,11 +123,7 @@ impl EmbodimentState {
         value.validate_contract()?;
         Ok(value)
     }
-
-    pub fn reference(
-        entity_id: WorldEntityId,
-        source_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn reference(entity_id: WorldEntityId, source_tick: Tick) -> Result<Self, ScaffoldContractError> {
         let value = Self {
             schema_version: EMBODIMENT_STATE_SCHEMA_VERSION,
             adapter_id: entity_id.raw(),
@@ -178,7 +149,6 @@ impl EmbodimentState {
         value.validate_contract()?;
         Ok(value)
     }
-
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
     }
@@ -209,7 +179,6 @@ impl EmbodimentState {
     pub fn effector_controllability(&self) -> &[f32] {
         &self.effector_controllability
     }
-
     pub fn sensor_gain(&self, capability: SensorCapability) -> f32 {
         let mut offset = 0_usize;
         for port in &self.sensors {
@@ -223,7 +192,6 @@ impl EmbodimentState {
         }
         0.0
     }
-
     pub fn effector_gain(&self, capability: EffectorCapability) -> f32 {
         let mut offset = 0_usize;
         for port in &self.effectors {
@@ -237,16 +205,14 @@ impl EmbodimentState {
         }
         0.0
     }
-
     pub fn proprioceptive_gain(&self) -> f32 {
         if self.proprioceptive_body_schema.is_empty() {
             return 1.0;
         }
-        let mean = self.proprioceptive_body_schema.iter().copied().sum::<f32>()
-            / self.proprioceptive_body_schema.len() as f32;
+        let mean =
+            self.proprioceptive_body_schema.iter().copied().sum::<f32>() / self.proprioceptive_body_schema.len() as f32;
         (1.0 + mean * 0.25).clamp(0.75, 1.25)
     }
-
     pub fn replace_calibration(
         &mut self,
         source_tick: Tick,
@@ -255,10 +221,7 @@ impl EmbodimentState {
         proprioceptive_body_schema: Vec<f32>,
     ) -> Result<(), ScaffoldContractError> {
         Tick::validate_monotonic(self.source_tick, source_tick)?;
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let revision = self.revision.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         let original = self.clone();
         self.source_tick = source_tick;
         self.revision = revision;
@@ -285,12 +248,7 @@ impl EmbodimentState {
         if adapter_id == 0 || adapter_id == self.adapter_id {
             return Err(ScaffoldContractError::InvalidId);
         }
-        self.replace_calibration(
-            source_tick,
-            sensor_calibration,
-            effector_controllability,
-            body_schema,
-        )?;
+        self.replace_calibration(source_tick, sensor_calibration, effector_controllability, body_schema)?;
         self.adapter_id = adapter_id;
         Ok(())
     }
@@ -308,10 +266,7 @@ impl EmbodimentState {
             .iter()
             .position(|port| port.capability == capability)
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let offset: usize = self.sensors[..index]
-            .iter()
-            .map(|port| usize::from(port.value_lanes))
-            .sum();
+        let offset: usize = self.sensors[..index].iter().map(|port| usize::from(port.value_lanes)).sum();
         let width = usize::from(self.sensors[index].value_lanes);
         let mut candidate = self.clone();
         candidate.sensors.remove(index);
@@ -332,16 +287,8 @@ impl EmbodimentState {
 impl Validate for EmbodimentState {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.entity_id.validate()?;
-        let sensor_lane_count = self
-            .sensors
-            .iter()
-            .map(|port| usize::from(port.value_lanes))
-            .sum::<usize>();
-        let effector_lane_count = self
-            .effectors
-            .iter()
-            .map(|port| usize::from(port.command_lanes))
-            .sum::<usize>();
+        let sensor_lane_count = self.sensors.iter().map(|port| usize::from(port.value_lanes)).sum::<usize>();
+        let effector_lane_count = self.effectors.iter().map(|port| usize::from(port.command_lanes)).sum::<usize>();
         if self.schema_version != EMBODIMENT_STATE_SCHEMA_VERSION
             || self.adapter_id == 0
             || self.revision == 0
@@ -355,22 +302,20 @@ impl Validate for EmbodimentState {
             || self.sensor_calibration.len() != sensor_lane_count
             || self.effector_controllability.len() != effector_lane_count
             || self.proprioceptive_body_schema.is_empty()
-            || self.sensors.iter().any(|port| {
-                port.port_id == 0 || port.value_lanes == 0 || port.sample_period_ticks == 0
-            })
             || self
-                .effectors
+                .sensors
                 .iter()
-                .any(|port| port.port_id == 0 || port.command_lanes == 0 || port.safety_class == 0)
+                .any(|port| port.port_id == 0 || port.value_lanes == 0 || port.sample_period_ticks == 0)
+            || self.effectors.iter().any(|port| port.port_id == 0 || port.command_lanes == 0 || port.safety_class == 0)
             || self.sensors.iter().enumerate().any(|(index, port)| {
-                self.sensors[index + 1..].iter().any(|other| {
-                    other.port_id == port.port_id || other.capability == port.capability
-                })
+                self.sensors[index + 1..]
+                    .iter()
+                    .any(|other| other.port_id == port.port_id || other.capability == port.capability)
             })
             || self.effectors.iter().enumerate().any(|(index, port)| {
-                self.effectors[index + 1..].iter().any(|other| {
-                    other.port_id == port.port_id || other.capability == port.capability
-                })
+                self.effectors[index + 1..]
+                    .iter()
+                    .any(|other| other.port_id == port.port_id || other.capability == port.capability)
             })
         {
             return Err(ScaffoldContractError::InvalidGeneticBounds);
@@ -380,10 +325,7 @@ impl Validate for EmbodimentState {
             .iter()
             .chain(&self.effector_controllability)
             .chain(&self.proprioceptive_body_schema);
-        if values
-            .into_iter()
-            .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
-        {
+        if values.into_iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value)) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         Ok(())

@@ -21,24 +21,20 @@ use std::{
 #[cfg(test)]
 use alife_core::FoundationWeightAsset;
 use alife_core::{
-    ActionKind, BrainScaleTier, CreaturePhenotype, DendriticBranchSet, GenomeId,
-    PassiveBodyUpkeepPolicy, PhenotypeCompilerInputs, SensorProfile, SleepPhase, VNextNeuralConfig,
+    ActionKind, BrainScaleTier, CreaturePhenotype, DendriticBranchSet, GenomeId, PassiveBodyUpkeepPolicy,
+    PhenotypeCompilerInputs, SensorProfile, SleepPhase, VNextNeuralConfig,
 };
-use alife_gpu_backend::{
-    GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile, GpuV11SparseEdge,
-};
+use alife_gpu_backend::{GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile, GpuV11SparseEdge};
 use alife_training::CurrentTrainingCheckpointV1;
 use alife_world::{
-    create_canonical_new_game_with_n2048_checkpoint, persistence::PortableSaveFile, ActionPhase,
-    CanonicalNewGame, CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessActionIds,
-    HeadlessWorld, OrganismLifecycle, WorldObject, WorldObjectKind,
+    create_canonical_new_game_with_n2048_checkpoint, persistence::PortableSaveFile, ActionPhase, CanonicalNewGame,
+    CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessActionIds, HeadlessWorld, OrganismLifecycle, WorldObject,
+    WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary,
-};
+use crate::{GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary};
 
 pub const GENERATIONAL_SURVIVOR_SCHEMA: &str = "alife.generational_survivor_graduation.v1";
 pub const GENERATIONAL_SURVIVOR_SCHEMA_VERSION: u16 = 1;
@@ -396,19 +392,12 @@ struct CohortTracker {
 }
 
 fn is_edible_food(world: &HeadlessWorld, object: &WorldObject) -> bool {
-    if object.kind != WorldObjectKind::Food
-        || object.consumed
-        || object.hazard_pain > 0.0
-        || object.nutrition <= 0.0
-    {
+    if object.kind != WorldObjectKind::Food || object.consumed || object.hazard_pain > 0.0 || object.nutrition <= 0.0 {
         return false;
     }
     if let Some(food) = world.island_food(object.id) {
         if matches!(food.stage, FoodStage::Spoiled | FoodStage::Composted)
-            || matches!(
-                food.variety,
-                FoodVariety::SpoiledFood | FoodVariety::VenomPuffShroom
-            )
+            || matches!(food.variety, FoodVariety::SpoiledFood | FoodVariety::VenomPuffShroom)
         {
             return false;
         }
@@ -423,11 +412,7 @@ fn reached_maturity(record: &alife_world::WorldOrganismRecord, observed: alife_c
 }
 
 fn count_edible_foods(world: &HeadlessWorld) -> usize {
-    world
-        .object_snapshots()
-        .iter()
-        .filter(|obj| is_edible_food(world, obj))
-        .count()
+    world.object_snapshots().iter().filter(|obj| is_edible_food(world, obj)).count()
 }
 
 fn classify_death_cause(
@@ -454,18 +439,12 @@ fn classify_death_cause(
 
 fn mean_std(values: &[f64]) -> TraitMeanStd {
     if values.is_empty() {
-        return TraitMeanStd {
-            mean: 0.0,
-            std: 0.0,
-        };
+        return TraitMeanStd { mean: 0.0, std: 0.0 };
     }
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
     let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-    TraitMeanStd {
-        mean,
-        std: var.sqrt(),
-    }
+    TraitMeanStd { mean, std: var.sqrt() }
 }
 
 fn median_sorted(values: &mut [f64]) -> f64 {
@@ -485,9 +464,7 @@ impl CohortTracker {
     fn new(world: &HeadlessWorld) -> Self {
         let mut tracker = Self {
             individuals: BTreeMap::new(),
-            supplies: world
-                .island_dressing_state()
-                .map(|_| IslandSupplies::default()),
+            supplies: world.island_dressing_state().map(|_| IslandSupplies::default()),
             placed_supplies: BTreeMap::new(),
             initial_edible_foods: count_edible_foods(world),
             organisms: BTreeMap::new(),
@@ -549,12 +526,7 @@ impl CohortTracker {
             let Some(record) = world.organism_registry().get(id) else {
                 continue;
             };
-            if !record.lifecycle().is_alive()
-                || self
-                    .organisms
-                    .get(&id.raw())
-                    .is_none_or(|o| o.generation != 1)
-            {
+            if !record.lifecycle().is_alive() || self.organisms.get(&id.raw()).is_none_or(|o| o.generation != 1) {
                 continue;
             }
             let hungry = record.biochemistry().homeostasis.drives.hunger > 0.15;
@@ -573,9 +545,7 @@ impl CohortTracker {
                     useful
                         && (o.carried_by == Some(id)
                             || (o.carried_by.is_none()
-                                && ((o.position.x - actor.position.x)
-                                    .hypot(o.position.z - actor.position.z)
-                                    <= 5.0)
+                                && ((o.position.x - actor.position.x).hypot(o.position.z - actor.position.z) <= 5.0)
                                 && world.route_segment_is_clear(actor.position, o.position)))
                 });
                 let supplied = if let Some(item) = available {
@@ -586,17 +556,13 @@ impl CohortTracker {
                 } else {
                     // Pick a reachable spot outside immediate pickup range. The animal still has to act.
                     let spot = (0..8).find_map(|i| {
-                        let angle = i as f32 * std::f32::consts::FRAC_PI_4
-                            + if food { 0.0 } else { std::f32::consts::PI };
+                        let angle =
+                            i as f32 * std::f32::consts::FRAC_PI_4 + if food { 0.0 } else { std::f32::consts::PI };
                         let x = actor.position.x + 1.5 * angle.cos();
                         let z = actor.position.z + 1.5 * angle.sin();
-                        let y = world
-                            .terrain()
-                            .map_or(Some(actor.position.y), |t| t.surface().height(x, z))?;
+                        let y = world.terrain().map_or(Some(actor.position.y), |t| t.surface().height(x, z))?;
                         let pos = alife_core::Vec3f::new(x, y, z);
-                        world
-                            .route_segment_is_clear(actor.position, pos)
-                            .then_some(pos)
+                        world.route_segment_is_clear(actor.position, pos).then_some(pos)
                     });
                     if let Some(position) = spot {
                         let key = (id.raw(), food);
@@ -613,8 +579,7 @@ impl CohortTracker {
                             world.editor_move_object(item.id, position)?;
                             item.id
                         } else if food {
-                            let variety =
-                                FoodVariety::from_seed(id.raw().wrapping_add(world.tick().raw()));
+                            let variety = FoodVariety::from_seed(id.raw().wrapping_add(world.tick().raw()));
                             world.spawn_player_food(position, variety)?
                         } else {
                             let label = format!("island ball {} {}", id.raw(), world.tick().raw());
@@ -653,8 +618,7 @@ impl CohortTracker {
             let matured = reached_maturity(record, world.tick());
             let puberty = bio.development.puberty_reached;
             let life = self.individuals.entry(raw).or_default();
-            life.premature_reproductive_drive |=
-                !puberty && bio.homeostasis.drives.reproductive_drive != 0.0;
+            life.premature_reproductive_drive |= !puberty && bio.homeostasis.drives.reproductive_drive != 0.0;
 
             if let Some(entry) = self.organisms.get_mut(&raw) {
                 if entry.death_tick.is_some() {
@@ -667,18 +631,12 @@ impl CohortTracker {
                     entry.last_health = bio.body.health;
                     entry.last_injury = bio.body.injury;
                 } else {
-                    let death_tick = record
-                        .lifecycle()
-                        .death_tick()
-                        .map(|t| t.raw())
-                        .unwrap_or(world.tick().raw());
+                    let death_tick = record.lifecycle().death_tick().map(|t| t.raw()).unwrap_or(world.tick().raw());
                     entry.record_death(death_tick, bio);
                 }
             } else {
-                let gen =
-                    self.resolve_generation(&record.genome().parent_genome_ids, record.genome().id);
-                let ref_life =
-                    PassiveBodyUpkeepPolicy::reference_lifespan_ticks(record.phenotype());
+                let gen = self.resolve_generation(&record.genome().parent_genome_ids, record.genome().id);
+                let ref_life = PassiveBodyUpkeepPolicy::reference_lifespan_ticks(record.phenotype());
                 let (death_tick, cause_of_death) = match record.lifecycle() {
                     OrganismLifecycle::Alive => (None, None),
                     OrganismLifecycle::Dead { death_tick } => {
@@ -700,11 +658,7 @@ impl CohortTracker {
                     OrganismTelemetry {
                         generation: gen,
                         // Founders only earn survival time observed during this trial.
-                        birth_tick: if initial {
-                            world.tick().raw()
-                        } else {
-                            record.birth_tick().raw()
-                        },
+                        birth_tick: if initial { world.tick().raw() } else { record.birth_tick().raw() },
                         death_tick,
                         cause_of_death,
                         reached_puberty: puberty,
@@ -765,14 +719,9 @@ impl CohortTracker {
                 meals = 1;
             }
             self.meals_eaten = self.meals_eaten.saturating_add(meals);
-            self.individuals
-                .entry(summary.organism_id.raw())
-                .or_default()
-                .observe_meals(world.tick().raw(), meals);
-            if let Some(founder) = self
-                .supplies
-                .as_mut()
-                .and_then(|s| s.founder_access.get_mut(&summary.organism_id.raw()))
+            self.individuals.entry(summary.organism_id.raw()).or_default().observe_meals(world.tick().raw(), meals);
+            if let Some(founder) =
+                self.supplies.as_mut().and_then(|s| s.founder_access.get_mut(&summary.organism_id.raw()))
             {
                 founder.meals_eaten += meals;
                 if meals != 0 {
@@ -782,52 +731,37 @@ impl CohortTracker {
         }
 
         for record in world.organism_registry().iter() {
-            if record
-                .pregnancy()
-                .is_some_and(|p| p.conceived_at == world.tick())
-            {
+            if record.pregnancy().is_some_and(|p| p.conceived_at == world.tick()) {
                 self.conceptions += 1;
             }
             if !record.lifecycle().is_alive() {
                 continue;
             }
-            if let Some(founder) = self
-                .supplies
-                .as_mut()
-                .and_then(|s| s.founder_access.get_mut(&record.organism_id().raw()))
+            if let Some(founder) =
+                self.supplies.as_mut().and_then(|s| s.founder_access.get_mut(&record.organism_id().raw()))
             {
                 let bio = record.biochemistry();
                 let drives = &bio.homeostasis.drives;
                 founder.end_energy = bio.body.energy;
                 founder.peak_hunger = founder.peak_hunger.max(drives.hunger);
                 founder.peak_loneliness = founder.peak_loneliness.max(drives.loneliness);
-                founder.peak_reproductive_drive = founder
-                    .peak_reproductive_drive
-                    .max(drives.reproductive_drive);
+                founder.peak_reproductive_drive = founder.peak_reproductive_drive.max(drives.reproductive_drive);
                 if bio.development.puberty_reached {
                     founder.puberty_tick.get_or_insert(world.tick().raw());
-                    founder.adult_opportunity_ticks +=
-                        u64::from(bio.reproduction.mating_opportunity >= 0.5);
+                    founder.adult_opportunity_ticks += u64::from(bio.reproduction.mating_opportunity >= 0.5);
                     founder.ready_ticks += u64::from(bio.reproduction.ready);
                 }
             }
-            let sleeping =
-                record.sleep_phase() != SleepPhase::Awake || record.biochemistry().body.sleeping;
+            let sleeping = record.sleep_phase() != SleepPhase::Awake || record.biochemistry().body.sleeping;
             if sleeping {
-                let life = self
-                    .individuals
-                    .entry(record.organism_id().raw())
-                    .or_default();
-                life.slept_after_meal |=
-                    life.last_meal_tick.is_some_and(|t| t < world.tick().raw());
+                let life = self.individuals.entry(record.organism_id().raw()).or_default();
+                life.slept_after_meal |= life.last_meal_tick.is_some_and(|t| t < world.tick().raw());
                 self.sleep_ticks = self.sleep_ticks.saturating_add(1);
                 self.rest_ticks = self.rest_ticks.saturating_add(1);
             } else if let Some(summary) = summary_by_org.get(&record.organism_id().raw()) {
                 let rested = summary.selected_action_kind == Some(ActionKind::Rest)
                     || summary.motor_execution.as_ref().is_some_and(|m| {
-                        m.requested_channels
-                            .iter()
-                            .any(|ch| ch.primitive == ActionKind::Rest.canonical_id())
+                        m.requested_channels.iter().any(|ch| ch.primitive == ActionKind::Rest.canonical_id())
                     });
                 if rested {
                     self.rest_ticks = self.rest_ticks.saturating_add(1);
@@ -844,25 +778,15 @@ impl CohortTracker {
                     self.eggs_laid = self.eggs_laid.saturating_add(1);
                 }
             }
-            let hatched_candidates = self
-                .prev_eggs
-                .iter()
-                .filter(|id| !current_eggs.contains(*id))
-                .count() as u64;
+            let hatched_candidates = self.prev_eggs.iter().filter(|id| !current_eggs.contains(*id)).count() as u64;
             if hatched_candidates > 0 && self.organisms.len() > organisms_before {
                 let new_borns = (self.organisms.len() - organisms_before) as u64;
-                self.eggs_hatched = self
-                    .eggs_hatched
-                    .saturating_add(hatched_candidates.min(new_borns));
+                self.eggs_hatched = self.eggs_hatched.saturating_add(hatched_candidates.min(new_borns));
             }
             self.prev_eggs = current_eggs;
         }
 
-        let alive_now = world
-            .organism_registry()
-            .iter()
-            .filter(|r| r.lifecycle().is_alive())
-            .count();
+        let alive_now = world.organism_registry().iter().filter(|r| r.lifecycle().is_alive()).count();
         let eggs_now = world.island_dressing_state().map_or(0, |d| d.eggs.len());
         if alive_now == 0 && eggs_now == 0 && self.extinct_at_tick.is_none() {
             self.extinct_at_tick = Some(world.tick().raw());
@@ -917,34 +841,16 @@ impl CohortTracker {
 
             let mut chemistry = BTreeMap::new();
             let chem_loci: &[TraitExtractor] = &[
-                ("hunger_threshold", |p| {
-                    f64::from(p.chemistry.hunger_threshold)
-                }),
-                ("fatigue_threshold", |p| {
-                    f64::from(p.chemistry.fatigue_threshold)
-                }),
-                ("sleep_threshold", |p| {
-                    f64::from(p.chemistry.sleep_threshold)
-                }),
-                ("reproductive_threshold", |p| {
-                    f64::from(p.chemistry.reproductive_threshold)
-                }),
-                ("stress_baseline", |p| {
-                    f64::from(p.chemistry.stress_baseline)
-                }),
-                ("reward_sensitivity", |p| {
-                    f64::from(p.chemistry.reward_sensitivity)
-                }),
-                ("bonding_sensitivity", |p| {
-                    f64::from(p.chemistry.bonding_sensitivity)
-                }),
-                ("hormone_production", |p| {
-                    f64::from(p.chemistry.hormone_production)
-                }),
+                ("hunger_threshold", |p| f64::from(p.chemistry.hunger_threshold)),
+                ("fatigue_threshold", |p| f64::from(p.chemistry.fatigue_threshold)),
+                ("sleep_threshold", |p| f64::from(p.chemistry.sleep_threshold)),
+                ("reproductive_threshold", |p| f64::from(p.chemistry.reproductive_threshold)),
+                ("stress_baseline", |p| f64::from(p.chemistry.stress_baseline)),
+                ("reward_sensitivity", |p| f64::from(p.chemistry.reward_sensitivity)),
+                ("bonding_sensitivity", |p| f64::from(p.chemistry.bonding_sensitivity)),
+                ("hormone_production", |p| f64::from(p.chemistry.hormone_production)),
                 ("hormone_decay", |p| f64::from(p.chemistry.hormone_decay)),
-                ("brain_atp_efficiency", |p| {
-                    f64::from(p.chemistry.brain_atp_efficiency)
-                }),
+                ("brain_atp_efficiency", |p| f64::from(p.chemistry.brain_atp_efficiency)),
             ];
             for &(name, extract) in chem_loci {
                 let vals: Vec<f64> = rows.iter().map(|o| extract(&o.phenotype)).collect();
@@ -953,18 +859,10 @@ impl CohortTracker {
 
             let mut predisposition = BTreeMap::new();
             let predis_loci: &[TraitExtractor] = &[
-                ("reflex_strength", |p| {
-                    f64::from(p.predisposition.reflex_strength)
-                }),
-                ("food_attraction", |p| {
-                    f64::from(p.predisposition.food_attraction)
-                }),
-                ("hazard_aversion", |p| {
-                    f64::from(p.predisposition.hazard_aversion)
-                }),
-                ("social_attention", |p| {
-                    f64::from(p.predisposition.social_attention)
-                }),
+                ("reflex_strength", |p| f64::from(p.predisposition.reflex_strength)),
+                ("food_attraction", |p| f64::from(p.predisposition.food_attraction)),
+                ("hazard_aversion", |p| f64::from(p.predisposition.hazard_aversion)),
+                ("social_attention", |p| f64::from(p.predisposition.social_attention)),
                 ("novelty_bias", |p| f64::from(p.predisposition.novelty_bias)),
             ];
             for &(name, extract) in predis_loci {
@@ -974,18 +872,12 @@ impl CohortTracker {
 
             let mut body_and_reproduction = BTreeMap::new();
             let body_loci: &[TraitExtractor] = &[
-                ("metabolic_efficiency", |p| {
-                    f64::from(p.body.metabolic_efficiency)
-                }),
+                ("metabolic_efficiency", |p| f64::from(p.body.metabolic_efficiency)),
                 ("size_scale", |p| f64::from(p.body.size_scale)),
-                ("temperature_tolerance", |p| {
-                    f64::from(p.body.temperature_tolerance)
-                }),
+                ("temperature_tolerance", |p| f64::from(p.body.temperature_tolerance)),
                 ("lifespan_scale", |p| f64::from(p.body.lifespan_scale)),
                 ("fertility", |p| f64::from(p.reproduction.fertility)),
-                ("parental_investment", |p| {
-                    f64::from(p.reproduction.parental_investment)
-                }),
+                ("parental_investment", |p| f64::from(p.reproduction.parental_investment)),
             ];
             for &(name, extract) in body_loci {
                 let vals: Vec<f64> = rows.iter().map(|o| extract(&o.phenotype)).collect();
@@ -1009,27 +901,16 @@ impl CohortTracker {
         let gen2_reached_puberty = gen2_rows.iter().filter(|o| o.reached_puberty).count();
         let gen2_matured = gen2_rows.iter().filter(|o| o.matured_adult).count();
         let gen3_born = by_gen_map.get(&3).map_or(0, Vec::len);
-        let alive_at_end = self
-            .organisms
-            .values()
-            .filter(|o| o.death_tick.is_none())
-            .count();
+        let alive_at_end = self.organisms.values().filter(|o| o.death_tick.is_none()).count();
         let dead_at_end = self.organisms.len() - alive_at_end;
 
         let mut lifespans: Vec<f64> = self
             .organisms
             .values()
-            .map(|o| {
-                (o.death_tick
-                    .unwrap_or(end_tick)
-                    .saturating_sub(o.birth_tick)) as f64
-            })
+            .map(|o| (o.death_tick.unwrap_or(end_tick).saturating_sub(o.birth_tick)) as f64)
             .collect();
-        let mean_lifespan_ticks = if lifespans.is_empty() {
-            0.0
-        } else {
-            lifespans.iter().sum::<f64>() / lifespans.len() as f64
-        };
+        let mean_lifespan_ticks =
+            if lifespans.is_empty() { 0.0 } else { lifespans.iter().sum::<f64>() / lifespans.len() as f64 };
         let median_lifespan_ticks = median_sorted(&mut lifespans);
 
         let completed: Vec<f64> = self
@@ -1037,11 +918,8 @@ impl CohortTracker {
             .values()
             .filter_map(|o| o.death_tick.map(|d| d.saturating_sub(o.birth_tick) as f64))
             .collect();
-        let mean_completed_lifespan_ticks = if completed.is_empty() {
-            None
-        } else {
-            Some(completed.iter().sum::<f64>() / completed.len() as f64)
-        };
+        let mean_completed_lifespan_ticks =
+            if completed.is_empty() { None } else { Some(completed.iter().sum::<f64>() / completed.len() as f64) };
 
         let mut cause_of_death = CauseOfDeathBreakdown::default();
         for org in self.organisms.values() {
@@ -1054,17 +932,11 @@ impl CohortTracker {
             }
         }
 
-        let living: Vec<&OrganismTelemetry> = self
-            .organisms
-            .values()
-            .filter(|o| o.death_tick.is_none())
-            .collect();
-        let mean_end_energy = (!living.is_empty()).then(|| {
-            living.iter().map(|o| f64::from(o.last_energy)).sum::<f64>() / living.len() as f64
-        });
-        let mean_end_health = (!living.is_empty()).then(|| {
-            living.iter().map(|o| f64::from(o.last_health)).sum::<f64>() / living.len() as f64
-        });
+        let living: Vec<&OrganismTelemetry> = self.organisms.values().filter(|o| o.death_tick.is_none()).collect();
+        let mean_end_energy = (!living.is_empty())
+            .then(|| living.iter().map(|o| f64::from(o.last_energy)).sum::<f64>() / living.len() as f64);
+        let mean_end_health = (!living.is_empty())
+            .then(|| living.iter().map(|o| f64::from(o.last_health)).sum::<f64>() / living.len() as f64);
 
         let final_edible_foods = count_edible_foods(world);
         let ecology_collapsed = final_edible_foods == 0;
@@ -1090,12 +962,8 @@ impl CohortTracker {
             ecology_collapsed,
         };
 
-        let (graduation_passed, criteria) = evaluate_graduation_criteria(
-            &config.thresholds,
-            &generations,
-            &ecology,
-            &self.runtime_errors,
-        );
+        let (graduation_passed, criteria) =
+            evaluate_graduation_criteria(&config.thresholds, &generations, &ecology, &self.runtime_errors);
 
         let germline_v11 = match &loaded.germline_v11 {
             Some(v11) => GermlineV11Summary {
@@ -1103,9 +971,7 @@ impl CohortTracker {
                 source: v11.source.to_string(),
                 dendritic_branch_count: v11.dendritic_branches.branches().len(),
                 vnext_sparse_edge_count: v11.vnext_sparse_edges.len(),
-                vnext_flags: v11
-                    .vnext_config
-                    .flags_u32(!v11.vnext_sparse_edges.is_empty()),
+                vnext_flags: v11.vnext_config.flags_u32(!v11.vnext_sparse_edges.is_empty()),
                 kv_scratchpad_enabled: v11.vnext_config.kv_scratchpad_enabled,
             },
             None => GermlineV11Summary {
@@ -1156,11 +1022,7 @@ impl CohortTracker {
                 rest_ticks: self.rest_ticks,
                 sleep_ticks: self.sleep_ticks,
                 mating_events: self.conceptions,
-                pregnancies_at_end: world
-                    .organism_registry()
-                    .iter()
-                    .filter(|r| r.pregnancy().is_some())
-                    .count(),
+                pregnancies_at_end: world.organism_registry().iter().filter(|r| r.pregnancy().is_some()).count(),
                 eggs_laid: self.eggs_laid,
                 eggs_hatched: self.eggs_hatched,
                 eggs_incubating_at_end: world.island_dressing_state().map_or(0, |d| d.eggs.len()),
@@ -1189,11 +1051,7 @@ pub fn evaluate_graduation_criteria(
             name: "zero_runtime_errors".to_string(),
             passed: !thresholds.require_zero_errors || runtime_errors.is_empty(),
             actual: runtime_errors.len().to_string(),
-            required: if thresholds.require_zero_errors {
-                "0".to_string()
-            } else {
-                "any".to_string()
-            },
+            required: if thresholds.require_zero_errors { "0".to_string() } else { "any".to_string() },
             description: "Zero crashes, fail-stops, or world/registry contract errors".to_string(),
         },
         GraduationCriterionResult {
@@ -1205,8 +1063,7 @@ pub fn evaluate_graduation_criteria(
             } else {
                 "any".to_string()
             },
-            description: "Habitat food ecology must remain active without resource collapse"
-                .to_string(),
+            description: "Habitat food ecology must remain active without resource collapse".to_string(),
         },
         GraduationCriterionResult {
             name: "alive_at_end".to_string(),
@@ -1248,9 +1105,7 @@ pub fn evaluate_graduation_criteria(
     (passed, criteria)
 }
 
-fn load_checkpoint_germline(
-    path: &Path,
-) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
+fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
     let checkpoint = CurrentTrainingCheckpointV1::decode(&bytes)?;
@@ -1266,11 +1121,8 @@ fn load_checkpoint_germline(
 
     let germline_v11 = if let Some(life) = &checkpoint.life {
         let save = PortableSaveFile::from_json_str(&life.world_json)?;
-        let maybe_ref = save
-            .creatures
-            .first()
-            .and_then(|c| c.gpu_brain.as_ref())
-            .and_then(|g| g.live_structural_topology.as_ref());
+        let maybe_ref =
+            save.creatures.first().and_then(|c| c.gpu_brain.as_ref()).and_then(|g| g.live_structural_topology.as_ref());
         if let Some(asset_ref) = maybe_ref {
             let entry = save
                 .assets
@@ -1312,17 +1164,12 @@ fn build_cohort_world(
     loaded: &LoadedCheckpointGermline,
 ) -> Result<CanonicalNewGame, Box<dyn std::error::Error>> {
     if config.founders < 2 || config.founders > 8 {
-        return Err(format!(
-            "founders must be in 2..=8 for canonical cohort admission, got {}",
-            config.founders
-        )
-        .into());
+        return Err(format!("founders must be in 2..=8 for canonical cohort admission, got {}", config.founders).into());
     }
     let mut world_config = CanonicalNewGameConfig::phase3(config.seed, config.founders)?;
     world_config.brain_class = BrainScaleTier::Standard2048;
     world_config.sensor_profile = loaded.sensor_profile;
-    let mut game =
-        create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
+    let mut game = create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
         if config.mutations_disabled {
@@ -1338,18 +1185,9 @@ fn build_cohort_world(
     Ok(game)
 }
 
-fn ask_before_exit(
-    directory: &Path,
-    request: u64,
-    status: &str,
-    can_wait: bool,
-) -> std::io::Result<bool> {
+fn ask_before_exit(directory: &Path, request: u64, status: &str, can_wait: bool) -> std::io::Result<bool> {
     let answer = directory.join(format!("{request}.reply"));
-    let choices = if can_wait {
-        "wait or stop"
-    } else {
-        "stop after inspection"
-    };
+    let choices = if can_wait { "wait or stop" } else { "stop after inspection" };
     let prompt = format!("{status}\nWrite {choices} to {}", answer.display());
     fs::write(directory.join(format!("{request}.request")), &prompt)?;
     eprintln!("{prompt}");
@@ -1406,10 +1244,7 @@ fn run_gpu_cohort(
     let assets = archive_dir.path().join("world-assets");
     fs::create_dir(&assets)?;
     let save = archive_dir.path().join("world.json");
-    let mut settings = alife_world::RuntimeConfig::deterministic_default(
-        config.seed,
-        BrainScaleTier::Standard2048,
-    );
+    let mut settings = alife_world::RuntimeConfig::deterministic_default(config.seed, BrainScaleTier::Standard2048);
     settings.features.gpu_backend_enabled = true;
     let mut creatures = game.creatures;
     for creature in &mut creatures {
@@ -1450,9 +1285,7 @@ fn run_gpu_cohort(
         let mut deadline = Instant::now() + timeout;
         let outcome = loop {
             match runtime.survivor_tick_outcome() {
-                pending @ Ok(GpuLiveTickOutcome::NoProgress(
-                    GpuLiveNoProgressReason::CheckpointPublicationPending,
-                )) => {
+                pending @ Ok(GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending)) => {
                     if Instant::now() >= deadline {
                         let Some(directory) = &config.stall_control else {
                             break pending;
@@ -1484,15 +1317,11 @@ fn run_gpu_cohort(
                 tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
             }
             Ok(GpuLiveTickOutcome::NoProgress(reason)) => {
-                tracker
-                    .runtime_errors
-                    .push(format!("GPU tick made no progress: {reason:?}"));
+                tracker.runtime_errors.push(format!("GPU tick made no progress: {reason:?}"));
                 break;
             }
             Err(error) => {
-                tracker
-                    .runtime_errors
-                    .push(format!("GPU tick error at tick {ticks_executed}: {error}"));
+                tracker.runtime_errors.push(format!("GPU tick error at tick {ticks_executed}: {error}"));
                 break;
             }
         }
@@ -1500,15 +1329,14 @@ fn run_gpu_cohort(
         // Admit newly born / hatched Gen 2+ organisms immediately and install germline v11
         // before their first GPU dispatch.
         if let Some(v11) = &loaded.germline_v11 {
-            let needs_admission =
-                runtime.live_world().organism_registry().iter().any(|r| {
-                    r.lifecycle().is_alive() && !v11_applied.contains(&r.organism_id().raw())
-                });
+            let needs_admission = runtime
+                .live_world()
+                .organism_registry()
+                .iter()
+                .any(|r| r.lifecycle().is_alive() && !v11_applied.contains(&r.organism_id().raw()));
             if needs_admission {
                 if let Err(error) = runtime.reconcile_population() {
-                    tracker
-                        .runtime_errors
-                        .push(format!("population reconciliation failed: {error}"));
+                    tracker.runtime_errors.push(format!("population reconciliation failed: {error}"));
                     break;
                 }
                 for organism_id in runtime.resident_organism_ids() {
@@ -1519,10 +1347,9 @@ fn run_gpu_cohort(
                             v11.vnext_config,
                             v11.vnext_sparse_edges.clone(),
                         ) {
-                            tracker.runtime_errors.push(format!(
-                                "germline v11 install failed for {:?}: {error}",
-                                organism_id
-                            ));
+                            tracker
+                                .runtime_errors
+                                .push(format!("germline v11 install failed for {:?}: {error}", organism_id));
                             break;
                         }
                     }
@@ -1536,15 +1363,12 @@ fn run_gpu_cohort(
     }
 
     if let Err(error) = runtime.live_world().validate_organism_bindings() {
-        tracker
-            .runtime_errors
-            .push(format!("final organism binding validation failed: {error}"));
+        tracker.runtime_errors.push(format!("final organism binding validation failed: {error}"));
     }
 
     // An errored GPU tick may already have committed part of its work. Keep
     // the transient archive available for inspection, but never replay the tick.
-    if let (Some(directory), Some(error)) = (&config.stall_control, tracker.runtime_errors.first())
-    {
+    if let (Some(directory), Some(error)) = (&config.stall_control, tracker.runtime_errors.first()) {
         if !stop_requested {
             ask_before_exit(
                 directory,
@@ -1577,26 +1401,24 @@ fn run_cpu_cohort(
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
     use alife_core::{
         cognitive_work::CognitiveWorkCounters, factorized_motor_bundle_for_candidates,
-        predictive::GroundedSuccessorPredictor, sleep::SleepController, BrainPhenotype,
-        BrainTickStatus, Confidence, DecisionSnapshot, ExperiencePatch, ExperienceSequenceId,
-        HysteresisState, JointActionSelectionV1, JointMotorCondition, LanguageGroundingLedger,
-        MeasuredPhysiologyTransition, MemoryBankConfig, MemorySidecarState, NeuralActionSelection,
-        NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype, NormalizedScalar,
-        OrganismId, PhenotypeCompiler, PostActionOutcome, PreActionSnapshot,
-        PredictionTargetReceipt, ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion,
-        SignedValence, SleepPhase, Tick, TopologicalMapConfig, TopologySidecar,
+        predictive::GroundedSuccessorPredictor, sleep::SleepController, BrainPhenotype, BrainTickStatus, Confidence,
+        DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState, JointActionSelectionV1,
+        JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition, MemoryBankConfig,
+        MemorySidecarState, NeuralActionSelection, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype,
+        NormalizedScalar, OrganismId, PhenotypeCompiler, PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt,
+        ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepPhase, Tick,
+        TopologicalMapConfig, TopologySidecar,
     };
     use alife_runtime::canonical_preparation::{
         apply_prediction_evidence, attention_selection_policy_for, bound_alias_evidence,
-        foundation_construction_development, grounded_semantic_state_from_frame,
-        grounded_successor_state, predictor_for_phenotype, prepare_canonical_frame,
-        sleep_consolidation_config_for, CanonicalPreparationInput,
+        foundation_construction_development, grounded_semantic_state_from_frame, grounded_successor_state,
+        predictor_for_phenotype, prepare_canonical_frame, sleep_consolidation_config_for, CanonicalPreparationInput,
     };
     use alife_training::{
         cpu::{
-            apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame,
-            sample_cpu_joint_action, CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt,
-            CpuOrganismState, CpuReplayEvent, CpuSleepCycle,
+            apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame, sample_cpu_joint_action,
+            CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt, CpuOrganismState, CpuReplayEvent,
+            CpuSleepCycle,
         },
         StageTrainableMask, TrainingInitialState, VNextReplayContext,
     };
@@ -1630,14 +1452,9 @@ fn run_cpu_cohort(
             .ok_or("missing inherited N2048 candidate")?
             .clone();
         let capacity = alife_core::BrainCapacityClass::n2048();
-        let development = record
-            .phenotype()
-            .development_state_at(record.age_at(world_tick)?)?;
-        let construction = foundation_construction_development(
-            &record.phenotype().brain_genome,
-            &capacity,
-            &development,
-        )?;
+        let development = record.phenotype().development_state_at(record.age_at(world_tick)?)?;
+        let construction =
+            foundation_construction_development(&record.phenotype().brain_genome, &capacity, &development)?;
         let (phenotype, _) = if asset.is_n2048_experimental_graph() {
             PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
                 record.phenotype().brain_genome.clone(),
@@ -1653,20 +1470,15 @@ fn run_cpu_cohort(
         };
         let receptors_phenotype = NeuralReceptorPhenotype::compile(&phenotype)?;
         let mask = StageTrainableMask::recurrent_only(&phenotype)?;
-        let trainer =
-            CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)
-                .map_err(|error| format!("CPU founder weights for {organism_id:?}: {error}"))?;
+        let trainer = CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)
+            .map_err(|error| format!("CPU founder weights for {organism_id:?}: {error}"))?;
         let n = phenotype.neuron_count() as usize;
         let (dendrites, vnext) = match &loaded.germline_v11 {
             Some(v11) => (
                 v11.dendritic_branches.clone(),
                 VNextReplayContext {
                     config: v11.vnext_config,
-                    sparse_edges: v11
-                        .vnext_sparse_edges
-                        .iter()
-                        .map(|e| (e.source, e.target, e.weight))
-                        .collect(),
+                    sparse_edges: v11.vnext_sparse_edges.iter().map(|e| (e.source, e.target, e.weight)).collect(),
                     initial_kv_scratchpad: Vec::new(),
                 },
             ),
@@ -1692,11 +1504,7 @@ fn run_cpu_cohort(
             profile_id,
             MemoryBankConfig::new(256, 64, 4, 0.72, Confidence::new(0.0)?)?,
         )?;
-        let topology = TopologySidecar::new_profiled(
-            organism_id,
-            profile_id,
-            TopologicalMapConfig::default(),
-        )?;
+        let topology = TopologySidecar::new_profiled(organism_id, profile_id, TopologicalMapConfig::default())?;
         let sleep = SleepController::new(sleep_consolidation_config_for(&phenotype)?)?;
         let predictor = predictor_for_phenotype(&phenotype)?;
         let policy = attention_selection_policy_for(&phenotype);
@@ -1732,16 +1540,10 @@ fn run_cpu_cohort(
 
     let mut residents: BTreeMap<u64, CpuResident> = BTreeMap::new();
     let initial_tick = game.world.tick();
-    for record in game
-        .world
-        .organism_registry()
-        .iter()
-        .filter(|r| r.lifecycle().is_alive())
-    {
+    for record in game.world.organism_registry().iter().filter(|r| r.lifecycle().is_alive()) {
         residents.insert(
             record.organism_id().raw(),
-            admit_cpu_resident(record, initial_tick)
-                .map_err(|error| format!("CPU founder admission: {error}"))?,
+            admit_cpu_resident(record, initial_tick).map_err(|error| format!("CPU founder admission: {error}"))?,
         );
     }
 
@@ -1764,11 +1566,8 @@ fn run_cpu_cohort(
         let admit_tick = game.world.tick();
         for &id in &alive_ids {
             if let std::collections::btree_map::Entry::Vacant(slot) = residents.entry(id.raw()) {
-                let record = game
-                    .world
-                    .organism_registry()
-                    .get(id)
-                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                let record =
+                    game.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
                 slot.insert(
                     admit_cpu_resident(record, admit_tick)
                         .map_err(|error| format!("CPU offspring admission: {error}"))?,
@@ -1789,9 +1588,8 @@ fn run_cpu_cohort(
                 .cloned()
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let entity_id = record.world_entity_id();
-            let resident = residents
-                .get_mut(&organism_id.raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let resident =
+                residents.get_mut(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let bio = *record.biochemistry();
             let previous_phase = resident.sleep.state().phase;
             CpuSleepCycle {
@@ -1808,10 +1606,7 @@ fn run_cpu_cohort(
             if previous_phase != SleepPhase::Awake {
                 body_events.insert(
                     organism_id.raw(),
-                    alife_core::BodyEventDelta {
-                        sleep_recovery: 1.0,
-                        ..alife_core::BodyEventDelta::zero()
-                    },
+                    alife_core::BodyEventDelta { sleep_recovery: 1.0, ..alife_core::BodyEventDelta::zero() },
                 );
             }
             if previous_phase != SleepPhase::Awake || current_phase != SleepPhase::Awake {
@@ -1852,10 +1647,8 @@ fn run_cpu_cohort(
                 resident.phenotype.sensor_profile(),
                 bio.homeostasis,
             )?;
-            let receptor_frame: NeuralReceptorFrame =
-                bio.neural_receptor_frame(record.phenotype())?;
-            let effects =
-                NeuralReceptorEffects::from_frame(&receptor_frame, &resident.receptors_phenotype)?;
+            let receptor_frame: NeuralReceptorFrame = bio.neural_receptor_frame(record.phenotype())?;
+            let effects = NeuralReceptorEffects::from_frame(&receptor_frame, &resident.receptors_phenotype)?;
             let seq_id = ExperienceSequenceId(resident.next_sequence);
             resident.next_sequence += 1;
             let preparation = prepare_canonical_frame(
@@ -1890,11 +1683,7 @@ fn run_cpu_cohort(
                 &finalized_recall,
                 &effects,
                 enabled_routes,
-                alife_training::cpu::cpu_structural_synapses(
-                    &resident.phenotype,
-                    &resident.structural,
-                )
-                .collect(),
+                alife_training::cpu::cpu_structural_synapses(&resident.phenotype, &resident.structural).collect(),
             )?;
             apply_vnext_semantic_role_summary_cpu(
                 &mut replay_tick.encoded_inputs,
@@ -1918,20 +1707,13 @@ fn run_cpu_cohort(
                 0.05,
             )?;
             let candidate = &frame.candidates()[usize::from(action.representative)];
-            let confidence =
-                Confidence::new((candidate.sensor_confidence.raw() * 65535.0).round() / 65535.0)?;
+            let confidence = Confidence::new((candidate.sensor_confidence.raw() * 65535.0).round() / 65535.0)?;
             let selected_command = candidate.to_command(organism_id, confidence)?;
             let offsets = resident.neural.effective_offsets(&resident.phenotype)?;
-            let speech_payload = decode_cpu_speech(
-                &resident.trainer,
-                &resident.neural.neural_state().activations,
-                &offsets,
-            )?;
+            let speech_payload =
+                decode_cpu_speech(&resident.trainer, &resident.neural.neural_state().activations, &offsets)?;
             let slots: [u16; 6] = action.motor_candidates.map(|c| c.map_or(0, |i| i + 1));
-            let channels = resident
-                .phenotype
-                .candidate_decoder()
-                .factorized_motor_channels(&resident.phenotype)?;
+            let channels = resident.phenotype.candidate_decoder().factorized_motor_channels(&resident.phenotype)?;
             let bundle = factorized_motor_bundle_for_candidates(
                 organism_id,
                 seq_id,
@@ -1971,11 +1753,7 @@ fn run_cpu_cohort(
                 },
                 selected_command,
             )?
-            .with_finalized_memory_recall(
-                &frame,
-                &finalized_recall,
-                action.representative,
-            )?;
+            .with_finalized_memory_recall(&frame, &finalized_recall, action.representative)?;
 
             let binding = CpuDecisionBinding {
                 sequence_id: seq_id,
@@ -1986,22 +1764,13 @@ fn run_cpu_cohort(
                 active_activation_side: output.active_activation_side,
                 joint_selection,
             };
-            resident.neural.stage_selection(
-                &resident.phenotype,
-                &action,
-                binding,
-                speech_payload.is_some(),
-            )?;
+            resident.neural.stage_selection(&resident.phenotype, &action, binding, speech_payload.is_some())?;
 
-            let pre_context = finalized_recall
-                .cognitive_context()
-                .cloned()
-                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            let pre_context =
+                finalized_recall.cognitive_context().cloned().ok_or(ScaffoldContractError::MissingPhaseData)?;
             let source_state = grounded_semantic_state_from_frame(&frame)?;
             let motor_condition = JointMotorCondition::from_bundle(&bundle)?;
-            let mut forecast = resident
-                .predictor
-                .predict(&source_state, &motor_condition)?;
+            let mut forecast = resident.predictor.predict(&source_state, &motor_condition)?;
             forecast.source_digest = frame.frame_digest().0;
 
             let motor_receipt = game
@@ -2024,9 +1793,7 @@ fn run_cpu_cohort(
                 motor_condition,
                 successor,
             )?;
-            let prediction = resident
-                .predictor
-                .observe_frozen(&target_receipt, &forecast)?;
+            let prediction = resident.predictor.observe_frozen(&target_receipt, &forecast)?;
             let mut post_context = pre_context.clone();
             let pred_err = apply_prediction_evidence(
                 &mut post_context,
@@ -2034,10 +1801,8 @@ fn run_cpu_cohort(
                 &prediction.error,
                 prediction.prediction.category_coverage,
             )?;
-            let physiology = MeasuredPhysiologyTransition::new(
-                motor_receipt.biology_before,
-                motor_receipt.biology_after,
-            )?;
+            let physiology =
+                MeasuredPhysiologyTransition::new(motor_receipt.biology_before, motor_receipt.biology_after)?;
             let work = CognitiveWorkCounters::new(
                 u64::from(resident.phenotype.neuron_count()),
                 resident.phenotype.synapses().len() as u64,
@@ -2134,9 +1899,7 @@ fn run_cpu_cohort(
         }
 
         if let Err(error) = game.world.try_advance_tick_with_body_events(&body_events) {
-            tracker.runtime_errors.push(format!(
-                "CPU world advance failed at tick {ticks_executed}: {error}"
-            ));
+            tracker.runtime_errors.push(format!("CPU world advance failed at tick {ticks_executed}: {error}"));
             break;
         }
         ticks_executed += 1;
@@ -2147,19 +1910,10 @@ fn run_cpu_cohort(
     }
 
     if let Err(error) = game.world.validate_organism_bindings() {
-        tracker
-            .runtime_errors
-            .push(format!("final organism binding validation failed: {error}"));
+        tracker.runtime_errors.push(format!("final organism binding validation failed: {error}"));
     }
 
-    Ok(tracker.finalize(
-        config,
-        loaded,
-        &game.world,
-        hardware,
-        ticks_executed,
-        started.elapsed().as_secs_f64(),
-    ))
+    Ok(tracker.finalize(config, loaded, &game.world, hardware, ticks_executed, started.elapsed().as_secs_f64()))
 }
 
 /// Runs the Multi-Creature Generational Survivor Loop graduation benchmark against
@@ -2180,10 +1934,7 @@ pub fn run_generational_survivor_eval(
             #[cfg(not(feature = "cpu-training"))]
             {
                 let _ = game;
-                Err(
-                    "opt-in --cpu mode requires building alife_game_app with --features cpu-training"
-                        .into(),
-                )
+                Err("opt-in --cpu mode requires building alife_game_app with --features cpu-training".into())
             }
         }
     }
@@ -2196,16 +1947,11 @@ mod tests {
     #[test]
     fn each_interruption_needs_its_own_supervisor_reply() {
         let dir = tempfile::tempdir().unwrap();
-        for (request, can_wait, reply, retry) in [
-            (1, true, "wait\n", true),
-            (2, true, "stop\n", false),
-            (3, false, "stop", false),
-        ] {
+        for (request, can_wait, reply, retry) in
+            [(1, true, "wait\n", true), (2, true, "stop\n", false), (3, false, "stop", false)]
+        {
             fs::write(dir.path().join(format!("{request}.reply")), reply).unwrap();
-            assert_eq!(
-                ask_before_exit(dir.path(), request, "interrupted", can_wait).unwrap(),
-                retry
-            );
+            assert_eq!(ask_before_exit(dir.path(), request, "interrupted", can_wait).unwrap(), retry);
             let prompt = fs::read_to_string(dir.path().join(format!("{request}.request"))).unwrap();
             assert_eq!(prompt.contains("wait or stop"), can_wait);
         }
@@ -2226,29 +1972,24 @@ mod tests {
         let retired = &tracker.organisms[&founder.organism_id().raw()];
         assert_eq!(retired.death_tick, Some(42));
         assert_eq!(retired.cause_of_death, Some(DeathCause::Starvation));
-        assert_eq!(
-            tracker
-                .organisms
-                .values()
-                .filter(|o| o.death_tick.is_none())
-                .count(),
-            1
-        );
+        assert_eq!(tracker.organisms.values().filter(|o| o.death_tick.is_none()).count(), 1);
     }
 
     #[test]
-    fn adult_trial_preserves_founders_and_starts_without_a_partner_signal() {
+    fn maturity_requires_survival_and_adult_founders_start_without_a_partner_signal() {
         let config = CanonicalNewGameConfig::phase3(2026120901, 2).unwrap();
         let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
-        let mut world = alife_world::create_canonical_new_game(&config, &foundation)
-            .unwrap()
-            .world;
+        let mut world = alife_world::create_canonical_new_game(&config, &foundation).unwrap().world;
+        let mut record = world.organism_registry().iter().next().unwrap().clone();
+        let adult_tick = alife_core::Tick(
+            record.birth_tick().raw() + u64::from(record.phenotype().development.maturation_duration_ticks),
+        );
+        assert!(reached_maturity(&record, adult_tick));
+        record.mark_dead(alife_core::Tick(record.birth_tick().raw() + 1)).unwrap();
+        assert!(!reached_maturity(&record, adult_tick));
+
         world.enable_island_v2_for_new_game().unwrap();
-        let before: Vec<_> = world
-            .organism_registry()
-            .iter()
-            .map(|r| (r.organism_id(), r.genome().clone()))
-            .collect();
+        let before: Vec<_> = world.organism_registry().iter().map(|r| (r.organism_id(), r.genome().clone())).collect();
         world.start_with_adult_founders().unwrap();
         world.validate_organism_bindings().unwrap();
         for (id, genome) in before {
@@ -2272,10 +2013,7 @@ mod tests {
             game.world
                 .apply_organism_chemical_overrides(
                     founder.organism_id,
-                    &alife_core::ChemicalOverrides {
-                        hunger: Some(0.85),
-                        ..Default::default()
-                    },
+                    &alife_core::ChemicalOverrides { hunger: Some(0.85), ..Default::default() },
                 )
                 .unwrap();
         }
@@ -2289,8 +2027,7 @@ mod tests {
         let center = alife_world::NURSERY_CENTER;
         for item in game.world.object_snapshots() {
             let mut at = item.position;
-            if is_edible_food(&game.world, &item) && (at.x - center.x).hypot(at.z - center.z) < 12.0
-            {
+            if is_edible_food(&game.world, &item) && (at.x - center.x).hypot(at.z - center.z) < 12.0 {
                 at.x += 30.0;
                 game.world.editor_move_object(item.id, at).unwrap();
             }
@@ -2315,54 +2052,15 @@ mod tests {
             assert_eq!(a.peak_hunger, 0.85);
             assert_eq!((a.meals_eaten, a.last_meal_tick), (0, None));
             assert_eq!((a.puberty_tick, a.ready_ticks), (None, 0));
-            assert_eq!(
-                (
-                    a.hungry_ticks,
-                    a.hungry_ticks_with_food,
-                    a.ticks_without_toy
-                ),
-                (2, 2, 0)
-            );
+            assert_eq!((a.hungry_ticks, a.hungry_ticks_with_food, a.ticks_without_toy), (2, 2, 0));
         }
     }
 
     #[test]
-    fn juvenile_death_cannot_turn_into_adult_survival() {
-        let config = CanonicalNewGameConfig::phase3(2026120901, 2).unwrap();
-        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
-        let game = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
-        let mut record = game
-            .world
-            .organism_registry()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let adult_tick = alife_core::Tick(
-            record.birth_tick().raw()
-                + u64::from(record.phenotype().development.maturation_duration_ticks),
-        );
-        assert!(reached_maturity(&record, adult_tick));
-        record
-            .mark_dead(alife_core::Tick(record.birth_tick().raw() + 1))
-            .unwrap();
-        assert!(!reached_maturity(&record, adult_tick));
-    }
-
-    #[test]
     fn death_cause_classification_distinguishes_physiology() {
-        assert_eq!(
-            classify_death_cause(0.0, 0.5, 0.0, 500, 30_000),
-            DeathCause::Starvation
-        );
-        assert_eq!(
-            classify_death_cause(0.6, 0.0, 0.7, 500, 30_000),
-            DeathCause::Injury
-        );
-        assert_eq!(
-            classify_death_cause(0.6, 0.0, 0.1, 20_000, 30_000),
-            DeathCause::OldAge
-        );
+        assert_eq!(classify_death_cause(0.0, 0.5, 0.0, 500, 30_000), DeathCause::Starvation);
+        assert_eq!(classify_death_cause(0.6, 0.0, 0.7, 500, 30_000), DeathCause::Injury);
+        assert_eq!(classify_death_cause(0.6, 0.0, 0.1, 20_000, 30_000), DeathCause::OldAge);
     }
 
     #[test]
@@ -2391,8 +2089,7 @@ mod tests {
             world_objects_at_end: 100,
             ecology_collapsed: false,
         };
-        let (passed, criteria) =
-            evaluate_graduation_criteria(&thresholds, &failing_gens, &eco, &[]);
+        let (passed, criteria) = evaluate_graduation_criteria(&thresholds, &failing_gens, &eco, &[]);
         assert!(!passed);
         assert!(criteria.iter().any(|c| c.name == "gen2_born" && !c.passed));
         assert!(criteria.iter().any(|c| c.name == "gen3_born" && !c.passed));

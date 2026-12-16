@@ -1,12 +1,10 @@
 //! Isolated duplicate-organism residency for research calibration.
 mod snapshots;
 use super::*;
-use crate::{
-    GpuBrainCheckpointSnapshot, GpuBrainRestoreRequest, GpuTrainingSamplingConfig, GpuV11SparseEdge,
-};
+use crate::{GpuBrainCheckpointSnapshot, GpuBrainRestoreRequest, GpuTrainingSamplingConfig, GpuV11SparseEdge};
 use alife_core::{
-    ExperienceSequenceId, N2048LivePolicyTransition, NeuralReceptorEffects,
-    NeuralReceptorPhenotype, Tick, WorkbenchDecisionRowSeal,
+    ExperienceSequenceId, N2048LivePolicyTransition, NeuralReceptorEffects, NeuralReceptorPhenotype, Tick,
+    WorkbenchDecisionRowSeal,
 };
 pub use snapshots::*;
 use std::num::NonZeroU32;
@@ -130,8 +128,7 @@ impl WorkbenchRowToken {
     pub fn row_seal(&self) -> WorkbenchDecisionRowSeal {
         WorkbenchDecisionRowSeal {
             backend_instance_id: self.handle.backend_instance_id,
-            handle_generation: NonZeroU32::new(self.handle.generation)
-                .expect("admitted generation"),
+            handle_generation: NonZeroU32::new(self.handle.generation).expect("admitted generation"),
         }
     }
 }
@@ -219,14 +216,8 @@ impl GpuClosedLoopBackend {
                 continue;
             }
             let preview = hardware_receipt_for_generation(&info, features, features, &limits, 1)?;
-            let budget =
-                GpuRuntimeBudget::from_device(profile, features, &limits, preview.limits_digest)?;
-            let selected = PreselectedGpuAdapter {
-                adapter,
-                preview,
-                budget,
-                software_runtime_test: software,
-            };
+            let budget = GpuRuntimeBudget::from_device(profile, features, &limits, preview.limits_digest)?;
+            let selected = PreselectedGpuAdapter { adapter, preview, budget, software_runtime_test: software };
             if selector.is_none_or(|required| &selected.selector() == required) {
                 return Ok(selected);
             }
@@ -258,19 +249,12 @@ impl GpuClosedLoopBackend {
             #[cfg(feature = "gpu-tests")]
             reject_discard: None,
         });
-        backend
-            .set_workbench_admitted_wave_slots(1)
-            .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
+        backend.set_workbench_admitted_wave_slots(1).map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
         Ok(backend)
     }
 
-    pub fn new_workbench_required(
-        profile: GpuRuntimeProfile,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::new_workbench_from_preselected_adapter(
-            Self::preselect_required_adapter(profile)?,
-            profile,
-        )
+    pub fn new_workbench_required(profile: GpuRuntimeProfile) -> Result<Self, ScaffoldContractError> {
+        Self::new_workbench_from_preselected_adapter(Self::preselect_required_adapter(profile)?, profile)
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -303,12 +287,8 @@ impl GpuClosedLoopBackend {
         let lost = Arc::new(AtomicBool::new(false));
         let marker = Arc::clone(&lost);
         device.set_device_lost_callback(move |_, _| marker.store(true, Ordering::Release));
-        let hardware = build_hardware_receipt(
-            &selected.adapter.get_info(),
-            features,
-            device.features(),
-            &device.limits(),
-        )?;
+        let hardware =
+            build_hardware_receipt(&selected.adapter.get_info(), features, device.features(), &device.limits())?;
         let mut preview = selected.preview;
         preview.generation = hardware.generation;
         if hardware != preview {
@@ -316,13 +296,7 @@ impl GpuClosedLoopBackend {
         }
         #[allow(unused_mut)]
         let mut backend = Self::from_required_gpu(
-            RequiredGpuDevice {
-                adapter: selected.adapter,
-                device,
-                queue,
-                hardware,
-                lost,
-            },
+            RequiredGpuDevice { adapter: selected.adapter, device, queue, hardware, lost },
             profile,
         )?;
         #[cfg(feature = "gpu-tests")]
@@ -333,30 +307,21 @@ impl GpuClosedLoopBackend {
     }
 
     fn workbench_ready(&self) -> Result<&WorkbenchResidency, WorkbenchGpuError> {
-        if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready)
-        {
-            return Err(WorkbenchGpuError::BackendLost(
-                ScaffoldContractError::NeuralBackendUnavailable,
-            ));
+        if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready) {
+            return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable));
         }
-        self.workbench
-            .as_ref()
-            .ok_or_else(|| ScaffoldContractError::BrainOwnershipMismatch.into())
+        self.workbench.as_ref().ok_or_else(|| ScaffoldContractError::BrainOwnershipMismatch.into())
     }
 
     fn workbench_error(&self, error: ScaffoldContractError) -> WorkbenchGpuError {
-        if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready)
-        {
+        if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready) {
             WorkbenchGpuError::BackendLost(error)
         } else {
             WorkbenchGpuError::Recoverable(error)
         }
     }
 
-    fn clone_resident(
-        &self,
-        handle: GpuBrainHandle,
-    ) -> Result<&ResidentBrainSlot, WorkbenchGpuError> {
+    fn clone_resident(&self, handle: GpuBrainHandle) -> Result<&ResidentBrainSlot, WorkbenchGpuError> {
         let workbench = self.workbench_ready()?;
         self.validate_handle_backend(handle)?;
         if !workbench.clones.contains(&handle.generation) {
@@ -369,11 +334,7 @@ impl GpuClosedLoopBackend {
             .resident(handle)?)
     }
 
-    fn checked_workbench_slots(
-        &self,
-        handles: &[GpuBrainHandle],
-        quiescent: bool,
-    ) -> Result<(), WorkbenchGpuError> {
+    fn checked_workbench_slots(&self, handles: &[GpuBrainHandle], quiescent: bool) -> Result<(), WorkbenchGpuError> {
         self.workbench_ready()?;
         let mut seen = BTreeSet::new();
         for &handle in handles {
@@ -398,20 +359,13 @@ impl GpuClosedLoopBackend {
         (1..=requested)
             .rev()
             .find(|&count| wave_allocation(profile, &selected.budget, count).is_ok())
-            .ok_or_else(|| {
-                WorkbenchGpuError::CapacityExceeded("no wave fits the adapter budget".into())
-            })
+            .ok_or_else(|| WorkbenchGpuError::CapacityExceeded("no wave fits the adapter budget".into()))
     }
 
-    pub fn set_workbench_admitted_wave_slots(
-        &mut self,
-        count: usize,
-    ) -> Result<(), WorkbenchGpuError> {
+    pub fn set_workbench_admitted_wave_slots(&mut self, count: usize) -> Result<(), WorkbenchGpuError> {
         let current = self.workbench_ready()?;
         if count < current.clones.len() {
-            return Err(WorkbenchGpuError::CapacityExceeded(
-                "wave is smaller than the active clone population".into(),
-            ));
+            return Err(WorkbenchGpuError::CapacityExceeded("wave is smaller than the active clone population".into()));
         }
         let reserved = wave_allocation(self.runtime_profile, &self.runtime_budget, count)?;
         if self
@@ -439,9 +393,7 @@ impl GpuClosedLoopBackend {
         let free = self
             .class_buckets
             .get(&BrainCapacityClass::N2048_ID.raw())
-            .map_or(0, |pool| {
-                pool.chunks.iter().map(|chunk| chunk.free_slots.len()).sum()
-            });
+            .map_or(0, |pool| pool.chunks.iter().map(|chunk| chunk.free_slots.len()).sum());
         let remaining = count.saturating_sub(free);
         let chunk_size = u32::from(self.runtime_profile.growth_chunk_slots);
         let chunk_count = remaining.div_ceil(chunk_size as usize);
@@ -457,21 +409,11 @@ impl GpuClosedLoopBackend {
             .aggregate_resident_bytes()
             .saturating_mul(chunk_count as u64)
         };
-        Ok(self
-            .check_workbench_chunk_growth(
-                self.admission
-                    .physical_allocated_bytes
-                    .saturating_add(added),
-            )
-            .is_ok())
+        Ok(self.check_workbench_chunk_growth(self.admission.physical_allocated_bytes.saturating_add(added)).is_ok())
     }
 
     pub fn workbench_submission_telemetry(&self) -> WorkbenchSubmissionTelemetry {
-        self.workbench
-            .as_ref()
-            .map_or(WorkbenchSubmissionTelemetry::default(), |state| {
-                state.telemetry
-            })
+        self.workbench.as_ref().map_or(WorkbenchSubmissionTelemetry::default(), |state| state.telemetry)
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -480,17 +422,11 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
     ) -> Result<(), WorkbenchGpuError> {
         self.clone_resident(handle)?;
-        self.workbench
-            .as_mut()
-            .expect("validated workbench")
-            .reject_discard = Some(handle.generation);
+        self.workbench.as_mut().expect("validated workbench").reject_discard = Some(handle.generation);
         Ok(())
     }
 
-    pub(super) fn check_workbench_chunk_growth(
-        &self,
-        physical: u64,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(super) fn check_workbench_chunk_growth(&self, physical: u64) -> Result<(), ScaffoldContractError> {
         if self.workbench.as_ref().is_some_and(|state| {
             physical
                 .saturating_add(state.reserved_staging_bytes)
@@ -502,10 +438,7 @@ impl GpuClosedLoopBackend {
         Ok(())
     }
 
-    pub fn set_controlled_pressure_for_workbench_parity(
-        &mut self,
-        control: Option<WorkbenchPressureControl>,
-    ) {
+    pub fn set_controlled_pressure_for_workbench_parity(&mut self, control: Option<WorkbenchPressureControl>) {
         self.workbench_pressure = control;
     }
 
@@ -537,12 +470,8 @@ impl GpuClosedLoopBackend {
     ) -> Result<(), WorkbenchGpuError> {
         if self.workbench.is_some() {
             self.checked_workbench_slots(&[handle], true)?;
-        } else if self.device_lost.load(Ordering::Acquire)
-            || !matches!(self.state, GpuBackendState::Ready)
-        {
-            return Err(WorkbenchGpuError::BackendLost(
-                ScaffoldContractError::NeuralBackendUnavailable,
-            ));
+        } else if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready) {
+            return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable));
         }
         self.validate_handle_backend(handle)?;
         let resident = self.class_buckets[&handle.class_id.raw()].resident(handle)?;
@@ -564,9 +493,7 @@ impl GpuClosedLoopBackend {
             expected.vnext_kv_scratchpad.clear();
         }
         let compiled = GpuLiveTopologyCheckpointV1::recompile_for_phenotype(phenotype, expected)?;
-        let actual = self
-            .checkpoint_live_topology_internal(handle)
-            .map_err(|e| self.workbench_error(e))?;
+        let actual = self.checkpoint_live_topology_internal(handle).map_err(|e| self.workbench_error(e))?;
         if actual != compiled {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
         }
@@ -590,9 +517,11 @@ impl GpuClosedLoopBackend {
         self.checked_workbench_slots(&[handle], true)?;
         let slot = self.clone_resident(handle)?;
         self.ensure_workbench_staging_headroom(
-            slot.ranges.mutable_state_words.len().max(
-                slot.ranges.immutable_plan_words.len() + slot.ranges.immutable_weight_words.len(),
-            ) as u64
+            slot.ranges
+                .mutable_state_words
+                .len()
+                .max(slot.ranges.immutable_plan_words.len() + slot.ranges.immutable_weight_words.len())
+                as u64
                 * 4,
         )?;
         self.capture_typed_cut(handle, tick).map_err(|error| {
@@ -625,13 +554,7 @@ impl GpuClosedLoopBackend {
         let activity = portable_activity(tick, self.snapshot_activity_state(handle)?)?;
         let topology = self.checkpoint_live_topology_internal(handle)?;
         let checkpoint = self.snapshot_brain_internal(handle, tick)?;
-        Ok(GpuTypedCutSnapshot {
-            phenotype,
-            checkpoint,
-            topology,
-            activity,
-            developmental_plasticity,
-        })
+        Ok(GpuTypedCutSnapshot { phenotype, checkpoint, topology, activity, developmental_plasticity })
     }
 
     pub fn restore_workbench_clone_from_typed_cut(
@@ -640,38 +563,23 @@ impl GpuClosedLoopBackend {
     ) -> Result<GpuBrainHandle, WorkbenchGpuError> {
         let state = self.workbench_ready()?;
         if state.clones.len() >= state.admitted_slots {
-            return Err(WorkbenchGpuError::CapacityExceeded(
-                "all admitted wave slots are occupied".into(),
-            ));
+            return Err(WorkbenchGpuError::CapacityExceeded("all admitted wave slots are occupied".into()));
         }
-        self.ensure_workbench_staging_headroom(
-            state.reserved_staging_bytes / state.admitted_slots as u64,
-        )?;
+        self.ensure_workbench_staging_headroom(state.reserved_staging_bytes / state.admitted_slots as u64)?;
         let generation = state.next_generation;
-        let next_generation = generation
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let next_generation = generation.checked_add(1).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let parts = cut.checkpoint.clone().into_parts();
         GpuBrainRestoreRequest::try_new(cut.checkpoint.clone())?;
         if cut.phenotype.brain_class_id() != BrainCapacityClass::N2048_ID
             || parts.phenotype_hash != cut.phenotype.phenotype_hash()
             || cut.topology.phenotype_hash != parts.phenotype_hash
             || parts.pending_eligibility.is_some()
-            || cut
-                .topology
-                .v11_checkpoint
-                .pending_lifetime_synapse
-                .is_some()
+            || cut.topology.v11_checkpoint.pending_lifetime_synapse.is_some()
         {
             return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
         let handle = self
-            .insert_brain_inner(
-                parts.organism_id,
-                cut.phenotype.clone(),
-                false,
-                Some(generation),
-            )
+            .insert_brain_inner(parts.organism_id, cut.phenotype.clone(), false, Some(generation))
             .map_err(|error| match self.workbench_error(error) {
                 WorkbenchGpuError::Recoverable(ScaffoldContractError::NeuralBackendUnavailable) => {
                     WorkbenchGpuError::CapacityExceeded("cannot allocate a clone arena".into())
@@ -685,11 +593,7 @@ impl GpuClosedLoopBackend {
             self.remove_workbench_clones_batch(&[handle])?;
             return Err(error);
         }
-        self.workbench
-            .as_mut()
-            .expect("validated workbench")
-            .pristine
-            .insert(generation);
+        self.workbench.as_mut().expect("validated workbench").pristine.insert(generation);
         Ok(handle)
     }
 
@@ -700,11 +604,7 @@ impl GpuClosedLoopBackend {
     ) -> Result<(), WorkbenchGpuError> {
         let result = (|| {
             self.restore_live_topology_checkpoint_internal(handle, &cut.topology)?;
-            self.restore_brain_inner(
-                handle,
-                cut.checkpoint.clone().into_parts(),
-                cut.checkpoint.canonical_digest(),
-            )?;
+            self.restore_brain_inner(handle, cut.checkpoint.clone().into_parts(), cut.checkpoint.canonical_digest())?;
             self.restore_activity_state_internal(handle, cut.activity.clone())?;
             let slot = self
                 .class_buckets
@@ -721,10 +621,7 @@ impl GpuClosedLoopBackend {
         Ok(())
     }
 
-    pub fn remove_workbench_clones_batch(
-        &mut self,
-        handles: &[GpuBrainHandle],
-    ) -> Result<(), WorkbenchGpuError> {
+    pub fn remove_workbench_clones_batch(&mut self, handles: &[GpuBrainHandle]) -> Result<(), WorkbenchGpuError> {
         self.checked_workbench_slots(handles, true)?;
         for &handle in handles {
             if let Err(error) = self.remove_brain_inner(handle, false) {
@@ -738,17 +635,12 @@ impl GpuClosedLoopBackend {
         Ok(())
     }
 
-    pub fn cleanup_failed_workbench_wave(
-        &mut self,
-        handles: &[GpuBrainHandle],
-    ) -> Result<(), WorkbenchGpuError> {
+    pub fn cleanup_failed_workbench_wave(&mut self, handles: &[GpuBrainHandle]) -> Result<(), WorkbenchGpuError> {
         self.checked_workbench_slots(handles, false)?;
         for &handle in handles {
             let pending = self.clone_resident(handle)?.pending_eligibility;
             if let Some(pending) = pending {
-                if let Err(error) =
-                    self.discard_pending_eligibility_internal(handle, pending.identity())
-                {
+                if let Err(error) = self.discard_pending_eligibility_internal(handle, pending.identity()) {
                     self.mark_device_lost();
                     return Err(WorkbenchGpuError::BackendLost(error));
                 }
@@ -778,37 +670,23 @@ impl GpuClosedLoopBackend {
         if handles.is_empty() {
             return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
-        self.install_calibration_batch(
-            handles,
-            transition,
-            branches,
-            vnext_config,
-            vnext_sparse_edges,
-        )
+        self.install_calibration_batch(handles, transition, branches, vnext_config, vnext_sparse_edges)
     }
 
     /// Uploads distinct dendritic/vNext policies to disjoint workbench clone
     /// handle groups in a single GPU submission (used by `evaluate_population`).
     pub fn install_workbench_per_group_vnext_policies(
         &mut self,
-        groups: &[(
-            &[GpuBrainHandle],
-            &DendriticBranchSet,
-            &alife_core::VNextNeuralConfig,
-            &[GpuV11SparseEdge],
-        )],
+        groups: &[(&[GpuBrainHandle], &DendriticBranchSet, &alife_core::VNextNeuralConfig, &[GpuV11SparseEdge])],
     ) -> Result<(), WorkbenchGpuError> {
         use wgpu::util::DeviceExt;
-        let all_handles: Vec<GpuBrainHandle> = groups
-            .iter()
-            .flat_map(|(handles, _, _, _)| handles.iter().copied())
-            .collect();
+        let all_handles: Vec<GpuBrainHandle> =
+            groups.iter().flat_map(|(handles, _, _, _)| handles.iter().copied()).collect();
         if all_handles.is_empty() {
             return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
         self.checked_workbench_slots(&all_handles, true)?;
-        self.ensure_ready()
-            .map_err(WorkbenchGpuError::BackendLost)?;
+        self.ensure_ready().map_err(WorkbenchGpuError::BackendLost)?;
         let mut prepared_groups = Vec::with_capacity(groups.len());
         let mut total_staging_bytes = 0_u64;
         for &(handles, branches, cfg, edges) in groups {
@@ -833,11 +711,7 @@ impl GpuClosedLoopBackend {
                     return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
                 }
                 if branches.branches().len()
-                    > usize::from(
-                        slot.phenotype
-                            .cognitive_architecture()
-                            .dendritic_branch_capacity(),
-                    )
+                    > usize::from(slot.phenotype.cognitive_architecture().dendritic_branch_capacity())
                 {
                     return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
                 }
@@ -854,8 +728,7 @@ impl GpuClosedLoopBackend {
                         v11.vnext_sparse_edges(),
                     )
                     .map_err(map_gpu_contract_error)?;
-                    total_staging_bytes =
-                        total_staging_bytes.saturating_add(words.len() as u64 * 4);
+                    total_staging_bytes = total_staging_bytes.saturating_add(words.len() as u64 * 4);
                     packed_words = Some(words);
                 }
                 slot_updates.push((handle, slot.ranges.clone(), v11, true));
@@ -863,36 +736,26 @@ impl GpuClosedLoopBackend {
             prepared_groups.push((packed_words, slot_updates));
         }
         self.ensure_workbench_staging_headroom(total_staging_bytes)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-population-policy-broadcast"),
-            });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("workbench-population-policy-broadcast"),
+        });
         let mut staging = Vec::new();
         for (packed_words, slot_updates) in &prepared_groups {
             if let Some(words) = packed_words {
                 let contents = bytemuck::cast_slice(words);
                 if !contents.is_empty() {
-                    let source =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("workbench-dendritic-plan-group"),
-                                contents,
-                                usage: wgpu::BufferUsages::COPY_SRC,
-                            });
+                    let source = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("workbench-dendritic-plan-group"),
+                        contents,
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                    });
                     let byte_len = contents.len() as u64;
                     for (handle, ranges, _, changed) in slot_updates {
                         if *changed {
-                            let bucket = self.class_buckets[&handle.class_id.raw()]
-                                .bucket_for_handle(*handle)?;
+                            let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(*handle)?;
                             bucket
                                 .buffers
-                                .record_dendritic_plan_slice_upload(
-                                    &mut encoder,
-                                    ranges,
-                                    &source,
-                                    byte_len,
-                                )
+                                .record_dendritic_plan_slice_upload(&mut encoder, ranges, &source, byte_len)
                                 .map_err(map_gpu_contract_error)?;
                         }
                     }
@@ -941,13 +804,7 @@ impl GpuClosedLoopBackend {
         vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
     ) -> Result<(), WorkbenchGpuError> {
         self.require_production()?;
-        self.install_calibration_batch(
-            &[handle],
-            None,
-            Some(branches),
-            vnext_config,
-            vnext_sparse_edges,
-        )?;
+        self.install_calibration_batch(&[handle], None, Some(branches), vnext_config, vnext_sparse_edges)?;
         Ok(())
     }
 
@@ -959,8 +816,7 @@ impl GpuClosedLoopBackend {
         vnext_config: Option<&alife_core::VNextNeuralConfig>,
         vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
     ) -> Result<Vec<GpuBrainHandle>, WorkbenchGpuError> {
-        self.ensure_ready()
-            .map_err(WorkbenchGpuError::BackendLost)?;
+        self.ensure_ready().map_err(WorkbenchGpuError::BackendLost)?;
         // Fast path: when no synapse weight transition occurs and KV scratchpad
         // residency does not toggle, only the contiguous dendritic+vNext plan
         // slice changes. Pack it once and broadcast from a single staging buffer
@@ -993,11 +849,7 @@ impl GpuClosedLoopBackend {
                 let mut v11 = slot.v11.clone();
                 if let Some(branches) = branches {
                     if branches.branches().len()
-                        > usize::from(
-                            slot.phenotype
-                                .cognitive_architecture()
-                                .dendritic_branch_capacity(),
-                        )
+                        > usize::from(slot.phenotype.cognitive_architecture().dendritic_branch_capacity())
                     {
                         return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
                     }
@@ -1015,10 +867,8 @@ impl GpuClosedLoopBackend {
                 if branch_changed {
                     let key = (
                         slot.brain_slot.record().neuron_count,
-                        slot.ranges.layout.dendritic_branch_words.end
-                            - slot.ranges.layout.dendritic_branch_words.start,
-                        slot.ranges.layout.vnext_plan_words.end
-                            - slot.ranges.layout.vnext_plan_words.start,
+                        slot.ranges.layout.dendritic_branch_words.end - slot.ranges.layout.dendritic_branch_words.start,
+                        slot.ranges.layout.vnext_plan_words.end - slot.ranges.layout.vnext_plan_words.start,
                     );
                     if let Some(prev_key) = packed_key {
                         if prev_key != key {
@@ -1026,15 +876,14 @@ impl GpuClosedLoopBackend {
                             break;
                         }
                     } else {
-                        let words =
-                            crate::closed_loop_buffers::pack_dendritic_and_vnext_plan_words(
-                                &slot.ranges,
-                                slot.brain_slot.record().neuron_count,
-                                v11.dendritic_branches(),
-                                v11.vnext_config(),
-                                v11.vnext_sparse_edges(),
-                            )
-                            .map_err(map_gpu_contract_error)?;
+                        let words = crate::closed_loop_buffers::pack_dendritic_and_vnext_plan_words(
+                            &slot.ranges,
+                            slot.brain_slot.record().neuron_count,
+                            v11.dendritic_branches(),
+                            v11.vnext_config(),
+                            v11.vnext_sparse_edges(),
+                        )
+                        .map_err(map_gpu_contract_error)?;
                         packed_words = Some(words);
                         packed_key = Some(key);
                     }
@@ -1048,30 +897,20 @@ impl GpuClosedLoopBackend {
                     let byte_len = contents.len() as u64;
                     if byte_len > 0 {
                         self.ensure_workbench_staging_headroom(byte_len)?;
-                        let source =
-                            self.device
-                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                    label: Some("workbench-dendritic-plan-shared"),
-                                    contents,
-                                    usage: wgpu::BufferUsages::COPY_SRC,
-                                });
-                        let mut encoder =
-                            self.device
-                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                    label: Some("workbench-policy-broadcast"),
-                                });
+                        let source = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("workbench-dendritic-plan-shared"),
+                            contents,
+                            usage: wgpu::BufferUsages::COPY_SRC,
+                        });
+                        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("workbench-policy-broadcast"),
+                        });
                         for (handle, ranges, _, branch_changed) in &fast_slots {
                             if *branch_changed {
-                                let bucket = self.class_buckets[&handle.class_id.raw()]
-                                    .bucket_for_handle(*handle)?;
+                                let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(*handle)?;
                                 bucket
                                     .buffers
-                                    .record_dendritic_plan_slice_upload(
-                                        &mut encoder,
-                                        ranges,
-                                        &source,
-                                        byte_len,
-                                    )
+                                    .record_dendritic_plan_slice_upload(&mut encoder, ranges, &source, byte_len)
                                     .map_err(map_gpu_contract_error)?;
                             }
                         }
@@ -1104,10 +943,8 @@ impl GpuClosedLoopBackend {
         let mut staging_bytes = 0_u64;
         for &handle in handles {
             self.validate_handle_backend(handle)?;
-            let pool = self
-                .class_buckets
-                .get(&handle.class_id.raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let pool =
+                self.class_buckets.get(&handle.class_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let bucket = pool.bucket_for_handle(handle)?;
             let slot = pool.resident(handle)?;
             if slot.pending_eligibility.is_some()
@@ -1123,11 +960,7 @@ impl GpuClosedLoopBackend {
             let mut v11 = slot.v11.clone();
             if let Some(branches) = branches {
                 if branches.branches().len()
-                    > usize::from(
-                        next_phenotype
-                            .cognitive_architecture()
-                            .dendritic_branch_capacity(),
-                    )
+                    > usize::from(next_phenotype.cognitive_architecture().dendritic_branch_capacity())
                 {
                     return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
                 }
@@ -1142,52 +975,42 @@ impl GpuClosedLoopBackend {
             let branch_changed = v11.dendritic_branches() != slot.v11.dendritic_branches()
                 || v11.vnext_config() != slot.v11.vnext_config()
                 || v11.vnext_sparse_edges() != slot.v11.vnext_sparse_edges();
-            let before =
-                compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, &slot.phenotype, &slot.v11)
-                    .map_err(map_gpu_contract_error)?;
-            let weights =
-                compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, next_phenotype, &slot.v11)
-                    .map_err(map_gpu_contract_error)?;
-            let after =
-                compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, next_phenotype, &v11)
-                    .map_err(map_gpu_contract_error)?;
+            let before = compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, &slot.phenotype, &slot.v11)
+                .map_err(map_gpu_contract_error)?;
+            let weights = compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, next_phenotype, &slot.v11)
+                .map_err(map_gpu_contract_error)?;
+            let after = compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, next_phenotype, &v11)
+                .map_err(map_gpu_contract_error)?;
             let mut guard = slot.learning_sequence_guard.clone();
             let activity = if changed {
-                let span = before
-                    .validate_weight_only_successor(&weights)
-                    .map_err(map_gpu_contract_error)?;
+                let span = before.validate_weight_only_successor(&weights).map_err(map_gpu_contract_error)?;
                 staging_bytes = staging_bytes.saturating_add(
-                    span.len() as u64 * 4
-                        + std::mem::size_of::<crate::GpuPhenotypeIdentityRecord>() as u64,
+                    span.len() as u64 * 4 + std::mem::size_of::<crate::GpuPhenotypeIdentityRecord>() as u64,
                 );
                 guard.rebind_phenotype(handle.phenotype_hash, next_phenotype.phenotype_hash())?;
                 slot.last_activity
                     .as_ref()
                     .map(|activity| {
                         let capacity = capacity_for_gpu_class(handle.class_id)?;
-                        let (throttle, work) =
-                            activity.throttle.rebind_weight_only_policy_authority(
-                                &activity.work,
-                                &self.activity_policy,
-                                &slot.phenotype,
-                                next_phenotype,
-                                capacity.execution(),
-                            )?;
+                        let (throttle, work) = activity.throttle.rebind_weight_only_policy_authority(
+                            &activity.work,
+                            &self.activity_policy,
+                            &slot.phenotype,
+                            next_phenotype,
+                            capacity.execution(),
+                        )?;
                         Ok::<_, ScaffoldContractError>(ResidentActivity { throttle, work })
                     })
                     .transpose()?
             } else {
-                slot.last_activity
-                    .as_ref()
-                    .map(|activity| ResidentActivity {
-                        throttle: activity.throttle.clone(),
-                        work: activity.work.clone(),
-                    })
+                slot.last_activity.as_ref().map(|activity| ResidentActivity {
+                    throttle: activity.throttle.clone(),
+                    work: activity.work.clone(),
+                })
             };
             if branch_changed {
-                let span =
-                    GpuFixedClassArenaBuffers::validate_dendritic_successor(&weights, &after)
-                        .map_err(map_gpu_contract_error)?;
+                let span = GpuFixedClassArenaBuffers::validate_dendritic_successor(&weights, &after)
+                    .map_err(map_gpu_contract_error)?;
                 staging_bytes = staging_bytes.saturating_add(span.len() as u64 * 4);
             }
             prepared.push((
@@ -1205,34 +1028,20 @@ impl GpuClosedLoopBackend {
         self.ensure_workbench_staging_headroom(staging_bytes)?;
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-policy-broadcast"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("workbench-policy-broadcast") });
         let mut staging = Vec::new();
         for (handle, _, _, before, weights, after, _, _, branch_changed) in &prepared {
             let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(*handle)?;
             if transition.is_some() {
                 bucket
                     .buffers
-                    .record_weight_only_policy_upload(
-                        &self.device,
-                        &mut encoder,
-                        before,
-                        weights,
-                        &mut staging,
-                    )
+                    .record_weight_only_policy_upload(&self.device, &mut encoder, before, weights, &mut staging)
                     .map_err(map_gpu_contract_error)?;
             }
             if *branch_changed {
                 bucket
                     .buffers
-                    .record_dendritic_plan_upload(
-                        &self.device,
-                        &mut encoder,
-                        weights,
-                        after,
-                        &mut staging,
-                    )
+                    .record_dendritic_plan_upload(&self.device, &mut encoder, weights, after, &mut staging)
                     .map_err(map_gpu_contract_error)?;
             }
         }
@@ -1252,15 +1061,10 @@ impl GpuClosedLoopBackend {
                 .expect("validated class")
                 .resident_mut(handle)
                 .expect("validated clone");
-            let next = GpuBrainHandle {
-                phenotype_hash: phenotype.phenotype_hash(),
-                ..handle
-            };
+            let next = GpuBrainHandle { phenotype_hash: phenotype.phenotype_hash(), ..handle };
             resident.ownership.phenotype_hash = next.phenotype_hash;
-            resident.cached_factorized_motor_channels = phenotype
-                .candidate_decoder()
-                .factorized_motor_channels(&phenotype)
-                .ok();
+            resident.cached_factorized_motor_channels =
+                phenotype.candidate_decoder().factorized_motor_channels(&phenotype).ok();
             resident.phenotype = phenotype;
             resident.brain_slot = after.brain_slot().clone();
             resident.ranges = after.ranges().clone();
@@ -1276,24 +1080,13 @@ impl GpuClosedLoopBackend {
         Ok(updated)
     }
 
-    fn submit_workbench_and_wait(
-        &mut self,
-        encoder: wgpu::CommandEncoder,
-    ) -> Result<(), WorkbenchGpuError> {
+    fn submit_workbench_and_wait(&mut self, encoder: wgpu::CommandEncoder) -> Result<(), WorkbenchGpuError> {
         let submission = self.queue.submit(Some(encoder.finish()));
-        if self
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .is_err()
+        if self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err()
             || self.device_lost.load(Ordering::Acquire)
         {
             self.mark_device_lost();
-            return Err(WorkbenchGpuError::BackendLost(
-                ScaffoldContractError::NeuralBackendUnavailable,
-            ));
+            return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable));
         }
         Ok(())
     }
@@ -1306,9 +1099,7 @@ impl GpuClosedLoopBackend {
                 .saturating_add(bytes)
                 > self.runtime_budget.physical_allocation_ceiling_bytes
         }) {
-            return Err(WorkbenchGpuError::CapacityExceeded(
-                "resident arenas leave insufficient staging space".into(),
-            ));
+            return Err(WorkbenchGpuError::CapacityExceeded("resident arenas leave insufficient staging space".into()));
         }
         Ok(())
     }
@@ -1373,17 +1164,13 @@ impl GpuClosedLoopBackend {
                 if row.sampling.demonstrator.is_some()
                     || row.sampling.counter.checked_add(1).is_none()
                     || row.expected_sequence_id.raw() == 0
-                    || input.frame.tick().raw().checked_add(1)
-                        != Some(row.expected_outcome_tick.raw())
+                    || input.frame.tick().raw().checked_add(1) != Some(row.expected_outcome_tick.raw())
                     || row.neural_receptors.source_tick != input.frame.tick()
                 {
                     return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                 }
                 let hash = resident.phenotype.phenotype_hash().0;
-                let cached = self
-                    .workbench
-                    .as_ref()
-                    .and_then(|wb| wb.neural_receptor_cache.get(&hash).copied());
+                let cached = self.workbench.as_ref().and_then(|wb| wb.neural_receptor_cache.get(&hash).copied());
                 (hash, cached)
             };
             let receptors = match cached_receptors {
@@ -1400,11 +1187,7 @@ impl GpuClosedLoopBackend {
                 }
             };
             let effects = NeuralReceptorEffects::from_frame(row.neural_receptors, &receptors)?;
-            if input
-                .memory_upload
-                .neural_receptor_effects
-                .is_none_or(|uploaded| !effects_equal(&uploaded, &effects))
-            {
+            if input.memory_upload.neural_receptor_effects.is_none_or(|uploaded| !effects_equal(&uploaded, &effects)) {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
             inputs.push(GpuRuntimeTickInput {
@@ -1416,8 +1199,7 @@ impl GpuClosedLoopBackend {
         }
         self.workbench_pressure = Some(pressure);
         let start = std::time::Instant::now();
-        let result =
-            self.tick_inputs_with_selector_diagnostic_capture(&inputs, None, None, Some(&sampling));
+        let result = self.tick_inputs_with_selector_diagnostic_capture(&inputs, None, None, Some(&sampling));
         self.workbench_pressure = None;
         let ticks = result.map_err(|e| self.workbench_error(e))?;
         let mut results = Vec::with_capacity(ticks.len());
@@ -1431,9 +1213,7 @@ impl GpuClosedLoopBackend {
             let handle = row.tick_input.handle;
             let Some(pending) = self.clone_resident(handle)?.pending_eligibility else {
                 self.mark_device_lost();
-                return Err(WorkbenchGpuError::BackendLost(
-                    ScaffoldContractError::LearningEvidenceMismatch,
-                ));
+                return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::LearningEvidenceMismatch));
             };
             results.push((
                 tick,
@@ -1470,11 +1250,7 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
         }
         let digest = workbench_bound_digest(&token, &patch)?;
-        Ok(WorkbenchOutcomeBinding {
-            token,
-            patch,
-            digest,
-        })
+        Ok(WorkbenchOutcomeBinding { token, patch, digest })
     }
 
     pub fn apply_workbench_outcome_batch(
@@ -1482,10 +1258,7 @@ impl GpuClosedLoopBackend {
         outcomes: Vec<WorkbenchOutcomeBinding>,
         plasticity: WorkbenchPlasticity,
     ) -> Result<Vec<GpuAuthorityReceiptV1>, WorkbenchGpuError> {
-        let handles: Vec<_> = outcomes
-            .iter()
-            .map(|outcome| outcome.token.handle)
-            .collect();
+        let handles: Vec<_> = outcomes.iter().map(|outcome| outcome.token.handle).collect();
         self.checked_workbench_slots(&handles, false)?;
         if outcomes.is_empty() {
             return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
@@ -1503,13 +1276,7 @@ impl GpuClosedLoopBackend {
             WorkbenchPlasticity::Active => {
                 let rows: Vec<_> = outcomes
                     .iter()
-                    .map(|outcome| {
-                        (
-                            outcome.token.handle,
-                            &outcome.patch,
-                            &outcome.token.receptors,
-                        )
-                    })
+                    .map(|outcome| (outcome.token.handle, &outcome.patch, &outcome.token.receptors))
                     .collect();
                 Some(
                     self.apply_sealed_outcome_batch_internal_with_trust(&rows, true)
@@ -1520,27 +1287,14 @@ impl GpuClosedLoopBackend {
                 for (index, outcome) in outcomes.iter().enumerate() {
                     let handle = outcome.token.handle;
                     #[cfg(feature = "gpu-tests")]
-                    if self
-                        .workbench
-                        .as_ref()
-                        .and_then(|state| state.reject_discard)
-                        == Some(handle.generation)
-                    {
-                        self.workbench
-                            .as_mut()
-                            .expect("validated workbench")
-                            .reject_discard = None;
+                    if self.workbench.as_ref().and_then(|state| state.reject_discard) == Some(handle.generation) {
+                        self.workbench.as_mut().expect("validated workbench").reject_discard = None;
                         if index > 0 {
                             self.mark_device_lost();
                         }
-                        return Err(
-                            self.workbench_error(ScaffoldContractError::LearningEvidenceMismatch)
-                        );
+                        return Err(self.workbench_error(ScaffoldContractError::LearningEvidenceMismatch));
                     }
-                    let result = self.discard_pending_eligibility_internal(
-                        handle,
-                        outcome.token.pending.identity(),
-                    );
+                    let result = self.discard_pending_eligibility_internal(handle, outcome.token.pending.identity());
                     if let Err(error) = result {
                         if index > 0 {
                             self.mark_device_lost();
@@ -1548,22 +1302,12 @@ impl GpuClosedLoopBackend {
                         return Err(self.workbench_error(error));
                     }
                 }
-                self.workbench
-                    .as_mut()
-                    .expect("validated workbench")
-                    .telemetry
-                    .eligibility_discard_queue_submits += outcomes.len() as u64;
+                self.workbench.as_mut().expect("validated workbench").telemetry.eligibility_discard_queue_submits +=
+                    outcomes.len() as u64;
                 None
             }
         };
-        record_elapsed(
-            &mut self
-                .workbench
-                .as_mut()
-                .expect("validated workbench")
-                .telemetry,
-            start,
-        );
+        record_elapsed(&mut self.workbench.as_mut().expect("validated workbench").telemetry, start);
         outcomes
             .into_iter()
             .enumerate()
@@ -1607,44 +1351,30 @@ fn wave_allocation(
     count: usize,
 ) -> Result<u64, WorkbenchGpuError> {
     if count == 0 || count > profile.max_hot_brains as usize {
-        return Err(WorkbenchGpuError::CapacityExceeded(
-            "invalid wave size".into(),
-        ));
+        return Err(WorkbenchGpuError::CapacityExceeded("invalid wave size".into()));
     }
     let plan = |slots| {
-        GpuFixedClassArenaPlan::new(
-            BrainCapacityClass::n2048(),
-            slots,
-            budget.physical_allocation_ceiling_bytes,
-        )
-        .map_err(|_| WorkbenchGpuError::CapacityExceeded("arena exceeds device limits".into()))
+        GpuFixedClassArenaPlan::new(BrainCapacityClass::n2048(), slots, budget.physical_allocation_ceiling_bytes)
+            .map_err(|_| WorkbenchGpuError::CapacityExceeded("arena exceeds device limits".into()))
     };
     // One full slot allocation bounds every per-row mutable, inference, and
     // immutable staging envelope, including identity plus branch uploads.
     let one = plan(1)?;
-    let logical = one
-        .slot_allocation_receipt()
-        .map_err(map_gpu_contract_error)?
-        .logical_slot_commit_bytes;
+    let logical = one.slot_allocation_receipt().map_err(map_gpu_contract_error)?.logical_slot_commit_bytes;
     let reserved = one.aggregate_resident_bytes().saturating_mul(count as u64);
     let chunk = u32::from(profile.growth_chunk_slots);
-    let arena = plan(chunk)?
-        .aggregate_resident_bytes()
-        .saturating_mul(count.div_ceil(chunk as usize) as u64);
+    let arena = plan(chunk)?.aggregate_resident_bytes().saturating_mul(count.div_ceil(chunk as usize) as u64);
     if arena.saturating_add(reserved) > budget.physical_allocation_ceiling_bytes
         || logical.saturating_mul(count as u64) > budget.logical_neural_heap_budget_bytes
     {
-        return Err(WorkbenchGpuError::CapacityExceeded(
-            "arena and staging exceed the device budget".into(),
-        ));
+        return Err(WorkbenchGpuError::CapacityExceeded("arena and staging exceed the device budget".into()));
     }
     Ok(reserved)
 }
 
 fn record_elapsed(telemetry: &mut WorkbenchSubmissionTelemetry, start: std::time::Instant) {
-    telemetry.gpu_wall_ns = telemetry
-        .gpu_wall_ns
-        .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    telemetry.gpu_wall_ns =
+        telemetry.gpu_wall_ns.saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
 }
 
 fn portable_activity(
@@ -1706,9 +1436,7 @@ fn effects_equal(a: &NeuralReceptorEffects, b: &NeuralReceptorEffects) -> bool {
         ]
         .map(f32::to_bits)
     };
-    a.source_tick == b.source_tick
-        && a.source_chemistry_version == b.source_chemistry_version
-        && bits(a) == bits(b)
+    a.source_tick == b.source_tick && a.source_chemistry_version == b.source_chemistry_version && bits(a) == bits(b)
 }
 
 fn workbench_bound_digest(
@@ -1716,8 +1444,7 @@ fn workbench_bound_digest(
     patch: &ExperiencePatch,
 ) -> Result<[u64; 4], ScaffoldContractError> {
     let identity = token.pending.identity();
-    let packet = OutcomeCreditPacket::from_sealed_patch_runtime(patch)?
-        .with_biochemical_receptors(&token.receptors)?;
+    let packet = OutcomeCreditPacket::from_sealed_patch_runtime(patch)?.with_biochemical_receptors(&token.receptors)?;
     let mut credit = GpuOutcomeCreditRecord::try_from(&packet)?;
     pack_outcome_joint_selection(&mut credit, identity, patch)?;
     if identity.phenotype_hash() != packet.phenotype_hash()

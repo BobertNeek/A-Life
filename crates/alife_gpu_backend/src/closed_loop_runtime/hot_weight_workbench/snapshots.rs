@@ -54,10 +54,7 @@ pub struct WorkbenchActivation {
 }
 
 enum SnapshotStorage {
-    Vram {
-        buffer: wgpu::Buffer,
-        _lease: VramLease,
-    },
+    Vram { buffer: wgpu::Buffer, _lease: VramLease },
     Host(Vec<u32>),
 }
 
@@ -142,9 +139,7 @@ impl RewindState {
 
 impl GpuClosedLoopBackend {
     pub fn workbench_vram_cache_bytes(&self) -> u64 {
-        self.workbench
-            .as_ref()
-            .map_or(0, |state| state.cached_vram_bytes.load(Ordering::Acquire))
+        self.workbench.as_ref().map_or(0, |state| state.cached_vram_bytes.load(Ordering::Acquire))
     }
 
     pub fn capture_same_slot_hot_snapshots_batch(
@@ -167,10 +162,8 @@ impl GpuClosedLoopBackend {
             let slot = self.clone_resident(handle)?;
             let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(handle)?;
             let ranges = slot.ranges.clone();
-            let active_side = bucket
-                .pipelines
-                .slot_active_side(handle.slot, handle.generation)
-                .map_err(map_gpu_contract_error)?;
+            let active_side =
+                bucket.pipelines.slot_active_side(handle.slot, handle.generation).map_err(map_gpu_contract_error)?;
             total_bytes += ranges.mutable_state_words.len() as u64 * 4;
             prepared.push((handle, ranges, active_side, RewindState::capture(slot)));
         }
@@ -179,21 +172,16 @@ impl GpuClosedLoopBackend {
                 .runtime_budget
                 .physical_allocation_ceiling_bytes
                 .saturating_sub(
-                    self.admission
-                        .physical_allocated_bytes
-                        .saturating_add(workbench.reserved_staging_bytes),
+                    self.admission.physical_allocated_bytes.saturating_add(workbench.reserved_staging_bytes),
                 )
                 .min(cap);
             let total = &workbench.cached_vram_bytes;
             total
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(total_bytes)
-                        .filter(|&next| next <= available)
+                    used.checked_add(total_bytes).filter(|&next| next <= available)
                 })
                 .map_err(|_| {
-                    WorkbenchGpuError::CapacityExceeded(
-                        "VRAM snapshot cache leaves insufficient staging space".into(),
-                    )
+                    WorkbenchGpuError::CapacityExceeded("VRAM snapshot cache leaves insufficient staging space".into())
                 })?;
             prepared
                 .iter()
@@ -206,11 +194,8 @@ impl GpuClosedLoopBackend {
             self.ensure_workbench_staging_headroom(total_bytes)?;
             Vec::new()
         };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-snapshot"),
-            });
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("workbench-snapshot") });
         let usage = wgpu::BufferUsages::COPY_DST
             | match backing {
                 SnapshotCacheBacking::Vram => wgpu::BufferUsages::COPY_SRC,
@@ -242,21 +227,12 @@ impl GpuClosedLoopBackend {
             .into_iter()
             .map(|(handle, ranges, active_side, state, buffer)| {
                 let storage = match backing {
-                    SnapshotCacheBacking::Host => {
-                        SnapshotStorage::Host(self.map_snapshot_words(&buffer)?)
+                    SnapshotCacheBacking::Host => SnapshotStorage::Host(self.map_snapshot_words(&buffer)?),
+                    SnapshotCacheBacking::Vram => {
+                        SnapshotStorage::Vram { buffer, _lease: leases.next().expect("reserved each buffer") }
                     }
-                    SnapshotCacheBacking::Vram => SnapshotStorage::Vram {
-                        buffer,
-                        _lease: leases.next().expect("reserved each buffer"),
-                    },
                 };
-                Ok(GpuSameSlotHotSnapshot {
-                    handle,
-                    ranges,
-                    active_side,
-                    state,
-                    storage,
-                })
+                Ok(GpuSameSlotHotSnapshot { handle, ranges, active_side, state, storage })
             })
             .collect()
     }
@@ -273,38 +249,27 @@ impl GpuClosedLoopBackend {
         let mut staged_bytes = 0_u64;
         for (&handle, snapshot) in handles.iter().zip(snapshots) {
             let resident = self.clone_resident(handle)?;
-            if snapshot.handle != handle
-                || snapshot.ranges != resident.ranges
-                || snapshot.active_side > 1
-            {
+            if snapshot.handle != handle || snapshot.ranges != resident.ranges || snapshot.active_side > 1 {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
             }
             let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(handle)?;
-            bucket
-                .pipelines
-                .slot_active_side(handle.slot, handle.generation)
-                .map_err(map_gpu_contract_error)?;
+            bucket.pipelines.slot_active_side(handle.slot, handle.generation).map_err(map_gpu_contract_error)?;
             if let SnapshotStorage::Host(words) = &snapshot.storage {
                 staged_bytes += words.len() as u64 * 4;
             }
         }
         self.ensure_workbench_staging_headroom(staged_bytes)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-rewind"),
-            });
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("workbench-rewind") });
         let mut staging = Vec::new();
         for (&handle, snapshot) in handles.iter().zip(snapshots) {
             let source = match &snapshot.storage {
                 SnapshotStorage::Host(words) => {
-                    let buffer =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("workbench-host-snapshot-staging"),
-                                contents: bytemuck::cast_slice(words),
-                                usage: wgpu::BufferUsages::COPY_SRC,
-                            });
+                    let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("workbench-host-snapshot-staging"),
+                        contents: bytemuck::cast_slice(words),
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                    });
                     staging.push(buffer);
                     staging.last().expect("buffer staged")
                 }
@@ -322,36 +287,21 @@ impl GpuClosedLoopBackend {
         }
         let start = std::time::Instant::now();
         self.submit_workbench_and_wait(encoder)?;
-        let telemetry = &mut self
-            .workbench
-            .as_mut()
-            .expect("validated workbench")
-            .telemetry;
+        let telemetry = &mut self.workbench.as_mut().expect("validated workbench").telemetry;
         telemetry.rewind_queue_submits += 1;
         record_elapsed(telemetry, start);
         for (&handle, snapshot) in handles.iter().zip(snapshots) {
-            let pool = self
-                .class_buckets
-                .get_mut(&handle.class_id.raw())
-                .expect("validated pool");
+            let pool = self.class_buckets.get_mut(&handle.class_id.raw()).expect("validated pool");
             let bucket = pool.bucket_for_handle_mut(handle).expect("validated clone");
-            if let Err(error) = bucket.pipelines.restore_slot_active_side(
-                handle.slot,
-                handle.generation,
-                snapshot.active_side,
-            ) {
+            if let Err(error) =
+                bucket.pipelines.restore_slot_active_side(handle.slot, handle.generation, snapshot.active_side)
+            {
                 self.mark_device_lost();
-                return Err(WorkbenchGpuError::BackendLost(map_gpu_contract_error(
-                    error,
-                )));
+                return Err(WorkbenchGpuError::BackendLost(map_gpu_contract_error(error)));
             }
             let resident = pool.resident_mut(handle).expect("validated clone");
             snapshot.state.restore(resident);
-            self.workbench
-                .as_mut()
-                .expect("validated mode")
-                .pristine
-                .insert(handle.generation);
+            self.workbench.as_mut().expect("validated mode").pristine.insert(handle.generation);
         }
         Ok(())
     }
@@ -375,9 +325,8 @@ impl GpuClosedLoopBackend {
             } else {
                 slot.ranges.layout.activation_b_words.start
             };
-            let end = start
-                .checked_add(slot.phenotype.neuron_count())
-                .ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
+            let end =
+                start.checked_add(slot.phenotype.neuron_count()).ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
             size += u64::from(end - start) * 4;
             metadata.push((
                 WorkbenchActivation {
@@ -402,9 +351,7 @@ impl GpuClosedLoopBackend {
         });
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-activation-capture"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("workbench-activation-capture") });
         let mut offset = 0;
         for (&handle, (_, range)) in handles.iter().zip(&metadata) {
             let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(handle)?;
@@ -421,22 +368,14 @@ impl GpuClosedLoopBackend {
         let start = std::time::Instant::now();
         self.submit_workbench_and_wait(encoder)?;
         let words = self.map_snapshot_words(&buffer)?;
-        let telemetry = &mut self
-            .workbench
-            .as_mut()
-            .expect("validated workbench")
-            .telemetry;
+        let telemetry = &mut self.workbench.as_mut().expect("validated workbench").telemetry;
         telemetry.activation_readback_queue_submits += 1;
         record_elapsed(telemetry, start);
         let mut words = words.into_iter();
         Ok(metadata
             .into_iter()
             .map(|(mut row, range)| {
-                row.values = words
-                    .by_ref()
-                    .take(range.len())
-                    .map(f32::from_bits)
-                    .collect();
+                row.values = words.by_ref().take(range.len()).map(f32::from_bits).collect();
                 row
             })
             .collect())
@@ -456,9 +395,8 @@ impl GpuClosedLoopBackend {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
             }
             let start = slot.ranges.layout.encoded_input_words.start;
-            let end = start
-                .checked_add(slot.phenotype.neuron_count())
-                .ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
+            let end =
+                start.checked_add(slot.phenotype.neuron_count()).ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
             size += u64::from(end - start) * 4;
             ranges.push(start..end);
         }
@@ -472,11 +410,9 @@ impl GpuClosedLoopBackend {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("workbench-encoded-inputs-capture"),
-            });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("workbench-encoded-inputs-capture"),
+        });
         let mut offset = 0;
         for (&handle, range) in handles.iter().zip(&ranges) {
             let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(handle)?;
@@ -493,44 +429,24 @@ impl GpuClosedLoopBackend {
         let start = std::time::Instant::now();
         self.submit_workbench_and_wait(encoder)?;
         let words = self.map_snapshot_words(&buffer)?;
-        let telemetry = &mut self
-            .workbench
-            .as_mut()
-            .expect("validated workbench")
-            .telemetry;
+        let telemetry = &mut self.workbench.as_mut().expect("validated workbench").telemetry;
         telemetry.activation_readback_queue_submits += 1;
         record_elapsed(telemetry, start);
         let mut words = words.into_iter();
-        Ok(ranges
-            .into_iter()
-            .map(|range| {
-                words
-                    .by_ref()
-                    .take(range.len())
-                    .map(f32::from_bits)
-                    .collect()
-            })
-            .collect())
+        Ok(ranges.into_iter().map(|range| words.by_ref().take(range.len()).map(f32::from_bits).collect()).collect())
     }
 
     fn map_snapshot_words(&mut self, buffer: &wgpu::Buffer) -> Result<Vec<u32>, WorkbenchGpuError> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-        if self
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .is_err()
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        if self.device.poll(wgpu::PollType::wait_indefinitely()).is_err()
             || !matches!(receiver.recv(), Ok(Ok(())))
             || self.device_lost.load(Ordering::Acquire)
         {
             self.mark_device_lost();
-            return Err(WorkbenchGpuError::BackendLost(
-                ScaffoldContractError::NeuralBackendUnavailable,
-            ));
+            return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable));
         }
         let mapped = buffer.slice(..).get_mapped_range();
         let words = bytemuck::cast_slice(&mapped).to_vec();

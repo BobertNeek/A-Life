@@ -7,14 +7,12 @@ use alife_game_app::bevy_shell::{LiveBrainPresentationFrame, LiveBrainPresentati
 #[cfg(not(feature = "vfx-hanabi"))]
 use alife_game_app::Fvr07ProductionVfxKind;
 use alife_game_app::{
-    run_production_voxel_frontend_dry_run, Fvr03ProductionVoxelCamera,
-    Fvr03ProductionVoxelMaterialKind, Fvr03ProductionVoxelSceneResource,
-    Fvr03ProductionVoxelSelectionResource, Fvr03ProductionVoxelTerrainBatch,
-    Fvr04ProductionCreatureFollowResource, Fvr04ProductionCreatureVisualMarker,
-    Fvr05ProductionUxStateResource, Fvr07ProductionDressingKind, Fvr07ProductionGpuVfxMarker,
-    Fvr07ProductionVisualDressing, Fvr11ProductionTerrainMaterialContract,
-    ProductionCreatureAssemblyRoot, ProductionFrontendProfileId, ProductionVoxelLaunchConfig,
-    FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
+    run_production_voxel_frontend_dry_run, Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelMaterialKind,
+    Fvr03ProductionVoxelSceneResource, Fvr03ProductionVoxelSelectionResource, Fvr03ProductionVoxelTerrainBatch,
+    Fvr04ProductionCreatureFollowResource, Fvr04ProductionCreatureVisualMarker, Fvr05ProductionUxStateResource,
+    Fvr07ProductionDressingKind, Fvr07ProductionGpuVfxMarker, Fvr07ProductionVisualDressing,
+    Fvr11ProductionTerrainMaterialContract, ProductionCreatureAssemblyRoot, ProductionFrontendProfileId,
+    ProductionVoxelLaunchConfig, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
 };
 use alife_world::{persistence::PortableSaveFile, FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA};
 use bevy::prelude::{Transform, Vec3, Visibility};
@@ -39,24 +37,17 @@ fn publish_position_fixture(
         .find(|object| object.id == stable_id)
         .expect("fixture creature exists in the saved world")
         .position = position;
-    let world = save
-        .restore_headless_world()
-        .expect("fixture world is valid");
+    let world = save.restore_headless_world().expect("fixture world is valid");
     // Selection reconciliation requires the actual organism rows as well as the object census.
     let mut frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world)
         .expect("fixture can publish a complete presentation roster");
     frame.authoritative_world_tick = tick;
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-        frame,
-    ));
+    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
 }
 
 fn production_launch(
     profile_id: ProductionFrontendProfileId,
-) -> (
-    current_production_launch::CurrentProductionLaunchFixture,
-    ProductionVoxelLaunchConfig,
-) {
+) -> (current_production_launch::CurrentProductionLaunchFixture, ProductionVoxelLaunchConfig) {
     let fixture = current_production_launch::CurrentProductionLaunchFixture::new();
     let mut launch = fixture.launch.clone();
     launch.profile_id = profile_id;
@@ -68,18 +59,10 @@ fn production_launch(
 
 /// CPU preflight of shipping asset bytes. This does not prove scene loading or rendering.
 fn shipping_glb(relative_path: &str) -> serde_json::Value {
-    let bytes = fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(relative_path),
-    )
-    .unwrap();
+    let bytes = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join(relative_path)).unwrap();
     assert_eq!(&bytes[..4], b"glTF");
     assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
-    assert_eq!(
-        u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
-        bytes.len()
-    );
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize, bytes.len());
     assert_eq!(&bytes[16..20], b"JSON");
     let length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     serde_json::from_slice(&bytes[20..20 + length]).unwrap()
@@ -90,12 +73,8 @@ fn shipping_hearthling() -> serde_json::Value {
     assert_eq!(doc["skins"].as_array().unwrap().len(), 1);
     assert_eq!(doc["meshes"].as_array().unwrap().len(), 2);
     assert_eq!(doc["materials"].as_array().unwrap().len(), 6);
-    let clips = doc["animations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["name"].as_str().unwrap())
-        .collect::<BTreeSet<_>>();
+    let clips =
+        doc["animations"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
     assert_eq!(clips.len(), 24);
     for required in [
         "Easy breathing",
@@ -119,11 +98,7 @@ fn shipping_hearthling() -> serde_json::Value {
     assert_eq!(joints.len(), 106);
     let names = joints
         .iter()
-        .map(|i| {
-            doc["nodes"][i.as_u64().unwrap() as usize]["name"]
-                .as_str()
-                .unwrap()
-        })
+        .map(|i| doc["nodes"][i.as_u64().unwrap() as usize]["name"].as_str().unwrap())
         .collect::<BTreeSet<_>>();
     for name in [
         "Head",
@@ -143,10 +118,7 @@ fn shipping_hearthling() -> serde_json::Value {
         assert!(names.contains(name), "missing authored joint {name}");
     }
     let bind = doc["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize;
-    assert_eq!(
-        doc["accessors"][bind]["count"].as_u64().unwrap() as usize,
-        joints.len()
-    );
+    assert_eq!(doc["accessors"][bind]["count"].as_u64().unwrap() as usize, joints.len());
     assert_eq!(doc["accessors"][bind]["type"], "MAT4");
     let mut primitive_count = 0usize;
     let mut triangles = 0;
@@ -178,25 +150,18 @@ fn shipping_hearthling() -> serde_json::Value {
 
 #[test]
 fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
-    shipping_hearthling();
-    for (file, expected_tris, expected_joints) in [
-        ("hearthling_elder.glb", 63_856, 106),
-        ("hearthling_lod1.glb", 3_585, 26),
-        ("hearthling_lod2.glb", 1_057, 26),
-    ] {
+    assert_hero_materials(&shipping_hearthling());
+    assert_groom_channels();
+    for (file, expected_tris, expected_joints) in
+        [("hearthling_elder.glb", 63_856, 106), ("hearthling_lod1.glb", 3_585, 26), ("hearthling_lod2.glb", 1_057, 26)]
+    {
         let doc = shipping_glb(&format!("creatures/hearthling/{file}"));
-        assert_eq!(
-            doc["skins"][0]["joints"].as_array().unwrap().len(),
-            expected_joints,
-            "{file}"
-        );
+        assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), expected_joints, "{file}");
         assert_eq!(doc["animations"].as_array().unwrap().len(), 24, "{file}");
         let joints = doc["skins"][0]["joints"].as_array().unwrap();
         for name in ["Locks.L", "Locks.R", "Mantle"] {
             assert!(
-                joints
-                    .iter()
-                    .any(|bone| doc["nodes"][bone.as_u64().unwrap() as usize]["name"] == name),
+                joints.iter().any(|bone| doc["nodes"][bone.as_u64().unwrap() as usize]["name"] == name),
                 "{file} missing groom control {name}"
             );
         }
@@ -238,13 +203,10 @@ fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
     }
 }
 
-#[test]
-fn hearthling_shell_groom_has_independent_length_and_clump_channels() {
-    let details = image::load_from_memory(include_bytes!(
-        "../assets/creatures/hearthling/groom/ear-sss.png"
-    ))
-    .unwrap()
-    .into_rgb8();
+fn assert_groom_channels() {
+    let details = image::load_from_memory(include_bytes!("../assets/creatures/hearthling/groom/ear-sss.png"))
+        .unwrap()
+        .into_rgb8();
     assert_eq!(details.dimensions(), (2048, 2048));
     assert!(details.pixels().any(|p| p[1] > p[0]));
     assert!(details.pixels().any(|p| p[1] > 0 && p[2] != p[1]));
@@ -281,8 +243,7 @@ fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
-        let (mut app, _) =
-            alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+        let (mut app, _) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
         app.update();
     }
     assert_eq!(fs::read(&runtime_save_path).unwrap(), corrupt);
@@ -296,50 +257,26 @@ fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
 #[test]
 fn hearthling_renderer_preserves_stable_roots_without_generated_part_hierarchies() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinSpecComfort1080p);
-    let (mut app, summary) =
-        alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.update();
     let save = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    let mut query = app.world_mut().query::<(
-        &ProductionCreatureAssemblyRoot,
-        &Fvr04ProductionCreatureVisualMarker,
-        &Visibility,
-        &Transform,
-    )>();
+    let mut query =
+        app.world_mut()
+            .query::<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Visibility, &Transform)>(
+            );
     let roots = query.iter(app.world()).collect::<Vec<_>>();
     assert_eq!(roots.len(), 30);
-    assert_eq!(
-        roots
-            .iter()
-            .map(|(r, _, _, _)| r.stable_id.raw())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        30
-    );
+    assert_eq!(roots.iter().map(|(r, _, _, _)| r.stable_id.raw()).collect::<BTreeSet<_>>().len(), 30);
     for (root, visual, visibility, pose) in roots {
         assert!(root.display_only);
         assert_eq!(*visibility, Visibility::Inherited);
         assert_eq!(root.stable_id, visual.stable_id);
         assert_eq!(root.organism_id, visual.organism_id);
-        let object = save
-            .world
-            .objects
-            .iter()
-            .find(|o| o.id == root.stable_id)
-            .unwrap();
-        assert_eq!(
-            (pose.translation.x, pose.translation.z),
-            (object.position.x, object.position.z)
-        );
-        assert!(
-            pose.translation.is_finite()
-                && pose.scale.is_finite()
-                && pose.scale.min_element() > 0.0
-        );
+        let object = save.world.objects.iter().find(|o| o.id == root.stable_id).unwrap();
+        assert_eq!((pose.translation.x, pose.translation.z), (object.position.x, object.position.z));
+        assert!(pose.translation.is_finite() && pose.scale.is_finite() && pose.scale.min_element() > 0.0);
     }
-    let scene = app
-        .world()
-        .resource::<alife_game_app::Fvr04ProductionCreatureSceneResource>();
+    let scene = app.world().resource::<alife_game_app::Fvr04ProductionCreatureSceneResource>();
     assert_eq!(scene.visual_profile, "approved-hearthling-skinned-v2");
     assert_eq!(scene.creature_root_count, 30);
     assert_eq!(scene.creature_part_entity_count, 0);
@@ -350,20 +287,13 @@ fn hearthling_renderer_preserves_stable_roots_without_generated_part_hierarchies
 #[test]
 fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
-    let (mut app, summary) =
-        alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.update();
 
-    let scene = app
-        .world()
-        .resource::<Fvr03ProductionVoxelSceneResource>()
-        .clone();
+    let scene = app.world().resource::<Fvr03ProductionVoxelSceneResource>().clone();
     assert_eq!(scene.schema, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA);
     assert_eq!(scene.snapshot_schema, FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA);
-    assert_eq!(
-        scene.profile_id,
-        ProductionFrontendProfileId::MinimumSettings30x30
-    );
+    assert_eq!(scene.profile_id, ProductionFrontendProfileId::MinimumSettings30x30);
     assert_eq!(scene.population, 30);
     assert!(scene.uses_internal_voxel_terrain_mesh);
     assert!(scene.visible_chunk_count > 0);
@@ -392,23 +322,14 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
         Fvr03ProductionVoxelMaterialKind::Hazard,
         Fvr03ProductionVoxelMaterialKind::Decay,
     ] {
-        assert!(
-            scene.material_counts.contains_key(&required),
-            "missing material {required:?}"
-        );
+        assert!(scene.material_counts.contains_key(&required), "missing material {required:?}");
     }
 
     let mut dressing_query = app.world_mut().query::<&Fvr07ProductionVisualDressing>();
-    let dressing = dressing_query
-        .iter(app.world())
-        .copied()
-        .collect::<Vec<_>>();
+    let dressing = dressing_query.iter(app.world()).copied().collect::<Vec<_>>();
     assert_eq!(dressing.len(), scene.production_dressing_count);
     assert!(dressing.iter().all(|entry| entry.display_only));
-    let dressing_kinds = dressing
-        .iter()
-        .map(|entry| entry.kind)
-        .collect::<BTreeSet<_>>();
+    let dressing_kinds = dressing.iter().map(|entry| entry.kind).collect::<BTreeSet<_>>();
     for required in [
         Fvr07ProductionDressingKind::LeafPatch,
         Fvr07ProductionDressingKind::MushroomCluster,
@@ -416,18 +337,13 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
         Fvr07ProductionDressingKind::NestMarker,
         Fvr07ProductionDressingKind::FoodResource,
     ] {
-        assert!(
-            dressing_kinds.contains(&required),
-            "missing dressing {required:?}"
-        );
+        assert!(dressing_kinds.contains(&required), "missing dressing {required:?}");
     }
 
     let mut vfx_query = app.world_mut().query::<&Fvr07ProductionGpuVfxMarker>();
     let vfx = vfx_query.iter(app.world()).copied().collect::<Vec<_>>();
     assert_eq!(vfx.len(), scene.production_vfx_marker_count);
-    assert!(vfx
-        .iter()
-        .all(|entry| entry.display_only && entry.budget_state == "conservative"));
+    assert!(vfx.iter().all(|entry| entry.display_only && entry.budget_state == "conservative"));
     #[cfg(not(feature = "vfx-hanabi"))]
     {
         let vfx_kinds = vfx.iter().map(|entry| entry.kind).collect::<BTreeSet<_>>();
@@ -444,80 +360,44 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     let mut batch_query = app.world_mut().query::<&Fvr03ProductionVoxelTerrainBatch>();
     let batches = batch_query.iter(app.world()).copied().collect::<Vec<_>>();
     assert!(!batches.is_empty());
-    assert!(
-        batches.len()
-            <= app
-                .world()
-                .resource::<Fvr11ProductionTerrainMaterialContract>()
-                .material_count
-    );
-    assert_eq!(
-        batches.iter().map(|batch| batch.tile_count).sum::<usize>(),
-        scene.tile_mesh_count
-    );
+    assert!(batches.len() <= app.world().resource::<Fvr11ProductionTerrainMaterialContract>().material_count);
+    assert_eq!(batches.iter().map(|batch| batch.tile_count).sum::<usize>(), scene.tile_mesh_count);
 }
 
 #[test]
 fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
-    let (mut app, summary) =
-        alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    app.world_mut()
-        .resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings
-        .paused = true;
+    let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
     app.update();
     let initial_roots = {
-        let mut roots = app
-            .world_mut()
-            .query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
-        roots
-            .iter(app.world())
-            .map(|(r, t)| (r.stable_id, r.organism_id, t.translation))
-            .collect::<Vec<_>>()
+        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        roots.iter(app.world()).map(|(r, t)| (r.stable_id, r.organism_id, t.translation)).collect::<Vec<_>>()
     };
     assert_eq!(initial_roots.len(), 30);
     let (stable_id, organism_id, initial_position) = initial_roots[0];
     let save = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    let mut object = save
-        .world
-        .objects
-        .iter()
-        .find(|o| o.id == stable_id)
-        .unwrap()
-        .clone();
+    let mut object = save.world.objects.iter().find(|o| o.id == stable_id).unwrap().clone();
     object.position.x += 2.25;
     object.position.z += 1.25; // Current worlds preserve continuous X/Z ground coordinates.
     object.position.y += 3.5; // Height must never be mistaken for the ground Z axis.
     object.body_yaw = 0.7;
     object.head_yaw = -0.2;
     let expected = production_ground_position(object.position);
-    let frame =
-        LiveBrainPresentationFrame::try_new(Vec::new(), Tick::new(8), vec![object.clone().into()])
-            .unwrap();
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-        frame,
-    ));
+    let frame = LiveBrainPresentationFrame::try_new(Vec::new(), Tick::new(8), vec![object.clone().into()]).unwrap();
+    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
     app.update();
     let projected = {
-        let mut roots = app.world_mut().query::<(
-            &ProductionCreatureAssemblyRoot,
-            &Fvr04ProductionCreatureVisualMarker,
-            &Transform,
-        )>();
-        let (root, visual, pose) = roots
-            .iter(app.world())
-            .find(|(r, _, _)| r.stable_id == stable_id)
-            .unwrap();
+        let mut roots =
+            app.world_mut()
+                .query::<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Transform)>();
+        let (root, visual, pose) = roots.iter(app.world()).find(|(r, _, _)| r.stable_id == stable_id).unwrap();
         assert_eq!(root.organism_id, organism_id);
         assert_eq!(visual.organism_id, organism_id);
         assert_eq!(visual.body_yaw, object.body_yaw);
         assert_eq!(visual.head_yaw, object.head_yaw);
         assert_eq!((pose.translation.x, pose.translation.z), expected);
-        assert_ne!(
-            (pose.translation.x, pose.translation.z),
-            (initial_position.x, initial_position.z)
-        );
+        assert_ne!((pose.translation.x, pose.translation.z), (initial_position.x, initial_position.z));
         pose.translation
     };
     let mut wrong_identity = object.clone();
@@ -533,28 +413,14 @@ fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() 
     )
     .unwrap();
     for _ in 0..2 {
-        app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-            frame.clone(),
-        ));
+        app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame.clone()));
         app.update();
-        let mut roots = app
-            .world_mut()
-            .query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
         assert_eq!(roots.iter(app.world()).count(), initial_roots.len());
         let roots = roots.iter(app.world()).collect::<Vec<_>>();
-        assert_eq!(
-            roots
-                .iter()
-                .map(|(r, _)| r.stable_id.raw())
-                .collect::<BTreeSet<_>>()
-                .len(),
-            initial_roots.len()
-        );
+        assert_eq!(roots.iter().map(|(r, _)| r.stable_id.raw()).collect::<BTreeSet<_>>().len(), initial_roots.len());
         assert!(!roots.iter().any(|(r, _)| r.stable_id == unregistered.id));
-        let (root, pose) = roots
-            .iter()
-            .find(|(r, _)| r.stable_id == stable_id)
-            .unwrap();
+        let (root, pose) = roots.iter().find(|(r, _)| r.stable_id == stable_id).unwrap();
         assert_eq!(root.organism_id, organism_id);
         assert_eq!(pose.translation, projected);
     }
@@ -562,21 +428,16 @@ fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() 
 
 #[test]
 #[cfg(feature = "gpu-runtime")]
-fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publishes_matching_live_frame(
-) {
+fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publishes_matching_live_frame() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
     let (mut app, launch_summary) =
         alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    app.world_mut()
-        .resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings
-        .paused = true;
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
     app.update();
 
-    let evidence = alife_game_app::GpuLiveBrainRuntime::run_curated_first_gpu_action_for_test(
-        &launch_summary.save_path,
-    )
-    .expect("production cutover test seam must return causal evidence");
+    let evidence =
+        alife_game_app::GpuLiveBrainRuntime::run_curated_first_gpu_action_for_test(&launch_summary.save_path)
+            .expect("production cutover test seam must return causal evidence");
     assert_eq!(evidence.residency_gate_rejections, 5);
     assert_eq!(evidence.receipt.ordered_residents.len(), 2);
     assert_eq!(evidence.gpu_selection_count, 1);
@@ -584,11 +445,9 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
 
     let stable_id = evidence.selected_world_entity_id;
     let initial_translation = {
-        let mut roots = app.world_mut().query::<(
-            &ProductionCreatureAssemblyRoot,
-            &Fvr04ProductionCreatureVisualMarker,
-            &Transform,
-        )>();
+        let mut roots =
+            app.world_mut()
+                .query::<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Transform)>();
         roots
             .iter(app.world())
             .find(|(root, visual, _)| {
@@ -603,31 +462,16 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
         .into_iter()
         .find(|object| object.id == stable_id)
         .expect("registered world must publish the receipt-bound object");
-    assert_eq!(
-        post_action_object.organism_id,
-        Some(evidence.selected_organism_id)
-    );
-    assert_eq!(
-        evidence.summary.world_tick_after,
-        evidence.post_action_world.tick()
-    );
+    assert_eq!(post_action_object.organism_id, Some(evidence.selected_organism_id));
+    assert_eq!(evidence.summary.world_tick_after, evidence.post_action_world.tick());
     assert_eq!(evidence.summary.organism_id, evidence.selected_organism_id);
     assert!(evidence.summary.patch_sealed);
     assert_eq!(evidence.summary.patch_sequence_id, Some(1));
-    assert_eq!(
-        evidence.receipt.ordered_residents[0].organism_id,
-        evidence.selected_organism_id
-    );
-    assert_eq!(
-        evidence.receipt.ordered_residents[0]
-            .opaque_target_identity
-            .raw(),
-        stable_id.raw()
-    );
+    assert_eq!(evidence.receipt.ordered_residents[0].organism_id, evidence.selected_organism_id);
+    assert_eq!(evidence.receipt.ordered_residents[0].opaque_target_identity.raw(), stable_id.raw());
     assert!(
         (post_action_object.position.x - evidence.pre_action_position.x).abs() > f32::EPSILON
-            || (post_action_object.position.z - evidence.pre_action_position.z).abs()
-                > f32::EPSILON,
+            || (post_action_object.position.z - evidence.pre_action_position.z).abs() > f32::EPSILON,
         "registered world action must change the bound object"
     );
 
@@ -636,13 +480,8 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
         &evidence.post_action_world,
     )
     .expect("post-action world must publish as a paired live frame");
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-        frame,
-    ));
-    app.world_mut()
-        .resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings
-        .paused = false;
+    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
     app.update();
 
     let current_object = app
@@ -654,9 +493,7 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
     assert_eq!(current_object.position, post_action_object.position);
     let (expected_x, expected_z) = production_ground_position(current_object.position);
     let actual_translation = {
-        let mut roots = app
-            .world_mut()
-            .query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
         roots
             .iter(app.world())
             .find(|(root, _)| root.stable_id == stable_id)
@@ -676,60 +513,30 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
 #[test]
 fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
-    let (mut app, summary) =
-        alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    app.world_mut()
-        .resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings
-        .paused = true;
-    app.world_mut()
-        .resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings
-        .preferences
-        .reduced_motion = true;
+    let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion = true;
     app.update();
-    let stable_id = app
-        .world()
-        .resource::<Fvr03ProductionVoxelSelectionResource>()
-        .selected
-        .unwrap()
-        .stable_id
-        .unwrap();
+    let stable_id =
+        app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
     {
-        let mut follow = app
-            .world_mut()
-            .resource_mut::<Fvr04ProductionCreatureFollowResource>();
+        let mut follow = app.world_mut().resource_mut::<Fvr04ProductionCreatureFollowResource>();
         follow.enabled = true;
         follow.target_stable_id = Some(stable_id);
     }
     app.update();
     let camera_pose = |app: &mut bevy::prelude::App| {
-        let mut cameras = app
-            .world_mut()
-            .query::<(&Fvr03ProductionVoxelCamera, &Transform)>();
+        let mut cameras = app.world_mut().query::<(&Fvr03ProductionVoxelCamera, &Transform)>();
         *cameras.iter(app.world()).next().unwrap().1
     };
     let root_pose = |app: &mut bevy::prelude::App| {
-        let mut roots = app
-            .world_mut()
-            .query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
-        roots
-            .iter(app.world())
-            .find(|(r, _)| r.stable_id == stable_id)
-            .unwrap()
-            .1
-            .translation
+        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        roots.iter(app.world()).find(|(r, _)| r.stable_id == stable_id).unwrap().1.translation
     };
     let before_camera = camera_pose(&mut app);
     let before_root = root_pose(&mut app);
     let save = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    let mut object = save
-        .world
-        .objects
-        .iter()
-        .find(|o| o.id == stable_id)
-        .unwrap()
-        .clone();
+    let mut object = save.world.objects.iter().find(|o| o.id == stable_id).unwrap().clone();
     object.position.x += 2.25;
     object.position.z += 1.25;
     let expected = production_ground_position(object.position);
@@ -738,53 +545,26 @@ fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
     let after_root = root_pose(&mut app);
     let after_camera = camera_pose(&mut app);
     assert_eq!((after_root.x, after_root.z), expected);
-    assert!(
-        ((after_camera.translation - before_camera.translation) - (after_root - before_root))
-            .length()
-            < 0.001
-    );
+    assert!(((after_camera.translation - before_camera.translation) - (after_root - before_root)).length() < 0.001);
     let focus = after_root + Vec3::Y * 0.70;
-    assert!(
-        (after_camera.rotation * Vec3::NEG_Z).dot((focus - after_camera.translation).normalize())
-            > 0.99999
-    );
+    assert!((after_camera.rotation * Vec3::NEG_Z).dot((focus - after_camera.translation).normalize()) > 0.99999);
     assert!(after_camera.rotation.dot(before_camera.rotation).abs() > 0.99999);
 }
 
-#[test]
-fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindings() {
-    let doc = shipping_hearthling();
+fn assert_hero_materials(doc: &serde_json::Value) {
     let primitives = doc["meshes"][0]["primitives"].as_array().unwrap();
     assert_eq!(
-        primitives
-            .iter()
-            .map(|p| p["material"].as_u64().unwrap())
-            .collect::<BTreeSet<_>>(),
+        primitives.iter().map(|p| p["material"].as_u64().unwrap()).collect::<BTreeSet<_>>(),
         BTreeSet::from([0, 1, 2, 3, 4, 5])
     );
     for material in doc["materials"].as_array().unwrap() {
-        assert!(material["name"]
-            .as_str()
-            .unwrap()
-            .starts_with("Norn Panda |"));
-        assert_eq!(
-            material["pbrMetallicRoughness"]["metallicFactor"]
-                .as_f64()
-                .unwrap_or(1.0),
-            0.0
-        );
-        let roughness = material["pbrMetallicRoughness"]["roughnessFactor"]
-            .as_f64()
-            .unwrap_or(1.0);
+        assert!(material["name"].as_str().unwrap().starts_with("Norn Panda |"));
+        assert_eq!(material["pbrMetallicRoughness"]["metallicFactor"].as_f64().unwrap_or(1.0), 0.0);
+        let roughness = material["pbrMetallicRoughness"]["roughnessFactor"].as_f64().unwrap_or(1.0);
         assert!(roughness > 0.0 && roughness <= 1.0);
     }
     let materials = doc["materials"].as_array().unwrap();
-    let by_name = |name: &str| {
-        materials
-            .iter()
-            .find(|material| material["name"] == name)
-            .unwrap()
-    };
+    let by_name = |name: &str| materials.iter().find(|material| material["name"] == name).unwrap();
     let coat = by_name("Norn Panda | Furred skin");
     assert!(coat["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_number());
     assert!(coat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_number());
@@ -795,12 +575,7 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
     assert_eq!(hairs["doubleSided"], true);
     assert!(primitives[4]["attributes"]["COLOR_0"].is_number());
     let iris = by_name("Norn Panda | Iris and sclera");
-    assert!(
-        iris["pbrMetallicRoughness"]["roughnessFactor"]
-            .as_f64()
-            .unwrap()
-            < 0.12
-    );
+    assert!(iris["pbrMetallicRoughness"]["roughnessFactor"].as_f64().unwrap() < 0.12);
     let eyelids = &doc["meshes"][1]["primitives"][0];
     assert_eq!(eyelids["targets"].as_array().unwrap().len(), 2);
 }

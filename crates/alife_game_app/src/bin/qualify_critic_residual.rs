@@ -4,16 +4,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.len() != 1 {
             return Err("usage: qualify_critic_residual --gradient-regression".into());
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&alife_game_app::run_critic_gradient_regression()?)?
-        );
+        println!("{}", serde_json::to_string_pretty(&alife_game_app::run_critic_gradient_regression()?)?);
         return Ok(());
     }
-    if args
-        .first()
-        .is_some_and(|v| v == "--capture" || v == "--capture-summary")
-    {
+    if args.first().is_some_and(|v| v == "--capture" || v == "--capture-summary") {
         let summary = args[0] == "--capture-summary";
         if args.len() != 6 {
             return Err("usage: qualify_critic_residual --capture CHECKPOINT OUTPUT SEED DECISIONS TEMPERATURE".into());
@@ -28,14 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .name("critic-capture-only".into())
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
-                alife_game_app::capture_foundation_critic_trajectory(
-                    &previous,
-                    &output,
-                    seed,
-                    decisions,
-                    temperature,
-                )
-                .map_err(|e| e.to_string())
+                alife_game_app::capture_foundation_critic_trajectory(&previous, &output, seed, decisions, temperature)
+                    .map_err(|e| e.to_string())
             })?
             .join()
             .map_err(|_| "critic capture worker panicked")??;
@@ -53,12 +41,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().is_some_and(|v| v == "--evaluate-capture") {
         if args.len() != 5 {
-            return Err("usage: qualify_critic_residual --evaluate-capture CAPTURE BASELINE_VALUE CANDIDATE_VALUE OUTPUT".into());
+            return Err(
+                "usage: qualify_critic_residual --evaluate-capture CAPTURE BASELINE_VALUE CANDIDATE_VALUE OUTPUT"
+                    .into(),
+            );
         }
-        let paths = args[1..]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect::<Vec<_>>();
+        let paths = args[1..].iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
         let result = std::thread::Builder::new()
             .name("critic-heldout-evaluation".into())
             .stack_size(32 * 1024 * 1024)
@@ -79,9 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = std::thread::Builder::new()
         .name("critic-only-qualification".into())
         .stack_size(32 * 1024 * 1024)
-        .spawn(move || {
-            alife_game_app::run_critic_qualification(&manifest, &output).map_err(|e| e.to_string())
-        })?
+        .spawn(move || alife_game_app::run_critic_qualification(&manifest, &output).map_err(|e| e.to_string()))?
         .join()
         .map_err(|_| "critic qualification worker panicked")??;
     println!("{}", serde_json::to_string_pretty(&result)?);

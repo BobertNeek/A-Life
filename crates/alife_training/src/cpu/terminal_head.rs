@@ -34,15 +34,11 @@ impl Config {
     }
     pub fn score(&self, desirability: f32) -> Result<f32, Error> {
         self.validate()?;
-        Ok(Head::new(true, self.gain)?
-            .evaluate(true, Some(desirability), Work::default())?
-            .delta)
+        Ok(Head::new(true, self.gain)?.evaluate(true, Some(desirability), Work::default())?.delta)
     }
     pub fn derivative(&self, desirability: f32) -> Result<f32, Error> {
         self.validate()?;
-        Ok(Head::new(true, self.gain)?
-            .evaluate(true, Some(desirability), Work::default())?
-            .derivative_gain)
+        Ok(Head::new(true, self.gain)?.evaluate(true, Some(desirability), Work::default())?.derivative_gain)
     }
     pub fn to_bytes(&self) -> Result<[u8; 11], Error> {
         self.validate()?;
@@ -53,10 +49,7 @@ impl Config {
         if !head.enabled() {
             return Err(Error::InvalidConfig);
         }
-        Ok(Self {
-            schema_version: SCHEMA,
-            gain: head.gain(),
-        })
+        Ok(Self { schema_version: SCHEMA, gain: head.gain() })
     }
 }
 
@@ -80,16 +73,10 @@ impl Work {
         if record_scans > 64 || appearance_comparisons > record_scans * 9 {
             return Err(Error::InvalidWork);
         }
-        Ok(Self {
-            record_scans,
-            appearance_comparisons,
-            head_scalar_primitives: 0,
-        })
+        Ok(Self { record_scans, appearance_comparisons, head_scalar_primitives: 0 })
     }
     pub fn logical_units(self) -> u64 {
-        u64::from(self.record_scans)
-            + u64::from(self.appearance_comparisons)
-            + u64::from(self.head_scalar_primitives)
+        u64::from(self.record_scans) + u64::from(self.appearance_comparisons) + u64::from(self.head_scalar_primitives)
     }
 }
 
@@ -134,11 +121,7 @@ impl Head {
         bytes
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != 11
-            || bytes[..4] != MAGIC
-            || bytes[4..6] != SCHEMA.to_le_bytes()
-            || bytes[6] > 1
-        {
+        if bytes.len() != 11 || bytes[..4] != MAGIC || bytes[4..6] != SCHEMA.to_le_bytes() || bytes[6] > 1 {
             return Err(Error::InvalidConfig);
         }
         let gain = f32::from_bits(u32::from_le_bytes(bytes[7..11].try_into().unwrap()));

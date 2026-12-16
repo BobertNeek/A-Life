@@ -6,12 +6,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     validate_finite_slice, ActionId, ActionKind, CandidateActionFamily, CandidateMemoryContextV1,
     CandidateMemoryQueryV2, CanonicalDigestBuilder, CognitiveContextFrame, Confidence, DriveDelta,
-    EpisodicDecisionKeyV2, EpisodicRetrievalContextV1, ExperiencePatch, ExperienceSequenceId,
-    MemoryId, MemoryQueryEncoderV2, NormalizedScalar, OrganismId, PerceptionBaseDigest,
-    PerceptionContextBlock, PerceptionContextDigest, PerceptionFrame, PerceptionFrameDigest,
-    PerceptionFrameDraft, PhysicalContactKind, PreActionSnapshot, ScaffoldContractError,
-    SignedValence, Tick, Validate, CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
-    MEMORY_LATENT_V1_COUNT, MEMORY_TARGET_RANGE, MEMORY_VALUE_V1_COUNT,
+    EpisodicDecisionKeyV2, EpisodicRetrievalContextV1, ExperiencePatch, ExperienceSequenceId, MemoryId,
+    MemoryQueryEncoderV2, NormalizedScalar, OrganismId, PerceptionBaseDigest, PerceptionContextBlock,
+    PerceptionContextDigest, PerceptionFrame, PerceptionFrameDigest, PerceptionFrameDraft, PhysicalContactKind,
+    PreActionSnapshot, ScaffoldContractError, SignedValence, Tick, Validate, CANDIDATE_FEATURE_COUNT,
+    MAX_ACTION_CANDIDATES, MEMORY_LATENT_V1_COUNT, MEMORY_TARGET_RANGE, MEMORY_VALUE_V1_COUNT,
 };
 
 pub const MEMORY_FEATURE_VECTOR_MAX_LEN: usize = 64;
@@ -29,9 +28,7 @@ const CANDIDATE_MEMORY_BANK_DOMAIN: &[u8] = b"ALIFE-CANDIDATE-MEMORY-BANK-V2";
 mod joint_membership;
 pub use joint_membership::JointMembershipSourceV1;
 mod executed_action;
-pub use executed_action::{
-    ExecutedActionMemoryV1, ExecutedActionRecallV1, ExecutionEvidenceInspectionV1,
-};
+pub use executed_action::{ExecutedActionMemoryV1, ExecutedActionRecallV1, ExecutionEvidenceInspectionV1};
 
 mod ingest_outcome_basis2286;
 pub use ingest_outcome_basis2286::{
@@ -77,16 +74,8 @@ pub struct TargetMemoryBucketReceiptKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryRecallDegradation {
-    SearchShortlisted {
-        candidate_index: u16,
-        channel: MemoryRecallChannel,
-        eligible: u32,
-        searched: u32,
-    },
-    EmptyAfterCapacityPressure {
-        candidate_index: u16,
-        channel: MemoryRecallChannel,
-    },
+    SearchShortlisted { candidate_index: u16, channel: MemoryRecallChannel, eligible: u32, searched: u32 },
+    EmptyAfterCapacityPressure { candidate_index: u16, channel: MemoryRecallChannel },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,14 +126,10 @@ fn execution_work_is_zero(work: &u64) -> bool {
 
 impl MemoryRecallReceipt {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if !matches!(
-            self.schema_version,
-            MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA
-        ) || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION
-            && !self.joint_membership_sources.is_empty())
+        if !matches!(self.schema_version, MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA)
+            || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION && !self.joint_membership_sources.is_empty())
             || (self.schema_version == joint_membership::RECORD_SCHEMA && self.runtime_approximate)
-            || self.joint_membership_sources.len()
-                > usize::from(self.candidate_count) * MEMORY_RECALL_TOP_K
+            || self.joint_membership_sources.len() > usize::from(self.candidate_count) * MEMORY_RECALL_TOP_K
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -169,17 +154,13 @@ impl MemoryRecallReceipt {
                 Err(ScaffoldContractError::InvalidMemoryQuery)
             };
         }
-        if !matches!(
-            self.schema_version,
-            MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA
-        ) || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION
-            && !self.joint_membership_sources.is_empty())
+        if !matches!(self.schema_version, MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA)
+            || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION && !self.joint_membership_sources.is_empty())
             || self.organism_id_raw == 0
             || usize::from(self.candidate_count) != self.candidates.len()
             || self.candidates.is_empty()
             || self.candidates.len() > MAX_ACTION_CANDIDATES
-            || self.similarity_evaluations
-                > u32::from(self.candidate_count) * MEMORY_TOTAL_SEARCH_CAP as u32
+            || self.similarity_evaluations > u32::from(self.candidate_count) * MEMORY_TOTAL_SEARCH_CAP as u32
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -231,9 +212,7 @@ impl PreparedMemoryRecall {
         self.validate_for_draft(draft)?;
         let mut evidence = Vec::with_capacity(self.candidate_queries.len());
         for (query, candidate) in self.candidate_queries.iter().zip(&self.context.candidates) {
-            evidence.push(
-                crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?,
-            );
+            evidence.push(crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?);
         }
         Ok(evidence)
     }
@@ -252,13 +231,10 @@ impl PreparedMemoryRecall {
         }
         let mut evidence = Vec::with_capacity(self.candidate_queries.len());
         for (query, candidate) in self.candidate_queries.iter().zip(&self.context.candidates) {
-            evidence.push(
-                crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?,
-            );
+            evidence.push(crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?);
         }
         Ok(evidence)
     }
-
     pub fn finalize(
         self,
         draft: PerceptionFrameDraft,
@@ -326,9 +302,7 @@ impl PreparedMemoryRecall {
         let candidate_keys = self
             .candidate_queries
             .into_iter()
-            .map(|query| {
-                EpisodicDecisionKeyV2::try_new_validated(query, context_digest, final_frame_digest)
-            })
+            .map(|query| EpisodicDecisionKeyV2::try_new_validated(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
             blockage_support: self.blockage_support,
@@ -348,32 +322,21 @@ impl PreparedMemoryRecall {
         finalized.validate_for_frame(&frame)?;
         Ok((frame, finalized))
     }
-
-    pub fn validate_for_draft(
-        &self,
-        draft: &PerceptionFrameDraft,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_draft(&self, draft: &PerceptionFrameDraft) -> Result<(), ScaffoldContractError> {
         executed_action::validate_projection(
             &self.executed_actions,
             &self.candidate_queries.iter().collect::<Vec<_>>(),
         )?;
-        executed_action::validate_blockage_support(
-            self.blockage_support.as_deref(),
-            self.candidate_queries.len(),
-        )?;
+        executed_action::validate_blockage_support(self.blockage_support.as_deref(), self.candidate_queries.len())?;
         if self.receipt.runtime_approximate {
             return self.validate_runtime_binding(draft);
         }
-        draft
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        draft.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         self.context.validate_contract()?;
         self.receipt.validate_contract()?;
         if let Some(cognitive_context) = &self.cognitive_context {
             cognitive_context.validate_contract()?;
-            if cognitive_context.organism_id != draft.organism_id()
-                || cognitive_context.world_tick != draft.tick()
-            {
+            if cognitive_context.organism_id != draft.organism_id() || cognitive_context.world_tick != draft.tick() {
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
             }
         }
@@ -388,26 +351,15 @@ impl PreparedMemoryRecall {
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let expected_context_digest = self
-            .context
-            .to_perception_context_block()?
-            .canonical_digest();
+        let expected_context_digest = self.context.to_perception_context_block()?.canonical_digest();
         if self.receipt.context_digest != expected_context_digest {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        for (index, (query, candidate)) in self
-            .candidate_queries
-            .iter()
-            .zip(draft.candidates())
-            .enumerate()
-        {
+        for (index, (query, candidate)) in self.candidate_queries.iter().zip(draft.candidates()).enumerate() {
             let expected = MemoryQueryEncoderV2::encode_validated_candidate(draft, candidate)?;
             let (target_key, family_key) = keys_for_query(query);
             let receipt = &self.receipt.candidates[index];
-            for (source, target_channel) in [
-                (receipt.target_reused_from, true),
-                (receipt.family_reused_from, false),
-            ] {
+            for (source, target_channel) in [(receipt.target_reused_from, true), (receipt.family_reused_from, false)] {
                 if let Some(source) = source {
                     let source = usize::from(source);
                     if source >= index {
@@ -440,12 +392,8 @@ impl PreparedMemoryRecall {
             .candidates
             .iter()
             .map(|candidate| {
-                candidate
-                    .target_reused_from
-                    .map_or(candidate.target_searched, |_| 0)
-                    + candidate
-                        .family_reused_from
-                        .map_or(candidate.family_searched, |_| 0)
+                candidate.target_reused_from.map_or(candidate.target_searched, |_| 0)
+                    + candidate.family_reused_from.map_or(candidate.family_searched, |_| 0)
             })
             .sum::<u32>();
         if similarity_evaluations != self.receipt.similarity_evaluations {
@@ -482,23 +430,17 @@ impl PreparedMemoryRecall {
         self.cognitive_context = Some(cognitive_context);
         Ok(self)
     }
-
     pub const fn base_frame_digest(&self) -> PerceptionBaseDigest {
         self.base_frame_digest
     }
-
     pub const fn context(&self) -> &EpisodicRetrievalContextV1 {
         &self.context
     }
-
     pub const fn receipt(&self) -> &MemoryRecallReceipt {
         &self.receipt
     }
-
     pub fn candidate_feature_digest(&self, index: usize) -> Option<crate::CandidateFeatureDigest> {
-        self.candidate_queries
-            .get(index)
-            .map(CandidateMemoryQueryV2::candidate_feature_digest)
+        self.candidate_queries.get(index).map(CandidateMemoryQueryV2::candidate_feature_digest)
     }
 }
 
@@ -571,20 +513,12 @@ impl FinalizedMemoryRecall {
                     .then_with(|| left.confidence.total_cmp(&right.confidence))
             })
     }
-
     pub fn validate_for_frame(&self, frame: &PerceptionFrame) -> Result<(), ScaffoldContractError> {
         executed_action::validate_projection(
             &self.executed_actions,
-            &self
-                .candidate_keys
-                .iter()
-                .map(|k| k.query())
-                .collect::<Vec<_>>(),
+            &self.candidate_keys.iter().map(|k| k.query()).collect::<Vec<_>>(),
         )?;
-        executed_action::validate_blockage_support(
-            self.blockage_support(),
-            self.candidate_keys.len(),
-        )?;
+        executed_action::validate_blockage_support(self.blockage_support(), self.candidate_keys.len())?;
         if self.receipt.runtime_approximate {
             if self.receipt.organism_id_raw != frame.organism_id().raw()
                 || self.context.tick != frame.tick()
@@ -597,16 +531,12 @@ impl FinalizedMemoryRecall {
             }
             return Ok(());
         }
-        frame
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        frame.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         self.context.validate_contract()?;
         self.receipt.validate_contract()?;
         if let Some(cognitive_context) = &self.cognitive_context {
             cognitive_context.validate_contract()?;
-            if cognitive_context.organism_id != frame.organism_id()
-                || cognitive_context.world_tick != frame.tick()
-            {
+            if cognitive_context.organism_id != frame.organism_id() || cognitive_context.world_tick != frame.tick() {
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
             }
         }
@@ -620,23 +550,13 @@ impl FinalizedMemoryRecall {
             || self.context.profile != frame.profile_provenance().identity()
             || self.context.candidates.len() != frame.candidates().len()
             || self.candidate_keys.len() != frame.candidates().len()
-            || self
-                .context
-                .to_perception_context_block()?
-                .canonical_digest()
-                != self.context_digest
+            || self.context.to_perception_context_block()?.canonical_digest() != self.context_digest
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        for (index, (key, candidate)) in self
-            .candidate_keys
-            .iter()
-            .zip(frame.candidates())
-            .enumerate()
-        {
+        for (index, (key, candidate)) in self.candidate_keys.iter().zip(frame.candidates()).enumerate() {
             key.validate_contract()?;
-            key.query()
-                .validate_against_validated_frame(frame, candidate)?;
+            key.query().validate_against_validated_frame(frame, candidate)?;
             if usize::from(key.query().candidate_index()) != index
                 || key.retrieval_context_digest() != self.context_digest
                 || key.final_frame_digest() != self.final_frame_digest
@@ -647,45 +567,33 @@ impl FinalizedMemoryRecall {
         }
         Ok(())
     }
-
     pub const fn base_frame_digest(&self) -> PerceptionBaseDigest {
         self.base_frame_digest
     }
-
     pub const fn context_digest(&self) -> PerceptionContextDigest {
         self.context_digest
     }
-
     pub const fn final_frame_digest(&self) -> PerceptionFrameDigest {
         self.final_frame_digest
     }
-
     pub const fn context(&self) -> &EpisodicRetrievalContextV1 {
         &self.context
     }
-
     pub fn cognitive_context_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         if let Some(digest) = self.cached_cognitive_context_digest {
             return Ok(digest);
         }
-        self.cognitive_context
-            .as_ref()
-            .ok_or(ScaffoldContractError::MissingPhaseData)?
-            .canonical_digest()
+        self.cognitive_context.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?.canonical_digest()
     }
-
     pub const fn cognitive_context(&self) -> Option<&CognitiveContextFrame> {
         self.cognitive_context.as_ref()
     }
-
     pub fn take_cognitive_context(&mut self) -> Option<CognitiveContextFrame> {
         self.cognitive_context.take()
     }
-
     pub fn candidate_keys(&self) -> &[EpisodicDecisionKeyV2] {
         &self.candidate_keys
     }
-
     pub const fn receipt(&self) -> &MemoryRecallReceipt {
         &self.receipt
     }
@@ -694,10 +602,9 @@ impl FinalizedMemoryRecall {
 mod sidecar;
 
 pub use sidecar::{
-    MemoryCompactionCheckpoint, MemoryCompactionIdentity, MemoryCompactionPhase,
-    MemoryCompactionReceipt, MemorySidecarObservationUndo, MemorySidecarState, MemoryUpdateKind,
-    MemoryUpdateReceipt, PortableMemoryBankAssetV2, PortableMemoryRecordV2,
-    PreparedMemoryCompaction, PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION,
+    MemoryCompactionCheckpoint, MemoryCompactionIdentity, MemoryCompactionPhase, MemoryCompactionReceipt,
+    MemorySidecarObservationUndo, MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt, PortableMemoryBankAssetV2,
+    PortableMemoryRecordV2, PreparedMemoryCompaction, PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION,
 };
 
 mod candidate_index;
@@ -706,24 +613,15 @@ mod runtime;
 pub use runtime::{RuntimeMemoryRecallCache, RUNTIME_MEMORY_SEARCH_CAP};
 
 use candidate_index::{
-    keys_for_query, CandidateMemoryRecordV2, CandidateMemoryStoreV2, MemoryBucketKey,
-    TargetMemoryBucketKey,
+    keys_for_query, CandidateMemoryRecordV2, CandidateMemoryStoreV2, MemoryBucketKey, TargetMemoryBucketKey,
 };
 
 #[derive(Debug)]
 enum MemoryBankUndoChange {
     Ignore,
-    Merge {
-        memory_id: MemoryId,
-        old: CandidateMemoryRecordV2,
-    },
-    Insert {
-        inserted_id: MemoryId,
-    },
-    EvictAndInsert {
-        removed: CandidateMemoryRecordV2,
-        inserted_id: MemoryId,
-    },
+    Merge { memory_id: MemoryId, old: CandidateMemoryRecordV2 },
+    Insert { inserted_id: MemoryId },
+    EvictAndInsert { removed: CandidateMemoryRecordV2, inserted_id: MemoryId },
 }
 
 #[derive(Debug)]
@@ -833,16 +731,8 @@ pub struct MemoryQuery {
 }
 
 impl MemoryQuery {
-    pub fn new(
-        organism_id: OrganismId,
-        tick: Tick,
-        features: Vec<f32>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let query = Self {
-            organism_id,
-            tick,
-            features,
-        };
+    pub fn new(organism_id: OrganismId, tick: Tick, features: Vec<f32>) -> Result<Self, ScaffoldContractError> {
+        let query = Self { organism_id, tick, features };
         query.validate_contract()?;
         Ok(query)
     }
@@ -891,13 +781,7 @@ impl MemoryBankConfig {
         min_match_score: f32,
         empty_confidence: Confidence,
     ) -> Result<Self, ScaffoldContractError> {
-        let config = Self {
-            capacity,
-            max_feature_len,
-            max_match_count,
-            min_match_score,
-            empty_confidence,
-        };
+        let config = Self { capacity, max_feature_len, max_match_count, min_match_score, empty_confidence };
         config.validate_contract()?;
         Ok(config)
     }
@@ -952,7 +836,6 @@ impl MemoryRecord {
         memory_id.validate()?;
         patch.validate_contract()?;
         validate_feature_cap(max_feature_len)?;
-
         let pre_action = patch.pre_action();
         let decision = patch.decision();
         let outcome = patch.outcome();
@@ -981,11 +864,7 @@ impl MemoryRecord {
             },
             affordance_bias: NormalizedScalar::new(max_affordance(pre_action))?,
             danger_bias: NormalizedScalar::new(negative_reward.max(pain).max(disappointment))?,
-            safety_bias: NormalizedScalar::new(if outcome.success {
-                positive_reward.max(0.25)
-            } else {
-                0.0
-            })?,
+            safety_bias: NormalizedScalar::new(if outcome.success { positive_reward.max(0.25) } else { 0.0 })?,
             social_trust_bias: NormalizedScalar::new(social_bias.0)?,
             social_fear_bias: NormalizedScalar::new(social_bias.1)?,
             novelty_bias: pre_action.sensory().channels.novelty_signal,
@@ -1004,16 +883,11 @@ fn memory_consequence(outcome: &crate::PostActionOutcome) -> (f32, f32, f32) {
     match outcome.measured_physiology.as_ref() {
         Some(physiology) => {
             let pain = physiology.aversive_value();
-            let disappointment = (outcome.frustration_delta.raw()
-                * physiology.before.value_profile().disappointment)
-                .clamp(0.0, 1.0);
+            let disappointment =
+                (outcome.frustration_delta.raw() * physiology.before.value_profile().disappointment).clamp(0.0, 1.0);
             (outcome.experienced_valence().raw(), pain, disappointment)
         }
-        None => (
-            outcome.reward_valence.raw(),
-            outcome.pain_delta.raw(),
-            outcome.frustration_delta.raw(),
-        ),
+        None => (outcome.reward_valence.raw(), outcome.pain_delta.raw(), outcome.frustration_delta.raw()),
     }
 }
 
@@ -1072,12 +946,9 @@ impl<'de> Deserialize<'de> for MemoryBank {
             next_memory_id: u64,
             last_inserted_ticks: Vec<(OrganismId, Tick)>,
         }
-
         let wire = Wire::deserialize(deserializer)?;
         wire.config.validate_contract().map_err(D::Error::custom)?;
-        wire.candidate_store
-            .validate_for_capacity(wire.config.capacity)
-            .map_err(D::Error::custom)?;
+        wire.candidate_store.validate_for_capacity(wire.config.capacity).map_err(D::Error::custom)?;
         let legacy_count = wire.records.iter().flatten().count();
         if wire.records.len() != wire.config.capacity
             || wire.next_write_index >= wire.config.capacity
@@ -1105,9 +976,7 @@ impl<'de> Deserialize<'de> for MemoryBank {
             .collect::<std::collections::BTreeSet<_>>();
         for record in &wire.lifetime_records {
             record.validate_contract().map_err(D::Error::custom)?;
-            if record.features.len() > wire.config.max_feature_len
-                || !seen_memory_ids.insert(record.memory_id.raw())
-            {
+            if record.features.len() > wire.config.max_feature_len || !seen_memory_ids.insert(record.memory_id.raw()) {
                 return Err(D::Error::custom("invalid lifetime memory identity"));
             }
             highest_legacy_id = highest_legacy_id.max(record.memory_id.raw());
@@ -1122,7 +991,6 @@ impl<'de> Deserialize<'de> for MemoryBank {
                 return Err(D::Error::custom("duplicate legacy memory tick guard"));
             }
         }
-
         Ok(Self {
             config: wire.config,
             candidate_store: wire.candidate_store,
@@ -1150,15 +1018,12 @@ impl MemoryBank {
             last_inserted_ticks: Vec::new(),
         })
     }
-
     pub const fn capacity(&self) -> usize {
         self.config.capacity
     }
-
     pub fn fast_len(&self) -> usize {
         self.len + self.candidate_store.records.len()
     }
-
     pub fn lifetime_len(&self) -> usize {
         self.lifetime_records.len()
     }
@@ -1183,10 +1048,7 @@ impl MemoryBank {
         };
         let observations = self
             .candidate_store
-            .target_namespace_index
-            .get(&key)
-            .into_iter()
-            .flatten()
+            .target_namespace_ids(&key)
             .take(MEMORY_TARGET_SEARCH_CAP)
             .filter_map(|id| self.candidate_store.records.get(&id.raw()))
             .filter(|r| {
@@ -1194,33 +1056,23 @@ impl MemoryBank {
                     && r.tracked_object_id_raw == object.raw()
                     && matches!(
                         ActionKind::try_from_raw(r.action_kind_raw),
-                        Ok(ActionKind::Look
-                            | ActionKind::Inspect
-                            | ActionKind::Interact
-                            | ActionKind::Hold)
+                        Ok(ActionKind::Look | ActionKind::Inspect | ActionKind::Interact | ActionKind::Hold)
                     )
             })
             .map(|r| r.observation_count)
             .fold(0_u32, u32::saturating_add);
         1.0 - 1.0 / (1.0 + observations as f32)
     }
-
     pub fn lifetime_records(&self) -> &[MemoryRecord] {
         &self.lifetime_records
     }
-
     pub fn len(&self) -> usize {
         self.fast_len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.fast_len() == 0 && self.lifetime_records.is_empty()
     }
-
-    pub fn recall_frame(
-        &self,
-        draft: &PerceptionFrameDraft,
-    ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+    pub fn recall_frame(&self, draft: &PerceptionFrameDraft) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
         self.recall_frame_impl(draft, false)
     }
 
@@ -1236,37 +1088,19 @@ impl MemoryBank {
     }
 
     /// Append the native game choice readout to an already routed recall.
-    pub fn populate_blockage_support(
-        &self,
-        prepared: &mut PreparedMemoryRecall,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn populate_blockage_support(&self, prepared: &mut PreparedMemoryRecall) -> Result<(), ScaffoldContractError> {
         if prepared.blockage_support.is_some() {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let (support, work) =
-            executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
-        executed_action::validate_blockage_support(
-            Some(&support),
-            prepared.candidate_queries.len(),
-        )?;
+        let (support, work) = executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
+        executed_action::validate_blockage_support(Some(&support), prepared.candidate_queries.len())?;
         prepared.blockage_support = Some(support);
-        prepared.receipt.execution_evidence_work = prepared
-            .receipt
-            .execution_evidence_work
-            .saturating_add(work);
+        prepared.receipt.execution_evidence_work = prepared.receipt.execution_evidence_work.saturating_add(work);
         Ok(())
     }
-
-    fn populate_execution_evidence(
-        &self,
-        prepared: &mut PreparedMemoryRecall,
-    ) -> Result<(), ScaffoldContractError> {
-        let (rows, work) =
-            executed_action::recall(&self.candidate_store, &prepared.candidate_queries)?;
-        executed_action::validate_projection(
-            &rows,
-            &prepared.candidate_queries.iter().collect::<Vec<_>>(),
-        )?;
+    fn populate_execution_evidence(&self, prepared: &mut PreparedMemoryRecall) -> Result<(), ScaffoldContractError> {
+        let (rows, work) = executed_action::recall(&self.candidate_store, &prepared.candidate_queries)?;
+        executed_action::validate_projection(&rows, &prepared.candidate_queries.iter().collect::<Vec<_>>())?;
         prepared.executed_actions = rows;
         prepared.receipt.execution_evidence_work = work;
         Ok(())
@@ -1299,13 +1133,9 @@ impl MemoryBank {
         if queries.len() != usize::from(recall.receipt.candidate_count) || queries.is_empty() {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let (rows, diagnostic_work_units) =
-            executed_action::recall(&self.candidate_store, &queries)?;
+        let (rows, diagnostic_work_units) = executed_action::recall(&self.candidate_store, &queries)?;
         executed_action::validate_projection(&rows, &queries.iter().collect::<Vec<_>>())?;
-        Ok(ExecutionEvidenceInspectionV1 {
-            rows,
-            diagnostic_work_units,
-        })
+        Ok(ExecutionEvidenceInspectionV1 { rows, diagnostic_work_units })
     }
 
     /// Capture source identity/phase while the same selected records are already
@@ -1316,30 +1146,24 @@ impl MemoryBank {
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
         self.recall_frame_impl(draft, true)
     }
-
     fn recall_frame_impl(
         &self,
         draft: &PerceptionFrameDraft,
         collect_sources: bool,
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
-        self.recall_frame_impl_with_ingest_basis2286(draft, collect_sources, false)
-            .map(|(p, _)| p)
+        self.recall_frame_impl_with_ingest_basis2286(draft, collect_sources, false).map(|(p, _)| p)
     }
-
     fn recall_frame_impl_with_ingest_basis2286(
         &self,
         draft: &PerceptionFrameDraft,
         collect_sources: bool,
         ingest_basis: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<OrdinaryIngestOutcomeBasis2286>), ScaffoldContractError>
-    {
+    ) -> Result<(PreparedMemoryRecall, Option<OrdinaryIngestOutcomeBasis2286>), ScaffoldContractError> {
         self.config.validate_contract()?;
         if self.len != 0 {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
-        draft
-            .validate_contract()
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+        draft.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         let profile = draft.profile_provenance().identity();
         // Cache only within this immutable draft. IDs/digests retain provenance;
         // equality of actual features, not quantized bins, establishes reuse.
@@ -1355,8 +1179,7 @@ impl MemoryBank {
             family_counts[slot][usize::from(candidate.family.raw())] += 1;
         }
         let mut target_cache = std::collections::BTreeMap::new();
-        let mut family_cache =
-            std::collections::BTreeMap::<_, (u16, candidate_recall::FamilyRecallResult)>::new();
+        let mut family_cache = std::collections::BTreeMap::<_, (u16, candidate_recall::FamilyRecallResult)>::new();
         let mut basis_rows = Vec::new();
         let mut basis_work = IngestOutcomeWork2286 {
             selection: 0,
@@ -1366,8 +1189,7 @@ impl MemoryBank {
             support_validation: 0,
             cpu_transform: 16,
         };
-        let mut family_sources =
-            collect_sources.then(|| Vec::with_capacity(draft.candidates().len()));
+        let mut family_sources = collect_sources.then(|| Vec::with_capacity(draft.candidates().len()));
         let mut candidate_queries = Vec::with_capacity(draft.candidates().len());
         let mut candidate_contexts = Vec::with_capacity(draft.candidates().len());
         let mut candidate_receipts = Vec::with_capacity(draft.candidates().len());
@@ -1376,7 +1198,6 @@ impl MemoryBank {
         let mut similarity_evaluations = 0_u32;
         let mut degradations = Vec::new();
         let mut social_recognition = std::collections::BTreeMap::new();
-
         for candidate in draft.candidates() {
             let capture_ingest = ingest_basis && candidate.family == CandidateActionFamily::Ingest;
             if ingest_basis {
@@ -1386,18 +1207,14 @@ impl MemoryBank {
             let (target_bucket, family_bucket) = keys_for_query(&query);
             let has_target = query.tracked_object_id().is_some();
             let slot = target_slot(candidate);
-            let target_cache_key = (target_counts[slot] > 1)
-                .then(|| (target_bucket.clone(), target_recall_features(&query)));
+            let target_cache_key =
+                (target_counts[slot] > 1).then(|| (target_bucket.clone(), target_recall_features(&query)));
             let family_cache_key = (family_counts[slot][usize::from(candidate.family.raw())] > 1)
                 .then(|| (family_bucket.clone(), query.features().map(f32::to_bits)));
-            let (target, target_reused_from) = match target_cache_key
-                .as_ref()
-                .and_then(|key| target_cache.get(key))
-            {
+            let (target, target_reused_from) = match target_cache_key.as_ref().and_then(|key| target_cache.get(key)) {
                 Some((index, result)) => (Clone::clone(result), Some(*index)),
                 None => {
-                    let result =
-                        recall_target_channel(&self.candidate_store, &query, &target_bucket)?;
+                    let result = recall_target_channel(&self.candidate_store, &query, &target_bucket)?;
                     if has_target {
                         exact_bucket_reads = exact_bucket_reads.saturating_add(1);
                         neighbor_bucket_reads = neighbor_bucket_reads.saturating_add(
@@ -1412,19 +1229,13 @@ impl MemoryBank {
                     (result, None)
                 }
             };
-            let (mut family, family_reused_from) = match family_cache_key
-                .as_ref()
-                .and_then(|key| family_cache.get(key))
+            let (mut family, family_reused_from) = match family_cache_key.as_ref().and_then(|key| family_cache.get(key))
             {
                 Some((index, result)) => {
                     if capture_ingest {
-                        basis_work.provenance_cache_copy +=
-                            ingest_outcome_basis2286::provenance_tariff(
-                                result
-                                    .provenance
-                                    .as_ref()
-                                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
-                            );
+                        basis_work.provenance_cache_copy += ingest_outcome_basis2286::provenance_tariff(
+                            result.provenance.as_ref().ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                        );
                     }
                     (Clone::clone(result), Some(*index))
                 }
@@ -1441,13 +1252,9 @@ impl MemoryBank {
                         recall_family_channel(&self.candidate_store, &query, &family_bucket)?
                     };
                     if capture_ingest {
-                        basis_work.provenance_capture +=
-                            ingest_outcome_basis2286::provenance_tariff(
-                                result
-                                    .provenance
-                                    .as_ref()
-                                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
-                            );
+                        basis_work.provenance_capture += ingest_outcome_basis2286::provenance_tariff(
+                            result.provenance.as_ref().ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                        );
                     }
                     exact_bucket_reads = exact_bucket_reads.saturating_add(1);
                     neighbor_bucket_reads = neighbor_bucket_reads.saturating_add(
@@ -1457,13 +1264,9 @@ impl MemoryBank {
                     similarity_evaluations = similarity_evaluations.saturating_add(result.searched);
                     if let Some(key) = family_cache_key {
                         if capture_ingest {
-                            basis_work.provenance_cache_copy +=
-                                ingest_outcome_basis2286::provenance_tariff(
-                                    result
-                                        .provenance
-                                        .as_ref()
-                                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
-                                );
+                            basis_work.provenance_cache_copy += ingest_outcome_basis2286::provenance_tariff(
+                                result.provenance.as_ref().ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                            );
                         }
                         family_cache.insert(key, (candidate.candidate_index, result.clone()));
                     }
@@ -1494,20 +1297,11 @@ impl MemoryBank {
                 &mut social_recognition,
             )?;
             if let Some(sources) = &mut family_sources {
-                sources.push(
-                    *family
-                        .provenance
-                        .clone()
-                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
-                );
+                sources.push(*family.provenance.clone().ok_or(ScaffoldContractError::InvalidMemoryQuery)?);
             }
             if capture_ingest {
-                let sources = *family
-                    .provenance
-                    .take()
-                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-                basis_work.basis_construction +=
-                    12 + ingest_outcome_basis2286::provenance_tariff(&sources);
+                let sources = *family.provenance.take().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                basis_work.basis_construction += 12 + ingest_outcome_basis2286::provenance_tariff(&sources);
                 let (support_eligible, support_work) = ingest_outcome_basis2286::validate_support(
                     &sources,
                     family.source_count,
@@ -1556,7 +1350,6 @@ impl MemoryBank {
             });
             candidate_queries.push(query);
         }
-
         let context = EpisodicRetrievalContextV1::new(draft.tick(), profile, candidate_contexts)?;
         let encoded_context = context.to_perception_context_block()?;
         let context_digest = encoded_context.canonical_digest();
@@ -1598,8 +1391,7 @@ impl MemoryBank {
         #[cfg(debug_assertions)]
         prepared.validate_for_draft(draft)?;
         let basis = if ingest_basis {
-            basis_work.cpu_transform +=
-                draft.candidates().len() as u64 + 17 * basis_rows.len() as u64;
+            basis_work.cpu_transform += draft.candidates().len() as u64 + 17 * basis_rows.len() as u64;
             Some(OrdinaryIngestOutcomeBasis2286 {
                 evidence: OrdinaryIngestOutcomeEvidence2286 {
                     organism_id: draft.organism_id(),
@@ -1618,21 +1410,18 @@ impl MemoryBank {
         };
         Ok((prepared, basis))
     }
-
     pub fn observe_sealed_patch(
         &mut self,
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
         self.observe_sealed_patch_impl(patch, false, false)
     }
-
     pub fn observe_sealed_patch_runtime(
         &mut self,
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
         self.observe_sealed_patch_impl(patch, true, false)
     }
-
     pub(in crate::memory) fn observe_sealed_patch_with_undo(
         &mut self,
         patch: &ExperiencePatch,
@@ -1640,7 +1429,6 @@ impl MemoryBank {
     ) -> Result<(MemoryUpdateReceipt, MemoryBankObservationUndo), ScaffoldContractError> {
         self.observe_sealed_patch_inner(patch, runtime, false)
     }
-
     pub(in crate::memory) fn restore_observation_undo(&mut self, undo: MemoryBankObservationUndo) {
         self.candidate_store.generation = undo.previous_generation;
         self.candidate_store.next_memory_id = undo.previous_next_memory_id;
@@ -1648,14 +1436,10 @@ impl MemoryBank {
         self.candidate_store.eviction_count = undo.previous_eviction_count;
         match undo.previous_last_sequence {
             Some(sequence) => {
-                self.candidate_store
-                    .last_sequence_by_organism
-                    .insert(undo.organism_id_raw, sequence);
+                self.candidate_store.last_sequence_by_organism.insert(undo.organism_id_raw, sequence);
             }
             None => {
-                self.candidate_store
-                    .last_sequence_by_organism
-                    .remove(&undo.organism_id_raw);
+                self.candidate_store.last_sequence_by_organism.remove(&undo.organism_id_raw);
             }
         }
         match undo.change {
@@ -1668,30 +1452,22 @@ impl MemoryBank {
                 self.candidate_store.records.remove(&inserted_id.raw());
                 self.candidate_store.rebuild_indices();
             }
-            MemoryBankUndoChange::EvictAndInsert {
-                removed,
-                inserted_id,
-            } => {
+            MemoryBankUndoChange::EvictAndInsert { removed, inserted_id } => {
                 self.candidate_store.records.remove(&inserted_id.raw());
-                self.candidate_store
-                    .records
-                    .insert(removed.memory_id.raw(), removed);
+                self.candidate_store.records.insert(removed.memory_id.raw(), removed);
                 self.candidate_store.rebuild_indices();
             }
         }
         self.candidate_store.invalidate_digest_cache();
     }
-
     fn observe_sealed_patch_impl(
         &mut self,
         patch: &ExperiencePatch,
         runtime: bool,
         joint_membership: bool,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
-        self.observe_sealed_patch_inner(patch, runtime, joint_membership)
-            .map(|(receipt, _)| receipt)
+        self.observe_sealed_patch_inner(patch, runtime, joint_membership).map(|(receipt, _)| receipt)
     }
-
     fn observe_sealed_patch_inner(
         &mut self,
         patch: &ExperiencePatch,
@@ -1704,10 +1480,7 @@ impl MemoryBank {
         if self.len != 0 || !self.lifetime_records.is_empty() {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
-        let key = patch
-            .decision()
-            .episodic_key()
-            .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+        let key = patch.decision().episodic_key().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
         if !runtime {
             key.validate_contract()?;
         }
@@ -1725,18 +1498,14 @@ impl MemoryBank {
         {
             return Err(ScaffoldContractError::MemoryReplayRejected);
         }
-
         let before_digest = if runtime {
             self.runtime_generation_binding(OrganismId(organism_id_raw))
         } else {
             self.candidate_store.digest(self.config.capacity)?
         };
         let input_generation = self.candidate_store.generation;
-        let output_generation = input_generation
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-        let capacity = u32::try_from(self.config.capacity)
-            .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        let output_generation = input_generation.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        let capacity = u32::try_from(self.config.capacity).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
         let candidate_memory_id = MemoryId(self.candidate_store.next_memory_id);
         candidate_memory_id.validate()?;
         let mut candidate_record = if runtime {
@@ -1745,37 +1514,27 @@ impl MemoryBank {
             candidate_record_from_patch(candidate_memory_id, patch)?
         };
         if joint_membership {
-            candidate_record.joint_event =
-                joint_membership::CheckedJointEvent::capture(&candidate_record, patch)?;
+            candidate_record.joint_event = joint_membership::CheckedJointEvent::capture(&candidate_record, patch)?;
             if candidate_record.joint_event.is_some() {
                 candidate_record.schema_version = joint_membership::RECORD_SCHEMA;
             }
             candidate_record.validate_contract()?;
         }
-        let mut joint_membership_admission_work = candidate_record
-            .joint_event
-            .as_ref()
-            .filter(|_| joint_membership)
-            .map_or(0, |e| e.admission_work());
+        let mut joint_membership_admission_work =
+            candidate_record.joint_event.as_ref().filter(|_| joint_membership).map_or(0, |e| e.admission_work());
         let (target_key, family_key) = keys_for_query(query);
-        let reversed_block =
-            executed_action::reversed_block(&self.candidate_store, &candidate_record);
-
+        let reversed_block = executed_action::reversed_block(&self.candidate_store, &candidate_record);
         let mut merge_id: Option<MemoryId> = None;
         let mut contradiction_id: Option<MemoryId> = None;
         for id in self
             .candidate_store
-            .family_index
-            .get(&(family_key.clone(), candidate_record.outcome_scope_key()))
-            .into_iter()
-            .flatten()
+            .family_exact_ids(&family_key, candidate_record.outcome_scope_key())
             .take(MEMORY_FAMILY_SEARCH_CAP)
         {
             let record = &self.candidate_store.records[&id.raw()];
             if record.identity() != candidate_record.identity()
                 || !record.same_outcome_scope(&candidate_record)
-                || family_similarity(&candidate_record.query_features, &record.query_features)
-                    < MEMORY_MERGE_SIMILARITY
+                || family_similarity(&candidate_record.query_features, &record.query_features) < MEMORY_MERGE_SIMILARITY
             {
                 continue;
             }
@@ -1785,41 +1544,27 @@ impl MemoryBank {
                 &mut contradiction_id
             };
             if selected.is_none_or(|previous| id.raw() < previous.raw()) {
-                *selected = Some(*id);
+                *selected = Some(id);
             }
         }
         // Restored legacy records stay Unknown, but a later essentially same-context
         // consumed outcome must still be able to teach at full capacity.
         // Search its own bounded bucket; preparation density cannot hide it.
         if candidate_record.outcome_contact == Some(PhysicalContactKind::Consumed) {
-            for id in self
-                .candidate_store
-                .family_index
-                .get(&(family_key.clone(), 0))
-                .into_iter()
-                .flatten()
-                .take(MEMORY_FAMILY_SEARCH_CAP)
-            {
+            for id in self.candidate_store.family_exact_ids(&family_key, 0).take(MEMORY_FAMILY_SEARCH_CAP) {
                 let record = &self.candidate_store.records[&id.raw()];
                 if candidate_record.consumption_supersedes_unknown(record)
                     && contradiction_id.is_none_or(|previous| id.raw() < previous.raw())
                 {
-                    contradiction_id = Some(*id);
+                    contradiction_id = Some(id);
                 }
             }
         }
         let first_matching_event = if query.tracked_object_id().is_some() {
-            !self
-                .candidate_store
-                .family_namespace_index
-                .contains_key(&family_key.namespace_key())
+            !self.candidate_store.has_family_namespace(&family_key.namespace_key())
         } else {
-            !self
-                .candidate_store
-                .family_index
-                .contains_key(&(family_key.clone(), candidate_record.outcome_scope_key()))
+            !self.candidate_store.has_family_exact(&family_key, candidate_record.outcome_scope_key())
         };
-
         enum MutationPlan {
             Ignore,
             Merge {
@@ -1839,45 +1584,24 @@ impl MemoryBank {
                 eviction_count: u64,
             },
         }
-
         let (kind, plan) = if reversed_block.is_none()
             && !meaningful_memory_event(patch, &candidate_record, first_matching_event)
         {
-            (
-                MemoryUpdateKind::IgnoredLowInformation,
-                MutationPlan::Ignore,
-            )
+            (MemoryUpdateKind::IgnoredLowInformation, MutationPlan::Ignore)
         } else if let Some(memory_id) = merge_id {
             let old = self.candidate_store.records[&memory_id.raw()].clone();
             let mut merged = merge_candidate_records(&old, &candidate_record)?;
             // Measured agreement with evidence actually present before this
             // decision refreshes retention, never belief confidence/value.
             if corroborated_retrieval(patch, &candidate_record) {
-                merged.salience_q16 = old
-                    .salience_q16
-                    .max(candidate_record.salience_q16)
-                    .saturating_add(u16::MAX / 16);
+                merged.salience_q16 = old.salience_q16.max(candidate_record.salience_q16).saturating_add(u16::MAX / 16);
             }
-            let merge_count = self
-                .candidate_store
-                .merge_count
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-            (
-                MemoryUpdateKind::Merged { into: memory_id },
-                MutationPlan::Merge {
-                    memory_id,
-                    old,
-                    merged,
-                    merge_count,
-                },
-            )
+            let merge_count =
+                self.candidate_store.merge_count.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            (MemoryUpdateKind::Merged { into: memory_id }, MutationPlan::Merge { memory_id, old, merged, merge_count })
         } else {
-            let next_memory_id = self
-                .candidate_store
-                .next_memory_id
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            let next_memory_id =
+                self.candidate_store.next_memory_id.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
             if self.candidate_store.records.len() == self.config.capacity {
                 // A direct reversal at capacity replaces its own earlier
                 // conflicting episode; unrelated strong memories keep their
@@ -1887,11 +1611,7 @@ impl MemoryBank {
                     .and_then(|id| self.candidate_store.records.get(&id.raw()))
                     .or_else(|| {
                         self.candidate_store.records.values().min_by_key(|record| {
-                            (
-                                retention_priority(record, query.tick()),
-                                record.last_tick.raw(),
-                                record.memory_id.raw(),
-                            )
+                            (retention_priority(record, query.tick()), record.last_tick.raw(), record.memory_id.raw())
                         })
                     })
                     .cloned()
@@ -1902,19 +1622,12 @@ impl MemoryBank {
                     .checked_add(1)
                     .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
                 if contradiction_id != Some(removed.memory_id)
-                    && retention_priority(&candidate_record, query.tick())
-                        < retention_priority(&removed, query.tick())
+                    && retention_priority(&candidate_record, query.tick()) < retention_priority(&removed, query.tick())
                 {
-                    (
-                        MemoryUpdateKind::IgnoredLowerRetention,
-                        MutationPlan::Ignore,
-                    )
+                    (MemoryUpdateKind::IgnoredLowerRetention, MutationPlan::Ignore)
                 } else {
                     (
-                        MemoryUpdateKind::Evicted {
-                            removed: removed.memory_id,
-                            inserted: candidate_memory_id,
-                        },
+                        MemoryUpdateKind::Evicted { removed: removed.memory_id, inserted: candidate_memory_id },
                         MutationPlan::EvictAndInsert {
                             removed,
                             record: candidate_record,
@@ -1925,95 +1638,49 @@ impl MemoryBank {
                 }
             } else {
                 (
-                    MemoryUpdateKind::Inserted {
-                        inserted: candidate_memory_id,
-                    },
-                    MutationPlan::Insert {
-                        record: candidate_record,
-                        next_memory_id,
-                    },
+                    MemoryUpdateKind::Inserted { inserted: candidate_memory_id },
+                    MutationPlan::Insert { record: candidate_record, next_memory_id },
                 )
             }
         };
-
         let record_count_after = match &plan {
-            MutationPlan::Ignore
-            | MutationPlan::Merge { .. }
-            | MutationPlan::EvictAndInsert { .. } => self.candidate_store.records.len(),
-            MutationPlan::Insert { .. } => self
-                .candidate_store
-                .records
-                .len()
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::ScalarOutOfRange)?,
+            MutationPlan::Ignore | MutationPlan::Merge { .. } | MutationPlan::EvictAndInsert { .. } => {
+                self.candidate_store.records.len()
+            }
+            MutationPlan::Insert { .. } => {
+                self.candidate_store.records.len().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?
+            }
         };
-        let record_count = u32::try_from(record_count_after)
-            .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
-        let previous_last_sequence = self
-            .candidate_store
-            .last_sequence_by_organism
-            .get(&organism_id_raw)
-            .copied();
+        let record_count = u32::try_from(record_count_after).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        let previous_last_sequence = self.candidate_store.last_sequence_by_organism.get(&organism_id_raw).copied();
         let previous_next_memory_id = self.candidate_store.next_memory_id;
         let previous_merge_count = self.candidate_store.merge_count;
         let previous_eviction_count = self.candidate_store.eviction_count;
-
         match &plan {
             MutationPlan::Ignore => {}
-            MutationPlan::Merge {
-                memory_id,
-                old,
-                merged,
-                merge_count,
-            } => {
-                joint_membership_admission_work +=
-                    self.candidate_store.remove_record_from_indices(old);
-                self.candidate_store
-                    .records
-                    .insert(memory_id.raw(), merged.clone());
-                joint_membership_admission_work +=
-                    self.candidate_store.insert_record_into_indices(*memory_id);
+            MutationPlan::Merge { memory_id, old, merged, merge_count } => {
+                joint_membership_admission_work += self.candidate_store.remove_record_from_indices(old);
+                self.candidate_store.records.insert(memory_id.raw(), merged.clone());
+                joint_membership_admission_work += self.candidate_store.insert_record_into_indices(*memory_id);
                 self.candidate_store.merge_count = *merge_count;
             }
-            MutationPlan::Insert {
-                record,
-                next_memory_id,
-            } => {
-                self.candidate_store
-                    .records
-                    .insert(record.memory_id.raw(), record.clone());
-                joint_membership_admission_work += self
-                    .candidate_store
-                    .insert_record_into_indices(record.memory_id);
+            MutationPlan::Insert { record, next_memory_id } => {
+                self.candidate_store.records.insert(record.memory_id.raw(), record.clone());
+                joint_membership_admission_work += self.candidate_store.insert_record_into_indices(record.memory_id);
                 self.candidate_store.next_memory_id = *next_memory_id;
             }
-            MutationPlan::EvictAndInsert {
-                removed,
-                record,
-                next_memory_id,
-                eviction_count,
-            } => {
-                self.candidate_store
-                    .records
-                    .remove(&removed.memory_id.raw());
-                joint_membership_admission_work +=
-                    self.candidate_store.remove_record_from_indices(removed);
-                self.candidate_store
-                    .records
-                    .insert(record.memory_id.raw(), record.clone());
-                joint_membership_admission_work += self
-                    .candidate_store
-                    .insert_record_into_indices(record.memory_id);
+            MutationPlan::EvictAndInsert { removed, record, next_memory_id, eviction_count } => {
+                self.candidate_store.records.remove(&removed.memory_id.raw());
+                joint_membership_admission_work += self.candidate_store.remove_record_from_indices(removed);
+                self.candidate_store.records.insert(record.memory_id.raw(), record.clone());
+                joint_membership_admission_work += self.candidate_store.insert_record_into_indices(record.memory_id);
                 self.candidate_store.next_memory_id = *next_memory_id;
                 self.candidate_store.eviction_count = *eviction_count;
             }
         }
         self.candidate_store.generation = output_generation;
-        self.candidate_store
-            .last_sequence_by_organism
-            .insert(organism_id_raw, sequence_raw);
+        self.candidate_store.last_sequence_by_organism.insert(organism_id_raw, sequence_raw);
         self.candidate_store.invalidate_digest_cache();
-
         let digest_result = if runtime {
             Ok(self.runtime_generation_binding(OrganismId(organism_id_raw)))
         } else {
@@ -2028,33 +1695,23 @@ impl MemoryBank {
                 self.candidate_store.eviction_count = previous_eviction_count;
                 match previous_last_sequence {
                     Some(sequence) => {
-                        self.candidate_store
-                            .last_sequence_by_organism
-                            .insert(organism_id_raw, sequence);
+                        self.candidate_store.last_sequence_by_organism.insert(organism_id_raw, sequence);
                     }
                     None => {
-                        self.candidate_store
-                            .last_sequence_by_organism
-                            .remove(&organism_id_raw);
+                        self.candidate_store.last_sequence_by_organism.remove(&organism_id_raw);
                     }
                 }
                 match &plan {
                     MutationPlan::Ignore => {}
                     MutationPlan::Merge { memory_id, old, .. } => {
-                        self.candidate_store
-                            .records
-                            .insert(memory_id.raw(), old.clone());
+                        self.candidate_store.records.insert(memory_id.raw(), old.clone());
                     }
                     MutationPlan::Insert { record, .. } => {
                         self.candidate_store.records.remove(&record.memory_id.raw());
                     }
-                    MutationPlan::EvictAndInsert {
-                        removed, record, ..
-                    } => {
+                    MutationPlan::EvictAndInsert { removed, record, .. } => {
                         self.candidate_store.records.remove(&record.memory_id.raw());
-                        self.candidate_store
-                            .records
-                            .insert(removed.memory_id.raw(), removed.clone());
+                        self.candidate_store.records.insert(removed.memory_id.raw(), removed.clone());
                     }
                 }
                 self.candidate_store.rebuild_indices();
@@ -2062,21 +1719,13 @@ impl MemoryBank {
                 return Err(error);
             }
         };
-
         let change = match plan {
             MutationPlan::Ignore => MemoryBankUndoChange::Ignore,
-            MutationPlan::Merge { memory_id, old, .. } => {
-                MemoryBankUndoChange::Merge { memory_id, old }
+            MutationPlan::Merge { memory_id, old, .. } => MemoryBankUndoChange::Merge { memory_id, old },
+            MutationPlan::Insert { record, .. } => MemoryBankUndoChange::Insert { inserted_id: record.memory_id },
+            MutationPlan::EvictAndInsert { removed, record, .. } => {
+                MemoryBankUndoChange::EvictAndInsert { removed, inserted_id: record.memory_id }
             }
-            MutationPlan::Insert { record, .. } => MemoryBankUndoChange::Insert {
-                inserted_id: record.memory_id,
-            },
-            MutationPlan::EvictAndInsert {
-                removed, record, ..
-            } => MemoryBankUndoChange::EvictAndInsert {
-                removed,
-                inserted_id: record.memory_id,
-            },
         };
         let undo = MemoryBankObservationUndo {
             organism_id_raw,
@@ -2087,7 +1736,6 @@ impl MemoryBank {
             previous_last_sequence,
             change,
         };
-
         Ok((
             MemoryUpdateReceipt {
                 runtime_approximate: runtime,
@@ -2109,7 +1757,6 @@ impl MemoryBank {
             undo,
         ))
     }
-
     fn compact_candidate_records(
         &mut self,
         organism_id: OrganismId,
@@ -2123,11 +1770,7 @@ impl MemoryBank {
             || usize::try_from(max_records_after).unwrap_or(usize::MAX) > self.config.capacity
             || policy_version == 0
             || self.len != 0
-            || self
-                .candidate_store
-                .records
-                .values()
-                .any(|record| record.organism_id_raw != organism_id.raw())
+            || self.candidate_store.records.values().any(|record| record.organism_id_raw != organism_id.raw())
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -2141,20 +1784,10 @@ impl MemoryBank {
             input_generation,
             input_digest,
         };
-        let output_generation = input_generation
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-
-        let mut records = self
-            .candidate_store
-            .records
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let output_generation = input_generation.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        let mut records = self.candidate_store.records.values().cloned().collect::<Vec<_>>();
         records.sort_by(|left, right| {
-            left.identity()
-                .cmp(&right.identity())
-                .then_with(|| left.memory_id.raw().cmp(&right.memory_id.raw()))
+            left.identity().cmp(&right.identity()).then_with(|| left.memory_id.raw().cmp(&right.memory_id.raw()))
         });
         let mut folded: Vec<CandidateMemoryRecordV2> = Vec::with_capacity(records.len());
         let mut merged_count = 0_u32;
@@ -2162,8 +1795,7 @@ impl MemoryBank {
             if let Some(previous) = folded.last_mut() {
                 if previous.identity() == record.identity()
                     && compatible_memory_outcomes(previous, &record)
-                    && family_similarity(&previous.query_features, &record.query_features)
-                        >= MEMORY_MERGE_SIMILARITY
+                    && family_similarity(&previous.query_features, &record.query_features) >= MEMORY_MERGE_SIMILARITY
                 {
                     *previous = merge_candidate_records(previous, &record)?;
                     merged_count = merged_count.saturating_add(1);
@@ -2176,16 +1808,10 @@ impl MemoryBank {
         // only a bounded set of newer records in the same exact namespace;
         // distinct contexts and other individuals keep ordinary retention.
         folded.sort_by_key(|record| {
-            std::cmp::Reverse((
-                record.last_tick.raw(),
-                record.source_sequence_id.raw(),
-                record.memory_id.raw(),
-            ))
+            std::cmp::Reverse((record.last_tick.raw(), record.source_sequence_id.raw(), record.memory_id.raw()))
         });
-        let mut newer_by_identity = std::collections::BTreeMap::<
-            (candidate_index::MemoryRecordIdentity, u8),
-            Vec<usize>,
-        >::new();
+        let mut newer_by_identity =
+            std::collections::BTreeMap::<(candidate_index::MemoryRecordIdentity, u8), Vec<usize>>::new();
         let mut superseded = std::collections::BTreeSet::new();
         for (index, record) in folded.iter().enumerate() {
             let key = (record.identity(), record.outcome_scope_key());
@@ -2193,18 +1819,13 @@ impl MemoryBank {
                 newer.iter().any(|newer_index| {
                     let other = &folded[*newer_index];
                     !compatible_memory_outcomes(record, other)
-                        && family_similarity(&record.query_features, &other.query_features)
-                            >= MEMORY_MERGE_SIMILARITY
+                        && family_similarity(&record.query_features, &other.query_features) >= MEMORY_MERGE_SIMILARITY
                 })
             });
             let grounded_legacy_reversal = record.outcome_contact.is_none()
-                && newer_by_identity
-                    .get(&(record.identity(), 5))
-                    .is_some_and(|newer| {
-                        newer.iter().any(|newer_index| {
-                            folded[*newer_index].consumption_supersedes_unknown(record)
-                        })
-                    });
+                && newer_by_identity.get(&(record.identity(), 5)).is_some_and(|newer| {
+                    newer.iter().any(|newer_index| folded[*newer_index].consumption_supersedes_unknown(record))
+                });
             if same_scope_reversal || grounded_legacy_reversal {
                 superseded.insert(record.memory_id.raw());
             }
@@ -2213,33 +1834,23 @@ impl MemoryBank {
                 newer.push(index);
             }
         }
-        let newest_tick = folded
-            .iter()
-            .map(|record| record.last_tick)
-            .max_by_key(|tick| tick.raw())
-            .unwrap_or(Tick::new(0));
+        let newest_tick =
+            folded.iter().map(|record| record.last_tick).max_by_key(|tick| tick.raw()).unwrap_or(Tick::new(0));
         folded.sort_by(|left, right| {
             superseded
                 .contains(&left.memory_id.raw())
                 .cmp(&superseded.contains(&right.memory_id.raw()))
-                .then_with(|| {
-                    retention_priority(right, newest_tick)
-                        .cmp(&retention_priority(left, newest_tick))
-                })
+                .then_with(|| retention_priority(right, newest_tick).cmp(&retention_priority(left, newest_tick)))
                 .then_with(|| right.last_tick.raw().cmp(&left.last_tick.raw()))
                 .then_with(|| right.observation_count.cmp(&left.observation_count))
                 .then_with(|| left.memory_id.raw().cmp(&right.memory_id.raw()))
         });
-        let keep = usize::try_from(max_records_after)
-            .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
-        let evicted_count = u32::try_from(folded.len().saturating_sub(keep))
-            .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        let keep = usize::try_from(max_records_after).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        let evicted_count =
+            u32::try_from(folded.len().saturating_sub(keep)).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
         folded.truncate(keep);
         folded.sort_by_key(|record| (record.last_tick.raw(), record.memory_id.raw()));
-        self.candidate_store.records = folded
-            .into_iter()
-            .map(|record| (record.memory_id.raw(), record))
-            .collect();
+        self.candidate_store.records = folded.into_iter().map(|record| (record.memory_id.raw(), record)).collect();
         self.candidate_store.merge_count = self
             .candidate_store
             .merge_count
@@ -2262,15 +1873,10 @@ impl MemoryBank {
             evicted: evicted_count,
             record_count: u32::try_from(self.candidate_store.records.len())
                 .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?,
-            capacity: u32::try_from(self.config.capacity)
-                .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?,
+            capacity: u32::try_from(self.config.capacity).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?,
         })
     }
-
-    pub fn insert_from_patch(
-        &mut self,
-        patch: &ExperiencePatch,
-    ) -> Result<MemoryId, ScaffoldContractError> {
+    pub fn insert_from_patch(&mut self, patch: &ExperiencePatch) -> Result<MemoryId, ScaffoldContractError> {
         if !self.candidate_store.records.is_empty() {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
@@ -2278,24 +1884,15 @@ impl MemoryBank {
         let organism_id = patch.pre_action().organism_id;
         let source_tick = patch.pre_action().tick;
         self.validate_monotonic_insert(organism_id, source_tick)?;
-
         let memory_id = MemoryId(self.next_memory_id);
-        let record =
-            MemoryRecord::from_sealed_patch(memory_id, patch, self.config.max_feature_len)?;
-        let next_memory_id = self
-            .next_memory_id
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        let record = MemoryRecord::from_sealed_patch(memory_id, patch, self.config.max_feature_len)?;
+        let next_memory_id = self.next_memory_id.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         self.insert_record(record)?;
         self.next_memory_id = next_memory_id;
         self.record_last_tick(organism_id, source_tick);
         Ok(memory_id)
     }
-
-    pub fn insert_record(
-        &mut self,
-        record: MemoryRecord,
-    ) -> Result<MemoryId, ScaffoldContractError> {
+    pub fn insert_record(&mut self, record: MemoryRecord) -> Result<MemoryId, ScaffoldContractError> {
         if !self.candidate_store.records.is_empty() {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
@@ -2309,7 +1906,6 @@ impl MemoryBank {
         self.len = (self.len + 1).min(self.config.capacity);
         Ok(memory_id)
     }
-
     pub fn query(&self, query: &MemoryQuery) -> Result<Vec<MemoryMatch>, ScaffoldContractError> {
         if !self.candidate_store.records.is_empty() {
             return Err(ScaffoldContractError::MemoryModeConflict);
@@ -2318,7 +1914,6 @@ impl MemoryBank {
         if query.features.len() > self.config.max_feature_len {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-
         let mut matches = Vec::new();
         for record in self.all_records_chronological() {
             if record.organism_id != query.organism_id {
@@ -2326,26 +1921,16 @@ impl MemoryBank {
             }
             let score = normalized_dot(&query.features, &record.features)?;
             if score >= self.config.min_match_score {
-                matches.push(MemoryMatch {
-                    memory_id: record.memory_id,
-                    score,
-                    source_tick: record.source_tick,
-                });
+                matches.push(MemoryMatch { memory_id: record.memory_id, score, source_tick: record.source_tick });
             }
         }
-
-        matches.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.memory_id.raw().cmp(&b.memory_id.raw()))
-        });
+        matches.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.memory_id.raw().cmp(&b.memory_id.raw())));
         matches.truncate(self.config.max_match_count);
         for memory_match in &matches {
             memory_match.validate_contract()?;
         }
         Ok(matches)
     }
-
     pub fn recall(&self, query: &MemoryQuery) -> Result<MemoryExpectancy, ScaffoldContractError> {
         if !self.candidate_store.records.is_empty() {
             return Err(ScaffoldContractError::MemoryModeConflict);
@@ -2354,12 +1939,10 @@ impl MemoryBank {
         if matches.is_empty() {
             return MemoryExpectancy::neutral(self.config.empty_confidence);
         }
-
         let total_weight: f32 = matches.iter().map(|memory_match| memory_match.score).sum();
         if total_weight <= 0.0 {
             return MemoryExpectancy::neutral(self.config.empty_confidence);
         }
-
         let mut expected_valence = 0.0;
         let mut drive_delta = DriveDelta::zero();
         let mut outcome = WeightedOutcomeSummary::default();
@@ -2371,7 +1954,6 @@ impl MemoryBank {
         let mut novelty_bias = 0.0;
         let mut curiosity_bias = 0.0;
         let mut source_memory_ids = Vec::with_capacity(matches.len());
-
         for memory_match in &matches {
             let Some(record) = self.record_by_id(memory_match.memory_id) else {
                 return Err(ScaffoldContractError::InvalidId);
@@ -2389,7 +1971,6 @@ impl MemoryBank {
             curiosity_bias += record.curiosity_bias.raw() * weight;
             source_memory_ids.push(record.memory_id);
         }
-
         let average_score = total_weight / matches.len() as f32;
         let empty_confidence = self.config.empty_confidence.raw();
         let confidence = empty_confidence + average_score * (1.0 - empty_confidence);
@@ -2410,18 +1991,12 @@ impl MemoryBank {
         expectancy.validate_contract()?;
         Ok(expectancy)
     }
-
     pub fn records_chronological(&self) -> Vec<&MemoryRecord> {
         let mut records = Vec::with_capacity(self.len);
         if self.len == 0 {
             return records;
         }
-
-        let start = if self.len == self.config.capacity {
-            self.next_write_index
-        } else {
-            0
-        };
+        let start = if self.len == self.config.capacity { self.next_write_index } else { 0 };
         for offset in 0..self.len {
             let index = (start + offset) % self.config.capacity;
             if let Some(record) = &self.records[index] {
@@ -2430,27 +2005,14 @@ impl MemoryBank {
         }
         records
     }
-
     pub fn all_records_chronological(&self) -> Vec<&MemoryRecord> {
-        let mut records = self
-            .lifetime_records
-            .iter()
-            .chain(self.records.iter().flatten())
-            .collect::<Vec<_>>();
+        let mut records = self.lifetime_records.iter().chain(self.records.iter().flatten()).collect::<Vec<_>>();
         records.sort_by_key(|record| (record.source_tick.raw(), record.memory_id.raw()));
         records
     }
-
-    pub fn fast_record_for_sequence(
-        &self,
-        sequence_id: ExperienceSequenceId,
-    ) -> Option<&MemoryRecord> {
-        self.records
-            .iter()
-            .flatten()
-            .find(|record| record.source_sequence_id == sequence_id)
+    pub fn fast_record_for_sequence(&self, sequence_id: ExperienceSequenceId) -> Option<&MemoryRecord> {
+        self.records.iter().flatten().find(|record| record.source_sequence_id == sequence_id)
     }
-
     pub fn memory_id_for_sleep_sequence(
         &self,
         sequence_id: ExperienceSequenceId,
@@ -2465,10 +2027,11 @@ impl MemoryBank {
             }
             return Ok(Some(record.memory_id));
         }
-
-        let exact_sequence = self.candidate_store.records.values().find(|record| {
-            record.source_sequence_id == sequence_id && record.organism_id_raw == organism_id.raw()
-        });
+        let exact_sequence = self
+            .candidate_store
+            .records
+            .values()
+            .find(|record| record.source_sequence_id == sequence_id && record.organism_id_raw == organism_id.raw());
         if let Some(record) = exact_sequence {
             if record.family_raw != u16::from(family.raw())
                 || (record.observation_count == 1 && record.action_id_raw != action_id.raw())
@@ -2477,7 +2040,6 @@ impl MemoryBank {
             }
             return Ok(Some(record.memory_id));
         }
-
         // Candidate-memory merging preserves the retained observation's
         // first tick/action but advances source_sequence_id to the newest
         // observation. That makes the retained first observation the only
@@ -2497,7 +2059,6 @@ impl MemoryBank {
         }
         Ok(Some(record.memory_id))
     }
-
     pub fn memory_ids_for_sleep(
         &mut self,
         source_sequences: &[ExperienceSequenceId],
@@ -2517,7 +2078,6 @@ impl MemoryBank {
         {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
-
         // Candidate memory bounded its retained records during observation;
         // this path only resolves their identities. The legacy lifetime
         // promotion limit cannot cap the number of replay events.
@@ -2556,7 +2116,6 @@ impl MemoryBank {
         {
             return Err(ScaffoldContractError::MemoryModeConflict);
         }
-
         let mut seen_sequences = std::collections::BTreeSet::new();
         let fast_records = self.records_chronological();
         let mut selected = Vec::with_capacity(source_sequences.len());
@@ -2571,41 +2130,30 @@ impl MemoryBank {
                 .ok_or(ScaffoldContractError::MissingPhaseData)?;
             selected.push((*record).clone());
         }
-
-        let selected_ids = selected
-            .iter()
-            .map(|record| record.memory_id)
-            .collect::<Vec<_>>();
-        let selected_id_set = selected_ids
-            .iter()
-            .map(|memory_id| memory_id.raw())
-            .collect::<std::collections::BTreeSet<_>>();
+        let selected_ids = selected.iter().map(|record| record.memory_id).collect::<Vec<_>>();
+        let selected_id_set =
+            selected_ids.iter().map(|memory_id| memory_id.raw()).collect::<std::collections::BTreeSet<_>>();
         let remaining = fast_records
             .into_iter()
             .filter(|record| !selected_id_set.contains(&record.memory_id.raw()))
             .cloned()
             .collect::<Vec<_>>();
-
         let mut lifetime = self.lifetime_records.clone();
         lifetime.extend(selected);
         lifetime.sort_by_key(|record| (record.source_tick.raw(), record.memory_id.raw()));
         if lifetime.len() > self.config.capacity {
             let overflow = lifetime.len() - self.config.capacity;
-            let removable = lifetime
-                .iter()
-                .take(overflow)
-                .all(|record| !selected_id_set.contains(&record.memory_id.raw()));
+            let removable =
+                lifetime.iter().take(overflow).all(|record| !selected_id_set.contains(&record.memory_id.raw()));
             if !removable {
                 return Err(ScaffoldContractError::ScalarOutOfRange);
             }
             lifetime.drain(..overflow);
         }
-
         self.replace_with_consolidated_records(remaining)?;
         self.lifetime_records = lifetime;
         Ok(selected_ids)
     }
-
     pub fn replace_with_consolidated_records(
         &mut self,
         records: Vec<MemoryRecord>,
@@ -2630,35 +2178,21 @@ impl MemoryBank {
         }
         Ok(())
     }
-
     fn record_by_id(&self, memory_id: MemoryId) -> Option<&MemoryRecord> {
-        self.lifetime_records
-            .iter()
-            .chain(self.records.iter().flatten())
-            .find(|record| record.memory_id == memory_id)
+        self.lifetime_records.iter().chain(self.records.iter().flatten()).find(|record| record.memory_id == memory_id)
     }
-
-    fn validate_monotonic_insert(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate_monotonic_insert(&self, organism_id: OrganismId, tick: Tick) -> Result<(), ScaffoldContractError> {
         organism_id.validate()?;
-        if let Some((_, previous)) = self
-            .last_inserted_ticks
-            .iter()
-            .find(|(known_organism, _)| *known_organism == organism_id)
+        if let Some((_, previous)) =
+            self.last_inserted_ticks.iter().find(|(known_organism, _)| *known_organism == organism_id)
         {
             Tick::validate_monotonic(*previous, tick)?;
         }
         Ok(())
     }
-
     fn record_last_tick(&mut self, organism_id: OrganismId, tick: Tick) {
-        if let Some((_, previous)) = self
-            .last_inserted_ticks
-            .iter_mut()
-            .find(|(known_organism, _)| *known_organism == organism_id)
+        if let Some((_, previous)) =
+            self.last_inserted_ticks.iter_mut().find(|(known_organism, _)| *known_organism == organism_id)
         {
             *previous = tick;
         } else {
@@ -2670,10 +2204,9 @@ impl MemoryBank {
 mod candidate_recall;
 
 use candidate_recall::{
-    candidate_record_from_patch, compatible_memory_outcomes, corroborated_retrieval,
-    family_similarity, meaningful_memory_event, merge_candidate_records, neighbor_family_keys,
-    neighbor_target_keys, recall_family_channel, recall_target_channel, retention_priority,
-    target_recall_features,
+    candidate_record_from_patch, compatible_memory_outcomes, corroborated_retrieval, family_similarity,
+    meaningful_memory_event, merge_candidate_records, neighbor_family_keys, neighbor_target_keys,
+    recall_family_channel, recall_target_channel, retention_priority, target_recall_features,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2695,10 +2228,7 @@ impl Validate for MemoryConsolidationBatch {
 }
 
 pub trait MemoryConsolidator {
-    fn consolidate(
-        &self,
-        batch: MemoryConsolidationBatch,
-    ) -> Result<Vec<MemoryRecord>, ScaffoldContractError>;
+    fn consolidate(&self, batch: MemoryConsolidationBatch) -> Result<Vec<MemoryRecord>, ScaffoldContractError>;
 }
 
 #[derive(Default)]
@@ -2718,7 +2248,6 @@ impl WeightedOutcomeSummary {
         self.pain_delta += summary.pain_delta.raw() * weight;
         self.energy_delta += summary.energy_delta.raw() * weight;
     }
-
     fn finish(self) -> Result<MemoryOutcomeSummary, ScaffoldContractError> {
         Ok(MemoryOutcomeSummary {
             success_likelihood: NormalizedScalar::new(self.success_likelihood.clamp(0.0, 1.0))?,
@@ -2787,11 +2316,7 @@ fn legacy_diagnostic_features(
         velocity.angular.z.clamp(-1.0, 1.0),
     ]);
     for raw_kind in 0..9 {
-        encoded.push(if patch.decision().selected_action.kind.raw() == raw_kind {
-            1.0
-        } else {
-            0.0
-        });
+        encoded.push(if patch.decision().selected_action.kind.raw() == raw_kind { 1.0 } else { 0.0 });
     }
     if let Some(candidate) = pre_action
         .perception()
@@ -2828,25 +2353,13 @@ fn normalized_dot(query: &[f32], record: &[f32]) -> Result<f32, ScaffoldContract
 }
 
 fn max_affordance(pre_action: &PreActionSnapshot) -> f32 {
-    pre_action
-        .sensory()
-        .channels
-        .visual_affordance
-        .iter()
-        .copied()
-        .fold(0.0, f32::max)
+    pre_action.sensory().channels.visual_affordance.iter().copied().fold(0.0, f32::max)
 }
 
 fn social_biases(pre_action: &PreActionSnapshot) -> (f32, f32) {
     let mut trust = 0.0_f32;
     let mut fear = 0.0_f32;
-    for agent in pre_action
-        .sensory()
-        .social_context
-        .nearest_agents
-        .iter()
-        .flatten()
-    {
+    for agent in pre_action.sensory().social_context.nearest_agents.iter().flatten() {
         let weighted_affinity = agent.affinity.raw() * agent.proximity.raw();
         trust = trust.max(weighted_affinity.max(0.0));
         fear = fear.max((-weighted_affinity).max(0.0));

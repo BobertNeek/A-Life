@@ -76,14 +76,8 @@ fn preference_inner(
     validation: u64,
 ) -> Result<RoutePreference, String> {
     // Validated path counts one token access; all slot/candidate checks remain below.
-    let mut work = RouteWork {
-        validation_checks: validation,
-        ..Default::default()
-    };
-    if slots.len() > alife_core::MAX_GROUNDED_OBJECT_SLOTS
-        || candidates.len() > 32
-        || !gaze_yaw.is_finite()
-    {
+    let mut work = RouteWork { validation_checks: validation, ..Default::default() };
+    if slots.len() > alife_core::MAX_GROUNDED_OBJECT_SLOTS || candidates.len() > 32 || !gaze_yaw.is_finite() {
         return Err("invalid route inputs".into());
     }
     let mut current = None;
@@ -113,18 +107,9 @@ fn preference_inner(
         let blocked = current.map_or(0, |n| n.exit_blocks[bin]);
         let not_goal = map.goal() != Some(s.tracked_object_id);
         let uncertainty = ((1.0 - s.confidence.raw()) * 1024.0) as u32;
-        let key = (
-            attempts,
-            blocked,
-            uncertainty,
-            not_goal,
-            s.tracked_object_id.raw(),
-        );
+        let key = (attempts, blocked, uncertainty, not_goal, s.tracked_object_id.raw());
         work.comparisons += 1;
-        if best
-            .as_ref()
-            .is_none_or(|b| key < (b.0, b.1, b.2, b.3, b.4))
-        {
+        if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2, b.3, b.4)) {
             best = Some((
                 attempts,
                 blocked,
@@ -168,8 +153,7 @@ fn preference_inner(
                     continue;
                 }
                 // Blocked counts penalize links; fewer visits prioritizes less repeated routes.
-                let uncertainty =
-                    ((1.0 - (e.confidence() * n.confidence).clamp(0.0, 1.0)) * 1024.0) as u32;
+                let uncertainty = ((1.0 - (e.confidence() * n.confidence).clamp(0.0, 1.0)) * 1024.0) as u32;
                 let key = (uncertainty, n.visits, n.id);
                 work.comparisons += 1;
                 if chosen.as_ref().is_none_or(|c| key < (c.0, c.1, c.2)) {

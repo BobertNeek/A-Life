@@ -234,9 +234,7 @@ pub fn creature_visual_snapshot_from_parts_with_appearance(
     Ok(snapshot)
 }
 
-fn creature_visual_cues(
-    homeostasis: &HomeostaticSnapshot,
-) -> Result<CreatureVisualCueSet, ScaffoldContractError> {
+fn creature_visual_cues(homeostasis: &HomeostaticSnapshot) -> Result<CreatureVisualCueSet, ScaffoldContractError> {
     Ok(CreatureVisualCueSet {
         hunger: CreatureVisualCue::new(homeostasis.drives.hunger, [0.18, 0.78, 0.30, 1.0])?,
         fatigue: CreatureVisualCue::new(homeostasis.drives.fatigue, [0.48, 0.52, 0.90, 1.0])?,
@@ -244,10 +242,7 @@ fn creature_visual_cues(
         pain: CreatureVisualCue::new(homeostasis.drives.pain, [0.92, 0.16, 0.18, 1.0])?,
         curiosity: CreatureVisualCue::new(homeostasis.drives.curiosity, [0.96, 0.84, 0.20, 1.0])?,
         energy: CreatureVisualCue::new(homeostasis.drives.brain_atp, [0.20, 0.62, 0.95, 1.0])?,
-        sleep_pressure: CreatureVisualCue::new(
-            homeostasis.hormones.sleep_pressure,
-            [0.52, 0.44, 0.86, 1.0],
-        )?,
+        sleep_pressure: CreatureVisualCue::new(homeostasis.hormones.sleep_pressure, [0.52, 0.44, 0.86, 1.0])?,
     })
 }
 
@@ -313,15 +308,11 @@ pub(crate) fn creature_expression_state(
     }
 }
 
-fn creature_base_rgba(
-    homeostasis: &HomeostaticSnapshot,
-) -> Result<[f32; 4], ScaffoldContractError> {
+fn creature_base_rgba(homeostasis: &HomeostaticSnapshot) -> Result<[f32; 4], ScaffoldContractError> {
     Ok([
         bounded01(0.22 + homeostasis.drives.brain_atp * 0.20 - homeostasis.drives.pain * 0.08)?,
         bounded01(0.40 + homeostasis.drives.curiosity * 0.18 - homeostasis.drives.fear * 0.10)?,
-        bounded01(
-            0.64 + homeostasis.hormones.serotonin * 0.14 - homeostasis.drives.fatigue * 0.12,
-        )?,
+        bounded01(0.64 + homeostasis.hormones.serotonin * 0.14 - homeostasis.drives.fatigue * 0.12)?,
         1.0,
     ])
 }
@@ -344,17 +335,12 @@ const fn action_intent_rgba(action_kind: Option<ActionKind>) -> [f32; 4] {
         Some(ActionKind::Interact) | Some(ActionKind::Hold) => [0.20, 0.88, 0.38, 1.0],
         Some(ActionKind::Inspect | ActionKind::Look) => [0.96, 0.84, 0.28, 1.0],
         Some(ActionKind::Rest) => [0.50, 0.46, 0.86, 1.0],
-        Some(ActionKind::Vocalize) | Some(ActionKind::Write) | Some(ActionKind::Gesture) => {
-            [0.76, 0.58, 0.96, 1.0]
-        }
+        Some(ActionKind::Vocalize) | Some(ActionKind::Write) | Some(ActionKind::Gesture) => [0.76, 0.58, 0.96, 1.0],
         Some(ActionKind::Idle) | None => [0.62, 0.66, 0.70, 1.0],
     }
 }
 
-fn facing_from_target(
-    position: Vec3f,
-    target_position: Option<Vec3f>,
-) -> Result<Vec3f, ScaffoldContractError> {
+fn facing_from_target(position: Vec3f, target_position: Option<Vec3f>) -> Result<Vec3f, ScaffoldContractError> {
     let Some(target) = target_position else {
         return Ok(Vec3f::new(1.0, 0.0, 0.0));
     };
@@ -380,4 +366,35 @@ fn validate_rgba(rgba: [f32; 4]) -> Result<(), ScaffoldContractError> {
         NormalizedScalar::new(channel)?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreatureRootPose {
+    pub translation: [f32; 3],
+    pub rotation_xyz: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+pub fn creature_root_pose(animation: CreatureAnimationState, wave: f32, lateral: f32) -> CreatureRootPose {
+    let wave = wave.clamp(-1.0, 1.0);
+    let lateral = lateral.clamp(-1.0, 1.0);
+    let (translation, rotation_xyz) = match animation {
+        CreatureAnimationState::Sleeping => ([0.0, -0.38 + wave.abs() * 0.012, 0.02], [0.08, wave * 0.025, 1.28]),
+        CreatureAnimationState::Resting => ([0.0, -0.20 + wave.abs() * 0.018, 0.02], [-0.18, wave * 0.04, 0.0]),
+        CreatureAnimationState::Afraid => {
+            ([lateral * 0.035, wave.abs() * 0.025, wave * 0.018], [0.0, lateral * 0.12, lateral * 0.04])
+        }
+        CreatureAnimationState::Hurt => {
+            ([lateral * 0.025, -0.08 + wave.abs() * 0.018, 0.0], [0.10, lateral * 0.08, lateral * 0.15])
+        }
+        CreatureAnimationState::Curious | CreatureAnimationState::Inspecting => {
+            ([0.0, wave.abs() * 0.07, 0.0], [-0.04, wave * 0.20, 0.0])
+        }
+        CreatureAnimationState::Moving => ([0.0, wave.abs() * 0.11, 0.0], [0.0, wave * 0.14, lateral * 0.025]),
+        CreatureAnimationState::Interacting | CreatureAnimationState::Signaling => {
+            ([0.0, wave.abs() * 0.08, 0.0], [0.0, wave * 0.25, 0.0])
+        }
+        CreatureAnimationState::Idle => ([0.0, wave * 0.025, 0.0], [wave * 0.012, wave * 0.045, 0.0]),
+    };
+    CreatureRootPose { translation, rotation_xyz, scale: [1.0; 3] }
 }

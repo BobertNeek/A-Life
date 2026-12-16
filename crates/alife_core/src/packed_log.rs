@@ -7,10 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_finite, validate_finite_slice, ActionKind, BrainScaleTier,
-    DriveSnapshot, EndocrineSnapshot, ExperiencePatch, PhysicalContactKind, ScaffoldContractError,
-    SchemaKind, SchemaVersions, SensorProfileId, SensorProfileIdentity, TeacherPerceptionChannel,
-    Validate,
+    ensure_current_version, validate_finite, validate_finite_slice, ActionKind, BrainScaleTier, DriveSnapshot,
+    EndocrineSnapshot, ExperiencePatch, PhysicalContactKind, ScaffoldContractError, SchemaKind, SchemaVersions,
+    SensorProfileId, SensorProfileIdentity, TeacherPerceptionChannel, Validate,
 };
 
 pub const PACKED_EXPERIENCE_SCHEMA_VERSION: u16 = SchemaVersions::CURRENT.packed_log.0;
@@ -57,19 +56,14 @@ pub struct SideBufferSpan {
 }
 
 impl SideBufferSpan {
-    pub const EMPTY: Self = Self {
-        offset: 0,
-        count: 0,
-    };
+    pub const EMPTY: Self = Self { offset: 0, count: 0 };
 
     pub const fn new(offset: u32, count: u32) -> Self {
         Self { offset, count }
     }
 
     pub fn end(self) -> Result<u32, ScaffoldContractError> {
-        self.offset
-            .checked_add(self.count)
-            .ok_or(ScaffoldContractError::PackedLogSideBufferOverflow)
+        self.offset.checked_add(self.count).ok_or(ScaffoldContractError::PackedLogSideBufferOverflow)
     }
 
     pub fn validate_against_len(self, len: u32) -> Result<(), ScaffoldContractError> {
@@ -139,8 +133,7 @@ impl PackedSideBufferSpans {
     }
 
     pub fn validate_against_len(self, len: usize) -> Result<(), ScaffoldContractError> {
-        let len =
-            u32::try_from(len).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
+        let len = u32::try_from(len).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
         for span in self.all() {
             span.validate_against_len(len)?;
         }
@@ -213,10 +206,7 @@ impl PackedExperienceFrame {
         if actual == Self::SCHEMA_VERSION {
             Ok(())
         } else {
-            Err(ScaffoldContractError::PackedLogSchemaMismatch {
-                expected: Self::SCHEMA_VERSION,
-                actual,
-            })
+            Err(ScaffoldContractError::PackedLogSchemaMismatch { expected: Self::SCHEMA_VERSION, actual })
         }
     }
 
@@ -243,13 +233,9 @@ impl PackedExperienceFrame {
             },
             reward_valence: self.reward_valence,
             salience_summary: self.salience_summary,
-            side_buffer_record_count: self.side_buffer_spans.all().iter().try_fold(
-                0u32,
-                |acc, span| {
-                    acc.checked_add(span.count)
-                        .ok_or(ScaffoldContractError::PackedLogSideBufferOverflow)
-                },
-            )?,
+            side_buffer_record_count: self.side_buffer_spans.all().iter().try_fold(0u32, |acc, span| {
+                acc.checked_add(span.count).ok_or(ScaffoldContractError::PackedLogSideBufferOverflow)
+            })?,
         })
     }
 }
@@ -365,14 +351,8 @@ impl PackedSideBufferRecord {
         values: [f32; 4],
         flags: u32,
     ) -> Result<Self, ScaffoldContractError> {
-        let record = Self {
-            schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION,
-            kind,
-            primary_id,
-            secondary_id,
-            values,
-            flags,
-        };
+        let record =
+            Self { schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION, kind, primary_id, secondary_id, values, flags };
         record.validate_contract()?;
         Ok(record)
     }
@@ -392,9 +372,7 @@ pub struct PackedSideBuffers {
 }
 
 impl PackedSideBuffers {
-    pub fn from_records(
-        records: Vec<PackedSideBufferRecord>,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_records(records: Vec<PackedSideBufferRecord>) -> Result<Self, ScaffoldContractError> {
         let buffers = Self { records };
         buffers.validate_contract()?;
         Ok(buffers)
@@ -439,9 +417,7 @@ impl Validate for PackedExperienceRecord {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.frame.validate_contract()?;
         self.side_buffers.validate_contract()?;
-        self.frame
-            .side_buffer_spans
-            .validate_against_len(self.side_buffers.len())?;
+        self.frame.side_buffer_spans.validate_against_len(self.side_buffers.len())?;
         Ok(())
     }
 }
@@ -453,9 +429,7 @@ pub struct ExperiencePacker {
 
 impl Default for ExperiencePacker {
     fn default() -> Self {
-        Self {
-            max_side_buffer_records: PACKED_LOG_DEFAULT_SIDE_BUFFER_CAPACITY_RECORDS,
-        }
+        Self { max_side_buffer_records: PACKED_LOG_DEFAULT_SIDE_BUFFER_CAPACITY_RECORDS }
     }
 }
 
@@ -464,19 +438,14 @@ impl ExperiencePacker {
         if max_side_buffer_records > u32::MAX as usize {
             return Err(ScaffoldContractError::PackedLogSideBufferOverflow);
         }
-        Ok(Self {
-            max_side_buffer_records,
-        })
+        Ok(Self { max_side_buffer_records })
     }
 
     pub const fn max_side_buffer_records(self) -> usize {
         self.max_side_buffer_records
     }
 
-    pub fn pack(
-        &self,
-        patch: &ExperiencePatch,
-    ) -> Result<PackedExperienceRecord, ScaffoldContractError> {
+    pub fn pack(&self, patch: &ExperiencePatch) -> Result<PackedExperienceRecord, ScaffoldContractError> {
         patch.validate_contract()?;
         let pre = patch.pre_action();
         let decision = patch.decision();
@@ -484,30 +453,22 @@ impl ExperiencePacker {
         let selected = decision.selected_action;
         let heuristic_pre = match pre.evidence_kind() {
             crate::EvidenceKind::HeuristicBaseline => Some(pre.heuristic_evidence()?),
-            crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => {
-                None
-            }
+            crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => None,
         };
 
         let mut builder = SideBufferBuilder::new(self.max_side_buffer_records);
         let visible_entities = builder.capture(|builder| append_visible_entities(builder, pre))?;
-        let touched_entities =
-            builder.capture(|builder| append_touched_entities(builder, outcome))?;
+        let touched_entities = builder.capture(|builder| append_touched_entities(builder, outcome))?;
         let heard_tokens = builder.capture(|builder| append_heard_tokens(builder, pre))?;
-        let salience_clusters =
-            builder.capture(|builder| append_salience_clusters(builder, pre))?;
+        let salience_clusters = builder.capture(|builder| append_salience_clusters(builder, pre))?;
         let memory_links = builder.capture(|builder| append_memory_links(builder, outcome))?;
         let concept_links = builder.capture(|builder| append_concept_links(builder, outcome))?;
-        let ranked_action_proposals =
-            builder.capture(|builder| append_ranked_action_proposals(builder, decision))?;
-        let arbitration_details =
-            builder.capture(|builder| append_arbitration_details(builder, decision))?;
+        let ranked_action_proposals = builder.capture(|builder| append_ranked_action_proposals(builder, decision))?;
+        let arbitration_details = builder.capture(|builder| append_arbitration_details(builder, decision))?;
         let semantic_codes = builder.capture(|builder| append_semantic_codes(builder, pre))?;
         let gaussian_refs = builder.capture(|builder| append_gaussian_refs(builder, pre))?;
-        let teacher_school_refs =
-            builder.capture(|builder| append_teacher_school_refs(builder, decision, outcome))?;
-        let diagnostic_extras =
-            builder.capture(|builder| append_diagnostic_extras(builder, decision, outcome))?;
+        let teacher_school_refs = builder.capture(|builder| append_teacher_school_refs(builder, decision, outcome))?;
+        let diagnostic_extras = builder.capture(|builder| append_diagnostic_extras(builder, decision, outcome))?;
 
         let side_buffer_spans = PackedSideBufferSpans {
             visible_entities,
@@ -524,10 +485,7 @@ impl ExperiencePacker {
             diagnostic_extras,
         };
 
-        let target_position = selected
-            .target_position
-            .unwrap_or(crate::Vec3f::ZERO)
-            .to_array();
+        let target_position = selected.target_position.unwrap_or(crate::Vec3f::ZERO).to_array();
         let target_entity_id = selected.target_entity.map_or(0, |id| id.raw());
         let flags = build_flags(patch);
         let side_buffers = PackedSideBuffers::from_records(builder.into_records())?;
@@ -546,9 +504,7 @@ impl ExperiencePacker {
             decision_tick: decision.decision_tick.raw(),
             outcome_tick: outcome.outcome_tick.raw(),
             brain_class_id: pre.brain_class_id()?.raw(),
-            brain_scale_tier_code: heuristic_pre.map_or(0, |evidence| {
-                brain_scale_tier_code(evidence.brain_scale_tier)
-            }),
+            brain_scale_tier_code: heuristic_pre.map_or(0, |evidence| brain_scale_tier_code(evidence.brain_scale_tier)),
             selected_action_kind_code: action_kind_code(selected.kind),
             reserved_kind: 0,
             selected_action_id: selected.action_id.raw(),
@@ -574,20 +530,14 @@ impl ExperiencePacker {
             energy_delta: outcome.energy_delta.raw(),
             prediction_error: outcome.prediction_error.raw(),
             salience_summary: salience_summary(patch)?,
-            memory_expected_valence: heuristic_pre.map_or(0.0, |evidence| {
-                evidence.memory_expectancy.expected_valence.raw()
-            }),
-            memory_salience_hint: heuristic_pre.map_or(0.0, |evidence| {
-                evidence.memory_expectancy.salience_hint.raw()
-            }),
+            memory_expected_valence: heuristic_pre
+                .map_or(0.0, |evidence| evidence.memory_expectancy.expected_valence.raw()),
+            memory_salience_hint: heuristic_pre.map_or(0.0, |evidence| evidence.memory_expectancy.salience_hint.raw()),
             side_buffer_spans,
             reserved: [0; PACKED_EXPERIENCE_FRAME_RESERVED_U32S],
         };
 
-        let record = PackedExperienceRecord {
-            frame,
-            side_buffers,
-        };
+        let record = PackedExperienceRecord { frame, side_buffers };
         record.validate_contract()?;
         Ok(record)
     }
@@ -601,10 +551,7 @@ pub struct PackedLogEntryRef {
 }
 
 pub trait PackedExperienceSink {
-    fn append(
-        &mut self,
-        record: PackedExperienceRecord,
-    ) -> Result<PackedLogEntryRef, ScaffoldContractError>;
+    fn append(&mut self, record: PackedExperienceRecord) -> Result<PackedLogEntryRef, ScaffoldContractError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -616,22 +563,14 @@ pub struct InMemoryPackedExperienceLog {
 }
 
 impl InMemoryPackedExperienceLog {
-    pub fn bounded(
-        max_frames: usize,
-        max_side_records: usize,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn bounded(max_frames: usize, max_side_records: usize) -> Result<Self, ScaffoldContractError> {
         if max_frames > u32::MAX as usize {
             return Err(ScaffoldContractError::PackedLogFrameCapacityExceeded);
         }
         if max_side_records > u32::MAX as usize {
             return Err(ScaffoldContractError::PackedLogSideBufferOverflow);
         }
-        Ok(Self {
-            frames: Vec::new(),
-            side_records: Vec::new(),
-            max_frames,
-            max_side_records,
-        })
+        Ok(Self { frames: Vec::new(), side_records: Vec::new(), max_frames, max_side_records })
     }
 
     pub fn frames(&self) -> &[PackedExperienceFrame] {
@@ -644,10 +583,7 @@ impl InMemoryPackedExperienceLog {
 }
 
 impl PackedExperienceSink for InMemoryPackedExperienceLog {
-    fn append(
-        &mut self,
-        record: PackedExperienceRecord,
-    ) -> Result<PackedLogEntryRef, ScaffoldContractError> {
+    fn append(&mut self, record: PackedExperienceRecord) -> Result<PackedLogEntryRef, ScaffoldContractError> {
         record.validate_contract()?;
         if self.frames.len() == self.max_frames {
             return Err(ScaffoldContractError::PackedLogFrameCapacityExceeded);
@@ -657,22 +593,17 @@ impl PackedExperienceSink for InMemoryPackedExperienceLog {
             return Err(ScaffoldContractError::PackedLogSideBufferOverflow);
         }
 
-        let frame_index = u32::try_from(self.frames.len())
-            .map_err(|_| ScaffoldContractError::PackedLogFrameCapacityExceeded)?;
-        let side_buffer_offset = u32::try_from(self.side_records.len())
-            .map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
-        let side_buffer_count = u32::try_from(side_count)
-            .map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
+        let frame_index =
+            u32::try_from(self.frames.len()).map_err(|_| ScaffoldContractError::PackedLogFrameCapacityExceeded)?;
+        let side_buffer_offset =
+            u32::try_from(self.side_records.len()).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
+        let side_buffer_count =
+            u32::try_from(side_count).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
 
         self.frames.push(record.frame);
-        self.side_records
-            .extend_from_slice(record.side_buffers.records());
+        self.side_records.extend_from_slice(record.side_buffers.records());
 
-        Ok(PackedLogEntryRef {
-            frame_index,
-            side_buffer_offset,
-            side_buffer_count,
-        })
+        Ok(PackedLogEntryRef { frame_index, side_buffer_offset, side_buffer_count })
     }
 }
 
@@ -683,21 +614,17 @@ struct SideBufferBuilder {
 
 impl SideBufferBuilder {
     fn new(capacity: usize) -> Self {
-        Self {
-            records: Vec::new(),
-            capacity,
-        }
+        Self { records: Vec::new(), capacity }
     }
 
     fn capture(
         &mut self,
         append: impl FnOnce(&mut Self) -> Result<(), ScaffoldContractError>,
     ) -> Result<SideBufferSpan, ScaffoldContractError> {
-        let offset = u32::try_from(self.records.len())
-            .map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
+        let offset =
+            u32::try_from(self.records.len()).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
         append(self)?;
-        let end = u32::try_from(self.records.len())
-            .map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
+        let end = u32::try_from(self.records.len()).map_err(|_| ScaffoldContractError::PackedLogSideBufferOverflow)?;
         Ok(SideBufferSpan::new(offset, end.saturating_sub(offset)))
     }
 
@@ -728,12 +655,7 @@ fn append_visible_entities(
             PackedSideBufferKind::VisibleEntity,
             primary_id,
             agent.agent_id.raw(),
-            [
-                agent.relative_position.x,
-                agent.relative_position.y,
-                agent.relative_position.z,
-                agent.proximity.raw(),
-            ],
+            [agent.relative_position.x, agent.relative_position.y, agent.relative_position.z, agent.proximity.raw()],
             flags,
         )?)?;
     }
@@ -777,10 +699,7 @@ fn append_heard_tokens(
     Ok(())
 }
 
-fn append_heard_token(
-    builder: &mut SideBufferBuilder,
-    token: crate::HeardToken,
-) -> Result<(), ScaffoldContractError> {
+fn append_heard_token(builder: &mut SideBufferBuilder, token: crate::HeardToken) -> Result<(), ScaffoldContractError> {
     let mut flags = 0;
     let secondary_id = if let Some(speaker_id) = token.speaker_id {
         flags |= SIDE_RECORD_FLAG_ORGANISM_ID;
@@ -792,34 +711,22 @@ fn append_heard_token(
         0
     };
     if let Some(channel) = token.teacher_channel {
-        flags |=
-            SIDE_RECORD_FLAG_HAS_TEACHER_CHANNEL | (u32::from(teacher_channel_code(channel)) << 16);
+        flags |= SIDE_RECORD_FLAG_HAS_TEACHER_CHANNEL | (u32::from(teacher_channel_code(channel)) << 16);
     }
     builder.push(PackedSideBufferRecord::new(
         PackedSideBufferKind::HeardToken,
         u64::from(token.token_id),
         secondary_id,
-        [
-            token.source_position.x,
-            token.source_position.y,
-            token.source_position.z,
-            token.confidence.raw(),
-        ],
+        [token.source_position.x, token.source_position.y, token.source_position.z, token.confidence.raw()],
         flags,
     )?)?;
-    let (addressee_id, context_flags) = token.addressee.map_or((0, 0), |addressee| {
-        (addressee.raw(), SIDE_RECORD_FLAG_ORGANISM_ID)
-    });
+    let (addressee_id, context_flags) =
+        token.addressee.map_or((0, 0), |addressee| (addressee.raw(), SIDE_RECORD_FLAG_ORGANISM_ID));
     builder.push(PackedSideBufferRecord::new(
         PackedSideBufferKind::HeardUtteranceContext,
         token.utterance_id.raw(),
         addressee_id,
-        [
-            f32::from(token.sequence_position),
-            token.source_kind as u8 as f32,
-            0.0,
-            0.0,
-        ],
+        [f32::from(token.sequence_position), token.source_kind as u8 as f32, 0.0, 0.0],
         context_flags,
     )?)
 }
@@ -845,12 +752,7 @@ fn append_salience_clusters(
                 PackedSideBufferKind::SalienceCluster,
                 cluster.cluster_id.raw(),
                 context.egocentric_bin_hash,
-                [
-                    cluster.salience.raw(),
-                    cluster.distance_meters,
-                    context.confidence.raw(),
-                    0.0,
-                ],
+                [cluster.salience.raw(), cluster.distance_meters, context.confidence.raw(), 0.0],
                 PackedSideBufferKind::GaussianRef.code().into(),
             )?)?;
         }
@@ -879,11 +781,7 @@ fn append_concept_links(
     outcome: &crate::PostActionOutcome,
 ) -> Result<(), ScaffoldContractError> {
     for hint in &outcome.concept_hints {
-        let flags = if hint.contradiction_observed {
-            SIDE_RECORD_FLAG_CONTRADICTION
-        } else {
-            0
-        };
+        let flags = if hint.contradiction_observed { SIDE_RECORD_FLAG_CONTRADICTION } else { 0 };
         builder.push(PackedSideBufferRecord::new(
             PackedSideBufferKind::ConceptLink,
             hint.concept_id.raw(),
@@ -901,9 +799,7 @@ fn append_ranked_action_proposals(
 ) -> Result<(), ScaffoldContractError> {
     let evidence = match decision.evidence_kind() {
         crate::EvidenceKind::HeuristicBaseline => decision.heuristic_evidence()?,
-        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => {
-            return Ok(())
-        }
+        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => return Ok(()),
     };
     for ranked in &evidence.ranked_top_proposals {
         builder.push(ranked_action_record(*ranked, 0)?)?;
@@ -922,12 +818,7 @@ fn ranked_action_record(
         PackedSideBufferKind::RankedActionProposal,
         u64::from(ranked.proposal.action_id.raw()),
         ranked.proposal_index as u64,
-        [
-            ranked.final_score,
-            ranked.proposal.score,
-            ranked.proposal.confidence.raw(),
-            ranked.proposal.salience.raw(),
-        ],
+        [ranked.final_score, ranked.proposal.score, ranked.proposal.confidence.raw(), ranked.proposal.salience.raw()],
         flags | (u32::from(action_kind_code(ranked.proposal.kind)) << 16),
     )
 }
@@ -938,40 +829,26 @@ fn append_arbitration_details(
 ) -> Result<(), ScaffoldContractError> {
     let trace = match decision.evidence_kind() {
         crate::EvidenceKind::HeuristicBaseline => &decision.heuristic_evidence()?.arbitration_trace,
-        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => {
-            return Ok(())
-        }
+        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => return Ok(()),
     };
     builder.push(PackedSideBufferRecord::new(
         PackedSideBufferKind::ArbitrationDetail,
         trace.trace_ref.raw(),
-        trace
-            .wta_result
-            .selected_action_id
-            .map_or(0, |id| id.raw())
-            .into(),
+        trace.wta_result.selected_action_id.map_or(0, |id| id.raw()).into(),
         [
             trace.wta_result.selected_score,
             trace.score_threshold,
             trace.confidence_threshold,
             trace.tied_proposal_indices.len() as f32,
         ],
-        trace
-            .wta_result
-            .selected_proposal_index
-            .map_or(0, |index| index as u32),
+        trace.wta_result.selected_proposal_index.map_or(0, |index| index as u32),
     )?)?;
     for suppressed in &trace.suppressed_proposals {
         builder.push(PackedSideBufferRecord::new(
             PackedSideBufferKind::ArbitrationDetail,
             trace.trace_ref.raw(),
             suppressed.proposal_index as u64,
-            [
-                suppression_reason_code(suppressed.reason).into(),
-                0.0,
-                0.0,
-                0.0,
-            ],
+            [suppression_reason_code(suppressed.reason).into(), 0.0, 0.0, 0.0],
             SIDE_RECORD_FLAG_REJECTED,
         )?)?;
     }
@@ -1005,12 +882,7 @@ fn append_gaussian_refs(
             PackedSideBufferKind::GaussianRef,
             context.egocentric_bin_hash,
             u64::from(context.feature_flags.raw()),
-            [
-                context.confidence.raw(),
-                context.clusters.len() as f32,
-                0.0,
-                0.0,
-            ],
+            [context.confidence.raw(), context.clusters.len() as f32, 0.0, 0.0],
             0,
         )?)?;
         for cluster in &context.clusters {
@@ -1018,12 +890,7 @@ fn append_gaussian_refs(
                 PackedSideBufferKind::GaussianRef,
                 cluster.cluster_id.raw(),
                 context.egocentric_bin_hash,
-                [
-                    cluster.salience.raw(),
-                    cluster.distance_meters,
-                    context.confidence.raw(),
-                    0.0,
-                ],
+                [cluster.salience.raw(), cluster.distance_meters, context.confidence.raw(), 0.0],
                 context.feature_flags.raw(),
             )?)?;
         }
@@ -1041,12 +908,7 @@ fn append_teacher_school_refs(
             PackedSideBufferKind::TeacherSchoolRef,
             lesson.teacher_entity.map_or(0, |id| id.raw()),
             lesson.lesson_id,
-            [
-                teacher_response_channel_code(lesson.response_channel).into(),
-                0.0,
-                0.0,
-                0.0,
-            ],
+            [teacher_response_channel_code(lesson.response_channel).into(), 0.0, 0.0, 0.0],
             0,
         )?)?;
     }
@@ -1069,9 +931,7 @@ fn append_diagnostic_extras(
 ) -> Result<(), ScaffoldContractError> {
     let trace = match decision.evidence_kind() {
         crate::EvidenceKind::HeuristicBaseline => &decision.heuristic_evidence()?.arbitration_trace,
-        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => {
-            return Ok(())
-        }
+        crate::EvidenceKind::NeuralClosedLoopGpu | crate::EvidenceKind::NeuralClosedLoopCpu => return Ok(()),
     };
     builder.push(PackedSideBufferRecord::new(
         PackedSideBufferKind::DiagnosticExtra,
@@ -1081,17 +941,9 @@ fn append_diagnostic_extras(
             trace.suppressed_proposals.len() as f32,
             trace.tied_proposal_indices.len() as f32,
             outcome.prediction_error.raw(),
-            if outcome.contradiction_observed {
-                1.0
-            } else {
-                0.0
-            },
+            if outcome.contradiction_observed { 1.0 } else { 0.0 },
         ],
-        if outcome.contradiction_observed {
-            SIDE_RECORD_FLAG_CONTRADICTION
-        } else {
-            0
-        },
+        if outcome.contradiction_observed { SIDE_RECORD_FLAG_CONTRADICTION } else { 0 },
     )?)?;
     Ok(())
 }
@@ -1138,16 +990,11 @@ fn build_flags(patch: &ExperiencePatch) -> u32 {
 
 fn salience_summary(patch: &ExperiencePatch) -> Result<f32, ScaffoldContractError> {
     let pre = patch.pre_action();
-    let mut sum =
-        pre.sensory().channels.novelty_signal.raw() + pre.sensory().channels.pain_signal.raw();
+    let mut sum = pre.sensory().channels.novelty_signal.raw() + pre.sensory().channels.pain_signal.raw();
     let mut count = 2.0f32;
 
     if pre.evidence_kind() == crate::EvidenceKind::HeuristicBaseline {
-        sum += pre
-            .heuristic_evidence()?
-            .memory_expectancy
-            .salience_hint
-            .raw();
+        sum += pre.heuristic_evidence()?.memory_expectancy.salience_hint.raw();
         count += 1.0;
     }
 

@@ -1,16 +1,16 @@
 //! Offline acquisition evidence and separately reported curriculum credit.
-//! World physiology, chemistry, candidates, and runtime inference are unchanged.
 use crate::FoundationTrainingStep;
 use alife_core::{
-    ChannelCommand, MotorChannel, OrganismId, PhysicalActionOutcome, PhysicalContactKind, Validate,
+    ChannelCommand, MotorChannel, MotorCommandBundle, OrganismId, PhysicalActionOutcome, PhysicalContactKind, Validate,
     Vec3f, WorldEntityId,
 };
+use alife_world::{HeadlessActionIds as Id, HeadlessWorld};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const GRAB_FOOD_CURRICULUM_VERSION: u16 = 1;
 pub const GRAB_FOOD_ACQUISITION_REWARD: f32 = 0.25;
 
-/// Safe, reachable, unheld food. No setup Grab or acquisition is executed.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FoundationGrabFoodSetup {
     pub target: WorldEntityId,
@@ -57,26 +57,21 @@ pub(crate) struct FoodOwnership {
     owner: Option<OrganismId>,
     consumed: bool,
 }
-pub(crate) fn food_ownership(
-    world: &alife_world::HeadlessWorld,
-    target: WorldEntityId,
-) -> Option<FoodOwnership> {
-    world.entity(target).map(|food| FoodOwnership {
-        owner: food.carried_by,
-        consumed: food.consumed,
-    })
+
+pub(crate) fn food_ownership(world: &HeadlessWorld, target: WorldEntityId) -> Option<FoodOwnership> {
+    world.entity(target).map(|f| FoodOwnership { owner: f.carried_by, consumed: f.consumed })
 }
 
-/// Latches the first genuine learner acquisition in this newly prepared life.
-/// Release/regrab and bootstrap-only events cannot create another loss credit.
 #[derive(Debug, Default)]
 pub(crate) struct GrabRewardGate {
     first_acquisition_row: Option<usize>,
 }
+
 impl GrabRewardGate {
     pub(crate) fn observe(&mut self, row: usize) {
         self.first_acquisition_row.get_or_insert(row);
     }
+
     pub(crate) fn reward(&self, row: usize, train_rows: usize) -> f32 {
         if row < train_rows && self.first_acquisition_row == Some(row) {
             GRAB_FOOD_ACQUISITION_REWARD
@@ -86,99 +81,74 @@ impl GrabRewardGate {
     }
 }
 
-// A real transfer is not enough: credit belongs to a sampled explicit Grab.
-// Keep this predicate shared with the honest CPU sealed-receipt regression.
-pub(crate) fn selected_grab_command(
-    bundle: &alife_core::MotorCommandBundle,
-    target: WorldEntityId,
-) -> Option<&ChannelCommand> {
-    bundle.channels.iter().find(|command| {
-        command.channel == MotorChannel::Manipulation
-            && command.primitive == alife_world::HeadlessActionIds::GRAB
-            && command.target.and_then(|target| target.entity) == Some(target)
+pub(crate) fn selected_grab_command(bundle: &MotorCommandBundle, target: WorldEntityId) -> Option<&ChannelCommand> {
+    bundle.channels.iter().find(|c| {
+        c.channel == MotorChannel::Manipulation
+            && c.primitive == Id::GRAB
+            && c.target.and_then(|t| t.entity) == Some(target)
     })
 }
 
 pub(crate) fn observe_grab_acquisition(
     setup: &FoundationGrabFoodSetup,
     before: Option<FoodOwnership>,
-    world: &alife_world::HeadlessWorld,
+    world: &HeadlessWorld,
     step: &FoundationTrainingStep,
     row: usize,
 ) -> Result<Option<FoundationGrabAcquisition>> {
     let after = food_ownership(world, setup.target);
-    if before
-        != Some(FoodOwnership {
-            owner: None,
-            consumed: false,
-        })
-        || after
-            != Some(FoodOwnership {
-                owner: Some(setup.organism),
-                consumed: false,
-            })
-        || step.behavior.on_policy_log_probability().is_err()
-    {
+    let unheld = Some(FoodOwnership { owner: None, consumed: false });
+    let held = Some(FoodOwnership { owner: Some(setup.organism), consumed: false });
+    if before != unheld || after != held || step.behavior.on_policy_log_probability().is_err() {
         return Ok(None);
     }
-    let patch = &step.patch;
-    patch.validate_contract()?;
-    let evidence = patch.decision().neural_evidence()?;
-    if step.frame.organism_id() != setup.organism
-        || patch.header().organism_id != setup.organism
-        || step.behavior.organism_id != setup.organism.raw()
-        || step.behavior.tick != step.frame.tick().raw()
-        || step.behavior.frame_digest != step.frame.frame_digest()
-        || patch.pre_action().perception().frame_digest() != step.frame.frame_digest()
-        || evidence.frame_digest != step.frame.frame_digest()
-        || evidence.dispatch_generation != step.behavior.dispatch_generation
-        || patch.outcome().outcome_tick != world.tick()
-        || step.frame.tick().raw() < setup.setup_tick
+    let (p, f, b) = (&step.patch, &step.frame, &step.behavior);
+    p.validate_contract()?;
+    let ev = p.decision().neural_evidence()?;
+    let digest = f.frame_digest();
+    if f.organism_id() != setup.organism
+        || p.header().organism_id != setup.organism
+        || b.organism_id != setup.organism.raw()
+        || b.tick != f.tick().raw()
+        || b.frame_digest != digest
+        || p.pre_action().perception().frame_digest() != digest
+        || ev.frame_digest != digest
+        || ev.dispatch_generation != b.dispatch_generation
+        || p.outcome().outcome_tick != world.tick()
+        || f.tick().raw() < setup.setup_tick
     {
         return Err("Grab acquisition has inconsistent sealed learner identity/timing".into());
     }
-    let Some(bundle) = patch.selected_bundle() else {
+    let Some(cmd) = p.selected_bundle().and_then(|b| selected_grab_command(b, setup.target)) else {
         return Ok(None);
     };
-    let Some(command) = selected_grab_command(bundle, setup.target) else {
+    let Some(cand) = f.candidates().get(b.motor_indices[2] as usize) else {
         return Ok(None);
     };
-    let Some(candidate) = step
-        .frame
-        .candidates()
-        .get(step.behavior.motor_indices[2] as usize)
-    else {
-        return Ok(None);
-    };
-    if candidate.action_id != command.primitive || candidate.target.entity != Some(setup.target) {
+    if cand.action_id != cmd.primitive || cand.target.entity != Some(setup.target) {
         return Err("Grab acquisition differs from sampled GPU manipulation action".into());
     }
-    let Some(physical) = patch
-        .outcome()
-        .joint
-        .as_ref()
-        .and_then(|joint| {
-            joint.channel_outcomes.iter().find(|outcome| {
-                outcome.channel == MotorChannel::Manipulation
-                    && outcome.physical.contact == PhysicalContactKind::Touch
-                    && outcome.physical.target_entity == Some(setup.target)
-            })
+    let Some(physical) = p.outcome().joint.as_ref().and_then(|j| {
+        j.channel_outcomes.iter().find_map(|o| {
+            (o.channel == MotorChannel::Manipulation
+                && o.physical.contact == PhysicalContactKind::Touch
+                && o.physical.target_entity == Some(setup.target))
+            .then_some(o.physical)
         })
-        .map(|outcome| outcome.physical)
-    else {
+    }) else {
         return Ok(None);
     };
     Ok(Some(FoundationGrabAcquisition {
         row,
         organism: setup.organism,
         target: setup.target,
-        sequence_id: patch.header().sequence_id.raw(),
-        decision_tick: step.frame.tick().raw(),
-        outcome_tick: patch.outcome().outcome_tick.raw(),
-        owner_before: before.and_then(|state| state.owner),
-        owner_after: after.and_then(|state| state.owner),
-        consumed_after: after.is_some_and(|state| state.consumed),
-        selected_command: command.clone(),
+        sequence_id: p.header().sequence_id.raw(),
+        decision_tick: f.tick().raw(),
+        outcome_tick: p.outcome().outcome_tick.raw(),
+        owner_before: None,
+        owner_after: Some(setup.organism),
+        consumed_after: false,
+        selected_command: cmd.clone(),
         physical,
     }))
 }

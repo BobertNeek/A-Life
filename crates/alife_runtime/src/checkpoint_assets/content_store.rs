@@ -8,17 +8,18 @@ use std::{
 };
 
 use alife_world::persistence::{
-    AssetKind, AssetManifest, AssetManifestEntry, AssetPresence, GpuBrainAssetRef,
+    AssetKind, AssetManifest, AssetManifestEntry, AssetPresence, GpuBrainAssetRef, PersistenceError,
     PortableAssetDigest, PortableSaveFile, GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::GameAppShellError;
 
-#[cfg(unix)]
-use std::fs::File;
-
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn invalid(msg: impl Into<String>) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend { message: msg.into() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuCheckpointAssetStore {
@@ -30,15 +31,10 @@ impl GpuCheckpointAssetStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, GameAppShellError> {
         let root = root.into();
         if root.as_os_str().is_empty() {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint asset root is empty".to_string(),
-            });
+            return Err(invalid("GPU checkpoint asset root is empty"));
         }
         let output_budget = alife_storage::budget_for(&root)?;
-        Ok(Self {
-            root,
-            _output_budget: output_budget,
-        })
+        Ok(Self { root, _output_budget: output_budget })
     }
 
     pub fn root(&self) -> &Path {
@@ -51,12 +47,9 @@ impl GpuCheckpointAssetStore {
         value: &T,
     ) -> Result<(GpuBrainAssetRef, AssetManifestEntry), GameAppShellError> {
         validate_kind(kind)?;
-        let bytes = serde_json::to_vec(value)?;
-        self.write_serialized_json(kind, &bytes)
+        self.write_serialized_json(kind, &serde_json::to_vec(value)?)
     }
 
-    /// Publish bytes produced by the caller's typed JSON serialization. Keep
-    /// the content, collision and durability checks identical to `write_json`.
     pub(super) fn write_serialized_json(
         &self,
         kind: &'static str,
@@ -64,24 +57,16 @@ impl GpuCheckpointAssetStore {
     ) -> Result<(GpuBrainAssetRef, AssetManifestEntry), GameAppShellError> {
         validate_kind(kind)?;
         let digest = PortableAssetDigest::for_bytes(bytes);
-        let suffix = digest.0.strip_prefix("fnv1a64:").ok_or_else(|| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint digest did not use the portable digest ABI".to_string(),
-            }
-        })?;
+        let suffix = digest
+            .0
+            .strip_prefix("fnv1a64:")
+            .ok_or_else(|| invalid("GPU checkpoint digest did not use the portable digest ABI"))?;
         let asset_id = format!("gpu-brain.{kind}.{suffix}");
         let relative_path = format!("gpu-brain/{kind}-{suffix}.json");
-        let destination = self.root.join(&relative_path);
-        write_content_addressed(&destination, bytes)?;
-        let size_bytes = u64::try_from(bytes.len()).map_err(|_| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint asset length overflowed u64".to_string(),
-            }
-        })?;
-        let asset_ref = GpuBrainAssetRef {
-            asset_id: asset_id.clone(),
-            digest: digest.clone(),
-        };
+        write_content_addressed(&self.root.join(&relative_path), bytes)?;
+        let size_bytes =
+            u64::try_from(bytes.len()).map_err(|_| invalid("GPU checkpoint asset length overflowed u64"))?;
+        let asset_ref = GpuBrainAssetRef { asset_id: asset_id.clone(), digest: digest.clone() };
         asset_ref.validate()?;
         let entry = AssetManifestEntry {
             asset_id,
@@ -105,46 +90,34 @@ impl GpuCheckpointAssetStore {
         let entry = manifest
             .entries
             .iter()
-            .find(|entry| entry.asset_id == asset_ref.asset_id)
-            .ok_or_else(
-                || alife_world::persistence::PersistenceError::MissingAssetReference {
-                    asset_id: asset_ref.asset_id.clone(),
-                },
-            )?;
+            .find(|e| e.asset_id == asset_ref.asset_id)
+            .ok_or_else(|| PersistenceError::MissingAssetReference { asset_id: asset_ref.asset_id.clone() })?;
         if entry.digest != asset_ref.digest
             || entry.presence != AssetPresence::Required
             || entry.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
         {
-            return Err(
-                alife_world::persistence::PersistenceError::InvalidAssetManifest {
-                    asset_id: asset_ref.asset_id.clone(),
-                    message: "GPU checkpoint reference does not match its required manifest entry",
-                }
-                .into(),
-            );
+            return Err(PersistenceError::InvalidAssetManifest {
+                asset_id: asset_ref.asset_id.clone(),
+                message: "GPU checkpoint reference does not match its required manifest entry",
+            }
+            .into());
         }
-        let path = self.root.join(&entry.relative_path);
-        let bytes = fs::read(&path)?;
+        let bytes = fs::read(self.root.join(&entry.relative_path))?;
         let actual = PortableAssetDigest::for_bytes(&bytes);
         if actual != asset_ref.digest {
-            return Err(alife_world::persistence::PersistenceError::DigestMismatch {
+            return Err(PersistenceError::DigestMismatch {
                 asset_id: asset_ref.asset_id.clone(),
                 expected: asset_ref.digest.0.clone(),
                 actual: actual.0,
             }
             .into());
         }
-        if entry
-            .size_bytes
-            .is_some_and(|expected| expected != bytes.len() as u64)
-        {
-            return Err(
-                alife_world::persistence::PersistenceError::InvalidAssetManifest {
-                    asset_id: asset_ref.asset_id.clone(),
-                    message: "GPU checkpoint asset size does not match its manifest entry",
-                }
-                .into(),
-            );
+        if entry.size_bytes.is_some_and(|expected| expected != bytes.len() as u64) {
+            return Err(PersistenceError::InvalidAssetManifest {
+                asset_id: asset_ref.asset_id.clone(),
+                message: "GPU checkpoint asset size does not match its manifest entry",
+            }
+            .into());
         }
         Ok((serde_json::from_slice(&bytes)?, bytes))
     }
@@ -154,120 +127,75 @@ pub fn merge_gpu_checkpoint_manifest_entries(
     manifest: &mut AssetManifest,
     entries: impl IntoIterator<Item = AssetManifestEntry>,
 ) -> Result<(), GameAppShellError> {
-    let mut existing = manifest
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.asset_id.clone(), index))
-        .collect::<BTreeMap<_, _>>();
+    let mut existing =
+        manifest.entries.iter().enumerate().map(|(i, e)| (e.asset_id.clone(), i)).collect::<BTreeMap<_, _>>();
     for entry in entries {
-        if let Some(index) = existing.get(&entry.asset_id).copied() {
-            if manifest.entries[index] != entry {
-                return Err(
-                    alife_world::persistence::PersistenceError::InvalidAssetManifest {
-                        asset_id: entry.asset_id,
-                        message: "content-addressed GPU asset id maps to different metadata",
-                    }
-                    .into(),
-                );
+        if let Some(&i) = existing.get(&entry.asset_id) {
+            if manifest.entries[i] != entry {
+                return Err(PersistenceError::InvalidAssetManifest {
+                    asset_id: entry.asset_id,
+                    message: "content-addressed GPU asset id maps to different metadata",
+                }
+                .into());
             }
             continue;
         }
         existing.insert(entry.asset_id.clone(), manifest.entries.len());
         manifest.entries.push(entry);
     }
-    manifest
-        .entries
-        .sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
+    manifest.entries.sort_by(|l, r| l.asset_id.cmp(&r.asset_id));
     Ok(())
 }
 
 /// Removes stale entries emitted by the GPU checkpoint writer while preserving
 /// every asset referenced by the current save and every entry owned elsewhere.
 pub fn retain_current_gpu_checkpoint_manifest_entries(save: &mut PortableSaveFile) {
-    let mut current_asset_ids = save
-        .generated_weight_asset_refs
-        .iter()
-        .chain(save.etf_prototype_asset_refs.iter())
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-
-    for creature in &save.creatures {
-        current_asset_ids.extend(
-            creature
-                .weights
-                .generated_weight_asset_id
-                .iter()
-                .map(String::as_str),
-        );
-        if let Some(composite) = &creature.composite_genetics {
-            current_asset_ids.insert(composite.creature_genome_asset_id.as_str());
-            current_asset_ids.insert(composite.foundation_asset_id.as_str());
+    let mut keep: BTreeSet<&str> =
+        save.generated_weight_asset_refs.iter().chain(&save.etf_prototype_asset_refs).map(String::as_str).collect();
+    for c in &save.creatures {
+        keep.extend(c.weights.generated_weight_asset_id.as_deref());
+        if let Some(g) = &c.composite_genetics {
+            keep.insert(&g.creature_genome_asset_id);
+            keep.insert(&g.foundation_asset_id);
         }
-        if let Some(lifetime) = &creature.lifetime_state_asset {
-            current_asset_ids.insert(lifetime.asset_id.as_str());
+        if let Some(l) = &c.lifetime_state_asset {
+            keep.insert(&l.asset_id);
         }
-        if let Some(gpu_brain) = &creature.gpu_brain {
-            current_asset_ids.extend(
-                gpu_brain
-                    .asset_references()
-                    .into_iter()
-                    .map(|asset| asset.asset_id.as_str()),
-            );
+        if let Some(b) = &c.gpu_brain {
+            keep.extend(b.asset_references().into_iter().map(|a| a.asset_id.as_str()));
         }
     }
-
-    retain_manifest_entries_for_current_gpu_roots(&mut save.assets, current_asset_ids);
+    save.assets.entries.retain(|e| keep.contains(e.asset_id.as_str()) || !is_exact_gpu_checkpoint_writer_entry(e));
 }
 
-fn retain_manifest_entries_for_current_gpu_roots<'a>(
-    manifest: &mut AssetManifest,
-    current_asset_ids: impl IntoIterator<Item = &'a str>,
-) {
-    let current_asset_ids = current_asset_ids.into_iter().collect::<BTreeSet<_>>();
-    manifest.entries.retain(|entry| {
-        current_asset_ids.contains(entry.asset_id.as_str())
-            || !is_exact_gpu_checkpoint_writer_entry(entry)
-    });
-}
-
-fn is_exact_gpu_checkpoint_writer_entry(entry: &AssetManifestEntry) -> bool {
-    if entry.kind != AssetKind::Other
-        || entry.presence != AssetPresence::Required
-        || entry.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
-        || entry.size_bytes.is_none()
-        || entry.digest.validate_format().is_err()
+fn is_exact_gpu_checkpoint_writer_entry(e: &AssetManifestEntry) -> bool {
+    if e.kind != AssetKind::Other
+        || e.presence != AssetPresence::Required
+        || e.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
+        || e.size_bytes.is_none()
+        || e.digest.validate_format().is_err()
     {
         return false;
     }
-    let Some(kind) = entry
-        .provenance
-        .as_deref()
-        .and_then(|provenance| provenance.strip_prefix("gpu-checkpoint:"))
-    else {
-        return false;
-    };
-    if validate_kind(kind).is_err() {
-        return false;
-    }
-    let Some(digest_suffix) = entry.digest.0.strip_prefix("fnv1a64:") else {
-        return false;
-    };
-
-    entry.asset_id == format!("gpu-brain.{kind}.{digest_suffix}")
-        && entry.relative_path == format!("gpu-brain/{kind}-{digest_suffix}.json")
+    let Some(kind) = e.provenance.as_deref().and_then(|p| p.strip_prefix("gpu-checkpoint:")) else { return false };
+    let Some(suffix) = e.digest.0.strip_prefix("fnv1a64:") else { return false };
+    validate_kind(kind).is_ok()
+        && e.asset_id.strip_prefix("gpu-brain.").and_then(|s| s.strip_prefix(kind)).and_then(|s| s.strip_prefix('.'))
+            == Some(suffix)
+        && e.relative_path
+            .strip_prefix("gpu-brain/")
+            .and_then(|s| s.strip_prefix(kind))
+            .and_then(|s| s.strip_prefix('-'))
+            .and_then(|s| s.strip_suffix(".json"))
+            == Some(suffix)
 }
 
 fn validate_kind(kind: &str) -> Result<(), GameAppShellError> {
     if kind.is_empty()
         || kind.len() > 48
-        || !kind
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || !kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint asset kind is not a bounded lowercase identifier".to_string(),
-        });
+        return Err(invalid("GPU checkpoint asset kind is not a bounded lowercase identifier"));
     }
     Ok(())
 }
@@ -277,74 +205,46 @@ fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<(), GameAppShell
         fs::create_dir_all(parent)?;
     }
     if path.exists() {
-        if fs::read(path)? == bytes {
-            return Ok(());
-        }
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!(
-                "content-addressed GPU checkpoint collision at {}",
-                path.display()
-            ),
-        });
+        return if fs::read(path)? == bytes {
+            Ok(())
+        } else {
+            Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display())))
+        };
     }
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let name = path
         .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint destination has no portable file name".to_string(),
-        })?;
-    let temporary = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    alife_storage::write_all(&temporary, &mut file, bytes)?;
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("GPU checkpoint destination has no portable file name"))?;
+    let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    alife_storage::write_all(&temp, &mut file, bytes)?;
     file.sync_all()?;
     drop(file);
-    publish_temporary_content_addressed(&temporary, path, bytes)
+    publish_temporary_content_addressed(&temp, path, bytes)
 }
 
-fn publish_temporary_content_addressed(
-    temporary: &Path,
-    path: &Path,
-    bytes: &[u8],
-) -> Result<(), GameAppShellError> {
-    match alife_storage::hard_link(temporary, path) {
+fn publish_temporary_content_addressed(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
+    match alife_storage::hard_link(temp, path) {
         Ok(()) => {
-            alife_storage::remove_file(temporary)?;
+            alife_storage::remove_file(temp)?;
             sync_parent(path)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing = fs::read(path);
-            let cleanup = alife_storage::remove_file(temporary);
+            let cleanup = alife_storage::remove_file(temp);
             match existing {
-                Ok(existing) if existing == bytes => {
+                Ok(ex) if ex == bytes => {
                     cleanup?;
                     Ok(())
                 }
-                Ok(_) => {
-                    let _ = cleanup;
-                    Err(GameAppShellError::InvalidProductionFrontend {
-                        message: format!(
-                            "content-addressed GPU checkpoint collision at {}",
-                            path.display()
-                        ),
-                    })
-                }
-                Err(read_error) => {
-                    let _ = cleanup;
-                    Err(read_error.into())
-                }
+                Ok(_) => Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display()))),
+                Err(re) => Err(re.into()),
             }
         }
-        Err(error) => {
-            let _ = alife_storage::remove_file(temporary);
-            Err(error.into())
+        Err(e) => {
+            let _ = alife_storage::remove_file(temp);
+            Err(e.into())
         }
     }
 }
@@ -352,7 +252,7 @@ fn publish_temporary_content_addressed(
 fn sync_parent(path: &Path) -> Result<(), GameAppShellError> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -366,8 +266,7 @@ mod tests {
     use alife_world::{
         create_canonical_new_game,
         persistence::{
-            AssetManifest, CompositeGeneticSaveRef, CreatureLifetimeStateSaveRef, PortableSaveFile,
-            RuntimeConfig,
+            AssetManifest, CompositeGeneticSaveRef, CreatureLifetimeStateSaveRef, PortableSaveFile, RuntimeConfig,
         },
         CanonicalNewGameConfig,
     };
@@ -375,26 +274,19 @@ mod tests {
     #[test]
     fn serialized_json_preserves_float_bits_and_rejects_corrupt_existing_content() {
         let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-serialized-json-integrity-{}-{nonce}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("alife-serialized-json-integrity-{}-{nonce}", std::process::id()));
         let store = GpuCheckpointAssetStore::new(&root).unwrap();
         let value = [-0.0_f32, f32::from_bits(1), f32::MAX];
         let bytes = serde_json::to_vec(&value).unwrap();
         assert!(store.write_serialized_json("../invalid", &bytes).is_err());
         assert!(!root.exists());
         let (reference, entry) = store.write_serialized_json("float-state", &bytes).unwrap();
-        assert_eq!(
-            store.write_json("float-state", &value).unwrap(),
-            (reference.clone(), entry.clone())
-        );
+        assert_eq!(store.write_json("float-state", &value).unwrap(), (reference.clone(), entry.clone()));
         let mut manifest = AssetManifest::empty();
         manifest.entries.push(entry.clone());
         let (restored, stored): ([f32; 3], _) = store.read_json(&manifest, &reference).unwrap();
         assert_eq!(restored.map(f32::to_bits), value.map(f32::to_bits));
         assert_eq!(stored, bytes);
-
         let path = root.join(&entry.relative_path);
         alife_storage::write(&path, b"corrupt-existing-content").unwrap();
         assert!(store.write_serialized_json("float-state", &bytes).is_err());
@@ -404,14 +296,8 @@ mod tests {
     }
 
     fn current_save() -> PortableSaveFile {
-        let foundation =
-            FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)
-                .unwrap();
-        let game = create_canonical_new_game(
-            &CanonicalNewGameConfig::phase3(73_129, 4).unwrap(),
-            &foundation,
-        )
-        .unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+        let game = create_canonical_new_game(&CanonicalNewGameConfig::phase3(73_129, 4).unwrap(), &foundation).unwrap();
         PortableSaveFile::from_headless_world(
             "current-gpu-manifest-filter",
             &game.world,
@@ -440,63 +326,41 @@ mod tests {
     #[test]
     fn current_manifest_filter_retains_independent_creature_roots_and_shared_content() {
         let mut save = current_save();
-        let shared = writer_entry("shared", b"shared");
-        let stale = writer_entry("stale", b"stale");
-        let composite_foundation = writer_entry("composite-foundation", b"composite-foundation");
-        let lifetime_state = writer_entry("lifetime-state", b"lifetime-state");
-        let creature = &mut save.creatures[0];
-        creature.weights.generated_weight_asset_id = Some(shared.asset_id.clone());
-        creature.composite_genetics = Some(CompositeGeneticSaveRef {
+        let (shared, stale) = (writer_entry("shared", b"shared"), writer_entry("stale", b"stale"));
+        let comp = writer_entry("composite-foundation", b"composite-foundation");
+        let life = writer_entry("lifetime-state", b"lifetime-state");
+        let c = &mut save.creatures[0];
+        c.weights.generated_weight_asset_id = Some(shared.asset_id.clone());
+        c.composite_genetics = Some(CompositeGeneticSaveRef {
             schema_version: 1,
             creature_genome_asset_id: shared.asset_id.clone(),
-            foundation_asset_id: composite_foundation.asset_id.clone(),
+            foundation_asset_id: comp.asset_id.clone(),
             phenotype_hash: PhenotypeHash([1, 2, 3, 4]),
         });
-        creature.lifetime_state_asset = Some(CreatureLifetimeStateSaveRef {
-            schema_version: 1,
-            asset_id: lifetime_state.asset_id.clone(),
-        });
+        c.lifetime_state_asset =
+            Some(CreatureLifetimeStateSaveRef { schema_version: 1, asset_id: life.asset_id.clone() });
         save.assets = AssetManifest {
-            entries: vec![
-                shared.clone(),
-                stale,
-                composite_foundation.clone(),
-                lifetime_state.clone(),
-            ],
+            entries: vec![shared.clone(), stale, comp.clone(), life.clone()],
             ..AssetManifest::empty()
         };
-
         retain_current_gpu_checkpoint_manifest_entries(&mut save);
-
-        assert_eq!(
-            save.assets.entries,
-            vec![shared, composite_foundation, lifetime_state]
-        );
+        assert_eq!(save.assets.entries, vec![shared, comp, life]);
     }
 
     #[test]
     fn raced_content_addressed_publication_never_replaces_existing_bytes() {
         let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-content-addressed-race-{}-{nonce}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("alife-content-addressed-race-{}-{nonce}", std::process::id()));
         if root.exists() {
             alife_storage::remove_dir_all(&root).unwrap();
         }
         fs::create_dir_all(&root).unwrap();
-        let destination = root.join("asset.json");
-        let temporary = root.join("asset.tmp");
-        alife_storage::write(&destination, b"existing-authority").unwrap();
-        alife_storage::write(&temporary, b"racing-candidate").unwrap();
-
-        assert!(
-            publish_temporary_content_addressed(&temporary, &destination, b"racing-candidate")
-                .is_err()
-        );
-        assert_eq!(fs::read(&destination).unwrap(), b"existing-authority");
-        assert!(!temporary.exists());
-
+        let (dest, temp) = (root.join("asset.json"), root.join("asset.tmp"));
+        alife_storage::write(&dest, b"existing-authority").unwrap();
+        alife_storage::write(&temp, b"racing-candidate").unwrap();
+        assert!(publish_temporary_content_addressed(&temp, &dest, b"racing-candidate").is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"existing-authority");
+        assert!(!temp.exists());
         alife_storage::remove_dir_all(root).unwrap();
     }
 }

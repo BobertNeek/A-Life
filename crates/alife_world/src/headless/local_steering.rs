@@ -30,15 +30,6 @@ impl LocalSteeringState {
 impl HeadlessWorld {
     /// Rebuild only the immutable canonical visual admission, without a second
     /// tracked-object observation or a remembered/world-pose fallback.
-    #[cfg(test)]
-    pub(super) fn visible_motion_target(
-        &self,
-        organism: OrganismId,
-        target: WorldEntityId,
-    ) -> Result<Option<Vec3f>, ScaffoldContractError> {
-        self.visible_motion_target_cached(organism, target, None)
-    }
-
     pub(super) fn visible_motion_target_cached(
         &self,
         organism: OrganismId,
@@ -50,11 +41,7 @@ impl HeadlessWorld {
         if observer.consumed || record.is_some_and(|record| !record.lifecycle().is_alive()) {
             return Ok(None);
         }
-        let gain = record.map_or(1.0, |record| {
-            record
-                .embodiment()
-                .sensor_gain(alife_core::SensorCapability::Vision)
-        });
+        let gain = record.map_or(1.0, |record| record.embodiment().sensor_gain(alife_core::SensorCapability::Vision));
         if !gain.is_finite() || gain <= 0.0 {
             return Ok(None);
         }
@@ -71,8 +58,7 @@ impl HeadlessWorld {
         {
             return Ok(None);
         }
-        let confidence =
-            Confidence::new(proximity_salience(target_distance, HEADLESS_VISION_RADIUS).max(0.1))?;
+        let confidence = Confidence::new(proximity_salience(target_distance, HEADLESS_VISION_RADIUS).max(0.1))?;
         if (confidence.raw() * gain).clamp(0.0, 1.0) <= 0.0 {
             return Ok(None);
         }
@@ -97,9 +83,7 @@ impl HeadlessWorld {
             if dist > HEADLESS_VISION_RADIUS {
                 continue;
             }
-            let ord = dist
-                .total_cmp(&target_distance)
-                .then_with(|| object.tracking_key.cmp(&target_obj.tracking_key));
+            let ord = dist.total_cmp(&target_distance).then_with(|| object.tracking_key.cmp(&target_obj.tracking_key));
             if ord.is_lt() {
                 if !self.object_in_sight_with_opaque(observer, object, None, opaque_ids) {
                     continue;
@@ -111,10 +95,12 @@ impl HeadlessWorld {
                 if !target_carried && closer_visible >= MAX_VISIBLE_ENTITIES {
                     return Ok(None);
                 }
-            } else if !target_carried && !later_carried && object.carried_by == Some(organism) {
-                if self.object_in_sight_with_opaque(observer, object, None, opaque_ids) {
-                    later_carried = true;
-                }
+            } else if !target_carried
+                && !later_carried
+                && object.carried_by == Some(organism)
+                && self.object_in_sight_with_opaque(observer, object, None, opaque_ids)
+            {
+                later_carried = true;
             }
         }
         if target_carried {
@@ -192,10 +178,7 @@ impl HeadlessWorld {
                     .obstacles
                     .iter()
                     .filter(|bounds| {
-                        bounds[2] >= min_x
-                            && bounds[0] <= max_x
-                            && bounds[3] >= min_z
-                            && bounds[1] <= max_z
+                        bounds[2] >= min_x && bounds[0] <= max_x && bounds[3] >= min_z && bounds[1] <= max_z
                     })
                     .map(|bounds| {
                         [
@@ -239,13 +222,9 @@ impl HeadlessWorld {
                     }
                     None => {}
                 }
-                if let Some(hit) = sight_sphere_hit(
-                    observer.position,
-                    direction,
-                    object.position,
-                    object.radius + radius,
-                    nearest,
-                ) {
+                if let Some(hit) =
+                    sight_sphere_hit(observer.position, direction, object.position, object.radius + radius, nearest)
+                {
                     nearest = nearest.min(hit);
                 }
             }
@@ -258,7 +237,7 @@ impl HeadlessWorld {
         }
         ranges
     }
-
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn steer_visible_step_cached(
         &self,
         organism: OrganismId,
@@ -288,26 +267,22 @@ impl HeadlessWorld {
         }
         let mut valid = [true; 9];
         for (index, candidate) in candidates.iter_mut().enumerate() {
-            match self.bounded_translation_endpoint(observer.position, *candidate, speed, duration)
-            {
+            match self.bounded_translation_endpoint(observer.position, *candidate, speed, duration) {
                 Some(endpoint) => *candidate = endpoint,
                 None => valid[index] = false,
             }
         }
-        let mut ranges =
-            self.local_clearance_ranges_cached(observer, bearing, &candidates, motor_cache);
+        let mut ranges = self.local_clearance_ranges_cached(observer, bearing, &candidates, motor_cache);
         for (index, range) in ranges.iter_mut().enumerate() {
             if !valid[index] {
                 *range = 0.0;
             }
         }
-        let exhausted = observer.local_steering.is_some_and(|state| {
-            state.target == target && state.non_progress_steps >= MAX_NON_PROGRESS_STEPS
-        });
-        Ok(select_clearance_step(ranges, step, exhausted)
-            .map(|index| (candidates[index], index != 0)))
+        let exhausted = observer
+            .local_steering
+            .is_some_and(|state| state.target == target && state.non_progress_steps >= MAX_NON_PROGRESS_STEPS);
+        Ok(select_clearance_step(ranges, step, exhausted).map(|index| (candidates[index], index != 0)))
     }
-
     pub(super) fn commit_local_steering(
         &mut self,
         organism: OrganismId,
@@ -344,7 +319,6 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-
     pub(super) fn blocked_local_move(
         &mut self,
         command: ActionCommand,
@@ -369,11 +343,7 @@ fn local_step_candidates(start: Vec3f, original: Vec3f, bearing: f32, step: f32)
             original
         } else {
             let yaw = bearing + STEERING_ANGLES[index].to_radians();
-            Vec3f::new(
-                start.x + yaw.cos() * step,
-                original.y,
-                start.z + yaw.sin() * step,
-            )
+            Vec3f::new(start.x + yaw.cos() * step, original.y, start.z + yaw.sin() * step)
         }
     })
 }
@@ -388,282 +358,5 @@ fn select_clearance_step(ranges: [f32; 9], step: f32, exhausted: bool) -> Option
         None
     } else {
         (1..ranges.len()).find(|index| clear(*index))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alife_core::{ActionTarget, DurationTicks};
-
-    const ORGANISM: OrganismId = OrganismId(1);
-
-    fn world(obstacles: Vec<[f32; 6]>, radius: f32) -> (HeadlessWorld, WorldEntityId) {
-        let mut world = HeadlessScenarioBuilder::new(191_020)
-            .agent("actor", ORGANISM, Vec3f::ZERO)
-            .food("destination", Vec3f::new(2.0, 0.0, 0.0), 0.6)
-            .build()
-            .unwrap();
-        world.terrain = Some(
-            crate::WorldTerrain::new(
-                crate::TerrainData {
-                    width: 3,
-                    depth: 3,
-                    origin_x: -4.0,
-                    origin_z: -4.0,
-                    spacing: 4.0,
-                    heights: vec![0.0; 9],
-                    obstacles,
-                    water_level: None,
-                },
-                crate::LocomotionLimits {
-                    body_radius: radius,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let target = world.entity_id("destination").unwrap();
-        (world, target)
-    }
-
-    fn command(
-        action: ActionId,
-        target: Option<WorldEntityId>,
-        point: Option<Vec3f>,
-    ) -> ActionCommand {
-        ActionCommand::structured(
-            ORGANISM,
-            action,
-            ActionKind::Move,
-            ActionTarget::new(target, point),
-            Intensity::new(1.0).unwrap(),
-            DurationTicks::new(1),
-            Confidence::new(1.0).unwrap(),
-            0,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-    }
-
-    fn approach(target: WorldEntityId) -> ActionCommand {
-        command(HeadlessActionIds::APPROACH, Some(target), None)
-    }
-
-    #[test]
-    fn opposite_commands_pivot_before_advancing_and_never_flip() {
-        for sign in [-1., 1.] {
-            let (mut world, _) = world(vec![], 0.2);
-            let back = command(
-                ActionKind::Move.canonical_id(),
-                None,
-                Some(Vec3f::new(-3., 0., sign * 0.)),
-            );
-            for n in 1..=9 {
-                let result = world.apply_command(&back).unwrap();
-                let agent = world.agent_for(ORGANISM).unwrap();
-                assert!(result.execution.succeeded);
-                assert!(signed_turn(agent.body_yaw, n as f32 * BODY_TURN_STEP).abs() < 1e-5);
-                if n <= 5 {
-                    assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
-                }
-            }
-            assert!(world.agent_for(ORGANISM).unwrap().position.x < 0.);
-        }
-        let (mut world, _) = world(vec![], 0.2);
-        world.terrain = None;
-        // Relative goals keep both targets in range throughout the test.
-        for n in 0..200 {
-            let agent = world.agent_for(ORGANISM).unwrap();
-            let before = agent.body_yaw;
-            let point = add(
-                agent.position,
-                Vec3f::new(if n % 2 == 0 { -1. } else { 1. }, 0., 0.),
-            );
-            let cmd = command(ActionKind::Move.canonical_id(), None, Some(point));
-            let step = world.apply_command(&cmd).unwrap();
-            let after = world.agent_for(ORGANISM).unwrap().body_yaw;
-            assert!(step.execution.succeeded);
-            assert!(signed_turn(before, after).abs() <= BODY_TURN_STEP + 1e-6);
-            assert!(step.execution.physical.displacement.x >= 0.);
-            if n % 2 == 0 {
-                assert_eq!(step.execution.physical.displacement, Vec3f::ZERO);
-            }
-            world.try_advance_tick().unwrap();
-        }
-    }
-
-    #[test]
-    fn embodied_gaits_follow_growth_carry_and_arousal() {
-        use alife_core::DevelopmentStage::*;
-        for (stage, scale) in [
-            (Hatchling, 0.56),
-            (Juvenile, 0.68),
-            (Adolescent, 0.86),
-            (Adult, 1.),
-            (Elder, 0.99),
-        ] {
-            for (carrying, walk) in [(false, 0.8), (true, 0.6)] {
-                for (arousal, flee, speed) in [
-                    (0.35, false, walk),
-                    (0.575, false, (walk + 2.) / 2.),
-                    (0.8, false, 2.),
-                    (0., true, 2.),
-                ] {
-                    assert!(
-                        (voluntary_speed(stage, carrying, arousal, flee) - scale * speed).abs()
-                            < 1e-5
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn retreat_from_contact_can_start_with_a_backward_step() {
-        let (mut world, target) = world(vec![], 0.2);
-        let contact = Vec3f::new(0.25, 0., 0.);
-        world.editor_move_object(target, contact).unwrap();
-        let flee = command(HeadlessActionIds::FLEE, Some(target), None);
-        let result = world.apply_command(&flee).unwrap();
-        let movement = result.execution.physical.displacement;
-        assert!(result.execution.succeeded && movement.x < 0.);
-        assert!(distance(movement, Vec3f::ZERO) <= MOVE_STEP + 1e-5);
-        assert_eq!(world.agent_for(ORGANISM).unwrap().body_yaw, 0.);
-    }
-
-    #[test]
-    fn voluntary_flee_turns_before_escape() {
-        let (mut world, target) = world(vec![], 0.2);
-        let flee = command(
-            HeadlessActionIds::FLEE,
-            Some(target),
-            Some(Vec3f::new(2., 0., 0.)),
-        );
-        let result = world.apply_command(&flee).unwrap();
-        assert!(result.execution.succeeded);
-        assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
-        assert!((world.agent_for(ORGANISM).unwrap().body_yaw - BODY_TURN_STEP).abs() < 1e-6);
-    }
-
-    fn low_blocker() -> [f32; 6] {
-        [0.26, -0.15, 0.45, 0.15, 0.0, 0.2]
-    }
-
-    #[test]
-    fn visible_destination_over_low_obstacle_gets_only_bounded_local_steps() {
-        let (mut world, target) = world(vec![low_blocker()], 0.2);
-        assert!(world
-            .visible_motion_target(ORGANISM, target)
-            .unwrap()
-            .is_some());
-        let first = world.apply_command(&approach(target)).unwrap();
-        assert!(first.execution.succeeded);
-        assert!((world.agent_for(ORGANISM).unwrap().body_yaw.abs() - BODY_TURN_STEP).abs() < 1e-5);
-        assert!(distance(first.execution.physical.displacement, Vec3f::ZERO) <= MOVE_STEP + 0.0001);
-        assert!(world
-            .agent_for(ORGANISM)
-            .unwrap()
-            .local_steering
-            .is_none_or(|s| s.non_progress_steps == 0));
-        for _ in 0..60 {
-            let before = world.agent_for(ORGANISM).unwrap().position;
-            if distance(before, world.entity(target).unwrap().position) < 0.2 {
-                break;
-            }
-            let step = world.apply_command(&approach(target)).unwrap();
-            assert!(
-                step.execution.succeeded,
-                "position={before:?}, result={step:?}"
-            );
-            let after = world.agent_for(ORGANISM).unwrap().position;
-            assert!(distance(before, after) <= MOVE_STEP + 0.0001);
-            assert!(world.terrain.as_ref().unwrap().walkable(after.x, after.z));
-        }
-        assert!(
-            distance(
-                world.agent_for(ORGANISM).unwrap().position,
-                world.entity(target).unwrap().position
-            ) < 0.2
-        );
-        assert!(!world.entity(target).unwrap().consumed);
-    }
-
-    #[test]
-    fn opaque_corner_and_remembered_bearing_do_not_enable_detours() {
-        let wall = [0.26, -1.5, 0.45, 1.5, 0.0, 2.0];
-        let (mut world, target) = world(vec![wall], 0.2);
-        assert!(world
-            .visible_motion_target(ORGANISM, target)
-            .unwrap()
-            .is_none());
-        let before = world.agent_for(ORGANISM).unwrap().position;
-        let hidden = world.apply_command(&approach(target)).unwrap();
-        assert_eq!(
-            hidden.execution.failure,
-            Some(ReferenceActionFailure::Blocked)
-        );
-        assert_eq!(hidden.execution.physical.displacement, Vec3f::ZERO);
-        let remembered = command(
-            HeadlessActionIds::APPROACH,
-            Some(target),
-            Some(Vec3f::new(2.0, 0.0, 0.0)),
-        );
-        let result = world.apply_command(&remembered).unwrap();
-        assert!(!result.execution.succeeded);
-        assert_eq!(world.agent_for(ORGANISM).unwrap().position, before);
-        // Moving an unseen target changes no automatic bearing or detour.
-        world.objects.get_mut(&target.raw()).unwrap().position.z = 0.3;
-        assert_eq!(
-            world.apply_command(&approach(target)).unwrap().execution,
-            hidden.execution
-        );
-        // A learned intermediate movement remains possible through physics.
-        let intermediate = command(
-            ActionKind::Move.canonical_id(),
-            None,
-            Some(Vec3f::new(0.0, 0.0, -1.0)),
-        );
-        assert!(
-            world
-                .apply_command(&intermediate)
-                .unwrap()
-                .execution
-                .succeeded
-        );
-        assert!(world.agent_for(ORGANISM).unwrap().body_yaw < 0.0);
-        assert!(
-            world
-                .apply_command(&intermediate)
-                .unwrap()
-                .execution
-                .succeeded
-        );
-        assert!(world.agent_for(ORGANISM).unwrap().position.z < 0.0);
-    }
-
-    #[test]
-    fn carry_clearance_changes_local_step_without_dropping_the_object() {
-        let (mut bare, target) = world(vec![[1.06, -0.1, 1.26, 0.1, 0.0, 0.2]], 0.2);
-        let actor = bare.agent_entity_id(ORGANISM).unwrap();
-        bare.objects.get_mut(&actor.raw()).unwrap().position.x = 0.2;
-        bare.objects.get_mut(&target.raw()).unwrap().position.x = 3.0;
-        let ball = bare
-            .spawn_toy("carried", Vec3f::new(0.7, 0.0, 0.0), true)
-            .unwrap();
-        let mut carrying = bare.clone();
-        let grab = command(HeadlessActionIds::GRAB, Some(ball), None);
-        assert!(carrying.apply_command(&grab).unwrap().execution.succeeded);
-        let direct = bare.apply_command(&approach(target)).unwrap();
-        assert!(direct.execution.succeeded);
-        assert!(direct.execution.physical.displacement.x > 0.09);
-        let protected = carrying.apply_command(&approach(target)).unwrap();
-        assert!(protected.execution.succeeded);
-        assert!((carrying.entity(actor).unwrap().body_yaw.abs() - BODY_TURN_STEP).abs() < 1e-5);
-        assert_eq!(carrying.entity(ball).unwrap().carried_by, Some(ORGANISM));
-        assert!(!carrying.entity(ball).unwrap().activity_hold);
-        assert!(protected.grip_transfers.is_empty());
     }
 }

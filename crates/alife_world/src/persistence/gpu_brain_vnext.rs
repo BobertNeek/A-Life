@@ -4,8 +4,8 @@
 //! wgpu objects, execution availability cache, or hidden policy-substitution state.
 
 use alife_core::{
-    BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, BrainWorkCounters,
-    CanonicalDigestBuilder, NeuralThrottleLevel, ScaffoldContractError, BRAIN_ATP_Q16_MAX,
+    BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, BrainWorkCounters, CanonicalDigestBuilder,
+    NeuralThrottleLevel, ScaffoldContractError, BRAIN_ATP_Q16_MAX,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -34,21 +34,18 @@ impl NeuralGpuBackendApi {
     pub const fn raw(self) -> u16 {
         self as u16
     }
-
     pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
         match raw {
             1 => Ok(Self::Vulkan),
             _ => Err(ScaffoldContractError::NeuralBackendUnavailable),
         }
     }
-
     pub fn try_from_slug(slug: &str) -> Result<Self, ScaffoldContractError> {
         match slug {
             "vulkan" => Ok(Self::Vulkan),
             _ => Err(ScaffoldContractError::NeuralBackendUnavailable),
         }
     }
-
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Vulkan => "vulkan",
@@ -104,13 +101,11 @@ impl GpuBackendProvenanceSave {
         self.adapter_name_len = u16::try_from(bytes.len()).map_err(|_| invalid_provenance())?;
         self.validate()
     }
-
     pub fn adapter_name(&self) -> Result<&str, PersistenceError> {
         self.validate()?;
         let len = usize::from(self.adapter_name_len);
         std::str::from_utf8(&self.adapter_name_utf8[..len]).map_err(|_| invalid_provenance())
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         let len = usize::from(self.adapter_name_len);
         if self.schema_version != GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION
@@ -158,21 +153,13 @@ impl GpuBackendProvenanceSave {
         write_digest4(&mut digest, self.adapter_limits_digest);
         Ok(digest.finish256())
     }
-
-    pub fn validate_portable_restore_against(
-        &self,
-        current: &Self,
-    ) -> Result<(), PersistenceError> {
+    pub fn validate_portable_restore_against(&self, current: &Self) -> Result<(), PersistenceError> {
         if self.portable_compatibility_digest()? != current.portable_compatibility_digest()? {
             return Err(invalid_provenance());
         }
         Ok(())
     }
-
-    pub fn validate_same_adapter_replay_against(
-        &self,
-        current: &Self,
-    ) -> Result<(), PersistenceError> {
+    pub fn validate_same_adapter_replay_against(&self, current: &Self) -> Result<(), PersistenceError> {
         if self.same_adapter_digest()? != current.same_adapter_digest()? {
             return Err(invalid_provenance());
         }
@@ -215,7 +202,6 @@ impl PortableThrottleCheckpoint {
         self.validate()?;
         Ok(self)
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         let policy = BrainActivityPolicyV1::production_v1();
         policy.validate_contract()?;
@@ -244,10 +230,7 @@ impl PortableThrottleCheckpoint {
             || self.microsteps == 0
             || self.work.microsteps != u32::from(self.microsteps)
             || self.enabled_route_ids.is_empty()
-            || !self
-                .enabled_route_ids
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
+            || !self.enabled_route_ids.windows(2).all(|pair| pair[0] < pair[1])
             || self.route_schedule_digest == [0; 4]
             || self.neural_cost_q24 != expected_cost
             || self.atp_debit_q16 != expected_debit
@@ -259,7 +242,6 @@ impl PortableThrottleCheckpoint {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> Result<[u64; 4], PersistenceError> {
         let mut digest = CanonicalDigestBuilder::new(THROTTLE_CHECKPOINT_DOMAIN);
         digest.write_u16(self.schema_version);
@@ -354,7 +336,6 @@ impl ThrottleReplaySaveState {
         value.validate()?;
         Ok(value)
     }
-
     pub fn bootstrap(sequence_asset: GpuBrainAssetRef) -> Result<Self, PersistenceError> {
         let policy = BrainActivityPolicyV1::production_v1();
         Self::try_new(
@@ -372,7 +353,6 @@ impl ThrottleReplaySaveState {
             None,
         )
     }
-
     pub fn validate(&self) -> Result<(), PersistenceError> {
         let policy = BrainActivityPolicyV1::production_v1();
         self.sequence_asset.validate()?;
@@ -401,7 +381,6 @@ impl ThrottleReplaySaveState {
         }
         Ok(())
     }
-
     pub fn validate_next_dispatch(
         &self,
         organism_id_raw: u64,
@@ -425,7 +404,6 @@ impl ThrottleReplaySaveState {
         }
         Ok(())
     }
-
     fn recompute_digest(&self) -> Result<[u64; 4], PersistenceError> {
         self.sequence_asset.validate()?;
         let mut digest = CanonicalDigestBuilder::new(THROTTLE_SEQUENCE_DOMAIN);
@@ -455,19 +433,9 @@ impl ThrottleReplaySaveState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionNeuralAvailability {
-    ReadyGpu {
-        class_id_raw: u16,
-        runtime_profile_digest: [u64; 4],
-        adapter_limits_digest: [u64; 4],
-    },
-    InspectionOnly {
-        legacy_class_id_raw: u16,
-        reason_code: u16,
-    },
-    Unavailable {
-        class_id_raw: u16,
-        reason_code: u16,
-    },
+    ReadyGpu { class_id_raw: u16, runtime_profile_digest: [u64; 4], adapter_limits_digest: [u64; 4] },
+    InspectionOnly { legacy_class_id_raw: u16, reason_code: u16 },
+    Unavailable { class_id_raw: u16, reason_code: u16 },
 }
 
 impl ProductionNeuralAvailability {
@@ -488,11 +456,7 @@ impl ProductionNeuralAvailability {
                     reason_code: NEURAL_AVAILABILITY_REASON_REQUIRED_LIMIT_MISSING,
                 }
             } else {
-                Self::ReadyGpu {
-                    class_id_raw: class_id.raw(),
-                    runtime_profile_digest,
-                    adapter_limits_digest,
-                }
+                Self::ReadyGpu { class_id_raw: class_id.raw(), runtime_profile_digest, adapter_limits_digest }
             }),
             4..=8 => Ok(Self::InspectionOnly {
                 legacy_class_id_raw: class_id.raw(),
@@ -512,10 +476,7 @@ fn throttle_level_for_pressure(
 ) -> NeuralThrottleLevel {
     let time = bucket_u64(completed_gpu_time_ns, policy.gpu_time_threshold_ns);
     let queue = bucket_u32(queue_depth, policy.queue_depth_thresholds);
-    let heap = bucket_u32(
-        logical_heap_pressure_q16,
-        policy.logical_heap_pressure_thresholds_q16,
-    );
+    let heap = bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16);
     let atp = if brain_atp_fraction_q16 >= policy.atp_remaining_thresholds_q16_desc[0] {
         0
     } else if brain_atp_fraction_q16 >= policy.atp_remaining_thresholds_q16_desc[1] {
@@ -572,21 +533,17 @@ fn write_digest4(digest: &mut CanonicalDigestBuilder, words: [u64; 4]) {
 
 mod fixed_bytes_128 {
     use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
-
     pub fn serialize<S>(bytes: &[u8; 128], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.collect_seq(bytes)
     }
-
     pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 128], D::Error>
     where
         D: Deserializer<'de>,
     {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
-        bytes
-            .try_into()
-            .map_err(|bytes: Vec<u8>| D::Error::invalid_length(bytes.len(), &"128 bytes"))
+        bytes.try_into().map_err(|bytes: Vec<u8>| D::Error::invalid_length(bytes.len(), &"128 bytes"))
     }
 }

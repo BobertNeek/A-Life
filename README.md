@@ -22,6 +22,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 
 Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is the graphics floor; cognition always requires GPU).
 
+## Live shader editing on Windows
+
+Run `./scripts/dev_hot.ps1 -NewGame` from PowerShell for a separate development game. Use
+`-PreviewCommand` to print the launch command or `-DynamicLinking:$false` to skip Bevy's
+shared library. The normal launcher and release package keep their existing settings.
+
+The `dev-fast` feature combines Bevy dynamic linking with `hot-reload`. Bevy watches
+the visual assets under `crates/alife_game_app/assets`. During gameplay, `hot-shaders`
+checks the cognition WGSL in `crates/alife_gpu_backend/shaders` between ticks. Edits to the shared ABI file require a
+rebuild so resident buffers keep their layout. A failed validation leaves the previous kernels active.
+Use a disposable world for shader experiments. Rust source changes need a rebuild.
+
 ## Play on Google Colab
 
 **Testing while your PC is offline** — [Open the graphics test in Colab](https://colab.research.google.com/github/BobertNeek/A-Life/blob/main/scripts/colab/smoke.ipynb).
@@ -75,6 +87,14 @@ Read only what your task needs:
 | [Training guides](docs/training/README.md) | Offline GPU/CPU training workflows, single-current checkpoint, rehearsal |
 | [N2048 survival benchmark](docs/benchmarks/n2048-survival.md) | Score instinct, transfer and autonomous Island reproduction for deployment |
 | [Lifelong habitats](docs/benchmarks/qualia-lifelong-habitats.md) | Disclosed cross-save habitat evaluation and aging-policy comparisons |
+
+## Reproducing older builds
+
+Revision `340e9017` contains the original Blender builders, GeneForge previews,
+and retired offline experiments referenced by older generation receipts.
+To inspect them alongside the current checkout, run
+`git archive --format=zip --output=../alife-builders-340e9017.zip 340e9017 scripts crates`
+and extract the archive in a separate folder. The game loads the built assets directly.
 
 ## Hard boundaries (current codebase)
 

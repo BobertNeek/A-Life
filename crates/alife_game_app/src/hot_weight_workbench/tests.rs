@@ -17,23 +17,18 @@ fn real_round_trip(software: bool) {
     } else {
         GpuClosedLoopBackend::preselect_required_adapter(profile).unwrap()
     };
-    let backend =
-        GpuClosedLoopBackend::new_production_from_preselected_adapter(selected, profile).unwrap();
+    let backend = GpuClosedLoopBackend::new_production_from_preselected_adapter(selected, profile).unwrap();
     let temp = TemporaryDirectory::new(&std::env::temp_dir()).unwrap();
-    let checkpoint =
-        crate::gpu_live_runtime::workbench::produce_workbench_fixture(backend, &temp.path).unwrap();
+    let checkpoint = crate::gpu_live_runtime::workbench::produce_workbench_fixture(backend, &temp.path).unwrap();
     let output_dir = temp.path.join("export");
     let source = read_current_training_checkpoint(&checkpoint).unwrap();
     let old = source.handoff.actor.weights[0];
     assert_ne!(old, 0.0);
     assert!(!source.handoff.actor.stage_mask.is_trainable(0));
     let edit = json!({"index": 0, "old_bits": old.to_bits(), "new_bits": (old * 0.875).to_bits()});
-    let suite = (0..4)
-        .map(|i| {
-            json!({"room_id":i.to_string(), "setup":{"kind":"saved_life_baseline"},
-        "assertions":[{"kind":"require_alive_at_end"}]})
-        })
-        .collect::<Vec<_>>();
+    let suite: Vec<_> = (0..4)
+        .map(|i| json!({"room_id":i.to_string(),"setup":{"kind":"saved_life_baseline"},"assertions":[{"kind":"require_alive_at_end"}]}))
+        .collect();
     let spec = json!({"cut_id":"room-cut","suite":suite});
     let evaluate = json!({"cut_id":"room-cut","plasticity_mode":"active","max_decisions":3,"max_world_ticks":3,
         "include_decision_traces":true,"capture_activations":true});
@@ -41,34 +36,23 @@ fn real_round_trip(software: bool) {
     solo["room_ids"] = json!(["2"]);
     let requests = [
         ("capabilities", json!({})),
-        (
-            "load_checkpoint",
-            json!({"checkpoint_path":checkpoint,"max_parallel_slots":4}),
-        ),
+        ("load_checkpoint", json!({"checkpoint_path":checkpoint,"max_parallel_slots":4})),
         ("list_synapses", json!({"limit":1})),
         ("capture_cut", spec),
-        ("evaluate", evaluate.clone()),
+        ("evaluate", evaluate),
         ("evaluate", solo),
-        (
-            "patch_weights",
-            json!({"expected_revision":"0","scope":"recurrent_and_decoder","edits":[edit]}),
-        ),
+        ("patch_weights", json!({"expected_revision":"0","scope":"recurrent_and_decoder","edits":[edit]})),
         ("export_recipe", json!({})),
         ("export_checkpoint", json!({"output_dir":output_dir})),
         ("recover_backend", json!({})),
         ("reset_weights", json!({"expected_revision":"1"})),
-        (
-            "evaluate",
-            json!({"cut_id":"room-cut","plasticity_mode":"frozen","max_decisions":2,"max_world_ticks":2}),
-        ),
+        ("evaluate", json!({"cut_id":"room-cut","plasticity_mode":"frozen","max_decisions":2,"max_world_ticks":2})),
         ("shutdown", json!({})),
     ];
     let input = requests
         .iter()
         .enumerate()
-        .map(|(i, (op, args))| {
-            json!({"schema":1,"id":i.to_string(),"op":op,"args":args}).to_string()
-        })
+        .map(|(i, (op, args))| json!({"schema":1,"id":i.to_string(),"op":op,"args":args}).to_string())
         .collect::<Vec<_>>()
         .join("\n");
     let config = HotWeightWorkbenchConfig {
@@ -78,47 +62,27 @@ fn real_round_trip(software: bool) {
     };
     let mut output = Vec::new();
     run_daemon_with_io(Cursor::new(input), &mut output, config).unwrap();
-    let rows: Vec<Value> = String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let rows: Vec<Value> =
+        String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(rows.len(), requests.len());
     for (row, (op, _)) in rows.iter().zip(&requests) {
         assert_eq!(row["ok"], true, "{op}: {row}");
     }
-    let parallel = &rows[4]["result"]["rooms"];
-    let solo = &rows[5]["result"]["rooms"][0];
+    let (parallel, solo) = (&rows[4]["result"]["rooms"], &rows[5]["result"]["rooms"][0]);
     assert_eq!(parallel[2]["decision_traces"], solo["decision_traces"]);
     for i in 0..3 {
-        assert_eq!(
-            parallel[2]["activations"][i]["activations"],
-            solo["activations"][i]["activations"]
-        );
+        assert_eq!(parallel[2]["activations"][i]["activations"], solo["activations"][i]["activations"]);
     }
     assert_eq!(rows[8]["result"]["cold_verified"], true);
-    let calibrated =
-        read_current_training_checkpoint(&output_dir.join("CALIBRATED-PARENT.alife-checkpoint"))
-            .unwrap();
-    assert_eq!(
-        calibrated.handoff.actor.weights[0].to_bits(),
-        (old * 0.875).to_bits()
-    );
-    assert_eq!(
-        calibrated.handoff.actor.update_ages,
-        source.handoff.actor.update_ages
-    );
+    let calibrated = read_current_training_checkpoint(&output_dir.join("CALIBRATED-PARENT.alife-checkpoint")).unwrap();
+    assert_eq!(calibrated.handoff.actor.weights[0].to_bits(), (old * 0.875).to_bits());
+    assert_eq!(calibrated.handoff.actor.update_ages, source.handoff.actor.update_ages);
 }
 
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn hot_weight_workbench_software_vulkan_daemon_round_trip() {
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| real_round_trip(true))
-        .unwrap()
-        .join()
-        .unwrap();
+    std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(|| real_round_trip(true)).unwrap().join().unwrap();
 }
 
 #[test]
@@ -133,12 +97,6 @@ fn hot_weight_workbench_capture_cut_uses_strict_scenario_shapes() {
     ]}"#;
     let parsed: CaptureCutArgs = serde_json::from_str(request).unwrap();
     assert_eq!(parsed.suite.len(), 4);
-    assert!(matches!(
-        parsed.suite[2].setup,
-        ScenarioSetup::NavigationTask { .. }
-    ));
-    assert!(serde_json::from_str::<CaptureCutArgs>(
-        &request.replace("\"mirror\":false", "\"invented\":false")
-    )
-    .is_err());
+    assert!(matches!(parsed.suite[2].setup, ScenarioSetup::NavigationTask { .. }));
+    assert!(serde_json::from_str::<CaptureCutArgs>(&request.replace("\"mirror\":false", "\"invented\":false")).is_err());
 }

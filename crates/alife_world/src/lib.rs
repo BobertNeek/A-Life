@@ -18,7 +18,6 @@ pub mod player_interaction;
 pub mod presentation;
 pub use player_interaction::{PlayerInteractionQueueOutcomeV1, PlayerInteractionV1};
 pub mod procedural_chunks;
-pub mod scenario;
 pub mod speech;
 pub mod terrain_surface;
 pub mod tracked_objects;
@@ -38,15 +37,14 @@ pub use persistence::*;
 pub use persistent_voxel::*;
 pub use presentation::*;
 pub use procedural_chunks::*;
-pub use scenario::*;
 pub use speech::*;
 pub use terrain::{LocomotionLimits, TerrainData, TerrainState, WorldTerrain};
 mod island;
 mod island_climate;
 pub use island::{island_terrain, island_v2_terrain, NURSERY_CENTER};
 pub use island_climate::{
-    DayPhase, IslandClimate, IslandWater, IslandWeather, ZoneMicroclimate, ISLAND_DAY_TICKS,
-    SILVER_RUN_CROSSING, SILVER_RUN_FORD,
+    DayPhase, IslandClimate, IslandWater, IslandWeather, ZoneMicroclimate, ISLAND_DAY_TICKS, SILVER_RUN_CROSSING,
+    SILVER_RUN_FORD,
 };
 pub use tracked_objects::*;
 

@@ -23,13 +23,7 @@ pub enum SceneVariation {
 }
 impl SceneVariation {
     pub fn for_attempt(attempt: usize) -> Self {
-        [
-            Self::FoodLeft,
-            Self::FoodRight,
-            Self::FoodFarther,
-            Self::ObstacleLeft,
-            Self::ObstacleRight,
-        ][attempt % 5]
+        [Self::FoodLeft, Self::FoodRight, Self::FoodFarther, Self::ObstacleLeft, Self::ObstacleRight][attempt % 5]
     }
 }
 
@@ -49,18 +43,13 @@ pub struct RehearsalLineage {
 }
 impl RehearsalLineage {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let retry = matches!(
-            self.source,
-            RehearsalSource::Success | RehearsalSource::DifficultFailure
-        );
+        let retry = matches!(self.source, RehearsalSource::Success | RehearsalSource::DifficultFailure);
         if self.world_seed == 0
             || self.sampling_seed == 0
             || self.foundation_digest == [0; 32]
             || retry != self.parent_snapshot.is_some()
             || retry != self.parent_rollout.is_some()
-            || self
-                .parent_rollout
-                .is_some_and(|parent| parent >= self.rollout)
+            || self.parent_rollout.is_some_and(|parent| parent >= self.rollout)
             || (retry && self.historically_fresh)
             || (!retry && self.variation != SceneVariation::Original)
         {
@@ -90,11 +79,7 @@ impl<T> DiverseRehearsalPool<T> {
         if !(1..=32).contains(&capacity) {
             return Err("pool capacity must be in 1..=32");
         }
-        Ok(Self {
-            capacity,
-            entries: Vec::new(),
-            cursor: 0,
-        })
+        Ok(Self { capacity, entries: Vec::new(), cursor: 0 })
     }
     pub fn retain(&mut self, seed: u64, variation: SceneVariation, snapshot: T) {
         let key = (seed, variation);
@@ -160,9 +145,7 @@ pub fn rehearsal_loss_range(
     burn_in: usize,
     terminal: bool,
 ) -> Result<std::ops::Range<usize>, &'static str> {
-    let end = ticks
-        .checked_sub(usize::from(!terminal))
-        .ok_or("missing bootstrap")?;
+    let end = ticks.checked_sub(usize::from(!terminal)).ok_or("missing bootstrap")?;
     if ticks > crate::MAX_TRAINING_SEQUENCE_TICKS || burn_in >= end {
         return Err("attempt needs burn-in, train rows and a real bootstrap or terminal boundary");
     }
@@ -191,16 +174,9 @@ pub fn perturb_rehearsal_world(
     use alife_core::Vec3f;
     use alife_world::WorldObjectKind;
     let food = world.entity(target).ok_or("missing food target")?;
-    let record = world
-        .organism_registry()
-        .get(organism)
-        .ok_or("missing organism biology")?;
-    let agent = world
-        .entity(record.world_entity_id())
-        .ok_or("missing learner")?;
-    record
-        .validate_contract()
-        .map_err(|_| "invalid organism state")?;
+    let record = world.organism_registry().get(organism).ok_or("missing organism biology")?;
+    let agent = world.entity(record.world_entity_id()).ok_or("missing learner")?;
+    record.validate_contract().map_err(|_| "invalid organism state")?;
     if !record.lifecycle().is_alive()
         || food.kind != WorldObjectKind::Food
         || food.consumed
@@ -234,20 +210,14 @@ pub fn perturb_rehearsal_world(
                 after.z + lateral * side.1 + farther * forward.1,
             );
             validate_placement(world, target, after, food.radius)?;
-            next.editor_move_object(target, after)
-                .map_err(|_| "food move rejected")?;
+            next.editor_move_object(target, after).map_err(|_| "food move rejected")?;
             after = next.entity(target).ok_or("food disappeared")?.position;
             let mut physical = food.grounded_physical;
             physical.velocity = Vec3f::ZERO;
-            next.set_grounded_physical_properties(target, physical)
-                .map_err(|_| "food geometry rejected")?;
+            next.set_grounded_physical_properties(target, physical).map_err(|_| "food geometry rejected")?;
         }
         SceneVariation::ObstacleLeft | SceneVariation::ObstacleRight => {
-            let sign = if variation == SceneVariation::ObstacleLeft {
-                1.0
-            } else {
-                -1.0
-            };
+            let sign = if variation == SceneVariation::ObstacleLeft { 1.0 } else { -1.0 };
             let position = Vec3f::new(
                 agent.position.x + dx * 0.5 + side.0 * sign * (agent.radius + 0.5),
                 agent.position.y,
@@ -255,16 +225,10 @@ pub fn perturb_rehearsal_world(
             );
             validate_placement(world, target, position, 0.25)?;
             // Also exclude the target: an obstacle may not enclose the food.
-            if (position.x - food.position.x).hypot(position.z - food.position.z)
-                <= 0.25 + food.radius + 0.05
-            {
+            if (position.x - food.position.x).hypot(position.z - food.position.z) <= 0.25 + food.radius + 0.05 {
                 return Err("obstacle overlaps food");
             }
-            let label = format!(
-                "rehearsal-obstacle-{}-{}",
-                world.tick().raw(),
-                world.object_count()
-            );
+            let label = format!("rehearsal-obstacle-{}-{}", world.tick().raw(), world.object_count());
             obstacle = Some(
                 next.editor_spawn_object(alife_world::WorldEditorSpawnSpec {
                     label,
@@ -280,16 +244,7 @@ pub fn perturb_rehearsal_world(
             );
         }
     }
-    Ok((
-        next,
-        AppliedSceneVariation {
-            variation,
-            target,
-            food_before: food.position,
-            food_after: after,
-            obstacle,
-        },
-    ))
+    Ok((next, AppliedSceneVariation { variation, target, food_before: food.position, food_after: after, obstacle }))
 }
 
 fn validate_placement(
@@ -300,8 +255,7 @@ fn validate_placement(
 ) -> Result<(), &'static str> {
     use alife_world::WorldObjectKind;
     position.validate().map_err(|_| "nonfinite position")?;
-    if !radius.is_finite() || radius <= 0.0 || position.x.abs() > 512.0 || position.z.abs() > 512.0
-    {
+    if !radius.is_finite() || radius <= 0.0 || position.x.abs() > 512.0 || position.z.abs() > 512.0 {
         return Err("placement outside rehearsal bounds");
     }
     if let Some(terrain) = world.terrain() {
@@ -320,12 +274,8 @@ fn validate_placement(
     for object in world.object_snapshots() {
         if object.id != ignored
             && !object.consumed
-            && matches!(
-                object.kind,
-                WorldObjectKind::Agent | WorldObjectKind::Obstacle | WorldObjectKind::Hazard
-            )
-            && (position.x - object.position.x).hypot(position.z - object.position.z)
-                <= radius + object.radius + 0.05
+            && matches!(object.kind, WorldObjectKind::Agent | WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
+            && (position.x - object.position.x).hypot(position.z - object.position.z) <= radius + object.radius + 0.05
         {
             return Err("placement intersects body or solid scenery");
         }

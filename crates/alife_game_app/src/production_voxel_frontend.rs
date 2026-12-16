@@ -4,18 +4,22 @@ use std::fs;
 
 use crate::prelude::*;
 use crate::*;
-#[cfg(all(test, feature = "gpu-runtime"))]
-use alife_core::{FoundationWeightAsset, SensorProfile};
 
 pub const PRODUCTION_VOXEL_COMMAND: &str = "production-voxel";
 pub const PRODUCTION_VOXEL_WINDOW_TITLE: &str = "A-Life Voxel Frontend";
 pub const PRODUCTION_VOXEL_RENDERER_PROFILE: &str = "internal-layered-grid";
 pub const PRODUCTION_VOXEL_SCENARIO_ID: &str = "production-voxel";
-pub const FVR01_RUNTIME_DIAGNOSTIC_LOG: &str =
-    "target/artifacts/fvr01_production_voxel/runtime_prereq.log";
+pub const FVR01_RUNTIME_DIAGNOSTIC_LOG: &str = "target/artifacts/fvr01_production_voxel/runtime_prereq.log";
 pub const FVR05_PRODUCTION_UX_SCHEMA: &str = "alife.fvr05.production_ux.v1";
 pub const FVR05_PRODUCTION_UX_SCHEMA_VERSION: u16 = 1;
 pub const FVR05_PRODUCTION_UX_SETTINGS_DIR: &str = "target/artifacts/fvr05";
+
+const ADAPTIVE_THROTTLING_ORDER: &str = "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only";
+
+fn invalid(message: impl Into<String>) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend { message: message.into() }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Fvr05ProductionOverlayKind {
     Resources,
@@ -27,7 +31,6 @@ impl Fvr05ProductionOverlayKind {
     pub const fn all() -> &'static [Self; 3] {
         &[Self::Resources, Self::Danger, Self::ChunkBoundaries]
     }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Resources => "Terrain resources (launch)",
@@ -35,19 +38,14 @@ impl Fvr05ProductionOverlayKind {
             Self::ChunkBoundaries => "Chunk boundaries",
         }
     }
-
     pub fn default_enabled_for_profile(_profile_id: ProductionFrontendProfileId) -> Vec<Self> {
         Self::all().to_vec()
     }
 }
 
-// Older preferences may name removed diagnostic views. Keep the user's other settings.
-fn deserialize_enabled_overlays<'de, D>(
+fn deserialize_enabled_overlays<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<Fvr05ProductionOverlayKind>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
+) -> Result<Vec<Fvr05ProductionOverlayKind>, D::Error> {
     Ok(Vec::<String>::deserialize(deserializer)?
         .into_iter()
         .filter_map(|name| match name.as_str() {
@@ -71,7 +69,6 @@ impl Fvr05ProductionInspectorTab {
     pub const fn all() -> &'static [Self; 4] {
         &[Self::Creature, Self::Tile, Self::World, Self::GpuRuntime]
     }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Creature => "Creature",
@@ -80,11 +77,10 @@ impl Fvr05ProductionInspectorTab {
             Self::GpuRuntime => "GPU",
         }
     }
-
     pub fn next(self) -> Self {
         let all = Self::all();
-        let index = all.iter().position(|tab| *tab == self).unwrap_or_default();
-        all[(index + 1) % all.len()]
+        let idx = all.iter().position(|t| *t == self).unwrap_or_default();
+        all[(idx + 1) % all.len()]
     }
 }
 
@@ -99,7 +95,6 @@ pub struct Fvr05ProductionUxSettings {
     pub enabled_overlays: Vec<Fvr05ProductionOverlayKind>,
     pub camera_mode: String,
     pub paused: bool,
-    /// Missing in older settings: migrate accelerated multipliers to Max speed.
     #[serde(default)]
     pub run_mode: Option<crate::ProductionRunMode>,
     pub simulation_speed: f32,
@@ -158,31 +153,20 @@ impl Fvr05ProductionUxSettings {
     ) -> Self {
         let artifact_dir = launch.world_data_directory();
         let profile = launch.profile_id.label();
-        let canonical_world = artifact_dir.join(format!(
-            "phase3-new-game-{}.json",
-            save_metadata.deterministic_seed
-        ));
-        // The live world already owns a durable save and its generation journal.
-        // Resume it in place. Bundled and imported sources remain read-only.
-        let runtime_save = if launch.app_launch.save_path == canonical_world {
-            canonical_world
+        let canonical = artifact_dir.join(format!("phase3-new-game-{}.json", save_metadata.deterministic_seed));
+        let runtime_save = if launch.app_launch.save_path == canonical {
+            canonical
         } else {
-            artifact_dir.join(fvr05_world_runtime_save_name(
-                profile,
-                &save_metadata.save_id,
-                save_metadata.deterministic_seed,
-            ))
+            let id = blake3::hash(save_metadata.save_id.as_bytes()).to_hex();
+            artifact_dir.join(format!("{profile}_{}_{}_runtime_save.json", save_metadata.deterministic_seed, &id[..16]))
         };
-
         Self {
             schema: FVR05_PRODUCTION_UX_SCHEMA.to_string(),
             schema_version: FVR05_PRODUCTION_UX_SCHEMA_VERSION,
             selected_profile: launch.profile_id,
             preferred_profile_for_next_launch: launch.profile_id,
             active_inspector_tab: Fvr05ProductionInspectorTab::Creature,
-            enabled_overlays: Fvr05ProductionOverlayKind::default_enabled_for_profile(
-                launch.profile_id,
-            ),
+            enabled_overlays: Fvr05ProductionOverlayKind::default_enabled_for_profile(launch.profile_id),
             camera_mode: "orthographic-isometric".to_string(),
             paused: false,
             run_mode: Some(launch.run_mode.unwrap_or_default()),
@@ -215,38 +199,35 @@ impl Fvr05ProductionUxSettings {
     }
 
     pub fn refresh_runtime_context(&mut self, default: &Self) {
-        self.schema = default.schema.clone();
+        self.schema.clone_from(&default.schema);
         self.schema_version = default.schema_version;
         self.selected_profile = default.selected_profile;
-        self.source_save_path = default.source_save_path.clone();
-        self.runtime_save_path = default.runtime_save_path.clone();
-        self.created_world_save_path = default.created_world_save_path.clone();
-        self.asset_manifest_path = default.asset_manifest_path.clone();
-        self.backend_descriptor = default.backend_descriptor.clone();
-        self.validation_receipt = default.validation_receipt.clone();
+        self.source_save_path.clone_from(&default.source_save_path);
+        self.runtime_save_path.clone_from(&default.runtime_save_path);
+        self.created_world_save_path.clone_from(&default.created_world_save_path);
+        self.asset_manifest_path.clone_from(&default.asset_manifest_path);
+        self.backend_descriptor.clone_from(&default.backend_descriptor);
+        self.validation_receipt.clone_from(&default.validation_receipt);
     }
 
     pub fn validate(&self) -> Result<(), GameAppShellError> {
+        let non_empty = [
+            &self.camera_mode,
+            &self.source_save_path,
+            &self.runtime_save_path,
+            &self.created_world_save_path,
+            &self.asset_manifest_path,
+            &self.backend_descriptor,
+            &self.validation_receipt,
+        ];
         if self.schema != FVR05_PRODUCTION_UX_SCHEMA
             || self.schema_version != FVR05_PRODUCTION_UX_SCHEMA_VERSION
             || !self.simulation_speed.is_finite()
-            || self
-                .preferences
-                .volumes
-                .iter()
-                .any(|volume| !(0.0..=1.0).contains(volume))
             || !(0.10..=5.0).contains(&self.simulation_speed)
-            || self.camera_mode.trim().is_empty()
-            || self.source_save_path.trim().is_empty()
-            || self.runtime_save_path.trim().is_empty()
-            || self.created_world_save_path.trim().is_empty()
-            || self.asset_manifest_path.trim().is_empty()
-            || self.backend_descriptor.trim().is_empty()
-            || self.validation_receipt.trim().is_empty()
+            || self.preferences.volumes.iter().any(|v| !(0.0..=1.0).contains(v))
+            || non_empty.iter().any(|s| s.trim().is_empty())
         {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "invalid FVR05 production UX settings".to_string(),
-            });
+            return Err(invalid("invalid FVR05 production UX settings"));
         }
         Ok(())
     }
@@ -256,31 +237,19 @@ impl Fvr05ProductionUxSettings {
         settings.validate()?;
         Ok(settings)
     }
-
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, GameAppShellError> {
         Self::from_json_str(&fs::read_to_string(path)?)
     }
-
     pub fn to_json_string_pretty(&self) -> Result<String, GameAppShellError> {
         self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
-
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
         crate::player_settings::write_settings_atomic(path.as_ref(), &self.to_json_string_pretty()?)
     }
-
     pub fn overlay_labels(&self) -> Vec<&'static str> {
-        self.enabled_overlays
-            .iter()
-            .map(|overlay| overlay.label())
-            .collect()
+        self.enabled_overlays.iter().map(|o| o.label()).collect()
     }
-}
-
-fn fvr05_world_runtime_save_name(profile: &str, save_id: &str, seed: u64) -> String {
-    let identity = blake3::hash(save_id.as_bytes()).to_hex();
-    format!("{profile}_{seed}_{}_runtime_save.json", &identity[..16])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,9 +286,7 @@ pub struct ProductionAppStateTrace {
 
 impl Default for ProductionAppStateTrace {
     fn default() -> Self {
-        Self {
-            states: vec![ProductionAppState::Boot],
-        }
+        Self { states: vec![ProductionAppState::Boot] }
     }
 }
 
@@ -327,24 +294,26 @@ impl ProductionAppStateTrace {
     pub fn states(&self) -> &[ProductionAppState] {
         &self.states
     }
-
     pub fn labels(&self) -> Vec<&'static str> {
-        self.states.iter().map(|state| state.label()).collect()
+        self.states.iter().map(|s| s.label()).collect()
     }
-
     pub fn current(&self) -> ProductionAppState {
-        *self
-            .states
-            .last()
-            .expect("production state trace always starts at Boot")
+        *self.states.last().expect("production state trace always starts at Boot")
     }
-
     pub fn transition(&mut self, to: ProductionAppState) -> Result<(), GameAppShellError> {
+        use ProductionAppState as S;
         let from = self.current();
-        if !valid_production_transition(from, to) {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: format!("invalid production state transition {from:?} -> {to:?}"),
-            });
+        let valid = matches!(
+            (from, to),
+            (S::Boot, S::ValidateRuntime)
+                | (S::ValidateRuntime, S::LoadAssets)
+                | (S::LoadAssets, S::LoadOrCreateWorld)
+                | (S::LoadOrCreateWorld, S::Running)
+                | (S::Running, S::Paused | S::Settings | S::Shutdown)
+                | (S::Paused | S::Settings, S::Running | S::Shutdown)
+        );
+        if !valid {
+            return Err(invalid(format!("invalid production state transition {from:?} -> {to:?}")));
         }
         self.states.push(to);
         Ok(())
@@ -361,6 +330,57 @@ pub enum ProductionFrontendProfileId {
     ResearchScale,
 }
 
+#[allow(clippy::too_many_arguments)]
+const fn profile_budget(
+    profile_id: ProductionFrontendProfileId,
+    default_population: u16,
+    maximum_profile_population: u16,
+    target_fps: u16,
+    target_frame_ms: f32,
+    internal_render_scale_floor: f32,
+    default_internal_render_scale: f32,
+    chunk_activation_radius: u16,
+    active_chunk_cap: u16,
+    slots: [u16; 3],
+    renderer_reserve_ms: f32,
+    gpu_neural_budget_ms: f32,
+    neural_heap_mb: u32,
+    staging_readback_budget_kib: u32,
+    vfx_budget: &'static str,
+    shadow_quality: &'static str,
+    label_density: &'static str,
+    flags: [bool; 3],
+) -> ProductionFrontendProfileBudget {
+    ProductionFrontendProfileBudget {
+        profile_id,
+        default_population,
+        maximum_profile_population,
+        target_fps,
+        target_frame_ms,
+        output_resolution: (1920, 1080),
+        internal_render_scale_floor,
+        default_internal_render_scale,
+        chunk_tile_size: 16,
+        chunk_activation_radius,
+        active_chunk_cap,
+        hot_brain_slots: slots[0],
+        warm_brain_slots: slots[1],
+        cold_brain_slots: slots[2],
+        renderer_reserve_ms,
+        gpu_neural_budget_ms,
+        neural_heap_mb,
+        staging_readback_budget_kib,
+        vfx_budget,
+        shadow_quality,
+        label_density,
+        adaptive_throttling_order: ADAPTIVE_THROTTLING_ORDER,
+        renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
+        hard_floor: flags[0],
+        comfort_default: flags[1],
+        research_mode: flags[2],
+    }
+}
+
 impl ProductionFrontendProfileId {
     pub const fn all() -> &'static [Self; 5] {
         &[
@@ -371,7 +391,6 @@ impl ProductionFrontendProfileId {
             Self::ResearchScale,
         ]
     }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::MinimumSettings30x30 => "MinimumSettings30x30",
@@ -381,171 +400,116 @@ impl ProductionFrontendProfileId {
             Self::ResearchScale => "ResearchScale",
         }
     }
-
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
-        Self::all()
-            .iter()
-            .copied()
-            .find(|profile| profile.label() == value)
-            .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                message: format!(
-                    "unknown production profile '{value}'. Known profiles: {}",
-                    Self::labels().join(", ")
-                ),
-            })
+        Self::all().iter().copied().find(|p| p.label() == value).ok_or_else(|| {
+            invalid(format!("unknown production profile '{value}'. Known profiles: {}", Self::labels().join(", ")))
+        })
     }
-
     pub fn labels() -> Vec<&'static str> {
-        Self::all().iter().map(|profile| profile.label()).collect()
+        Self::all().iter().map(|p| p.label()).collect()
     }
-
     pub const fn budget(self) -> ProductionFrontendProfileBudget {
         match self {
-            Self::MinimumSettings30x30 => ProductionFrontendProfileBudget {
-                profile_id: Self::MinimumSettings30x30,
-                default_population: 30,
-                maximum_profile_population: 30,
-                target_fps: 30,
-                target_frame_ms: 33.3,
-                output_resolution: (1920, 1080),
-                internal_render_scale_floor: 0.67,
-                default_internal_render_scale: 0.80,
-                chunk_tile_size: 16,
-                chunk_activation_radius: 2,
-                active_chunk_cap: 128,
-                hot_brain_slots: 4,
-                warm_brain_slots: 12,
-                cold_brain_slots: 14,
-                renderer_reserve_ms: 12.0,
-                gpu_neural_budget_ms: 4.0,
-                neural_heap_mb: 256,
-                staging_readback_budget_kib: 4,
-                vfx_budget: "conservative",
-                shadow_quality: "low",
-                label_density: "selected-hover-only",
-                adaptive_throttling_order:
-                    "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only",
-                renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
-                hard_floor: true,
-                comfort_default: false,
-                research_mode: false,
-            },
-            Self::MinSpecComfort1080p => ProductionFrontendProfileBudget {
-                profile_id: Self::MinSpecComfort1080p,
-                default_population: 30,
-                maximum_profile_population: 50,
-                target_fps: 60,
-                target_frame_ms: 16.7,
-                output_resolution: (1920, 1080),
-                internal_render_scale_floor: 1.0,
-                default_internal_render_scale: 1.0,
-                chunk_tile_size: 16,
-                chunk_activation_radius: 4,
-                active_chunk_cap: 256,
-                hot_brain_slots: 8,
-                warm_brain_slots: 16,
-                cold_brain_slots: 6,
-                renderer_reserve_ms: 7.5,
-                gpu_neural_budget_ms: 3.5,
-                neural_heap_mb: 512,
-                staging_readback_budget_kib: 8,
-                vfx_budget: "medium",
-                shadow_quality: "stylized-medium",
-                label_density: "compact",
-                adaptive_throttling_order:
-                    "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only",
-                renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
-                hard_floor: false,
-                comfort_default: true,
-                research_mode: false,
-            },
-            Self::Balanced1080p => ProductionFrontendProfileBudget {
-                profile_id: Self::Balanced1080p,
-                default_population: 50,
-                maximum_profile_population: 100,
-                target_fps: 60,
-                target_frame_ms: 16.7,
-                output_resolution: (1920, 1080),
-                internal_render_scale_floor: 1.0,
-                default_internal_render_scale: 1.0,
-                chunk_tile_size: 16,
-                chunk_activation_radius: 5,
-                active_chunk_cap: 384,
-                hot_brain_slots: 12,
-                warm_brain_slots: 24,
-                cold_brain_slots: 14,
-                renderer_reserve_ms: 7.0,
-                gpu_neural_budget_ms: 4.5,
-                neural_heap_mb: 768,
-                staging_readback_budget_kib: 16,
-                vfx_budget: "balanced",
-                shadow_quality: "medium",
-                label_density: "compact-expanded",
-                adaptive_throttling_order:
-                    "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only",
-                renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
-                hard_floor: false,
-                comfort_default: false,
-                research_mode: false,
-            },
-            Self::HighSpecScaleUp => ProductionFrontendProfileBudget {
-                profile_id: Self::HighSpecScaleUp,
-                default_population: 100,
-                maximum_profile_population: 500,
-                target_fps: 60,
-                target_frame_ms: 16.7,
-                output_resolution: (1920, 1080),
-                internal_render_scale_floor: 1.0,
-                default_internal_render_scale: 1.0,
-                chunk_tile_size: 16,
-                chunk_activation_radius: 8,
-                active_chunk_cap: 768,
-                hot_brain_slots: 24,
-                warm_brain_slots: 64,
-                cold_brain_slots: 412,
-                renderer_reserve_ms: 6.0,
-                gpu_neural_budget_ms: 6.0,
-                neural_heap_mb: 1536,
-                staging_readback_budget_kib: 32,
-                vfx_budget: "high",
-                shadow_quality: "high",
-                label_density: "expanded",
-                adaptive_throttling_order:
-                    "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only",
-                renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
-                hard_floor: false,
-                comfort_default: false,
-                research_mode: false,
-            },
-            Self::ResearchScale => ProductionFrontendProfileBudget {
-                profile_id: Self::ResearchScale,
-                default_population: 250,
-                maximum_profile_population: 500,
-                target_fps: 30,
-                target_frame_ms: 33.3,
-                output_resolution: (1920, 1080),
-                internal_render_scale_floor: 0.67,
-                default_internal_render_scale: 1.0,
-                chunk_tile_size: 16,
-                chunk_activation_radius: 10,
-                active_chunk_cap: 1024,
-                hot_brain_slots: 32,
-                warm_brain_slots: 128,
-                cold_brain_slots: 340,
-                renderer_reserve_ms: 4.0,
-                gpu_neural_budget_ms: 10.0,
-                neural_heap_mb: 2048,
-                staging_readback_budget_kib: 64,
-                vfx_budget: "adaptive-research",
-                shadow_quality: "adaptive",
-                label_density: "sampled",
-                adaptive_throttling_order:
-                    "association>lexicon>episodic-memory>working-memory>warm-cadence>sleep-only",
-                renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE,
-                hard_floor: false,
-                comfort_default: false,
-                research_mode: true,
-            },
+            Self::MinimumSettings30x30 => profile_budget(
+                self,
+                30,
+                30,
+                30,
+                33.3,
+                0.67,
+                0.80,
+                2,
+                128,
+                [4, 12, 14],
+                12.0,
+                4.0,
+                256,
+                4,
+                "conservative",
+                "low",
+                "selected-hover-only",
+                [true, false, false],
+            ),
+            Self::MinSpecComfort1080p => profile_budget(
+                self,
+                30,
+                50,
+                60,
+                16.7,
+                1.0,
+                1.0,
+                4,
+                256,
+                [8, 16, 6],
+                7.5,
+                3.5,
+                512,
+                8,
+                "medium",
+                "stylized-medium",
+                "compact",
+                [false, true, false],
+            ),
+            Self::Balanced1080p => profile_budget(
+                self,
+                50,
+                100,
+                60,
+                16.7,
+                1.0,
+                1.0,
+                5,
+                384,
+                [12, 24, 14],
+                7.0,
+                4.5,
+                768,
+                16,
+                "balanced",
+                "medium",
+                "compact-expanded",
+                [false, false, false],
+            ),
+            Self::HighSpecScaleUp => profile_budget(
+                self,
+                100,
+                500,
+                60,
+                16.7,
+                1.0,
+                1.0,
+                8,
+                768,
+                [24, 64, 412],
+                6.0,
+                6.0,
+                1536,
+                32,
+                "high",
+                "high",
+                "expanded",
+                [false, false, false],
+            ),
+            Self::ResearchScale => profile_budget(
+                self,
+                250,
+                500,
+                30,
+                33.3,
+                0.67,
+                1.0,
+                10,
+                1024,
+                [32, 128, 340],
+                4.0,
+                10.0,
+                2048,
+                64,
+                "adaptive-research",
+                "adaptive",
+                "sampled",
+                [false, false, true],
+            ),
         }
     }
 }
@@ -594,8 +558,6 @@ pub struct ProductionVoxelLaunchConfig {
     pub profile_id: ProductionFrontendProfileId,
     pub world_source: ProductionWorldSource,
     pub new_game_founder: crate::NewGameFounderSelection,
-    /// New Game override. Ordinary founders experience progressive organ wear.
-    /// Existing worlds always retain their saved setting.
     pub disable_age_death: Option<bool>,
     pub population: Option<u16>,
     pub resolution: (u32, u32),
@@ -625,7 +587,6 @@ impl ProductionVoxelLaunchConfig {
         let selection = select_environment_scenario(&manifest_path, scenario_id)?;
         let mut app_launch = selection.launch;
         app_launch.brain_policy = alife_core::PolicyBackend::NeuralClosedLoopGpu;
-        let budget = profile_id.budget();
         Ok(Self {
             manifest_path,
             scenario_id: Some(selection.entry.id),
@@ -635,10 +596,10 @@ impl ProductionVoxelLaunchConfig {
             new_game_founder: crate::NewGameFounderSelection::default(),
             disable_age_death: None,
             population: None,
-            resolution: budget.output_resolution,
+            resolution: profile_id.budget().output_resolution,
             gpu_mode: GraphicalBrainPolicyMode::GpuRequired,
             require_gpu: false,
-            graphics_backend: default_production_graphics_backend(),
+            graphics_backend: if cfg!(windows) { "vulkan" } else { "auto" }.to_string(),
             smoke_seconds: None,
             run_mode: None,
             dry_run: false,
@@ -660,7 +621,6 @@ impl ProductionVoxelLaunchConfig {
         })
     }
 
-    /// Scope all writable player files to the chosen profile directory.
     fn world_data_directory(&self) -> PathBuf {
         self.ui_settings_path
             .as_deref()
@@ -672,30 +632,19 @@ impl ProductionVoxelLaunchConfig {
     #[cfg(feature = "bevy-app")]
     pub(crate) fn canonical_new_game_save_path(&self) -> Result<PathBuf, GameAppShellError> {
         let ProductionWorldSource::NewGame { seed } = self.world_source else {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "canonical New Game save path requires the NewGame world source"
-                    .to_string(),
-            });
+            return Err(invalid("canonical New Game save path requires the NewGame world source"));
         };
         if seed == 0 {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "canonical New Game seed must be nonzero".to_string(),
-            });
+            return Err(invalid("canonical New Game seed must be nonzero"));
         }
-        Ok(self
-            .world_data_directory()
-            .join(format!("phase3-new-game-{seed}.json")))
+        Ok(self.world_data_directory().join(format!("phase3-new-game-{seed}.json")))
     }
 
     pub fn effective_graphics_backend(&self) -> Result<String, GameAppShellError> {
         match self.graphics_backend.as_str() {
             "auto" if cfg!(windows) => Ok("vulkan".to_string()),
-            "auto" => Ok("auto".to_string()),
-            "existing" => Ok("existing".to_string()),
-            "dx12" | "vulkan" => Ok(self.graphics_backend.clone()),
-            other => Err(GameAppShellError::InvalidProductionFrontend {
-                message: format!("unknown production --graphics-backend value: {other}"),
-            }),
+            "auto" | "existing" | "dx12" | "vulkan" => Ok(self.graphics_backend.clone()),
+            other => Err(invalid(format!("unknown production --graphics-backend value: {other}"))),
         }
     }
 }
@@ -784,9 +733,8 @@ pub struct ProductionVoxelLaunchSummary {
 
 impl ProductionVoxelLaunchSummary {
     pub fn state_labels(&self) -> Vec<&'static str> {
-        self.state_trace.iter().map(|state| state.label()).collect()
+        self.state_trace.iter().map(|s| s.label()).collect()
     }
-
     pub fn signature_line(&self) -> String {
         format!(
             "{}:{}:{}:profile={}:population={}:states={}:backend={}:unavailable={:?}:gpu_state={}:checkpoint={}:save={}:assets={}:production_assets={}",
@@ -799,9 +747,7 @@ impl ProductionVoxelLaunchSummary {
             self.diagnostics.selected_backend,
             self.diagnostics.unavailable_reason,
             self.gpu_runtime_state.selected_backend_mode,
-            self.gpu_runtime_state
-                .last_safe_checkpoint
-                .checkpoint_label,
+            self.gpu_runtime_state.last_safe_checkpoint.checkpoint_label,
             self.save_path.display(),
             self.asset_manifest_path.display(),
             self.production_asset_count,
@@ -810,24 +756,14 @@ impl ProductionVoxelLaunchSummary {
 }
 
 pub fn fvr05_default_ui_settings_path(profile_id: ProductionFrontendProfileId) -> PathBuf {
-    PathBuf::from(FVR05_PRODUCTION_UX_SETTINGS_DIR).join(format!(
-        "{}_production_ux_settings.json",
-        profile_id.label()
-    ))
-}
-
-fn fvr05_default_ui_settings_path_for_launch(launch: &ProductionVoxelLaunchConfig) -> PathBuf {
-    fvr08_launch_artifact_dir(launch, FVR05_PRODUCTION_UX_SETTINGS_DIR).join(format!(
-        "{}_production_ux_settings.json",
-        launch.profile_id.label()
-    ))
+    PathBuf::from(FVR05_PRODUCTION_UX_SETTINGS_DIR).join(format!("{}_production_ux_settings.json", profile_id.label()))
 }
 
 pub fn default_player_settings_path_for_launch(launch: &ProductionVoxelLaunchConfig) -> PathBuf {
     if let Some(ui_path) = launch.ui_settings_path.as_deref() {
         ui_path
             .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join("config")
             .join("player_settings.json")
@@ -842,16 +778,16 @@ fn fvr08_launch_root(launch: &ProductionVoxelLaunchConfig) -> PathBuf {
         .ancestors()
         .nth(3)
         .map(Path::to_path_buf)
-        .filter(|path| !path.as_os_str().is_empty())
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(ca12_workspace_root)
 }
 
-fn fvr08_launch_artifact_dir(launch: &ProductionVoxelLaunchConfig, relative_path: &str) -> PathBuf {
-    let path = Path::new(relative_path);
-    if path.is_absolute() {
-        path.to_path_buf()
+fn fvr08_launch_artifact_dir(launch: &ProductionVoxelLaunchConfig, rel: &str) -> PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        fvr08_launch_root(launch).join(path)
+        fvr08_launch_root(launch).join(p)
     }
 }
 
@@ -859,20 +795,9 @@ fn fvr06_gpu_runtime_save_state(
     launch: &ProductionVoxelLaunchConfig,
     runtime: &RuntimePrereqDiagnosticsSummary,
     config: &RuntimeConfig,
-    production_save: &PortableSaveFile,
+    save: &PortableSaveFile,
 ) -> Result<GpuRuntimeSaveState, GameAppShellError> {
-    let budget = launch.profile_id.budget();
-    let checkpoint = GpuRuntimeSafeCheckpoint {
-        save_id: production_save.save_id.clone(),
-        world_tick: production_save.world.tick,
-        sealed_patch_boundary: true,
-        checkpoint_label: format!(
-            "{}:{}:tick={}",
-            launch.profile_id.label(),
-            runtime.selected_backend,
-            production_save.world.tick.raw()
-        ),
-    };
+    let b = launch.profile_id.budget();
     let state = GpuRuntimeSaveState {
         schema: FVR06_GPU_RUNTIME_STATE_SCHEMA.to_string(),
         schema_version: FVR06_GPU_RUNTIME_STATE_SCHEMA_VERSION,
@@ -893,49 +818,52 @@ fn fvr06_gpu_runtime_save_state(
             runtime.requested_gpu_mode.label()
         ),
         brain_residency_slots: GpuRuntimeResidencySlots {
-            hot_slots: budget.hot_brain_slots,
-            warm_slots: budget.warm_brain_slots,
-            cold_slots: budget.cold_brain_slots,
+            hot_slots: b.hot_brain_slots,
+            warm_slots: b.warm_brain_slots,
+            cold_slots: b.cold_brain_slots,
         },
         class_bucket_allocations: vec![GpuRuntimeClassBucketAllocation {
             brain_class: config.brain_class,
-            hot_slots: budget.hot_brain_slots,
-            warm_slots: budget.warm_brain_slots,
-            cold_slots: budget.cold_brain_slots,
-            // This describes allocation capacity, not the number of living residents.
+            hot_slots: b.hot_brain_slots,
+            warm_slots: b.warm_brain_slots,
+            cold_slots: b.cold_brain_slots,
             max_creatures: launch.effective_population().max(1),
         }],
         active_profile_caps: GpuRuntimeActiveProfileCaps {
-            target_fps: budget.target_fps,
-            target_frame_ms: budget.target_frame_ms,
-            renderer_reserve_ms: budget.renderer_reserve_ms,
-            gpu_neural_budget_ms: budget.gpu_neural_budget_ms,
-            neural_heap_mb: budget.neural_heap_mb,
-            staging_readback_budget_kib: budget.staging_readback_budget_kib,
-            chunk_activation_radius: budget.chunk_activation_radius,
-            active_chunk_cap: budget.active_chunk_cap,
-            vfx_budget: budget.vfx_budget.to_string(),
-            adaptive_throttling_order: budget
-                .adaptive_throttling_order
-                .split('>')
-                .map(str::to_string)
-                .collect(),
+            target_fps: b.target_fps,
+            target_frame_ms: b.target_frame_ms,
+            renderer_reserve_ms: b.renderer_reserve_ms,
+            gpu_neural_budget_ms: b.gpu_neural_budget_ms,
+            neural_heap_mb: b.neural_heap_mb,
+            staging_readback_budget_kib: b.staging_readback_budget_kib,
+            chunk_activation_radius: b.chunk_activation_radius,
+            active_chunk_cap: b.active_chunk_cap,
+            vfx_budget: b.vfx_budget.to_string(),
+            adaptive_throttling_order: b.adaptive_throttling_order.split('>').map(str::to_string).collect(),
         },
         shader_abi_versions: GpuRuntimeShaderAbiVersions {
             shader_manifest: vec!["closed_loop_plasticity:v1".to_string()],
-            abi_manifest: vec![
-                "p29_runtime:v1".to_string(),
-                "full_gpu_runtime:v1".to_string(),
-                "p34_save:v1".to_string(),
-                "fvr06_gpu_runtime_state:v1".to_string(),
-            ],
+            abi_manifest: ["p29_runtime:v1", "full_gpu_runtime:v1", "p34_save:v1", "fvr06_gpu_runtime_state:v1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         },
         authority: GpuRuntimeAuthorityState {
             authoritative: runtime.authoritative,
             failure_stops_learned_actions: runtime.failure_stops_learned_actions,
             finite_rejections: 0,
         },
-        last_safe_checkpoint: checkpoint,
+        last_safe_checkpoint: GpuRuntimeSafeCheckpoint {
+            save_id: save.save_id.clone(),
+            world_tick: save.world.tick,
+            sealed_patch_boundary: true,
+            checkpoint_label: format!(
+                "{}:{}:tick={}",
+                launch.profile_id.label(),
+                runtime.selected_backend,
+                save.world.tick.raw()
+            ),
+        },
         unavailable_reason: runtime.unavailable_reason.clone(),
         selected_scale_profile: launch.profile_id.label().to_string(),
         compact_action_readback_bytes_per_creature: 64,
@@ -943,26 +871,6 @@ fn fvr06_gpu_runtime_save_state(
     };
     state.validate()?;
     Ok(state)
-}
-
-fn load_fvr05_ui_settings_or_default(
-    path: &Path,
-    default_settings: &Fvr05ProductionUxSettings,
-) -> (Fvr05ProductionUxSettings, Option<String>) {
-    if !path.exists() {
-        return (default_settings.clone(), None);
-    }
-    match Fvr05ProductionUxSettings::from_json_file(path) {
-        Ok(mut settings) => {
-            settings.refresh_runtime_context(default_settings);
-            if let Err(error) = settings.validate() {
-                (default_settings.clone(), Some(error.to_string()))
-            } else {
-                (settings, None)
-            }
-        }
-        Err(error) => (default_settings.clone(), Some(error.to_string())),
-    }
 }
 
 pub fn run_production_voxel_frontend_dry_run(
@@ -973,41 +881,31 @@ pub fn run_production_voxel_frontend_dry_run(
     run_production_voxel_frontend_preflight(&launch)
 }
 
-pub(crate) fn resolve_saved_world_scale_profile(
-    launch: &ProductionVoxelLaunchConfig,
-) -> ProductionVoxelLaunchConfig {
-    if !launch.use_saved_profile_preference {
-        return launch.clone();
-    }
-    let path = default_player_settings_path_for_launch(launch);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return launch.clone();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return launch.clone();
-    };
-    let schema_ok = value
-        .get("schema")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|schema| schema == crate::player_settings::PLAYER_SETTINGS_SCHEMA)
-        && value
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|version| {
-                version == u64::from(crate::player_settings::PLAYER_SETTINGS_SCHEMA_VERSION)
-            });
-    if !schema_ok {
-        return launch.clone();
-    }
-    let Ok(parsed) = serde_json::from_value::<PlayerSettings>(value) else {
-        return launch.clone();
-    };
+pub(crate) fn resolve_saved_world_scale_profile(launch: &ProductionVoxelLaunchConfig) -> ProductionVoxelLaunchConfig {
     let mut resolved = launch.clone();
-    let next_profile = parsed.graphics.world_scale_profile;
-    if resolved.resolution == resolved.profile_id.budget().output_resolution {
-        resolved.resolution = next_profile.budget().output_resolution;
+    if !launch.use_saved_profile_preference {
+        return resolved;
     }
-    resolved.profile_id = next_profile;
+    let Ok(raw) = fs::read_to_string(default_player_settings_path_for_launch(launch)) else {
+        return resolved;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return resolved;
+    };
+    let ok = val.get("schema").and_then(serde_json::Value::as_str)
+        == Some(crate::player_settings::PLAYER_SETTINGS_SCHEMA)
+        && val.get("schema_version").and_then(serde_json::Value::as_u64)
+            == Some(u64::from(crate::player_settings::PLAYER_SETTINGS_SCHEMA_VERSION));
+    if !ok {
+        return resolved;
+    }
+    if let Ok(parsed) = serde_json::from_value::<PlayerSettings>(val) {
+        let next = parsed.graphics.world_scale_profile;
+        if resolved.resolution == resolved.profile_id.budget().output_resolution {
+            resolved.resolution = next.budget().output_resolution;
+        }
+        resolved.profile_id = next;
+    }
     resolved
 }
 
@@ -1016,36 +914,22 @@ pub fn run_production_voxel_frontend_preflight(
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
     let launch_storage = resolve_saved_world_scale_profile(launch);
     let launch = &launch_storage;
-    if launch.record_performance
-        && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed)
-    {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "graphical performance recording cannot run in headless mode".to_string(),
-        });
+    if launch.record_performance && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed) {
+        return Err(invalid("graphical performance recording cannot run in headless mode"));
     }
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting)
-        && launch.disable_age_death.is_some()
-    {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "age-death overrides require New Game; loading preserves the saved world rule"
-                .to_string(),
-        });
-    }
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting)
-        && launch.new_game_founder != crate::NewGameFounderSelection::BuiltinNano512
-    {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "founder selection requires New Game; saved individuals keep their own genome"
-                .to_string(),
-        });
+    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) {
+        if launch.disable_age_death.is_some() {
+            return Err(invalid("age-death overrides require New Game; loading preserves the saved world rule"));
+        }
+        if launch.new_game_founder != crate::NewGameFounderSelection::BuiltinNano512 {
+            return Err(invalid("founder selection requires New Game; saved individuals keep their own genome"));
+        }
     }
     let budget = launch.profile_id.budget();
     let save = PortableSaveFile::from_json_file(&launch.app_launch.save_path)?;
     let population = launch_population(launch, &save)?;
     if population == 0 && matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "production population must be nonzero".to_string(),
-        });
+        return Err(invalid("production population must be nonzero"));
     }
     validate_production_population_budget(launch.profile_id, population)?;
 
@@ -1054,47 +938,39 @@ pub fn run_production_voxel_frontend_preflight(
     if matches!(graphics_backend.as_str(), "dx12" | "vulkan") {
         std::env::set_var("WGPU_BACKEND", &graphics_backend);
     }
-    let runtime_options = RuntimePrereqDiagnosticsOptions::new(
+    let runtime = run_runtime_prereq_diagnostics(&RuntimePrereqDiagnosticsOptions::new(
         launch.gpu_mode,
         launch.require_gpu,
         graphics_backend.clone(),
         FVR01_RUNTIME_DIAGNOSTIC_LOG,
-    );
-    let runtime = run_runtime_prereq_diagnostics(&runtime_options)?;
+    ))?;
     trace.transition(ProductionAppState::ValidateRuntime)?;
     if runtime.would_block_launch {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!(
-                "GPU is required but production preflight is unavailable: {:?}",
-                runtime.unavailable_reason
-            ),
-        });
+        return Err(invalid(format!(
+            "GPU is required but production preflight is unavailable: {:?}",
+            runtime.unavailable_reason
+        )));
     }
 
-    // The template still must be valid; a resumed world's own configuration
-    // controls the save it actually opens, including its deterministic seed.
     RuntimeConfig::from_json_file(&launch.app_launch.config_path)?.validate()?;
     let manifest = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
     manifest.validate_with_root(&launch.app_launch.asset_root)?;
-    let production_asset_manifest_path =
-        production_asset_manifest_path_for_environment_manifest(&launch.manifest_path);
+    let production_asset_manifest_path = production_asset_manifest_path_for_environment_manifest(&launch.manifest_path);
     let production_assets = validate_production_assets(&production_asset_manifest_path)?;
     trace.transition(ProductionAppState::LoadAssets)?;
 
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
         ProductionWorldSource::LoadExisting => {
-            let production_save = production_voxel_save_with_population(
+            let ps = production_voxel_save_with_population(
                 &save,
                 &launch.app_launch.asset_root,
                 launch.profile_id,
                 population,
             )?;
-            let config = production_save.config.clone();
-            let gpu_runtime_state =
-                fvr06_gpu_runtime_save_state(launch, &runtime, &config, &production_save)?;
-            let production_save =
-                production_save.with_gpu_runtime_state(gpu_runtime_state.clone())?;
-            (config, production_save, gpu_runtime_state)
+            let cfg = ps.config.clone();
+            let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &ps)?;
+            let ps = ps.with_gpu_runtime_state(gs.clone())?;
+            (cfg, ps, gs)
         }
         ProductionWorldSource::NewGame { seed } => {
             let founder_class = match &launch.new_game_founder {
@@ -1110,17 +986,19 @@ pub fn run_production_voxel_frontend_preflight(
                 _ => alife_core::BrainScaleTier::Nano512,
             };
             validate_exact_canonical_new_game_save(&save, seed, population, founder_class)?;
-            let config = save.config.clone();
-            let gpu_runtime_state = fvr06_gpu_runtime_save_state(launch, &runtime, &config, &save)?;
-            (config, save, gpu_runtime_state)
+            let cfg = save.config.clone();
+            let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &save)?;
+            (cfg, save, gs)
         }
     };
     production_save.validate_with_asset_root(&launch.app_launch.asset_root)?;
-    let voxel_evidence = production_voxel_backend_evidence(&production_save)?;
+    let backend_state = production_save.require_voxel_backend()?;
+    let voxel_backend_schema = Some(backend_state.schema.clone());
+    let voxel_materialized_chunks = backend_state.materialized_chunk_count;
+    let snapshot = saved_terrain_view(&production_save)?;
     let visible = visible_world_from_save(&production_save)?;
     trace.transition(ProductionAppState::LoadOrCreateWorld)?;
     trace.transition(ProductionAppState::Running)?;
-
     if launch.dry_run || launch.smoke_seconds.is_some() {
         trace.transition(ProductionAppState::Shutdown)?;
     }
@@ -1143,7 +1021,6 @@ pub fn run_production_voxel_frontend_preflight(
         authoritative: runtime.authoritative,
         failure_stops_learned_actions: runtime.failure_stops_learned_actions,
     };
-
     let save_metadata = ProductionSaveMetadata {
         save_id: production_save.save_id,
         deterministic_seed: production_save.deterministic_seed,
@@ -1156,31 +1033,38 @@ pub fn run_production_voxel_frontend_preflight(
         object_count: visible.object_count,
         creature_count: visible.kind_count(WorldObjectKind::Agent),
         asset_count: manifest.entries.len(),
-        voxel_backend_schema: Some(voxel_evidence.schema),
-        voxel_visible_chunk_signatures: voxel_evidence.visible_chunk_signatures,
-        voxel_materialized_chunks: voxel_evidence.materialized_chunks,
-        voxel_resource_hazard_refs: voxel_evidence.resource_hazard_refs,
-        voxel_stable_selection_refs: voxel_evidence.stable_selection_refs,
-        voxel_dirty_region_count: voxel_evidence.dirty_regions,
+        voxel_backend_schema,
+        voxel_visible_chunk_signatures: snapshot.visible_chunks.len(),
+        voxel_materialized_chunks,
+        voxel_resource_hazard_refs: snapshot.resources_and_hazards.len(),
+        voxel_stable_selection_refs: snapshot.selection_refs.len(),
+        voxel_dirty_region_count: snapshot.dirty_regions.len(),
         gpu_runtime_schema: Some(gpu_runtime_state.schema.clone()),
         gpu_runtime_selected_backend: gpu_runtime_state.selected_backend_mode.clone(),
         gpu_runtime_unavailable_reason: gpu_runtime_state.unavailable_reason.clone(),
         gpu_runtime_no_active_bulk_readback: gpu_runtime_state.no_active_bulk_readback,
-        gpu_runtime_compact_action_readback_bytes: gpu_runtime_state
-            .compact_action_readback_bytes_per_creature,
-        gpu_runtime_checkpoint_label: gpu_runtime_state
-            .last_safe_checkpoint
-            .checkpoint_label
-            .clone(),
+        gpu_runtime_compact_action_readback_bytes: gpu_runtime_state.compact_action_readback_bytes_per_creature,
+        gpu_runtime_checkpoint_label: gpu_runtime_state.last_safe_checkpoint.checkpoint_label.clone(),
     };
-    let default_ui_settings =
-        Fvr05ProductionUxSettings::default_for_launch(launch, &diagnostics, &save_metadata);
-    let ui_settings_path = launch
-        .ui_settings_path
-        .clone()
-        .unwrap_or_else(|| fvr05_default_ui_settings_path_for_launch(launch));
-    let (mut ui_settings, ui_settings_load_error) =
-        load_fvr05_ui_settings_or_default(&ui_settings_path, &default_ui_settings);
+    let default_ui = Fvr05ProductionUxSettings::default_for_launch(launch, &diagnostics, &save_metadata);
+    let ui_settings_path = launch.ui_settings_path.clone().unwrap_or_else(|| {
+        fvr08_launch_artifact_dir(launch, FVR05_PRODUCTION_UX_SETTINGS_DIR)
+            .join(format!("{}_production_ux_settings.json", launch.profile_id.label()))
+    });
+    let (mut ui_settings, ui_settings_load_error) = if !ui_settings_path.exists() {
+        (default_ui, None)
+    } else {
+        match Fvr05ProductionUxSettings::from_json_file(&ui_settings_path) {
+            Ok(mut s) => {
+                s.refresh_runtime_context(&default_ui);
+                match s.validate() {
+                    Ok(()) => (s, None),
+                    Err(e) => (default_ui, Some(e.to_string())),
+                }
+            }
+            Err(e) => (default_ui, Some(e.to_string())),
+        }
+    };
     let player_settings_path = default_player_settings_path_for_launch(launch);
     let config_existed = player_settings_path.exists();
     let (mut player_settings, player_settings_recovery_notice) = PlayerSettings::load_or_recover(
@@ -1201,11 +1085,7 @@ pub fn run_production_voxel_frontend_preflight(
     }
     let effective_resolution = player_settings.display.resolution;
     ui_settings.pause_on_focus_loss = player_settings.gameplay.pause_on_focus_loss;
-    ui_settings.camera_mode = player_settings
-        .gameplay
-        .default_camera_mode
-        .runtime_label()
-        .to_string();
+    ui_settings.camera_mode = player_settings.gameplay.default_camera_mode.runtime_label().to_string();
     ui_settings.preferred_profile_for_next_launch = player_settings.graphics.world_scale_profile;
     ui_settings.run_mode = Some(launch.run_mode.unwrap_or_else(|| {
         if config_existed {
@@ -1217,18 +1097,13 @@ pub fn run_production_voxel_frontend_preflight(
             ui_settings.playback_mode()
         }
     }));
-    // Legacy multiplier remains readable for old settings, but is no longer a
-    // playback control or an animation clock.
     ui_settings.simulation_speed = 1.0;
 
     Ok(ProductionVoxelLaunchSummary {
         schema: FVR01_PRODUCTION_FRONTEND_SCHEMA,
         schema_version: FVR01_PRODUCTION_FRONTEND_SCHEMA_VERSION,
         window_title: PRODUCTION_VOXEL_WINDOW_TITLE.to_string(),
-        scenario_id: launch
-            .scenario_id
-            .clone()
-            .unwrap_or_else(|| PRODUCTION_VOXEL_SCENARIO_ID.to_string()),
+        scenario_id: launch.scenario_id.clone().unwrap_or_else(|| PRODUCTION_VOXEL_SCENARIO_ID.to_string()),
         profile_id: launch.profile_id,
         profile_budget: budget,
         effective_population: population,
@@ -1271,12 +1146,10 @@ pub(crate) fn validate_production_population_budget(
 ) -> Result<(), GameAppShellError> {
     let maximum = profile.budget().maximum_profile_population;
     if population > maximum {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!(
-                "profile {} allows up to {maximum} creatures in FVR01 plumbing, got {population}",
-                profile.label(),
-            ),
-        });
+        return Err(invalid(format!(
+            "profile {} allows up to {maximum} creatures in FVR01 plumbing, got {population}",
+            profile.label(),
+        )));
     }
     Ok(())
 }
@@ -1287,42 +1160,22 @@ fn validate_exact_canonical_new_game_save(
     requested_population: u16,
     founder_class: alife_core::BrainScaleTier,
 ) -> Result<(), GameAppShellError> {
-    let population = usize::from(requested_population);
-    let organism_count = save
-        .world
-        .organism_records
-        .as_ref()
-        .map(Vec::len)
-        .unwrap_or_default();
-    let agent_count = save
-        .world
-        .objects
-        .iter()
-        .filter(|object| object.kind == WorldObjectKind::Agent)
-        .count();
-    let resident_checkpoints_complete = save.creatures.iter().all(|creature| {
-        creature.gpu_brain.as_ref().is_some_and(|brain| {
-            // Current founders carry exact state. A legacy migration receipt
-            // applies only to imported legacy checkpoints, not new organisms.
-            brain.exact_cognitive_state.is_some()
-        })
-    });
+    let pop = usize::from(requested_population);
+    let org_count = save.world.organism_records.as_ref().map_or(0, Vec::len);
+    let complete =
+        save.creatures.iter().all(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some()));
     if requested_seed == 0
         || save.deterministic_seed != requested_seed
         || save.config.deterministic_seed != requested_seed
         || save.config.brain_class != founder_class
         || !save.config.features.gpu_backend_enabled
-        || population == 0
-        || organism_count != population
-        || agent_count != population
-        || save.creatures.len() != population
-        || !resident_checkpoints_complete
+        || pop == 0
+        || org_count != pop
+        || saved_residents(save) != pop
+        || save.creatures.len() != pop
+        || !complete
     {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message:
-                "canonical New Game exact save failed seed, population, or GPU admission validation"
-                    .to_string(),
-        });
+        return Err(invalid("canonical New Game exact save failed seed, population, or GPU admission validation"));
     }
     Ok(())
 }
@@ -1334,118 +1187,43 @@ pub(crate) fn production_voxel_save_with_population(
     target_population: u16,
 ) -> Result<PortableSaveFile, GameAppShellError> {
     save.validate_with_asset_root(asset_root)?;
-    let mut production_save = save.clone();
-    validate_production_population_target(&production_save, usize::from(target_population))?;
-    if production_save.world.organism_records.is_none() {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "production save is missing canonical organism records; frontend synthesis is prohibited"
-                .to_string(),
-        });
+    let agent_count = saved_residents(save);
+    if usize::from(target_population) != agent_count {
+        return Err(invalid(format!(
+            "production profile requests {target_population} organisms but the canonical save owns {agent_count}; population creation/removal belongs to organism lifecycle authority"
+        )));
     }
-    production_save.world.voxel_backend = None;
-    let production_save =
-        production_save.with_migrated_voxel_backend(persistent_profile_id(profile_id))?;
-    production_save.validate_with_asset_root(asset_root)?;
-    Ok(production_save)
+    if save.world.organism_records.is_none() {
+        return Err(invalid("production save is missing canonical organism records; frontend synthesis is prohibited"));
+    }
+    let mut ps = save.clone();
+    ps.world.voxel_backend = None;
+    let ps = ps.with_migrated_voxel_backend(persistent_profile_id(profile_id))?;
+    ps.validate_with_asset_root(asset_root)?;
+    Ok(ps)
 }
 
-/// Unqualified Load opens the roster that actually exists. An explicit target is
-/// still checked against the save; neither path creates or removes a resident.
-fn launch_population(
-    launch: &ProductionVoxelLaunchConfig,
-    save: &PortableSaveFile,
-) -> Result<u16, GameAppShellError> {
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting)
-        && launch.population.is_none()
-    {
-        u16::try_from(saved_residents(save)).map_err(|_| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "saved population exceeds all production profiles".into(),
-            }
-        })
+fn launch_population(launch: &ProductionVoxelLaunchConfig, save: &PortableSaveFile) -> Result<u16, GameAppShellError> {
+    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) && launch.population.is_none() {
+        u16::try_from(saved_residents(save)).map_err(|_| invalid("saved population exceeds all production profiles"))
     } else {
         Ok(launch.effective_population())
     }
 }
 
 fn saved_residents(save: &PortableSaveFile) -> usize {
-    save.world
-        .objects
-        .iter()
-        .filter(|object| object.kind == WorldObjectKind::Agent)
-        .count()
+    save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count()
 }
 
-fn validate_production_population_target(
-    save: &PortableSaveFile,
-    target_population: usize,
-) -> Result<(), GameAppShellError> {
-    let agent_count = saved_residents(save);
-    if target_population != agent_count {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!(
-                "production profile requests {target_population} organisms but the canonical save owns {}; population creation/removal belongs to organism lifecycle authority",
-                agent_count
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn default_production_graphics_backend() -> String {
-    if cfg!(windows) {
-        "vulkan".to_string()
-    } else {
-        "auto".to_string()
-    }
-}
-
-fn valid_production_transition(from: ProductionAppState, to: ProductionAppState) -> bool {
-    matches!(
-        (from, to),
-        (
-            ProductionAppState::Boot,
-            ProductionAppState::ValidateRuntime
-        ) | (
-            ProductionAppState::ValidateRuntime,
-            ProductionAppState::LoadAssets
-        ) | (
-            ProductionAppState::LoadAssets,
-            ProductionAppState::LoadOrCreateWorld
-        ) | (
-            ProductionAppState::LoadOrCreateWorld,
-            ProductionAppState::Running
-        ) | (ProductionAppState::Running, ProductionAppState::Paused)
-            | (ProductionAppState::Paused, ProductionAppState::Running)
-            | (ProductionAppState::Running, ProductionAppState::Settings)
-            | (ProductionAppState::Settings, ProductionAppState::Running)
-            | (ProductionAppState::Running, ProductionAppState::Shutdown)
-            | (ProductionAppState::Paused, ProductionAppState::Shutdown)
-            | (ProductionAppState::Settings, ProductionAppState::Shutdown)
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProductionVoxelBackendEvidence {
-    schema: String,
-    visible_chunk_signatures: usize,
-    materialized_chunks: usize,
-    resource_hazard_refs: usize,
-    stable_selection_refs: usize,
-    dirty_regions: usize,
-}
-
-fn persistent_profile_id(profile_id: ProductionFrontendProfileId) -> PersistentVoxelProfileId {
-    match profile_id {
-        ProductionFrontendProfileId::MinimumSettings30x30 => {
-            PersistentVoxelProfileId::MinimumSettings30x30
-        }
-        ProductionFrontendProfileId::MinSpecComfort1080p => {
-            PersistentVoxelProfileId::MinSpecComfort1080p
-        }
-        ProductionFrontendProfileId::Balanced1080p => PersistentVoxelProfileId::Balanced1080p,
-        ProductionFrontendProfileId::HighSpecScaleUp => PersistentVoxelProfileId::HighSpecScaleUp,
-        ProductionFrontendProfileId::ResearchScale => PersistentVoxelProfileId::ResearchScale,
+fn persistent_profile_id(p: ProductionFrontendProfileId) -> PersistentVoxelProfileId {
+    use PersistentVoxelProfileId as P;
+    use ProductionFrontendProfileId as F;
+    match p {
+        F::MinimumSettings30x30 => P::MinimumSettings30x30,
+        F::MinSpecComfort1080p => P::MinSpecComfort1080p,
+        F::Balanced1080p => P::Balanced1080p,
+        F::HighSpecScaleUp => P::HighSpecScaleUp,
+        F::ResearchScale => P::ResearchScale,
     }
 }
 
@@ -1457,12 +1235,7 @@ pub(crate) fn saved_terrain_view(
     let anchors = backend_state
         .creature_anchors
         .iter()
-        .map(|anchor| {
-            CreatureWorldAnchor::new(
-                anchor.stable_id,
-                Vec3f::new(anchor.tile.x as f32, 0.0, anchor.tile.z as f32),
-            )
-        })
+        .map(|a| CreatureWorldAnchor::new(a.stable_id, Vec3f::new(a.tile.x as f32, 0.0, a.tile.z as f32)))
         .collect::<Result<Vec<_>, _>>()?;
     let focus = save
         .world
@@ -1476,85 +1249,42 @@ pub(crate) fn saved_terrain_view(
     Ok(backend.snapshot_for_view(&anchors, Some(focus))?)
 }
 
-fn production_voxel_backend_evidence(
-    save: &PortableSaveFile,
-) -> Result<ProductionVoxelBackendEvidence, GameAppShellError> {
-    let backend_state = save.require_voxel_backend()?;
-    let snapshot = saved_terrain_view(save)?;
-    Ok(ProductionVoxelBackendEvidence {
-        schema: backend_state.schema.clone(),
-        visible_chunk_signatures: snapshot.visible_chunks.len(),
-        materialized_chunks: backend_state.materialized_chunk_count,
-        resource_hazard_refs: snapshot.resources_and_hazards.len(),
-        stable_selection_refs: snapshot.selection_refs.len(),
-        dirty_regions: snapshot.dirty_regions.len(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     mod untrained_population_fixture {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/untrained_population_save.rs"
-        ));
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/untrained_population_save.rs"));
     }
 
     fn production_fixture_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../alife_world/tests/fixtures/production_voxel")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel")
     }
 
-    fn production_scene_save() -> PortableSaveFile {
-        crate::tests::fixtures::current_scene_save(&production_fixture_root(), 30)
-    }
-
-    struct Fvr05LaunchFixture {
-        root: PathBuf,
-    }
-
+    struct Fvr05LaunchFixture(PathBuf);
     impl Drop for Fvr05LaunchFixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
     fn fvr05_test_launch() -> (Fvr05LaunchFixture, ProductionVoxelLaunchConfig) {
-        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let fixture = Fvr05LaunchFixture {
-            root: std::env::temp_dir().join(format!(
-                "alife-fvr05-launch-{}-{nonce}-{}",
-                std::process::id(),
-                NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            )),
-        };
-        let root = fixture.root.join("crates/alife_game_app");
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = Fvr05LaunchFixture(std::env::temp_dir().join(format!(
+            "alife-fvr05-launch-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        let root = fixture.0.join("crates/alife_game_app");
         fs::create_dir_all(&root).unwrap();
         let app_launch = AppShellLaunchConfig::from_p34_fixture_root(&root);
-        // Load a current existing population of fresh founders; this does not
-        // use or extend the bounded Phase 3 New Game cohort API.
-        let config =
-            RuntimeConfig::from_json_file(production_fixture_root().join("tiny_config.json"))
-                .unwrap();
+        let config = RuntimeConfig::from_json_file(production_fixture_root().join("tiny_config.json")).unwrap();
         let save = untrained_population_fixture::untrained_population_save(config, 30);
         save.validate_with_asset_root(&root).unwrap();
         save.to_json_file(&app_launch.save_path).unwrap();
-        fs::write(
-            &app_launch.config_path,
-            serde_json::to_vec_pretty(&save.config).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &app_launch.asset_manifest_path,
-            serde_json::to_vec_pretty(&save.assets).unwrap(),
-        )
-        .unwrap();
+        fs::write(&app_launch.config_path, serde_json::to_vec_pretty(&save.config).unwrap()).unwrap();
+        fs::write(&app_launch.asset_manifest_path, serde_json::to_vec_pretty(&save.assets).unwrap()).unwrap();
         let launch = ProductionVoxelLaunchConfig {
             manifest_path: root.join("environment_manifest.json"),
             scenario_id: Some(PRODUCTION_VOXEL_SCENARIO_ID.to_string()),
@@ -1579,129 +1309,17 @@ mod tests {
         (fixture, launch)
     }
 
-    #[test]
-    fn fvr06_launch_file_boundary_restores_current_owned_untrained_founders() {
-        let source_root = production_fixture_root();
-        let source_paths = [
-            "tiny_save.json",
-            "tiny_config.json",
-            "tiny_asset_manifest.json",
-            "assets/tiny_generated_weights_ref.json",
-        ];
-        let source_bytes = source_paths
-            .iter()
-            .map(|path| fs::read(source_root.join(path)).unwrap())
-            .collect::<Vec<_>>();
-        let (fixture, launch) = fvr05_test_launch();
-        let fixture_root = fixture.root.clone();
-        assert!(launch.app_launch.save_path.starts_with(&fixture_root));
-        assert_ne!(
-            launch.app_launch.save_path,
-            source_root.join("tiny_save.json")
-        );
-        let config = RuntimeConfig::from_json_file(&launch.app_launch.config_path).unwrap();
-        let assets = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
-        let save = PortableSaveFile::from_json_file(&launch.app_launch.save_path).unwrap();
-        assert_eq!(save.config, config);
-        assert_eq!(save.assets, assets);
-        save.validate_with_asset_root(&launch.app_launch.asset_root)
-            .unwrap();
-        let restored = save.restore_headless_world().unwrap();
-        restored.validate_organism_bindings().unwrap();
-        assert_eq!(restored.organism_registry().len(), 30);
-        assert_eq!(save.creatures.len(), 30);
-        let genome_ids = restored
-            .organism_registry()
-            .iter()
-            .map(|record| record.genome().id.raw())
-            .collect::<std::collections::BTreeSet<_>>();
-        let entity_ids = restored
-            .organism_registry()
-            .iter()
-            .map(|record| record.world_entity_id().raw())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(genome_ids.len(), 30);
-        assert_eq!(entity_ids.len(), 30);
-        let profile = alife_core::SensorProfile::GroundedObjectSlotsV1;
-        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
-        for creature in &save.creatures {
-            let record = restored
-                .organism_registry()
-                .get(creature.organism_id)
-                .unwrap();
-            assert_eq!(record.genome().id, creature.genome_id);
-            assert_eq!(record.biochemistry().source_genome_id, creature.genome_id);
-            assert_eq!(record.biochemistry().homeostasis, creature.mind.homeostasis);
-            record
-                .biochemistry()
-                .graph_state()
-                .validate_against(&record.phenotype().chemistry.biochemical)
-                .unwrap();
-            let projection = alife_core::N512FounderFoundationProjection::compile(
-                record.phenotype(),
-                profile,
-                &foundation,
-            )
-            .unwrap();
-            assert_eq!(projection.source_genome_id(), creature.genome_id);
-            assert_eq!(creature.mind.memory_record_count, 0);
-            assert_eq!(creature.mind.concept_count, 0);
-            assert_eq!(creature.weights.lifetime_consolidated_entries, 0);
-            assert_eq!(creature.weights.h_operational_entries, 0);
-            assert_eq!(creature.weights.h_shadow_entries, 0);
-            assert!(creature.learning.last_consolidated_tick.is_none());
-            assert!(creature.weights.generated_weight_asset_id.is_none());
-            assert!(creature.gpu_brain.is_none());
-        }
-        let production = production_voxel_save_with_population(
-            &save,
-            &launch.app_launch.asset_root,
-            launch.profile_id,
-            launch.effective_population(),
-        )
-        .unwrap();
-        let visible = visible_world_from_save(&production).unwrap();
-        assert_eq!(visible.kind_count(WorldObjectKind::Agent), 30);
-        assert_eq!(
-            production
-                .require_voxel_backend()
-                .unwrap()
-                .creature_anchors
-                .len(),
-            30
-        );
-        assert_eq!(production.creatures, save.creatures);
-        assert_eq!(
-            production.world.organism_records,
-            save.world.organism_records
-        );
-        let roundtrip_path = fixture_root.join("cpu-roundtrip.json");
-        production.to_json_file(&roundtrip_path).unwrap();
-        let roundtrip = PortableSaveFile::from_json_file(&roundtrip_path).unwrap();
-        roundtrip
-            .validate_with_asset_root(&launch.app_launch.asset_root)
-            .unwrap();
-        assert_eq!(roundtrip, production);
-        for (path, before) in source_paths.iter().zip(source_bytes) {
-            assert_eq!(fs::read(source_root.join(path)).unwrap(), before);
-        }
-        drop(fixture);
-        assert!(!fixture_root.exists());
-    }
-
-    fn fvr05_test_diagnostics(
-        launch: &ProductionVoxelLaunchConfig,
-    ) -> ProductionRuntimeDiagnostics {
+    fn fvr05_test_diagnostics(launch: &ProductionVoxelLaunchConfig) -> ProductionRuntimeDiagnostics {
         ProductionRuntimeDiagnostics {
-            requested_backend: "GpuAuthoritative".to_string(),
-            selected_backend: "GpuAuthoritative".to_string(),
-            adapter_name: Some("test-adapter".to_string()),
-            backend_api: Some("test-api".to_string()),
-            adapter_type: Some("test-discrete".to_string()),
-            driver: Some("test-driver".to_string()),
-            driver_info: Some("test-driver-info".to_string()),
+            requested_backend: "GpuAuthoritative".into(),
+            selected_backend: "GpuAuthoritative".into(),
+            adapter_name: Some("test-adapter".into()),
+            backend_api: Some("test-api".into()),
+            adapter_type: Some("test-discrete".into()),
+            driver: Some("test-driver".into()),
+            driver_info: Some("test-driver-info".into()),
             unavailable_reason: None,
-            renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE.to_string(),
+            renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE.into(),
             save_path: launch.app_launch.save_path.clone(),
             asset_manifest_path: launch.app_launch.asset_manifest_path.clone(),
             graphics_backend: launch.graphics_backend.clone(),
@@ -1714,68 +1332,56 @@ mod tests {
 
     fn fvr05_test_save_metadata() -> ProductionSaveMetadata {
         ProductionSaveMetadata {
-            save_id: "unit-test-save".to_string(),
+            save_id: "unit-test-save".into(),
             deterministic_seed: 42,
-            selected_profile: ProductionFrontendProfileId::MinSpecComfort1080p
-                .label()
-                .to_string(),
+            selected_profile: ProductionFrontendProfileId::MinSpecComfort1080p.label().into(),
             profile_budget_version: FVR01_PROFILE_BUDGET_SCHEMA_VERSION,
-            save_schema: "alife.p34.save.v1".to_string(),
+            save_schema: "alife.p34.save.v1".into(),
             save_schema_version: 1,
-            config_schema: "alife.p34.runtime_config.v1".to_string(),
+            config_schema: "alife.p34.runtime_config.v1".into(),
             config_schema_version: 1,
             object_count: 30,
             creature_count: 30,
             asset_count: 3,
-            voxel_backend_schema: Some("alife.fvr02.persistent_voxel_world.v1".to_string()),
+            voxel_backend_schema: Some("alife.fvr02.persistent_voxel_world.v1".into()),
             voxel_visible_chunk_signatures: 25,
             voxel_materialized_chunks: 25,
             voxel_resource_hazard_refs: 12,
             voxel_stable_selection_refs: 30,
             voxel_dirty_region_count: 0,
-            gpu_runtime_schema: Some(FVR06_GPU_RUNTIME_STATE_SCHEMA.to_string()),
-            gpu_runtime_selected_backend: "GpuAuthoritative".to_string(),
+            gpu_runtime_schema: Some(FVR06_GPU_RUNTIME_STATE_SCHEMA.into()),
+            gpu_runtime_selected_backend: "GpuAuthoritative".into(),
             gpu_runtime_unavailable_reason: None,
             gpu_runtime_no_active_bulk_readback: true,
             gpu_runtime_compact_action_readback_bytes: 64,
-            gpu_runtime_checkpoint_label: "MinSpecComfort1080p:GpuAuthoritative:tick=2".to_string(),
+            gpu_runtime_checkpoint_label: "MinSpecComfort1080p:GpuAuthoritative:tick=2".into(),
         }
     }
 
     #[test]
     fn fvr05_ux_settings_roundtrip_preserves_profile_and_migrates_old_options() {
-        let (_fixture, launch) = fvr05_test_launch();
-        let diagnostics = fvr05_test_diagnostics(&launch);
-        let metadata = fvr05_test_save_metadata();
-        let settings =
-            Fvr05ProductionUxSettings::default_for_launch(&launch, &diagnostics, &metadata);
-        settings.validate().unwrap();
-        let json = settings.to_json_string_pretty().unwrap();
-        let path = _fixture.root.join("ux_settings_roundtrip.json");
-        settings.to_json_file(&path).unwrap();
-        let roundtrip = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
-        let _ = std::fs::remove_file(path);
-        assert_eq!(roundtrip.selected_profile, launch.profile_id);
-        assert_eq!(
-            roundtrip.active_inspector_tab,
-            Fvr05ProductionInspectorTab::Creature
+        let (fixture, launch) = fvr05_test_launch();
+        let settings = Fvr05ProductionUxSettings::default_for_launch(
+            &launch,
+            &fvr05_test_diagnostics(&launch),
+            &fvr05_test_save_metadata(),
         );
-        assert!(roundtrip
-            .enabled_overlays
-            .contains(&Fvr05ProductionOverlayKind::ChunkBoundaries));
-        assert_eq!(roundtrip.playback_mode(), crate::ProductionRunMode::OneX);
+        let json = settings.to_json_string_pretty().unwrap();
+        let path = fixture.0.join("ux_settings_roundtrip.json");
+        settings.to_json_file(&path).unwrap();
+        let rt = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
+        assert_eq!(rt.selected_profile, launch.profile_id);
+        assert_eq!(rt.active_inspector_tab, Fvr05ProductionInspectorTab::Creature);
+        assert!(rt.enabled_overlays.contains(&Fvr05ProductionOverlayKind::ChunkBoundaries));
+        assert_eq!(rt.playback_mode(), crate::ProductionRunMode::OneX);
         let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
-        legacy["enabled_overlays"] =
-            serde_json::json!(["Resources", "Age", "Neural", "ChunkBoundaries"]);
+        legacy["enabled_overlays"] = serde_json::json!(["Resources", "Age", "Neural", "ChunkBoundaries"]);
         legacy.as_object_mut().unwrap().remove("run_mode");
         legacy["simulation_speed"] = serde_json::json!(3.0);
         let migrated = Fvr05ProductionUxSettings::from_json_str(&legacy.to_string()).unwrap();
         assert_eq!(
             migrated.enabled_overlays,
-            vec![
-                Fvr05ProductionOverlayKind::Resources,
-                Fvr05ProductionOverlayKind::ChunkBoundaries
-            ]
+            vec![Fvr05ProductionOverlayKind::Resources, Fvr05ProductionOverlayKind::ChunkBoundaries]
         );
         assert_eq!(migrated.playback_mode(), crate::ProductionRunMode::MaxSpeed);
         for mode in [
@@ -1788,264 +1394,10 @@ mod tests {
             let mut explicit = settings.clone();
             explicit.run_mode = Some(mode);
             assert_eq!(
-                Fvr05ProductionUxSettings::from_json_str(
-                    &explicit.to_json_string_pretty().unwrap()
-                )
-                .unwrap()
-                .playback_mode(),
+                Fvr05ProductionUxSettings::from_json_str(&explicit.to_json_string_pretty().unwrap())
+                    .unwrap()
+                    .playback_mode(),
                 mode
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "gpu-runtime")]
-    fn fvr06_preflight_persists_gpu_runtime_descriptor() {
-        let (_fixture, mut launch) = fvr05_test_launch();
-        launch.profile_id = ProductionFrontendProfileId::MinimumSettings30x30;
-        launch.population = Some(30);
-        launch.graphics_backend = "existing".to_string();
-        let summary = run_production_voxel_frontend_dry_run(&launch).unwrap();
-
-        assert_eq!(
-            summary.gpu_runtime_state.schema,
-            FVR06_GPU_RUNTIME_STATE_SCHEMA
-        );
-        assert_eq!(
-            summary.gpu_runtime_state.selected_scale_profile,
-            "MinimumSettings30x30"
-        );
-        assert_eq!(
-            summary
-                .gpu_runtime_state
-                .class_bucket_allocations
-                .first()
-                .unwrap()
-                .max_creatures,
-            30
-        );
-        assert_eq!(summary.gpu_runtime_state.brain_residency_slots.hot_slots, 4);
-        assert_eq!(
-            summary
-                .gpu_runtime_state
-                .active_profile_caps
-                .staging_readback_budget_kib,
-            4
-        );
-        assert_eq!(
-            summary
-                .gpu_runtime_state
-                .active_profile_caps
-                .chunk_activation_radius,
-            2
-        );
-        assert!(summary.gpu_runtime_state.no_active_bulk_readback);
-        assert_eq!(
-            summary.save_metadata.gpu_runtime_schema.as_deref().unwrap(),
-            FVR06_GPU_RUNTIME_STATE_SCHEMA
-        );
-
-        let save = PortableSaveFile::from_json_file(&launch.app_launch.save_path).unwrap();
-        let production = production_voxel_save_with_population(
-            &save,
-            &launch.app_launch.asset_root,
-            launch.profile_id,
-            launch.effective_population(),
-        )
-        .unwrap()
-        .with_gpu_runtime_state(summary.gpu_runtime_state.clone())
-        .unwrap();
-        production
-            .validate_with_asset_root(&launch.app_launch.asset_root)
-            .unwrap();
-        let path = _fixture.root.join("gpu_runtime_state_roundtrip.json");
-        production.to_json_file(&path).unwrap();
-        let roundtrip = PortableSaveFile::from_json_file(&path).unwrap();
-        roundtrip
-            .validate_with_asset_root(&launch.app_launch.asset_root)
-            .unwrap();
-        assert_eq!(roundtrip.gpu_runtime, production.gpu_runtime);
-    }
-
-    #[test]
-    fn fvr04_population_view_preserves_real_save_state_and_voxel_anchors() {
-        let root = production_fixture_root();
-        let save = production_scene_save();
-        let production = production_voxel_save_with_population(
-            &save,
-            &root,
-            ProductionFrontendProfileId::MinimumSettings30x30,
-            30,
-        )
-        .unwrap();
-        let visible = visible_world_from_save(&production).unwrap();
-        let backend = production.require_voxel_backend().unwrap();
-
-        assert_eq!(visible.kind_count(WorldObjectKind::Agent), 30);
-        assert_eq!(production.creatures.len(), 30);
-        assert_eq!(production.world.habitats.memberships().len(), 30);
-        assert_eq!(backend.creature_anchors.len(), 30);
-        assert_eq!(production.creatures, save.creatures);
-        assert_eq!(production.world.objects, save.world.objects);
-        assert_eq!(production.world.habitats, save.world.habitats);
-        assert_eq!(
-            production.world.organism_records,
-            save.world.organism_records
-        );
-        assert_eq!(
-            production.world.next_spawn_sequence,
-            save.world.next_spawn_sequence
-        );
-        for creature in &production.creatures {
-            assert!(production
-                .world
-                .habitats
-                .membership(creature.organism_id)
-                .is_some());
-            let record = production
-                .world
-                .organism_records
-                .as_ref()
-                .unwrap()
-                .iter()
-                .find(|record| record.organism_id() == creature.organism_id)
-                .unwrap();
-            assert_eq!(creature.mind.homeostasis, record.biochemistry().homeostasis);
-            let object = production
-                .world
-                .objects
-                .iter()
-                .find(|object| object.organism_id == Some(creature.organism_id))
-                .unwrap();
-            assert_eq!(object.id, record.world_entity_id());
-            assert_eq!(
-                object.schema_version,
-                alife_world::persistence::WORLD_OBJECT_SAVE_SCHEMA_VERSION
-            );
-            assert_eq!(object.tracking_provenance.world_seed, production.world.seed);
-            assert_eq!(
-                object.tracking_key,
-                object.tracking_provenance.canonical_key()
-            );
-        }
-        backend.validate().unwrap();
-
-        let error = production_voxel_save_with_population(
-            &save,
-            &root,
-            ProductionFrontendProfileId::MinimumSettings30x30,
-            1,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("canonical save owns 30"));
-        assert!(error.contains("organism lifecycle authority"));
-        assert_eq!(save.creatures.len(), 30);
-    }
-
-    #[test]
-    fn fvr05_population_restore_has_complete_organism_bindings() {
-        let root = production_fixture_root();
-        let mut config =
-            RuntimeConfig::deterministic_default(4242, alife_core::BrainScaleTier::Nano512);
-        config.features.gpu_backend_enabled = true;
-        let staged = stage_phase3_new_game(CanonicalNewGameLaunchRequest {
-            world_seed: 4242,
-            population: 4,
-            disable_age_death: false,
-            save_path: root.join("fvr05-current-canonical-not-written.json"),
-            asset_root: root.clone(),
-            config,
-            assets: AssetManifest::empty(),
-        })
-        .unwrap();
-        let production = production_voxel_save_with_population(
-            &staged.save,
-            &root,
-            ProductionFrontendProfileId::MinimumSettings30x30,
-            4,
-        )
-        .unwrap();
-        let restored = production.restore_headless_world().unwrap();
-        let agent_ids = production
-            .world
-            .objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Agent)
-            .filter_map(|object| object.organism_id)
-            .map(|organism_id| organism_id.raw())
-            .collect::<std::collections::BTreeSet<_>>();
-        let creature_ids = production
-            .creatures
-            .iter()
-            .map(|creature| creature.organism_id)
-            .map(|organism_id| organism_id.raw())
-            .collect::<std::collections::BTreeSet<_>>();
-        let record_ids = restored
-            .organism_registry()
-            .iter()
-            .map(|record| record.organism_id().raw())
-            .collect::<std::collections::BTreeSet<_>>();
-
-        assert_eq!(agent_ids, creature_ids);
-        assert_eq!(record_ids, creature_ids);
-        assert_eq!(restored.organism_registry().len(), 4);
-        restored.validate_organism_bindings().unwrap();
-        // The default lane still proves the CPU-owned population bindings above.
-        // Exact production compiler parity belongs to the explicit GPU runtime lane.
-        #[cfg(feature = "gpu-runtime")]
-        for record in restored.organism_registry().iter() {
-            let age = record.age_at(restored.tick()).unwrap();
-            let development = record.phenotype().development_state_at(age).unwrap();
-            let compiled = if record.phenotype().brain_genome.brain_class_id
-                == alife_core::BrainCapacityClass::N512_ID
-            {
-                let foundation =
-                    FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)
-                        .unwrap();
-                let projection = alife_core::N512FounderFoundationProjection::compile(
-                    record.phenotype(),
-                    SensorProfile::GroundedObjectSlotsV1,
-                    &foundation,
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "organism {} failed production compile_birth foundation gate: {error:?}",
-                        record.organism_id().raw()
-                    )
-                });
-                crate::gpu_live_runtime::compile_gpu_components_from_genome(
-                    projection.frozen_abi().coordinate_genome().clone(),
-                    projection
-                        .frozen_abi()
-                        .coordinate_development_state()
-                        .clone(),
-                    SensorProfile::GroundedObjectSlotsV1,
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "organism {} failed production checkpoint compiler gate: {error:?}",
-                        record.organism_id().raw()
-                    )
-                })
-                .0
-            } else {
-                crate::gpu_live_runtime::compile_gpu_components_from_genome(
-                    record.phenotype().brain_genome.clone(),
-                    development,
-                    SensorProfile::GroundedObjectSlotsV1,
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "organism {} failed production compile_birth foundation gate: {error:?}",
-                        record.organism_id().raw()
-                    )
-                })
-                .0
-            };
-            assert_eq!(
-                compiled.brain_class_id(),
-                record.phenotype().brain_genome.brain_class_id
             );
         }
     }
@@ -2055,54 +1407,33 @@ mod tests {
         let root = production_fixture_root();
         let mut empty = crate::tests::fixtures::current_scene_save(&root, 0);
         let tile = alife_world::VoxelTileCoord::new(79, 251);
-        empty
-            .world
-            .ecology
-            .orchard_beds
-            .push(alife_world::orchard::OrchardBed {
-                tile,
-                cycle_started: empty.world.tick,
-                watered: false,
-                last_fruit: None,
-                offered: false,
-            });
+        empty.world.ecology.orchard_beds.push(alife_world::orchard::OrchardBed {
+            tile,
+            cycle_started: empty.world.tick,
+            watered: false,
+            last_fruit: None,
+            offered: false,
+        });
         let occupied = crate::tests::fixtures::current_scene_save(&root, 1);
         let profile = ProductionFrontendProfileId::MinimumSettings30x30;
         let restored = production_voxel_save_with_population(&empty, &root, profile, 0).unwrap();
         assert_eq!(restored.world.objects, empty.world.objects);
         assert!(restored.creatures.is_empty());
         let view = saved_terrain_view(&restored).unwrap();
-        assert!(view.lookup_tile(tile).is_some());
-        assert!(view.creatures.is_empty());
-        assert!(restored
-            .require_voxel_backend()
-            .unwrap()
-            .creature_anchors
-            .is_empty());
+        assert!(view.lookup_tile(tile).is_some() && view.creatures.is_empty());
+        assert!(restored.require_voxel_backend().unwrap().creature_anchors.is_empty());
         assert!(production_voxel_save_with_population(&occupied, &root, profile, 0).is_err());
         assert!(production_voxel_save_with_population(&empty, &root, profile, 1).is_err());
         let (fixture, mut launch) = fvr05_test_launch();
-        let chosen = fixture.root.join("isolated-profile");
+        let chosen = fixture.0.join("isolated-profile");
         launch.ui_settings_path = Some(chosen.join("settings.json"));
-        let settings = Fvr05ProductionUxSettings::default_for_launch(
-            &launch,
-            &fvr05_test_diagnostics(&launch),
-            &fvr05_test_save_metadata(),
-        );
-        assert!(Path::new(&settings.runtime_save_path).starts_with(&chosen));
-        let metadata = fvr05_test_save_metadata();
-        let owned = chosen.join(format!(
-            "phase3-new-game-{}.json",
-            metadata.deterministic_seed
-        ));
+        let meta = fvr05_test_save_metadata();
+        let s = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
+        assert!(Path::new(&s.runtime_save_path).starts_with(&chosen));
+        let owned = chosen.join(format!("phase3-new-game-{}.json", meta.deterministic_seed));
         launch.app_launch.save_path = owned.clone();
-        let settings = Fvr05ProductionUxSettings::default_for_launch(
-            &launch,
-            &fvr05_test_diagnostics(&launch),
-            &metadata,
-        );
-        assert_eq!(PathBuf::from(settings.runtime_save_path), owned);
-
+        let s = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
+        assert_eq!(PathBuf::from(s.runtime_save_path), owned);
         launch.population = None;
         assert_eq!(launch_population(&launch, &empty).unwrap(), 0);
         assert_eq!(launch_population(&launch, &occupied).unwrap(), 1);

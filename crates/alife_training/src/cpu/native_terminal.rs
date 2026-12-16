@@ -3,8 +3,8 @@
 #[path = "terminal_kernel.rs"]
 mod terminal_kernel;
 use alife_core::{
-    CandidateActionFamily, CandidateMemoryQueryV2, CanonicalDigestBuilder,
-    ChannelTerminalObservationV1, PhysicalContactKind, PortableMemoryBankAssetV2,
+    CandidateActionFamily, CandidateMemoryQueryV2, CanonicalDigestBuilder, ChannelTerminalObservationV1,
+    PhysicalContactKind, PortableMemoryBankAssetV2,
 };
 use terminal_kernel::{Context, Error, Source, MAX_RECORDS};
 
@@ -42,12 +42,7 @@ pub fn read_channels(
     query: &CandidateMemoryQueryV2,
     channels: &[ChannelTerminalObservationV1],
 ) -> Result<Option<Receipt>, String> {
-    read_inner(
-        Policy::AppearanceOnlyConsumedV1,
-        bank,
-        query,
-        Some(channels),
-    )
+    read_inner(Policy::AppearanceOnlyConsumedV1, bank, query, Some(channels))
 }
 fn read_inner(
     policy: Policy,
@@ -98,10 +93,7 @@ fn read_inner(
         // Query lane11 is the native candidate sensor confidence, sourced from
         // calibrated visual slot confidence. Legacy merged records cannot prove
         // every contributing observation had this witness; abstain on those.
-        if q[11] <= 0.0
-            || f32::from_bits(r.query_feature_bits[11]) <= 0.0
-            || r.observation_count != 1
-        {
+        if q[11] <= 0.0 || f32::from_bits(r.query_feature_bits[11]) <= 0.0 || r.observation_count != 1 {
             skipped_uncertain_appearance += 1;
             continue;
         }
@@ -189,10 +181,6 @@ fn failed_contact(contact: Option<PhysicalContactKind>, success: f32) -> bool {
     success < 0.5
         && matches!(
             contact,
-            Some(
-                PhysicalContactKind::Touch
-                    | PhysicalContactKind::Blocked
-                    | PhysicalContactKind::Collision
-            )
+            Some(PhysicalContactKind::Touch | PhysicalContactKind::Blocked | PhysicalContactKind::Collision)
         )
 }

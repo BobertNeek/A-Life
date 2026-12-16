@@ -19,8 +19,7 @@ mod startup_diagnostics;
 pub mod training_rollout;
 #[cfg(feature = "training-rollout")]
 pub use training_rollout::{
-    GpuTrainingBehaviorKind, GpuTrainingDemonstratorAction, GpuTrainingRolloutReceipt,
-    GpuTrainingSamplingConfig,
+    GpuTrainingBehaviorKind, GpuTrainingDemonstratorAction, GpuTrainingRolloutReceipt, GpuTrainingSamplingConfig,
 };
 
 pub use closed_loop_activity::*;
@@ -29,9 +28,7 @@ pub use closed_loop_buffers::*;
 pub use closed_loop_checkpoint::*;
 pub use closed_loop_development::*;
 pub use closed_loop_exact_capture::*;
-pub(crate) use closed_loop_exploration::{
-    game_candidate_exploration_identity, GAME_EXPLORATION_IDENTITY_WORDS,
-};
+pub(crate) use closed_loop_exploration::{game_candidate_exploration_identity, GAME_EXPLORATION_IDENTITY_WORDS};
 pub use closed_loop_learning::*;
 pub use closed_loop_memory::*;
 pub use closed_loop_pipeline::*;
@@ -45,8 +42,7 @@ pub use runtime::{
 
 #[cfg(feature = "hot-weight-workbench")]
 pub use closed_loop_runtime::{
-    validate_activity_restore_device_free, GpuSameSlotHotSnapshot, GpuTypedCutSnapshot,
-    PreselectedGpuAdapter, SnapshotCacheBacking, WorkbenchActivation, WorkbenchAdapterSelector,
-    WorkbenchGpuError, WorkbenchOutcomeBinding, WorkbenchPlasticity, WorkbenchPressureControl,
-    WorkbenchRowToken, WorkbenchSubmissionTelemetry, WorkbenchTickInput,
+    validate_activity_restore_device_free, GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, PreselectedGpuAdapter,
+    SnapshotCacheBacking, WorkbenchActivation, WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchOutcomeBinding,
+    WorkbenchPlasticity, WorkbenchPressureControl, WorkbenchRowToken, WorkbenchSubmissionTelemetry, WorkbenchTickInput,
 };

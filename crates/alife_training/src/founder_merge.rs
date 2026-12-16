@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 
 use alife_core::{
-    Blake3Digest, BrainCapacityClass, BrainPhenotype, FoundationWeightAsset, PhenotypeHash,
-    ScaffoldContractError,
+    Blake3Digest, BrainCapacityClass, BrainPhenotype, FoundationWeightAsset, PhenotypeHash, ScaffoldContractError,
 };
 
 use crate::StageTrainableMask;
@@ -68,14 +67,7 @@ pub fn merge_founder_branches(
     right: &FounderMergeBranch,
     mask: &StageTrainableMask,
 ) -> Result<(FoundationWeightAsset, FounderMergeReceipt), ScaffoldContractError> {
-    merge_founder_branches_with_policy(
-        phenotype,
-        parent,
-        left,
-        right,
-        mask,
-        FounderMergeConflictPolicy::AncestorRevert,
-    )
+    merge_founder_branches_with_policy(phenotype, parent, left, right, mask, FounderMergeConflictPolicy::AncestorRevert)
 }
 
 /// Explicit policy variant of [`merge_founder_branches`], with identical admission
@@ -96,16 +88,8 @@ pub fn merge_founder_branches_with_policy(
     mask.validate_for(phenotype)?;
     for branch in [left, right] {
         validate_recorded_parent(
-            (
-                branch.parent_asset_digest,
-                branch.parent_phenotype_hash,
-                branch.parent_compiler_inputs_digest,
-            ),
-            (
-                parent.digest(),
-                phenotype.phenotype_hash(),
-                phenotype.compiler_inputs_digest(),
-            ),
+            (branch.parent_asset_digest, branch.parent_phenotype_hash, branch.parent_compiler_inputs_digest),
+            (parent.digest(), phenotype.phenotype_hash(), phenotype.compiler_inputs_digest()),
         )?;
         // Reconstructing metadata rejects mismatched graph/decoder identities,
         // invalid numbers, and promoted assets. Do not compare weight digests
@@ -150,17 +134,12 @@ pub fn merge_founder_branches_with_policy(
         if !merged.is_finite() {
             return Err(ScaffoldContractError::NonFiniteFloat);
         }
-        if synapse.kind() == alife_core::CompiledSynapseKind::Recurrent
-            && merged.to_bits() != base.to_bits()
-        {
+        if synapse.kind() == alife_core::CompiledSynapseKind::Recurrent && merged.to_bits() != base.to_bits() {
             let projection = phenotype
                 .projections()
                 .get(usize::from(synapse.route_index()))
                 .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if !phenotype
-                .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                .accepts(merged)
-            {
+            if !phenotype.genetic_weight_sign_policy(synapse.kind(), projection.projection_type()).accepts(merged) {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
         }
@@ -172,14 +151,7 @@ pub fn merge_founder_branches_with_policy(
             _ => receipt.unchanged += 1,
         }
     }
-    Ok((
-        FoundationWeightAsset::from_trained_weights(
-            phenotype,
-            weights,
-            parent.manifest().training_stage(),
-        )?,
-        receipt,
-    ))
+    Ok((FoundationWeightAsset::from_trained_weights(phenotype, weights, parent.manifest().training_stage())?, receipt))
 }
 
 fn midpoint(left: f32, right: f32) -> f32 {

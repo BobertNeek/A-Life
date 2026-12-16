@@ -1,42 +1,37 @@
 //! Exact portable checkpoint construction and validated GPU restore.
 
 use alife_core::{
-    BoundedReplayBatch, BrainActivityPolicyV1, BrainCapacityClass, BrainPhenotype,
-    ConsolidationState, ExperiencePatch, ExperiencePatchBuilder, FoundationWeightApplication,
-    FoundationWeightAsset, LanguageGroundingLedger, LegacyNano512CompatibilityReceipt,
-    MemorySidecarState, NeuralReceptorFrame, OrganismId, PassiveLifeStatistics, PhenotypeCompiler,
-    PhenotypeCompilerInputs, PortableMemoryBankAssetV2, PortableTopologySidecarAssetV1,
-    ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SleepState, Tick,
+    BoundedReplayBatch, BrainActivityPolicyV1, BrainCapacityClass, BrainPhenotype, ConsolidationState, ExperiencePatch,
+    ExperiencePatchBuilder, FoundationWeightApplication, FoundationWeightAsset, LanguageGroundingLedger,
+    LegacyNano512CompatibilityReceipt, MemorySidecarState, NeuralReceptorFrame, OrganismId, PassiveLifeStatistics,
+    PhenotypeCompiler, PhenotypeCompilerInputs, PhenotypeHash, PortableMemoryBankAssetV2,
+    PortableTopologySidecarAssetV1, ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SleepState, Tick,
     TopologySidecar, Validate,
 };
 use alife_gpu_backend::{
     decode_exact_population_capture_row, decode_exact_population_completed_sleep_staging,
-    decode_exact_population_sleep_replay, GpuActivityRestoreInput, GpuActivityRuntimeSnapshot,
-    GpuBrainCheckpointParts, GpuBrainCheckpointSnapshot, GpuBrainHandle, GpuBrainRestoreReceipt,
-    GpuBrainRestoreRequest, GpuClosedLoopBackend, GpuCompactCheckpointAuthorityV1,
-    GpuCompletedSleepStagingInputParts, GpuCompletedSleepStagingParts,
+    decode_exact_population_sleep_replay, GpuActivityRestoreInput, GpuActivityRuntimeSnapshot, GpuBrainCheckpointParts,
+    GpuBrainCheckpointSnapshot, GpuBrainHandle, GpuBrainRestoreReceipt, GpuBrainRestoreRequest, GpuClosedLoopBackend,
+    GpuCompactCheckpointAuthorityV1, GpuCompletedSleepStagingInputParts, GpuCompletedSleepStagingParts,
     GpuExactPopulationCaptureRowV1, GpuLiveTopologyCheckpointV1, GpuPortableActivityRestoreRecord,
     GpuReplayEventRecord, GpuReplaySynapseSpanRecord, GpuRuntimeProfile, GpuV11Checkpoint,
     PendingEligibilityRestoreParts, GPU_BRAIN_CHECKPOINT_SCHEMA_VERSION,
 };
 use alife_world::persistence::{
     AssetManifest, AssetManifestEntry, DurableFounderCognitiveState, ExactCognitiveCheckpointState,
-    GpuBackendProvenanceSave, GpuBrainAssetRef, GpuBrainSaveState, GpuSleepAssetState,
-    MemorySidecarSaveState, NeuralGpuBackendApi, PendingEligibilityCheckpoint,
-    PortableActivationBanksV1, PortableDualWeightBankV1, PortableEligibilityBanksV1,
-    PortableNeuronHomeostasisV1, PortableReplayJournalV1, PortableThrottleCheckpoint,
-    RetainedLearningRecoverySaveState, ThrottleReplaySaveInput, ThrottleReplaySaveState,
-    TopologySidecarSaveSummary, GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION,
-    GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON, GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
-    GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION, GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
-    GPU_BRAIN_WEIGHT_LAYER_FAST, GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
+    GpuBackendProvenanceSave, GpuBrainAssetRef, GpuBrainSaveState, GpuSleepAssetState, MemorySidecarSaveState,
+    NeuralGpuBackendApi, PendingEligibilityCheckpoint, PortableActivationBanksV1, PortableDualWeightBankV1,
+    PortableEligibilityBanksV1, PortableNeuronHomeostasisV1, PortableReplayJournalV1, PortableThrottleCheckpoint,
+    RetainedLearningRecoverySaveState, ThrottleReplaySaveInput, ThrottleReplaySaveState, TopologySidecarSaveSummary,
+    GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION, GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON,
+    GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION, GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
+    GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION, GPU_BRAIN_WEIGHT_LAYER_FAST, GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
     THROTTLE_REPLAY_SAVE_SCHEMA_VERSION,
 };
 use alife_world::{
-    initial_tracked_object_id, TrackedObjectRegistrySaveState,
-    TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
+    initial_tracked_object_id, TrackedObjectRegistrySaveState, TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{GameAppShellError, GpuAuthoritativeSession, GpuSessionFailStopCause};
 
@@ -47,6 +42,23 @@ use super::{
 
 const PENDING_TRANSACTION_SCHEMA_VERSION: u16 = 1;
 const RUNTIME_REPLAY_STATE_SCHEMA_VERSION: u16 = 1;
+
+macro_rules! fail_if {
+    ($cond:expr, $err:expr) => {
+        if $cond {
+            return Err(($err).into());
+        }
+    };
+}
+
+macro_rules! seal_asset {
+    ($expr:expr) => {{
+        let mut a = $expr;
+        a.canonical_digest = a.recompute_canonical_digest()?;
+        a.validate()?;
+        a
+    }};
+}
 
 fn validate_nano512_foundation_authority(
     phenotype: &BrainPhenotype,
@@ -60,12 +72,10 @@ fn validate_nano512_foundation_authority(
     ) {
         (None, None, None) => Ok(()),
         (Some(_), None, Some(receipt)) => {
-            let asset = FoundationWeightAsset::builtin_nano512_v1(phenotype.sensor_profile())?;
-            receipt.validate_against(phenotype, &asset)
+            receipt.validate_against(phenotype, &FoundationWeightAsset::builtin_nano512_v1(phenotype.sensor_profile())?)
         }
         (Some(_), Some(FoundationWeightApplication::Nano512FounderOverlayV1 { .. }), None) => {
-            let asset = FoundationWeightAsset::builtin_nano512_v1(phenotype.sensor_profile())?;
-            asset.validate_against(phenotype)
+            FoundationWeightAsset::builtin_nano512_v1(phenotype.sensor_profile())?.validate_against(phenotype)
         }
         _ => Err(ScaffoldContractError::PhenotypeCompile),
     }
@@ -89,11 +99,7 @@ pub fn current_backend_provenance(
     backend: &GpuClosedLoopBackend,
     capacity: &BrainCapacityClass,
 ) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
-    backend_provenance_from_receipt_and_budget(
-        backend.hardware_receipt(),
-        backend.runtime_budget(),
-        capacity,
-    )
+    backend_provenance_from_receipt_and_budget(backend.hardware_receipt(), backend.runtime_budget(), capacity)
 }
 
 pub fn backend_provenance_from_receipt_and_budget(
@@ -102,22 +108,11 @@ pub fn backend_provenance_from_receipt_and_budget(
     capacity: &BrainCapacityClass,
 ) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
     let api = NeuralGpuBackendApi::try_from_slug(&hardware.backend_api)?;
-    let mut version_parts = hardware.backend_version.split('.');
-    let major = version_parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let minor = version_parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let patch = version_parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    if version_parts.next().is_some() {
-        return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
-    }
+    let mut parts = hardware.backend_version.split('.');
+    let mut next_u16 =
+        || parts.next().and_then(|v| v.parse::<u16>().ok()).ok_or(ScaffoldContractError::NeuralBackendUnavailable);
+    let (major, minor, patch) = (next_u16()?, next_u16()?, next_u16()?);
+    fail_if!(parts.next().is_some(), ScaffoldContractError::NeuralBackendUnavailable);
     let mut provenance = GpuBackendProvenanceSave {
         schema_version: GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION,
         backend_api_raw: api.raw(),
@@ -141,94 +136,78 @@ pub fn backend_provenance_from_receipt_and_budget(
 fn portable_activity_checkpoint_from_snapshot(
     snapshot: &GpuActivityRuntimeSnapshot,
 ) -> Result<Vec<PortableThrottleCheckpoint>, GameAppShellError> {
-    let records = match (
-        snapshot.pressure,
-        snapshot.throttle.as_ref(),
-        snapshot.work.as_ref(),
-    ) {
-        (Some(pressure), Some(throttle), Some(work)) => {
-            if snapshot.next_sequence_cursor != pressure.sequence_cursor.checked_add(1).unwrap_or(0)
-            {
-                return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into());
-            }
-            vec![PortableThrottleCheckpoint {
-                schema_version:
-                    alife_world::persistence::PORTABLE_THROTTLE_CHECKPOINT_SCHEMA_VERSION,
-                policy_version: throttle.policy_version,
-                organism_id_raw: pressure.organism_id_raw,
-                tick: pressure.tick,
-                class_id_raw: pressure.class_id_raw,
-                sequence_cursor: pressure.sequence_cursor,
-                dispatch_generation: pressure.dispatch_generation,
-                frame_digest: pressure.frame_digest,
-                source_dispatch_generation: pressure.source_dispatch_generation,
-                source_frame_digest: pressure.source_frame_digest,
-                completed_gpu_time_ns: pressure.completed_gpu_time_ns,
-                queue_depth: pressure.queue_depth,
-                logical_heap_pressure_q16: pressure.logical_heap_pressure_q16,
-                brain_atp_fraction_q16: pressure.brain_atp_fraction_q16,
-                level: throttle.level,
-                microsteps: throttle.microsteps,
-                enabled_route_ids: throttle.enabled_route_ids.clone(),
-                route_schedule_digest: throttle.route_schedule_digest,
-                work: work.counters,
-                neural_cost_q24: work.neural_cost_q24,
-                atp_before_q16: work.atp_before_q16,
-                atp_debit_q16: work.atp_debit_q16,
-                atp_after_q16: work.atp_after_q16,
-                policy_digest: throttle.policy_digest,
+    match (snapshot.pressure, snapshot.throttle.as_ref(), snapshot.work.as_ref()) {
+        (Some(p), Some(t), Some(w)) => {
+            fail_if!(
+                snapshot.next_sequence_cursor != p.sequence_cursor.checked_add(1).unwrap_or(0),
+                ScaffoldContractError::BrainActivitySequenceMismatch
+            );
+            Ok(vec![PortableThrottleCheckpoint {
+                schema_version: alife_world::persistence::PORTABLE_THROTTLE_CHECKPOINT_SCHEMA_VERSION,
+                policy_version: t.policy_version,
+                organism_id_raw: p.organism_id_raw,
+                tick: p.tick,
+                class_id_raw: p.class_id_raw,
+                sequence_cursor: p.sequence_cursor,
+                dispatch_generation: p.dispatch_generation,
+                frame_digest: p.frame_digest,
+                source_dispatch_generation: p.source_dispatch_generation,
+                source_frame_digest: p.source_frame_digest,
+                completed_gpu_time_ns: p.completed_gpu_time_ns,
+                queue_depth: p.queue_depth,
+                logical_heap_pressure_q16: p.logical_heap_pressure_q16,
+                brain_atp_fraction_q16: p.brain_atp_fraction_q16,
+                level: t.level,
+                microsteps: t.microsteps,
+                enabled_route_ids: t.enabled_route_ids.clone(),
+                route_schedule_digest: t.route_schedule_digest,
+                work: w.counters,
+                neural_cost_q24: w.neural_cost_q24,
+                atp_before_q16: w.atp_before_q16,
+                atp_debit_q16: w.atp_debit_q16,
+                atp_after_q16: w.atp_after_q16,
+                policy_digest: t.policy_digest,
                 portable_digest: [0; 4],
             }
-            .seal()?]
+            .seal()?])
         }
-        (None, None, None) if snapshot.next_sequence_cursor == 1 => Vec::new(),
-        _ => return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into()),
-    };
-    Ok(records)
-}
-
-fn portable_activity_restore_input(state: &GpuBrainSaveState) -> GpuActivityRestoreInput {
-    GpuActivityRestoreInput {
-        next_sequence_cursor: state.throttle_replay.next_sequence_cursor,
-        checkpoint_tick: state.checkpoint_tick.raw(),
-        next_completed_gpu_time_ns: state.throttle_replay.next_completed_gpu_time_ns,
-        brain_atp_q16: state.throttle_replay.brain_atp_q16,
-        last_world_atp_tick: state.throttle_replay.last_world_atp_tick,
-        record: state
-            .throttle_replay
-            .last_checkpoint
-            .as_ref()
-            .map(activity_restore_record),
+        (None, None, None) if snapshot.next_sequence_cursor == 1 => Ok(Vec::new()),
+        _ => Err(ScaffoldContractError::BrainActivitySequenceMismatch.into()),
     }
 }
 
-fn activity_restore_record(
-    checkpoint: &PortableThrottleCheckpoint,
-) -> GpuPortableActivityRestoreRecord {
-    GpuPortableActivityRestoreRecord {
-        policy_version: checkpoint.policy_version,
-        organism_id_raw: checkpoint.organism_id_raw,
-        tick: checkpoint.tick,
-        class_id_raw: checkpoint.class_id_raw,
-        sequence_cursor: checkpoint.sequence_cursor,
-        dispatch_generation: checkpoint.dispatch_generation,
-        frame_digest: checkpoint.frame_digest,
-        source_dispatch_generation: checkpoint.source_dispatch_generation,
-        source_frame_digest: checkpoint.source_frame_digest,
-        completed_gpu_time_ns: checkpoint.completed_gpu_time_ns,
-        queue_depth: checkpoint.queue_depth,
-        logical_heap_pressure_q16: checkpoint.logical_heap_pressure_q16,
-        brain_atp_fraction_q16: checkpoint.brain_atp_fraction_q16,
-        level: checkpoint.level,
-        microsteps: checkpoint.microsteps,
-        enabled_route_ids: checkpoint.enabled_route_ids.clone(),
-        route_schedule_digest: checkpoint.route_schedule_digest,
-        work: checkpoint.work,
-        neural_cost_q24: checkpoint.neural_cost_q24,
-        atp_before_q16: checkpoint.atp_before_q16,
-        atp_debit_q16: checkpoint.atp_debit_q16,
-        atp_after_q16: checkpoint.atp_after_q16,
-        policy_digest: checkpoint.policy_digest,
+fn portable_activity_restore_input(s: &GpuBrainSaveState) -> GpuActivityRestoreInput {
+    GpuActivityRestoreInput {
+        next_sequence_cursor: s.throttle_replay.next_sequence_cursor,
+        checkpoint_tick: s.checkpoint_tick.raw(),
+        next_completed_gpu_time_ns: s.throttle_replay.next_completed_gpu_time_ns,
+        brain_atp_q16: s.throttle_replay.brain_atp_q16,
+        last_world_atp_tick: s.throttle_replay.last_world_atp_tick,
+        record: s.throttle_replay.last_checkpoint.as_ref().map(|c| GpuPortableActivityRestoreRecord {
+            policy_version: c.policy_version,
+            organism_id_raw: c.organism_id_raw,
+            tick: c.tick,
+            class_id_raw: c.class_id_raw,
+            sequence_cursor: c.sequence_cursor,
+            dispatch_generation: c.dispatch_generation,
+            frame_digest: c.frame_digest,
+            source_dispatch_generation: c.source_dispatch_generation,
+            source_frame_digest: c.source_frame_digest,
+            completed_gpu_time_ns: c.completed_gpu_time_ns,
+            queue_depth: c.queue_depth,
+            logical_heap_pressure_q16: c.logical_heap_pressure_q16,
+            brain_atp_fraction_q16: c.brain_atp_fraction_q16,
+            level: c.level,
+            microsteps: c.microsteps,
+            enabled_route_ids: c.enabled_route_ids.clone(),
+            route_schedule_digest: c.route_schedule_digest,
+            work: c.work,
+            neural_cost_q24: c.neural_cost_q24,
+            atp_before_q16: c.atp_before_q16,
+            atp_debit_q16: c.atp_debit_q16,
+            atp_after_q16: c.atp_after_q16,
+            policy_digest: c.policy_digest,
+        }),
     }
 }
 
@@ -286,10 +265,7 @@ pub struct GpuExactCheckpointTransactionContextV1 {
 }
 
 impl GpuExactCheckpointTransactionContextV1 {
-    pub fn capture(
-        backend: &GpuClosedLoopBackend,
-        capacity: &BrainCapacityClass,
-    ) -> Result<Self, GameAppShellError> {
+    pub fn capture(backend: &GpuClosedLoopBackend, capacity: &BrainCapacityClass) -> Result<Self, GameAppShellError> {
         let runtime_profile = *backend.runtime_profile();
         runtime_profile.validate_contract()?;
         let activity_policy = *backend.activity_policy();
@@ -303,9 +279,7 @@ impl GpuExactCheckpointTransactionContextV1 {
     }
 
     fn validate_for(&self, capacity: &BrainCapacityClass) -> Result<(), GameAppShellError> {
-        if self.capacity_class_id != capacity.id() {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
+        fail_if!(self.capacity_class_id != capacity.id(), ScaffoldContractError::BrainOwnershipMismatch);
         self.runtime_profile.validate_contract()?;
         self.activity_policy.validate_contract()?;
         self.backend_provenance.validate()?;
@@ -316,7 +290,6 @@ impl GpuExactCheckpointTransactionContextV1 {
 pub struct RetainedLearningCapture<'a> {
     pub sealed_patch: &'a ExperiencePatch,
     pub neural_receptors: &'a NeuralReceptorFrame,
-    /// Saturating count of failed retries, excluding the initial rejection.
     pub attempts: u8,
     pub last_error_code: &'static str,
 }
@@ -325,7 +298,6 @@ pub struct RetainedLearningCapture<'a> {
 pub struct RestoredRetainedLearning {
     pub sealed_patch: ExperiencePatch,
     pub neural_receptors: NeuralReceptorFrame,
-    /// Saturating count of failed retries, excluding the initial rejection.
     pub attempts: u8,
     pub last_error_code: String,
 }
@@ -350,14 +322,13 @@ impl GpuBrainCheckpointWrite {
         state: &ExactCognitiveCheckpointState,
     ) -> Result<(), GameAppShellError> {
         state.validate()?;
-        if state.organism_id != self.save_state.organism_id
-            || state.checkpoint_tick != self.save_state.checkpoint_tick
-        {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
-        let (asset, entry) = store.write_json("v11-exact-cognitive", state)?;
-        self.save_state.exact_cognitive_state = Some(asset.clone());
-        self.manifest_entries.push(entry);
+        fail_if!(
+            state.organism_id != self.save_state.organism_id
+                || state.checkpoint_tick != self.save_state.checkpoint_tick,
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
+        self.save_state.exact_cognitive_state =
+            Some(store.put_json("v11-exact-cognitive", state, &mut self.manifest_entries)?);
         Ok(())
     }
 
@@ -367,9 +338,7 @@ impl GpuBrainCheckpointWrite {
         state: &DurableFounderCognitiveState,
     ) -> Result<GpuBrainAssetRef, GameAppShellError> {
         state.validate()?;
-        let (asset, entry) = store.write_json("v11-durable-founder-cognitive", state)?;
-        self.manifest_entries.push(entry);
-        Ok(asset)
+        store.put_json("v11-durable-founder-cognitive", state, &mut self.manifest_entries)
     }
 }
 
@@ -396,10 +365,134 @@ pub struct WorkbenchPortableRestoreClosure {
     pub next_durable_sequence: u64,
 }
 
+struct BankEncodeInput {
+    weight_gen: u64,
+    weight_bank: u8,
+    elig_active_gen: u64,
+    elig_inactive_gen: u64,
+    elig_bank: u8,
+    replay_gen: u64,
+    replay_cursor: u32,
+    replay_count: u32,
+    lifetime_0: Vec<u32>,
+    lifetime_1: Vec<u32>,
+    fast_0: Vec<u32>,
+    fast_1: Vec<u32>,
+    rec_elig_0: Vec<u32>,
+    rec_elig_1: Vec<u32>,
+    dec_elig_0: Vec<u32>,
+    dec_elig_1: Vec<u32>,
+    replay: PhysicalReplayParts,
+}
+
+fn encode_bank_assets(
+    phenotype: &BrainPhenotype,
+    topo: &GpuLiveTopologyCheckpointV1,
+    i: BankEncodeInput,
+) -> Result<
+    (PortableDualWeightBankV1, PortableDualWeightBankV1, PortableEligibilityBanksV1, PortableReplayJournalV1),
+    ScaffoldContractError,
+> {
+    let p_hash = phenotype.phenotype_hash();
+    let lifetime = seal_asset!(PortableDualWeightBankV1 {
+        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
+        layer_raw: GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
+        phenotype_hash: p_hash,
+        synapse_count: topo.total_synapse_count,
+        active_generation: i.weight_gen,
+        active_bank: i.weight_bank,
+        bank_0_bits: i.lifetime_0,
+        bank_1_bits: i.lifetime_1,
+        canonical_digest: [0; 4],
+    });
+    let fast = seal_asset!(PortableDualWeightBankV1 {
+        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
+        layer_raw: GPU_BRAIN_WEIGHT_LAYER_FAST,
+        phenotype_hash: p_hash,
+        synapse_count: topo.total_synapse_count,
+        active_generation: i.weight_gen,
+        active_bank: i.weight_bank,
+        bank_0_bits: i.fast_0,
+        bank_1_bits: i.fast_1,
+        canonical_digest: [0; 4],
+    });
+    let eligibility = seal_asset!(PortableEligibilityBanksV1 {
+        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
+        phenotype_hash: p_hash,
+        recurrent_count: topo.recurrent_synapse_count,
+        decoder_count: topo.decoder_synapse_count,
+        active_generation: i.elig_active_gen,
+        inactive_generation: i.elig_inactive_gen,
+        active_bank: i.elig_bank,
+        recurrent_bank_0_bits: i.rec_elig_0,
+        recurrent_bank_1_bits: i.rec_elig_1,
+        decoder_bank_0_bits: i.dec_elig_0,
+        decoder_bank_1_bits: i.dec_elig_1,
+        canonical_digest: [0; 4],
+    });
+    let journal = encode_portable_replay(
+        p_hash,
+        phenotype.replay_capture_plan().canonical_digest(),
+        i.replay_gen,
+        i.replay_cursor,
+        i.replay_count,
+        &i.replay,
+    )?;
+    Ok((lifetime, fast, eligibility, journal))
+}
+
+fn snapshot_and_remove(
+    backend: &mut GpuAuthoritativeSession,
+    handle: GpuBrainHandle,
+    tick: Tick,
+) -> Result<GpuBrainCheckpointSnapshot, GameAppShellError> {
+    let snap = match backend.snapshot_brain(handle, tick) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = backend.remove_brain(handle);
+            return Err(e.into());
+        }
+    };
+    backend.remove_brain(handle)?;
+    Ok(snap)
+}
+
 impl GpuCheckpointAssetStore {
-    /// Proves that an exact published neural checkpoint is still the live GPU
-    /// authority. This performs content-addressed metadata reads only and no
-    /// mutable GPU-buffer readback.
+    fn put_json<T: Serialize>(
+        &self,
+        kind: &'static str,
+        value: &T,
+        entries: &mut Vec<AssetManifestEntry>,
+    ) -> Result<GpuBrainAssetRef, GameAppShellError> {
+        let (asset, entry) = self.write_json(kind, value)?;
+        entries.push(entry);
+        Ok(asset)
+    }
+
+    fn read_val<T: DeserializeOwned>(
+        &self,
+        manifest: &AssetManifest,
+        asset: &GpuBrainAssetRef,
+    ) -> Result<T, GameAppShellError> {
+        Ok(self.read_json(manifest, asset)?.0)
+    }
+
+    fn read_runtime_replay(
+        &self,
+        manifest: &AssetManifest,
+        asset: &GpuBrainAssetRef,
+        organism_id: OrganismId,
+    ) -> Result<(PortableReplayJournalV1, Vec<ExperiencePatch>), GameAppShellError> {
+        match self.read_val::<PortableRuntimeReplayStateWire>(manifest, asset)? {
+            PortableRuntimeReplayStateWire::Runtime(s) => {
+                validate_runtime_replay_state(organism_id, &s)?;
+                Ok((s.journal, s.replay_patches))
+            }
+            PortableRuntimeReplayStateWire::Legacy(r) if r.event_count == 0 => Ok((r, Vec::new())),
+            PortableRuntimeReplayStateWire::Legacy(_) => Err(ScaffoldContractError::MissingPhaseData.into()),
+        }
+    }
+
     pub fn validate_compact_neural_reuse(
         &self,
         backend: &mut GpuAuthoritativeSession,
@@ -421,9 +514,6 @@ impl GpuCheckpointAssetStore {
         )
     }
 
-    /// Validates worker-owned immutable compact authority against one exact
-    /// published checkpoint. The caller must capture `compact` and `activity`
-    /// from the backend before handing them to the sole persistence worker.
     pub fn validate_compact_neural_reuse_evidence(
         &self,
         manifest: &AssetManifest,
@@ -435,39 +525,23 @@ impl GpuCheckpointAssetStore {
     ) -> Result<(), GameAppShellError> {
         manifest.validate_with_root(self.root())?;
         source.validate_asset_manifest(manifest)?;
-        if source.schema_version != GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION
-            || source.organism_id != organism_id
-            || source.phenotype_hash != phenotype.phenotype_hash()
-            || source.capacity_class_id != phenotype.brain_class_id()
-        {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
+        fail_if!(
+            source.schema_version != GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION
+                || source.organism_id != organism_id
+                || source.phenotype_hash != phenotype.phenotype_hash()
+                || source.capacity_class_id != phenotype.brain_class_id(),
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
         let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())?;
-        let topology_ref = source
-            .live_structural_topology
-            .as_ref()
-            .ok_or(ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        let (live_topology, _): (GpuLiveTopologyCheckpointV1, Vec<u8>) =
-            self.read_json(manifest, topology_ref)?;
+        let topo_ref =
+            source.live_structural_topology.as_ref().ok_or(ScaffoldContractError::InvalidSparseProjectionSchema)?;
+        let live_topology: GpuLiveTopologyCheckpointV1 = self.read_val(manifest, topo_ref)?;
         live_topology.validate_for_capacity(&capacity)?;
-        let (eligibility, _): (PortableEligibilityBanksV1, Vec<u8>) =
-            self.read_json(manifest, &source.eligibility)?;
+        let eligibility: PortableEligibilityBanksV1 = self.read_val(manifest, &source.eligibility)?;
         eligibility.validate()?;
-        let (activation, _): (PortableActivationBanksV1, Vec<u8>) =
-            self.read_json(manifest, &source.activation_state)?;
+        let activation: PortableActivationBanksV1 = self.read_val(manifest, &source.activation_state)?;
         activation.validate()?;
-        let (replay_state, _): (PortableRuntimeReplayStateWire, Vec<u8>) =
-            self.read_json(manifest, &source.replay_journal)?;
-        let replay = match replay_state {
-            PortableRuntimeReplayStateWire::Runtime(replay_state) => {
-                validate_runtime_replay_state(source.organism_id, &replay_state)?;
-                replay_state.journal
-            }
-            PortableRuntimeReplayStateWire::Legacy(replay) if replay.event_count == 0 => replay,
-            PortableRuntimeReplayStateWire::Legacy(_) => {
-                return Err(ScaffoldContractError::MissingPhaseData.into())
-            }
-        };
+        let (replay, _) = self.read_runtime_replay(manifest, &source.replay_journal, source.organism_id)?;
         replay.validate()?;
         let expected = GpuCompactCheckpointAuthorityV1::try_new(
             activation.active_side,
@@ -482,27 +556,20 @@ impl GpuCheckpointAssetStore {
             replay.event_count,
             source.learning_transaction_generation,
             source.last_learning_replay_key,
-            source
-                .pending_eligibility
-                .map(pending_restore_parts)
-                .transpose()?,
+            source.pending_eligibility.map(pending_restore_parts).transpose()?,
             live_topology.v11_checkpoint,
         )?;
-        if compact != &expected {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
-
-        let throttle_sequence = portable_activity_checkpoint_from_snapshot(activity)?;
-        let (saved_throttle_sequence, _): (Vec<PortableThrottleCheckpoint>, Vec<u8>) =
-            self.read_json(manifest, &source.throttle_replay.sequence_asset)?;
-        if saved_throttle_sequence != throttle_sequence
-            || source.throttle_replay.next_sequence_cursor != activity.next_sequence_cursor
-            || source.throttle_replay.next_completed_gpu_time_ns
-                != activity.next_completed_gpu_time_ns
-            || source.throttle_replay.last_checkpoint != throttle_sequence.last().cloned()
-        {
-            return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into());
-        }
+        fail_if!(compact != &expected, ScaffoldContractError::ConsolidationGenerationMismatch);
+        let throttle_seq = portable_activity_checkpoint_from_snapshot(activity)?;
+        let saved_seq: Vec<PortableThrottleCheckpoint> =
+            self.read_val(manifest, &source.throttle_replay.sequence_asset)?;
+        fail_if!(
+            saved_seq != throttle_seq
+                || source.throttle_replay.next_sequence_cursor != activity.next_sequence_cursor
+                || source.throttle_replay.next_completed_gpu_time_ns != activity.next_completed_gpu_time_ns
+                || source.throttle_replay.last_checkpoint.as_ref() != throttle_seq.last(),
+            ScaffoldContractError::BrainActivitySequenceMismatch
+        );
         Ok(())
     }
 
@@ -512,9 +579,7 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         checkpoint: &GpuBrainCheckpointWrite,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
-        if checkpoint.save_state.exact_cognitive_state.is_none() {
-            return Err(ScaffoldContractError::MissingPhaseData.into());
-        }
+        fail_if!(checkpoint.save_state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
         self.restore_brain(backend, manifest, &checkpoint.save_state)
     }
 
@@ -523,8 +588,7 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         asset: &GpuBrainAssetRef,
     ) -> Result<ExactCognitiveCheckpointState, GameAppShellError> {
-        let (candidate, _): (ExactCognitiveCheckpointState, Vec<u8>) =
-            self.read_json(manifest, asset)?;
+        let candidate: ExactCognitiveCheckpointState = self.read_val(manifest, asset)?;
         candidate.validate()?;
         Ok(candidate)
     }
@@ -534,16 +598,11 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         asset: &GpuBrainAssetRef,
     ) -> Result<DurableFounderCognitiveState, GameAppShellError> {
-        let (candidate, _): (DurableFounderCognitiveState, Vec<u8>) =
-            self.read_json(manifest, asset)?;
+        let candidate: DurableFounderCognitiveState = self.read_val(manifest, asset)?;
         candidate.validate()?;
         Ok(candidate)
     }
 
-    /// Creates a healthy cross-save mind clone through the production GPU
-    /// checkpoint path. Only consolidated lifetime weights and durable learned
-    /// sidecars cross the boundary; transient neural and world state come from
-    /// a fresh birth slot for the target identity.
     pub fn clone_durable_founder(
         &self,
         backend: &mut GpuAuthoritativeSession,
@@ -554,71 +613,47 @@ impl GpuCheckpointAssetStore {
         target_tick: Tick,
     ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
         target_organism_id.validate()?;
-        if target_world_seed == 0 || source_state.organism_id == target_organism_id {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
+        fail_if!(
+            target_world_seed == 0 || source_state.organism_id == target_organism_id,
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
         source_state.sleep.validate_contract()?;
-        if !matches!(
-            source_state.sleep.phase,
-            alife_core::SleepPhase::Awake | alife_core::SleepPhase::Waking
-        ) {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
-
+        fail_if!(
+            !matches!(source_state.sleep.phase, alife_core::SleepPhase::Awake | alife_core::SleepPhase::Waking),
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
         let restored = self.restore_brain(backend, manifest, source_state)?;
         let durable_state = restored
             .exact_cognitive_state
             .as_ref()
             .map(ExactCognitiveCheckpointState::to_durable_founder)
             .transpose()?;
-        let source_handle = restored.receipt.handle;
-        let source_snapshot =
-            match backend.snapshot_brain(source_handle, source_state.checkpoint_tick) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    let _ = backend.remove_brain(source_handle);
-                    return Err(error.into());
-                }
-            };
-        backend.remove_brain(source_handle)?;
-        let source_parts = source_snapshot.into_parts();
+        let source_parts =
+            snapshot_and_remove(backend, restored.receipt.handle, source_state.checkpoint_tick)?.into_parts();
         let learned_lifetime = if source_parts.active_weight_bank == 0 {
             source_parts.lifetime_bank_0_bits
         } else {
             source_parts.lifetime_bank_1_bits
         };
-
-        let phenotype = restored.phenotype;
-        let compiler_inputs = restored.compiler_inputs;
+        let (phenotype, compiler_inputs) = (restored.phenotype, restored.compiler_inputs);
         let fresh_handle = backend.insert_brain(target_organism_id, phenotype.clone())?;
-        let fresh_snapshot = match backend.snapshot_brain(fresh_handle, target_tick) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let _ = backend.remove_brain(fresh_handle);
-                return Err(error.into());
-            }
-        };
-        backend.remove_brain(fresh_handle)?;
-        let mut fresh_parts = fresh_snapshot.into_parts();
-        if fresh_parts.lifetime_bank_0_bits.len() != learned_lifetime.len() {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
-        fresh_parts
-            .lifetime_bank_0_bits
-            .clone_from(&learned_lifetime);
+        let mut fresh_parts = snapshot_and_remove(backend, fresh_handle, target_tick)?.into_parts();
+        fail_if!(
+            fresh_parts.lifetime_bank_0_bits.len() != learned_lifetime.len(),
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        fresh_parts.lifetime_bank_0_bits.clone_from(&learned_lifetime);
         fresh_parts.lifetime_bank_1_bits = learned_lifetime;
-        let transplanted = GpuBrainCheckpointSnapshot::try_from_parts(fresh_parts)?;
-        let receipt = backend.restore_brain(
-            target_organism_id,
-            phenotype.clone(),
-            GpuBrainRestoreRequest::try_new(transplanted)?,
-        )?;
-        let target_handle = receipt.handle;
+        let target_handle = backend
+            .restore_brain(
+                target_organism_id,
+                phenotype.clone(),
+                GpuBrainRestoreRequest::try_new(GpuBrainCheckpointSnapshot::try_from_parts(fresh_parts)?)?,
+            )?
+            .handle;
 
         let memory = restored.memory.durable_founder_clone(target_organism_id)?;
-        let topology = restored
-            .topology
-            .durable_founder_clone(target_organism_id)?;
+        let topology = restored.topology.durable_founder_clone(target_organism_id)?;
         let tracked_objects = TrackedObjectRegistrySaveState {
             schema_version: TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
             world_seed: target_world_seed,
@@ -629,11 +664,8 @@ impl GpuCheckpointAssetStore {
         };
         tracked_objects.validate_contract()?;
         let statistics = PassiveLifeStatistics::new(target_organism_id, target_tick)?;
-        let next_experience_sequence_raw = memory
-            .latest_durable_sequence_raw()
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::ScalarOutOfRange)?
-            .max(1);
+        let next_experience_sequence_raw =
+            memory.latest_durable_sequence_raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?.max(1);
         let checkpoint = self.capture_brain(
             backend,
             target_handle,
@@ -649,18 +681,14 @@ impl GpuCheckpointAssetStore {
                 tracked_objects,
                 language_grounding: &restored.language_grounding,
                 life_statistics: &statistics,
-                legacy_nano512_compatibility_receipt: restored
-                    .legacy_nano512_compatibility_receipt
-                    .as_ref(),
+                legacy_nano512_compatibility_receipt: restored.legacy_nano512_compatibility_receipt.as_ref(),
                 retained_learning: None,
             },
         );
         let removal = backend.remove_brain(target_handle);
         let mut checkpoint = checkpoint?;
-        let durable_cognitive_state = durable_state
-            .as_ref()
-            .map(|state| checkpoint.attach_durable_founder_state(self, state))
-            .transpose()?;
+        let durable_cognitive_state =
+            durable_state.as_ref().map(|s| checkpoint.attach_durable_founder_state(self, s)).transpose()?;
         removal?;
         Ok(GpuDurableFounderWrite {
             checkpoint,
@@ -686,8 +714,8 @@ impl GpuCheckpointAssetStore {
         pending_transaction: Option<&ExperiencePatchBuilder>,
         sidecars: GpuBrainSidecarCapture<'_>,
     ) -> Result<GpuBrainCheckpointWrite, GameAppShellError> {
-        self.capture_brain_with_runtime_replay_state(
-            backend,
+        self.capture_brain_inner(
+            Some(backend),
             handle,
             phenotype,
             compiler_inputs,
@@ -696,6 +724,7 @@ impl GpuCheckpointAssetStore {
             pending_transaction,
             &[],
             sidecars,
+            None,
         )
     }
 
@@ -712,7 +741,7 @@ impl GpuCheckpointAssetStore {
         replay_patches: &[ExperiencePatch],
         sidecars: GpuBrainSidecarCapture<'_>,
     ) -> Result<GpuBrainCheckpointWrite, GameAppShellError> {
-        self.capture_brain_with_runtime_replay_state_inner(
+        self.capture_brain_inner(
             Some(backend),
             handle,
             phenotype,
@@ -740,7 +769,7 @@ impl GpuCheckpointAssetStore {
         captured: &GpuExactPopulationCaptureRowV1,
         context: &GpuExactCheckpointTransactionContextV1,
     ) -> Result<GpuBrainCheckpointWrite, GameAppShellError> {
-        self.capture_brain_with_runtime_replay_state_inner(
+        self.capture_brain_inner(
             None,
             handle,
             phenotype,
@@ -755,7 +784,7 @@ impl GpuCheckpointAssetStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn capture_brain_with_runtime_replay_state_inner(
+    fn capture_brain_inner(
         &self,
         mut backend: Option<&mut GpuAuthoritativeSession>,
         handle: GpuBrainHandle,
@@ -766,10 +795,7 @@ impl GpuCheckpointAssetStore {
         pending_transaction: Option<&ExperiencePatchBuilder>,
         replay_patches: &[ExperiencePatch],
         sidecars: GpuBrainSidecarCapture<'_>,
-        captured: Option<(
-            &GpuExactPopulationCaptureRowV1,
-            &GpuExactCheckpointTransactionContextV1,
-        )>,
+        captured: Option<(&GpuExactPopulationCaptureRowV1, &GpuExactCheckpointTransactionContextV1)>,
     ) -> Result<GpuBrainCheckpointWrite, GameAppShellError> {
         sleep.validate_contract()?;
         let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())?;
@@ -777,212 +803,178 @@ impl GpuCheckpointAssetStore {
         phenotype.validate_against(&capacity)?;
         let recompiled = PhenotypeCompiler::compile_validated(compiler_inputs, &capacity)?;
         let phenotype_bytes = serde_json::to_vec(phenotype)?;
-        if recompiled != *phenotype || serde_json::to_vec(&recompiled)? != phenotype_bytes {
-            return Err(ScaffoldContractError::PhenotypeCompile.into());
-        }
+        fail_if!(
+            recompiled != *phenotype || serde_json::to_vec(&recompiled)? != phenotype_bytes,
+            ScaffoldContractError::PhenotypeCompile
+        );
         validate_nano512_foundation_authority(
             phenotype,
             compiler_inputs,
             sidecars.legacy_nano512_compatibility_receipt,
         )?;
-        if phenotype.phenotype_hash() != handle.phenotype_hash()
-            || handle.class_id() != phenotype.brain_class_id()
-            || handle.organism_id().raw() == 0
-            || sidecars.sensor_profile.profile()? != phenotype.sensor_profile()
-            || sidecars.memory.organism_id() != handle.organism_id()
-            || sidecars.memory.profile() != sidecars.sensor_profile
-            || sidecars.topology.organism_id() != handle.organism_id()
-            || sidecars.topology.profile() != sidecars.sensor_profile
-            || sidecars.tracked_objects.organism_id != handle.organism_id()
-        {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
-
+        fail_if!(
+            phenotype.phenotype_hash() != handle.phenotype_hash()
+                || handle.class_id() != phenotype.brain_class_id()
+                || handle.organism_id().raw() == 0
+                || sidecars.sensor_profile.profile()? != phenotype.sensor_profile()
+                || sidecars.memory.organism_id() != handle.organism_id()
+                || sidecars.memory.profile() != sidecars.sensor_profile
+                || sidecars.topology.organism_id() != handle.organism_id()
+                || sidecars.topology.profile() != sidecars.sensor_profile
+                || sidecars.tracked_objects.organism_id != handle.organism_id()
+                || sidecars.life_statistics.organism_id() != handle.organism_id(),
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
         let (live_topology, snapshot) = match captured {
-            Some((row, context)) => {
-                context.validate_for(&capacity)?;
-                if row.identity().organism_id != handle.organism_id()
-                    || row.identity().class_id != handle.class_id()
-                    || row.identity().slot != handle.slot()
-                    || row.identity().slot_generation != handle.generation()
-                    || row.identity().phenotype_hash != handle.phenotype_hash()
-                {
-                    return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-                }
+            Some((row, ctx)) => {
+                ctx.validate_for(&capacity)?;
+                let id = row.identity();
+                fail_if!(
+                    (id.organism_id, id.class_id, id.slot, id.slot_generation, id.phenotype_hash)
+                        != (
+                            handle.organism_id(),
+                            handle.class_id(),
+                            handle.slot(),
+                            handle.generation(),
+                            handle.phenotype_hash()
+                        ),
+                    ScaffoldContractError::BrainOwnershipMismatch
+                );
                 decode_exact_population_capture_row(row, checkpoint_tick, &capacity)?
             }
             None => {
-                let backend = backend
-                    .as_deref_mut()
-                    .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-                let topology = backend.checkpoint_live_topology(handle)?;
-                topology.validate_for_capacity(&capacity)?;
-                (topology, backend.snapshot_brain(handle, checkpoint_tick)?)
+                let b = backend.as_deref_mut().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+                let topo = b.checkpoint_live_topology(handle)?;
+                topo.validate_for_capacity(&capacity)?;
+                (topo, b.snapshot_brain(handle, checkpoint_tick)?)
             }
         };
         let checkpoint_digest = snapshot.canonical_digest();
-        let mut parts = snapshot.into_parts();
-        let pending_checkpoint = parts
-            .pending_eligibility
-            .map(pending_checkpoint_from_parts)
-            .transpose()?;
+        let parts = snapshot.into_parts();
+        let pending_checkpoint = parts.pending_eligibility.map(pending_checkpoint_from_parts).transpose()?;
         sidecars.tracked_objects.validate_contract()?;
         sidecars.language_grounding.validate_contract()?;
         sidecars.life_statistics.validate_contract()?;
-        if sidecars.life_statistics.organism_id() != handle.organism_id() {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
-        match (
-            pending_checkpoint,
-            pending_transaction,
-            sidecars.retained_learning.as_ref(),
-        ) {
+        match (pending_checkpoint, pending_transaction, sidecars.retained_learning.as_ref()) {
             (None, None, None) => {}
-            (Some(pending), Some(builder), None) => {
-                validate_pending_transaction(builder, handle, pending)?;
-            }
-            (Some(pending), None, Some(recovery)) => {
-                recovery.sealed_patch.validate_contract()?;
-                if recovery.sealed_patch.pre_action().organism_id != handle.organism_id()
-                    || recovery.sealed_patch.header().sensor_profile.identity()
-                        != sidecars.sensor_profile
-                    || !matches!(
-                        recovery.last_error_code,
-                        "learning-evidence-mismatch"
-                            | "neural-backend-unavailable"
-                            | "other-contract-failure"
-                    )
-                    || pending.originating_tick != recovery.sealed_patch.pre_action().tick
-                    || pending.frame_digest
-                        != recovery
-                            .sealed_patch
-                            .decision()
-                            .neural_evidence()?
-                            .frame_digest
-                {
-                    return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-                }
+            (Some(pending), Some(builder), None) => validate_pending_transaction(builder, handle, pending)?,
+            (Some(pending), None, Some(r)) => {
+                r.sealed_patch.validate_contract()?;
+                fail_if!(
+                    r.sealed_patch.pre_action().organism_id != handle.organism_id()
+                        || r.sealed_patch.header().sensor_profile.identity() != sidecars.sensor_profile
+                        || !matches!(
+                            r.last_error_code,
+                            "learning-evidence-mismatch" | "neural-backend-unavailable" | "other-contract-failure"
+                        )
+                        || pending.originating_tick != r.sealed_patch.pre_action().tick
+                        || pending.frame_digest != r.sealed_patch.decision().neural_evidence()?.frame_digest,
+                    ScaffoldContractError::LearningEvidenceMismatch
+                );
             }
             _ => return Err(ScaffoldContractError::LearningEvidenceMismatch.into()),
         }
 
-        let mut entries = Vec::new();
-        // This immutable borrow is still the exact phenotype whose serialized
-        // bytes passed recompilation above. Publish that same encoding once.
-        let (immutable_phenotype, entry) =
-            self.write_serialized_json("phenotype", &phenotype_bytes)?;
+        let mut entries = Vec::with_capacity(16);
+        let (immutable_phenotype, entry) = self.write_serialized_json("phenotype", &phenotype_bytes)?;
         entries.push(entry);
-        let (phenotype_compiler_inputs, entry) =
-            self.write_json("compiler-inputs", compiler_inputs)?;
-        entries.push(entry);
-        let (live_structural_topology, entry) =
-            self.write_json("live-structural-topology", &live_topology)?;
-        entries.push(entry);
+        let phenotype_compiler_inputs = self.put_json("compiler-inputs", compiler_inputs, &mut entries)?;
+        let live_structural_topology = self.put_json("live-structural-topology", &live_topology, &mut entries)?;
 
-        let neuron_count = live_topology.neuron_count;
-        let synapse_count = live_topology.total_synapse_count;
-        let recurrent_count = live_topology.recurrent_synapse_count;
-        let decoder_count = live_topology.decoder_synapse_count;
-        let activation = activation_asset(&mut parts, neuron_count)?;
-        let homeostasis = homeostasis_asset(&mut parts, neuron_count)?;
-        let lifetime = weight_asset(
-            &mut parts,
-            phenotype.phenotype_hash(),
-            synapse_count,
-            GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
-        )?;
-        let fast = weight_asset(
-            &mut parts,
-            phenotype.phenotype_hash(),
-            synapse_count,
-            GPU_BRAIN_WEIGHT_LAYER_FAST,
-        )?;
-        let eligibility = eligibility_asset(
-            &mut parts,
-            phenotype.phenotype_hash(),
-            recurrent_count,
-            decoder_count,
-        )?;
-        let replay = encode_portable_replay(
-            phenotype.phenotype_hash(),
-            phenotype.replay_capture_plan().canonical_digest(),
-            parts.replay_journal_generation,
-            parts.replay_journal_cursor,
-            parts.replay_journal_event_count,
-            &PhysicalReplayParts {
-                events: parts.replay_events,
-                spans: parts.replay_spans,
-                samples: parts.replay_samples,
+        let p_hash = phenotype.phenotype_hash();
+        let activation = seal_asset!(PortableActivationBanksV1 {
+            schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
+            phenotype_hash: parts.phenotype_hash,
+            neuron_count: live_topology.neuron_count,
+            active_side: parts.active_activation_side,
+            logical_dispatch_generation: parts.logical_dispatch_generation,
+            activation_a_bits: parts.activation_a_bits,
+            activation_b_bits: parts.activation_b_bits,
+            canonical_digest: [0; 4],
+        });
+        let homeostasis = seal_asset!(PortableNeuronHomeostasisV1 {
+            schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
+            phenotype_hash: parts.phenotype_hash,
+            neuron_count: live_topology.neuron_count,
+            lanes_per_neuron: GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON,
+            value_bits: parts.neuron_homeostasis_bits,
+            canonical_digest: [0; 4],
+        });
+        let (lifetime, fast, eligibility, journal) = encode_bank_assets(
+            phenotype,
+            &live_topology,
+            BankEncodeInput {
+                weight_gen: parts.active_weight_generation,
+                weight_bank: parts.active_weight_bank,
+                elig_active_gen: parts.active_eligibility_generation,
+                elig_inactive_gen: parts.inactive_eligibility_generation,
+                elig_bank: parts.active_eligibility_bank,
+                replay_gen: parts.replay_journal_generation,
+                replay_cursor: parts.replay_journal_cursor,
+                replay_count: parts.replay_journal_event_count,
+                lifetime_0: parts.lifetime_bank_0_bits,
+                lifetime_1: parts.lifetime_bank_1_bits,
+                fast_0: parts.fast_bank_0_bits,
+                fast_1: parts.fast_bank_1_bits,
+                rec_elig_0: parts.recurrent_eligibility_bank_0_bits,
+                rec_elig_1: parts.recurrent_eligibility_bank_1_bits,
+                dec_elig_0: parts.decoder_eligibility_bank_0_bits,
+                dec_elig_1: parts.decoder_eligibility_bank_1_bits,
+                replay: PhysicalReplayParts {
+                    events: parts.replay_events,
+                    spans: parts.replay_spans,
+                    samples: parts.replay_samples,
+                },
             },
         )?;
         let replay = PortableRuntimeReplayStateV1 {
             schema_version: RUNTIME_REPLAY_STATE_SCHEMA_VERSION,
-            journal: replay,
+            journal,
             replay_patches: replay_patches.to_vec(),
         };
         validate_runtime_replay_state(handle.organism_id(), &replay)?;
 
-        let (activation_state, entry) = self.write_json("activation", &activation)?;
-        entries.push(entry);
-        let (neuron_homeostasis, entry) = self.write_json("homeostasis", &homeostasis)?;
-        entries.push(entry);
-        let (lifetime_weights, entry) = self.write_json("lifetime", &lifetime)?;
-        entries.push(entry);
-        let (fast_weights, entry) = self.write_json("fast", &fast)?;
-        entries.push(entry);
-        let (eligibility_ref, entry) = self.write_json("eligibility", &eligibility)?;
-        entries.push(entry);
-        let (replay_journal, entry) = self.write_json("replay-journal", &replay)?;
-        entries.push(entry);
+        let activation_state = self.put_json("activation", &activation, &mut entries)?;
+        let neuron_homeostasis = self.put_json("homeostasis", &homeostasis, &mut entries)?;
+        let lifetime_weights = self.put_json("lifetime", &lifetime, &mut entries)?;
+        let fast_weights = self.put_json("fast", &fast, &mut entries)?;
+        let eligibility_ref = self.put_json("eligibility", &eligibility, &mut entries)?;
+        let replay_journal = self.put_json("replay-journal", &replay, &mut entries)?;
 
-        let pending_experience_transaction = match pending_transaction {
-            Some(builder) => {
-                let (asset, entry) = self.write_json(
+        let pending_experience_transaction = pending_transaction
+            .map(|b| {
+                self.put_json(
                     "pending-transaction",
                     &PendingExperienceTransactionV1 {
                         schema_version: PENDING_TRANSACTION_SCHEMA_VERSION,
-                        builder: builder.clone(),
+                        builder: b.clone(),
                     },
-                )?;
-                entries.push(entry);
-                Some(asset)
-            }
-            None => None,
-        };
+                    &mut entries,
+                )
+            })
+            .transpose()?;
 
-        let active_memory = sidecars.memory.export_active_bank()?;
-        let staged_memory = sidecars.memory.export_staged_bank()?;
-        let (active_memory_ref, entry) = self.write_json("memory-active", &active_memory)?;
-        entries.push(entry);
-        let staged_memory_ref = match &staged_memory {
-            Some(asset) => {
-                let (asset_ref, entry) = self.write_json("memory-staged", asset)?;
-                entries.push(entry);
-                Some(asset_ref)
-            }
-            None => None,
-        };
+        let active_memory_ref = self.put_json("memory-active", &sidecars.memory.export_active_bank()?, &mut entries)?;
+        let staged_memory_ref = sidecars
+            .memory
+            .export_staged_bank()?
+            .as_ref()
+            .map(|a| self.put_json("memory-staged", a, &mut entries))
+            .transpose()?;
         let retained_learning = match sidecars.retained_learning {
-            Some(recovery) => {
-                let pending =
-                    pending_checkpoint.ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-                let (sealed_patch_asset, entry) =
-                    self.write_json("retained-learning-patch", recovery.sealed_patch)?;
-                entries.push(entry);
-                let (neural_receptor_frame_asset, entry) =
-                    self.write_json("retained-learning-receptors", recovery.neural_receptors)?;
-                entries.push(entry);
-                Some(RetainedLearningRecoverySaveState {
-                    schema_version:
-                        alife_world::persistence::RETAINED_LEARNING_RECOVERY_SAVE_SCHEMA_VERSION,
-                    organism_id_raw: handle.organism_id().raw(),
-                    pending,
-                    sealed_patch_asset,
-                    neural_receptor_frame_asset,
-                    attempts: recovery.attempts,
-                    last_error_code: recovery.last_error_code.to_string(),
-                })
-            }
+            Some(r) => Some(RetainedLearningRecoverySaveState {
+                schema_version: alife_world::persistence::RETAINED_LEARNING_RECOVERY_SAVE_SCHEMA_VERSION,
+                organism_id_raw: handle.organism_id().raw(),
+                pending: pending_checkpoint.ok_or(ScaffoldContractError::LearningEvidenceMismatch)?,
+                sealed_patch_asset: self.put_json("retained-learning-patch", r.sealed_patch, &mut entries)?,
+                neural_receptor_frame_asset: self.put_json(
+                    "retained-learning-receptors",
+                    r.neural_receptors,
+                    &mut entries,
+                )?,
+                attempts: r.attempts,
+                last_error_code: r.last_error_code.to_string(),
+            }),
             None => None,
         };
         let memory = MemorySidecarSaveState::from_sidecar(
@@ -991,62 +983,64 @@ impl GpuCheckpointAssetStore {
             staged_memory_ref,
             retained_learning,
         )?;
-
         let portable_topology = sidecars.topology.export_portable()?;
-        let (topology_asset_ref, entry) =
-            self.write_json("topology-sidecar", &portable_topology)?;
-        entries.push(entry);
-        let topology =
-            TopologySidecarSaveSummary::from_asset(&portable_topology, topology_asset_ref)?;
+        let topology_asset_ref = self.put_json("topology-sidecar", &portable_topology, &mut entries)?;
+        let topology = TopologySidecarSaveSummary::from_asset(&portable_topology, topology_asset_ref)?;
 
-        let (sleep_assets, backend_provenance, runtime_profile, activity_policy, activity_snapshot) =
-            match captured {
-                Some((row, context)) => (
-                    self.capture_sleep_assets_from_exact_population_capture(
-                        row,
-                        phenotype,
-                        &live_topology,
-                        sleep,
-                        checkpoint_tick,
-                        &capacity,
-                        &mut entries,
-                    )?,
-                    context.backend_provenance.clone(),
-                    context.runtime_profile,
-                    context.activity_policy,
-                    row.activity_snapshot().clone(),
-                ),
-                None => {
-                    let backend = backend.ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-                    (
-                        self.capture_sleep_assets(
-                            backend,
-                            handle,
-                            phenotype,
-                            &live_topology,
-                            sleep,
-                            &mut entries,
-                        )?,
-                        current_backend_provenance(backend, &capacity)?,
-                        *backend.runtime_profile(),
-                        *backend.activity_policy(),
-                        backend.snapshot_activity_state(handle)?,
-                    )
-                }
-            };
-        let throttle_sequence = portable_activity_checkpoint_from_snapshot(&activity_snapshot)?;
-        let (throttle_sequence_asset, entry) =
-            self.write_json("throttle-sequence", &throttle_sequence)?;
-        entries.push(entry);
-        let last_checkpoint = throttle_sequence.last().cloned();
+        let (sleep_assets, backend_provenance, runtime_profile, activity_policy, activity_snapshot) = match captured {
+            Some((row, ctx)) => (
+                self.capture_sleep_assets_with(
+                    &mut (),
+                    phenotype,
+                    &live_topology,
+                    sleep,
+                    &mut entries,
+                    |_| Ok(decode_exact_population_sleep_replay(row, checkpoint_tick, &capacity)?),
+                    |_, req, staged| {
+                        Ok(decode_exact_population_completed_sleep_staging(
+                            row,
+                            checkpoint_tick,
+                            &capacity,
+                            req,
+                            staged,
+                        )?
+                        .into_parts())
+                    },
+                )?,
+                ctx.backend_provenance.clone(),
+                ctx.runtime_profile,
+                ctx.activity_policy,
+                row.activity_snapshot().clone(),
+            ),
+            None => {
+                let b = backend.ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+                let sa = self.capture_sleep_assets_with(
+                    b,
+                    phenotype,
+                    &live_topology,
+                    sleep,
+                    &mut entries,
+                    |b| Ok(b.build_sleep_replay_batch(handle)?),
+                    |b, req, staged| Ok(b.snapshot_completed_sleep_staging(handle, req, staged)?.into_parts()),
+                )?;
+                (
+                    sa,
+                    current_backend_provenance(b, &capacity)?,
+                    *b.runtime_profile(),
+                    *b.activity_policy(),
+                    b.snapshot_activity_state(handle)?,
+                )
+            }
+        };
+        let mut throttle_seq = portable_activity_checkpoint_from_snapshot(&activity_snapshot)?;
+        let throttle_sequence_asset = self.put_json("throttle-sequence", &throttle_seq, &mut entries)?;
+        let last_checkpoint = throttle_seq.pop();
         let throttle_replay = ThrottleReplaySaveState::try_new(
             ThrottleReplaySaveInput {
                 schema_version: THROTTLE_REPLAY_SAVE_SCHEMA_VERSION,
                 policy_version: activity_policy.policy_version,
                 next_sequence_cursor: activity_snapshot.next_sequence_cursor,
-                last_committed_sequence_cursor: last_checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.sequence_cursor),
+                last_committed_sequence_cursor: last_checkpoint.as_ref().map(|c| c.sequence_cursor),
                 policy_digest: activity_policy.policy_digest,
                 next_completed_gpu_time_ns: activity_snapshot.next_completed_gpu_time_ns,
                 brain_atp_q16: activity_snapshot.brain_atp_q16,
@@ -1058,15 +1052,13 @@ impl GpuCheckpointAssetStore {
         let save_state = GpuBrainSaveState {
             schema_version: GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
             organism_id: handle.organism_id(),
-            phenotype_hash: phenotype.phenotype_hash(),
+            phenotype_hash: p_hash,
             capacity_class_id: phenotype.brain_class_id(),
             sensor_profile: sidecars.sensor_profile,
             immutable_phenotype,
             phenotype_compiler_inputs,
             live_structural_topology: Some(live_structural_topology),
-            legacy_nano512_compatibility_receipt: sidecars
-                .legacy_nano512_compatibility_receipt
-                .cloned(),
+            legacy_nano512_compatibility_receipt: sidecars.legacy_nano512_compatibility_receipt.cloned(),
             active_weight_generation: parts.active_weight_generation,
             active_weight_bank: parts.active_weight_bank,
             active_eligibility_bank: parts.active_eligibility_bank,
@@ -1100,11 +1092,7 @@ impl GpuCheckpointAssetStore {
             throttle_replay,
         };
         save_state.validate()?;
-        Ok(GpuBrainCheckpointWrite {
-            save_state,
-            manifest_entries: entries,
-            checkpoint_digest,
-        })
+        Ok(GpuBrainCheckpointWrite { save_state, manifest_entries: entries, checkpoint_digest })
     }
 
     pub fn restore_brain(
@@ -1115,86 +1103,61 @@ impl GpuCheckpointAssetStore {
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
         let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
         let provenance = current_backend_provenance(backend, &capacity)?;
-        let PortableRestoreClosure {
-            exact_cognitive_state,
-            phenotype,
-            compiler_inputs,
-            memory,
-            topology,
-            retained_learning,
-            replay_patches,
-            live_topology,
-            live_total_synapse_count,
-            live_recurrent_synapse_count,
-            live_decoder_synapse_count,
-            checkpoint,
-        } = self.prepare_portable_restore_closure(
+        let c = self.prepare_portable_restore_closure(
             manifest,
             state,
             &provenance,
             backend.runtime_profile(),
             backend.activity_policy(),
         )?;
-        let request = GpuBrainRestoreRequest::try_new(checkpoint)?;
-        let receipt = match live_topology {
-            Some(topology) => backend.restore_brain_with_live_topology(
-                state.organism_id,
-                phenotype.clone(),
-                topology,
-                request,
-            )?,
-            None => backend.restore_brain(state.organism_id, phenotype.clone(), request)?,
+        let request = GpuBrainRestoreRequest::try_new(c.checkpoint)?;
+        let receipt = match c.live_topology {
+            Some(topo) => {
+                backend.restore_brain_with_live_topology(state.organism_id, c.phenotype.clone(), topo, request)?
+            }
+            None => backend.restore_brain(state.organism_id, c.phenotype.clone(), request)?,
         };
         let post_restore = (|| -> Result<Option<ExperiencePatchBuilder>, GameAppShellError> {
-            backend
-                .restore_activity_state(receipt.handle, portable_activity_restore_input(state))?;
-
+            backend.restore_activity_state(receipt.handle, portable_activity_restore_input(state))?;
             let pending_transaction = match &state.pending_experience_transaction {
                 Some(asset_ref) => {
-                    let (pending, _): (PendingExperienceTransactionV1, Vec<u8>) =
-                        self.read_json(manifest, asset_ref)?;
-                    if pending.schema_version != PENDING_TRANSACTION_SCHEMA_VERSION {
-                        return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-                    }
-                    let saved_pending = state
-                        .pending_eligibility
-                        .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-                    validate_pending_transaction(&pending.builder, receipt.handle, saved_pending)?;
+                    let pending: PendingExperienceTransactionV1 = self.read_val(manifest, asset_ref)?;
+                    fail_if!(
+                        pending.schema_version != PENDING_TRANSACTION_SCHEMA_VERSION,
+                        ScaffoldContractError::LearningEvidenceMismatch
+                    );
+                    let saved = state.pending_eligibility.ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+                    validate_pending_transaction(&pending.builder, receipt.handle, saved)?;
                     Some(pending.builder)
                 }
                 None => None,
             };
-            let pending_shape_valid = if retained_learning.is_some() {
+            let shape_ok = if c.retained_learning.is_some() {
                 pending_transaction.is_none() && receipt.pending_eligibility.is_some()
             } else {
                 pending_transaction.is_some() == receipt.pending_eligibility.is_some()
             };
-            if !pending_shape_valid {
-                return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-            }
-
+            fail_if!(!shape_ok, ScaffoldContractError::LearningEvidenceMismatch);
             self.restore_sleep_assets(
                 backend,
                 manifest,
                 state,
                 receipt.handle,
-                &phenotype,
-                live_total_synapse_count,
-                live_recurrent_synapse_count,
-                live_decoder_synapse_count,
+                &c.phenotype,
+                c.live_total_synapse_count,
+                c.live_recurrent_synapse_count,
+                c.live_decoder_synapse_count,
             )?;
             Ok(pending_transaction)
         })();
         let pending_transaction = match post_restore {
-            Ok(pending_transaction) => pending_transaction,
+            Ok(pt) => pt,
             Err(error) => {
                 if let Err(cleanup_error) = cleanup_failed_restore(backend, &receipt) {
                     backend.record_contract_failure(&cleanup_error);
                     backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
                     return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: format!(
-                            "GPU checkpoint restore failed: {error}; cleanup failed: {cleanup_error}"
-                        ),
+                        message: format!("GPU checkpoint restore failed: {error}; cleanup failed: {cleanup_error}"),
                     });
                 }
                 return Err(error);
@@ -1202,21 +1165,19 @@ impl GpuCheckpointAssetStore {
         };
         Ok(RestoredGpuBrainCheckpoint {
             receipt,
-            phenotype,
-            compiler_inputs,
-            legacy_nano512_compatibility_receipt: state
-                .legacy_nano512_compatibility_receipt
-                .clone(),
+            phenotype: c.phenotype,
+            compiler_inputs: c.compiler_inputs,
+            legacy_nano512_compatibility_receipt: state.legacy_nano512_compatibility_receipt.clone(),
             sleep: state.sleep,
             pending_transaction,
-            memory,
-            topology,
+            memory: c.memory,
+            topology: c.topology,
             tracked_objects: state.tracked_objects.clone(),
             language_grounding: state.language_grounding.clone(),
             life_statistics: state.life_statistics.clone(),
-            retained_learning,
-            exact_cognitive_state,
-            replay_patches,
+            retained_learning: c.retained_learning,
+            exact_cognitive_state: c.exact_cognitive_state,
+            replay_patches: c.replay_patches,
         })
     }
 
@@ -1231,144 +1192,114 @@ impl GpuCheckpointAssetStore {
         state.validate()?;
         manifest.validate_with_root(self.root())?;
         state.validate_asset_manifest(manifest)?;
-        let exact_cognitive_state = state
-            .exact_cognitive_state
-            .as_ref()
-            .map(|asset| self.read_exact_cognitive_state(manifest, asset))
-            .transpose()?;
-        if exact_cognitive_state.as_ref().is_some_and(|exact| {
-            exact.organism_id != state.organism_id || exact.checkpoint_tick != state.checkpoint_tick
-        }) {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
+        let exact_cognitive_state =
+            state.exact_cognitive_state.as_ref().map(|a| self.read_exact_cognitive_state(manifest, a)).transpose()?;
+        fail_if!(
+            exact_cognitive_state
+                .as_ref()
+                .is_some_and(|e| e.organism_id != state.organism_id || e.checkpoint_tick != state.checkpoint_tick),
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
         let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
-        state
-            .backend_provenance
-            .validate_portable_restore_against(current_provenance)?;
-        if !runtime_profile.accepts_portable_checkpoint_profile(
-            state.runtime_profile_id,
-            state.runtime_profile_digest,
-        )? || state.activity_policy_version != activity_policy.policy_version
-            || state.activity_policy_digest != activity_policy.policy_digest
-        {
-            return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
+        state.backend_provenance.validate_portable_restore_against(current_provenance)?;
+        fail_if!(
+            !runtime_profile
+                .accepts_portable_checkpoint_profile(state.runtime_profile_id, state.runtime_profile_digest)?
+                || state.activity_policy_version != activity_policy.policy_version
+                || state.activity_policy_digest != activity_policy.policy_digest,
+            ScaffoldContractError::NeuralBackendUnavailable
+        );
+        let throttle_seq: Vec<PortableThrottleCheckpoint> =
+            self.read_val(manifest, &state.throttle_replay.sequence_asset)?;
+        for cp in &throttle_seq {
+            cp.validate()?;
+            fail_if!(
+                (cp.organism_id_raw, cp.class_id_raw, cp.policy_version, cp.policy_digest)
+                    != (
+                        state.organism_id.raw(),
+                        state.capacity_class_id.raw(),
+                        state.activity_policy_version,
+                        state.activity_policy_digest
+                    ),
+                ScaffoldContractError::BrainActivitySequenceMismatch
+            );
         }
-        let (throttle_sequence, _): (Vec<PortableThrottleCheckpoint>, Vec<u8>) =
-            self.read_json(manifest, &state.throttle_replay.sequence_asset)?;
-        for checkpoint in &throttle_sequence {
-            checkpoint.validate()?;
-            if checkpoint.organism_id_raw != state.organism_id.raw()
-                || checkpoint.class_id_raw != state.capacity_class_id.raw()
-                || checkpoint.policy_version != state.activity_policy_version
-                || checkpoint.policy_digest != state.activity_policy_digest
-            {
-                return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into());
-            }
-        }
-        if !throttle_sequence
-            .windows(2)
-            .all(|pair| pair[0].sequence_cursor.checked_add(1) == Some(pair[1].sequence_cursor))
-            || throttle_sequence.last() != state.throttle_replay.last_checkpoint.as_ref()
-            || throttle_sequence.is_empty() != state.throttle_replay.last_checkpoint.is_none()
-        {
-            return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into());
-        }
-        let (compiler_inputs, _): (PhenotypeCompilerInputs, Vec<u8>) =
-            self.read_json(manifest, &state.phenotype_compiler_inputs)?;
+        fail_if!(
+            !throttle_seq.windows(2).all(|p| p[0].sequence_cursor.checked_add(1) == Some(p[1].sequence_cursor))
+                || throttle_seq.last() != state.throttle_replay.last_checkpoint.as_ref()
+                || throttle_seq.is_empty() != state.throttle_replay.last_checkpoint.is_none(),
+            ScaffoldContractError::BrainActivitySequenceMismatch
+        );
+        let compiler_inputs: PhenotypeCompilerInputs = self.read_val(manifest, &state.phenotype_compiler_inputs)?;
         compiler_inputs.validate_against(&capacity)?;
         let (phenotype, phenotype_bytes): (BrainPhenotype, Vec<u8>) =
             self.read_json(manifest, &state.immutable_phenotype)?;
         phenotype.validate_against(&capacity)?;
         let recompiled = PhenotypeCompiler::compile_validated(&compiler_inputs, &capacity)?;
-        if phenotype.phenotype_hash() != state.phenotype_hash
-            || phenotype.brain_class_id() != state.capacity_class_id
-            || phenotype.compiler_inputs_digest() != compiler_inputs.canonical_digest()
-            || recompiled != phenotype
-            || serde_json::to_vec(&recompiled)? != phenotype_bytes
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile.into());
-        }
+        fail_if!(
+            phenotype.phenotype_hash() != state.phenotype_hash
+                || phenotype.brain_class_id() != state.capacity_class_id
+                || phenotype.compiler_inputs_digest() != compiler_inputs.canonical_digest()
+                || recompiled != phenotype
+                || serde_json::to_vec(&recompiled)? != phenotype_bytes,
+            ScaffoldContractError::PhenotypeCompile
+        );
         validate_nano512_foundation_authority(
             &phenotype,
             &compiler_inputs,
             state.legacy_nano512_compatibility_receipt.as_ref(),
         )?;
-        let phenotype_profile = SensorProfileIdentity {
-            profile_id: phenotype.sensor_profile().into(),
-            profile_schema_version: 1,
-            sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
-        };
-        if state.sensor_profile != phenotype_profile {
-            return Err(ScaffoldContractError::SensorProfileMismatch.into());
-        }
+        fail_if!(
+            state.sensor_profile
+                != SensorProfileIdentity {
+                    profile_id: phenotype.sensor_profile().into(),
+                    profile_schema_version: 1,
+                    sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
+                },
+            ScaffoldContractError::SensorProfileMismatch
+        );
         let live_topology = match &state.live_structural_topology {
             Some(asset_ref) => {
-                let (topology, _): (GpuLiveTopologyCheckpointV1, Vec<u8>) =
-                    self.read_json(manifest, asset_ref)?;
-                topology.validate_for_capacity(&capacity)?;
-                if topology.phenotype_hash != phenotype.phenotype_hash()
-                    || topology.neuron_count != phenotype.neuron_count()
-                {
-                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
-                }
-                Some(topology)
+                let topo: GpuLiveTopologyCheckpointV1 = self.read_val(manifest, asset_ref)?;
+                topo.validate_for_capacity(&capacity)?;
+                fail_if!(
+                    topo.phenotype_hash != phenotype.phenotype_hash() || topo.neuron_count != phenotype.neuron_count(),
+                    ScaffoldContractError::InvalidSparseProjectionSchema
+                );
+                Some(topo)
             }
             None if state.schema_version == GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION => {
                 let canonical = GpuV11Checkpoint::canonical_for_phenotype(&phenotype)?;
-                let exact = exact_cognitive_state
-                    .as_ref()
-                    .ok_or(ScaffoldContractError::MissingPhaseData)?;
-                if exact.structural_plasticity.connection_count() != 0
-                    || !exact.structural_edit_receipts.is_empty()
-                    || exact.dendritic_branches != canonical.dendritic_branches
-                    || exact.structural_plasticity != canonical.structural
-                {
-                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
-                }
+                let exact = exact_cognitive_state.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
+                fail_if!(
+                    exact.structural_plasticity.connection_count() != 0
+                        || !exact.structural_edit_receipts.is_empty()
+                        || exact.dendritic_branches != canonical.dendritic_branches
+                        || exact.structural_plasticity != canonical.structural,
+                    ScaffoldContractError::InvalidSparseProjectionSchema
+                );
                 None
             }
-            None => {
-                return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
-            }
+            None => return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into()),
         };
-        if let (Some(exact), Some(live_topology)) = (&exact_cognitive_state, &live_topology) {
-            if exact.dendritic_branches != live_topology.v11_checkpoint.dendritic_branches
-                || exact.structural_plasticity != live_topology.v11_checkpoint.structural
-            {
-                return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
-            }
+        if let (Some(exact), Some(topo)) = (&exact_cognitive_state, &live_topology) {
+            fail_if!(
+                exact.dendritic_branches != topo.v11_checkpoint.dendritic_branches
+                    || exact.structural_plasticity != topo.v11_checkpoint.structural,
+                ScaffoldContractError::InvalidSparseProjectionSchema
+            );
         }
-        let live_total_synapse_count = live_topology
-            .as_ref()
-            .map_or(phenotype.budgets().global.total_synapses, |topology| {
-                topology.total_synapse_count
-            });
-        let live_recurrent_synapse_count = live_topology
-            .as_ref()
-            .map_or(phenotype.budgets().global.recurrent_synapses, |topology| {
-                topology.recurrent_synapse_count
-            });
-        let live_decoder_synapse_count = live_topology.as_ref().map_or_else(
-            || {
-                phenotype
-                    .budgets()
-                    .global
-                    .total_synapses
-                    .saturating_sub(phenotype.budgets().global.recurrent_synapses)
-            },
-            |topology| topology.decoder_synapse_count,
-        );
+        let g = &phenotype.budgets().global;
+        let (live_total_synapse_count, live_recurrent_synapse_count, live_decoder_synapse_count) =
+            live_topology.as_ref().map_or(
+                (g.total_synapses, g.recurrent_synapses, g.total_synapses.saturating_sub(g.recurrent_synapses)),
+                |t| (t.total_synapse_count, t.recurrent_synapse_count, t.decoder_synapse_count),
+            );
 
-        let (active_memory, _): (PortableMemoryBankAssetV2, Vec<u8>) =
-            self.read_json(manifest, &state.memory.compaction.active_bank_asset)?;
-        let staged_memory = match &state.memory.compaction.staged_bank_asset {
-            Some(asset_ref) => {
-                let (asset, _): (PortableMemoryBankAssetV2, Vec<u8>) =
-                    self.read_json(manifest, asset_ref)?;
-                Some(asset)
-            }
-            None => None,
-        };
+        let active_memory: PortableMemoryBankAssetV2 =
+            self.read_val(manifest, &state.memory.compaction.active_bank_asset)?;
+        let staged_memory: Option<PortableMemoryBankAssetV2> =
+            state.memory.compaction.staged_bank_asset.as_ref().map(|r| self.read_val(manifest, r)).transpose()?;
         validate_memory_assets(state, &active_memory, staged_memory.as_ref())?;
         let memory = MemorySidecarState::restore_portable(
             state.sensor_profile,
@@ -1377,69 +1308,46 @@ impl GpuCheckpointAssetStore {
             staged_memory,
         )?;
 
-        let (portable_topology, _): (PortableTopologySidecarAssetV1, Vec<u8>) =
-            self.read_json(manifest, &state.topology.summary_asset)?;
-        let reconstructed_topology = TopologySidecarSaveSummary::from_asset(
-            &portable_topology,
-            state.topology.summary_asset.clone(),
-        )?;
-        if reconstructed_topology != state.topology {
-            return Err(ScaffoldContractError::InvalidMemoryQuery.into());
-        }
+        let portable_topology: PortableTopologySidecarAssetV1 =
+            self.read_val(manifest, &state.topology.summary_asset)?;
+        fail_if!(
+            TopologySidecarSaveSummary::from_asset(&portable_topology, state.topology.summary_asset.clone())?
+                != state.topology,
+            ScaffoldContractError::InvalidMemoryQuery
+        );
         let topology = TopologySidecar::restore_portable(portable_topology)?;
 
         let retained_learning = match &state.memory.retained_learning {
-            Some(recovery) => {
-                let (sealed_patch, _): (ExperiencePatch, Vec<u8>) =
-                    self.read_json(manifest, &recovery.sealed_patch_asset)?;
-                let (neural_receptors, _): (NeuralReceptorFrame, Vec<u8>) =
-                    self.read_json(manifest, &recovery.neural_receptor_frame_asset)?;
+            Some(r) => {
+                let sealed_patch: ExperiencePatch = self.read_val(manifest, &r.sealed_patch_asset)?;
+                let neural_receptors: NeuralReceptorFrame = self.read_val(manifest, &r.neural_receptor_frame_asset)?;
                 sealed_patch.validate_contract()?;
                 neural_receptors.validate_contract()?;
-                if sealed_patch.pre_action().organism_id != state.organism_id
-                    || sealed_patch.header().sensor_profile.identity() != state.sensor_profile
-                    || state.pending_eligibility != Some(recovery.pending)
-                    || recovery.pending.originating_tick != sealed_patch.pre_action().tick
-                    || recovery.pending.frame_digest
-                        != sealed_patch.decision().neural_evidence()?.frame_digest
-                    || neural_receptors.source_tick != sealed_patch.pre_action().tick
-                {
-                    return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-                }
+                fail_if!(
+                    sealed_patch.pre_action().organism_id != state.organism_id
+                        || sealed_patch.header().sensor_profile.identity() != state.sensor_profile
+                        || state.pending_eligibility != Some(r.pending)
+                        || r.pending.originating_tick != sealed_patch.pre_action().tick
+                        || r.pending.frame_digest != sealed_patch.decision().neural_evidence()?.frame_digest
+                        || neural_receptors.source_tick != sealed_patch.pre_action().tick,
+                    ScaffoldContractError::LearningEvidenceMismatch
+                );
                 Some(RestoredRetainedLearning {
                     sealed_patch,
                     neural_receptors,
-                    attempts: recovery.attempts,
-                    last_error_code: recovery.last_error_code.clone(),
+                    attempts: r.attempts,
+                    last_error_code: r.last_error_code.clone(),
                 })
             }
             None => None,
         };
 
-        let (activation, _): (PortableActivationBanksV1, Vec<u8>) =
-            self.read_json(manifest, &state.activation_state)?;
-        let (homeostasis, _): (PortableNeuronHomeostasisV1, Vec<u8>) =
-            self.read_json(manifest, &state.neuron_homeostasis)?;
-        let (lifetime, _): (PortableDualWeightBankV1, Vec<u8>) =
-            self.read_json(manifest, &state.lifetime_weights)?;
-        let (fast, _): (PortableDualWeightBankV1, Vec<u8>) =
-            self.read_json(manifest, &state.fast_weights)?;
-        let (eligibility, _): (PortableEligibilityBanksV1, Vec<u8>) =
-            self.read_json(manifest, &state.eligibility)?;
-        let (replay_state, _): (PortableRuntimeReplayStateWire, Vec<u8>) =
-            self.read_json(manifest, &state.replay_journal)?;
-        let (replay, replay_patches) = match replay_state {
-            PortableRuntimeReplayStateWire::Runtime(replay_state) => {
-                validate_runtime_replay_state(state.organism_id, &replay_state)?;
-                (replay_state.journal, replay_state.replay_patches)
-            }
-            PortableRuntimeReplayStateWire::Legacy(replay) => {
-                if replay.event_count != 0 {
-                    return Err(ScaffoldContractError::MissingPhaseData.into());
-                }
-                (replay, Vec::new())
-            }
-        };
+        let activation: PortableActivationBanksV1 = self.read_val(manifest, &state.activation_state)?;
+        let homeostasis: PortableNeuronHomeostasisV1 = self.read_val(manifest, &state.neuron_homeostasis)?;
+        let lifetime: PortableDualWeightBankV1 = self.read_val(manifest, &state.lifetime_weights)?;
+        let fast: PortableDualWeightBankV1 = self.read_val(manifest, &state.fast_weights)?;
+        let eligibility: PortableEligibilityBanksV1 = self.read_val(manifest, &state.eligibility)?;
+        let (replay, replay_patches) = self.read_runtime_replay(manifest, &state.replay_journal, state.organism_id)?;
         validate_main_assets(
             state,
             &phenotype,
@@ -1454,10 +1362,6 @@ impl GpuCheckpointAssetStore {
             &replay,
         )?;
         let physical = decode_physical_replay(&replay)?;
-        let pending = state
-            .pending_eligibility
-            .map(pending_restore_parts)
-            .transpose()?;
         let checkpoint = GpuBrainCheckpointSnapshot::try_from_parts(GpuBrainCheckpointParts {
             schema_version: GPU_BRAIN_CHECKPOINT_SCHEMA_VERSION,
             organism_id: state.organism_id,
@@ -1489,7 +1393,7 @@ impl GpuCheckpointAssetStore {
             replay_spans: physical.spans,
             replay_samples: physical.samples,
             last_learning_replay_key: state.last_learning_replay_key,
-            pending_eligibility: pending,
+            pending_eligibility: state.pending_eligibility.map(pending_restore_parts).transpose()?,
         })?;
         Ok(PortableRestoreClosure {
             exact_cognitive_state,
@@ -1516,13 +1420,7 @@ impl GpuCheckpointAssetStore {
         profile: &GpuRuntimeProfile,
         activity_policy: &BrainActivityPolicyV1,
     ) -> Result<WorkbenchPortableRestoreClosure, GameAppShellError> {
-        let checked = self.prepare_portable_restore_closure(
-            manifest,
-            state,
-            provenance,
-            profile,
-            activity_policy,
-        )?;
+        let checked = self.prepare_portable_restore_closure(manifest, state, provenance, profile, activity_policy)?;
         alife_gpu_backend::validate_activity_restore_device_free(
             activity_policy,
             state.organism_id,
@@ -1532,32 +1430,28 @@ impl GpuCheckpointAssetStore {
         )?;
         GpuBrainRestoreRequest::try_new(checked.checkpoint.clone())?;
         let parts = checked.checkpoint.into_parts();
-        let replay = parts
-            .last_learning_replay_key
-            .map_or(0, |key| key.sequence_id.raw());
+        let replay = parts.last_learning_replay_key.map_or(0, |k| k.sequence_id.raw());
         let next_durable_sequence = checked
             .memory
             .latest_durable_sequence_raw()
             .max(replay)
             .checked_add(1)
             .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-        let exact = checked
-            .exact_cognitive_state
-            .ok_or(ScaffoldContractError::MissingPhaseData)?;
-        if parts.logical_dispatch_generation == u64::MAX
-            || parts.active_eligibility_generation == u64::MAX
-            || parts.replay_journal_generation == u64::MAX
-            || next_durable_sequence == u64::MAX
-            || parts.pending_eligibility.is_some()
-            || exact.sleep_state != state.sleep
-            || checked.live_topology.as_ref().is_none_or(|topology| {
-                topology.v11_checkpoint.pending_lifetime_synapse.is_some()
-                    || topology.v11_checkpoint.dendritic_branches != exact.dendritic_branches
-                    || topology.v11_checkpoint.structural != exact.structural_plasticity
-            })
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
+        let exact = checked.exact_cognitive_state.ok_or(ScaffoldContractError::MissingPhaseData)?;
+        fail_if!(
+            parts.logical_dispatch_generation == u64::MAX
+                || parts.active_eligibility_generation == u64::MAX
+                || parts.replay_journal_generation == u64::MAX
+                || next_durable_sequence == u64::MAX
+                || parts.pending_eligibility.is_some()
+                || exact.sleep_state != state.sleep
+                || checked.live_topology.as_ref().is_none_or(|t| {
+                    t.v11_checkpoint.pending_lifetime_synapse.is_some()
+                        || t.v11_checkpoint.dendritic_branches != exact.dendritic_branches
+                        || t.v11_checkpoint.structural != exact.structural_plasticity
+                }),
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
         Ok(WorkbenchPortableRestoreClosure {
             exact,
             phenotype: checked.phenotype,
@@ -1566,161 +1460,74 @@ impl GpuCheckpointAssetStore {
         })
     }
 
-    fn capture_sleep_assets(
+    #[allow(clippy::too_many_arguments)]
+    fn capture_sleep_assets_with<C>(
         &self,
-        backend: &mut GpuClosedLoopBackend,
-        handle: GpuBrainHandle,
+        ctx: &mut C,
         phenotype: &BrainPhenotype,
         live_topology: &GpuLiveTopologyCheckpointV1,
         sleep: SleepState,
         entries: &mut Vec<AssetManifestEntry>,
+        build_replay: impl FnOnce(&mut C) -> Result<BoundedReplayBatch, GameAppShellError>,
+        build_staging: impl FnOnce(
+            &mut C,
+            &alife_core::GpuConsolidationRequest,
+            &alife_core::ConsolidationStagedOutput,
+        ) -> Result<GpuCompletedSleepStagingInputParts, GameAppShellError>,
     ) -> Result<GpuSleepAssetState, GameAppShellError> {
         let mut assets = GpuSleepAssetState::default();
-        let needs_replay = !matches!(
-            sleep.consolidation,
-            ConsolidationState::None | ConsolidationState::Committed { .. }
-        );
-        let replay = if needs_replay {
-            let replay = backend.build_sleep_replay_batch(handle)?;
+        let replay = if !matches!(sleep.consolidation, ConsolidationState::None | ConsolidationState::Committed { .. })
+        {
+            let replay = build_replay(ctx)?;
             validate_sleep_replay_state(sleep.consolidation, &replay)?;
-            let (asset_ref, entry) = self.write_json("sleep-replay", &replay)?;
-            entries.push(entry);
-            assets.replay_batch = Some(asset_ref);
+            assets.replay_batch = Some(self.put_json("sleep-replay", &replay, entries)?);
             Some(replay)
         } else {
             None
         };
-
         if let ConsolidationState::Completed { request, staged } = sleep.consolidation {
-            let replay = replay
-                .as_ref()
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            if replay.canonical_digest != request.replay_digest {
-                return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-            }
-            let staging = backend.snapshot_completed_sleep_staging(handle, &request, &staged)?;
-            let staging = staging.into_parts();
-            self.write_completed_sleep_assets(
-                staging,
+            let replay = replay.as_ref().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+            fail_if!(
+                replay.canonical_digest != request.replay_digest,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+            let st = build_staging(ctx, &request, &staged)?;
+            let (lifetime, fast, eligibility, journal) = encode_bank_assets(
                 phenotype,
                 live_topology,
-                &mut assets,
-                entries,
+                BankEncodeInput {
+                    weight_gen: st.output_weight_generation,
+                    weight_bank: st.output_weight_bank,
+                    elig_active_gen: st.eligibility_reset_generation,
+                    elig_inactive_gen: 0,
+                    elig_bank: st.output_eligibility_bank,
+                    replay_gen: st.replay_journal_generation,
+                    replay_cursor: st.replay_journal_cursor,
+                    replay_count: st.replay_journal_event_count,
+                    lifetime_0: st.lifetime_bank_0_bits,
+                    lifetime_1: st.lifetime_bank_1_bits,
+                    fast_0: st.fast_bank_0_bits,
+                    fast_1: st.fast_bank_1_bits,
+                    rec_elig_0: st.recurrent_eligibility_bank_0_bits,
+                    rec_elig_1: st.recurrent_eligibility_bank_1_bits,
+                    dec_elig_0: st.decoder_eligibility_bank_0_bits,
+                    dec_elig_1: st.decoder_eligibility_bank_1_bits,
+                    replay: PhysicalReplayParts {
+                        events: st.replay_events,
+                        spans: st.replay_spans,
+                        samples: st.replay_samples,
+                    },
+                },
             )?;
+            assets.lifetime_staging = Some(self.put_json("lifetime-staging", &lifetime, entries)?);
+            assets.fast_staging = Some(self.put_json("fast-staging", &fast, entries)?);
+            assets.eligibility_staging = Some(self.put_json("eligibility-staging", &eligibility, entries)?);
+            assets.replay_journal_staging = Some(self.put_json("replay-staging", &journal, entries)?);
         }
         Ok(assets)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn capture_sleep_assets_from_exact_population_capture(
-        &self,
-        captured: &GpuExactPopulationCaptureRowV1,
-        phenotype: &BrainPhenotype,
-        live_topology: &GpuLiveTopologyCheckpointV1,
-        sleep: SleepState,
-        checkpoint_tick: Tick,
-        capacity: &BrainCapacityClass,
-        entries: &mut Vec<AssetManifestEntry>,
-    ) -> Result<GpuSleepAssetState, GameAppShellError> {
-        let mut assets = GpuSleepAssetState::default();
-        let needs_replay = !matches!(
-            sleep.consolidation,
-            ConsolidationState::None | ConsolidationState::Committed { .. }
-        );
-        let replay = if needs_replay {
-            let replay = decode_exact_population_sleep_replay(captured, checkpoint_tick, capacity)?;
-            validate_sleep_replay_state(sleep.consolidation, &replay)?;
-            let (asset_ref, entry) = self.write_json("sleep-replay", &replay)?;
-            entries.push(entry);
-            assets.replay_batch = Some(asset_ref);
-            Some(replay)
-        } else {
-            None
-        };
-
-        if let ConsolidationState::Completed { request, staged } = sleep.consolidation {
-            let replay = replay
-                .as_ref()
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            if replay.canonical_digest != request.replay_digest {
-                return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-            }
-            let staging = decode_exact_population_completed_sleep_staging(
-                captured,
-                checkpoint_tick,
-                capacity,
-                &request,
-                &staged,
-            )?
-            .into_parts();
-            self.write_completed_sleep_assets(
-                staging,
-                phenotype,
-                live_topology,
-                &mut assets,
-                entries,
-            )?;
-        }
-        Ok(assets)
-    }
-
-    fn write_completed_sleep_assets(
-        &self,
-        mut staging: GpuCompletedSleepStagingInputParts,
-        phenotype: &BrainPhenotype,
-        live_topology: &GpuLiveTopologyCheckpointV1,
-        assets: &mut GpuSleepAssetState,
-        entries: &mut Vec<AssetManifestEntry>,
-    ) -> Result<(), GameAppShellError> {
-        let lifetime = staged_weight_asset(
-            &mut staging,
-            phenotype.phenotype_hash(),
-            live_topology.total_synapse_count,
-            GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
-        )?;
-        let fast = staged_weight_asset(
-            &mut staging,
-            phenotype.phenotype_hash(),
-            live_topology.total_synapse_count,
-            GPU_BRAIN_WEIGHT_LAYER_FAST,
-        )?;
-        let eligibility = staged_eligibility_asset(
-            &mut staging,
-            phenotype.phenotype_hash(),
-            live_topology.recurrent_synapse_count,
-            live_topology.decoder_synapse_count,
-        )?;
-        let journal = encode_portable_replay(
-            phenotype.phenotype_hash(),
-            phenotype.replay_capture_plan().canonical_digest(),
-            staging.replay_journal_generation,
-            staging.replay_journal_cursor,
-            staging.replay_journal_event_count,
-            &PhysicalReplayParts {
-                events: staging.replay_events,
-                spans: staging.replay_spans,
-                samples: staging.replay_samples,
-            },
-        )?;
-        let (asset, entry) = self.write_json("lifetime-staging", &lifetime)?;
-        assets.lifetime_staging = Some(asset);
-        entries.push(entry);
-        let (asset, entry) = self.write_json("fast-staging", &fast)?;
-        assets.fast_staging = Some(asset);
-        entries.push(entry);
-        let (asset, entry) = self.write_json("eligibility-staging", &eligibility)?;
-        assets.eligibility_staging = Some(asset);
-        entries.push(entry);
-        let (asset, entry) = self.write_json("replay-staging", &journal)?;
-        assets.replay_journal_staging = Some(asset);
-        entries.push(entry);
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "restore validates sleep assets against the exact live brain and synapse capacities"
-    )]
     fn restore_sleep_assets(
         &self,
         backend: &mut GpuClosedLoopBackend,
@@ -1734,14 +1541,11 @@ impl GpuCheckpointAssetStore {
     ) -> Result<(), GameAppShellError> {
         let replay = match &state.sleep_assets.replay_batch {
             Some(asset_ref) => {
-                let (replay, _): (BoundedReplayBatch, Vec<u8>) =
-                    self.read_json(manifest, asset_ref)?;
+                let replay: BoundedReplayBatch = self.read_val(manifest, asset_ref)?;
+                let g = &phenotype.budgets().global;
                 replay.validate_contract(
-                    phenotype.budgets().global.replay_event_capacity,
-                    phenotype
-                        .budgets()
-                        .global
-                        .replay_eligibility_sample_capacity,
+                    g.replay_event_capacity,
+                    g.replay_eligibility_sample_capacity,
                     live_total_synapse_count,
                 )?;
                 validate_sleep_replay_state(state.sleep.consolidation, &replay)?;
@@ -1750,41 +1554,16 @@ impl GpuCheckpointAssetStore {
             None => None,
         };
         if let ConsolidationState::Completed { request, staged } = state.sleep.consolidation {
-            let replay = replay
-                .as_ref()
-                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-            let (lifetime, _): (PortableDualWeightBankV1, Vec<u8>) = self.read_json(
-                manifest,
-                state
-                    .sleep_assets
-                    .lifetime_staging
-                    .as_ref()
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
-            )?;
-            let (fast, _): (PortableDualWeightBankV1, Vec<u8>) = self.read_json(
-                manifest,
-                state
-                    .sleep_assets
-                    .fast_staging
-                    .as_ref()
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
-            )?;
-            let (eligibility, _): (PortableEligibilityBanksV1, Vec<u8>) = self.read_json(
-                manifest,
-                state
-                    .sleep_assets
-                    .eligibility_staging
-                    .as_ref()
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
-            )?;
-            let (journal, _): (PortableReplayJournalV1, Vec<u8>) = self.read_json(
-                manifest,
-                state
-                    .sleep_assets
-                    .replay_journal_staging
-                    .as_ref()
-                    .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?,
-            )?;
+            let err = || ScaffoldContractError::ConsolidationGenerationMismatch;
+            let replay = replay.as_ref().ok_or_else(err)?;
+            let lifetime: PortableDualWeightBankV1 =
+                self.read_val(manifest, state.sleep_assets.lifetime_staging.as_ref().ok_or_else(err)?)?;
+            let fast: PortableDualWeightBankV1 =
+                self.read_val(manifest, state.sleep_assets.fast_staging.as_ref().ok_or_else(err)?)?;
+            let eligibility: PortableEligibilityBanksV1 =
+                self.read_val(manifest, state.sleep_assets.eligibility_staging.as_ref().ok_or_else(err)?)?;
+            let journal: PortableReplayJournalV1 =
+                self.read_val(manifest, state.sleep_assets.replay_journal_staging.as_ref().ok_or_else(err)?)?;
             validate_staging_assets(
                 state,
                 phenotype,
@@ -1799,28 +1578,26 @@ impl GpuCheckpointAssetStore {
                 &staged,
             )?;
             let physical = decode_physical_replay(&journal)?;
-            let parts = GpuCompletedSleepStagingParts::try_from_parts(
-                GpuCompletedSleepStagingInputParts {
-                    output_weight_generation: lifetime.active_generation,
-                    output_weight_bank: lifetime.active_bank,
-                    lifetime_bank_0_bits: lifetime.bank_0_bits,
-                    lifetime_bank_1_bits: lifetime.bank_1_bits,
-                    fast_bank_0_bits: fast.bank_0_bits,
-                    fast_bank_1_bits: fast.bank_1_bits,
-                    eligibility_reset_generation: eligibility.active_generation,
-                    output_eligibility_bank: eligibility.active_bank,
-                    recurrent_eligibility_bank_0_bits: eligibility.recurrent_bank_0_bits,
-                    recurrent_eligibility_bank_1_bits: eligibility.recurrent_bank_1_bits,
-                    decoder_eligibility_bank_0_bits: eligibility.decoder_bank_0_bits,
-                    decoder_eligibility_bank_1_bits: eligibility.decoder_bank_1_bits,
-                    replay_journal_generation: journal.generation,
-                    replay_journal_cursor: journal.cursor,
-                    replay_journal_event_count: journal.event_count,
-                    replay_events: physical.events,
-                    replay_spans: physical.spans,
-                    replay_samples: physical.samples,
-                },
-            )?;
+            let parts = GpuCompletedSleepStagingParts::try_from_parts(GpuCompletedSleepStagingInputParts {
+                output_weight_generation: lifetime.active_generation,
+                output_weight_bank: lifetime.active_bank,
+                lifetime_bank_0_bits: lifetime.bank_0_bits,
+                lifetime_bank_1_bits: lifetime.bank_1_bits,
+                fast_bank_0_bits: fast.bank_0_bits,
+                fast_bank_1_bits: fast.bank_1_bits,
+                eligibility_reset_generation: eligibility.active_generation,
+                output_eligibility_bank: eligibility.active_bank,
+                recurrent_eligibility_bank_0_bits: eligibility.recurrent_bank_0_bits,
+                recurrent_eligibility_bank_1_bits: eligibility.recurrent_bank_1_bits,
+                decoder_eligibility_bank_0_bits: eligibility.decoder_bank_0_bits,
+                decoder_eligibility_bank_1_bits: eligibility.decoder_bank_1_bits,
+                replay_journal_generation: journal.generation,
+                replay_journal_cursor: journal.cursor,
+                replay_journal_event_count: journal.event_count,
+                replay_events: physical.events,
+                replay_spans: physical.spans,
+                replay_samples: physical.samples,
+            })?;
             backend.restore_completed_sleep_staging(handle, &request, replay, &staged, parts)?;
         }
         Ok(())
@@ -1831,33 +1608,14 @@ fn cleanup_failed_restore(
     backend: &mut GpuAuthoritativeSession,
     receipt: &GpuBrainRestoreReceipt,
 ) -> Result<(), ScaffoldContractError> {
-    let discard_result = receipt
+    let discard = receipt
         .pending_eligibility
         .as_ref()
-        .map(|pending| backend.discard_pending_eligibility(receipt.handle, pending.identity()))
+        .map(|p| backend.discard_pending_eligibility(receipt.handle, p.identity()))
         .transpose();
-    let remove_result = backend.remove_brain(receipt.handle);
-    discard_result?;
-    remove_result
-}
-
-fn activation_asset(
-    parts: &mut GpuBrainCheckpointParts,
-    neuron_count: u32,
-) -> Result<PortableActivationBanksV1, ScaffoldContractError> {
-    let mut asset = PortableActivationBanksV1 {
-        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
-        phenotype_hash: parts.phenotype_hash,
-        neuron_count,
-        active_side: parts.active_activation_side,
-        logical_dispatch_generation: parts.logical_dispatch_generation,
-        activation_a_bits: std::mem::take(&mut parts.activation_a_bits),
-        activation_b_bits: std::mem::take(&mut parts.activation_b_bits),
-        canonical_digest: [0; 4],
-    };
-    asset.canonical_digest = asset.recompute_canonical_digest()?;
-    asset.validate()?;
-    Ok(asset)
+    let remove = backend.remove_brain(receipt.handle);
+    discard?;
+    remove
 }
 
 fn validate_memory_assets(
@@ -1866,250 +1624,93 @@ fn validate_memory_assets(
     staged: Option<&PortableMemoryBankAssetV2>,
 ) -> Result<(), ScaffoldContractError> {
     active.validate_contract()?;
-    if let Some(asset) = staged {
-        asset.validate_contract()?;
-        if asset.organism_id_raw != active.organism_id_raw
-            || asset.profile != active.profile
-            || asset.capacity != active.capacity
-            || asset.max_feature_len != active.max_feature_len
-            || asset.max_match_count != active.max_match_count
-            || asset.min_match_score_bits != active.min_match_score_bits
-            || asset.empty_confidence_bits != active.empty_confidence_bits
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+    if let Some(a) = staged {
+        a.validate_contract()?;
+        fail_if!(
+            (
+                a.organism_id_raw,
+                a.profile,
+                a.capacity,
+                a.max_feature_len,
+                a.max_match_count,
+                a.min_match_score_bits,
+                a.empty_confidence_bits
+            ) != (
+                active.organism_id_raw,
+                active.profile,
+                active.capacity,
+                active.max_feature_len,
+                active.max_match_count,
+                active.min_match_score_bits,
+                active.empty_confidence_bits
+            ),
+            ScaffoldContractError::InvalidMemoryQuery
+        );
     }
-    let summary = &state.memory.summary;
-    let record_count = u32::try_from(active.records.len())
-        .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    if active.organism_id_raw != state.organism_id.raw()
-        || active.profile != state.sensor_profile
-        || summary.organism_id_raw != active.organism_id_raw
-        || summary.profile != active.profile
-        || summary.capacity != active.capacity
-        || summary.record_count != record_count
-        || summary.merge_count != active.merge_count
-        || summary.eviction_count != active.eviction_count
-        || summary.compaction_count
-            != state
-                .memory
-                .compaction
-                .checkpoint
-                .last_committed_cycle_id
-                .unwrap_or(0)
-        || summary.active_generation != active.generation
-        || summary.active_digest != active.active_bank_digest
-    {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+    let s = &state.memory.summary;
+    let record_count = u32::try_from(active.records.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    fail_if!(
+        active.organism_id_raw != state.organism_id.raw()
+            || active.profile != state.sensor_profile
+            || (
+                s.organism_id_raw,
+                s.profile,
+                s.capacity,
+                s.record_count,
+                s.merge_count,
+                s.eviction_count,
+                s.active_generation,
+                s.active_digest
+            ) != (
+                active.organism_id_raw,
+                active.profile,
+                active.capacity,
+                record_count,
+                active.merge_count,
+                active.eviction_count,
+                active.generation,
+                active.active_bank_digest
+            )
+            || s.compaction_count != state.memory.compaction.checkpoint.last_committed_cycle_id.unwrap_or(0),
+        ScaffoldContractError::InvalidMemoryQuery
+    );
     Ok(())
 }
 
-fn homeostasis_asset(
-    parts: &mut GpuBrainCheckpointParts,
-    neuron_count: u32,
-) -> Result<PortableNeuronHomeostasisV1, ScaffoldContractError> {
-    let mut asset = PortableNeuronHomeostasisV1 {
-        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
-        phenotype_hash: parts.phenotype_hash,
-        neuron_count,
-        lanes_per_neuron: GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON,
-        value_bits: std::mem::take(&mut parts.neuron_homeostasis_bits),
-        canonical_digest: [0; 4],
-    };
-    asset.canonical_digest = asset.recompute_canonical_digest()?;
-    asset.validate()?;
-    Ok(asset)
-}
-
-fn weight_asset(
-    parts: &mut GpuBrainCheckpointParts,
-    phenotype_hash: alife_core::PhenotypeHash,
-    synapse_count: u32,
-    layer_raw: u16,
-) -> Result<PortableDualWeightBankV1, ScaffoldContractError> {
-    let (bank_0_bits, bank_1_bits) = match layer_raw {
-        GPU_BRAIN_WEIGHT_LAYER_LIFETIME => (
-            std::mem::take(&mut parts.lifetime_bank_0_bits),
-            std::mem::take(&mut parts.lifetime_bank_1_bits),
-        ),
-        GPU_BRAIN_WEIGHT_LAYER_FAST => (
-            std::mem::take(&mut parts.fast_bank_0_bits),
-            std::mem::take(&mut parts.fast_bank_1_bits),
-        ),
-        _ => return Err(ScaffoldContractError::ConsolidationGenerationMismatch),
-    };
-    make_weight_asset(
-        phenotype_hash,
-        synapse_count,
-        layer_raw,
-        parts.active_weight_generation,
-        parts.active_weight_bank,
-        bank_0_bits,
-        bank_1_bits,
-    )
-}
-
-fn staged_weight_asset(
-    parts: &mut GpuCompletedSleepStagingInputParts,
-    phenotype_hash: alife_core::PhenotypeHash,
-    synapse_count: u32,
-    layer_raw: u16,
-) -> Result<PortableDualWeightBankV1, ScaffoldContractError> {
-    let (bank_0_bits, bank_1_bits) = match layer_raw {
-        GPU_BRAIN_WEIGHT_LAYER_LIFETIME => (
-            std::mem::take(&mut parts.lifetime_bank_0_bits),
-            std::mem::take(&mut parts.lifetime_bank_1_bits),
-        ),
-        GPU_BRAIN_WEIGHT_LAYER_FAST => (
-            std::mem::take(&mut parts.fast_bank_0_bits),
-            std::mem::take(&mut parts.fast_bank_1_bits),
-        ),
-        _ => return Err(ScaffoldContractError::ConsolidationGenerationMismatch),
-    };
-    make_weight_asset(
-        phenotype_hash,
-        synapse_count,
-        layer_raw,
-        parts.output_weight_generation,
-        parts.output_weight_bank,
-        bank_0_bits,
-        bank_1_bits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_weight_asset(
-    phenotype_hash: alife_core::PhenotypeHash,
-    synapse_count: u32,
-    layer_raw: u16,
-    active_generation: u64,
-    active_bank: u8,
-    bank_0_bits: Vec<u32>,
-    bank_1_bits: Vec<u32>,
-) -> Result<PortableDualWeightBankV1, ScaffoldContractError> {
-    let mut asset = PortableDualWeightBankV1 {
-        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
-        layer_raw,
-        phenotype_hash,
-        synapse_count,
-        active_generation,
-        active_bank,
-        bank_0_bits,
-        bank_1_bits,
-        canonical_digest: [0; 4],
-    };
-    asset.canonical_digest = asset.recompute_canonical_digest()?;
-    asset.validate()?;
-    Ok(asset)
-}
-
-fn eligibility_asset(
-    parts: &mut GpuBrainCheckpointParts,
-    phenotype_hash: alife_core::PhenotypeHash,
-    recurrent_count: u32,
-    decoder_count: u32,
-) -> Result<PortableEligibilityBanksV1, ScaffoldContractError> {
-    make_eligibility_asset(
-        phenotype_hash,
-        recurrent_count,
-        decoder_count,
-        parts.active_eligibility_generation,
-        parts.inactive_eligibility_generation,
-        parts.active_eligibility_bank,
-        std::mem::take(&mut parts.recurrent_eligibility_bank_0_bits),
-        std::mem::take(&mut parts.recurrent_eligibility_bank_1_bits),
-        std::mem::take(&mut parts.decoder_eligibility_bank_0_bits),
-        std::mem::take(&mut parts.decoder_eligibility_bank_1_bits),
-    )
-}
-
-fn staged_eligibility_asset(
-    parts: &mut GpuCompletedSleepStagingInputParts,
-    phenotype_hash: alife_core::PhenotypeHash,
-    recurrent_count: u32,
-    decoder_count: u32,
-) -> Result<PortableEligibilityBanksV1, ScaffoldContractError> {
-    make_eligibility_asset(
-        phenotype_hash,
-        recurrent_count,
-        decoder_count,
-        parts.eligibility_reset_generation,
-        0,
-        parts.output_eligibility_bank,
-        std::mem::take(&mut parts.recurrent_eligibility_bank_0_bits),
-        std::mem::take(&mut parts.recurrent_eligibility_bank_1_bits),
-        std::mem::take(&mut parts.decoder_eligibility_bank_0_bits),
-        std::mem::take(&mut parts.decoder_eligibility_bank_1_bits),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_eligibility_asset(
-    phenotype_hash: alife_core::PhenotypeHash,
-    recurrent_count: u32,
-    decoder_count: u32,
-    active_generation: u64,
-    inactive_generation: u64,
-    active_bank: u8,
-    recurrent_bank_0_bits: Vec<u32>,
-    recurrent_bank_1_bits: Vec<u32>,
-    decoder_bank_0_bits: Vec<u32>,
-    decoder_bank_1_bits: Vec<u32>,
-) -> Result<PortableEligibilityBanksV1, ScaffoldContractError> {
-    let mut asset = PortableEligibilityBanksV1 {
-        schema_version: GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
-        phenotype_hash,
-        recurrent_count,
-        decoder_count,
-        active_generation,
-        inactive_generation,
-        active_bank,
-        recurrent_bank_0_bits,
-        recurrent_bank_1_bits,
-        decoder_bank_0_bits,
-        decoder_bank_1_bits,
-        canonical_digest: [0; 4],
-    };
-    asset.canonical_digest = asset.recompute_canonical_digest()?;
-    asset.validate()?;
-    Ok(asset)
-}
-
 fn pending_checkpoint_from_parts(
-    parts: PendingEligibilityRestoreParts,
+    p: PendingEligibilityRestoreParts,
 ) -> Result<PendingEligibilityCheckpoint, ScaffoldContractError> {
     PendingEligibilityCheckpoint::try_new(
-        parts.dispatch_generation(),
-        parts.originating_tick(),
-        parts.frame_digest(),
-        parts.active_activation_side(),
-        parts.candidate_index(),
-        parts.action_id(),
-        parts.action_family(),
-        parts.candidate_feature_digest(),
-        parts.active_eligibility_generation(),
-        parts.staging_eligibility_generation(),
+        p.dispatch_generation(),
+        p.originating_tick(),
+        p.frame_digest(),
+        p.active_activation_side(),
+        p.candidate_index(),
+        p.action_id(),
+        p.action_family(),
+        p.candidate_feature_digest(),
+        p.active_eligibility_generation(),
+        p.staging_eligibility_generation(),
     )?
-    .with_joint_selection(parts.joint_selection())
+    .with_joint_selection(p.joint_selection())
 }
 
 fn pending_restore_parts(
-    pending: PendingEligibilityCheckpoint,
+    p: PendingEligibilityCheckpoint,
 ) -> Result<PendingEligibilityRestoreParts, ScaffoldContractError> {
     PendingEligibilityRestoreParts::try_new(
-        pending.dispatch_generation,
-        pending.originating_tick,
-        pending.frame_digest,
-        pending.active_activation_side,
-        pending.candidate_index,
-        pending.action_id,
-        pending.action_family,
-        pending.candidate_feature_digest,
-        pending.active_eligibility_generation,
-        pending.staging_eligibility_generation,
+        p.dispatch_generation,
+        p.originating_tick,
+        p.frame_digest,
+        p.active_activation_side,
+        p.candidate_index,
+        p.action_id,
+        p.action_family,
+        p.candidate_feature_digest,
+        p.active_eligibility_generation,
+        p.staging_eligibility_generation,
     )?
-    .with_joint_selection(pending.joint_selection)
+    .with_joint_selection(p.joint_selection)
 }
 
 fn validate_pending_transaction(
@@ -2121,19 +1722,75 @@ fn validate_pending_transaction(
     if let Some(joint) = pending.joint_selection {
         joint.validate_decision(decision)?;
     }
-    let evidence = decision.neural_evidence()?;
-    if pre_action.organism_id != handle.organism_id()
-        || evidence.phenotype_hash != handle.phenotype_hash()
-        || evidence.dispatch_generation != pending.dispatch_generation
-        || evidence.frame_digest != pending.frame_digest
-        || evidence.active_activation_side != pending.active_activation_side
-        || evidence.candidate_index != pending.candidate_index
-        || evidence.action_id != pending.action_id
-        || evidence.action_family != pending.action_family
-        || evidence.candidate_feature_digest != pending.candidate_feature_digest
-    {
-        return Err(ScaffoldContractError::LearningEvidenceMismatch);
-    }
+    let ev = decision.neural_evidence()?;
+    fail_if!(
+        pre_action.organism_id != handle.organism_id()
+            || ev.phenotype_hash != handle.phenotype_hash()
+            || (
+                ev.dispatch_generation,
+                ev.frame_digest,
+                ev.active_activation_side,
+                ev.candidate_index,
+                ev.action_id,
+                ev.action_family,
+                ev.candidate_feature_digest
+            ) != (
+                pending.dispatch_generation,
+                pending.frame_digest,
+                pending.active_activation_side,
+                pending.candidate_index,
+                pending.action_id,
+                pending.action_family,
+                pending.candidate_feature_digest
+            ),
+        ScaffoldContractError::LearningEvidenceMismatch
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_shared_bank_assets(
+    p_hash: PhenotypeHash,
+    plan_digest: [u64; 4],
+    total_syn: u32,
+    rec_syn: u32,
+    dec_syn: u32,
+    weight_gen: u64,
+    weight_bank: u8,
+    elig_bank: u8,
+    journal_gen: u64,
+    journal_cursor: u32,
+    journal_count: u32,
+    lifetime: &PortableDualWeightBankV1,
+    fast: &PortableDualWeightBankV1,
+    eligibility: &PortableEligibilityBanksV1,
+    replay: &PortableReplayJournalV1,
+) -> Result<(), ScaffoldContractError> {
+    lifetime.validate()?;
+    fast.validate()?;
+    eligibility.validate()?;
+    replay.validate()?;
+    fail_if!(
+        (lifetime.layer_raw, fast.layer_raw) != (GPU_BRAIN_WEIGHT_LAYER_LIFETIME, GPU_BRAIN_WEIGHT_LAYER_FAST)
+            || (lifetime.phenotype_hash, lifetime.synapse_count, lifetime.active_generation, lifetime.active_bank)
+                != (p_hash, total_syn, weight_gen, weight_bank)
+            || (fast.phenotype_hash, fast.synapse_count, fast.active_generation, fast.active_bank)
+                != (p_hash, total_syn, weight_gen, weight_bank)
+            || (
+                eligibility.phenotype_hash,
+                eligibility.recurrent_count,
+                eligibility.decoder_count,
+                eligibility.active_bank
+            ) != (p_hash, rec_syn, dec_syn, elig_bank)
+            || (
+                replay.phenotype_hash,
+                replay.replay_capture_plan_digest,
+                replay.generation,
+                replay.cursor,
+                replay.event_count
+            ) != (p_hash, plan_digest, journal_gen, journal_cursor, journal_count),
+        ScaffoldContractError::ConsolidationGenerationMismatch
+    );
     Ok(())
 }
 
@@ -2141,9 +1798,9 @@ fn validate_pending_transaction(
 fn validate_main_assets(
     state: &GpuBrainSaveState,
     phenotype: &BrainPhenotype,
-    live_total_synapse_count: u32,
-    live_recurrent_synapse_count: u32,
-    live_decoder_synapse_count: u32,
+    live_total: u32,
+    live_rec: u32,
+    live_dec: u32,
     activation: &PortableActivationBanksV1,
     homeostasis: &PortableNeuronHomeostasisV1,
     lifetime: &PortableDualWeightBankV1,
@@ -2153,49 +1810,49 @@ fn validate_main_assets(
 ) -> Result<(), ScaffoldContractError> {
     activation.validate()?;
     homeostasis.validate()?;
-    lifetime.validate()?;
-    fast.validate()?;
-    eligibility.validate()?;
-    replay.validate()?;
+    validate_shared_bank_assets(
+        state.phenotype_hash,
+        phenotype.replay_capture_plan().canonical_digest(),
+        live_total,
+        live_rec,
+        live_dec,
+        state.active_weight_generation,
+        state.active_weight_bank,
+        state.active_eligibility_bank,
+        state.replay_journal_generation,
+        state.replay_journal_cursor,
+        state.replay_journal_event_count,
+        lifetime,
+        fast,
+        eligibility,
+        replay,
+    )?;
     let budget = &phenotype.budgets().global;
-    if activation.phenotype_hash != state.phenotype_hash
-        || activation.neuron_count != phenotype.neuron_count()
-        || homeostasis.phenotype_hash != state.phenotype_hash
-        || homeostasis.neuron_count != phenotype.neuron_count()
-        || lifetime.layer_raw != GPU_BRAIN_WEIGHT_LAYER_LIFETIME
-        || fast.layer_raw != GPU_BRAIN_WEIGHT_LAYER_FAST
-        || lifetime.phenotype_hash != state.phenotype_hash
-        || fast.phenotype_hash != state.phenotype_hash
-        || lifetime.synapse_count != live_total_synapse_count
-        || fast.synapse_count != live_total_synapse_count
-        || lifetime.active_generation != state.active_weight_generation
-        || fast.active_generation != state.active_weight_generation
-        || lifetime.active_bank != state.active_weight_bank
-        || fast.active_bank != state.active_weight_bank
-        || eligibility.phenotype_hash != state.phenotype_hash
-        || eligibility.recurrent_count != live_recurrent_synapse_count
-        || eligibility.decoder_count != live_decoder_synapse_count
-        || eligibility.active_bank != state.active_eligibility_bank
-        || replay.phenotype_hash != state.phenotype_hash
-        || replay.replay_capture_plan_digest != phenotype.replay_capture_plan().canonical_digest()
-        || replay.generation != state.replay_journal_generation
-        || replay.cursor != state.replay_journal_cursor
-        || replay.event_count != state.replay_journal_event_count
-        || replay.event_capacity != budget.replay_event_capacity
-        || replay.sample_capacity != budget.replay_eligibility_sample_capacity
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
-    if let Some(pending) = state.pending_eligibility {
-        if pending.active_activation_side != activation.active_side
-            || pending.dispatch_generation != activation.logical_dispatch_generation
-            || pending.active_eligibility_generation != eligibility.active_generation
-            || pending.staging_eligibility_generation != eligibility.inactive_generation
-        {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
-    } else if eligibility.inactive_generation != 0 {
-        return Err(ScaffoldContractError::LearningEvidenceMismatch);
+    fail_if!(
+        (activation.phenotype_hash, activation.neuron_count) != (state.phenotype_hash, phenotype.neuron_count())
+            || (homeostasis.phenotype_hash, homeostasis.neuron_count)
+                != (state.phenotype_hash, phenotype.neuron_count())
+            || (replay.event_capacity, replay.sample_capacity)
+                != (budget.replay_event_capacity, budget.replay_eligibility_sample_capacity),
+        ScaffoldContractError::ConsolidationGenerationMismatch
+    );
+    if let Some(p) = state.pending_eligibility {
+        fail_if!(
+            (
+                p.active_activation_side,
+                p.dispatch_generation,
+                p.active_eligibility_generation,
+                p.staging_eligibility_generation
+            ) != (
+                activation.active_side,
+                activation.logical_dispatch_generation,
+                eligibility.active_generation,
+                eligibility.inactive_generation
+            ),
+            ScaffoldContractError::LearningEvidenceMismatch
+        );
+    } else {
+        fail_if!(eligibility.inactive_generation != 0, ScaffoldContractError::LearningEvidenceMismatch);
     }
     Ok(())
 }
@@ -2205,26 +1862,24 @@ fn validate_runtime_replay_state(
     state: &PortableRuntimeReplayStateV1,
 ) -> Result<(), ScaffoldContractError> {
     state.journal.validate()?;
-    if state.schema_version != RUNTIME_REPLAY_STATE_SCHEMA_VERSION
-        || state.replay_patches.len() != state.journal.events.len()
-    {
-        return Err(ScaffoldContractError::MissingPhaseData);
-    }
-    for (event, patch) in state.journal.events.iter().zip(&state.replay_patches) {
+    fail_if!(
+        state.schema_version != RUNTIME_REPLAY_STATE_SCHEMA_VERSION
+            || state.replay_patches.len() != state.journal.events.len(),
+        ScaffoldContractError::MissingPhaseData
+    );
+    for (ev, patch) in state.journal.events.iter().zip(&state.replay_patches) {
         patch.validate_contract()?;
-        let target = patch
-            .prediction_target()
-            .ok_or(ScaffoldContractError::MissingPhaseData)?;
-        target.validate_contract()?;
-        if patch.header().organism_id != organism_id
-            || target.organism_id != organism_id
-            || target.experience_sequence != event.sequence_id
-            || target.decision != event.action_id
-            || target.source_digest != event.frame_digest.0
-            || target.world_tick.raw() < event.originating_tick.raw()
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        let t = patch.prediction_target().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        t.validate_contract()?;
+        fail_if!(
+            patch.header().organism_id != organism_id
+                || t.organism_id != organism_id
+                || t.experience_sequence != ev.sequence_id
+                || t.decision != ev.action_id
+                || t.source_digest != ev.frame_digest.0
+                || t.world_tick.raw() < ev.originating_tick.raw(),
+            ScaffoldContractError::InvalidDecisionEvidence
+        );
     }
     Ok(())
 }
@@ -2234,14 +1889,10 @@ fn validate_sleep_replay_state(
     replay: &BoundedReplayBatch,
 ) -> Result<(), ScaffoldContractError> {
     match state {
-        ConsolidationState::Pending {
-            replay_digest,
-            replay_event_count,
-            replay_eligibility_sample_count,
-            ..
-        } if replay.canonical_digest == replay_digest
-            && replay.events.len() as u32 == replay_event_count
-            && replay.eligibility_samples.len() as u32 == replay_eligibility_sample_count =>
+        ConsolidationState::Pending { replay_digest, replay_event_count, replay_eligibility_sample_count, .. }
+            if replay.canonical_digest == replay_digest
+                && replay.events.len() as u32 == replay_event_count
+                && replay.eligibility_samples.len() as u32 == replay_eligibility_sample_count =>
         {
             Ok(())
         }
@@ -2250,8 +1901,7 @@ fn validate_sleep_replay_state(
         | ConsolidationState::Completed { request, .. }
             if replay.canonical_digest == request.replay_digest
                 && replay.events.len() <= request.max_replay_events as usize
-                && replay.eligibility_samples.len()
-                    <= request.max_replay_eligibility_samples as usize =>
+                && replay.eligibility_samples.len() <= request.max_replay_eligibility_samples as usize =>
         {
             Ok(())
         }
@@ -2263,9 +1913,9 @@ fn validate_sleep_replay_state(
 fn validate_staging_assets(
     state: &GpuBrainSaveState,
     phenotype: &BrainPhenotype,
-    live_total_synapse_count: u32,
-    live_recurrent_synapse_count: u32,
-    live_decoder_synapse_count: u32,
+    live_total: u32,
+    live_rec: u32,
+    live_dec: u32,
     lifetime: &PortableDualWeightBankV1,
     fast: &PortableDualWeightBankV1,
     eligibility: &PortableEligibilityBanksV1,
@@ -2273,41 +1923,35 @@ fn validate_staging_assets(
     request: &alife_core::GpuConsolidationRequest,
     staged: &alife_core::ConsolidationStagedOutput,
 ) -> Result<(), ScaffoldContractError> {
-    lifetime.validate()?;
-    fast.validate()?;
-    eligibility.validate()?;
-    journal.validate()?;
-    let zero = |words: &[u32]| words.iter().all(|word| *word == 0);
-    if lifetime.layer_raw != GPU_BRAIN_WEIGHT_LAYER_LIFETIME
-        || fast.layer_raw != GPU_BRAIN_WEIGHT_LAYER_FAST
-        || lifetime.phenotype_hash != state.phenotype_hash
-        || fast.phenotype_hash != state.phenotype_hash
-        || lifetime.synapse_count != live_total_synapse_count
-        || fast.synapse_count != live_total_synapse_count
-        || lifetime.active_generation != staged.output_generation
-        || fast.active_generation != staged.output_generation
-        || lifetime.active_bank != staged.output_weight_bank
-        || fast.active_bank != staged.output_weight_bank
-        || eligibility.phenotype_hash != state.phenotype_hash
-        || eligibility.recurrent_count != live_recurrent_synapse_count
-        || eligibility.decoder_count != live_decoder_synapse_count
-        || eligibility.active_generation != staged.eligibility_reset_generation
-        || eligibility.inactive_generation != 0
-        || eligibility.active_bank != staged.output_eligibility_bank
-        || !zero(&eligibility.recurrent_bank_0_bits)
-        || !zero(&eligibility.recurrent_bank_1_bits)
-        || !zero(&eligibility.decoder_bank_0_bits)
-        || !zero(&eligibility.decoder_bank_1_bits)
-        || journal.phenotype_hash != state.phenotype_hash
-        || journal.replay_capture_plan_digest != phenotype.replay_capture_plan().canonical_digest()
-        || journal.generation != staged.replay_journal_generation
-        || journal.cursor != staged.replay_journal_cursor
-        || journal.event_count != staged.replay_journal_event_count
-        || !journal.events.is_empty()
-        || !journal.eligibility_samples.is_empty()
-        || request.expected_output_generation != staged.output_generation
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
+    validate_shared_bank_assets(
+        state.phenotype_hash,
+        phenotype.replay_capture_plan().canonical_digest(),
+        live_total,
+        live_rec,
+        live_dec,
+        staged.output_generation,
+        staged.output_weight_bank,
+        staged.output_eligibility_bank,
+        staged.replay_journal_generation,
+        staged.replay_journal_cursor,
+        staged.replay_journal_event_count,
+        lifetime,
+        fast,
+        eligibility,
+        journal,
+    )?;
+    let all_zero = |w: &[u32]| w.iter().all(|&x| x == 0);
+    fail_if!(
+        eligibility.active_generation != staged.eligibility_reset_generation
+            || eligibility.inactive_generation != 0
+            || !all_zero(&eligibility.recurrent_bank_0_bits)
+            || !all_zero(&eligibility.recurrent_bank_1_bits)
+            || !all_zero(&eligibility.decoder_bank_0_bits)
+            || !all_zero(&eligibility.decoder_bank_1_bits)
+            || !journal.events.is_empty()
+            || !journal.eligibility_samples.is_empty()
+            || request.expected_output_generation != staged.output_generation,
+        ScaffoldContractError::ConsolidationGenerationMismatch
+    );
     Ok(())
 }

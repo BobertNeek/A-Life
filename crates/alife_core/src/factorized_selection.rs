@@ -1,7 +1,7 @@
 use crate::{
-    ActionCommand, ActionKind, ActionTarget, BoundedCoordinationSummary, BoundedMotorPayload,
-    ChannelCommand, CoordinationGroup, ExperienceSequenceId, MotorChannel, MotorCommandBundle,
-    OrganismId, PerceptionFrame, ScaffoldContractError, SpeechMotorPayload, Tick, Vec3f,
+    ActionCommand, ActionKind, ActionTarget, BoundedCoordinationSummary, BoundedMotorPayload, ChannelCommand,
+    CoordinationGroup, ExperienceSequenceId, MotorChannel, MotorCommandBundle, OrganismId, PerceptionFrame,
+    ScaffoldContractError, SpeechMotorPayload, Tick, Vec3f,
 };
 
 pub const VOCAL_CHANNEL_PAYLOAD_MAGIC_V1: u32 = 0x5348_5031;
@@ -17,27 +17,16 @@ pub struct JointActionSelectionV1 {
 }
 
 impl JointActionSelectionV1 {
-    pub fn new(
-        candidate_slots: [u16; 6],
-        bundle: &MotorCommandBundle,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            schema_version: 1,
-            candidate_slots,
-            bundle_digest: normalized_motor_bundle_digest(bundle)?,
-        };
+    pub fn new(candidate_slots: [u16; 6], bundle: &MotorCommandBundle) -> Result<Self, ScaffoldContractError> {
+        let value = Self { schema_version: 1, candidate_slots, bundle_digest: normalized_motor_bundle_digest(bundle)? };
         value.validate()?;
         Ok(value)
     }
-
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != 1
             || self.bundle_digest == [0; 4]
             || self.candidate_slots.iter().all(|v| *v == 0)
-            || self
-                .candidate_slots
-                .iter()
-                .any(|v| usize::from(*v) > crate::MAX_ACTION_CANDIDATES)
+            || self.candidate_slots.iter().any(|v| usize::from(*v) > crate::MAX_ACTION_CANDIDATES)
         {
             return Err(ScaffoldContractError::LearningEvidenceMismatch);
         }
@@ -48,22 +37,16 @@ impl JointActionSelectionV1 {
         }
         Ok(())
     }
-
     pub const fn candidate_slots(&self) -> [u16; 6] {
         self.candidate_slots
     }
-
-    pub fn validate_bundle(
-        &self,
-        bundle: &MotorCommandBundle,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_bundle(&self, bundle: &MotorCommandBundle) -> Result<(), ScaffoldContractError> {
         self.validate()?;
         if normalized_motor_bundle_digest(bundle)? != self.bundle_digest {
             return Err(ScaffoldContractError::LearningEvidenceMismatch);
         }
         Ok(())
     }
-
     pub fn write_canonical(&self, digest: &mut crate::CanonicalDigestBuilder) {
         digest.write_u16(self.schema_version);
         for value in self.candidate_slots {
@@ -73,11 +56,7 @@ impl JointActionSelectionV1 {
             digest.write_u64(value);
         }
     }
-
-    pub fn validate_decision(
-        &self,
-        decision: &crate::DecisionSnapshot,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_decision(&self, decision: &crate::DecisionSnapshot) -> Result<(), ScaffoldContractError> {
         if let Some(bundle) = &decision.selected_bundle {
             return self.validate_bundle(bundle);
         }
@@ -96,9 +75,7 @@ impl JointActionSelectionV1 {
     }
 }
 
-pub fn normalized_motor_bundle_digest(
-    bundle: &MotorCommandBundle,
-) -> Result<[u64; 4], ScaffoldContractError> {
+pub fn normalized_motor_bundle_digest(bundle: &MotorCommandBundle) -> Result<[u64; 4], ScaffoldContractError> {
     let mut normalized = bundle.clone();
     normalized.sequence_id = ExperienceSequenceId(1);
     normalized.canonical_digest()
@@ -144,21 +121,16 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
     speech_prompted: bool,
 ) -> Result<MotorCommandBundle, ScaffoldContractError> {
     let selected_channel = match selected_action.kind {
-        ActionKind::Idle
-        | ActionKind::Hold
-        | ActionKind::Rest
-        | ActionKind::Inspect
-        | ActionKind::Gesture => MotorChannel::Posture,
+        ActionKind::Idle | ActionKind::Hold | ActionKind::Rest | ActionKind::Inspect | ActionKind::Gesture => {
+            MotorChannel::Posture
+        }
         ActionKind::Move => MotorChannel::Locomotion,
         ActionKind::Look => MotorChannel::Orientation,
         ActionKind::Interact | ActionKind::Write => MotorChannel::Manipulation,
         ActionKind::Vocalize => MotorChannel::Vocal,
     };
     let selected = channel_command_for_action(selected_channel, selected_action)?;
-    if let Some(existing) = channel_commands
-        .iter_mut()
-        .find(|command| command.channel == selected.channel)
-    {
+    if let Some(existing) = channel_commands.iter_mut().find(|command| command.channel == selected.channel) {
         *existing = selected;
     } else {
         channel_commands.push(selected);
@@ -182,10 +154,7 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
     let coordination = (channel_commands.len() > 1).then(|| BoundedCoordinationSummary {
         groups: vec![CoordinationGroup {
             group_id: 0,
-            channels: channel_commands
-                .iter()
-                .map(|command| command.channel)
-                .collect(),
+            channels: channel_commands.iter().map(|command| command.channel).collect(),
         }],
     });
     let bundle = MotorCommandBundle::new(organism_id, sequence_id, tick, channel_commands)?;
@@ -207,10 +176,7 @@ fn factorized_motor_channel_for_action(kind: ActionKind) -> Option<MotorChannel>
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared motor ABI keeps neural evidence and world candidates explicit"
-)]
+#[expect(clippy::too_many_arguments, reason = "shared motor ABI keeps neural evidence and world candidates explicit")]
 pub fn factorized_motor_bundle_for_candidates(
     organism_id: OrganismId,
     sequence_id: ExperienceSequenceId,
@@ -233,10 +199,7 @@ pub fn factorized_motor_bundle_for_candidates(
             MotorChannel::Posture => 4,
             MotorChannel::SpeciesSpecific(_) => 5,
         };
-        let encoded = candidate_slots
-            .get(slot)
-            .copied()
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let encoded = candidate_slots.get(slot).copied().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         if encoded == 0 || encoded - 1 == selected_candidate_index {
             continue;
         }
@@ -246,15 +209,14 @@ pub fn factorized_motor_bundle_for_candidates(
             .get(usize::from(candidate_index))
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         let command = candidate.to_command(organism_id, candidate.sensor_confidence)?;
-        let channel = factorized_motor_channel_for_action(command.kind)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let channel =
+            factorized_motor_channel_for_action(command.kind).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         if channel != *head_channel {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         let channel_command = channel_command_for_action(channel, &command)?;
         channel_commands.push(channel_command);
     }
-
     arbitrate_gpu_selected_command_into_factorized_bundle(
         organism_id,
         sequence_id,

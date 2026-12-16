@@ -5,9 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::blake3_digest::{domain_hasher, Blake3Write};
 use crate::{Blake3Digest, LobeKind, LobeLayout, ScaffoldContractError};
 
-use super::{
-    BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
-};
+use super::{BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind};
 
 const ADDRESS_MAP_DOMAIN: &[u8] = b"alife.phenotype.persistent-address-map.v1";
 
@@ -135,22 +133,17 @@ impl PersistentAddressMap {
         for region in layout.iter_regions().filter(|region| region.enabled) {
             for ordinal in 0..region.len {
                 neurons.push(PersistentNeuronAddressEntry {
-                    address: PersistentNeuronAddress {
-                        lobe: region.kind,
-                        ordinal,
-                    },
+                    address: PersistentNeuronAddress { lobe: region.kind, ordinal },
                     packed_index: region.start + ordinal,
                 });
             }
         }
         neurons.sort_by_key(|entry| entry.address);
-
         let mut projection_rows = Vec::with_capacity(projections.len());
         for (packed_index, projection) in projections.iter().enumerate() {
             let (start, len) = projection.synapse_range();
-            let slice = synapses
-                .get(start as usize..(start + len) as usize)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let slice =
+                synapses.get(start as usize..(start + len) as usize).ok_or(ScaffoldContractError::PhenotypeCompile)?;
             let role = projection_role(slice)?;
             projection_rows.push((
                 packed_index,
@@ -168,9 +161,7 @@ impl PersistentAddressMap {
         for (_, address) in &mut projection_rows {
             let key = (address.source_lobe, address.target_lobe, address.role);
             if prior_key == Some(key) {
-                logical_ordinal = logical_ordinal
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+                logical_ordinal = logical_ordinal.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?;
             } else {
                 prior_key = Some(key);
                 logical_ordinal = 0;
@@ -186,12 +177,10 @@ impl PersistentAddressMap {
             .map(|(packed, address)| {
                 Ok(PersistentProjectionAddressEntry {
                     address,
-                    packed_index: u16::try_from(packed)
-                        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
+                    packed_index: u16::try_from(packed).map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
                 })
             })
             .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-
         let mut synapse_rows = Vec::with_capacity(synapses.len());
         for (packed_index, synapse) in synapses.iter().enumerate() {
             let projection = *projection_address_by_packed
@@ -210,29 +199,16 @@ impl PersistentAddressMap {
             };
             synapse_rows.push((
                 packed_index,
-                PersistentSynapseAddress {
-                    projection,
-                    source,
-                    target,
-                    decoder,
-                    duplicate_ordinal: 0,
-                },
+                PersistentSynapseAddress { projection, source, target, decoder, duplicate_ordinal: 0 },
             ));
         }
         synapse_rows.sort_by_key(|(_, address)| *address);
         let mut prior_base = None;
         let mut duplicate_ordinal = 0_u16;
         for (_, address) in &mut synapse_rows {
-            let base = (
-                address.projection,
-                address.source,
-                address.target,
-                address.decoder,
-            );
+            let base = (address.projection, address.source, address.target, address.decoder);
             if prior_base == Some(base) {
-                duplicate_ordinal = duplicate_ordinal
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+                duplicate_ordinal = duplicate_ordinal.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?;
                 address.duplicate_ordinal = duplicate_ordinal;
             } else {
                 prior_base = Some(base);
@@ -244,8 +220,7 @@ impl PersistentAddressMap {
             .map(|(packed, address)| {
                 Ok(PersistentSynapseAddressEntry {
                     address: *address,
-                    packed_index: u32::try_from(*packed)
-                        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
+                    packed_index: u32::try_from(*packed).map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
                 })
             })
             .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
@@ -262,19 +237,11 @@ impl PersistentAddressMap {
                 })
             })
             .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-
-        let mut value = Self {
-            schema_version: 1,
-            neurons,
-            projections,
-            synapses,
-            decoders,
-            digest: Blake3Digest::default(),
-        };
+        let mut value =
+            Self { schema_version: 1, neurons, projections, synapses, decoders, digest: Blake3Digest::default() };
         value.digest = value.recompute_digest()?;
         Ok(value)
     }
-
     pub fn neurons(&self) -> &[PersistentNeuronAddressEntry] {
         &self.neurons
     }
@@ -290,7 +257,6 @@ impl PersistentAddressMap {
     pub const fn digest(&self) -> Blake3Digest {
         self.digest
     }
-
     pub fn recompute_digest(&self) -> Result<Blake3Digest, ScaffoldContractError> {
         if self.schema_version != 1 {
             return Err(ScaffoldContractError::PhenotypeCompile);
@@ -316,18 +282,9 @@ impl PersistentAddressMap {
         }
         Ok(Blake3Digest::from_hasher(h))
     }
-
-    pub fn validate_against(
-        &self,
-        phenotype: &BrainPhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         if self.digest != self.recompute_digest()?
-            || self
-                != &Self::compile(
-                    phenotype.lobe_layout(),
-                    phenotype.projections(),
-                    phenotype.synapses(),
-                )?
+            || self != &Self::compile(phenotype.lobe_layout(), phenotype.projections(), phenotype.synapses())?
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
@@ -335,29 +292,20 @@ impl PersistentAddressMap {
     }
 }
 
-fn projection_role(
-    synapses: &[CompiledSynapse],
-) -> Result<PersistentProjectionRole, ScaffoldContractError> {
+fn projection_role(synapses: &[CompiledSynapse]) -> Result<PersistentProjectionRole, ScaffoldContractError> {
     let mut role = None;
     for synapse in synapses {
         let current = match synapse.kind() {
             CompiledSynapseKind::Recurrent => PersistentProjectionRole::Recurrent,
             CompiledSynapseKind::Decoder(coordinate)
-                if matches!(
-                    coordinate.head(),
-                    DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload
-                ) =>
+                if matches!(coordinate.head(), DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload) =>
             {
                 PersistentProjectionRole::ActionAndSpeechDecoder
             }
-            CompiledSynapseKind::Decoder(coordinate)
-                if coordinate.head() == DecoderHeadKind::MemoryContext =>
-            {
+            CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == DecoderHeadKind::MemoryContext => {
                 PersistentProjectionRole::MemoryDecoder
             }
-            CompiledSynapseKind::Decoder(coordinate)
-                if coordinate.head() == DecoderHeadKind::CognitiveContext =>
-            {
+            CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == DecoderHeadKind::CognitiveContext => {
                 PersistentProjectionRole::CognitiveDecoder
             }
             _ => return Err(ScaffoldContractError::PhenotypeCompile),
@@ -370,17 +318,9 @@ fn projection_role(
     role.ok_or(ScaffoldContractError::PhenotypeCompile)
 }
 
-fn neuron_address(
-    layout: &LobeLayout,
-    packed_index: u32,
-) -> Result<PersistentNeuronAddress, ScaffoldContractError> {
-    let region = layout
-        .lobe_by_neuron_index(packed_index)
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    Ok(PersistentNeuronAddress {
-        lobe: region.kind,
-        ordinal: packed_index - region.start,
-    })
+fn neuron_address(layout: &LobeLayout, packed_index: u32) -> Result<PersistentNeuronAddress, ScaffoldContractError> {
+    let region = layout.lobe_by_neuron_index(packed_index).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    Ok(PersistentNeuronAddress { lobe: region.kind, ordinal: packed_index - region.start })
 }
 
 fn encode_neuron(h: &mut blake3::Hasher, address: PersistentNeuronAddress) {

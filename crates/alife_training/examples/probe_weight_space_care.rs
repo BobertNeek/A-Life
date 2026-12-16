@@ -7,14 +7,7 @@ use serde_json::json;
 use std::error::Error;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn source(
-    seed: u64,
-    experimental: bool,
-) -> Result<(
-    CanonicalNewGameConfig,
-    BrainPhenotype,
-    FoundationWeightAsset,
-)> {
+fn source(seed: u64, experimental: bool) -> Result<(CanonicalNewGameConfig, BrainPhenotype, FoundationWeightAsset)> {
     let mut config = CanonicalNewGameConfig::phase3(seed, 1)?;
     config.brain_class = BrainScaleTier::Standard2048;
     let asset = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
@@ -22,11 +15,8 @@ fn source(
     let r = game.world.organism_registry().iter().next().unwrap();
     let capacity = BrainCapacityClass::n2048();
     let genome = r.phenotype().brain_genome.clone();
-    let development = foundation_construction_development(
-        &genome,
-        &capacity,
-        &r.phenotype().development_state_at(Tick::ZERO)?,
-    )?;
+    let development =
+        foundation_construction_development(&genome, &capacity, &r.phenotype().development_state_at(Tick::ZERO)?)?;
     if experimental {
         let (p, _) = PhenotypeCompiler::compile_n2048_experimental_graph(
             genome.clone(),
@@ -38,11 +28,8 @@ fn source(
             p.synapses().iter().map(|s| s.genetic_weight()).collect(),
             TrainingStageManifest::bootstrap(),
         )?;
-        let (p, _) = PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-            genome,
-            development,
-            asset.clone(),
-        )?;
+        let (p, _) =
+            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(genome, development, asset.clone())?;
         return Ok((config, p, asset));
     }
     let p = PhenotypeCompiler::compile(&genome, &capacity, &development, config.sensor_profile)?;
@@ -51,8 +38,7 @@ fn source(
         p.synapses().iter().map(|s| s.genetic_weight()).collect(),
         asset.manifest().training_stage(),
     )?;
-    let (p, _) =
-        PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, asset.clone())?;
+    let (p, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, asset.clone())?;
     Ok((config, p, asset))
 }
 // Whole-weight revision 6. Feedback-informed: explicit signed tonic/need circuits
@@ -60,10 +46,7 @@ fn source(
 fn whole_care(p: &BrainPhenotype) -> Result<(Vec<f32>, Vec<serde_json::Value>)> {
     whole_care_with_contact(p, -2.)
 }
-fn whole_care_with_contact(
-    p: &BrainPhenotype,
-    contact_coefficient: f32,
-) -> Result<(Vec<f32>, Vec<serde_json::Value>)> {
+fn whole_care_with_contact(p: &BrainPhenotype, contact_coefficient: f32) -> Result<(Vec<f32>, Vec<serde_json::Value>)> {
     use std::collections::BTreeSet;
     let mut w = vec![0.; p.synapses().len()];
     let mut circuits = Vec::new();
@@ -82,35 +65,19 @@ fn whole_care_with_contact(
         let route = &p.projections()[s.route_index() as usize];
         if route.projection_type() == ProjectionType::LateralInhibition {
             w[i] = -0.03;
-        } else if [
-            LobeKind::WorkingContextExecutive,
-            LobeKind::MemoryInterface,
-            LobeKind::MultimodalAssociation,
-        ]
-        .contains(&route.source_lobe())
-            || [
-                LobeKind::WorkingContextExecutive,
-                LobeKind::MemoryInterface,
-                LobeKind::MultimodalAssociation,
-            ]
-            .contains(&route.target_lobe())
+        } else if [LobeKind::WorkingContextExecutive, LobeKind::MemoryInterface, LobeKind::MultimodalAssociation]
+            .contains(&route.source_lobe())
+            || [LobeKind::WorkingContextExecutive, LobeKind::MemoryInterface, LobeKind::MultimodalAssociation]
+                .contains(&route.target_lobe())
         {
             w[i] = 0.12 / incoming[s.target() as usize] as f32;
         }
     }
-    let intero = p
-        .lobe_layout()
-        .region(LobeKind::InteroceptiveMotivational)
-        .unwrap();
+    let intero = p.lobe_layout().region(LobeKind::InteroceptiveMotivational).unwrap();
     let reserve = p.lobe_layout().region(LobeKind::FlexibleReserve).unwrap();
     let tonic_source = (intero.start..intero.start + intero.len)
         .rev()
-        .find(|n| {
-            !p.sensor_encoder()
-                .assignments()
-                .iter()
-                .any(|a| a.target_neuron() == *n)
-        })
+        .find(|n| !p.sensor_encoder().assignments().iter().any(|a| a.target_neuron() == *n))
         .ok_or("no unsensed tonic neuron")?;
     let tonic_reserve = reserve.start + 15;
     let tonic_first = *outgoing[tonic_source as usize]
@@ -145,10 +112,7 @@ fn whole_care_with_contact(
                 .sensor_encoder()
                 .assignments()
                 .iter()
-                .find(|a| {
-                    a.source_group() == SensorEncoderSourceGroup::Homeostasis
-                        && a.source_index() == lane
-                })
+                .find(|a| a.source_group() == SensorEncoderSourceGroup::Homeostasis && a.source_index() == lane)
                 .ok_or("essential homeostatic port absent")?
                 .target_neuron();
             let mut found = None;
@@ -156,39 +120,27 @@ fn whole_care_with_contact(
                 let first_edge = &p.synapses()[first];
                 if first_edge.route_index() != 2
                     || first_edge.target() == tonic_reserve
-                    || need_axes
-                        .iter()
-                        .any(|(other, (r, _))| *other != lane && *r == first_edge.target())
-                    || need_axes
-                        .get(&lane)
-                        .is_some_and(|(r, _)| *r != first_edge.target())
+                    || need_axes.iter().any(|(other, (r, _))| *other != lane && *r == first_edge.target())
+                    || need_axes.get(&lane).is_some_and(|(r, _)| *r != first_edge.target())
                 {
                     continue;
                 }
                 for &second in &outgoing[first_edge.target() as usize] {
                     let second_edge = &p.synapses()[second];
                     if second_edge.route_index() != 3
-                        || need_axes
-                            .iter()
-                            .any(|(other, (_, t))| *other != lane && *t == second_edge.target())
-                        || need_axes
-                            .get(&lane)
-                            .is_some_and(|(_, t)| *t != second_edge.target())
+                        || need_axes.iter().any(|(other, (_, t))| *other != lane && *t == second_edge.target())
+                        || need_axes.get(&lane).is_some_and(|(_, t)| *t != second_edge.target())
                     {
                         continue;
                     }
                     let Some(&tonic_second) = outgoing[tonic_reserve as usize].iter().find(|&&i| {
-                        p.synapses()[i].route_index() == 3
-                            && p.synapses()[i].target() == second_edge.target()
+                        p.synapses()[i].route_index() == 3 && p.synapses()[i].target() == second_edge.target()
                     }) else {
                         continue;
                     };
                     for &third in &outgoing[second_edge.target() as usize] {
                         let target = p.synapses()[third].target();
-                        if p.synapses()[third].route_index() == 5
-                            && motors.contains(&target)
-                            && target != reference
-                        {
+                        if p.synapses()[third].route_index() == 5 && motors.contains(&target) && target != reference {
                             found = Some((first, second, third, tonic_second, target));
                             break 'paths;
                         }
@@ -197,10 +149,7 @@ fn whole_care_with_contact(
             }
             let (first, second, third, tonic_second, motor) =
                 found.ok_or("compatible tonic and need circuit absent")?;
-            need_axes.insert(
-                lane,
-                (p.synapses()[first].target(), p.synapses()[second].target()),
-            );
+            need_axes.insert(lane, (p.synapses()[first].target(), p.synapses()[second].target()));
             w[first] = 2.;
             w[second] = 2.;
             w[third] = 4.;
@@ -274,36 +223,24 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     } = spec;
     let experimental = arm == "zero-excitatory" || arm.starts_with("whole-care");
     let (config, p, source) = source(seed, experimental)?;
-    let mut weights = p
-        .synapses()
-        .iter()
-        .map(|s| s.genetic_weight())
-        .collect::<Vec<_>>();
+    let mut weights = p.synapses().iter().map(|s| s.genetic_weight()).collect::<Vec<_>>();
     let mut edits = Vec::new();
     if arm == "zero-excitatory" {
         weights.fill(0.);
         for (i, s) in p.synapses().iter().enumerate() {
             if s.kind() == CompiledSynapseKind::Recurrent
-                && p.projections()[s.route_index() as usize].projection_type()
-                    == ProjectionType::LateralInhibition
+                && p.projections()[s.route_index() as usize].projection_type() == ProjectionType::LateralInhibition
             {
                 weights[i] = -0.03;
             }
         }
     } else if arm.starts_with("whole-care") {
-        let (whole, circuits) = if arm == "whole-care-v5" {
-            whole_care_with_contact(&p, -5.)?
-        } else {
-            whole_care(&p)?
-        };
+        let (whole, circuits) =
+            if arm == "whole-care-v5" { whole_care_with_contact(&p, -5.)? } else { whole_care(&p)? };
         weights = whole;
         edits = circuits;
         if arm == "whole-care-no-need" || arm == "whole-care-no-tonic" {
-            let role = if arm.ends_with("no-need") {
-                "need"
-            } else {
-                "tonic"
-            };
+            let role = if arm.ends_with("no-need") { "need" } else { "tonic" };
             for circuit in &edits {
                 if circuit["role"] == role {
                     for i in circuit["bridge_synapses"].as_array().unwrap() {
@@ -338,11 +275,7 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     let asset = if arm == "untouched" {
         source.clone()
     } else {
-        FoundationWeightAsset::from_trained_weights(
-            &p,
-            weights,
-            source.manifest().training_stage(),
-        )?
+        FoundationWeightAsset::from_trained_weights(&p, weights, source.manifest().training_stage())?
     };
     if write_asset {
         use std::io::Write;
@@ -354,24 +287,14 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
         file.sync_all()?;
     }
     let candidate_digest = asset.digest();
-    let changed_weights = p
-        .synapses()
-        .iter()
-        .zip(asset.weights())
-        .filter(|(s, w)| s.genetic_weight().to_bits() != w.to_bits())
-        .count();
+    let changed_weights =
+        p.synapses().iter().zip(asset.weights()).filter(|(s, w)| s.genetic_weight().to_bits() != w.to_bits()).count();
     let mut game = if experimental {
         create_canonical_new_game_with_n2048_experimental_candidate(&config, &asset)?
     } else {
         create_canonical_new_game_with_n2048_candidate(&config, &asset)?
     };
-    let old = game
-        .world
-        .organism_registry()
-        .iter()
-        .next()
-        .unwrap()
-        .clone();
+    let old = game.world.organism_registry().iter().next().unwrap().clone();
     let cap = BrainCapacityClass::n2048();
     let development = foundation_construction_development(
         &old.phenotype().brain_genome,
@@ -395,11 +318,7 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     let trainer = CpuFoundationTrainer::new(p, asset, mask, AdamWConfig::default())?;
     let before = serde_json::to_vec(&trainer.checkpoint())?;
     let own = old.organism_id();
-    let distance = if scene.starts_with("far-") || scene == "obstacle-food" {
-        2.5
-    } else {
-        0.25
-    };
+    let distance = if scene.starts_with("far-") || scene == "obstacle-food" { 2.5 } else { 0.25 };
     let target_position = if scene.ends_with("-left") {
         Vec3f::new(0., 0., distance)
     } else if scene.ends_with("-back") {
@@ -407,9 +326,7 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     } else {
         Vec3f::new(distance, 0., 0.)
     };
-    let mut world = HeadlessScenarioBuilder::new(seed)
-        .agent("learner", own, Vec3f::ZERO)
-        .build()?;
+    let mut world = HeadlessScenarioBuilder::new(seed).agent("learner", own, Vec3f::ZERO).build()?;
     if scene == "obstacle-food" {
         world.editor_spawn_object(WorldEditorSpawnSpec {
             label: "obstacle".into(),
@@ -468,12 +385,7 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
         })?
         .0
     };
-    let initial_biology = *host
-        .world()
-        .organism_registry()
-        .get(own)
-        .unwrap()
-        .biochemistry();
+    let initial_biology = *host.world().organism_registry().get(own).unwrap().biochemistry();
     let mut rows = Vec::new();
     for tick in 0..ticks {
         let step = host.step(&trainer, 1.)?;
@@ -491,57 +403,49 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
             })?;
             let frame = row.patch.pre_action().perception();
             if tick == 0 && scene != "toy" {
-                let expected = if scene.starts_with("bitter-food") {
-                    -0.85
-                } else {
-                    0.85
-                };
-                assert!(frame
-                    .candidates()
-                    .iter()
-                    .filter(|c| c.target.entity == Some(object))
-                    .all(|c| (c.features.0[15] - expected).abs() < 1e-5));
+                let expected = if scene.starts_with("bitter-food") { -0.85 } else { 0.85 };
+                assert!(frame.candidates().iter().filter(|c| c.target.entity == Some(object)).all(|c| (c.features.0
+                    [15]
+                    - expected)
+                    .abs()
+                    < 1e-5));
             }
             let motors=trainer.phenotype().synapses().iter().filter_map(|s|match s.kind() {CompiledSynapseKind::Decoder(c) if c.head()==DecoderHeadKind::ActionCandidate && c.family()==CandidateActionFamily::Ingest && c.input_lane()==15=>Some(json!({"source":s.source(),"activation":eval.final_activations[0][s.source() as usize],"weight":s.genetic_weight()})),_=>None}).collect::<Vec<_>>();
             // Detached neural-input sensitivity, not a world action or a learning update.
             // Innate biases stay fixed so this isolates the encoded recurrent path.
-            let hunger_probe = if tick == 0 {
-                let mut changed = row.replay_tick.clone();
-                for a in trainer
-                    .phenotype()
-                    .sensor_encoder()
-                    .assignments()
-                    .iter()
-                    .filter(|a| {
-                        a.source_group() == SensorEncoderSourceGroup::Homeostasis
-                            && a.source_index() == 0
-                    })
-                {
-                    changed.encoded_inputs[a.target_neuron() as usize] += 0.1;
-                }
-                let response = trainer.evaluate_replay(&TrainingSequence {
-                    phenotype_hash: trainer.phenotype().phenotype_hash(),
-                    initial: row.initial.clone(),
-                    ticks: vec![changed],
-                    burn_in_ticks: 0,
-                    memory_candidate_gain: trainer
-                        .phenotype()
-                        .candidate_decoder()
-                        .memory_channel()
-                        .map_or(0., |m| m.max_candidate_gain()),
-                })?;
-                Some(
-                    frame
-                        .candidates()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.family == CandidateActionFamily::Ingest)
-                        .map(|(i, _)| response.candidate_logits[0][i] - eval.candidate_logits[0][i])
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
+            let hunger_probe =
+                if tick == 0 {
+                    let mut changed = row.replay_tick.clone();
+                    for a in
+                        trainer.phenotype().sensor_encoder().assignments().iter().filter(|a| {
+                            a.source_group() == SensorEncoderSourceGroup::Homeostasis && a.source_index() == 0
+                        })
+                    {
+                        changed.encoded_inputs[a.target_neuron() as usize] += 0.1;
+                    }
+                    let response = trainer.evaluate_replay(&TrainingSequence {
+                        phenotype_hash: trainer.phenotype().phenotype_hash(),
+                        initial: row.initial.clone(),
+                        ticks: vec![changed],
+                        burn_in_ticks: 0,
+                        memory_candidate_gain: trainer
+                            .phenotype()
+                            .candidate_decoder()
+                            .memory_channel()
+                            .map_or(0., |m| m.max_candidate_gain()),
+                    })?;
+                    Some(
+                        frame
+                            .candidates()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.family == CandidateActionFamily::Ingest)
+                            .map(|(i, _)| response.candidate_logits[0][i] - eval.candidate_logits[0][i])
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
             let mut debug_neurons = std::collections::BTreeSet::new();
             let mut bridge_ids = std::collections::BTreeSet::new();
             for circuit in &edits {
@@ -563,50 +467,42 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
                 .map(|n| (n, eval.final_activations[0][n as usize]))
                 .collect::<std::collections::BTreeMap<_, _>>();
             let effective_bridges=bridge_ids.into_iter().map(|i|json!({"index":i,"genetic":trainer.phenotype().synapses()[i].genetic_weight(),"offset":row.replay_tick.effective_weight_offsets[i],"effective":trainer.phenotype().synapses()[i].genetic_weight()+row.replay_tick.effective_weight_offsets[i]})).collect::<Vec<_>>();
-            let hunger_three_frames = if tick == 0 {
-                let frozen = vec![row.replay_tick.clone(); 3];
-                let mut changed = frozen.clone();
-                for t in &mut changed {
-                    for a in trainer
-                        .phenotype()
-                        .sensor_encoder()
-                        .assignments()
-                        .iter()
-                        .filter(|a| {
-                            a.source_group() == SensorEncoderSourceGroup::Homeostasis
-                                && a.source_index() == 0
-                        })
-                    {
-                        t.encoded_inputs[a.target_neuron() as usize] += 0.1;
+            let hunger_three_frames =
+                if tick == 0 {
+                    let frozen = vec![row.replay_tick.clone(); 3];
+                    let mut changed = frozen.clone();
+                    for t in &mut changed {
+                        for a in trainer.phenotype().sensor_encoder().assignments().iter().filter(|a| {
+                            a.source_group() == SensorEncoderSourceGroup::Homeostasis && a.source_index() == 0
+                        }) {
+                            t.encoded_inputs[a.target_neuron() as usize] += 0.1;
+                        }
                     }
-                }
-                let sequence = |ticks| TrainingSequence {
-                    phenotype_hash: trainer.phenotype().phenotype_hash(),
-                    initial: row.initial.clone(),
-                    ticks,
-                    burn_in_ticks: 0,
-                    memory_candidate_gain: trainer
-                        .phenotype()
-                        .candidate_decoder()
-                        .memory_channel()
-                        .map_or(0., |m| m.max_candidate_gain()),
+                    let sequence = |ticks| TrainingSequence {
+                        phenotype_hash: trainer.phenotype().phenotype_hash(),
+                        initial: row.initial.clone(),
+                        ticks,
+                        burn_in_ticks: 0,
+                        memory_candidate_gain: trainer
+                            .phenotype()
+                            .candidate_decoder()
+                            .memory_channel()
+                            .map_or(0., |m| m.max_candidate_gain()),
+                    };
+                    let baseline = trainer.evaluate_replay(&sequence(frozen))?;
+                    let response = trainer.evaluate_replay(&sequence(changed))?;
+                    Some(
+                        frame
+                            .candidates()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.family == CandidateActionFamily::Ingest)
+                            .map(|(i, _)| response.candidate_logits[2][i] - baseline.candidate_logits[2][i])
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
                 };
-                let baseline = trainer.evaluate_replay(&sequence(frozen))?;
-                let response = trainer.evaluate_replay(&sequence(changed))?;
-                Some(
-                    frame
-                        .candidates()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.family == CandidateActionFamily::Ingest)
-                        .map(|(i, _)| {
-                            response.candidate_logits[2][i] - baseline.candidate_logits[2][i]
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
             let outcome = row.patch.outcome();
             rows.push(json!({"tick":tick,"counter":row.sampling_counter,"action":row.action,"candidates":frame.candidates(),"logits":eval.candidate_logits[0],"ingest_taste_motors":motors,"encoded_hunger_plus_0_1_logit_delta":hunger_probe,"encoded_hunger_3_frozen_frames_delta":hunger_three_frames,"constructed_neuron_activations":debug_activations,"effective_bridges":effective_bridges,"enabled_routes":row.replay_tick.enabled_routes,"outcome":outcome,"reward":row.biological_reward}));
         }
@@ -618,16 +514,10 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     assert_eq!(bytes, serde_json::to_vec(&cold.checkpoint(&trainer)?)?);
     let hot = host.snapshot().step(&trainer, 1.)?;
     let fresh = cold.step(&trainer, 1.)?;
-    assert_eq!(
-        serde_json::to_vec(&hot.decisions)?,
-        serde_json::to_vec(&fresh.decisions)?
-    );
+    assert_eq!(serde_json::to_vec(&hot.decisions)?, serde_json::to_vec(&fresh.decisions)?);
     let mut hot_host = host.snapshot();
     hot_host.step(&trainer, 1.)?;
-    assert_eq!(
-        serde_json::to_vec(&hot_host.checkpoint(&trainer)?)?,
-        serde_json::to_vec(&cold.checkpoint(&trainer)?)?
-    );
+    assert_eq!(serde_json::to_vec(&hot_host.checkpoint(&trainer)?)?, serde_json::to_vec(&cold.checkpoint(&trainer)?)?);
     let r = host.world().organism_registry().get(own).unwrap();
     Ok(
         json!({"seed":seed,"arm":arm,"scene":scene,"edits":edits,"source_digest":source.digest(),"candidate_digest":candidate_digest,"changed_weights":changed_weights,"experimental_graph":experimental,"active_tiles":trainer.phenotype().budgets().global.active_tiles,"microstep_count":trainer.phenotype().microstep_count(),"total_synapses":trainer.phenotype().synapses().len(),"preparation_ticks":preparation_ticks,"target_hazard_pain":target_hazard_pain,"initial_biology":initial_biology,"optimizer_unchanged":true,"cold_next_step_exact":true,"target_active":!host.world().entity(object).unwrap().consumed,"final_position":host.world().entity(host.world().entity_id("learner").unwrap()).unwrap().position,"final_target_carrier":host.world().entity(object).unwrap().carried_by,"final_body":r.biochemistry().body,"final_homeostasis":r.biochemistry().homeostasis,"rows":rows}),
@@ -650,12 +540,8 @@ fn graph_report(p: &BrainPhenotype) -> serde_json::Value {
                             queue.push_back((s.target(), depth + 1));
                         }
                     }
-                    CompiledSynapseKind::Decoder(c)
-                        if c.head() == DecoderHeadKind::ActionCandidate =>
-                    {
-                        family_depth
-                            .entry(format!("{:?}", c.family()))
-                            .or_insert(depth);
+                    CompiledSynapseKind::Decoder(c) if c.head() == DecoderHeadKind::ActionCandidate => {
+                        family_depth.entry(format!("{:?}", c.family())).or_insert(depth);
                     }
                     _ => {}
                 }
@@ -668,15 +554,9 @@ fn graph_report(p: &BrainPhenotype) -> serde_json::Value {
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
     let path = args.get(1).ok_or("output JSON required")?;
-    if matches!(
-        args.get(2).map(String::as_str),
-        Some("graph" | "graph-experimental")
-    ) {
+    if matches!(args.get(2).map(String::as_str), Some("graph" | "graph-experimental")) {
         let (_, p, _) = source(2026110701, args[2] == "graph-experimental")?;
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         use std::io::Write;
         output.write_all(&serde_json::to_vec_pretty(&graph_report(&p))?)?;
         return Ok(());
@@ -686,11 +566,7 @@ fn main() -> Result<()> {
     let mode = args.get(4).map_or("surgery", String::as_str);
     let seeds: usize = args.get(5).map_or(Ok(8), |s| s.parse())?;
     let seed_start: u64 = args.get(6).map_or(Ok(2026110701), |s| s.parse())?;
-    let scenes = args
-        .get(7)
-        .map_or("food,bitter-food,toy,far-food", String::as_str)
-        .split(',')
-        .collect::<Vec<_>>();
+    let scenes = args.get(7).map_or("food,bitter-food,toy,far-food", String::as_str).split(',').collect::<Vec<_>>();
     let initial_energy: f32 = args.get(8).map_or(Ok(0.4), |s| s.parse())?;
     let preparation_ticks: usize = args.get(9).map_or(Ok(0), |s| s.parse())?;
     let target_hazard_pain: f32 = args.get(10).map_or(Ok(0.), |s| s.parse())?;
@@ -723,19 +599,11 @@ fn main() -> Result<()> {
     {
         return Err("invalid bounded seed, scene or energy".into());
     }
-    if !(1..=120).contains(&ticks)
-        || !(1..=32).contains(&seeds)
-        || !gain.is_finite()
-        || gain.abs() > 32.
-    {
+    if !(1..=120).contains(&ticks) || !(1..=32).contains(&seeds) || !gain.is_finite() || gain.abs() > 32. {
         return Err("bounded disposable probe: ticks1..120,seeds1..32,gain finite abs<=32".into());
     }
     let arms = match mode {
-        "surgery" => vec![
-            ("untouched", 0.),
-            ("taste-readout", gain),
-            ("wrong-sign", -gain),
-        ],
+        "surgery" => vec![("untouched", 0.), ("taste-readout", gain), ("wrong-sign", -gain)],
         "validate" => vec![("untouched", 0.), ("whole-care", 0.)],
         "contact" => vec![("whole-care-v5", 0.), ("whole-care", 0.)],
         "whole" => vec![
@@ -773,18 +641,13 @@ fn main() -> Result<()> {
                     .open(format!("{path}/{seed}.{scene}.{arm}.json"))?;
                 receipt.write_all(&serde_json::to_vec(&r)?)?;
                 receipt.sync_all()?;
-                eprintln!(
-                    "{seed} {scene} {arm} energy={} active={}",
-                    r["final_body"]["energy"], r["target_active"]
-                );
+                eprintln!("{seed} {scene} {arm} energy={} active={}", r["final_body"]["energy"], r["target_active"]);
                 trial_files.push(format!("{seed}.{scene}.{arm}.json"));
             }
         }
     }
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(format!("{path}/receipt.pending.json"))?;
+    let mut output =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(format!("{path}/receipt.pending.json"))?;
     serde_json::to_writer(
         &mut output,
         &json!({"receipt_format":"journal-v2","complete":true,"backend":"native-cpu","experimental":true,"promoted":false,"initial_energy":initial_energy,"seed_start":seed_start,"seed_count":seeds,"arms":arms.iter().map(|(arm,_)|*arm).collect::<Vec<_>>(),"scenes":scenes,"preparation_ticks":preparation_ticks,"target_hazard_pain":target_hazard_pain,"newborn_homeostasis_unchanged":preparation_ticks==0,"gain":gain,"ticks":ticks,"mode":mode,"trial_files":trial_files}),
@@ -792,10 +655,7 @@ fn main() -> Result<()> {
     output.sync_all()?;
     // Publish only after every per-trial receipt and the compact index are durable.
     // hard_link fails rather than replacing an existing completed receipt.
-    std::fs::hard_link(
-        format!("{path}/receipt.pending.json"),
-        format!("{path}/receipt.json"),
-    )?;
+    std::fs::hard_link(format!("{path}/receipt.pending.json"), format!("{path}/receipt.json"))?;
     std::fs::remove_file(format!("{path}/receipt.pending.json"))?;
     Ok(())
 }

@@ -58,8 +58,7 @@ impl PressureGate {
                 != Some((
                     WorldObjectKind::Obstacle,
                     false,
-                    self.activation
-                        .map_or(self.closed_position, |_| self.open_position),
+                    self.activation.map_or(self.closed_position, |_| self.open_position),
                 ))
         {
             return Err(ScaffoldContractError::InvalidId);
@@ -79,8 +78,7 @@ impl PressureGate {
         match (self.delay_ticks, self.armed_at, self.activation) {
             (0, None, _) | (1.., _, None) => {}
             (1.., Some(armed), Some(active))
-                if active.tick.raw().saturating_sub(armed.tick.raw())
-                    >= u64::from(self.delay_ticks)
+                if active.tick.raw().saturating_sub(armed.tick.raw()) >= u64::from(self.delay_ticks)
                     && active.load == armed.load
                     && active.load_position == armed.load_position => {}
             _ => return Err(ScaffoldContractError::InvalidId),
@@ -150,59 +148,37 @@ impl HeadlessWorld {
         self.pressure_gates.insert(plate.raw(), link);
         Ok(())
     }
-
     pub fn pressure_gates(&self) -> impl Iterator<Item = &PressureGate> {
         self.pressure_gates.values()
     }
-
     pub(super) fn detach_pressure_gate_for(&mut self, object: WorldEntityId) {
-        self.pressure_gates
-            .retain(|_, link| link.plate != object && link.gate != object);
+        self.pressure_gates.retain(|_, link| link.plate != object && link.gate != object);
     }
-
     pub(super) fn advance_pressure_gates(&mut self) {
         // Keep the non-fixture path allocation-free and preserve commit order
         // when several plates actuate during the same tick.
-        let links = self
-            .pressure_gates
-            .values()
-            .filter(|link| link.activation.is_none())
-            .copied()
-            .collect::<Vec<_>>();
+        let links = self.pressure_gates.values().filter(|link| link.activation.is_none()).copied().collect::<Vec<_>>();
         for link in links {
             let plate = &self.objects[&link.plate.raw()];
             let load = link.armed_at.or_else(|| {
                 self.objects
                     .values()
                     .filter(|o| {
-                        matches!(
-                            o.kind,
-                            WorldObjectKind::Ball
-                                | WorldObjectKind::ActivityToy
-                                | WorldObjectKind::Food
-                        ) && !o.consumed
+                        matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy | WorldObjectKind::Food)
+                            && !o.consumed
                             && o.carried_by.is_none()
                             && self.player_held_object() != Some(o.id)
                             && o.radius >= link.minimum_load_radius
-                            && distance(o.position, plate.position)
-                                <= plate.radius.min(LOAD_SNAP_DISTANCE)
+                            && distance(o.position, plate.position) <= plate.radius.min(LOAD_SNAP_DISTANCE)
                     })
                     .min_by(|a, b| {
-                        distance(a.position, plate.position)
-                            .total_cmp(&distance(b.position, plate.position))
+                        distance(a.position, plate.position).total_cmp(&distance(b.position, plate.position))
                     })
-                    .map(|o| PressureGateActivation {
-                        tick: self.tick,
-                        load: o.id,
-                        load_position: o.position,
-                    })
+                    .map(|o| PressureGateActivation { tick: self.tick, load: o.id, load_position: o.position })
             });
             let Some(activation) = load else { continue };
             if link.delay_ticks != 0 && link.armed_at.is_none() {
-                self.pressure_gates
-                    .get_mut(&link.plate.raw())
-                    .expect("active link exists")
-                    .armed_at = Some(activation);
+                self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").armed_at = Some(activation);
                 continue;
             }
             if self.tick.raw().saturating_sub(activation.tick.raw()) < u64::from(link.delay_ticks) {
@@ -214,29 +190,16 @@ impl HeadlessWorld {
                 o.id != link.gate
                     && !o.consumed
                     && o.kind != WorldObjectKind::PressurePlate
-                    && motion_sphere_entry(
-                        link.closed_position,
-                        link.open_position,
-                        o.position,
-                        gate_radius + o.radius,
-                    )
-                    .is_some()
+                    && motion_sphere_entry(link.closed_position, link.open_position, o.position, gate_radius + o.radius)
+                        .is_some()
             }) {
                 continue;
             }
-            let gate = self
-                .objects
-                .get_mut(&link.gate.raw())
-                .expect("linked gate exists");
+            let gate = self.objects.get_mut(&link.gate.raw()).expect("linked gate exists");
             gate.position = link.open_position;
             gate.grounded_physical.velocity = Vec3f::ZERO;
-            self.pressure_gates
-                .get_mut(&link.plate.raw())
-                .expect("active link exists")
-                .activation = Some(PressureGateActivation {
-                tick: self.tick,
-                ..activation
-            });
+            self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").activation =
+                Some(PressureGateActivation { tick: self.tick, ..activation });
         }
     }
 }
@@ -252,11 +215,7 @@ impl crate::WorldSaveState {
         let mut used_gates = BTreeSet::new();
         for (&key, link) in &self.pressure_gates {
             let plate = self.objects.iter().find(|o| o.id == link.plate);
-            let gate = self
-                .objects
-                .iter()
-                .find(|o| o.id == link.gate)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            let gate = self.objects.iter().find(|o| o.id == link.gate).ok_or(ScaffoldContractError::InvalidId)?;
             if !used_gates.insert(link.gate.raw()) {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -270,116 +229,13 @@ impl crate::WorldSaveState {
             if let Some(terrain) = terrain {
                 let mut limits = terrain.limits();
                 limits.body_radius = gate.radius;
-                if terrain.surface().resolve_move_with(
-                    link.closed_position,
-                    link.open_position,
-                    limits,
-                ) != Some(link.open_position)
+                if terrain.surface().resolve_move_with(link.closed_position, link.open_position, limits)
+                    != Some(link.open_position)
                 {
                     return Err(ScaffoldContractError::InvalidId);
                 }
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alife_core::{ActionTarget, DurationTicks};
-
-    const OWNER: OrganismId = OrganismId(1);
-
-    fn fixture(
-        connected: bool,
-        radius: f32,
-    ) -> (HeadlessWorld, WorldEntityId, WorldEntityId, WorldEntityId) {
-        let mut world = HeadlessScenarioBuilder::new(57)
-            .agent("actor", OWNER, Vec3f::ZERO)
-            .pressure_plate("plate", Vec3f::new(0.50, 0.0, 0.0), 0.26)
-            .obstacle("gate", Vec3f::new(2.0, 0.0, 0.0), 0.43)
-            .build()
-            .unwrap();
-        let load = world
-            .editor_spawn_object(WorldEditorSpawnSpec {
-                label: "cargo".to_owned(),
-                kind: WorldObjectKind::Ball,
-                organism_id: None,
-                position: Vec3f::new(0.32, 0.0, 0.0),
-                radius,
-                nutrition: 0.0,
-                hazard_pain: 0.0,
-                token_id: None,
-            })
-            .unwrap();
-        let plate = world.entity_id("plate").unwrap();
-        let gate = world.entity_id("gate").unwrap();
-        if connected {
-            world
-                .editor_link_pressure_gate(plate, gate, Vec3f::new(2.0, 0.0, 1.5), 0.25)
-                .unwrap();
-        }
-        (world, load, plate, gate)
-    }
-
-    fn grab(world: &mut HeadlessWorld, load: WorldEntityId) -> GripTransferKind {
-        let command = ActionCommand::structured(
-            OWNER,
-            HeadlessActionIds::GRAB,
-            ActionKind::Interact,
-            ActionTarget::new(Some(load), None),
-            Intensity::new(1.0).unwrap(),
-            DurationTicks::new(1),
-            Confidence::new(1.0).unwrap(),
-            0,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let result = world.apply_command(&command).unwrap();
-        assert!(result.execution.succeeded);
-        result.grip_transfers[0].kind
-    }
-
-    #[test]
-    fn releasing_a_held_load_commits_one_physical_gate_move_and_reopens() {
-        let (mut world, load, plate, gate) = fixture(true, 0.30);
-        assert_eq!(grab(&mut world, load), GripTransferKind::Acquired);
-        world.try_advance_tick().unwrap();
-        assert!(world.pressure_gates().next().unwrap().activation.is_none());
-        let corridor = (Vec3f::new(1.0, 0.0, 0.0), Vec3f::new(3.0, 0.0, 0.0));
-        assert_eq!(
-            world.first_motion_blocker(corridor.0, corridor.1),
-            Some(gate)
-        );
-        let original = serde_json::to_vec(&world.save_state()).unwrap();
-        let mut clone =
-            HeadlessWorld::from_save_state(&serde_json::from_slice(&original).unwrap()).unwrap();
-        for life in [&mut world, &mut clone] {
-            assert_eq!(grab(life, load), GripTransferKind::Released);
-            life.try_advance_tick().unwrap();
-            let activation = life.pressure_gates().next().unwrap().activation.unwrap();
-            assert_eq!(activation.load, load);
-            assert_eq!(activation.tick, life.tick());
-            assert_eq!(
-                activation.load_position,
-                life.entity(plate).unwrap().position
-            );
-            assert_eq!(life.first_motion_blocker(corridor.0, corridor.1), None);
-            life.try_advance_tick().unwrap();
-            assert_eq!(
-                life.pressure_gates().next().unwrap().activation,
-                Some(activation)
-            );
-        }
-        assert_eq!(
-            serde_json::to_vec(&world.save_state()).unwrap(),
-            serde_json::to_vec(&clone.save_state()).unwrap()
-        );
-        let mut invalid = world.save_state();
-        invalid.objects.retain(|object| object.id != gate);
-        assert!(HeadlessWorld::from_save_state(&invalid).is_err());
     }
 }

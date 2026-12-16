@@ -1,478 +1,287 @@
 //! Read-only seed admission. A lack of historical evidence never becomes freshness.
 use super::super::Result;
+use alife_training::native_receipt::Lineage;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
-/// The receipt name is part of the exact source hash contract; ambiguity is an error.
-pub(super) fn source_name(previous: &Path) -> Result<&'static str> {
-    let names = ["cycle.json", "group50.json", "cpu-cycle.json"]
-        .into_iter()
-        .filter(|name| previous.join(name).is_file())
-        .collect::<Vec<_>>();
+pub(super) fn lane_dir(out: &Path) -> &Path {
+    out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+pub(super) fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub(super) fn read(path: &Path) -> Result<(Vec<u8>, Value)> {
+    Ok(alife_training::native_receipt::read(path)?)
+}
+pub(super) fn source_name(prev: &Path) -> Result<&'static str> {
+    let names: Vec<_> =
+        ["cycle.json", "group50.json", "cpu-cycle.json"].into_iter().filter(|n| prev.join(n).is_file()).collect();
     match names.as_slice() {
-        [name] => Ok(*name),
+        [n] => Ok(*n),
         [] => Err("source has no native training receipt".into()),
         _ => Err("source has ambiguous training receipt domains".into()),
     }
 }
-
-pub(super) fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-/// Return only ancestry links whose embedded receipt matches its pinned bytes.
-/// Existing native writers use serde JSON pretty/compact, optionally newline.
-/// Exact retained source bytes also admit other source formatting at the root.
-fn verified_source_links(previous: &Path) -> Result<Value> {
-    let receipt_name = source_name(previous)?;
-    if receipt_name == "cycle.json" {
+fn verified_source_links(prev: &Path) -> Result<Value> {
+    let name = source_name(prev)?;
+    if name == "cycle.json" {
         return Ok(Value::Null);
     }
-    let (_, native) = read(&previous.join(receipt_name))?;
-    let lineage = alife_training::native_receipt::Lineage::load(&native, previous)?;
-    if let Some(error) = lineage.legacy_proof_error {
-        return Err(error.into());
+    let lineage = Lineage::load(&read(&prev.join(name))?.1, prev)?;
+    if let Some(err) = lineage.legacy_proof_error {
+        return Err(err.into());
     }
     Ok(lineage.terminal_proof.unwrap_or(Value::Null))
 }
-
-// Reuse the accepted read-only recovery reconciliation, including its Python
-// canonical ledger hashing and surviving accepted/abandoned attempt checks.
-// This calls no plan/reservation/runner function and suppresses bytecode writes.
-fn mixed_lane_admission(
-    history: &Path,
-    lane: &Path,
-    previous: &Path,
-    history_sha256: &str,
-    known: bool,
-) -> Result<()> {
-    let root = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    if !root.status.success() {
-        return Err("mixed-lane admission requires the qualified source checkout".into());
-    }
+fn mixed_lane_admission(hist: &Path, lane: &Path, prev: &Path, hsha: &str, known: bool) -> Result<()> {
+    let root = Command::new("git").args(["rev-parse", "--show-toplevel"]).output()?;
+    check!(root.status.success(), "mixed-lane admission requires the qualified source checkout");
     let root = PathBuf::from(std::str::from_utf8(&root.stdout)?.trim());
-    if !root.join("scripts/run_mixed_care_serial.py").is_file() {
-        return Err("mixed-lane admission requires the accepted recovery validator".into());
-    }
-    let verified_links = match verified_source_links(previous) {
-        Ok(link) => json!({"link":link,"error":null}),
-        Err(error) => json!({"link":null,"error":error.to_string()}),
+    check!(
+        root.join("scripts/run_mixed_care_serial.py").is_file(),
+        "mixed-lane admission requires the accepted recovery validator"
+    );
+    let links = match verified_source_links(prev) {
+        Ok(link) => json!({"link": link, "error": null}),
+        Err(e) => json!({"link": null, "error": e.to_string()}),
     };
-    let output = std::process::Command::new("python")
-        .args([
-            "-B",
-            "-c",
-            r#"
+    const PY: &str = r#"
 import pathlib, sys, json, hashlib
 sys.path.insert(0, str(pathlib.Path.cwd() / "scripts"))
 import run_mixed_care_serial as mixed
-document, digest = mixed.load(pathlib.Path(sys.argv[1]))
-mixed.require(digest == sys.argv[3], "group history changed during recovery validation")
+doc, dig = mixed.load(pathlib.Path(sys.argv[1]))
+mixed.require(dig == sys.argv[3], "group history changed during recovery validation")
 ledger = pathlib.Path(sys.argv[2]) / mixed.LEDGER
-if sys.argv[5] == "known-exclusions":
-    mixed.recovery_attestation(document, ledger)
+if sys.argv[5] == "known-exclusions": mixed.recovery_attestation(doc, ledger)
 runs = mixed.read_ledger(ledger)["runs"] if ledger.exists() else []
-if sys.argv[5] == "known-exclusions":
-    mixed.reconcile_prior_runs(document, runs)
+if sys.argv[5] == "known-exclusions": mixed.reconcile_prior_runs(doc, runs)
 if runs:
     prior = runs[-1]
-    mixed.require(not any(a["status"] == "pending" for a in prior["attempts"]),
-                  "prior mixed attempt is uncertain; reconcile it before group allocation")
-    accepted = [a for a in prior["attempts"] if a["status"] == "accepted"]
-    latest = pathlib.Path(accepted[-1]["directory"] if accepted else prior["plan"]["source"]).resolve()
-    expected = accepted[-1]["sha256"] if accepted else prior["plan"]["source_sha256"]
-    expected = {name: expected[name] for name in mixed.FILES}
-    previous = pathlib.Path(sys.argv[4])
-    # Rust canonicalization uses the Windows extended-length namespace. Compare
-    # filesystem identity so ordinary and verbatim spellings share one lineage.
-    matches = document["source_sha256"] == expected and previous.samefile(latest)
-    if not matches:
-        expected_link = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    mixed.require(not any(a["status"] == "pending" for a in prior["attempts"]), "prior mixed attempt is uncertain; reconcile it before group allocation")
+    acc = [a for a in prior["attempts"] if a["status"] == "accepted"]
+    latest = pathlib.Path(acc[-1]["directory"] if acc else prior["plan"]["source"]).resolve()
+    exp = {n: (acc[-1]["sha256"] if acc else prior["plan"]["source_sha256"])[n] for n in mixed.FILES}
+    ok = doc["source_sha256"] == exp and pathlib.Path(sys.argv[4]).samefile(latest)
+    if not ok:
+        exp_link = hashlib.sha256(json.dumps(exp, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         proof = json.loads(sys.argv[6])
         mixed.require(proof["error"] is None, proof["error"] or "invalid training ancestry")
         link = proof["link"] or {}
-        latest_receipt, latest_receipt_hash = mixed.inspector_io.load_json(latest / "cycle.json", mixed.seeds.MAX_DOCUMENT_BYTES)
-        matches = (link.get("pin_set_sha256") == expected_link
-                   and latest_receipt_hash == expected["cycle.json"]
-                   and link.get("terminal_native_receipt") == latest_receipt)
-    mixed.require(matches, "group source does not descend from the latest surviving mixed checkpoint")
-"#,
-        ])
-        .arg(history.canonicalize()?)
+        lr, lh = mixed.inspector_io.load_json(latest / "cycle.json", mixed.seeds.MAX_DOCUMENT_BYTES)
+        ok = link.get("pin_set_sha256") == exp_link and lh == exp["cycle.json"] and link.get("terminal_native_receipt") == lr
+    mixed.require(ok, "group source does not descend from the latest surviving mixed checkpoint")
+"#;
+    let out = Command::new("python")
+        .args(["-B", "-c", PY])
+        .arg(hist.canonicalize()?)
         .arg(std::path::absolute(lane)?)
-        .arg(history_sha256)
-        .arg(previous.canonicalize()?)
+        .arg(hsha)
+        .arg(prev.canonicalize()?)
         .arg(if known { "known-exclusions" } else { "strict" })
-        .arg(serde_json::to_string(&verified_links)?)
+        .arg(serde_json::to_string(&links)?)
         .current_dir(root)
         .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "mixed-lane recovery/lineage admission failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+    if !out.status.success() {
+        return Err(
+            format!("mixed-lane recovery/lineage admission failed: {}", String::from_utf8_lossy(&out.stderr)).into()
+        );
     }
     Ok(())
 }
-
 #[cfg(feature = "cpu-training")]
-pub(super) fn verify_recovery(previous: &Path, history: &Path, lane: &Path) -> Result<()> {
-    let (bytes, _) = read(history)?;
-    mixed_lane_admission(history, lane, previous, &hash(&bytes), true)
+pub(super) fn verify_recovery(prev: &Path, hist: &Path, lane: &Path) -> Result<()> {
+    mixed_lane_admission(hist, lane, prev, &hash(&read(hist)?.0), true)
 }
-
-pub(super) fn read(path: &Path) -> Result<(Vec<u8>, Value)> {
-    Ok(alife_training::native_receipt::read(path)?)
-}
-
-fn exclusions(value: &Value, seed: u64, assessment: bool) -> Result<()> {
+fn exclusions(value: &Value, seed: u64, assess: bool) -> Result<()> {
     match value {
         Value::Object(map) => {
-            for (key, value) in map {
-                // Assessment may replay explicitly held-out seeds across arms;
-                // all training/consumed/world-seed evidence remains exclusionary.
-                if assessment && key == "assessment_seed" {
-                    value
-                        .as_u64()
-                        .filter(|seed| *seed > 0)
-                        .ok_or("assessment seed declaration must be a positive scalar")?;
-                    continue;
-                }
-                if key.ends_with("seed_ranges")
-                    || key.ends_with("seed_range")
-                    || key == "seed_range"
-                {
-                    let values = value.as_array().ok_or("invalid seed range evidence")?;
-                    if values.len() > 100_000 {
-                        return Err("seed ranges exceed bounded entry count".into());
-                    }
-                    let pairs: Vec<&Value> = if values.first().is_some_and(Value::is_u64) {
-                        vec![value]
-                    } else {
-                        values.iter().collect()
-                    };
-                    for pair in pairs {
-                        let pair = pair.as_array().ok_or("invalid excluded seed interval")?;
-                        let [first, last] = pair.as_slice() else {
+            for (k, v) in map {
+                if assess && k == "assessment_seed" {
+                    v.as_u64().filter(|s| *s > 0).ok_or("assessment seed declaration must be a positive scalar")?;
+                } else if k.ends_with("seed_ranges") || k.ends_with("seed_range") {
+                    let vals = v.as_array().ok_or("invalid seed range evidence")?;
+                    check!(vals.len() <= 100_000, "seed ranges exceed bounded entry count");
+                    let items =
+                        if vals.first().is_some_and(Value::is_u64) { std::slice::from_ref(v) } else { vals.as_slice() };
+                    for pair in items {
+                        let [a, b] = pair.as_array().ok_or("invalid excluded seed interval")?.as_slice() else {
                             return Err("invalid excluded seed interval".into());
                         };
-                        let first = first
-                            .as_u64()
-                            .filter(|v| *v > 0)
-                            .ok_or("invalid excluded seed")?;
-                        let last = last
-                            .as_u64()
-                            .filter(|v| *v >= first)
-                            .ok_or("invalid excluded seed")?;
-                        if (first..=last).contains(&seed) {
-                            return Err("group seed overlaps a known exclusion".into());
-                        }
+                        let a = a.as_u64().filter(|x| *x > 0).ok_or("invalid excluded seed")?;
+                        let b = b.as_u64().filter(|x| *x >= a).ok_or("invalid excluded seed")?;
+                        check!(!(a..=b).contains(&seed), "group seed overlaps a known exclusion");
                     }
-                } else if key == "assessment_seeds" {
-                    for value in value.as_array().ok_or("invalid assessment seed evidence")? {
-                        let declared = value.as_u64().ok_or("invalid assessment seed")?;
-                        if !assessment && declared == seed {
-                            return Err("group seed overlaps a known assessment".into());
-                        }
+                } else if k == "assessment_seeds" {
+                    for x in v.as_array().ok_or("invalid assessment seed evidence")? {
+                        let d = x.as_u64().ok_or("invalid assessment seed")?;
+                        check!(assess || d != seed, "group seed overlaps a known assessment");
                     }
-                } else if matches!(
-                    key.as_str(),
-                    "seed" | "source_seed" | "world_seed" | "assessment_seed"
-                ) && value.as_u64() == Some(seed)
+                } else if matches!(k.as_str(), "seed" | "source_seed" | "world_seed" | "assessment_seed")
+                    && v.as_u64() == Some(seed)
                 {
                     return Err("group seed is a disclosed historical retry; new group admission rejects reuse".into());
                 } else {
-                    exclusions(value, seed, assessment)?;
+                    exclusions(v, seed, assess)?;
                 }
             }
         }
-        Value::Array(values) => {
-            for value in values {
-                exclusions(value, seed, assessment)?;
+        Value::Array(vals) => {
+            for v in vals {
+                exclusions(v, seed, assess)?;
             }
         }
         _ => {}
     }
     Ok(())
 }
-
-#[allow(clippy::too_many_arguments)] // bounded import state plus assessment role
-fn import(
-    path: &Path,
-    expected_sha256: &str,
+struct Importer {
     seed: u64,
-    seen: &mut BTreeSet<PathBuf>,
-    records: &mut Vec<Value>,
-    depth: usize,
-    bytes_total: &mut u64,
-    assessment: bool,
-) -> Result<()> {
-    if depth > 8 || records.len() >= 128 {
-        return Err("seed evidence import budget exceeded".into());
-    }
-    let path = path.canonicalize()?;
-    if !seen.insert(path.clone()) {
-        return Err("duplicate/cyclic seed evidence import".into());
-    }
-    let (bytes, document) = read(&path)?;
-    let sha256 = hash(&bytes);
-    if sha256 != expected_sha256 {
-        return Err("seed evidence import changed".into());
-    }
-    *bytes_total = bytes_total
-        .checked_add(bytes.len() as u64)
-        .ok_or("seed evidence byte count overflow")?;
-    if *bytes_total > 64 * 1024 * 1024 {
-        return Err("aggregate seed evidence exceeds64 MiB".into());
-    }
-    if document["schema"] != 1 {
-        return Err("seed evidence requires schema 1".into());
-    }
-    exclusions(&document, seed, assessment)?;
-    if let Some(imports) = document.get("imports") {
-        for item in imports.as_array().ok_or("invalid seed evidence imports")? {
-            let child = Path::new(item["path"].as_str().ok_or("missing seed import path")?);
-            let child = if child.is_absolute() {
-                child.to_owned()
-            } else {
-                path.parent().unwrap().join(child)
-            };
-            import(
-                &child,
-                item["sha256"]
-                    .as_str()
-                    .ok_or("missing seed import digest")?,
-                seed,
-                seen,
-                records,
-                depth + 1,
-                bytes_total,
-                assessment,
-            )?;
-        }
-    }
-    records.push(json!({"path":path,"sha256":sha256,"document":document}));
-    Ok(())
+    seen: BTreeSet<PathBuf>,
+    records: Vec<Value>,
+    bytes_total: u64,
+    assess: bool,
 }
-
-pub(super) fn admit(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<Value> {
-    admit_with_lane_snapshots(
-        previous,
-        history,
-        output,
-        seed,
-        known_exclusions,
-        false,
-        false,
-    )
-}
-
-#[cfg(feature = "cpu-training")]
-pub(super) fn admit_collection(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<Value> {
-    admit_with_lane_snapshots(
-        previous,
-        history,
-        output,
-        seed,
-        known_exclusions,
-        true,
-        false,
-    )
-}
-
-#[cfg(feature = "cpu-training")]
-pub(super) fn admit_assessment(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<Value> {
-    admit_with_lane_snapshots(
-        previous,
-        history,
-        output,
-        seed,
-        known_exclusions,
-        false,
-        true,
-    )
-}
-
-fn admit_with_lane_snapshots(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-    allow_immutable_lane_snapshots: bool,
-    assessment: bool,
-) -> Result<Value> {
-    let (bytes, document) = read(history)?;
-    let selected = json!({"policy":if known_exclusions {"known-exclusions"} else {"strict"},
-        "historical_freshness":if known_exclusions {"unknown"} else {"operator-attested-complete"}});
-    let recorded = document.get("seed_admission").cloned().unwrap_or_else(
-        || json!({"policy":"strict","historical_freshness":"operator-attested-complete"}),
-    );
-    if document["kind"] != "mixed-care-seed-history"
-        || document["schema"] != 1
-        || (!known_exclusions && document["complete"] != true)
-        || (known_exclusions && document["complete"] != false)
-        || recorded != selected
-    {
-        return Err("strict admission requires complete attested seed history; incomplete history requires explicit known-exclusions".into());
-    }
-    if assessment
-        && !document["assessment_seeds"]
-            .as_array()
-            .is_some_and(|seeds| seeds.iter().any(|value| value.as_u64() == Some(seed)))
-    {
-        return Err("care assessment requires an explicitly declared held-out seed".into());
-    }
-    let lane = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if known_exclusions || lane.join(".mixed-care-seed-reservations.json").exists() {
-        mixed_lane_admission(history, lane, previous, &hash(&bytes), known_exclusions)?;
-    }
-    let source_name = source_name(previous)?;
-    let (native_bytes, native) = read(&previous.join(source_name))?;
-    let source_seed = native["seed"]
-        .as_u64()
-        .filter(|v| *v > 0)
-        .ok_or("native source lacks seed provenance")?;
-    if source_seed == seed {
-        return Err("group seed reuses the native source seed".into());
-    }
-    let lineage = alife_training::native_receipt::Lineage::load(&native, previous)?;
-    lineage.check_parent(&native_bytes)?;
-    for frame in lineage.frames() {
-        exclusions(&frame?, seed, assessment)?;
-    }
-    let consumed = document["consumed_seed_ranges"]
-        .as_array()
-        .ok_or("history lacks consumed seed ranges")?;
-    if !consumed.iter().any(|pair| {
-        pair.as_array().is_some_and(|v| {
-            v.len() == 2
-                && v[0].as_u64().is_some_and(|first| first <= source_seed)
-                && v[1].as_u64().is_some_and(|last| last >= source_seed)
-        })
-    }) {
-        return Err("consumed history must include the native source seed".into());
-    }
-    let mut source_hashes = serde_json::Map::new();
-    for name in [
-        source_name,
-        "trained.alife-foundation",
-        "actor-checkpoint.json",
-        "value-checkpoint.json",
-    ] {
-        source_hashes.insert(
-            name.into(),
-            json!(hash(&std::fs::read(previous.join(name))?)),
-        );
-    }
-    if document["source_sha256"] != Value::Object(source_hashes.clone()) {
-        return Err("seed history is not bound to the exact native source receipts".into());
-    }
-    let mut seen = BTreeSet::new();
-    let mut records = Vec::new();
-    import(
-        history,
-        &hash(&bytes),
-        seed,
-        &mut seen,
-        &mut records,
-        0,
-        &mut 0,
-        assessment,
-    )?;
-    // Ordinary admission requires each actual ledger path as an exact-byte
-    // import. Collect-only admission may retain an imported immutable snapshot,
-    // but only when its verified raw digest matches the current ledger bytes.
-    let mut lane_ledger_snapshots = Vec::new();
-    {
-        let lane = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if lane.exists() {
-            for entry in std::fs::read_dir(lane)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if entry.file_type()?.is_symlink() && name.starts_with('.') && name.contains("seed")
-                {
-                    return Err("seed reservation ledger must not be a symlink".into());
-                }
-                if name == ".grab-food-seed-reservations.json"
-                    || name == ".mixed-care-seed-reservations.json"
-                    || name.starts_with(".group50-seed-") && name.ends_with(".json")
-                {
-                    let ledger_path = entry.path().canonicalize()?;
-                    if seen.contains(&ledger_path) {
-                        continue;
-                    }
-                    if allow_immutable_lane_snapshots {
-                        let (ledger_bytes, _) = read(&ledger_path)?;
-                        let ledger_sha256 = hash(&ledger_bytes);
-                        if let Some(record) = records.iter().find(|record| {
-                            record["sha256"].as_str() == Some(ledger_sha256.as_str())
-                        }) {
-                            lane_ledger_snapshots.push(json!({
-                                "ledger_path":ledger_path,
-                                "snapshot_path":record["path"],
-                                "sha256":ledger_sha256,
-                            }));
-                            continue;
-                        }
-                    }
-                    return Err(format!(
-                        "existing lane ledger requires an explicit exact-byte history import: {}",
-                        entry.path().display()
-                    )
-                    .into());
-                }
+impl Importer {
+    fn import(&mut self, path: &Path, expected_sha: &str, depth: usize) -> Result<()> {
+        check!(depth <= 8 && self.records.len() < 128, "seed evidence import budget exceeded");
+        let path = path.canonicalize()?;
+        check!(self.seen.insert(path.clone()), "duplicate/cyclic seed evidence import");
+        let (bytes, doc) = read(&path)?;
+        let sha = hash(&bytes);
+        check!(sha == expected_sha, "seed evidence import changed");
+        self.bytes_total =
+            self.bytes_total.checked_add(bytes.len() as u64).ok_or("seed evidence byte count overflow")?;
+        check!(self.bytes_total <= 64 * 1024 * 1024, "aggregate seed evidence exceeds64 MiB");
+        check!(doc["schema"] == 1, "seed evidence requires schema 1");
+        exclusions(&doc, self.seed, self.assess)?;
+        if let Some(imports) = doc.get("imports") {
+            for item in imports.as_array().ok_or("invalid seed evidence imports")? {
+                let p = Path::new(item["path"].as_str().ok_or("missing seed import path")?);
+                let child = if p.is_absolute() { p.to_owned() } else { path.parent().unwrap().join(p) };
+                self.import(&child, item["sha256"].as_str().ok_or("missing seed import digest")?, depth + 1)?;
             }
         }
+        self.records.push(json!({"path": path, "sha256": sha, "document": doc}));
+        Ok(())
     }
-    let mut provenance = json!({"schema":1,"world_seed":seed,"source_sha256":source_hashes,
-        "seed_admission":selected,
-        "historical_retry":false,"native_source_receipt":native,"evidence":records,"history_sha256":hash(&bytes)});
-    if assessment {
-        provenance["allocation"] = json!("declared-held-out-assessment");
-        provenance["training_seed_reserved"] = json!(false);
+}
+pub(super) fn admit(prev: &Path, hist: &Path, out: &Path, seed: u64, known: bool) -> Result<Value> {
+    admit_impl(prev, hist, out, seed, known, false, false)
+}
+#[cfg(feature = "cpu-training")]
+pub(super) fn admit_collection(prev: &Path, hist: &Path, out: &Path, seed: u64, known: bool) -> Result<Value> {
+    admit_impl(prev, hist, out, seed, known, true, false)
+}
+#[cfg(feature = "cpu-training")]
+pub(super) fn admit_assessment(prev: &Path, hist: &Path, out: &Path, seed: u64, known: bool) -> Result<Value> {
+    admit_impl(prev, hist, out, seed, known, false, true)
+}
+fn admit_impl(
+    prev: &Path,
+    hist: &Path,
+    out: &Path,
+    seed: u64,
+    known: bool,
+    allow_snap: bool,
+    assess: bool,
+) -> Result<Value> {
+    let (bytes, doc) = read(hist)?;
+    let hsha = hash(&bytes);
+    let selected = json!({"policy": if known {"known-exclusions"} else {"strict"},
+        "historical_freshness": if known {"unknown"} else {"operator-attested-complete"}});
+    let recorded = doc
+        .get("seed_admission")
+        .cloned()
+        .unwrap_or_else(|| json!({"policy": "strict", "historical_freshness": "operator-attested-complete"}));
+    check!(
+        doc["kind"] == "mixed-care-seed-history" && doc["schema"] == 1 && doc["complete"] == !known && recorded == selected,
+        "strict admission requires complete attested seed history; incomplete history requires explicit known-exclusions"
+    );
+    check!(
+        !assess || doc["assessment_seeds"].as_array().is_some_and(|s| s.iter().any(|v| v.as_u64() == Some(seed))),
+        "care assessment requires an explicitly declared held-out seed"
+    );
+    let lane = lane_dir(out);
+    if known || lane.join(".mixed-care-seed-reservations.json").exists() {
+        mixed_lane_admission(hist, lane, prev, &hsha, known)?;
     }
-    if allow_immutable_lane_snapshots {
-        // Reservation compares admission before and after taking the lane lock.
-        // Filesystem enumeration order must not change the provenance value.
-        lane_ledger_snapshots.sort_by(|left, right| {
-            left["ledger_path"]
-                .as_str()
-                .cmp(&right["ledger_path"].as_str())
-        });
-        provenance["lane_ledger_snapshots"] = json!(lane_ledger_snapshots);
+    let name = source_name(prev)?;
+    let (nbytes, native) = read(&prev.join(name))?;
+    let src_seed = native["seed"].as_u64().filter(|v| *v > 0).ok_or("native source lacks seed provenance")?;
+    check!(src_seed != seed, "group seed reuses the native source seed");
+    let lineage = Lineage::load(&native, prev)?;
+    lineage.check_parent(&nbytes)?;
+    for frame in lineage.frames() {
+        exclusions(&frame?, seed, assess)?;
     }
-    Ok(provenance)
+    let consumed = doc["consumed_seed_ranges"].as_array().ok_or("history lacks consumed seed ranges")?;
+    let has_src = consumed.iter().any(|p| {
+        p.as_array().is_some_and(|v| {
+            v.len() == 2 && v[0].as_u64().is_some_and(|a| a <= src_seed) && v[1].as_u64().is_some_and(|b| b >= src_seed)
+        })
+    });
+    check!(has_src, "consumed history must include the native source seed");
+    let mut sh = serde_json::Map::new();
+    for f in [name, "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"] {
+        sh.insert(f.into(), json!(hash(&fs::read(prev.join(f))?)));
+    }
+    check!(
+        doc["source_sha256"] == Value::Object(sh.clone()),
+        "seed history is not bound to the exact native source receipts"
+    );
+    let mut imp = Importer { seed, seen: BTreeSet::new(), records: Vec::new(), bytes_total: 0, assess };
+    imp.import(hist, &hsha, 0)?;
+    let mut snaps = Vec::new();
+    if lane.exists() {
+        for entry in fs::read_dir(lane)? {
+            let e = entry?;
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            check!(
+                !(e.file_type()?.is_symlink() && n.starts_with('.') && n.contains("seed")),
+                "seed reservation ledger must not be a symlink"
+            );
+            if !(n == ".grab-food-seed-reservations.json"
+                || n == ".mixed-care-seed-reservations.json"
+                || (n.starts_with(".group50-seed-") && n.ends_with(".json")))
+            {
+                continue;
+            }
+            let ledger = e.path().canonicalize()?;
+            if imp.seen.contains(&ledger) {
+                continue;
+            }
+            if allow_snap {
+                let sha = hash(&read(&ledger)?.0);
+                if let Some(rec) = imp.records.iter().find(|r| r["sha256"].as_str() == Some(sha.as_str())) {
+                    snaps.push(json!({"ledger_path": ledger, "snapshot_path": rec["path"], "sha256": sha}));
+                    continue;
+                }
+            }
+            return Err(format!(
+                "existing lane ledger requires an explicit exact-byte history import: {}",
+                e.path().display()
+            )
+            .into());
+        }
+    }
+    let mut prov = json!({
+        "schema":1,"world_seed":seed,"source_sha256":sh,"seed_admission":selected,
+        "historical_retry":false,"native_source_receipt":native,"evidence":imp.records,"history_sha256":hsha
+    });
+    if assess {
+        prov["allocation"] = json!("declared-held-out-assessment");
+        prov["training_seed_reserved"] = json!(false);
+    }
+    if allow_snap {
+        snaps.sort_by(|l, r| l["ledger_path"].as_str().cmp(&r["ledger_path"].as_str()));
+        prov["lane_ledger_snapshots"] = json!(snaps);
+    }
+    Ok(prov)
 }

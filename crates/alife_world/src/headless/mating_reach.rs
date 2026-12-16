@@ -21,23 +21,16 @@ impl HeadlessWorld {
         ignored: Option<WorldEntityId>,
         candidates: &OnceCell<Option<MatingReachCandidates<'a>>>,
     ) -> bool {
-        let Some(candidates) = candidates.get_or_init(|| self.mating_reach_candidates(center))
-        else {
+        let Some(candidates) = candidates.get_or_init(|| self.mating_reach_candidates(center)) else {
             return self.solid_segment_clear_from(start, end, ignored, self.objects.values());
         };
         // The normal caller has already checked a one-unit mating distance.
         // Verify the broader cube too, so this optimization cannot silently
         // become authoritative for a later caller with a different range.
         let local = [start, end].into_iter().all(|point| {
-            [
-                (point.x, candidates.center.x),
-                (point.y, candidates.center.y),
-                (point.z, candidates.center.z),
-            ]
-            .into_iter()
-            .all(|(value, center)| {
-                value.is_finite() && (f64::from(value) - f64::from(center)).abs() <= 1.01
-            })
+            [(point.x, candidates.center.x), (point.y, candidates.center.y), (point.z, candidates.center.z)]
+                .into_iter()
+                .all(|(value, center)| value.is_finite() && (f64::from(value) - f64::from(center)).abs() <= 1.01)
         });
         if !local {
             return self.solid_segment_clear_from(start, end, ignored, self.objects.values());
@@ -50,7 +43,6 @@ impl HeadlessWorld {
             candidates.boxes.iter().copied(),
         )
     }
-
     fn mating_reach_candidates(&self, center: Vec3f) -> Option<MatingReachCandidates<'_>> {
         if [center.x, center.y, center.z]
             .into_iter()
@@ -68,9 +60,7 @@ impl HeadlessWorld {
                 // Unbounded/imported values keep the exact full predicate.
                 if !radius.is_finite()
                     || radius > 65536.0
-                    || coordinates
-                        .iter()
-                        .any(|value| !value.is_finite() || value.abs() > 65536.0)
+                    || coordinates.iter().any(|value| !value.is_finite() || value.abs() > 65536.0)
                 {
                     return true;
                 }
@@ -84,9 +74,7 @@ impl HeadlessWorld {
                 coordinates
                     .into_iter()
                     .zip([center.x, center.y, center.z])
-                    .all(|(value, center)| {
-                        (f64::from(value) - f64::from(center)).abs() <= f64::from(radius) + 2.0
-                    })
+                    .all(|(value, center)| (f64::from(value) - f64::from(center)).abs() <= f64::from(radius) + 2.0)
             })
             .collect();
         let mut boxes = Vec::new();
@@ -125,10 +113,6 @@ impl HeadlessWorld {
                 boxes.extend(indices.into_iter().map(|index| &surface.obstacles[index]));
             }
         }
-        Some(MatingReachCandidates {
-            center,
-            objects,
-            boxes,
-        })
+        Some(MatingReachCandidates { center, objects, boxes })
     }
 }

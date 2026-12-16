@@ -1,7 +1,15 @@
 //! Opt-in, bounded saved-life observation. No offline optimizer is constructed.
 use super::*;
 use crate::foundation_training::food_outcome::{ownership, FoodOutcomeObservation};
-use alife_core::Validate;
+use crate::gpu_live_runtime::{FoundationTrainingStep, SemanticPriorMetrics};
+use crate::{FoundationFoodOutcome, GpuCheckpointAssetStore};
+use alife_core::{BiochemistryState, MeasuredPhysiologyTransition, OrganismId, UtteranceSourceKind, Validate};
+use alife_training::{
+    CheckpointSeedsV1, CurrentTrainingCheckpointV1, FoundationContinuationKindV1, SameIndividualProgressV1,
+    MAX_CURRENT_CHECKPOINT_BYTES,
+};
+use alife_world::{HeadlessWorld, WorldObjectKind, WORLD_TICKS_PER_SECOND};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -12,15 +20,40 @@ use std::{
 
 const MAX_TRACE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Observer serialization only. The caller supplies the already sealed decision
-/// perception, never a fresh world observation or a second GPU inference.
-fn observer_sealed_sensory(channels: &alife_core::SensoryChannels) -> serde_json::Value {
-    serde_json::json!({
-        "schema_version": 1,
-        "source": "sealed_patch.pre_action.perception.sensory.channels",
-        "visual_affordance": channels.visual_affordance,
-        "smell_chemistry": channels.smell_chemistry
-    })
+macro_rules! check {
+    ($c:expr, $m:expr) => {
+        if !($c) {
+            return Err($m.into());
+        }
+    };
+}
+
+fn merge(dst: &mut Value, src: Value) {
+    if let (Some(d), Value::Object(s)) = (dst.as_object_mut(), src) {
+        d.extend(s);
+    }
+}
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn is_alive(w: &HeadlessWorld, id: OrganismId) -> bool {
+    w.organism_registry().get(id).is_some_and(|r| r.lifecycle().is_alive())
+}
+type Pose = Option<(alife_core::Vec3f, f32)>;
+fn pose(w: &HeadlessWorld, id: OrganismId) -> Pose {
+    w.organism_registry().get(id).and_then(|r| w.entity(r.world_entity_id())).map(|o| (o.position, o.body_yaw))
+}
+fn write_new_storage(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+    let sync = file.try_clone()?;
+    let mut w = alife_storage::writer(path, file)?;
+    w.write_all(bytes)?;
+    w.flush()?;
+    sync.sync_all()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,47 +77,29 @@ pub struct SavedLifeRetentionRequest {
     pub finalization_deadline_unix_seconds: Option<u64>,
     pub max_output_bytes: u64,
 }
-
-fn retention_false(value: &bool) -> bool {
-    !*value
+fn retention_false(v: &bool) -> bool {
+    !*v
 }
-
 impl SavedLifeRetentionRequest {
     pub fn validate(&self, now: u64) -> Result<()> {
         if let Some(task) = self.navigation_task {
             task.validate()?;
         }
-        if self.navigation_task.is_some() && self.max_decisions == 0 {
-            return Err("navigation task requires biological steps".into());
-        }
-        if self.schema != 2
-            || self.evaluation_nonce == 0
-            || (self.cue_free_food_placement
-                && (self.max_decisions == 0 || self.navigation_task.is_some()))
-            || !((self.max_decisions == 0 && self.max_world_ticks == 0)
-                || ((1..=256).contains(&self.max_decisions)
-                    && (1..=8192).contains(&self.max_world_ticks)))
-            || self
+        check!(self.navigation_task.is_none() || self.max_decisions > 0, "navigation task requires biological steps");
+        let ok = self.schema == 2
+            && self.evaluation_nonce != 0
+            && !(self.cue_free_food_placement && (self.max_decisions == 0 || self.navigation_task.is_some()))
+            && ((self.max_decisions == 0 && self.max_world_ticks == 0)
+                || ((1..=256).contains(&self.max_decisions) && (1..=8192).contains(&self.max_world_ticks)))
+            && !self
                 .finalization_deadline_unix_seconds
-                .is_some_and(|deadline| {
-                    deadline < self.deadline_unix_seconds
-                        || deadline > self.deadline_unix_seconds.saturating_add(120)
-                })
-            || self.deadline_unix_seconds <= now
-            || self.deadline_unix_seconds > now.saturating_add(600)
-            || !(64 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&self.max_output_bytes)
-        {
-            return Err("invalid saved-life retention bounds".into());
-        }
+                .is_some_and(|d| d < self.deadline_unix_seconds || d > self.deadline_unix_seconds.saturating_add(120))
+            && self.deadline_unix_seconds > now
+            && self.deadline_unix_seconds <= now.saturating_add(600)
+            && (64 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&self.max_output_bytes);
+        check!(ok, "invalid saved-life retention bounds");
         Ok(())
     }
-}
-
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -94,29 +109,16 @@ struct TeacherCues {
     utterances: usize,
 }
 impl TeacherCues {
-    fn observe(world: &alife_world::HeadlessWorld) -> Self {
+    fn observe(w: &HeadlessWorld) -> Self {
+        let objs = w.object_snapshots();
         Self {
-            object_ids: world
-                .object_snapshots()
+            object_ids: objs.iter().filter(|o| o.teacher_channel.is_some()).map(|o| o.id.raw()).collect(),
+            passive_teacher_object_ids: objs
                 .iter()
-                .filter(|object| object.teacher_channel.is_some())
-                .map(|object| object.id.raw())
+                .filter(|o| o.teacher_channel.is_none() && o.label == "nursery-teacher")
+                .map(|o| o.id.raw())
                 .collect(),
-            passive_teacher_object_ids: world
-                .object_snapshots()
-                .iter()
-                .filter(|object| {
-                    object.teacher_channel.is_none() && object.label == "nursery-teacher"
-                })
-                .map(|object| object.id.raw())
-                .collect(),
-            utterances: world
-                .audible_utterances()
-                .iter()
-                .filter(|utterance| {
-                    utterance.source_kind == alife_core::UtteranceSourceKind::Teacher
-                })
-                .count(),
+            utterances: w.audible_utterances().iter().filter(|u| u.source_kind == UtteranceSourceKind::Teacher).count(),
         }
     }
     fn clear(&self) -> bool {
@@ -124,53 +126,45 @@ impl TeacherCues {
     }
 }
 
-fn prior_off(metrics: Option<&crate::gpu_live_runtime::SemanticPriorMetrics>) -> bool {
-    metrics.is_none_or(|m| {
-        m.backend == "off"
-            && m.requests == 0
-            && m.delivered_frames == 0
-            && m.decision_frames_with_prior == 0
+fn prior_off(m: Option<&SemanticPriorMetrics>) -> bool {
+    m.is_none_or(|m| {
+        m.backend == "off" && m.requests == 0 && m.delivered_frames == 0 && m.decision_frames_with_prior == 0
     })
 }
-
-fn physiology(transition: &alife_core::MeasuredPhysiologyTransition) -> serde_json::Value {
-    let state = |s: &alife_core::BiochemistryState| {
-        serde_json::json!({
-            "tick":s.tick.raw(), "energy":s.body.energy,"health":s.body.health,
+fn prior_matches(rt: &GpuLiveBrainRuntime, prior_backend: Option<&str>) -> bool {
+    let m = rt.semantic_prior_metrics();
+    match prior_backend {
+        Some("recorded") => {
+            m.is_some_and(|m| m.backend == "recorded" && m.recorded_bank_digest.is_some() && m.requests == 0)
+        }
+        Some(b) => m.is_some_and(|m| m.backend == b),
+        None => prior_off(m),
+    }
+}
+fn physiology(t: &MeasuredPhysiologyTransition) -> Value {
+    let st = |s: &BiochemistryState| {
+        json!({"tick":s.tick.raw(),"energy":s.body.energy,"health":s.body.health,
             "injury":s.body.injury,"hunger":s.homeostasis.drives.hunger,
-            "pain":s.homeostasis.drives.pain,"sleeping":s.body.sleeping,
-        })
+            "pain":s.homeostasis.drives.pain,"sleeping":s.body.sleeping})
     };
-    serde_json::json!({"authority":"sealed measured_physiology", "before":state(&transition.before),
-        "after":state(&transition.after),"energy_delta":transition.energy_delta,
-        "pain_delta":transition.pain_delta,"homeostatic_delta":transition.homeostatic_delta})
+    json!({"authority":"sealed measured_physiology","before":st(&t.before),"after":st(&t.after),
+        "energy_delta":t.energy_delta,"pain_delta":t.pain_delta,"homeostatic_delta":t.homeostatic_delta})
 }
 
-fn observation_seeds(
-    baseline: &alife_training::CurrentTrainingCheckpointV1,
-    nonce: u64,
-) -> Result<alife_training::CheckpointSeedsV1> {
-    baseline.require_training_session_nonce(nonce)?;
-    if baseline.same_individual.as_ref().is_some_and(|tag| {
+fn observation_seeds(base: &CurrentTrainingCheckpointV1, nonce: u64) -> Result<CheckpointSeedsV1> {
+    base.require_training_session_nonce(nonce)?;
+    if base.same_individual.as_ref().is_some_and(|tag| {
         tag.progress.session_nonce == nonce
-            && baseline.seeds.contains(nonce)
-            && !baseline
-                .seeds
-                .pending_range
-                .is_some_and(|[a, b]| a <= nonce && nonce <= b)
+            && base.seeds.contains(nonce)
+            && !base.seeds.pending_range.is_some_and(|[a, b]| a <= nonce && nonce <= b)
     }) {
-        // A frozen observation may continue the admitted session with zero PPO
-        // rows/updates. No new seed allocation or sampling stream is invented.
-        return Ok(baseline.seeds.clone());
+        return Ok(base.seeds.clone());
     }
-    if nonce == baseline.seed || baseline.seeds.contains(nonce) {
-        return Err(
-            "retention assessment nonce must be fresh and distinct from the world seed".into(),
-        );
-    }
-    // Account for an assessment identity without consuming an unrelated pending
-    // training allocation. This never changes the world's saved RNG stream.
-    let mut seeds = baseline.seeds.clone();
+    check!(
+        nonce != base.seed && !base.seeds.contains(nonce),
+        "retention assessment nonce must be fresh and distinct from the world seed"
+    );
+    let mut seeds = base.seeds.clone();
     let pending = seeds.pending_range.take();
     seeds.reserve(nonce, nonce)?;
     seeds.consume(nonce)?;
@@ -179,144 +173,147 @@ fn observation_seeds(
     Ok(seeds)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preserve_endpoint(
-    runtime: &mut GpuLiveBrainRuntime,
-    baseline: &alife_training::CurrentTrainingCheckpointV1,
-    baseline_bytes: &[u8],
-    life: &Path,
-    save_path: &Path,
-    assets: &Path,
-    output: &Path,
-    organism: alife_core::OrganismId,
+struct EndpointSpec<'a> {
+    baseline: &'a CurrentTrainingCheckpointV1,
+    baseline_bytes: &'a [u8],
+    life: &'a Path,
+    save_path: &'a Path,
+    assets: &'a Path,
+    output: &'a Path,
+    organism: OrganismId,
     start_tick: u64,
     nonce: u64,
     temperature: f32,
-    request_sha256: &str,
-    seeds: alife_training::CheckpointSeedsV1,
-    finalization_deadline_unix_seconds: u64,
-) -> Result<serde_json::Value> {
-    let final_world_tick = runtime.world().tick();
-    runtime.quiesce_live_foundation_checkpoint(finalization_deadline_unix_seconds)?;
-    if runtime.world().tick() != final_world_tick {
-        return Err("persistence-only finalization advanced the world".into());
-    }
-    let exact = runtime.capture_portable_checkpoint()?;
-    let published = crate::GpuDurableSaveManifest::publish_snapshot(save_path, assets, &exact)?;
-    if published.save != exact {
-        return Err("retention final save publication changed state".into());
-    }
-    runtime.rebind_durable_checkpoint_boundary(save_path, assets, &exact)?;
-    let mut handoff = baseline.handoff.clone();
-    handoff.continuation = alife_training::FoundationContinuationKindV1::SameIndividual;
-    let mut checkpoint = seal_same_individual_training_checkpoint(
-        baseline,
-        baseline_bytes,
+    request_sha256: &'a str,
+    finalization_deadline: u64,
+}
+
+fn preserve_endpoint(rt: &mut GpuLiveBrainRuntime, s: &EndpointSpec<'_>, seeds: CheckpointSeedsV1) -> Result<Value> {
+    let final_tick = rt.world().tick();
+    rt.quiesce_live_foundation_checkpoint(s.finalization_deadline)?;
+    check!(rt.world().tick() == final_tick, "persistence-only finalization advanced the world");
+    let exact = rt.capture_portable_checkpoint()?;
+    let published = GpuDurableSaveManifest::publish_snapshot(s.save_path, s.assets, &exact)?;
+    check!(published.save == exact, "retention final save publication changed state");
+    rt.rebind_durable_checkpoint_boundary(s.save_path, s.assets, &exact)?;
+    let mut handoff = s.baseline.handoff.clone();
+    handoff.continuation = FoundationContinuationKindV1::SameIndividual;
+    let mut ckpt = seal_same_individual_training_checkpoint(
+        s.baseline,
+        s.baseline_bytes,
         handoff,
-        life,
-        alife_training::SameIndividualProgressV1 {
-            session_nonce: nonce,
-            organism_id: organism.raw(),
-            session_start_world_tick: start_tick,
-            world_tick: runtime.world().tick().raw(),
+        s.life,
+        SameIndividualProgressV1 {
+            session_nonce: s.nonce,
+            organism_id: s.organism.raw(),
+            session_start_world_tick: s.start_tick,
+            world_tick: rt.world().tick().raw(),
             trained_rows: 0,
             completed_updates: 0,
-            sampling_temperature: temperature,
+            sampling_temperature: s.temperature,
         },
         seeds,
     )?;
-    if checkpoint.handoff.actor != baseline.handoff.actor
-        || checkpoint.handoff.value != baseline.handoff.value
-    {
-        return Err("retention final endpoint changed frozen actor/value Adam".into());
-    }
-    let alive = runtime
-        .world()
-        .organism_registry()
-        .get(organism)
-        .is_some_and(|record| record.lifecycle().is_alive());
+    check!(
+        ckpt.handoff.actor == s.baseline.handoff.actor && ckpt.handoff.value == s.baseline.handoff.value,
+        "retention final endpoint changed frozen actor/value Adam"
+    );
+    let alive = is_alive(rt.world(), s.organism);
     if !alive {
-        checkpoint = checkpoint.with_terminal_disposition(
-            &digest(baseline_bytes),
-            request_sha256,
-            nonce,
-            serde_json::json!({"kind":"continuous-terminal-v1","terminal":true,
-                "session_nonce":nonce,"source_world_seed":runtime.world().seed(),
-                "organism_id":organism.raw(),"world_tick":runtime.world().tick().raw(),
-                "terminal_death_tick":null,"observation_scope":"frozen-head-retention"}),
+        ckpt = ckpt.with_terminal_disposition(
+            &digest(s.baseline_bytes),
+            s.request_sha256,
+            s.nonce,
+            json!({"kind":"continuous-terminal-v1","terminal":true,"session_nonce":s.nonce,
+                "source_world_seed":rt.world().seed(),"organism_id":s.organism.raw(),
+                "world_tick":rt.world().tick().raw(),"terminal_death_tick":null,
+                "observation_scope":"frozen-head-retention"}),
         )?;
     }
-    let zero_step_equality = if runtime.world().tick().raw() == start_tick {
-        let before = baseline
-            .life
-            .as_ref()
-            .ok_or("retention baseline life missing")?;
-        let after = checkpoint
-            .life
-            .as_ref()
-            .ok_or("retention endpoint life missing")?;
-        Some(serde_json::json!({
-            "world_json_byteequal":before.world_json == after.world_json,
-            "sleep_journal_byteequal":before.sleep_journal_json == after.sleep_journal_json,
-            "private_asset_closure_byteequal":before.assets_base64 == after.assets_base64,
-            "saved_sampling_equal":baseline.saved_training_sampling()? == checkpoint.saved_training_sampling()?,
+    let zero_step = if rt.world().tick().raw() == s.start_tick {
+        let b = s.baseline.life.as_ref().ok_or("retention baseline life missing")?;
+        let a = ckpt.life.as_ref().ok_or("retention endpoint life missing")?;
+        Some(json!({
+            "world_json_byteequal":b.world_json == a.world_json,
+            "sleep_journal_byteequal":b.sleep_journal_json == a.sleep_journal_json,
+            "private_asset_closure_byteequal":b.assets_base64 == a.assets_base64,
+            "saved_sampling_equal":s.baseline.saved_training_sampling()? == ckpt.saved_training_sampling()?,
             "scope":"Any false field requires explicit compatibility review before biological evaluation"
         }))
     } else {
         None
     };
-    let bytes = checkpoint.encode()?;
-    let path = output.join("final.alife-checkpoint");
-    let file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)?;
-    let sync = file.try_clone()?;
-    let mut writer = alife_storage::writer(&path, file)?;
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    sync.sync_all()?;
-    drop(writer);
-    if read_current_training_checkpoint(&path)? != checkpoint {
-        return Err("retention final Current readback differs".into());
-    }
-    Ok(
-        serde_json::json!({"path":"final.alife-checkpoint","sha256":digest(&bytes),
-        "world_tick":runtime.world().tick().raw(),"same_individual":true,
-        "actor_value_Adam_unchanged":true,"offline_trained_rows":0,"offline_updates":0,
-        "private_world_memory_neural_and_sampling_preserved":true,"living_continuation":alive,"persistence_only_checkpoint_quiesced":true,"finalization_deadline_unix_seconds":finalization_deadline_unix_seconds,
-        "source_current_sha256":digest(baseline_bytes),"zero_step_equality":zero_step_equality}),
-    )
+    let bytes = ckpt.encode()?;
+    let path = s.output.join("final.alife-checkpoint");
+    write_new_storage(&path, &bytes)?;
+    check!(read_current_training_checkpoint(&path)? == ckpt, "retention final Current readback differs");
+    Ok(json!({
+        "path":"final.alife-checkpoint","sha256":digest(&bytes),"world_tick":rt.world().tick().raw(),
+        "same_individual":true,"actor_value_Adam_unchanged":true,"offline_trained_rows":0,"offline_updates":0,
+        "private_world_memory_neural_and_sampling_preserved":true,"living_continuation":alive,
+        "persistence_only_checkpoint_quiesced":true,"finalization_deadline_unix_seconds":s.finalization_deadline,
+        "source_current_sha256":digest(s.baseline_bytes),"zero_step_equality":zero_step
+    }))
 }
-fn zero_step_preservation_valid(endpoint: &serde_json::Value) -> bool {
-    let Some(equal) = endpoint
-        .get("zero_step_equality")
-        .filter(|value| !value.is_null())
-    else {
+
+fn zero_step_preservation_valid(ep: &Value) -> bool {
+    let Some(eq) = ep.get("zero_step_equality").filter(|v| !v.is_null()) else {
         return true;
     };
-    [
-        "world_json_byteequal",
-        "sleep_journal_byteequal",
-        "private_asset_closure_byteequal",
-        "saved_sampling_equal",
-    ]
-    .iter()
-    .all(|field| equal.get(*field).and_then(serde_json::Value::as_bool) == Some(true))
+    ["world_json_byteequal", "sleep_journal_byteequal", "private_asset_closure_byteequal", "saved_sampling_equal"]
+        .iter()
+        .all(|f| eq.get(*f).and_then(Value::as_bool) == Some(true))
 }
-fn qualified(complete: bool, unchanged: bool, cue_free: bool, endpoint_preserved: bool) -> bool {
-    complete && unchanged && cue_free && endpoint_preserved
+
+fn build_full_row(
+    rows: usize,
+    id: OrganismId,
+    ticks: (alife_core::Tick, alife_core::Tick),
+    poses: (Pose, Pose),
+    step: &FoundationTrainingStep,
+    measured: &MeasuredPhysiologyTransition,
+    food: (Vec<Value>, Vec<Value>, Vec<u64>, bool),
+) -> Result<Value> {
+    let (before_tick, after_tick) = ticks;
+    let (before_pose, after_pose) = poses;
+    let (events, food_ownership, carried_after, heard) = food;
+    let snap = &step.after_inference;
+    let act = crate::foundation_training::snapshot_activation(snap)?;
+    let dec = snap.phenotype.candidate_decoder();
+    let m0 = usize::try_from(dec.motor_start()).map_err(|_| "retention motor start conversion overflow")?;
+    let m1 = m0.checked_add(usize::from(dec.motor_width())).ok_or("retention motor range overflow")?;
+    let m_act = act.get(m0..m1).ok_or("retention motor range outside captured activation bank")?;
+    let ch = &step.patch.pre_action().perception().sensory().channels;
+    Ok(json!({
+        "row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),"outcome_tick":after_tick.raw(),
+        "frame_digest":step.frame.frame_digest(),"selected_action":step.patch.decision().selected_action,
+        "selected_bundle":step.patch.selected_bundle(),"physical":step.patch.outcome().physical,
+        "joint_physical":step.patch.outcome().joint,"physiology":physiology(measured),
+        "food_events":events,"teacher_heard":heard,
+        "observer_sealed_sensory":{"schema_version":1,"source":"sealed_patch.pre_action.perception.sensory.channels",
+            "visual_affordance":ch.visual_affordance,"smell_chemistry":ch.smell_chemistry},
+        "observer_food_ownership":{"schema_version":1,"scope":"food_entities_present_before_tick",
+            "decision_tick":before_tick.raw(),"outcome_tick":after_tick.raw(),
+            "learner_carried_food_ids_after":carried_after,"entities":food_ownership},
+        "on_policy_log_probability":step.behavior.on_policy_log_probability()?,
+        "observer_policy_diagnostics":{"schema_version":1,"behavior":&step.behavior,"candidates":step.frame.candidates(),
+            "motor_snapshot":{"source":"after_inference_active_activation_bank","motor_start":dec.motor_start(),
+                "motor_width":dec.motor_width(),"activations":m_act,"tick":snap.tick,
+                "active_activation_side":snap.active_activation_side,
+                "logical_dispatch_generation":snap.logical_dispatch_generation,
+                "active_weight_generation":snap.active_weight_generation,"active_weight_bank":snap.active_weight_bank}},
+        "cognitive_work":step.patch.cognitive_work(),"full_outcome":step.patch.outcome(),
+        "observer_pose_before":before_pose,"observer_pose_after":after_pose,
+        "observer_diagnostics_not_biologically_charged":true
+    }))
 }
 
 /// Restore the exact admitted living individual and its saved sampling stream.
-/// Global founder/critic weights, moments and ages are only read. Ordinary
-/// waking/private learning, sleep and biology remain active; no source save is
-/// published. Active teacher cues cause refusal rather than world editing; passive labels and all learned history remain.
 pub fn evaluate_saved_life_retention(
     source: &Path,
     output: &Path,
     request: SavedLifeRetentionRequest,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     evaluate_with_observer(source, output, request, None)
 }
 
@@ -332,18 +329,10 @@ pub(crate) trait StageObserver {
     fn sleep_reserve_recruitment(&self) -> bool;
     fn candidate_forecasts_enabled(&self) -> bool;
     fn candidate_lookahead_enabled(&self) -> bool;
-    fn open(
-        &mut self,
-        world: &mut alife_world::HeadlessWorld,
-        actor: alife_core::OrganismId,
-    ) -> Result<serde_json::Value>;
-    fn before(&mut self, world: &mut alife_world::HeadlessWorld) -> Result<()>;
-    fn after(
-        &mut self,
-        runtime: &GpuLiveBrainRuntime,
-        step: Option<&crate::gpu_live_runtime::FoundationTrainingStep>,
-    ) -> Result<()>;
-    fn finish(&mut self) -> Result<serde_json::Value>;
+    fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value>;
+    fn before(&mut self, world: &mut HeadlessWorld) -> Result<()>;
+    fn after(&mut self, runtime: &GpuLiveBrainRuntime, step: Option<&FoundationTrainingStep>) -> Result<()>;
+    fn finish(&mut self) -> Result<Value>;
 }
 
 pub(crate) fn evaluate_with_observer(
@@ -351,7 +340,7 @@ pub(crate) fn evaluate_with_observer(
     output: &Path,
     request: SavedLifeRetentionRequest,
     observer: Option<&mut dyn StageObserver>,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     evaluate_with_observer_and_backend(source, output, request, observer, None)
 }
 
@@ -361,51 +350,42 @@ pub(crate) fn evaluate_with_observer_and_backend(
     request: SavedLifeRetentionRequest,
     mut observer: Option<&mut dyn StageObserver>,
     precreated_backend: Option<GpuClosedLoopBackend>,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     request.validate(now()?)?;
-    let prior_backend = observer
-        .as_deref()
-        .and_then(StageObserver::semantic_prior_backend);
-    let real_time_cadence = observer
-        .as_deref()
-        .is_some_and(StageObserver::real_time_cadence);
-    let tick_duration = Duration::from_secs(1) / alife_world::WORLD_TICKS_PER_SECOND;
-    let backend_mode = std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok();
+    let prior_backend = observer.as_deref().and_then(StageObserver::semantic_prior_backend);
+    let real_time = observer.as_deref().is_some_and(StageObserver::real_time_cadence);
+    let tick_dur = Duration::from_secs(1) / WORLD_TICKS_PER_SECOND;
+    let env_backend = std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok();
     let disabled = std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() == Some("off");
-    if let Some(backend) = prior_backend {
-        if disabled || backend_mode.as_deref() != Some(backend) {
-            return Err(
-                format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={backend}").into(),
-            );
+    if let Some(b) = prior_backend {
+        if disabled || env_backend.as_deref() != Some(b) {
+            return Err(format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={b}").into());
         }
-    } else if !disabled || backend_mode.as_deref() != Some("off") {
-        return Err(
+    } else {
+        check!(
+            disabled && env_backend.as_deref() == Some("off"),
             "saved-life retention requires ALIFE_SLM_PRIOR=off and ALIFE_SLM_PRIOR_BACKEND=off"
-                .into(),
         );
     }
     let output = resolve_current_training_destination(source, output)?;
     let source = source.canonicalize()?;
-    let metadata = fs::metadata(&source)?;
-    if !metadata.is_file() || metadata.len() > alife_training::MAX_CURRENT_CHECKPOINT_BYTES {
-        return Err("saved-life retention requires a bounded Current file".into());
-    }
+    let meta = fs::metadata(&source)?;
+    check!(
+        meta.is_file() && meta.len() <= MAX_CURRENT_CHECKPOINT_BYTES,
+        "saved-life retention requires a bounded Current file"
+    );
     let original = fs::read(&source)?;
     let source_sha = digest(&original);
-    fs::create_dir(&output)?; // Never overwrite, resume or remove previous evidence.
+    fs::create_dir(&output)?;
     let budget = alife_storage::OutputBudget::register(&output, request.max_output_bytes)?;
-    // Protect two bounded private-life/Current copies before any biological step.
-    let final_headroom = budget.reserve(
+    let headroom = budget.reserve(
         (original.len() as u64)
             .checked_mul(2)
             .and_then(|n| n.checked_add(1024 * 1024))
             .ok_or("retention endpoint size overflow")?,
     )?;
     let _validation = current::validation_scope(&output)?;
-    alife_storage::write(
-        output.join("request.json"),
-        serde_json::to_vec_pretty(&request)?,
-    )?;
+    alife_storage::write(output.join("request.json"), serde_json::to_vec_pretty(&request)?)?;
     let mut baseline = read_current_training_checkpoint(&source)?;
     let mut baseline_bytes = original.clone();
     baseline.require_living_continuation()?;
@@ -413,122 +393,91 @@ pub(crate) fn evaluate_with_observer_and_backend(
     let value_sha = digest(&serde_json::to_vec(&baseline.handoff.value)?);
     let life = output.join("life");
     materialize_current_training_life(&baseline, &life)?;
-    let save_path = life.join("world.json");
-    let assets = life.join("world-assets");
-    let (_, loaded) = crate::GpuDurableSaveManifest::open_loaded(&save_path, &assets)?;
+    let (save_path, assets) = (life.join("world.json"), life.join("world-assets"));
+    let (_, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &assets)?;
     let world = loaded.save.restore_headless_world()?;
     let id = {
-        let residents = world.organism_registry().iter().collect::<Vec<_>>();
-        if residents.len() != 1 || !residents[0].lifecycle().is_alive() {
-            return Err("retention requires exactly one living saved individual".into());
-        }
-        residents[0].organism_id()
+        let res: Vec<_> = world.organism_registry().iter().collect();
+        check!(
+            res.len() == 1 && res[0].lifecycle().is_alive(),
+            "retention requires exactly one living saved individual"
+        );
+        res[0].organism_id()
     };
-    let source_world_tick = world.tick().raw();
-    if world.seed() != baseline.seed {
-        return Err("retention source world seed mismatch".into());
-    }
+    let source_tick = world.tick().raw();
+    check!(world.seed() == baseline.seed, "retention source world seed mismatch");
     let cues = TeacherCues::observe(&world);
-    let mut receipt = serde_json::json!({
-        "schema":2,"kind":"saved-life-retention-v2","request":request,
-        "source":source,"source_sha256":source_sha,"source_world_tick":source_world_tick,
-        "organism_id":id.raw(),"policy_version":baseline.handoff.policy_version,
-        "actor_sha256":actor_sha,"value_sha256":value_sha,
+    let mut receipt = json!({
+        "schema":2,"kind":"saved-life-retention-v2","request":request,"source":source,
+        "source_sha256":source_sha,"source_world_tick":source_tick,"organism_id":id.raw(),
+        "policy_version":baseline.handoff.policy_version,"actor_sha256":actor_sha,"value_sha256":value_sha,
         "actor_optimizer_step":baseline.handoff.actor.optimizer_step,
         "value_optimizer_step":baseline.handoff.value.optimizer_step,
         "offline_actor_updates":0,"offline_value_updates":0,"offline_optimizer_constructed":false,
         "ordinary_private_learning_active":true,"prior_enabled":false,"new_teacher_cues_emitted_by_evaluator":0,
         "teacher_emission_scope":"No emitter is constructed; current-world channels, utterances and actual hearing are audited independently",
-        "existing_teacher_cues":cues,"qualified":false,
-        "future_teacher_emitter_constructed":false,"offline_optimizer_constructed":false,
+        "existing_teacher_cues":cues,"qualified":false,"future_teacher_emitter_constructed":false
     });
     if !cues.clear() {
-        receipt["status"] = serde_json::json!("rejected_existing_teacher_cues_before_gpu");
-        receipt["neural_execution"] = serde_json::json!(false);
-        receipt["source_unchanged"] = serde_json::json!(fs::read(&source)? == original);
-        drop(final_headroom);
-        alife_storage::write(
-            output.join("retention.json"),
-            serde_json::to_vec_pretty(&receipt)?,
-        )?;
+        merge(
+            &mut receipt,
+            json!({"status":"rejected_existing_teacher_cues_before_gpu",
+            "neural_execution":false,"source_unchanged":fs::read(&source)? == original}),
+        );
+        drop(headroom);
+        alife_storage::write(output.join("retention.json"), serde_json::to_vec_pretty(&receipt)?)?;
         return Ok(receipt);
     }
     let endpoint_seeds = observation_seeds(&baseline, request.evaluation_nonce)?;
-    let sampling_temperature = baseline
-        .saved_training_sampling()?
-        .ok_or("retention source lacks exact saved sampling")?
-        .temperature;
-    if now()? >= request.deadline_unix_seconds {
-        return Err("retention deadline before GPU restore".into());
-    }
+    let temperature =
+        baseline.saved_training_sampling()?.ok_or("retention source lacks exact saved sampling")?.temperature;
+    check!(now()? < request.deadline_unix_seconds, "retention deadline before GPU restore");
     let world_seed = world.seed();
-    let store = crate::GpuCheckpointAssetStore::new(&assets)?;
-    let checkpoints = loaded
-        .save
-        .creatures
-        .iter()
-        .filter_map(|c| c.gpu_brain.clone())
-        .collect::<Vec<_>>();
+    let store = GpuCheckpointAssetStore::new(&assets)?;
+    let ckpts: Vec<_> = loaded.save.creatures.iter().filter_map(|c| c.gpu_brain.clone()).collect();
     let backend = match precreated_backend {
-        Some(backend) => backend,
+        Some(b) => b,
         None => GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
     };
     receipt["hardware"] = serde_json::to_value(backend.hardware_receipt())?;
-    // The frozen observer suspends the provider checkpoint byte for byte. The
-    // live arm uses the ordinary provider-aware restore and retains its saved
-    // developmental controller when the provider identity changes.
     let restore = if prior_backend.is_some() {
         GpuLiveBrainRuntime::restore_foundation_rehearsal
     } else {
         GpuLiveBrainRuntime::restore_foundation_observation
     };
-    let mut runtime = restore(
+    let mut rt = restore(
         backend,
         world,
         world_seed,
         BrainScaleTier::Standard2048,
         &store,
         &loaded.save.assets,
-        &checkpoints,
+        &ckpts,
         cycle_sampling_config(world_seed, baseline.handoff.policy_version, 1.0)?,
     )?;
-    runtime.rebind_durable_checkpoint_boundary(&save_path, &assets, &loaded.save)?;
+    rt.rebind_durable_checkpoint_boundary(&save_path, &assets, &loaded.save)?;
     if request.cue_free_food_placement {
-        let (_, setup) = super::continuous_world::prepare_cue_free_food_placement_with_receipt(
-            runtime.world_mut(),
-            id,
-        )?;
-        receipt["public_task_setup"] = setup;
+        receipt["public_task_setup"] =
+            super::continuous_world::prepare_cue_free_food_placement_with_receipt(rt.world_mut(), id)?.1;
     }
-    if !runtime.foundation_training_sampling_was_restored(id) {
-        return Err("retention refuses an invented replacement sampling stream".into());
-    }
-    if runtime.live_foundation_compiler_inputs(id)? != &baseline.handoff.compiler_inputs {
-        return Err(
-            "saved private policy differs from Current; retention will not adopt or replace it"
-                .into(),
-        );
-    }
-    let prior_matches = |runtime: &GpuLiveBrainRuntime| {
-        let metrics = runtime.semantic_prior_metrics();
-        match prior_backend {
-            Some("recorded") => metrics.is_some_and(|m| {
-                m.backend == "recorded" && m.recorded_bank_digest.is_some() && m.requests == 0
-            }),
-            Some(backend) => metrics.is_some_and(|m| m.backend == backend),
-            None => prior_off(metrics),
-        }
-    };
-    if !prior_matches(&runtime) {
-        let error = runtime
+    check!(
+        rt.foundation_training_sampling_was_restored(id),
+        "retention refuses an invented replacement sampling stream"
+    );
+    check!(
+        rt.live_foundation_compiler_inputs(id)? == &baseline.handoff.compiler_inputs,
+        "saved private policy differs from Current; retention will not adopt or replace it"
+    );
+    if !prior_matches(&rt, prior_backend) {
+        let e = rt
             .semantic_prior_metrics()
             .and_then(|m| m.last_error.as_deref())
             .unwrap_or("retention prior differs from the declared stage mode");
-        return Err(error.to_owned().into());
+        return Err(e.to_owned().into());
     }
     if let Some(edit) = &request.direct_weights {
-        let (next, bytes, calibration) = retained_direct_weights::install_and_seal_direct_weights(
-            &mut runtime,
+        let (next, bytes, cal) = retained_direct_weights::install_and_seal_direct_weights(
+            &mut rt,
             &baseline,
             &baseline_bytes,
             &life,
@@ -542,163 +491,96 @@ pub(crate) fn evaluate_with_observer_and_backend(
         baseline = next;
         baseline_bytes = bytes;
         actor_sha = digest(&serde_json::to_vec(&baseline.handoff.actor)?);
-        receipt["direct_weight_calibration"] = calibration;
-        receipt["calibrated_actor_sha256"] = serde_json::json!(actor_sha);
+        merge(&mut receipt, json!({"direct_weight_calibration": cal, "calibrated_actor_sha256": actor_sha}));
     }
-    let mut task = request
-        .navigation_task
-        .map(|spec| retained_navigation_tasks::configure(runtime.world_mut(), id, spec))
-        .transpose()?;
+    let mut task =
+        request.navigation_task.map(|s| retained_navigation_tasks::configure(rt.world_mut(), id, s)).transpose()?;
     receipt["navigation_task_setup"] = serde_json::to_value(&task)?;
-    receipt["sampling_before"] =
-        serde_json::to_value(runtime.foundation_training_sampling_state())?;
+    receipt["sampling_before"] = serde_json::to_value(rt.foundation_training_sampling_state())?;
     if let Some(stage) = observer.as_deref_mut() {
-        runtime.capture_foundation_recall_sources(stage.observe_recall_sources());
-        runtime.set_saved_life_structural_edits(stage.sleep_structural_edits_enabled());
-        runtime.set_saved_life_reserve_structural_edits(stage.sleep_reserve_recruitment());
-        runtime.set_saved_life_candidate_forecasts(stage.candidate_forecasts_enabled());
-        runtime.set_saved_life_candidate_lookahead(stage.candidate_lookahead_enabled());
-        receipt["kind"] = serde_json::json!("qualia-v3-native-stage");
-        receipt["stage"] = stage.open(runtime.world_mut(), id)?;
+        rt.capture_foundation_recall_sources(stage.observe_recall_sources());
+        rt.set_saved_life_structural_edits(stage.sleep_structural_edits_enabled());
+        rt.set_saved_life_reserve_structural_edits(stage.sleep_reserve_recruitment());
+        rt.set_saved_life_candidate_forecasts(stage.candidate_forecasts_enabled());
+        rt.set_saved_life_candidate_lookahead(stage.candidate_lookahead_enabled());
+        receipt["kind"] = json!("qualia-v3-native-stage");
+        receipt["stage"] = stage.open(rt.world_mut(), id)?;
     }
     let rows_path = output.join("rows.jsonl");
-    let rows_file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&rows_path)?;
+    let rows_file = fs::OpenOptions::new().create_new(true).write(true).open(&rows_path)?;
     let sync_rows = rows_file.try_clone()?;
-    let mut rows_writer = alife_storage::writer(&rows_path, rows_file)?;
-    let mut rows_hash = Sha256::new();
-    let mut rows_bytes = 0usize;
-    let mut rows = 0usize;
-    let mut calls = 0u64;
-    let mut meals = 0usize;
-    let mut cue_free = true;
-    let mut error = None;
-    let mut outcomes = BTreeMap::<u64, crate::FoundationFoodOutcome>::new();
+    let mut rows_w = alife_storage::writer(&rows_path, rows_file)?;
+    let (mut rows_hash, mut rows_bytes, mut rows, mut calls, mut meals) = (Sha256::new(), 0usize, 0usize, 0u64, 0usize);
+    let (mut cue_free, mut error) = (true, None);
+    let mut outcomes = BTreeMap::<u64, FoundationFoodOutcome>::new();
+    let max_calls = request.max_world_ticks.saturating_mul(4096).saturating_add(4096);
     let stop = loop {
-        let iteration_started = real_time_cadence.then(Instant::now);
-        let alive = runtime
-            .world()
-            .organism_registry()
-            .get(id)
-            .is_some_and(|r| r.lifecycle().is_alive());
-        if !alive {
+        let iter_start = real_time.then(Instant::now);
+        if !is_alive(rt.world(), id) {
             break "natural_death";
         }
         if rows == request.max_decisions {
-            break if request.max_decisions == 0 {
-                "restore_only"
-            } else {
-                "decision_limit"
-            };
+            break if request.max_decisions == 0 { "restore_only" } else { "decision_limit" };
         }
         if now()? >= request.deadline_unix_seconds {
             break "deadline";
         }
-        if runtime
-            .world()
-            .tick()
-            .raw()
-            .saturating_sub(source_world_tick)
-            >= request.max_world_ticks
-        {
+        if rt.world().tick().raw().saturating_sub(source_tick) >= request.max_world_ticks {
             break "world_tick_limit";
         }
-        if calls
-            >= request
-                .max_world_ticks
-                .saturating_mul(4096)
-                .saturating_add(4096)
-        {
+        if calls >= max_calls {
             break "control_call_limit";
         }
-        if !TeacherCues::observe(runtime.world()).clear() {
+        if !TeacherCues::observe(rt.world()).clear() {
             cue_free = false;
             break "teacher_cue_observed";
         }
         if let Some(stage) = observer.as_deref_mut() {
-            stage.before(runtime.world_mut())?;
+            stage.before(rt.world_mut())?;
         }
-        let before_tick = runtime.world().tick();
-        let before_pose = runtime
-            .world()
-            .organism_registry()
-            .get(id)
-            .and_then(|record| runtime.world().entity(record.world_entity_id()))
-            .map(|object| (object.position, object.body_yaw));
-        let foods = runtime
+        let t0 = rt.world().tick();
+        let p0 = pose(rt.world(), id);
+        let foods: BTreeMap<_, _> = rt
             .world()
             .object_snapshots()
             .into_iter()
-            .filter(|o| o.kind == alife_world::WorldObjectKind::Food)
-            .map(|o| {
-                (
-                    o.id.raw(),
-                    (
-                        o.id,
-                        ownership(runtime.world(), o.id),
-                        o.nutrition,
-                        o.hazard_pain,
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if foods.len() > 1024 {
-            return Err("retention food observation bound exceeded".into());
-        }
+            .filter(|o| o.kind == WorldObjectKind::Food)
+            .map(|o| (o.id.raw(), (o.id, ownership(rt.world(), o.id), o.nutrition, o.hazard_pain)))
+            .collect();
+        check!(foods.len() <= 1024, "retention food observation bound exceeded");
         calls += 1;
         #[cfg(feature = "hot-weight-workbench")]
-        if let Some(ns) = observer
-            .as_deref()
-            .and_then(StageObserver::controlled_gpu_time_ns)
-        {
-            runtime.set_stage_gpu_time(ns);
+        if let Some(ns) = observer.as_deref().and_then(StageObserver::controlled_gpu_time_ns) {
+            rt.set_stage_gpu_time(ns);
         }
-        let tick_error = runtime.tick_outcome().err().map(|e| e.to_string());
-        let after_tick = runtime.world().tick();
-        let after_pose = runtime
-            .world()
-            .organism_registry()
-            .get(id)
-            .and_then(|record| runtime.world().entity(record.world_entity_id()))
-            .map(|object| (object.position, object.body_yaw));
-        let mut steps = runtime.take_foundation_training_steps();
-        if steps.len() > 1
-            || (after_tick != before_tick
-                && after_tick.raw()
-                    != before_tick
-                        .raw()
-                        .checked_add(1)
-                        .ok_or("retention tick overflow")?)
-            || (after_tick == before_tick && !steps.is_empty())
-        {
-            return Err("retention observed a non-canonical tick/row boundary".into());
-        }
-        if after_tick != before_tick {
+        let tick_err = rt.tick_outcome().err().map(|e| e.to_string());
+        let t1 = rt.world().tick();
+        let p1 = pose(rt.world(), id);
+        let mut steps = rt.take_foundation_training_steps();
+        let canonical = if t1 == t0 {
+            steps.is_empty()
+        } else {
+            steps.len() <= 1 && t1.raw() == t0.raw().checked_add(1).ok_or("retention tick overflow")?
+        };
+        check!(canonical, "retention observed a non-canonical tick/row boundary");
+        if t1 != t0 {
             if let Some(stage) = observer.as_deref_mut() {
-                stage.after(&runtime, steps.last())?;
+                stage.after(&rt, steps.last())?;
             }
-            if let Some(state) = &mut task {
-                let observation = retained_navigation_tasks::advance_after_actual_tick(
-                    runtime.world_mut(),
+            if let Some(st) = &mut task {
+                let obs = retained_navigation_tasks::advance_after_actual_tick(
+                    rt.world_mut(),
                     id,
-                    state,
-                    steps.last().map(|step| &step.patch),
+                    st,
+                    steps.last().map(|s| &s.patch),
                 )?;
-                receipt["navigation_task_result"] = serde_json::to_value(observation)?;
+                receipt["navigation_task_result"] = serde_json::to_value(obs)?;
             }
         }
         if let Some(step) = steps.pop() {
-            if step.frame.organism_id() != id || step.frame.tick() != before_tick {
-                return Err("retention row identity mismatch".into());
-            }
+            check!(step.frame.organism_id() == id && step.frame.tick() == t0, "retention row identity mismatch");
             step.patch.validate_contract()?;
-            let measured = step
-                .patch
-                .outcome()
-                .measured_physiology
-                .ok_or("retention row lacks sealed physiology")?;
+            let measured = step.patch.outcome().measured_physiology.ok_or("retention row lacks sealed physiology")?;
             let heard = step
                 .frame
                 .sensory()
@@ -706,256 +588,137 @@ pub(crate) fn evaluate_with_observer_and_backend(
                 .heard_tokens
                 .iter()
                 .flatten()
-                .any(|h| h.source_kind == alife_core::UtteranceSourceKind::Teacher);
-            cue_free &= !heard && TeacherCues::observe(runtime.world()).clear();
-            let mut events = Vec::new();
-            // Reuse the bounded before/after ownership observations below.
-            // No extra world queries, dispatch, or biology-facing inputs.
-            let mut food_ownership = Vec::with_capacity(foods.len());
-            let mut learner_carried_food_ids = Vec::new();
-            for (raw, (target, before, nutrition, hazard_pain)) in &foods {
-                let observation = FoodOutcomeObservation {
+                .any(|h| h.source_kind == UtteranceSourceKind::Teacher);
+            cue_free &= !heard && TeacherCues::observe(rt.world()).clear();
+            let (mut events, mut f_own, mut carried) = (Vec::new(), Vec::with_capacity(foods.len()), Vec::new());
+            for (raw, (target, before, nut, pain)) in &foods {
+                let obs = FoodOutcomeObservation {
                     organism: id,
                     target: *target,
-                    decision_tick: before_tick,
-                    outcome_tick: after_tick,
+                    decision_tick: t0,
+                    outcome_tick: t1,
                     before: *before,
-                    after: ownership(runtime.world(), *target),
+                    after: ownership(rt.world(), *target),
                 };
-                food_ownership.push(serde_json::json!({
-                    "target": raw, "before": observation.before, "after": observation.after
-                }));
-                if observation
-                    .after
-                    .is_some_and(|o| o.owner == Some(id) && !o.consumed)
-                {
-                    learner_carried_food_ids.push(*raw);
+                f_own.push(json!({"target": raw, "before": obs.before, "after": obs.after}));
+                if obs.after.is_some_and(|o| o.owner == Some(id) && !o.consumed) {
+                    carried.push(*raw);
                 }
-                if !observation.matches_step(&step) {
-                    return Err("retention food/row identity mismatch".into());
-                }
-                let outcome = outcomes
-                    .entry(*raw)
-                    .or_insert_with(|| crate::FoundationFoodOutcome::new(id, *target));
-                let consumed_before = outcome.consumption_events;
-                let event = outcome.observe(observation, &step.patch);
-                if event.acquisition.is_some() || outcome.consumption_events != consumed_before {
-                    meals += usize::from(event.nourished);
-                    events.push(serde_json::json!({"target":raw,"before":before,"after":observation.after,
-                        "nutrition_before":nutrition,"hazard_pain_before":hazard_pain,
-                        "acquired":event.acquisition.is_some(),"consumed":outcome.consumption_events != consumed_before,
-                        "nourished":event.nourished}));
+                check!(obs.matches_step(&step), "retention food/row identity mismatch");
+                let out_c = outcomes.entry(*raw).or_insert_with(|| FoundationFoodOutcome::new(id, *target));
+                let prev_c = out_c.consumption_events;
+                let ev = out_c.observe(obs, &step.patch);
+                if ev.acquisition.is_some() || out_c.consumption_events != prev_c {
+                    meals += usize::from(ev.nourished);
+                    events.push(json!({"target":raw,"before":before,"after":obs.after,"nutrition_before":nut,
+                        "hazard_pain_before":pain,"acquired":ev.acquisition.is_some(),
+                        "consumed":out_c.consumption_events != prev_c,"nourished":ev.nourished}));
                 }
             }
-            // Read only the CPU snapshot already captured for this inference boundary.
-            // No additional GPU dispatch/readback or sampler advancement is performed.
             let row = if observer.is_some() {
-                serde_json::json!({"row": rows, "organism":id.raw(), "decision_tick":before_tick.raw(),
-                    "outcome_tick":after_tick.raw(), "food_events":events, "teacher_heard":heard})
+                json!({"row":rows,"organism":id.raw(),"decision_tick":t0.raw(),"outcome_tick":t1.raw(),
+                    "food_events":events,"teacher_heard":heard})
             } else {
-                let motor_snapshot = &step.after_inference;
-                let activation = crate::foundation_training::snapshot_activation(motor_snapshot)?;
-                let decoder = motor_snapshot.phenotype.candidate_decoder();
-                let motor_start = usize::try_from(decoder.motor_start())
-                    .map_err(|_| "retention motor start conversion overflow")?;
-                let motor_width = usize::from(decoder.motor_width());
-                let motor_end = motor_start
-                    .checked_add(motor_width)
-                    .ok_or("retention motor range overflow")?;
-                let motor_activations = activation
-                    .get(motor_start..motor_end)
-                    .ok_or("retention motor range outside captured activation bank")?;
-                // Observer-only copies of already captured GPU behavior and native candidates.
-                // This adds no dispatch, sampling, selection, or biological work. The receipt
-                // contains logits, candidate-major decoder inputs/stride, masks, factor log
-                // probabilities, sampling identity, and representative/motor indices. Invalid
-                // logits serialize as null; the receipt's masks identify eligible candidates.
-                // Keep this inside the existing cumulative MAX_TRACE_BYTES check below.
-                serde_json::json!({"row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),
-                "outcome_tick":after_tick.raw(),"frame_digest":step.frame.frame_digest(),
-                "selected_action":step.patch.decision().selected_action,"selected_bundle":step.patch.selected_bundle(),
-                "physical":step.patch.outcome().physical,"joint_physical":step.patch.outcome().joint,
-                "physiology":physiology(&measured),"food_events":events,"teacher_heard":heard,
-                "observer_sealed_sensory":observer_sealed_sensory(
-                    &step.patch.pre_action().perception().sensory().channels),
-                "observer_food_ownership":{
-                    "schema_version":1,
-                    "scope":"food_entities_present_before_tick",
-                    "decision_tick":before_tick.raw(),
-                    "outcome_tick":after_tick.raw(),
-                    "learner_carried_food_ids_after":learner_carried_food_ids,
-                    "entities":food_ownership
-                },
-                "on_policy_log_probability":step.behavior.on_policy_log_probability()?,
-                "observer_policy_diagnostics":{
-                    "schema_version":1,
-                    "behavior":&step.behavior,
-                    "candidates":step.frame.candidates(),
-                    "motor_snapshot":{
-                        "source":"after_inference_active_activation_bank",
-                        "motor_start":decoder.motor_start(),
-                        "motor_width":decoder.motor_width(),
-                        "activations":motor_activations,
-                        "tick":motor_snapshot.tick,
-                        "active_activation_side":motor_snapshot.active_activation_side,
-                        "logical_dispatch_generation":motor_snapshot.logical_dispatch_generation,
-                        "active_weight_generation":motor_snapshot.active_weight_generation,
-                        "active_weight_bank":motor_snapshot.active_weight_bank
-                    }
-                },
-                "cognitive_work":step.patch.cognitive_work(),"full_outcome":step.patch.outcome(),
-                "observer_pose_before":before_pose,"observer_pose_after":after_pose,
-                "observer_diagnostics_not_biologically_charged":true})
+                build_full_row(rows, id, (t0, t1), (p0, p1), &step, &measured, (events, f_own, carried, heard))?
             };
             let mut bytes = serde_json::to_vec(&row)?;
             bytes.push(b'\n');
-            rows_bytes = rows_bytes
-                .checked_add(bytes.len())
-                .ok_or("retention trace size overflow")?;
-            if rows_bytes > MAX_TRACE_BYTES {
-                return Err("retention trace byte bound exceeded".into());
-            }
-            rows_writer.write_all(&bytes)?;
-            rows_writer.flush()?;
+            rows_bytes = rows_bytes.checked_add(bytes.len()).ok_or("retention trace size overflow")?;
+            check!(rows_bytes <= MAX_TRACE_BYTES, "retention trace byte bound exceeded");
+            rows_w.write_all(&bytes)?;
+            rows_w.flush()?;
             rows_hash.update(&bytes);
             rows += 1;
         }
-        if let Some(e) = tick_error {
+        if let Some(e) = tick_err {
             error = Some(e);
             break "runtime_error";
         }
-        if !runtime.last_memory_preparation_errors().is_empty()
-            || !runtime.last_post_seal_learning_failures().is_empty()
-        {
+        if !rt.last_memory_preparation_errors().is_empty() || !rt.last_post_seal_learning_failures().is_empty() {
             error = Some("ordinary sealed private learning rejected".into());
             break "private_learning_error";
         }
         if !cue_free {
             break "teacher_cue_observed";
         }
-        if !prior_matches(&runtime) {
+        if !prior_matches(&rt, prior_backend) {
             error = Some("prior differs from the declared stage mode".into());
             break "prior_error";
         }
-        if after_tick == before_tick {
-            // External GPU polling backoff: this is not organism rest or a world tick.
+        if t1 == t0 {
             std::thread::sleep(Duration::from_millis(1));
-        } else if let Some(started) = iteration_started {
-            // Stage-local wall pacing leaves the ordinary biological cadence
-            // and decision budget intact while an optional provider works.
-            std::thread::sleep(tick_duration.saturating_sub(started.elapsed()));
+        } else if let Some(s) = iter_start {
+            std::thread::sleep(tick_dur.saturating_sub(s.elapsed()));
         }
     };
     if let Some(stage) = observer {
         receipt["interval_evidence"] = stage.finish()?;
     }
-    rows_writer.flush()?;
+    rows_w.flush()?;
     sync_rows.sync_all()?;
-    drop(rows_writer);
-    let alive = runtime
-        .world()
-        .organism_registry()
-        .get(id)
-        .is_some_and(|r| r.lifecycle().is_alive());
-    let mut base_unchanged =
-        alive && runtime.live_foundation_compiler_inputs(id)? == &baseline.handoff.compiler_inputs;
-    let prior_valid = prior_matches(&runtime);
+    drop(rows_w);
+    let alive = is_alive(rt.world(), id);
+    let mut base_unchanged = alive && rt.live_foundation_compiler_inputs(id)? == &baseline.handoff.compiler_inputs;
+    let prior_valid = prior_matches(&rt, prior_backend);
+    let prior_was_off = prior_off(rt.semantic_prior_metrics());
+    let prior_metrics = serde_json::to_value(rt.semantic_prior_metrics())?;
+    let sampling_after = serde_json::to_value(rt.foundation_training_sampling_state())?;
+    let world_ticks = rt.world().tick().raw().saturating_sub(source_tick);
     let unchanged = fs::read(&source)? == original
         && actor_sha == digest(&serde_json::to_vec(&baseline.handoff.actor)?)
         && value_sha == digest(&serde_json::to_vec(&baseline.handoff.value)?);
-    receipt["status"] = serde_json::json!("finished");
-    receipt["stop_reason"] = serde_json::json!(stop);
-    receipt["error"] = serde_json::json!(error);
-    receipt["gpu_restored"] = serde_json::json!(true);
-    receipt["neural_execution"] = serde_json::json!(calls > 0);
-    receipt["captured_decisions"] = serde_json::json!(rows);
-    receipt["world_ticks"] = serde_json::json!(runtime
-        .world()
-        .tick()
-        .raw()
-        .saturating_sub(source_world_tick));
-    receipt["control_calls"] = serde_json::json!(calls);
-    receipt["alive"] = serde_json::json!(alive);
-    receipt["cue_free"] = serde_json::json!(cue_free);
-    receipt["source_unchanged"] = serde_json::json!(unchanged);
-    receipt["saved_policy_base_unchanged"] = serde_json::json!(base_unchanged);
-    receipt["prior_remained_off"] = serde_json::json!(prior_off(runtime.semantic_prior_metrics()));
-    if let Some(backend) = prior_backend {
-        receipt["prior_mode"] = serde_json::json!(backend);
-    }
-    receipt["prior_metrics"] = serde_json::to_value(runtime.semantic_prior_metrics())?;
-    receipt["sampling_after"] = serde_json::to_value(runtime.foundation_training_sampling_state())?;
-    receipt["nourished_meals"] = serde_json::json!(meals);
-    receipt["food_outcomes"] = serde_json::to_value(outcomes.values().collect::<Vec<_>>())?;
-    receipt["rows_file"] = serde_json::json!("rows.jsonl");
-    receipt["rows_sha256"] = serde_json::json!(format!("{:x}", rows_hash.finalize()));
-    // Release the pre-reserved capacity only for final durable publication.
-    drop(final_headroom);
-    let request_digest = if let Some(stage) = receipt.get("stage") {
-        digest(&serde_json::to_vec(&(
-            &request,
-            &stage["recipe"],
-            &receipt["interval_evidence"],
-        ))?)
+    drop(headroom);
+    let req_digest = if let Some(st) = receipt.get("stage") {
+        digest(&serde_json::to_vec(&(&request, &st["recipe"], &receipt["interval_evidence"]))?)
     } else {
         digest(&serde_json::to_vec(&request)?)
     };
-    let endpoint = preserve_endpoint(
-        &mut runtime,
-        &baseline,
-        &baseline_bytes,
-        &life,
-        &save_path,
-        &assets,
-        &output,
-        id,
-        source_world_tick,
-        request.evaluation_nonce,
-        sampling_temperature,
-        &request_digest,
+    let ep = preserve_endpoint(
+        &mut rt,
+        &EndpointSpec {
+            baseline: &baseline,
+            baseline_bytes: &baseline_bytes,
+            life: &life,
+            save_path: &save_path,
+            assets: &assets,
+            output: &output,
+            organism: id,
+            start_tick: source_tick,
+            nonce: request.evaluation_nonce,
+            temperature,
+            request_sha256: &req_digest,
+            finalization_deadline: request.finalization_deadline_unix_seconds.unwrap_or(request.deadline_unix_seconds),
+        },
         endpoint_seeds,
-        request
-            .finalization_deadline_unix_seconds
-            .unwrap_or(request.deadline_unix_seconds),
     );
-    let endpoint_preserved = endpoint.as_ref().is_ok_and(zero_step_preservation_valid);
-    // A terminal copy is accepted only after the native final closure binds
-    // its exact frozen compiler/heads; death itself is not an integrity veto.
-    if !alive && endpoint_preserved {
+    let ep_ok = ep.as_ref().is_ok_and(zero_step_preservation_valid);
+    if !alive && ep_ok {
         base_unchanged = true;
     }
-    receipt["saved_policy_base_unchanged"] = serde_json::json!(base_unchanged);
-    match endpoint {
-        Ok(value) => receipt["final_endpoint"] = value,
-        Err(e) => receipt["final_endpoint_error"] = serde_json::json!(e.to_string()),
+    let cov = matches!(stop, "decision_limit" | "world_tick_limit" | "natural_death" | "restore_only");
+    let valid = error.is_none() && base_unchanged && prior_valid && unchanged && cue_free && ep_ok;
+    let qual = cov && valid;
+    merge(
+        &mut receipt,
+        json!({
+            "status":"finished","stop_reason":stop,"error":error,"gpu_restored":true,
+            "neural_execution":calls > 0,"captured_decisions":rows,"world_ticks":world_ticks,
+            "control_calls":calls,"alive":alive,"cue_free":cue_free,"source_unchanged":unchanged,
+            "saved_policy_base_unchanged":base_unchanged,"prior_remained_off":prior_was_off,
+            "prior_metrics":prior_metrics,"sampling_after":sampling_after,"nourished_meals":meals,
+            "food_outcomes":outcomes.values().collect::<Vec<_>>(),"rows_file":"rows.jsonl",
+            "rows_sha256":format!("{:x}", rows_hash.finalize()),"coverage_complete":cov,
+            "measurement_valid":valid,"qualified":qual,"retention_demonstrated":qual && alive && meals > 0,
+            "retention_scope":"Frozen-head native observation after optional direct-weight edit; moving prey is moving-food proxy; single-layout outcomes are not generalization"
+        }),
+    );
+    if let Some(b) = prior_backend {
+        receipt["prior_mode"] = json!(b);
     }
-    receipt["coverage_complete"] = serde_json::json!(matches!(
-        stop,
-        "decision_limit" | "world_tick_limit" | "natural_death" | "restore_only"
-    ));
-    receipt["measurement_valid"] = serde_json::json!(
-        error.is_none()
-            && base_unchanged
-            && prior_valid
-            && unchanged
-            && cue_free
-            && endpoint_preserved
-    );
-    receipt["retention_scope"] = serde_json::json!("Frozen-head native observation after optional direct-weight edit; moving prey is moving-food proxy; single-layout outcomes are not generalization");
-    let complete = matches!(
-        stop,
-        "decision_limit" | "world_tick_limit" | "natural_death" | "restore_only"
-    ) && error.is_none()
-        && base_unchanged
-        && prior_valid;
-    receipt["qualified"] =
-        serde_json::json!(qualified(complete, unchanged, cue_free, endpoint_preserved));
-    receipt["retention_demonstrated"] = serde_json::json!(
-        qualified(complete, unchanged, cue_free, endpoint_preserved) && alive && meals > 0
-    );
-    alife_storage::write(
-        output.join("retention.json"),
-        serde_json::to_vec_pretty(&receipt)?,
-    )?;
+    match ep {
+        Ok(v) => receipt["final_endpoint"] = v,
+        Err(e) => receipt["final_endpoint_error"] = json!(e.to_string()),
+    }
+    alife_storage::write(output.join("retention.json"), serde_json::to_vec_pretty(&receipt)?)?;
     Ok(receipt)
 }

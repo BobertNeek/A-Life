@@ -28,18 +28,12 @@ pub struct LocomotionLimits {
 }
 impl Default for LocomotionLimits {
     fn default() -> Self {
-        Self {
-            body_radius: 0.2,
-            max_slope: 0.85,
-            max_wading_depth: 0.6,
-        }
+        Self { body_radius: 0.2, max_slope: 0.85, max_wading_depth: 0.6 }
     }
 }
 impl LocomotionLimits {
     pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if [self.body_radius, self.max_slope, self.max_wading_depth]
-            .into_iter()
-            .any(|v| !v.is_finite() || v < 0.0)
+        if [self.body_radius, self.max_slope, self.max_wading_depth].into_iter().any(|v| !v.is_finite() || v < 0.0)
             || self.body_radius > 64.0
         {
             return Err(ScaffoldContractError::InvalidId);
@@ -61,21 +55,6 @@ pub struct WorldTerrain {
     limits: LocomotionLimits,
 }
 
-struct Fnv1aWriter(u64);
-
-impl std::io::Write for Fnv1aWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for &byte in bytes {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 impl TerrainSurface {
     fn matches_data_bits(&self, data: &TerrainData) -> bool {
         self.width == data.width
@@ -84,18 +63,13 @@ impl TerrainSurface {
             && self.origin_z.to_bits() == data.origin_z.to_bits()
             && self.spacing.to_bits() == data.spacing.to_bits()
             && self.water_level.map(f32::to_bits) == data.water_level.map(f32::to_bits)
-            && self
-                .heights
-                .iter()
-                .map(|height| height.to_bits())
-                .eq(data.heights.iter().map(|height| height.to_bits()))
+            && self.heights.iter().map(|height| height.to_bits()).eq(data.heights.iter().map(|height| height.to_bits()))
             && self
                 .obstacles
                 .iter()
                 .map(|bounds| bounds.map(f32::to_bits))
                 .eq(data.obstacles.iter().map(|bounds| bounds.map(f32::to_bits)))
     }
-
     pub fn from_data(data: TerrainData) -> Result<Self, ScaffoldContractError> {
         let invalid = || ScaffoldContractError::InvalidId;
         let count = data.width.checked_mul(data.depth).ok_or_else(invalid)?;
@@ -112,13 +86,14 @@ impl TerrainSurface {
             || !(data.origin_z + (data.depth - 1) as f32 * data.spacing).is_finite()
             || data.heights.iter().any(|h| !h.is_finite())
             || data.water_level.is_some_and(|v| !v.is_finite())
-            || data.obstacles.iter().any(|b| {
-                b.iter().any(|v| !v.is_finite()) || b[0] >= b[2] || b[1] >= b[3] || b[4] >= b[5]
-            })
+            || data
+                .obstacles
+                .iter()
+                .any(|b| b.iter().any(|v| !v.is_finite()) || b[0] >= b[2] || b[1] >= b[3] || b[4] >= b[5])
         {
             return Err(invalid());
         }
-        let mut hasher = Fnv1aWriter(0xcbf29ce484222325);
+        let mut hasher = crate::persistence::Fnv1aWriter::new();
         serde_json::to_writer(&mut hasher, &data).map_err(|_| invalid())?;
         let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, b) in data.obstacles.iter().enumerate() {
@@ -129,9 +104,7 @@ impl TerrainSurface {
                 (b[3] / CELL).floor() as i32,
             );
             // Bound index construction for malformed/extreme imported bounds.
-            if (i64::from(x1) - i64::from(x0) + 1).saturating_mul(i64::from(z1) - i64::from(z0) + 1)
-                > 1_000_000
-            {
+            if (i64::from(x1) - i64::from(x0) + 1).saturating_mul(i64::from(z1) - i64::from(z0) + 1) > 1_000_000 {
                 return Err(invalid());
             }
             for z in z0..=z1 {
@@ -149,7 +122,7 @@ impl TerrainSurface {
             heights: data.heights,
             obstacles: data.obstacles,
             water_level: data.water_level,
-            digest: hasher.0,
+            digest: hasher.finish(),
             cells,
         })
     }
@@ -171,42 +144,26 @@ impl WorldTerrain {
     pub fn new(data: TerrainData, limits: LocomotionLimits) -> Result<Self, ScaffoldContractError> {
         limits.validate()?;
         let surface = Arc::new(TerrainSurface::from_data(data)?);
-        Ok(Self {
-            binding: TerrainBinding {
-                version: 2,
-                digest: surface.digest,
-            },
-            surface,
-            limits,
-        })
+        Ok(Self { binding: TerrainBinding { version: 2, digest: surface.digest }, surface, limits })
     }
     pub fn restore(
         binding: Option<TerrainBinding>,
         state: Option<&TerrainState>,
     ) -> Result<Option<Self>, ScaffoldContractError> {
         let Some(binding) = binding else {
-            return if state.is_none() {
-                Ok(None)
-            } else {
-                Err(ScaffoldContractError::InvalidId)
-            };
+            return if state.is_none() { Ok(None) } else { Err(ScaffoldContractError::InvalidId) };
         };
         binding.validate()?;
         let state = state.ok_or(ScaffoldContractError::InvalidId)?;
-        let cached = [
-            crate::island::cached_island_terrain(),
-            crate::island::cached_island_v2_terrain(),
-        ];
-        if let Some(island) = cached.into_iter().flatten().find(|island| {
-            binding == island.binding && island.surface.matches_data_bits(&state.data)
-        }) {
+        let cached = [crate::island::cached_island_terrain(), crate::island::cached_island_v2_terrain()];
+        if let Some(island) = cached
+            .into_iter()
+            .flatten()
+            .find(|island| binding == island.binding && island.surface.matches_data_bits(&state.data))
+        {
             // The saved data matches a previously validated surface bit for bit.
             state.locomotion.validate()?;
-            return Ok(Some(Self {
-                surface: Arc::clone(&island.surface),
-                binding,
-                limits: state.locomotion,
-            }));
+            return Ok(Some(Self { surface: Arc::clone(&island.surface), binding, limits: state.locomotion }));
         }
         let result = Self::new(state.data.clone(), state.locomotion)?;
         if result.binding != binding {
@@ -230,10 +187,7 @@ impl WorldTerrain {
         self.limits
     }
     pub fn state(&self) -> TerrainState {
-        TerrainState {
-            data: self.surface.data(),
-            locomotion: self.limits,
-        }
+        TerrainState { data: self.surface.data(), locomotion: self.limits }
     }
     pub fn walkable(&self, x: f32, z: f32) -> bool {
         self.surface.walkable_with(x, z, self.limits)
@@ -256,10 +210,8 @@ mod tests {
     use super::*;
     use crate::HeadlessScenarioBuilder;
     use alife_core::{
-        ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, OrganismId,
-        PhysicalContactKind,
+        ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, OrganismId, PhysicalContactKind,
     };
-
     pub(crate) fn data() -> TerrainData {
         TerrainData {
             width: 2,
@@ -290,10 +242,7 @@ mod tests {
     }
     #[test]
     fn selected_terrain_controls_placement_movement_and_obstacles() {
-        let base = HeadlessScenarioBuilder::new(17)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let base = HeadlessScenarioBuilder::new(17).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
         let mut a = base.clone();
         let mut b = base;
         let first = WorldTerrain::new(data(), LocomotionLimits::default()).unwrap();
@@ -301,10 +250,8 @@ mod tests {
         other.heights = vec![10.0, 12.0, 10.0, 12.0];
         other.obstacles = vec![[1002.0, 2000.0, 1002.05, 2010.0, 10.0, 14.0]];
         let second = WorldTerrain::new(other, LocomotionLimits::default()).unwrap();
-        a.enable_terrain_for_new_game(first, Vec3f::new(1001.0, 0.0, 2001.0))
-            .unwrap();
-        b.enable_terrain_for_new_game(second, Vec3f::new(1001.0, 0.0, 2001.0))
-            .unwrap();
+        a.enable_terrain_for_new_game(first, Vec3f::new(1001.0, 0.0, 2001.0)).unwrap();
+        b.enable_terrain_for_new_game(second, Vec3f::new(1001.0, 0.0, 2001.0)).unwrap();
         let id = a.entity_id("walker").unwrap();
         assert_eq!(a.entity(id).unwrap().position.y, 2.0);
         assert!((b.entity(id).unwrap().position.y - 10.2).abs() < 0.001);
@@ -312,36 +259,20 @@ mod tests {
             let result = world.apply_command(&command(1001.3)).unwrap();
             assert!(result.execution.succeeded);
             let p = world.entity(id).unwrap().position;
-            assert_eq!(
-                Some(p.y),
-                world.terrain().unwrap().surface().height(p.x, p.z)
-            );
+            assert_eq!(Some(p.y), world.terrain().unwrap().surface().height(p.x, p.z));
         }
         for world in [&mut a, &mut b] {
-            world
-                .editor_move_object(id, Vec3f::new(1001.75, 0.0, 2001.0))
-                .unwrap();
+            world.editor_move_object(id, Vec3f::new(1001.75, 0.0, 2001.0)).unwrap();
         }
-        assert!(
-            a.apply_command(&command(1002.0))
-                .unwrap()
-                .execution
-                .succeeded
-        );
+        assert!(a.apply_command(&command(1002.0)).unwrap().execution.succeeded);
         let before = b.entity(id).unwrap().position;
         let blocked = b.apply_command(&command(1002.0)).unwrap();
         assert!(!blocked.execution.succeeded);
-        assert_eq!(
-            blocked.execution.physical.contact,
-            PhysicalContactKind::Blocked
-        );
+        assert_eq!(blocked.execution.physical.contact, PhysicalContactKind::Blocked);
         assert_eq!(b.entity(id).unwrap().position, before);
-        a.editor_move_object(id, Vec3f::new(1004.0, -999.0, 2004.0))
-            .unwrap();
+        a.editor_move_object(id, Vec3f::new(1004.0, -999.0, 2004.0)).unwrap();
         assert_eq!(a.entity(id).unwrap().position.y, 2.0);
-        assert!(b
-            .editor_move_object(id, Vec3f::new(1002.0, 0.0, 2004.0))
-            .is_err());
+        assert!(b.editor_move_object(id, Vec3f::new(1002.0, 0.0, 2004.0)).is_err());
     }
     #[test]
     fn invalid_terrain_is_rejected_and_clones_share_samples() {
@@ -349,18 +280,9 @@ mod tests {
         assert!(Arc::ptr_eq(world.surface(), world.clone().surface()));
         for broken in [
             TerrainData { width: 1, ..data() },
-            TerrainData {
-                spacing: 0.0,
-                ..data()
-            },
-            TerrainData {
-                heights: vec![f32::NAN; 4],
-                ..data()
-            },
-            TerrainData {
-                obstacles: vec![[0.0; 6]],
-                ..data()
-            },
+            TerrainData { spacing: 0.0, ..data() },
+            TerrainData { heights: vec![f32::NAN; 4], ..data() },
+            TerrainData { obstacles: vec![[0.0; 6]], ..data() },
         ] {
             assert!(WorldTerrain::new(broken, Default::default()).is_err());
         }

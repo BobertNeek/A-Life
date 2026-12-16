@@ -1,12 +1,11 @@
 //! Evaluation-only adapter. Ancestry authentication remains the caller's responsibility.
 use alife_core::{
-    BrainCapacityClass, BrainPhenotype, FoundationWeightAsset, PhenotypeCompiler,
-    PhenotypeCompilerInputs, TrainingStageManifest,
+    BrainCapacityClass, BrainPhenotype, FoundationWeightAsset, PhenotypeCompiler, PhenotypeCompilerInputs,
+    TrainingStageManifest,
 };
 use alife_training::{
     merge_founder_branches, merge_founder_branches_with_policy, native_receipt::sha256,
-    resolve_isolated_training_output, FoundationTrainerCheckpoint, FounderMergeBranch,
-    FounderMergeConflictPolicy,
+    resolve_isolated_training_output, FoundationTrainerCheckpoint, FounderMergeBranch, FounderMergeConflictPolicy,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -55,36 +54,36 @@ fn load(source: &Source, pins: &mut BTreeMap<String, String>) -> Result<Saved> {
             PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048())
                 .map_err(|e| format!("compile_validated {}: {e:?}", path.display()))?
         }
-        _ => {
-            return Err("each source requires exactly one phenotype or compiler_inputs file".into())
-        }
+        _ => return Err("each source requires exactly one phenotype or compiler_inputs file".into()),
     };
     let saved = Saved {
         phenotype,
         asset: FoundationWeightAsset::decode_canonical(&read(&source.foundation, pins)?)?,
         actor: serde_json::from_slice(&read(&source.actor_checkpoint, pins)?)?,
     };
-    saved
-        .asset
-        .validate_against(&saved.phenotype)
-        .map_err(|e| {
-            format!(
-                "asset.validate_against: {e:?}; asset={:?}; phenotype={:?}",
-                saved.asset.digest(),
-                saved.phenotype.phenotype_hash()
-            )
-        })?;
-    saved.actor.validate_for(&saved.phenotype, saved.asset.digest())
-        .map_err(|e| format!("actor.validate_for: {e:?}; actor phenotype={:?}; compiled phenotype={:?}; actor source={:?}; asset={:?}", saved.actor.phenotype_hash, saved.phenotype.phenotype_hash(), saved.actor.source_foundation_digest, saved.asset.digest()))?;
+    saved.asset.validate_against(&saved.phenotype).map_err(|e| {
+        format!(
+            "asset.validate_against: {e:?}; asset={:?}; phenotype={:?}",
+            saved.asset.digest(),
+            saved.phenotype.phenotype_hash()
+        )
+    })?;
+    saved.actor.validate_for(&saved.phenotype, saved.asset.digest()).map_err(|e| {
+        format!(
+            "actor.validate_for: {e:?}; actor phenotype={:?}; compiled phenotype={:?}; actor source={:?}; asset={:?}",
+            saved.actor.phenotype_hash,
+            saved.phenotype.phenotype_hash(),
+            saved.actor.source_foundation_digest,
+            saved.asset.digest()
+        )
+    })?;
     if saved
         .actor
         .weights
         .iter()
         .zip(saved.asset.weights())
         .zip(saved.phenotype.synapses())
-        .any(|((a, b), s)| {
-            a.to_bits() != b.to_bits() || a.to_bits() != s.genetic_weight().to_bits()
-        })
+        .any(|((a, b), s)| a.to_bits() != b.to_bits() || a.to_bits() != s.genetic_weight().to_bits())
     {
         return Err("actor, founder asset and compiled genetic parameters differ".into());
     }
@@ -132,16 +131,10 @@ fn merge(
     pc: &Saved,
     cpu: &Saved,
     conflict_policy: FounderMergeConflictPolicy,
-) -> Result<(
-    FoundationWeightAsset,
-    alife_training::FounderMergeReceipt,
-    Value,
-)> {
+) -> Result<(FoundationWeightAsset, alife_training::FounderMergeReceipt, Value)> {
     let parent_stage = parent.asset.manifest().training_stage();
     for (role, branch) in [("PC", pc), ("CPU", cpu)] {
-        if !same_graph(&parent.phenotype, &branch.phenotype)
-            || branch.actor.stage_mask != parent.actor.stage_mask
-        {
+        if !same_graph(&parent.phenotype, &branch.phenotype) || branch.actor.stage_mask != parent.actor.stage_mask {
             return Err("branch graph or actual stage mask differs from common parent".into());
         }
         let stage = branch.asset.manifest().training_stage();
@@ -154,16 +147,10 @@ fn merge(
     }
     let branch = |saved: &Saved| -> Result<FounderMergeBranch> {
         let stage = saved.asset.manifest().training_stage();
-        let original = FoundationWeightAsset::from_trained_weights(
-            &parent.phenotype,
-            saved.asset.weights().to_vec(),
-            stage,
-        )?;
+        let original =
+            FoundationWeightAsset::from_trained_weights(&parent.phenotype, saved.asset.weights().to_vec(), stage)?;
         if original != saved.asset {
-            return Err(
-                "original branch metadata differs from its own-stage reconstruction or is promoted"
-                    .into(),
-            );
+            return Err("original branch metadata differs from its own-stage reconstruction or is promoted".into());
         }
         let asset = FoundationWeightAsset::from_trained_weights(
             &parent.phenotype,
@@ -174,12 +161,7 @@ fn merge(
                 parent_stage.completed_stage_count(),
             ),
         )?;
-        if asset
-            .weights()
-            .iter()
-            .zip(saved.asset.weights())
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        {
+        if asset.weights().iter().zip(saved.asset.weights()).any(|(a, b)| a.to_bits() != b.to_bits()) {
             return Err("evaluation view changed original weights".into());
         }
         Ok(FounderMergeBranch {
@@ -198,13 +180,9 @@ fn merge(
         "cpu":{"original_digest":cpu.asset.digest(),"original_stage":cpu.asset.manifest().training_stage(),
             "view_digest":cpu_view.asset.digest(),"view_stage":cpu_view.asset.manifest().training_stage()}});
     let (asset, receipt) = match conflict_policy {
-        FounderMergeConflictPolicy::AncestorRevert => merge_founder_branches(
-            &parent.phenotype,
-            &parent.asset,
-            &pc_view,
-            &cpu_view,
-            &parent.actor.stage_mask,
-        )?,
+        FounderMergeConflictPolicy::AncestorRevert => {
+            merge_founder_branches(&parent.phenotype, &parent.asset, &pc_view, &cpu_view, &parent.actor.stage_mask)?
+        }
         FounderMergeConflictPolicy::Midpoint => merge_founder_branches_with_policy(
             &parent.phenotype,
             &parent.asset,
@@ -226,20 +204,14 @@ fn publish(
     let mut owned = Vec::new();
     let result = (|| {
         let asset_path = output.join("merged.alife-foundation");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&asset_path)?;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&asset_path)?;
         owned.push(asset_path);
         file.write_all(asset)?;
         file.sync_all()?;
         drop(file);
 
         let receipt_path = output.join("merge-receipt.json");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&receipt_path)?;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&receipt_path)?;
         owned.push(receipt_path);
         write_receipt(&mut file, receipt)?;
         file.sync_all()?;
@@ -265,20 +237,13 @@ fn publish(
         return if failures.is_empty() {
             Err(error)
         } else {
-            Err(io::Error::other(format!(
-                "publication failed: {error}; cleanup failed: {}",
-                failures.join("; ")
-            )))
+            Err(io::Error::other(format!("publication failed: {error}; cleanup failed: {}", failures.join("; "))))
         };
     }
     Ok(())
 }
 
-fn run(
-    request_path: &Path,
-    output: &Path,
-    conflict_policy: FounderMergeConflictPolicy,
-) -> Result<Value> {
+fn run(request_path: &Path, output: &Path, conflict_policy: FounderMergeConflictPolicy) -> Result<Value> {
     let mut pins = BTreeMap::new();
     let request: Request = serde_json::from_slice(&read(request_path, &mut pins)?)?;
     let _: Value = serde_json::from_slice(&read(&request.ancestry_audit, &mut pins)?)?;
@@ -287,9 +252,7 @@ fn run(
         .iter()
         .map(|s| {
             s.foundation.canonicalize().and_then(|p| {
-                p.parent()
-                    .map(Path::to_path_buf)
-                    .ok_or_else(|| std::io::Error::other("input has no parent"))
+                p.parent().map(Path::to_path_buf).ok_or_else(|| std::io::Error::other("input has no parent"))
             })
         })
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -322,9 +285,7 @@ fn run(
     }
     let algorithm = match merged.conflict_policy {
         FounderMergeConflictPolicy::AncestorRevert => "alife_training::merge_founder_branches",
-        FounderMergeConflictPolicy::Midpoint => {
-            "alife_training::merge_founder_branches_with_policy"
-        }
+        FounderMergeConflictPolicy::Midpoint => "alife_training::merge_founder_branches_with_policy",
     };
     let receipt = json!({"schema":1,"mode":"offline_optimizer_frozen_inference_only","ancestry_authenticated_by_tool":false,
         "ancestry_audit":request.ancestry_audit,"input_sha256":pins,"algorithm":algorithm,
@@ -336,9 +297,7 @@ fn run(
         "unique_changes":merged.unique_changes,"averaged_changes":merged.averaged_changes,
         "sign_conflicts":merged.sign_conflicts,"unchanged":merged.unchanged,"route_thresholds":merged.route_thresholds});
     let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
-    publish(&output, &encoded, &receipt_bytes, |file, bytes| {
-        file.write_all(bytes)
-    })?;
+    publish(&output, &encoded, &receipt_bytes, |file, bytes| file.write_all(bytes))?;
     Ok(receipt)
 }
 fn main() -> Result<()> {
@@ -359,10 +318,7 @@ fn main() -> Result<()> {
     };
     let result = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
-        .spawn(move || {
-            run(Path::new(&args[0]), Path::new(&args[1]), conflict_policy)
-                .map_err(|e| e.to_string())
-        })?
+        .spawn(move || run(Path::new(&args[0]), Path::new(&args[1]), conflict_policy).map_err(|e| e.to_string()))?
         .join()
         .map_err(|_| "inference merge worker panicked")??;
     println!("{}", serde_json::to_string_pretty(&result)?);

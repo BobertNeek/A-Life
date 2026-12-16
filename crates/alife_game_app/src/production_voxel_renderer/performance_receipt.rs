@@ -16,11 +16,10 @@ pub(super) fn write_phase31_performance_receipt(
             message: "Phase 3.1 baseline requires an optimized release executable".to_string(),
         });
     }
-    let source_head = std::env::var("ALIFE_PHASE31_SOURCE_HEAD").map_err(|_| {
-        GameAppShellError::InvalidProductionFrontend {
+    let source_head =
+        std::env::var("ALIFE_PHASE31_SOURCE_HEAD").map_err(|_| GameAppShellError::InvalidProductionFrontend {
             message: "Phase 3.1 baseline requires ALIFE_PHASE31_SOURCE_HEAD".to_string(),
-        }
-    })?;
+        })?;
     if source_head.len() != 40 || !source_head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(GameAppShellError::InvalidProductionFrontend {
             message: "Phase 3.1 source SHA must be a full hexadecimal Git object ID".to_string(),
@@ -28,36 +27,20 @@ pub(super) fn write_phase31_performance_receipt(
     }
     let executable_path = std::env::current_exe()?;
     let executable_blake3 = file_blake3_hex(&executable_path)?;
-    let runtime_delta = runtime
-        .performance_metrics()
-        .delta_from(metrics.runtime_baseline.unwrap_or_default());
+    let runtime_delta = runtime.performance_metrics().delta_from(metrics.runtime_baseline.unwrap_or_default());
     let scheduler_before = metrics.scheduler_baseline.unwrap_or(scheduler_final);
-    let frames_observed = scheduler_final
-        .frames_observed
-        .saturating_sub(scheduler_before.frames_observed);
-    let scheduler_completed_ticks = scheduler_final
-        .completed_ticks
-        .saturating_sub(scheduler_before.completed_ticks);
-    let scheduler_attempts = scheduler_final
-        .scheduler_attempts
-        .saturating_sub(scheduler_before.scheduler_attempts);
-    let checkpoint_publication_waits = scheduler_final
-        .checkpoint_publication_waits
-        .saturating_sub(scheduler_before.checkpoint_publication_waits);
-    let checkpoint_failed_waits = scheduler_final
-        .checkpoint_failed_waits
-        .saturating_sub(scheduler_before.checkpoint_failed_waits);
-    let deferred_catch_up_ticks = scheduler_final
-        .deferred_catch_up_ticks
-        .saturating_sub(scheduler_before.deferred_catch_up_ticks);
-    let dropped_ticks = scheduler_final
-        .catch_up_ticks_dropped
-        .saturating_sub(scheduler_before.catch_up_ticks_dropped);
-    let completed_world_ticks = final_world_tick.saturating_sub(
-        metrics
-            .measurement_start_world_tick
-            .unwrap_or(final_world_tick),
-    );
+    let frames_observed = scheduler_final.frames_observed.saturating_sub(scheduler_before.frames_observed);
+    let scheduler_completed_ticks = scheduler_final.completed_ticks.saturating_sub(scheduler_before.completed_ticks);
+    let scheduler_attempts = scheduler_final.scheduler_attempts.saturating_sub(scheduler_before.scheduler_attempts);
+    let checkpoint_publication_waits =
+        scheduler_final.checkpoint_publication_waits.saturating_sub(scheduler_before.checkpoint_publication_waits);
+    let checkpoint_failed_waits =
+        scheduler_final.checkpoint_failed_waits.saturating_sub(scheduler_before.checkpoint_failed_waits);
+    let deferred_catch_up_ticks =
+        scheduler_final.deferred_catch_up_ticks.saturating_sub(scheduler_before.deferred_catch_up_ticks);
+    let dropped_ticks = scheduler_final.catch_up_ticks_dropped.saturating_sub(scheduler_before.catch_up_ticks_dropped);
+    let completed_world_ticks =
+        final_world_tick.saturating_sub(metrics.measurement_start_world_tick.unwrap_or(final_world_tick));
     let elapsed_seconds = elapsed.as_secs_f64().max(0.001);
     validate_phase31_performance_authority(
         schedule_failed,
@@ -70,21 +53,12 @@ pub(super) fn write_phase31_performance_receipt(
     )
     .map_err(|message| GameAppShellError::InvalidProductionFrontend { message })?;
     let gpu_inference_ns = metrics.gpu_samples.iter().fold(0_u64, |total, sample| {
-        total.saturating_add(gpu_timestamp_ns(
-            sample.inference_timestamp_ticks,
-            sample.timestamp_period_ns_q24,
-        ))
+        total.saturating_add(gpu_timestamp_ns(sample.inference_timestamp_ticks, sample.timestamp_period_ns_q24))
     });
     let gpu_plasticity_ns = metrics.gpu_samples.iter().fold(0_u64, |total, sample| {
-        total.saturating_add(gpu_timestamp_ns(
-            sample.plasticity_timestamp_ticks,
-            sample.timestamp_period_ns_q24,
-        ))
+        total.saturating_add(gpu_timestamp_ns(sample.plasticity_timestamp_ticks, sample.timestamp_period_ns_q24))
     });
-    let frame_total_ns = metrics
-        .frame_ns
-        .iter()
-        .fold(0_u64, |total, value| total.saturating_add(*value));
+    let frame_total_ns = metrics.frame_ns.iter().fold(0_u64, |total, value| total.saturating_add(*value));
     let measured_update_ns = metrics
         .input_cpu_ns
         .saturating_add(metrics.live_gpu_tick_cpu_ns)
@@ -100,9 +74,8 @@ pub(super) fn write_phase31_performance_receipt(
         .saturating_add(runtime_delta.preparation_topology_concept_wall_ns)
         .saturating_add(runtime_delta.preparation_gpu_upload_wall_ns)
         .saturating_add(runtime_delta.preparation_checkpoint_publication_wall_ns);
-    let preparation_residual_ns = runtime_delta
-        .perception_sleep_preparation_wall_ns
-        .saturating_sub(measured_preparation_ns);
+    let preparation_residual_ns =
+        runtime_delta.perception_sleep_preparation_wall_ns.saturating_sub(measured_preparation_ns);
     let sleep_journal_publication_stages = serde_json::json!({
         "current_journal_load_validation_ns": runtime_delta.sleep_journal_current_load_validation_wall_ns,
         "merge_ns": runtime_delta.sleep_journal_merge_wall_ns,
@@ -370,10 +343,7 @@ pub(super) fn write_phase31_performance_receipt(
         .insert("persistence_shutdown".to_string(), persistence_shutdown);
     let root = PathBuf::from(PHASE31_PERFORMANCE_ARTIFACT_DIR);
     fs::create_dir_all(&root)?;
-    let path = root.join(format!(
-        "phase31-before-release-population-{}.json",
-        metrics.population
-    ));
+    let path = root.join(format!("phase31-before-release-population-{}.json", metrics.population));
     fs::write(&path, serde_json::to_string_pretty(&receipt)?)?;
     Ok(path)
 }

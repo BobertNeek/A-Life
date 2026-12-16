@@ -2,8 +2,8 @@
 
 use alife_core::OrganismId;
 use alife_world::{
-    HabitatActor, HabitatAuthorityError, HabitatBreedingKind, HabitatBreedingReceipt,
-    HabitatBreedingRequest, HabitatId, HeadlessWorld,
+    HabitatActor, HabitatAuthorityError, HabitatBreedingKind, HabitatBreedingReceipt, HabitatBreedingRequest,
+    HabitatId, HeadlessWorld,
 };
 
 pub fn produce_habitat_lab_explicit_breed_receipt(
@@ -12,14 +12,12 @@ pub fn produce_habitat_lab_explicit_breed_receipt(
     habitat_id: HabitatId,
     second_parent: OrganismId,
 ) -> Result<HabitatBreedingReceipt, HabitatAuthorityError> {
-    world
-        .habitat_authority()
-        .authorize_breeding(HabitatBreedingRequest {
-            habitat_id,
-            first_parent,
-            second_parent,
-            kind: HabitatBreedingKind::Explicit,
-            actor: HabitatActor::Player,
-            tick: world.tick(),
-        })
+    world.habitat_authority().authorize_breeding(HabitatBreedingRequest {
+        habitat_id,
+        first_parent,
+        second_parent,
+        kind: HabitatBreedingKind::Explicit,
+        actor: HabitatActor::Player,
+        tick: world.tick(),
+    })
 }

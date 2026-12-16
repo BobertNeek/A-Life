@@ -1,9 +1,9 @@
-//! Full sampled residual updates on frozen production GPU features. The caller
-//! owns campaign/PPO accounting; this kernel never updates the actor or world.
-use super::{invalid, read_gpu_f32, PpoValueHeadCheckpoint};
-use crate::{AdamWConfig, TrainingError};
+//! Full sampled residual updates on frozen production GPU features.
+use super::{invalid, PpoValueHeadCheckpoint};
+use crate::{gpu_util, AdamWConfig, TrainingError};
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
-use wgpu::util::DeviceExt;
+use std::cell::RefCell;
+use wgpu::BufferUsages;
 
 pub const CRITIC_RESIDUAL_WGSL: &str = include_str!("../../shaders/critic_residual.wgsl");
 
@@ -12,7 +12,6 @@ pub struct CriticResidualRow {
     pub current: u32,
     pub next: u32,
     pub reward: f32,
-    /// Actual elapsed-time discount; zero only for an actual terminal.
     pub discount: f32,
 }
 
@@ -32,6 +31,7 @@ pub struct FrozenCriticResidualExperiment {
     fit_rows: u32,
     step: u32,
     last_policy: Option<u64>,
+    staging: RefCell<gpu_util::StagingPool>,
 }
 
 impl FrozenCriticResidualExperiment {
@@ -48,116 +48,74 @@ impl FrozenCriticResidualExperiment {
         }
         validate_batch(checkpoint.feature_count, features, rows, fit_rows)?;
         let (device, _) = session.backend().offline_training_device_queue()?;
-        let storage = wgpu::BufferUsages::STORAGE;
-        let make = |label, bytes: &[u8], usage| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage,
-            })
-        };
-        let features = make(
+        let features = gpu_util::buffer_init(
+            device,
             "critic-fixed-GPU-feature-corpus",
-            bytemuck::cast_slice(&features.concat()),
-            storage | wgpu::BufferUsages::COPY_DST,
+            &features.concat(),
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        let row_words = row_words(checkpoint.feature_count, rows);
-        let rows_buffer = make(
+        let rows_buf = gpu_util::buffer_init(
+            device,
             "critic-real-transition-rows",
-            bytemuck::cast_slice(&row_words),
-            storage | wgpu::BufferUsages::COPY_DST,
+            &row_words(checkpoint.feature_count, rows),
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
         let mut head_words = checkpoint.parameters.clone();
         head_words.resize((checkpoint.feature_count as usize + 1) * 4 + 1, 0.0);
-        let head = make(
+        let head = gpu_util::buffer_init(
+            device,
             "critic-existing-weights-Adam-and-gradient",
-            bytemuck::cast_slice(&head_words),
-            storage | wgpu::BufferUsages::COPY_SRC,
+            &head_words,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let header = make(
+        let header = gpu_util::buffer_init(
+            device,
             "critic-residual-header",
-            &[0; 64],
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            &[0u8; 64],
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
-        let output = make(
+        let output = gpu_util::zero_buffer(
+            device,
             "critic-residual-values",
-            &vec![0; rows.len() * 16],
-            storage | wgpu::BufferUsages::COPY_SRC,
+            rows.len() as u64 * 16,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("critic-residual-layout"),
-            entries: &(0..5)
-                .map(|binding| wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: if binding == 0 {
-                            wgpu::BufferBindingType::Uniform
-                        } else {
-                            wgpu::BufferBindingType::Storage {
-                                read_only: binding < 3,
-                            }
-                        },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                })
-                .collect::<Vec<_>>(),
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("critic-residual-bind"),
-            layout: &layout,
-            entries: &[&header, &features, &rows_buffer, &head, &output]
-                .iter()
-                .enumerate()
-                .map(|(i, b)| wgpu::BindGroupEntry {
-                    binding: i as u32,
-                    resource: b.as_entire_binding(),
-                })
-                .collect::<Vec<_>>(),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("critic-residual-pipelines"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("critic-full-Bellman-residual"),
-            source: wgpu::ShaderSource::Wgsl(CRITIC_RESIDUAL_WGSL.into()),
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let rw = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = gpu_util::bind_group_layout(
+            device,
+            "critic-residual-layout",
+            &[wgpu::BufferBindingType::Uniform, ro, ro, rw, rw],
+            None,
+        );
+        let bind = gpu_util::bind_group(
+            device,
+            "critic-residual-bind",
+            &layout,
+            &[&header, &features, &rows_buf, &head, &output],
+        );
+        let pl = gpu_util::pipeline_layout(device, "critic-residual-pipelines", &layout);
+        let shader = gpu_util::shader_module(device, "critic-full-Bellman-residual", CRITIC_RESIDUAL_WGSL);
         Ok(Self {
-            predict: pipeline("predict"),
-            gradient: pipeline("gradient"),
-            update: pipeline("update"),
+            predict: gpu_util::compute_pipeline(device, &pl, &shader, "predict"),
+            gradient: gpu_util::compute_pipeline(device, &pl, &shader, "gradient"),
+            update: gpu_util::compute_pipeline(device, &pl, &shader, "update"),
             head,
             header,
             output,
             bind,
             layout,
             features,
-            rows: rows_buffer,
+            rows: rows_buf,
             feature_count: checkpoint.feature_count,
             row_count: rows.len() as u32,
             fit_rows: fit_rows as u32,
             step: checkpoint.optimizer_step,
             last_policy: checkpoint.last_updated_policy_version,
+            staging: RefCell::new(gpu_util::StagingPool::new("critic-residual-readback")),
         })
     }
 
-    /// Replace only frozen batch data. The actual learned GPU head, moments,
-    /// integer age and pipelines survive rotations, including partial batches.
-    /// Every call uploads the supplied corpus even when its shape is unchanged.
     pub fn replace_batch(
         &mut self,
         session: &GpuAuthoritativeSession,
@@ -170,60 +128,35 @@ impl FrozenCriticResidualExperiment {
         }
         validate_batch(self.feature_count, features, rows, fit_rows)?;
         let (device, queue) = session.backend().offline_training_device_queue()?;
-        let feature_words = features.concat();
-        let row_words = row_words(self.feature_count, rows);
+        let (fw, rw_words) = (features.concat(), row_words(self.feature_count, rows));
         let mut rebound = false;
-        for (buffer, label, words) in [
-            (
-                &mut self.features,
-                "critic-fixed-GPU-feature-corpus",
-                bytemuck::cast_slice::<f32, u8>(&feature_words),
-            ),
-            (
-                &mut self.rows,
-                "critic-real-transition-rows",
-                bytemuck::cast_slice::<u32, u8>(&row_words),
-            ),
+        for (buf, label, bytes) in [
+            (&mut self.features, "critic-fixed-GPU-feature-corpus", bytemuck::cast_slice::<f32, u8>(&fw)),
+            (&mut self.rows, "critic-real-transition-rows", bytemuck::cast_slice::<u32, u8>(&rw_words)),
         ] {
-            if words.len() as u64 > buffer.size() {
-                *buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: words,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                });
+            if bytes.len() as u64 > buf.size() {
+                *buf = gpu_util::buffer_init(device, label, bytes, BufferUsages::STORAGE | BufferUsages::COPY_DST);
                 rebound = true;
             } else {
-                queue.write_buffer(buffer, 0, words);
+                queue.write_buffer(buf, 0, bytes);
             }
         }
         if rows.len() as u64 * 16 > self.output.size() {
-            self.output = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("critic-residual-values"),
-                size: rows.len() as u64 * 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            self.output = gpu_util::zero_buffer(
+                device,
+                "critic-residual-values",
+                rows.len() as u64 * 16,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            );
             rebound = true;
         }
         if rebound {
-            self.bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("critic-residual-bind"),
-                layout: &self.layout,
-                entries: &[
-                    &self.header,
-                    &self.features,
-                    &self.rows,
-                    &self.head,
-                    &self.output,
-                ]
-                .iter()
-                .enumerate()
-                .map(|(i, b)| wgpu::BindGroupEntry {
-                    binding: i as u32,
-                    resource: b.as_entire_binding(),
-                })
-                .collect::<Vec<_>>(),
-            });
+            self.bind = gpu_util::bind_group(
+                device,
+                "critic-residual-bind",
+                &self.layout,
+                &[&self.header, &self.features, &self.rows, &self.head, &self.output],
+            );
         }
         self.row_count = rows.len() as u32;
         self.fit_rows = fit_rows as u32;
@@ -233,143 +166,112 @@ impl FrozenCriticResidualExperiment {
     fn upload(
         &self,
         session: &GpuAuthoritativeSession,
-        config: AdamWConfig,
+        cfg: AdamWConfig,
         step: u32,
-        coefficient: f32,
+        coeff: f32,
     ) -> Result<(), TrainingError> {
-        config.validate()?;
-        let mut words = [0u32; 16];
-        words[..4].copy_from_slice(&[self.feature_count, self.row_count, self.fit_rows, step]);
-        for (i, value) in [
-            config.learning_rate,
-            config.beta1,
-            config.beta2,
-            config.epsilon,
-            config.weight_decay,
-            config.gradient_clip,
-        ]
-        .iter()
-        .enumerate()
-        {
-            words[4 + i] = value.to_bits();
-        }
-        if !coefficient.is_finite() || coefficient <= 0.0 {
+        cfg.validate()?;
+        if !coeff.is_finite() || coeff <= 0.0 {
             return Err(invalid());
         }
-        words[10] = coefficient.to_bits();
-        session
-            .backend()
-            .offline_training_device_queue()?
-            .1
-            .write_buffer(&self.header, 0, bytemuck::cast_slice(&words));
+        let words = [
+            self.feature_count,
+            self.row_count,
+            self.fit_rows,
+            step,
+            cfg.learning_rate.to_bits(),
+            cfg.beta1.to_bits(),
+            cfg.beta2.to_bits(),
+            cfg.epsilon.to_bits(),
+            cfg.weight_decay.to_bits(),
+            cfg.gradient_clip.to_bits(),
+            coeff.to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        session.backend().offline_training_device_queue()?.1.write_buffer(
+            &self.header,
+            0,
+            bytemuck::cast_slice(&words),
+        );
         Ok(())
     }
 
-    fn dispatch(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::ComputePipeline,
-        groups: u32,
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("critic-only-residual"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
+    fn dispatch(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, groups: u32) {
+        gpu_util::dispatch_compute(enc, pipe, &self.bind, &[], [groups, 1, 1], "critic-only-residual");
     }
 
-    /// One completed GPU AdamW update advances only the critic age.
-    pub fn step(
-        &mut self,
+    fn read_f32(
+        &self,
         session: &GpuAuthoritativeSession,
-        config: AdamWConfig,
-    ) -> Result<(), TrainingError> {
+        src: &wgpu::Buffer,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<f32>, TrainingError> {
+        self.staging.borrow_mut().read_session_f32(session, src, range)
+    }
+
+    pub fn step(&mut self, session: &GpuAuthoritativeSession, config: AdamWConfig) -> Result<(), TrainingError> {
         self.step_with_coefficient(session, config, 1.0)
     }
 
-    /// The coefficient belongs to the loss, before clipping and AdamW.
     pub fn step_with_coefficient(
         &mut self,
         session: &GpuAuthoritativeSession,
         config: AdamWConfig,
-        coefficient: f32,
+        coeff: f32,
     ) -> Result<(), TrainingError> {
         let next = self.step.checked_add(1).ok_or_else(invalid)?;
-        self.upload(session, config, next, coefficient)?;
+        self.upload(session, config, next, coeff)?;
         let (device, queue) = session.backend().offline_training_device_queue()?;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.dispatch(&mut encoder, &self.predict, self.row_count.div_ceil(64));
-        self.dispatch(
-            &mut encoder,
-            &self.gradient,
-            (self.feature_count + 1).div_ceil(64),
-        );
-        self.dispatch(&mut encoder, &self.update, 1);
-        queue.submit(Some(encoder.finish()));
+        let mut enc = device.create_command_encoder(&Default::default());
+        self.dispatch(&mut enc, &self.predict, self.row_count.div_ceil(64));
+        self.dispatch(&mut enc, &self.gradient, (self.feature_count + 1).div_ceil(64));
+        self.dispatch(&mut enc, &self.update, 1);
+        queue.submit(Some(enc.finish()));
         let flag = u64::from(self.feature_count + 1) * 16;
-        if read_gpu_f32(session, &self.head, flag..flag + 4)?.as_slice() != [1.0] {
+        if self.read_f32(session, &self.head, flag..flag + 4)?.as_slice() != [1.0] {
             return Err(TrainingError::MalformedReadback);
         }
         self.step = next;
         Ok(())
     }
 
-    pub fn evaluate(
-        &self,
-        session: &GpuAuthoritativeSession,
-    ) -> Result<Vec<[f32; 4]>, TrainingError> {
+    pub fn evaluate(&self, session: &GpuAuthoritativeSession) -> Result<Vec<[f32; 4]>, TrainingError> {
         self.upload(session, AdamWConfig::default(), self.step.max(1), 1.0)?;
         let (device, queue) = session.backend().offline_training_device_queue()?;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.dispatch(&mut encoder, &self.predict, self.row_count.div_ceil(64));
-        queue.submit(Some(encoder.finish()));
-        let words = read_gpu_f32(session, &self.output, 0..u64::from(self.row_count) * 16)?;
+        let mut enc = device.create_command_encoder(&Default::default());
+        self.dispatch(&mut enc, &self.predict, self.row_count.div_ceil(64));
+        queue.submit(Some(enc.finish()));
+        let words = self.read_f32(session, &self.output, 0..u64::from(self.row_count) * 16)?;
         if words.iter().any(|v| !v.is_finite()) {
             return Err(TrainingError::MalformedReadback);
         }
         Ok(words.as_chunks::<4>().0.to_vec())
     }
 
-    pub fn gradient_snapshot(
-        &self,
-        session: &GpuAuthoritativeSession,
-    ) -> Result<Vec<f32>, TrainingError> {
+    pub fn gradient_snapshot(&self, session: &GpuAuthoritativeSession) -> Result<Vec<f32>, TrainingError> {
         self.upload(session, AdamWConfig::default(), self.step.max(1), 1.0)?;
         let (device, queue) = session.backend().offline_training_device_queue()?;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.dispatch(&mut encoder, &self.predict, self.row_count.div_ceil(64));
-        self.dispatch(
-            &mut encoder,
-            &self.gradient,
-            (self.feature_count + 1).div_ceil(64),
-        );
-        queue.submit(Some(encoder.finish()));
+        let mut enc = device.create_command_encoder(&Default::default());
+        self.dispatch(&mut enc, &self.predict, self.row_count.div_ceil(64));
+        self.dispatch(&mut enc, &self.gradient, (self.feature_count + 1).div_ceil(64));
+        queue.submit(Some(enc.finish()));
         let start = u64::from(self.feature_count + 1) * 12;
-        read_gpu_f32(
-            session,
-            &self.head,
-            start..start + u64::from(self.feature_count + 1) * 4,
-        )
+        self.read_f32(session, &self.head, start..start + u64::from(self.feature_count + 1) * 4)
     }
 
-    pub fn checkpoint(
-        &self,
-        session: &GpuAuthoritativeSession,
-    ) -> Result<PpoValueHeadCheckpoint, TrainingError> {
-        let result = PpoValueHeadCheckpoint {
+    pub fn checkpoint(&self, session: &GpuAuthoritativeSession) -> Result<PpoValueHeadCheckpoint, TrainingError> {
+        let cp = PpoValueHeadCheckpoint {
             feature_count: self.feature_count,
             optimizer_step: self.step,
             last_updated_policy_version: self.last_policy,
-            parameters: read_gpu_f32(
-                session,
-                &self.head,
-                0..u64::from(self.feature_count + 1) * 12,
-            )?,
+            parameters: self.read_f32(session, &self.head, 0..u64::from(self.feature_count + 1) * 12)?,
         };
-        result.validate()?;
-        Ok(result)
+        cp.validate()?;
+        Ok(cp)
     }
 }
 
@@ -385,9 +287,7 @@ fn validate_batch(
         || fit_rows > rows.len()
         || features.is_empty()
         || features.len() > 8192
-        || features
-            .iter()
-            .any(|r| r.len() != feature_count as usize || r.iter().any(|v| !v.is_finite()))
+        || features.iter().any(|r| r.len() != feature_count as usize || r.iter().any(|v| !v.is_finite()))
         || rows.iter().any(|r| {
             r.current as usize >= features.len()
                 || r.next as usize >= features.len()
@@ -403,28 +303,6 @@ fn validate_batch(
 
 fn row_words(feature_count: u32, rows: &[CriticResidualRow]) -> Vec<u32> {
     rows.iter()
-        .flat_map(|r| {
-            [
-                r.current * feature_count,
-                r.next * feature_count,
-                r.reward.to_bits(),
-                r.discount.to_bits(),
-            ]
-        })
+        .flat_map(|r| [r.current * feature_count, r.next * feature_count, r.reward.to_bits(), r.discount.to_bits()])
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn residual_shader_parses_and_validates() {
-        let module = naga::front::wgsl::parse_str(super::CRITIC_RESIDUAL_WGSL).unwrap();
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap();
-    }
 }

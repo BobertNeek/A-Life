@@ -5,7 +5,6 @@ use std::io::Write;
 #[cfg(feature = "bevy-app")]
 const DEFAULT_MAX_TICKS: u32 = 10_000;
 
-/// A streaming sink: reaching its bound or losing output never stops the organism.
 pub(crate) struct HeadlessActionTrace {
     path: PathBuf,
     file: Option<std::fs::File>,
@@ -20,16 +19,9 @@ impl HeadlessActionTrace {
     #[cfg(feature = "bevy-app")]
     pub(crate) fn from_environment() -> Option<Self> {
         let path = std::env::var_os("ALIFE_ACTION_TRACE_PATH")?;
-        let limit = std::env::var_os("ALIFE_HEADLESS_TRACE_MAX_TICKS")
-            .map(|value| value.to_string_lossy().parse::<u32>())
-            .transpose();
-        Some(Self::open(
-            path.into(),
-            match limit {
-                Ok(limit) => Ok(limit.unwrap_or(DEFAULT_MAX_TICKS)),
-                Err(error) => Err(error.to_string()),
-            },
-        ))
+        let limit =
+            std::env::var_os("ALIFE_HEADLESS_TRACE_MAX_TICKS").map(|v| v.to_string_lossy().parse::<u32>()).transpose();
+        Some(Self::open(path.into(), limit.map(|l| l.unwrap_or(DEFAULT_MAX_TICKS)).map_err(|e| e.to_string())))
     }
 
     fn open(path: PathBuf, limit: std::result::Result<u32, String>) -> Self {
@@ -43,15 +35,11 @@ impl HeadlessActionTrace {
             error: None,
         };
         match limit {
-            Ok(limit) if (1..=1_000_000).contains(&limit) => {
-                trace.max_ticks = limit;
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&trace.path)
-                {
-                    Ok(file) => trace.file = Some(file),
-                    Err(error) => trace.fail(error.to_string()),
+            Ok(l) if (1..=1_000_000).contains(&l) => {
+                trace.max_ticks = l;
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&trace.path) {
+                    Ok(f) => trace.file = Some(f),
+                    Err(e) => trace.fail(e.to_string()),
                 }
             }
             _ => trace.fail("ALIFE_HEADLESS_TRACE_MAX_TICKS must be in 1..=1000000".into()),
@@ -70,8 +58,8 @@ impl HeadlessActionTrace {
             return;
         }
         let row = row();
-        if let Err(error) = writeln!(self.file.as_mut().expect("open trace"), "{row}") {
-            self.fail(error.to_string());
+        if let Err(e) = writeln!(self.file.as_mut().expect("open trace"), "{row}") {
+            self.fail(e.to_string());
             return;
         }
         self.written_ticks += 1;
@@ -81,14 +69,10 @@ impl HeadlessActionTrace {
 
     pub(crate) fn status(&self) -> serde_json::Value {
         serde_json::json!({
-            "path": self.path,
-            "scope": "headless_authoritative_ticks",
-            "max_ticks": self.max_ticks,
-            "written_ticks": self.written_ticks,
-            "first_world_tick": self.first_world_tick,
-            "last_world_tick": self.last_world_tick,
-            "limit_reached": self.max_ticks > 0 && self.written_ticks >= self.max_ticks,
-            "error": self.error,
+            "path": self.path, "scope": "headless_authoritative_ticks",
+            "max_ticks": self.max_ticks, "written_ticks": self.written_ticks,
+            "first_world_tick": self.first_world_tick, "last_world_tick": self.last_world_tick,
+            "limit_reached": self.max_ticks > 0 && self.written_ticks >= self.max_ticks, "error": self.error,
         })
     }
 }
@@ -104,17 +88,12 @@ impl GpuLiveBrainRuntime {
             &self.world,
             summaries,
             &self.last_sealed_patches,
-            |id| {
-                self.residents
-                    .get(&id.raw())
-                    .map(|r| r.sleep_scheduler.state())
-            },
+            |id| self.residents.get(&id.raw()).map(|r| r.sleep_scheduler.state()),
             elapsed_seconds,
         )
     }
 }
 
-/// All inputs are existing CPU-side projections. No checkpoint or neural readback.
 pub(crate) fn trace_row(
     world: &HeadlessWorld,
     summaries: &[LiveBrainTickSummary],
@@ -122,71 +101,40 @@ pub(crate) fn trace_row(
     sleep_state: impl Fn(OrganismId) -> Option<SleepState>,
     elapsed_seconds: f64,
 ) -> serde_json::Value {
-    let actions = summaries
-        .iter()
-        .map(|summary| {
-            // Latest patches survive sleep and failed/preparation ticks. Only a sealed
-            // decision from this very batch may supply action-specific consequences.
-            let patch = patches.iter().find(|patch| matching_patch(summary, patch));
-            serde_json::json!({
-                "organism_id": summary.organism_id.raw(),
-                "tick_before": summary.world_tick_before.raw(),
-                "tick_after": summary.world_tick_after.raw(),
-                "status": format!("{:?}", summary.status),
-                "action_scope": "representative_candidate",
-                "action": summary.selected_action_kind,
-                "action_id": summary.selected_action_id,
-                "target_id": summary.target_entity,
-                "sequence_id": summary.patch_sequence_id,
-                "sealed": summary.patch_sealed,
-                "learning_updates": summary.learning_updates,
-                "selected_bundle": patch.and_then(|patch| patch.selected_bundle()),
-                "selected_action": patch.map(|patch| &patch.decision().selected_action),
-                // Includes per-channel physical outcomes and measured before/after
-                // physiology. Consumption and nourishment remain distinct evidence.
-                "outcome": patch.map(|patch| patch.outcome()),
-            })
+    let actions: Vec<_> = summaries.iter().map(|s| {
+        let patch = patches.iter().find(|p| {
+            s.patch_sealed
+                && p.header().phase == alife_core::ExperiencePatchPhase::Sealed
+                && s.organism_id == p.header().organism_id
+                && s.patch_sequence_id == Some(p.header().sequence_id.raw())
+                && s.world_tick_before == p.header().world_tick
+                && s.world_tick_after == p.outcome().outcome_tick
+        });
+        serde_json::json!({
+            "organism_id": s.organism_id.raw(), "tick_before": s.world_tick_before.raw(), "tick_after": s.world_tick_after.raw(),
+            "status": format!("{:?}", s.status), "action_scope": "representative_candidate", "action": s.selected_action_kind,
+            "action_id": s.selected_action_id, "target_id": s.target_entity, "sequence_id": s.patch_sequence_id,
+            "sealed": s.patch_sealed, "learning_updates": s.learning_updates,
+            "selected_bundle": patch.and_then(|p| p.selected_bundle()),
+            "selected_action": patch.map(|p| &p.decision().selected_action),
+            "outcome": patch.map(|p| p.outcome()),
         })
-        .collect::<Vec<_>>();
+    }).collect();
     serde_json::json!({
-        "scope": "headless_authoritative_tick",
-        "world_tick": world.tick().raw(),
-        "elapsed_seconds": elapsed_seconds,
-        "actions": actions,
-        "organisms": world.organism_registry().iter().map(|record| {
-            let biology = record.biochemistry();
+        "scope": "headless_authoritative_tick", "world_tick": world.tick().raw(), "elapsed_seconds": elapsed_seconds, "actions": actions,
+        "organisms": world.organism_registry().iter().map(|rec| {
+            let bio = rec.biochemistry();
             serde_json::json!({
-                "organism_id": record.organism_id().raw(),
-                "stable_id": record.world_entity_id().raw(),
-                "neural_sleep": sleep_state(record.organism_id()),
-                "sleep_phase": record.sleep_phase(),
-                "sleep_cycle_id": record.sleep_cycle_id(),
-                "body_sleeping": biology.body.sleeping,
-                "energy": biology.body.energy,
-                "health": biology.body.health,
-                "hunger": biology.homeostasis.drives.hunger,
-                "fatigue": biology.homeostasis.drives.fatigue,
-                "sleep_pressure": biology.homeostasis.hormones.sleep_pressure,
-                "brain_atp": biology.homeostasis.drives.brain_atp,
-                "death_tick": record.lifecycle().death_tick(),
+                "organism_id": rec.organism_id().raw(), "stable_id": rec.world_entity_id().raw(),
+                "neural_sleep": sleep_state(rec.organism_id()), "sleep_phase": rec.sleep_phase(),
+                "sleep_cycle_id": rec.sleep_cycle_id(), "body_sleeping": bio.body.sleeping,
+                "energy": bio.body.energy, "health": bio.body.health, "hunger": bio.homeostasis.drives.hunger,
+                "fatigue": bio.homeostasis.drives.fatigue, "sleep_pressure": bio.homeostasis.hormones.sleep_pressure,
+                "brain_atp": bio.homeostasis.drives.brain_atp, "death_tick": rec.lifecycle().death_tick(),
             })
         }).collect::<Vec<_>>(),
-        "food": world.object_snapshots().iter()
-            .filter(|object| object.kind == WorldObjectKind::Food)
-            .map(|object| serde_json::json!({
-                "id": object.id.raw(),
-                "position": object.position,
-                "consumed": object.consumed,
-                "carried_by": object.carried_by,
-            })).collect::<Vec<_>>(),
+        "food": world.object_snapshots().iter().filter(|o| o.kind == WorldObjectKind::Food).map(|o| {
+            serde_json::json!({"id": o.id.raw(), "position": o.position, "consumed": o.consumed, "carried_by": o.carried_by})
+        }).collect::<Vec<_>>(),
     })
-}
-
-fn matching_patch(summary: &LiveBrainTickSummary, patch: &ExperiencePatch) -> bool {
-    summary.patch_sealed
-        && patch.header().phase == alife_core::ExperiencePatchPhase::Sealed
-        && summary.organism_id == patch.header().organism_id
-        && summary.patch_sequence_id == Some(patch.header().sequence_id.raw())
-        && summary.world_tick_before == patch.header().world_tick
-        && summary.world_tick_after == patch.outcome().outcome_tick
 }

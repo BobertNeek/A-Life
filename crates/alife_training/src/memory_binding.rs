@@ -53,15 +53,12 @@ impl FrozenMemoryReadoutTermV1 {
             || !self.source_confidence.is_finite()
             || !(0.0..=1.).contains(&self.source_confidence)
             || self.source_family == self.destination_family
-            || candidates
-                .get(destination)
-                .is_none_or(|c| c.family != self.destination_family)
+            || candidates.get(destination).is_none_or(|c| c.family != self.destination_family)
         {
             return Err(error());
         }
         if self.status != PreparedMemoryBindingStatusV1::Bound {
-            if self.source_confidence != 0. || self.source_energy != 0. || self.provenance.is_some()
-            {
+            if self.source_confidence != 0. || self.source_energy != 0. || self.provenance.is_some() {
                 return Err(error());
             }
             return Ok(());
@@ -73,8 +70,7 @@ impl FrozenMemoryReadoutTermV1 {
             || self.current_entity.is_none()
             || self.current_tracked_target.is_none()
             || self.source_confidence <= 0.
-            || source.decoder_inputs[35].to_bits()
-                != (self.source_energy * self.source_confidence).to_bits()
+            || source.decoder_inputs[35].to_bits() != (self.source_energy * self.source_confidence).to_bits()
         {
             return Err(error());
         }
@@ -141,11 +137,8 @@ pub(crate) mod wire {
     }
     impl Serialize for TrainingReplayCandidate {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let ordinary = LegacyRef {
-                family: self.family,
-                decoder_inputs: &self.decoder_inputs,
-                innate_bias: self.innate_bias,
-            };
+            let ordinary =
+                LegacyRef { family: self.family, decoder_inputs: &self.decoder_inputs, innate_bias: self.innate_bias };
             match &self.memory_readout {
                 None => ordinary.serialize(serializer),
                 Some(term) => {
@@ -159,10 +152,7 @@ pub(crate) mod wire {
                         ordinary: LegacyRef<'a>,
                         term: &'a FrozenMemoryReadoutTermV1,
                     }
-                    Research {
-                        memory_readout_research_v1: Borrowed { ordinary, term },
-                    }
-                    .serialize(serializer)
+                    Research { memory_readout_research_v1: Borrowed { ordinary, term } }.serialize(serializer)
                 }
             }
         }
@@ -180,10 +170,9 @@ pub(crate) mod wire {
                 }
                 match Any::deserialize(deserializer)? {
                     Any::Legacy(x) => (x, None),
-                    Any::Research(x) => (
-                        x.memory_readout_research_v1.ordinary,
-                        Some(Box::new(x.memory_readout_research_v1.term)),
-                    ),
+                    Any::Research(x) => {
+                        (x.memory_readout_research_v1.ordinary, Some(Box::new(x.memory_readout_research_v1.term)))
+                    }
                 }
             } else {
                 (Legacy::deserialize(deserializer)?, None)

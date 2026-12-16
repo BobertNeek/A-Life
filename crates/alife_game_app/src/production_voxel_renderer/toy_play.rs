@@ -3,20 +3,12 @@
 use super::*;
 use bevy::prelude::*;
 
-pub(super) fn default_aim(
-    world: &alife_world::HeadlessWorld,
-    ball: &alife_world::WorldObject,
-) -> Vec2 {
+pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world::WorldObject) -> Vec2 {
     world
         .entity_id("player-activity-toy")
         .and_then(|id| world.entity(id))
         .filter(|station| station.kind == WorldObjectKind::ActivityToy && !station.consumed)
-        .map(|s| {
-            Vec2::new(
-                s.position.x - ball.position.x,
-                s.position.z - ball.position.z,
-            )
-        })
+        .map(|s| Vec2::new(s.position.x - ball.position.x, s.position.z - ball.position.z))
         .filter(|offset| offset.length_squared() > 0.04)
         .unwrap_or(Vec2::new(2.2, 0.8))
         .clamp_length_max(6.)
@@ -65,11 +57,7 @@ mod live {
                 Some("stitched_ball.glb") => false,
                 _ => continue,
             };
-            commands.entity(entity).insert(Roll {
-                previous: None,
-                orientation: pose.rotation,
-                wheel,
-            });
+            commands.entity(entity).insert(Roll { previous: None, orientation: pose.rotation, wheel });
         }
     }
 
@@ -93,8 +81,7 @@ mod live {
                 let nearest = if axle.dot(axis) < 0. { -axis } else { axis };
                 self.orientation = Quat::from_rotation_arc(axle, nearest) * self.orientation;
             }
-            self.orientation =
-                (Quat::from_axis_angle(axis, distance / radius) * self.orientation).normalize();
+            self.orientation = (Quat::from_axis_angle(axis, distance / radius) * self.orientation).normalize();
         }
     }
 
@@ -124,8 +111,7 @@ mod live {
             let inverse = root.rotation.inverse();
             let lift = live_food_projection::keepsake_lift(object);
             pose.rotation = inverse * roll.orientation;
-            pose.translation =
-                inverse * (Vec3::Y * (radius - lift)) - pose.rotation * (Vec3::Y * radius);
+            pose.translation = inverse * (Vec3::Y * (radius - lift)) - pose.rotation * (Vec3::Y * radius);
         }
     }
 
@@ -133,9 +119,7 @@ mod live {
         articulation::install(app);
         app.add_systems(
             Update,
-            (register_rolls, roll_art)
-                .chain()
-                .in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
+            (register_rolls, roll_art).chain().in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
         );
         app.init_resource::<Gesture>().add_systems(
             Update,
@@ -146,10 +130,7 @@ mod live {
                 .before(god_hand::input)
                 .in_set(ProductionVoxelPresentationSet::Input),
         );
-        app.add_systems(
-            Update,
-            draw.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
-        );
+        app.add_systems(Update, draw.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
     }
     fn allowed(
         menu: Option<Res<menu::MenuState>>,
@@ -186,38 +167,27 @@ mod live {
             state.anchor = None;
             return;
         };
-        let Some((cursor, ground)) = windows
-            .single()
-            .ok()
-            .filter(|w| w.focused)
-            .and_then(Window::cursor_position)
-            .zip(hand.ground)
-            .filter(|_| {
-                selection.hovered.is_some()
-                    && !keys.just_pressed(KeyCode::Escape)
-                    && !mouse.pressed(MouseButton::Left)
-            })
+        let Some((cursor, ground)) =
+            windows.single().ok().filter(|w| w.focused).and_then(Window::cursor_position).zip(hand.ground).filter(
+                |_| {
+                    selection.hovered.is_some()
+                        && !keys.just_pressed(KeyCode::Escape)
+                        && !mouse.pressed(MouseButton::Left)
+                },
+            )
         else {
             state.anchor = None;
             return;
         };
         let world = runtime.runtime.world();
-        let pointed = selection
-            .hovered
-            .and_then(|s| s.stable_id)
-            .filter(|id| world.can_roll_toy(*id));
+        let pointed = selection.hovered.and_then(|s| s.stable_id).filter(|id| world.can_roll_toy(*id));
         if mouse.just_pressed(MouseButton::Right) {
             state.anchor = pointed.map(|id| (id, cursor));
         }
         if !mouse.pressed(MouseButton::Right) && !mouse.just_released(MouseButton::Right) {
             state.anchor = None;
         }
-        let Some(id) = state
-            .anchor
-            .map(|p| p.0)
-            .or(pointed)
-            .filter(|id| world.can_roll_toy(*id))
-        else {
+        let Some(id) = state.anchor.map(|p| p.0).or(pointed).filter(|id| world.can_roll_toy(*id)) else {
             state.anchor = None;
             return;
         };
@@ -235,10 +205,7 @@ mod live {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The two tiny optical effects share a persistent mesh pool."
-    )]
+    #[allow(clippy::too_many_arguments, reason = "The two tiny optical effects share a persistent mesh pool.")]
     fn draw(
         mut commands: Commands,
         mut art: Local<Art>,
@@ -265,11 +232,7 @@ mod live {
             }
             let bead = meshes.add(Sphere::new(1.).mesh().ico(1).unwrap());
             let ring = meshes.add(Annulus::new(0.93, 1.));
-            let pigment = |color: Color| StandardMaterial {
-                base_color: color,
-                unlit: true,
-                ..default()
-            };
+            let pigment = |color: Color| StandardMaterial { base_color: color, unlit: true, ..default() };
             let pearl = materials.add(pigment(Color::srgb(0.91, 0.86, 0.55)));
             let chime = materials.add(pigment(Color::srgb(0.48, 0.96, 0.89)));
             for i in 0..5 {
@@ -299,17 +262,12 @@ mod live {
         }
         for (sign, mut t, mut vis) in &mut signs {
             let pose = match sign {
-                Sign::Pearl(i) => state
-                    .preview
-                    .filter(|(_, v)| v.length_squared() > 0.10)
-                    .map(|(start, aim)| {
-                        let f = (*i as f32 + 1.) / 6.;
-                        let mut p = start + Vec3::new(aim.x, 0., aim.y) * f;
-                        p.y = surface.height(p).unwrap_or(start.y)
-                            + 0.085
-                            + (f * std::f32::consts::PI).sin() * 0.10;
-                        Transform::from_translation(p).with_scale(Vec3::splat(0.048 + f * 0.038))
-                    }),
+                Sign::Pearl(i) => state.preview.filter(|(_, v)| v.length_squared() > 0.10).map(|(start, aim)| {
+                    let f = (*i as f32 + 1.) / 6.;
+                    let mut p = start + Vec3::new(aim.x, 0., aim.y) * f;
+                    p.y = surface.height(p).unwrap_or(start.y) + 0.085 + (f * std::f32::consts::PI).sin() * 0.10;
+                    Transform::from_translation(p).with_scale(Vec3::splat(0.048 + f * 0.038))
+                }),
                 Sign::Ripple(i) => strike.and_then(|(p, age)| {
                     let phase = age * 1.6 - f32::from(*i) * 0.29;
                     (0.0..1.).contains(&phase).then(|| {

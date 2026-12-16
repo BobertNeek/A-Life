@@ -5,9 +5,9 @@ use core::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_finite, validate_optional_target, ActionId, Confidence,
-    DurationTicks, Intensity, LobeIndex, NormalizedScalar, OrganismId, ScaffoldContractError,
-    SchemaKind, SchemaVersions, Validate, Vec3f, WorldEntityId,
+    ensure_current_version, validate_finite, validate_optional_target, ActionId, Confidence, DurationTicks, Intensity,
+    LobeIndex, NormalizedScalar, OrganismId, ScaffoldContractError, SchemaKind, SchemaVersions, Validate, Vec3f,
+    WorldEntityId,
 };
 
 const DEFAULT_ACTION_DURATION_TICKS: DurationTicks = DurationTicks(1);
@@ -33,7 +33,6 @@ impl ActionKind {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-
     pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
         match raw {
             0 => Ok(Self::Idle),
@@ -49,7 +48,6 @@ impl ActionKind {
             _ => Err(ScaffoldContractError::InvalidActionCandidate),
         }
     }
-
     pub const fn canonical_id(self) -> ActionId {
         match self {
             Self::Idle => ActionId(1),
@@ -85,7 +83,6 @@ pub struct ActionArbitrationTraceRef(pub u64);
 
 impl ActionArbitrationTraceRef {
     pub const INVALID: Self = Self(0);
-
     pub const fn new(raw: u64) -> Option<Self> {
         if raw == 0 {
             None
@@ -93,15 +90,12 @@ impl ActionArbitrationTraceRef {
             Some(Self(raw))
         }
     }
-
     pub const fn raw(self) -> u64 {
         self.0
     }
-
     pub const fn is_valid(self) -> bool {
         self.0 != 0
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         if self.is_valid() {
             Ok(self)
@@ -171,15 +165,10 @@ pub struct ActionTarget {
 }
 
 impl ActionTarget {
-    pub const NONE: Self = Self {
-        entity: None,
-        position: None,
-    };
-
+    pub const NONE: Self = Self { entity: None, position: None };
     pub const fn new(entity: Option<WorldEntityId>, position: Option<Vec3f>) -> Self {
         Self { entity, position }
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         validate_optional_target(self.entity)?;
         if let Some(position) = self.position {
@@ -206,12 +195,8 @@ pub struct ActionScoreBias {
 impl ActionScoreBias {
     pub fn memory_expectancy(score_delta: f32) -> Result<Self, ScaffoldContractError> {
         validate_finite(score_delta)?;
-        Ok(Self {
-            source: ActionBiasSource::MemoryExpectancy,
-            score_delta,
-        })
+        Ok(Self { source: ActionBiasSource::MemoryExpectancy, score_delta })
     }
-
     pub fn validate(self) -> Result<Self, ScaffoldContractError> {
         validate_finite(self.score_delta)?;
         Ok(self)
@@ -275,30 +260,22 @@ impl ActionProposal {
             rationale_ref: None,
         })
     }
-
     pub const fn with_inhibition(mut self, inhibition: Option<InhibitionNeighborhood>) -> Self {
         self.inhibition = inhibition;
         self
     }
-
     pub fn with_intensity(mut self, intensity: Intensity) -> Self {
         self.intensity = intensity;
         self
     }
-
     pub fn with_score_bias(mut self, score_bias: ActionScoreBias) -> Self {
         self.score_bias = Some(score_bias);
         self
     }
-
-    pub const fn with_teacher_lesson(
-        mut self,
-        teacher_lesson: Option<TeacherLessonMetadata>,
-    ) -> Self {
+    pub const fn with_teacher_lesson(mut self, teacher_lesson: Option<TeacherLessonMetadata>) -> Self {
         self.teacher_lesson = teacher_lesson;
         self
     }
-
     pub const fn with_motor_payload(mut self, motor_payload: Option<MotorPayloadRef>) -> Self {
         self.motor_payload = motor_payload;
         self
@@ -324,7 +301,6 @@ pub struct ActionCommand {
 
 impl ActionCommand {
     pub const ABI_VERSION: u16 = SchemaVersions::CURRENT.action_abi.0;
-
     pub fn new(
         organism_id: OrganismId,
         kind: ActionKind,
@@ -346,7 +322,6 @@ impl ActionCommand {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn structured(
         organism_id: OrganismId,
@@ -524,20 +499,16 @@ pub fn heuristic_baseline_arbitrate(
         return Err(ScaffoldContractError::ScalarOutOfRange);
     }
     config.trace_ref.validate()?;
-
     let mut inhibition_inputs = Vec::with_capacity(proposals.len());
     let mut inhibition_outputs = Vec::with_capacity(proposals.len());
     let mut suppressed_proposals = Vec::new();
     let mut ranked_top_proposals = Vec::new();
-
     for (proposal_index, proposal) in proposals.iter().copied().enumerate() {
         let bias_delta = match proposal.score_bias {
             Some(score_bias) => {
                 if score_bias.validate().is_err() {
-                    suppressed_proposals.push(SuppressedProposal {
-                        proposal_index,
-                        reason: SuppressionReason::NonFiniteScore,
-                    });
+                    suppressed_proposals
+                        .push(SuppressedProposal { proposal_index, reason: SuppressionReason::NonFiniteScore });
                     continue;
                 }
                 score_bias.score_delta
@@ -546,13 +517,9 @@ pub fn heuristic_baseline_arbitrate(
         };
         let output_score = proposal.score + bias_delta;
         if validate_finite(proposal.score).is_err() || validate_finite(output_score).is_err() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::NonFiniteScore,
-            });
+            suppressed_proposals.push(SuppressedProposal { proposal_index, reason: SuppressionReason::NonFiniteScore });
             continue;
         }
-
         let sample = ActionInhibitionSample {
             proposal_index,
             raw_score: proposal.score,
@@ -564,68 +531,49 @@ pub fn heuristic_baseline_arbitrate(
         };
         inhibition_inputs.push(sample);
         inhibition_outputs.push(sample);
-
         if proposal.action_id.validate().is_err() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::InvalidActionId,
-            });
+            suppressed_proposals
+                .push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidActionId });
             continue;
         }
         if proposal.target.validate().is_err() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::InvalidTarget,
-            });
+            suppressed_proposals.push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidTarget });
             continue;
         }
         if Confidence::new(proposal.confidence.raw()).is_err() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::InvalidConfidence,
-            });
+            suppressed_proposals
+                .push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidConfidence });
             continue;
         }
         if Intensity::new(proposal.intensity.raw()).is_err() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::InvalidIntensity,
-            });
+            suppressed_proposals
+                .push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidIntensity });
             continue;
         }
         if let Some(teacher_lesson) = proposal.teacher_lesson {
             if teacher_lesson.validate().is_err() {
-                suppressed_proposals.push(SuppressedProposal {
-                    proposal_index,
-                    reason: SuppressionReason::InvalidTeacherLesson,
-                });
+                suppressed_proposals
+                    .push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidTeacherLesson });
                 continue;
             }
         }
         if let Some(motor_payload) = proposal.motor_payload {
             if motor_payload.validate().is_err() {
-                suppressed_proposals.push(SuppressedProposal {
-                    proposal_index,
-                    reason: SuppressionReason::InvalidMotorPayload,
-                });
+                suppressed_proposals
+                    .push(SuppressedProposal { proposal_index, reason: SuppressionReason::InvalidMotorPayload });
                 continue;
             }
         }
         if output_score < config.min_score {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::BelowScoreThreshold,
-            });
+            suppressed_proposals
+                .push(SuppressedProposal { proposal_index, reason: SuppressionReason::BelowScoreThreshold });
             continue;
         }
         if proposal.confidence.raw() < config.min_confidence.raw() {
-            suppressed_proposals.push(SuppressedProposal {
-                proposal_index,
-                reason: SuppressionReason::BelowConfidenceThreshold,
-            });
+            suppressed_proposals
+                .push(SuppressedProposal { proposal_index, reason: SuppressionReason::BelowConfidenceThreshold });
             continue;
         }
-
         ranked_top_proposals.push(RankedActionProposal {
             proposal_index,
             proposal,
@@ -633,13 +581,10 @@ pub fn heuristic_baseline_arbitrate(
             tie_break_key: deterministic_tie_key(config.tie_breaker_seed, proposal, proposal_index),
         });
     }
-
     ranked_top_proposals.sort_by(compare_ranked_proposals);
-
     let selected_ranked = ranked_top_proposals.first().copied();
     let tied_proposal_indices = tied_proposal_indices(&ranked_top_proposals);
     let tie_breaker_index = selected_ranked.map(|ranked| ranked.proposal_index);
-
     let (selected, fallback_reason, status) = if let Some(ranked) = selected_ranked {
         let proposal = ranked.proposal;
         (
@@ -678,14 +623,9 @@ pub fn heuristic_baseline_arbitrate(
             ActionDecisionStatus::FallbackSelected,
         )
     };
-
     let rejected_top_proposal = selected_ranked.and_then(|selected_ranked| {
-        ranked_top_proposals
-            .iter()
-            .copied()
-            .find(|ranked| ranked.proposal_index != selected_ranked.proposal_index)
+        ranked_top_proposals.iter().copied().find(|ranked| ranked.proposal_index != selected_ranked.proposal_index)
     });
-
     let trace = ActionArbitrationTrace {
         trace_ref: config.trace_ref,
         inhibition_inputs,
@@ -702,26 +642,13 @@ pub fn heuristic_baseline_arbitrate(
         tie_breaker_seed: config.tie_breaker_seed,
         tie_breaker_index,
     };
-
-    Ok(ActionDecision {
-        selected,
-        rejected_top_proposal,
-        ranked_top_proposals,
-        fallback_reason,
-        status,
-        trace,
-    })
+    Ok(ActionDecision { selected, rejected_top_proposal, ranked_top_proposals, fallback_reason, status, trace })
 }
 
 fn compare_ranked_proposals(a: &RankedActionProposal, b: &RankedActionProposal) -> Ordering {
     b.final_score
         .total_cmp(&a.final_score)
-        .then_with(|| {
-            b.proposal
-                .confidence
-                .raw()
-                .total_cmp(&a.proposal.confidence.raw())
-        })
+        .then_with(|| b.proposal.confidence.raw().total_cmp(&a.proposal.confidence.raw()))
         .then_with(|| a.tie_break_key.cmp(&b.tie_break_key))
         .then_with(|| a.proposal_index.cmp(&b.proposal_index))
 }

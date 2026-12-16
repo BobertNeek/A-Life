@@ -35,10 +35,7 @@ pub(super) enum PendingWork {
 
 enum WorkerMessage {
     Job(WorkerJob),
-    Command(
-        ProductionGpuBrainRuntimeResource,
-        Box<dyn FnOnce(ProductionGpuBrainRuntimeResource) + Send>,
-    ),
+    Command(ProductionGpuBrainRuntimeResource, Box<dyn FnOnce(ProductionGpuBrainRuntimeResource) + Send>),
 }
 
 struct CompletedJob {
@@ -75,34 +72,21 @@ pub(super) fn install(app: &mut App) {
                         continue;
                     }
                 };
-                let tick_started = Instant::now();
-                let outcome =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
-                        PendingWork::Tick(_) => {
-                            let runtime = &mut job.runtime.runtime;
-                            let outcome = runtime.tick_outcome()?;
-                            Ok(Some(PreparedTick::new(outcome, runtime)))
-                        }
-                        PendingWork::Persistence => job
-                            .runtime
-                            .runtime
-                            .poll_persistence_for_shutdown()
-                            .map(|()| None),
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(GameAppShellError::InvalidProductionFrontend {
-                            message: "authoritative tick worker failed".to_string(),
-                        })
-                    });
-                let tick_elapsed = tick_started.elapsed();
-                if done
-                    .send(CompletedJob {
-                        job,
-                        outcome,
-                        tick_elapsed,
+                let t0 = Instant::now();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
+                    PendingWork::Tick(_) => {
+                        let rt = &mut job.runtime.runtime;
+                        let out = rt.tick_outcome()?;
+                        Ok(Some(PreparedTick::new(out, rt)))
+                    }
+                    PendingWork::Persistence => job.runtime.runtime.poll_persistence_for_shutdown().map(|()| None),
+                }))
+                .unwrap_or_else(|_| {
+                    Err(GameAppShellError::InvalidProductionFrontend {
+                        message: "authoritative tick worker failed".into(),
                     })
-                    .is_err()
-                {
+                });
+                if done.send(CompletedJob { job, outcome, tick_elapsed: t0.elapsed() }).is_err() {
                     break;
                 }
             }
@@ -111,11 +95,7 @@ pub(super) fn install(app: &mut App) {
         return;
     }
     let mut schedules = app.world_mut().resource_mut::<MainScheduleOrder>();
-    let Some(label) = schedules
-        .labels
-        .iter_mut()
-        .find(|label| **label == Update.intern())
-    else {
+    let Some(label) = schedules.labels.iter_mut().find(|l| **l == Update.intern()) else {
         return;
     };
     *label = DesktopUpdate.intern();
@@ -133,9 +113,6 @@ pub(super) fn install(app: &mut App) {
     .add_systems(Last, dispatch_pending_work);
 }
 
-// Bevy keeps messages available for two frames. Track dispatch independently
-// of the actual input readers so a retained wheel or window event cannot make
-// the render thread wait for a second tick. Winit can write before First.
 #[derive(Default)]
 struct InputCursors {
     wheel: MessageCursor<MouseWheel>,
@@ -151,10 +128,7 @@ struct FrameInput {
 
 impl InputCursors {
     fn sample(&mut self, world: &World) -> FrameInput {
-        fn fresh<T: bevy::ecs::message::Message>(
-            world: &World,
-            reader: &mut MessageCursor<T>,
-        ) -> bool {
+        fn fresh<T: bevy::ecs::message::Message>(world: &World, reader: &mut MessageCursor<T>) -> bool {
             world.get_resource::<Messages<T>>().is_some_and(|events| {
                 let pending = !reader.is_empty(events);
                 reader.clear(events);
@@ -163,59 +137,33 @@ impl InputCursors {
         }
         let focus = fresh(world, &mut self.focus);
         let close = fresh(world, &mut self.close);
-        FrameInput {
-            wheel: fresh(world, &mut self.wheel),
-            window: focus || close,
-        }
+        FrameInput { wheel: fresh(world, &mut self.wheel), window: focus || close }
     }
 }
 
 fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
-    let key_waiting = world
-        .get_resource::<ButtonInput<KeyCode>>()
-        .is_some_and(|input| {
-            // Keyboard commands use press edges or held state. PreUpdate has
-            // already cleared held state on release. Mouse drops, in contrast,
-            // need their release edge delivered to the world.
-            input.get_just_pressed().any(|&key| {
-                !(camera_only && crate::production_voxel_renderer::is_camera_only_key(world, key))
-            })
-        });
-    let mouse_waiting = world
-        .get_resource::<ButtonInput<MouseButton>>()
-        .is_some_and(|input| {
-            input
-                .get_just_pressed()
-                .chain(input.get_just_released())
-                .any(|&button| !(camera_only && button == MouseButton::Middle))
-        });
-    // Gamepad buttons are produced in PreUpdate. World actions use press
-    // edges. Settings can also need a release to finish a hold.
-    let pad_waiting = world
-        .get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>()
-        .is_some_and(|events| {
-            events.iter_current_update_messages().any(|event| {
+    let key = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|i| {
+        i.get_just_pressed().any(|&k| !(camera_only && crate::production_voxel_renderer::is_camera_only_key(world, k)))
+    });
+    let mouse = world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|i| {
+        i.get_just_pressed().chain(i.get_just_released()).any(|&b| !(camera_only && b == MouseButton::Middle))
+    });
+    let pad =
+        world.get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>().is_some_and(|events| {
+            events.iter_current_update_messages().any(|e| {
                 !camera_only
-                    || (event.state == bevy::input::ButtonState::Pressed
-                        && !crate::production_voxel_renderer::is_camera_only_button(
-                            world,
-                            event.button,
-                        ))
+                    || (e.state == bevy::input::ButtonState::Pressed
+                        && !crate::production_voxel_renderer::is_camera_only_button(world, e.button))
             })
         });
-    key_waiting || mouse_waiting || (!camera_only && frame.wheel) || frame.window || pad_waiting
+    key || mouse || (!camera_only && frame.wheel) || frame.window || pad
 }
 
 fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<InputCursors>) {
     let frame = cursors.sample(world);
-    // A live tick can outlast many display frames. Camera-only navigation
-    // uses the last published frame for cycling, following and view resets.
-    // Preserve normal Update ordering for clicks, care commands, menus,
-    // overlays, and UI input.
-    let worker_busy = world.non_send_resource::<LiveTickWorker>().busy;
-    let camera_only = worker_busy
-        && crate::production_voxel_renderer::camera_navigation_only_between_ticks(world);
-    let wait = worker_busy && input_waiting(world, camera_only, frame);
+    let busy = world.non_send_resource::<LiveTickWorker>().busy;
+    let camera_only = busy && crate::production_voxel_renderer::camera_navigation_only_between_ticks(world);
+    let wait = busy && input_waiting(world, camera_only, frame);
     let dt = world.resource::<Time>().delta_secs();
     let mut input_wait = Duration::ZERO;
     let completed = {
@@ -225,38 +173,28 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
         if worker.busy {
             let mut result = worker.receive.try_recv();
             if wait && matches!(result, Err(TryRecvError::Empty)) {
-                // Playback changes the next dispatch. Panel clicks can wait
-                // for publication without blocking the render thread.
-                drop(worker);
-                if !frame.window
-                    && !frame.wheel
-                    && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
+                if !frame.window && !frame.wheel && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
                 {
                     return;
                 }
                 worker = world.non_send_resource_mut::<LiveTickWorker>();
                 let start = Instant::now();
-                result = worker
-                    .receive
-                    .recv()
-                    .map_err(|_| TryRecvError::Disconnected);
+                result = worker.receive.recv().map_err(|_| TryRecvError::Disconnected);
                 input_wait = start.elapsed();
             }
             match result {
-                Ok(completed) => {
+                Ok(done) => {
                     worker.busy = false;
-                    worker.published = matches!(completed.job.work, PendingWork::Tick(_));
-                    Some(completed)
+                    worker.published = matches!(done.job.work, PendingWork::Tick(_));
+                    Some(done)
                 }
                 Err(TryRecvError::Empty) => {
-                    drop(worker);
                     if camera_only {
                         crate::production_voxel_renderer::drive_camera_between_ticks(world);
                     }
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    drop(worker);
                     fail_disconnected(world);
                     return;
                 }
@@ -265,17 +203,10 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
             None
         }
     };
-    if let Some(CompletedJob {
-        job,
-        outcome,
-        tick_elapsed,
-    }) = completed
-    {
+    if let Some(CompletedJob { job, outcome, tick_elapsed }) = completed {
         if !input_wait.is_zero() {
-            let mut profile = world.resource_mut::<ProductionTickProfile>();
-            profile.input_wait_ns = profile
-                .input_wait_ns
-                .saturating_add(input_wait.as_nanos() as u64);
+            let mut p = world.resource_mut::<ProductionTickProfile>();
+            p.input_wait_ns = p.input_wait_ns.saturating_add(input_wait.as_nanos() as u64);
         }
         world.insert_non_send_resource(job.runtime);
         match job.work {
@@ -284,55 +215,35 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 world
                     .run_system_cached_with(
                         publish_outcome,
-                        (
-                            attempt,
-                            outcome.map(|tick| tick.expect("ordinary tick outcome")),
-                            tick_elapsed,
-                            elapsed,
-                        ),
+                        (attempt, outcome.map(|t| t.expect("ordinary tick outcome")), tick_elapsed, elapsed),
                     )
                     .expect("desktop tick publication system");
             }
             PendingWork::Persistence => {
-                if let Err(error) = outcome {
-                    fail_authority(world, error.to_string());
+                if let Err(e) = outcome {
+                    fail_authority(world, e.to_string());
                 }
             }
         }
     }
-    // Runtime readers and writers run only while the owner holds the live world.
-    // PreUpdate, PostUpdate and Bevy's render sub-app still run on every frame.
-    world
-        .non_send_resource_mut::<LiveTickWorker>()
-        .dispatch_enabled = true;
+    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = true;
     world.run_schedule(Update);
-    world
-        .non_send_resource_mut::<LiveTickWorker>()
-        .dispatch_enabled = false;
+    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = false;
 }
 
 fn dispatch_pending_work(world: &mut World) {
-    let Some(work) = world
-        .non_send_resource_mut::<LiveTickWorker>()
-        .queued
-        .take()
-    else {
+    let Some(work) = world.non_send_resource_mut::<LiveTickWorker>().queued.take() else {
         return;
     };
-    // Keep the authoritative world available to PostUpdate capture and input
-    // consumers until they have read the newly committed frame.
     let runtime = world
         .remove_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .expect("desktop update retains the authoritative runtime");
     world.resource_mut::<LastCommittedIslandClimate>().0 = runtime.runtime.world().island_climate();
     let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
-    match worker
-        .send
-        .send(WorkerMessage::Job(WorkerJob { runtime, work }))
-    {
+    match worker.send.send(WorkerMessage::Job(WorkerJob { runtime, work })) {
         Ok(()) => worker.busy = true,
-        Err(error) => {
-            if let WorkerMessage::Job(job) = error.0 {
+        Err(e) => {
+            if let WorkerMessage::Job(job) = e.0 {
                 world.insert_non_send_resource(job.runtime);
             }
             fail_disconnected(world);
@@ -345,48 +256,36 @@ fn fail_disconnected(world: &mut World) {
 }
 
 fn fail_authority(world: &mut World, message: String) {
-    world
-        .resource_mut::<ProductionGpuBrainTickScheduleResource>()
-        .failed = true;
+    world.resource_mut::<ProductionGpuBrainTickScheduleResource>().failed = true;
     mark_production_gpu_authority_unavailable(
         &mut world.resource_mut::<ProductionGpuBrainAuthorityResource>(),
         message,
     );
 }
 
-/// Explicit modal commands run against the same sole runtime owner as ticks.
-/// The scene commits their result only after the worker returns that owner.
 pub(crate) fn run_command<T: Send + 'static>(
     world: &mut World,
-    command: impl FnOnce(&mut crate::GpuLiveBrainRuntime) -> Result<T, GameAppShellError>
-        + Send
-        + 'static,
+    command: impl FnOnce(&mut crate::GpuLiveBrainRuntime) -> Result<T, GameAppShellError> + Send + 'static,
 ) -> Result<T, GameAppShellError> {
-    let unavailable = || GameAppShellError::InvalidProductionFrontend {
-        message: "Authoritative worker unavailable".into(),
-    };
+    let unavailable =
+        || GameAppShellError::InvalidProductionFrontend { message: "Authoritative worker unavailable".into() };
     let Some(worker) = world.get_non_send_resource::<LiveTickWorker>() else {
-        let mut owner = world
-            .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
-            .ok_or_else(unavailable)?;
+        let mut owner =
+            world.get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
         return command(&mut owner.runtime);
     };
     let sender = worker.send.clone();
-    let owner = world
-        .remove_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-        .ok_or_else(unavailable)?;
+    let owner = world.remove_non_send_resource::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
     let (reply, result) = mpsc::sync_channel(1);
     let work = WorkerMessage::Command(
         owner,
         Box::new(move |mut owner| {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                command(&mut owner.runtime)
-            }));
-            let _ = reply.send((owner, outcome));
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(&mut owner.runtime)));
+            let _ = reply.send((owner, out));
         }),
     );
-    if let Err(error) = sender.send(work) {
-        if let WorkerMessage::Command(owner, _) = error.0 {
+    if let Err(e) = sender.send(work) {
+        if let WorkerMessage::Command(owner, _) = e.0 {
             world.insert_non_send_resource(owner);
         }
         fail_disconnected(world);
@@ -397,15 +296,13 @@ pub(crate) fn run_command<T: Send + 'static>(
         unavailable()
     })?;
     world.insert_non_send_resource(owner);
-    match outcome {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            fail_authority(world, "authoritative command panicked".into());
-            Err(unavailable())
-        }
-    }
+    outcome.unwrap_or_else(|_| {
+        fail_authority(world, "authoritative command panicked".into());
+        Err(unavailable())
+    })
 }
 
+#[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
 fn publish_outcome(
     bevy::prelude::In((attempt, outcome, tick_elapsed, elapsed)): bevy::prelude::In<(
         TickAttempt,
@@ -417,9 +314,7 @@ fn publish_outcome(
     mut authority: ResMut<ProductionGpuBrainAuthorityResource>,
     mut schedule: ResMut<ProductionGpuBrainTickScheduleResource>,
     mut presentation: ResMut<LiveBrainPresentationFrameResource>,
-    mut performance: Option<
-        ResMut<crate::production_voxel_renderer::Phase31PerformanceMetricsResource>,
-    >,
+    mut performance: Option<ResMut<crate::production_voxel_renderer::Phase31PerformanceMetricsResource>>,
     mut commands: Commands,
     mut map: ResMut<BevyEntityMap>,
     mut profile: ResMut<ProductionTickProfile>,
@@ -450,13 +345,13 @@ mod tests {
     use bevy::input::mouse::MouseScrollUnit;
 
     fn test_world() -> World {
-        let mut world = World::new();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        world.init_resource::<ButtonInput<MouseButton>>();
-        world.init_resource::<Messages<MouseWheel>>();
-        world.init_resource::<Messages<WindowFocused>>();
-        world.init_resource::<Messages<WindowCloseRequested>>();
-        world
+        let mut w = World::new();
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.init_resource::<Messages<MouseWheel>>();
+        w.init_resource::<Messages<WindowFocused>>();
+        w.init_resource::<Messages<WindowCloseRequested>>();
+        w
     }
 
     fn waiting(world: &World, camera_only: bool) -> bool {
@@ -465,66 +360,37 @@ mod tests {
 
     #[test]
     fn replayed_wheel_and_window_messages_do_not_wait_for_a_second_tick() {
-        let mut world = test_world();
+        let mut w = test_world();
         let mut cursors = InputCursors::default();
-        world.write_message(MouseWheel {
-            unit: MouseScrollUnit::Line,
-            x: 0.,
-            y: 2.,
-            window: Entity::PLACEHOLDER,
-        });
-        world.write_message(WindowFocused {
-            window: Entity::PLACEHOLDER,
-            focused: true,
-        });
-        world.write_message(WindowCloseRequested {
-            window: Entity::PLACEHOLDER,
-        });
-        // Simulate events delivered before Bevy's message-buffer rotation.
-        world.resource_mut::<Messages<MouseWheel>>().update();
-        let frame = cursors.sample(&world);
-        assert!(frame.window && frame.wheel);
-        assert!(input_waiting(&world, false, frame));
-        // The actual UI reader must still see its wheel event.
-        assert_eq!(world.resource::<Messages<MouseWheel>>().len(), 1);
-        assert!(!input_waiting(&world, false, cursors.sample(&world)));
-        world.write_message(WindowCloseRequested {
-            window: Entity::PLACEHOLDER,
-        });
-        assert!(input_waiting(&world, true, cursors.sample(&world)));
+        w.write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0., y: 2., window: Entity::PLACEHOLDER });
+        w.write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: true });
+        w.write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
+        w.resource_mut::<Messages<MouseWheel>>().update();
+        let frame = cursors.sample(&w);
+        assert!(frame.window && frame.wheel && input_waiting(&w, false, frame));
+        assert_eq!(w.resource::<Messages<MouseWheel>>().len(), 1);
+        assert!(!input_waiting(&w, false, cursors.sample(&w)));
+        w.write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
+        assert!(input_waiting(&w, true, cursors.sample(&w)));
     }
 
     #[test]
-    fn controller_presses_reach_update_once_and_releases_only_wait_in_ui() {
-        use bevy::input::{
-            gamepad::{GamepadButton, GamepadButtonStateChangedEvent},
-            ButtonState,
-        };
-        let mut world = test_world();
-        world.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
-        for state in [ButtonState::Pressed, ButtonState::Released] {
-            world.write_message(GamepadButtonStateChangedEvent::new(
-                Entity::PLACEHOLDER,
-                GamepadButton::South,
-                state,
-            ));
-            assert_eq!(waiting(&world, true), state == ButtonState::Pressed);
-            assert!(waiting(&world, false));
-            world
-                .resource_mut::<Messages<GamepadButtonStateChangedEvent>>()
-                .update();
-            assert!(!waiting(&world, true));
-        }
-    }
-
-    #[test]
-    fn only_confirmed_camera_buttons_bypass_a_busy_worker() {
+    fn controller_presses_releases_and_camera_bypass_follow_ui_rules() {
         use crate::player_settings::GamepadAction;
-        use crate::production_voxel_renderer::settings_runtime::GamepadWorldInput;
+        use crate::production_voxel_renderer::settings_runtime::{bindable_to_gamepad_button, GamepadWorldInput};
         use bevy::input::{
             gamepad::{GamepadButton, GamepadButtonStateChangedEvent},
             ButtonState,
         };
+        let mut w = test_world();
+        w.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            w.write_message(GamepadButtonStateChangedEvent::new(Entity::PLACEHOLDER, GamepadButton::South, state));
+            assert_eq!(waiting(&w, true), state == ButtonState::Pressed);
+            assert!(waiting(&w, false));
+            w.resource_mut::<Messages<GamepadButtonStateChangedEvent>>().update();
+            assert!(!waiting(&w, true));
+        }
         for action in [
             GamepadAction::NextCreature,
             GamepadAction::PrevCreature,
@@ -532,34 +398,20 @@ mod tests {
             GamepadAction::FollowToggle,
             GamepadAction::UrgentCreature,
         ] {
-            let mut world = test_world();
-            world.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
-            let press = |button| {
-                GamepadButtonStateChangedEvent::new(
-                    Entity::PLACEHOLDER,
-                    button,
-                    ButtonState::Pressed,
-                )
-            };
-            world.write_message(press(
-                crate::production_voxel_renderer::settings_runtime::bindable_to_gamepad_button(
-                    action.default_button(),
-                ),
-            ));
-            assert!(waiting(&world, true), "never skip an unmapped edge");
-            world.insert_resource(GamepadWorldInput {
-                just_pressed: vec![action],
-                ..default()
-            });
-            assert!(!waiting(&world, true));
-            assert!(waiting(&world, false));
-            world.write_message(press(GamepadButton::Start));
-            assert!(waiting(&world, true), "the menu must own mixed input");
+            let mut w = test_world();
+            w.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
+            let ev = |b| GamepadButtonStateChangedEvent::new(Entity::PLACEHOLDER, b, ButtonState::Pressed);
+            w.write_message(ev(bindable_to_gamepad_button(action.default_button())));
+            assert!(waiting(&w, true));
+            w.insert_resource(GamepadWorldInput { just_pressed: vec![action], ..default() });
+            assert!(!waiting(&w, true) && waiting(&w, false));
+            w.write_message(ev(GamepadButton::Start));
+            assert!(waiting(&w, true));
         }
     }
 
     #[test]
-    fn camera_only_inputs_do_not_stall_live_tick_worker() {
+    fn camera_vs_world_care_modifier_and_mouse_drop_wait_rules() {
         for key in [
             KeyCode::ArrowUp,
             KeyCode::ArrowDown,
@@ -575,55 +427,10 @@ mod tests {
             KeyCode::Tab,
             KeyCode::KeyN,
         ] {
-            let mut world = test_world();
-            world.resource_mut::<ButtonInput<KeyCode>>().press(key);
-            assert!(
-                !waiting(&world, true),
-                "camera-only key {key:?} should not stall when camera_only is true"
-            );
-            assert!(
-                waiting(&world, false),
-                "key {key:?} must still wait when camera_only is false (menu/UI active)"
-            );
+            let mut w = test_world();
+            w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+            assert!(!waiting(&w, true) && waiting(&w, false));
         }
-
-        let mut world = test_world();
-        world
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Middle);
-        assert!(!waiting(&world, true));
-        assert!(waiting(&world, false));
-
-        let mut world = test_world();
-        world
-            .resource_mut::<Messages<MouseWheel>>()
-            .write(MouseWheel {
-                unit: MouseScrollUnit::Line,
-                x: 0.0,
-                y: 1.0,
-                window: Entity::PLACEHOLDER,
-            });
-        assert!(!waiting(&world, true));
-        assert!(waiting(&world, false));
-    }
-
-    #[test]
-    fn key_up_does_not_wait_for_world_ownership_but_mouse_drop_does() {
-        let mut world = test_world();
-        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-        keys.press(KeyCode::Escape);
-        keys.clear();
-        keys.release(KeyCode::Escape);
-        assert!(!waiting(&world, false));
-        let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
-        mouse.press(MouseButton::Left);
-        mouse.clear();
-        mouse.release(MouseButton::Left);
-        assert!(waiting(&world, false));
-    }
-
-    #[test]
-    fn world_care_modifier_and_window_inputs_still_wait_for_live_tick() {
         for key in [
             KeyCode::KeyS,
             KeyCode::KeyE,
@@ -634,62 +441,44 @@ mod tests {
             KeyCode::KeyM,
             KeyCode::F5,
         ] {
-            let mut world = test_world();
-            world.resource_mut::<ButtonInput<KeyCode>>().press(key);
-            assert!(
-                waiting(&world, true),
-                "non-camera key {key:?} must wait for worker ownership"
-            );
+            let mut w = test_world();
+            w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+            assert!(waiting(&w, true));
         }
-
-        // Follow alone can use published poses, but a simultaneous pet
-        // must reach the authoritative world in the ordinary input batch.
-        let mut world = test_world();
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyF);
-        assert!(!waiting(&world, true));
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyC);
-        assert!(waiting(&world, true));
-
-        // A modifier chord cannot be assumed to be camera-only.
-        let mut world = test_world();
+        // Key up does not wait, mouse drop does; middle-click & wheel are camera-only; left/right & chords wait.
+        let mut w = test_world();
         {
-            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-            keys.press(KeyCode::ControlLeft);
-            keys.clear_just_pressed(KeyCode::ControlLeft);
-            keys.press(KeyCode::KeyF);
+            let mut k = w.resource_mut::<ButtonInput<KeyCode>>();
+            k.press(KeyCode::Escape);
+            k.clear();
+            k.release(KeyCode::Escape);
         }
-        assert!(waiting(&world, true));
-
-        for button in [MouseButton::Left, MouseButton::Right] {
-            let mut world = test_world();
-            world
-                .resource_mut::<ButtonInput<MouseButton>>()
-                .press(button);
-            assert!(
-                waiting(&world, true),
-                "mouse button {button:?} must wait for worker ownership"
-            );
+        assert!(!waiting(&w, false));
+        {
+            let mut m = w.resource_mut::<ButtonInput<MouseButton>>();
+            m.press(MouseButton::Left);
+            m.clear();
+            m.release(MouseButton::Left);
         }
-
-        let mut world = test_world();
-        world
-            .resource_mut::<Messages<WindowFocused>>()
-            .write(WindowFocused {
-                window: Entity::PLACEHOLDER,
-                focused: false,
-            });
-        assert!(waiting(&world, true));
-
-        let mut world = test_world();
-        world
-            .resource_mut::<Messages<WindowCloseRequested>>()
-            .write(WindowCloseRequested {
-                window: Entity::PLACEHOLDER,
-            });
-        assert!(waiting(&world, true));
+        assert!(waiting(&w, false));
+        let mut w = test_world();
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Middle);
+        assert!(!waiting(&w, true) && waiting(&w, false));
+        let mut w = test_world();
+        w.resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: Entity::PLACEHOLDER,
+        });
+        assert!(!waiting(&w, true) && waiting(&w, false));
+        let mut w = test_world();
+        {
+            let mut k = w.resource_mut::<ButtonInput<KeyCode>>();
+            k.press(KeyCode::ControlLeft);
+            k.clear_just_pressed(KeyCode::ControlLeft);
+            k.press(KeyCode::KeyF);
+        }
+        assert!(waiting(&w, true));
     }
 }

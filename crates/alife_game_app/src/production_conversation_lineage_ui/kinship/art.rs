@@ -1,104 +1,70 @@
 //! Embedded, scalable album signs and accessible controls.
 use super::*;
+use crate::production_voxel_renderer::ui_kit;
 use bevy::{
     asset::RenderAssetUsages,
     image::{CompressedImageFormats, ImageSampler, ImageType},
 };
 use std::collections::BTreeMap;
 
+const SIGN_BYTES: [(&str, &[u8]); 8] = [
+    ("cameo", include_bytes!("../../../../../assets/ui/kinship/cameo.png")),
+    ("family", include_bytes!("../../../../../assets/ui/kinship/family.png")),
+    ("seed", include_bytes!("../../../../../assets/ui/kinship/seed.png")),
+    ("veil", include_bytes!("../../../../../assets/ui/kinship/veil.png")),
+    ("memorial", include_bytes!("../../../../../assets/ui/kinship/memorial.png")),
+    ("previous", include_bytes!("../../../../../assets/ui/kinship/previous.png")),
+    ("next", include_bytes!("../../../../../assets/ui/kinship/next.png")),
+    ("close", include_bytes!("../../../../../assets/ui/speech_composer/cancel.png")),
+];
+
 #[derive(Resource, Clone)]
 pub(super) struct Signs(BTreeMap<&'static str, Handle<Image>>);
+
 pub(super) fn signs(world: &mut World) -> Signs {
     if let Some(art) = world.get_resource::<Signs>() {
         return art.clone();
     }
     world.init_resource::<Assets<Image>>();
     let mut images = world.resource_mut::<Assets<Image>>();
-    let bytes: [(&str, &[u8]); 8] = [
-        (
-            "cameo",
-            include_bytes!("../../../../../assets/ui/kinship/cameo.png"),
-        ),
-        (
-            "family",
-            include_bytes!("../../../../../assets/ui/kinship/family.png"),
-        ),
-        (
-            "seed",
-            include_bytes!("../../../../../assets/ui/kinship/seed.png"),
-        ),
-        (
-            "veil",
-            include_bytes!("../../../../../assets/ui/kinship/veil.png"),
-        ),
-        (
-            "memorial",
-            include_bytes!("../../../../../assets/ui/kinship/memorial.png"),
-        ),
-        (
-            "previous",
-            include_bytes!("../../../../../assets/ui/kinship/previous.png"),
-        ),
-        (
-            "next",
-            include_bytes!("../../../../../assets/ui/kinship/next.png"),
-        ),
-        (
-            "close",
-            include_bytes!("../../../../../assets/ui/speech_composer/cancel.png"),
-        ),
-    ];
     let art = Signs(
-        bytes
+        SIGN_BYTES
             .into_iter()
-            .map(|(name, bytes)| {
-                (
-                    name,
-                    images.add(
-                        Image::from_buffer(
-                            bytes,
-                            ImageType::Extension("png"),
-                            CompressedImageFormats::NONE,
-                            true,
-                            ImageSampler::linear(),
-                            RenderAssetUsages::default(),
-                        )
-                        .expect("embedded family sign"),
-                    ),
+            .map(|(n, b)| {
+                let img = Image::from_buffer(
+                    b,
+                    ImageType::Extension("png"),
+                    CompressedImageFormats::NONE,
+                    true,
+                    ImageSampler::linear(),
+                    RenderAssetUsages::default(),
                 )
+                .expect("embedded family sign");
+                (n, images.add(img))
             })
             .collect(),
     );
     world.insert_resource(art.clone());
     art
 }
+
 pub(super) fn a11y(role: Role, label: &str) -> AccessibilityNode {
-    let mut n = accesskit::Node::new(role);
-    n.set_label(label);
-    if role == Role::Button {
-        n.add_action(A11yAction::Click);
-    }
+    let mut node = ui_kit::a11y(role, label);
     if role == Role::Dialog {
-        n.set_modal();
+        node.0.set_modal();
     }
-    AccessibilityNode(n)
+    node
 }
+
 pub(super) fn image(world: &mut World, parent: Entity, art: &Signs, icon: &str, w: f32, h: f32) {
-    let mut a = accesskit::Node::new(Role::Image);
-    a.set_hidden();
     world.spawn((
         ImageNode::new(art.0[icon].clone()),
-        Node {
-            width: Val::Px(w),
-            height: Val::Px(h),
-            ..default()
-        },
-        AccessibilityNode(a),
-        FocusPolicy::Pass,
-        bevy::picking::Pickable::IGNORE,
+        Node { width: Val::Px(w), height: Val::Px(h), ..default() },
+        ui_kit::hidden_decor(),
         ChildOf(parent),
     ));
 }
+
 pub(super) fn button(
     world: &mut World,
     parent: Entity,

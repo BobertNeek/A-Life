@@ -1,10 +1,34 @@
 //! Fifty organism slots in one ordinary world/GPU transaction, one offline policy.
-//! The production class-arena kernels carry the hardware row dimension. Only
-//! replay is streamed; collecting fifty separate serial sessions is not used.
 use super::*;
+use crate::foundation_archived_success_replay::compile_source;
+use crate::foundation_training::{ground_foundation_training_world, snapshot_activation, CohortReplayWriter};
 use crate::{FoundationReplayRecordRef, FoundationReplaySource};
-use alife_core::OrganismId;
-use std::{collections::BTreeMap, path::PathBuf};
+use alife_archive::LineageLibraryConfig;
+use alife_core::{
+    ArchiveLearnedCapturePolicy, BiochemistryState, BrainPhenotype, BrainWorkCounters, CreaturePhenotype,
+    MeasuredPhysiologyTransition, OrganismId, OutcomeCreditPacket,
+};
+use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
+use alife_training::{FoundationTrainerCheckpoint, PpoValueHeadCheckpoint};
+use alife_world::{
+    create_canonical_foundation_training_group, create_canonical_new_game_with_n2048_candidate, AssetManifest,
+    CanonicalNewGameConfig, PortableSaveFile, RuntimeConfig,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::PathBuf,
+};
+
+macro_rules! check {
+    ($c:expr, $m:expr) => {
+        if !($c) {
+            return Err($m.into());
+        }
+    };
+}
 mod admission;
 #[cfg(test)]
 mod checkpoint_tests;
@@ -12,117 +36,73 @@ mod cpu_handoff;
 
 pub const FOUNDATION_TRAINING_GROUP_SIZE: usize = 50;
 
-/// Shared read-only history/exclusion admission; this does not reserve a seed.
-#[cfg(feature = "cpu-training")]
-pub(crate) fn admit_native_cpu_care_seed(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<serde_json::Value> {
-    admission::admit(previous, history, output, seed, known_exclusions)
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    Ok(fs::write(path, serde_json::to_vec_pretty(value)?)?)
 }
-
-/// Collect-only admission can retain immutable snapshots of current lane ledgers.
-/// Seed exclusions and historical-freshness requirements remain unchanged.
 #[cfg(feature = "cpu-training")]
-pub(crate) fn admit_native_cpu_care_collection_seed(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<serde_json::Value> {
-    admission::admit_collection(previous, history, output, seed, known_exclusions)
+pub(crate) fn admit_native_cpu_care_seed(p: &Path, h: &Path, o: &Path, s: u64, k: bool) -> Result<Value> {
+    admission::admit(p, h, o, s, k)
 }
-
-/// A declared held-out seed may be evaluated across independent arms, but must
-/// never overlap any disclosed training/consumed seed. This reserves no seed.
 #[cfg(feature = "cpu-training")]
-pub(crate) fn admit_native_cpu_care_assessment_seed(
-    previous: &Path,
-    history: &Path,
-    output: &Path,
-    seed: u64,
-    known_exclusions: bool,
-) -> Result<serde_json::Value> {
-    admission::admit_assessment(previous, history, output, seed, known_exclusions)
+pub(crate) fn admit_native_cpu_care_collection_seed(p: &Path, h: &Path, o: &Path, s: u64, k: bool) -> Result<Value> {
+    admission::admit_collection(p, h, o, s, k)
 }
-
-/// Recheck the qualified known-exclusions recovery proof without admitting or
-/// reserving any seed. This opens no GPU and cannot restart a private lifetime.
 #[cfg(feature = "cpu-training")]
-pub(crate) fn verify_native_cpu_care_recovery(
-    previous: &Path,
-    history: &Path,
-    lane: &Path,
-) -> Result<()> {
-    admission::verify_recovery(previous, history, lane)
+pub(crate) fn admit_native_cpu_care_assessment_seed(p: &Path, h: &Path, o: &Path, s: u64, k: bool) -> Result<Value> {
+    admission::admit_assessment(p, h, o, s, k)
 }
-
 #[cfg(feature = "cpu-training")]
-pub(crate) fn read_native_cpu_care_evidence(path: &Path) -> Result<(Vec<u8>, serde_json::Value)> {
+pub(crate) fn verify_native_cpu_care_recovery(p: &Path, h: &Path, l: &Path) -> Result<()> {
+    admission::verify_recovery(p, h, l)
+}
+#[cfg(feature = "cpu-training")]
+pub(crate) fn read_native_cpu_care_evidence(path: &Path) -> Result<(Vec<u8>, Value)> {
     admission::read(path)
 }
 
-// Diagnostic only: each completed pair measures host wall time, including any
-// driver work/waits in the enclosed call. Never adds GPU polls or changes state.
 struct GroupProgress {
     started: Instant,
     next_phase: std::cell::Cell<u64>,
 }
-
 struct GroupPhase<'a> {
     progress: &'a GroupProgress,
     id: u64,
     name: String,
     started: Instant,
 }
-
 impl GroupProgress {
-    fn emit(&self, event: &str, mut fields: serde_json::Value) {
-        use std::io::Write;
-        fields["kind"] = serde_json::json!("group50_progress");
-        fields["event"] = serde_json::json!(event);
-        fields["elapsed_seconds"] = serde_json::json!(self.started.elapsed().as_secs_f64());
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{fields}");
-        let _ = stderr.flush();
+    fn emit(&self, event: &str, mut fields: Value) {
+        fields["kind"] = json!("group50_progress");
+        fields["event"] = json!(event);
+        fields["elapsed_seconds"] = json!(self.started.elapsed().as_secs_f64());
+        let mut s = std::io::stderr().lock();
+        let _ = writeln!(s, "{fields}");
+        let _ = s.flush();
     }
-
-    fn counts(&self, phase: &str, counts: serde_json::Value) {
-        self.emit(
-            "progress",
-            serde_json::json!({"phase":phase,"counts":counts}),
-        );
+    fn counts(&self, phase: &str, counts: Value) {
+        self.emit("progress", json!({"phase": phase, "counts": counts}));
     }
-
     fn begin(&self, name: impl Into<String>) -> GroupPhase<'_> {
         let id = self.next_phase.get();
         self.next_phase.set(id + 1);
-        let phase = GroupPhase {
-            progress: self,
-            id,
-            name: name.into(),
-            started: Instant::now(),
-        };
-        phase.emit("begin");
-        phase
+        let p = GroupPhase { progress: self, id, name: name.into(), started: Instant::now() };
+        p.emit("begin");
+        p
     }
 }
-
 impl GroupPhase<'_> {
-    fn emit(&self, event: &str) {
+    fn emit(&self, ev: &str) {
         self.progress.emit(
-            event,
-            serde_json::json!({"phase":self.name,"phase_id":self.id,
-                "phase_seconds":self.started.elapsed().as_secs_f64()}),
+            ev,
+            json!({"phase":self.name,"phase_id":self.id,"phase_seconds":self.started.elapsed().as_secs_f64()}),
         );
     }
-
     fn complete(self) {
         self.emit("complete");
+    }
+    fn done<T>(self, val: T) -> T {
+        self.complete();
+        val
     }
 }
 
@@ -138,22 +118,20 @@ pub struct FoundationGroupRequest<'a> {
     pub replay_host_limit_bytes: u64,
     pub sampling_temperature: f32,
 }
-
 struct Life {
     id: OrganismId,
-    phenotype: alife_core::CreaturePhenotype,
+    phenotype: CreaturePhenotype,
     directory: PathBuf,
     writer: FoundationReplayWriter,
     references: Vec<FoundationReplayRecordRef>,
     features: Vec<Vec<f32>>,
-    death: Option<(u64, alife_core::BiochemistryState)>,
+    death: Option<(u64, BiochemistryState)>,
     initial_energy: f32,
     minimum_energy: f32,
     last_captured_energy: f32,
     initial_sensory_sha256: Option<String>,
-    successes: Vec<serde_json::Value>,
+    successes: Vec<Value>,
 }
-
 #[derive(Debug, Clone, Copy)]
 struct Span {
     life: usize,
@@ -161,1165 +139,775 @@ struct Span {
     start: usize,
     end: usize,
 }
-
-fn truncated(captured_rows: usize, requested_rows: usize) -> bool {
-    captured_rows > requested_rows
+#[derive(Clone, Copy)]
+struct ReplayLimits {
+    peak: u64,
+    binding: u64,
+}
+struct ReplayCtx<'a> {
+    source: &'a FoundationReplaySource,
+    phenotype: &'a BrainPhenotype,
+    budget: FoundationReplayBudget,
+    limits: ReplayLimits,
 }
 
-fn spans(
-    life: usize,
-    references: &[FoundationReplayRecordRef],
-    rows: usize,
-    width: usize,
-) -> Vec<Span> {
-    let mut result = Vec::new();
-    let mut segment_start = 0;
-    while segment_start < rows {
-        let segment = references[segment_start].segment;
-        let end = references[segment_start..rows]
-            .iter()
-            .position(|r| r.segment != segment)
-            .map_or(rows, |offset| segment_start + offset);
-        for start in (segment_start..end).step_by(width) {
-            result.push(Span {
-                life,
-                burn: start.saturating_sub(128).max(segment_start),
-                start,
-                end: (start + width).min(end),
-            });
+fn truncated(captured: usize, requested: usize) -> bool {
+    captured > requested
+}
+fn spans(life: usize, refs: &[FoundationReplayRecordRef], rows: usize, w: usize) -> Vec<Span> {
+    let (mut out, mut s0) = (Vec::new(), 0);
+    while s0 < rows {
+        let seg = refs[s0].segment;
+        let end = refs[s0..rows].iter().position(|r| r.segment != seg).map_or(rows, |o| s0 + o);
+        for start in (s0..end).step_by(w) {
+            out.push(Span { life, burn: start.saturating_sub(128).max(s0), start, end: (start + w).min(end) });
         }
-        segment_start = end;
+        s0 = end;
     }
-    result
+    out
 }
-
 fn admitted_actor_rows(spans: &[Span], updates: u32, lives: usize) -> (Vec<usize>, u64) {
     let batches = spans.len().div_ceil(50);
-    let mut seen = vec![false; spans.len()];
-    let mut exposures = 0;
+    let (mut seen, mut exposures) = (vec![false; spans.len()], 0);
     if batches > 0 {
-        for update in 0..updates as usize {
-            let start = update % batches * 50;
-            let end = (start + 50).min(spans.len());
-            for index in start..end {
-                seen[index] = true;
-                exposures += (spans[index].end - spans[index].start) as u64;
+        for u in 0..updates as usize {
+            let s = u % batches * 50;
+            let e = (s + 50).min(spans.len());
+            for (slot, sp) in seen[s..e].iter_mut().zip(&spans[s..e]) {
+                *slot = true;
+                exposures += (sp.end - sp.start) as u64;
             }
         }
     }
     let mut counts = vec![0; lives];
-    for (span, seen) in spans.iter().zip(seen) {
-        if seen {
-            counts[span.life] += span.end - span.start;
+    for (sp, hit) in spans.iter().zip(seen) {
+        if hit {
+            counts[sp.life] += sp.end - sp.start;
         }
     }
     (counts, exposures)
 }
 
-fn group_source(previous: &Path) -> Result<SealedCycleContinuation> {
-    if admission::source_name(previous)? == "cpu-cycle.json" {
-        return cpu_handoff::source(previous);
+fn group_source(prev: &Path) -> Result<SealedCycleContinuation> {
+    if admission::source_name(prev)? == "cpu-cycle.json" {
+        return cpu_handoff::source(prev);
     }
-    if !previous.join("group50.json").is_file() {
-        let source = load_cycle_continuation(previous, None)?;
-        let receipt: FoundationCycleReceipt =
-            serde_json::from_slice(&std::fs::read(previous.join("cycle.json"))?)?;
-        let phenotype = crate::foundation_archived_success_replay::compile_source(
-            source.asset.clone(),
-            receipt.seed,
-            source.founder_seed_base,
-        )?;
-        source
-            .actor
-            .validate_for(&phenotype, source.asset.digest())?;
-        PpoTrainingState::from_checkpoint(source.value.clone())?;
-        if source.value.feature_count != phenotype.neuron_count() {
-            return Err("native cycle critic feature coordinates changed".into());
-        }
-        return Ok(source);
+    if !prev.join("group50.json").is_file() {
+        let src = load_cycle_continuation(prev, None)?;
+        let r: FoundationCycleReceipt = serde_json::from_slice(&fs::read(prev.join("cycle.json"))?)?;
+        let p = compile_source(src.asset.clone(), r.seed, src.founder_seed_base)?;
+        src.actor.validate_for(&p, src.asset.digest())?;
+        PpoTrainingState::from_checkpoint(src.value.clone())?;
+        check!(src.value.feature_count == p.neuron_count(), "native cycle critic feature coordinates changed");
+        return Ok(src);
     }
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(previous.join("group50.json"))?)?;
-    let asset = FoundationWeightAsset::decode_canonical(&std::fs::read(
-        previous.join("trained.alife-foundation"),
-    )?)?;
-    let actor: alife_training::FoundationTrainerCheckpoint =
-        serde_json::from_slice(&std::fs::read(previous.join("actor-checkpoint.json"))?)?;
-    let value: alife_training::PpoValueHeadCheckpoint =
-        serde_json::from_slice(&std::fs::read(previous.join("value-checkpoint.json"))?)?;
-    let policy = receipt["policy_version"]
-        .as_u64()
-        .ok_or("missing group policy version")?;
+    let r: Value = serde_json::from_slice(&fs::read(prev.join("group50.json"))?)?;
+    let asset = FoundationWeightAsset::decode_canonical(&fs::read(prev.join("trained.alife-foundation"))?)?;
+    let ab = fs::read(prev.join("actor-checkpoint.json"))?;
+    let vb = fs::read(prev.join("value-checkpoint.json"))?;
+    let actor: FoundationTrainerCheckpoint = serde_json::from_slice(&ab)?;
+    let value: PpoValueHeadCheckpoint = serde_json::from_slice(&vb)?;
+    let policy = r["policy_version"].as_u64().ok_or("missing group policy version")?;
     PpoTrainingState::from_checkpoint(value.clone())?;
-    if receipt["schema"] != 1
-        || receipt["complete"] != true
-        || receipt["mode"] != "group50_shared_habitat"
-        || receipt["population"] != 50
-        || receipt["biological_objective_version"] != BIOLOGICAL_OBJECTIVE_VERSION
-        || receipt["critic_objective_version"] != critic_residual::OBJECTIVE_VERSION
-        || receipt["next_cohort_optimizer_rebound"] != true
-        || receipt["new_asset_digest"] != digest(&asset)
-        || actor.source_foundation_digest != asset.digest()
-        || receipt["actor_optimizer_step"].as_u64() != Some(u64::from(actor.optimizer_step))
-        || receipt["value_optimizer_step"].as_u64() != Some(u64::from(value.optimizer_step))
-        || value.last_updated_policy_version != Some(policy)
-        || actor.weights.len() != asset.weights().len()
-        || actor
-            .weights
-            .iter()
-            .zip(asset.weights())
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        || receipt["actor_checkpoint_sha256"]
-            != admission::hash(&std::fs::read(previous.join("actor-checkpoint.json"))?)
-        || receipt["value_checkpoint_sha256"]
-            != admission::hash(&std::fs::read(previous.join("value-checkpoint.json"))?)
-    {
-        return Err("group checkpoint is not an exact complete native handoff".into());
-    }
-    let founder_seed = receipt["founder_seed_base"]
-        .as_u64()
-        .filter(|s| *s > 0)
-        .ok_or("missing founder seed")?;
-    let mut config = alife_world::CanonicalNewGameConfig::phase3(
-        receipt["seed"].as_u64().ok_or("missing source seed")?,
-        1,
-    )?;
-    config.founder_seed_base = founder_seed;
-    config.brain_class = BrainScaleTier::Standard2048;
-    config.sensor_profile = asset.manifest().sensor_profile();
-    let game = alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?;
-    let record = game
-        .world
-        .organism_registry()
-        .iter()
-        .next()
-        .ok_or("missing source group founder")?;
-    let genome = record.phenotype().brain_genome.clone();
-    let development = crate::gpu_live_runtime::foundation_construction_development(
-        &genome,
-        &alife_core::BrainCapacityClass::n2048(),
-        &record
-            .phenotype()
-            .development_state_at(alife_core::Tick::ZERO)?,
-    )?;
-    let (phenotype, _) = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
-        genome,
-        development,
-        asset.clone(),
-    )?;
-    actor.validate_for(&phenotype, asset.digest())?;
-    if value.feature_count != phenotype.neuron_count() {
-        return Err("group critic feature coordinates changed".into());
-    }
+    check!(
+        r["schema"] == 1
+            && r["complete"] == true
+            && r["mode"] == "group50_shared_habitat"
+            && r["population"] == 50
+            && r["biological_objective_version"] == BIOLOGICAL_OBJECTIVE_VERSION
+            && r["critic_objective_version"] == critic_residual::OBJECTIVE_VERSION
+            && r["next_cohort_optimizer_rebound"] == true
+            && r["new_asset_digest"] == digest(&asset)
+            && actor.source_foundation_digest == asset.digest()
+            && r["actor_optimizer_step"].as_u64() == Some(u64::from(actor.optimizer_step))
+            && r["value_optimizer_step"].as_u64() == Some(u64::from(value.optimizer_step))
+            && value.last_updated_policy_version == Some(policy)
+            && actor.weights.len() == asset.weights().len()
+            && actor.weights.iter().zip(asset.weights()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && r["actor_checkpoint_sha256"] == admission::hash(&ab)
+            && r["value_checkpoint_sha256"] == admission::hash(&vb),
+        "group checkpoint is not an exact complete native handoff"
+    );
+    let founder = r["founder_seed_base"].as_u64().filter(|s| *s > 0).ok_or("missing founder seed")?;
+    let seed = r["seed"].as_u64().ok_or("missing source seed")?;
+    let p = compile_source(asset.clone(), seed, founder)?;
+    actor.validate_for(&p, asset.digest())?;
+    check!(value.feature_count == p.neuron_count(), "group critic feature coordinates changed");
     Ok(SealedCycleContinuation {
         asset,
         actor,
         value,
         policy_version: policy.checked_add(1).ok_or("policy overflow")?,
-        founder_seed_base: receipt["founder_seed_base"]
-            .as_u64()
-            .filter(|s| *s > 0)
-            .ok_or("missing founder seed")?,
+        founder_seed_base: founder,
         objective_transition_from: None,
     })
 }
 
 /// Read-only native handoff validation. It allocates no seed and opens no GPU.
-/// Source admission does not assert historical seed freshness or restore a life.
-pub fn validate_foundation_training_group_source(previous: &Path) -> Result<serde_json::Value> {
-    let source = group_source(previous)?;
-    Ok(
-        serde_json::json!({"schema":1,"native_checkpoint_valid":true,
-        "source_receipt_filename":admission::source_name(previous)?,
-        "source_execution_domain":if admission::source_name(previous)? == "cpu-cycle.json" {"native-cpu"} else {"native-gpu"},
-        "next_policy_version":source.policy_version,
-        "biological_objective_version":BIOLOGICAL_OBJECTIVE_VERSION,
-        "critic_objective_version":critic_residual::OBJECTIVE_VERSION,
-        "objective_state_reset":false,"founder_seed_base":source.founder_seed_base,
-        "foundation_digest":digest(&source.asset),"learned_weight_count":source.actor.weights.len(),
-        "actor_optimizer_step":source.actor.optimizer_step,
-        "actor_update_age_min":source.actor.update_ages.iter().min(),
-        "actor_update_age_max":source.actor.update_ages.iter().max(),
-        "actor_checkpoint_sha256":admission::hash(&std::fs::read(previous.join("actor-checkpoint.json"))?),
-        "value_optimizer_step":source.value.optimizer_step,
-        "value_checkpoint_sha256":admission::hash(&std::fs::read(previous.join("value-checkpoint.json"))?),
-        "seed_reserved":false,"historical_freshness":"not_asserted","personal_lifetime_restored":false}),
-    )
+pub fn validate_foundation_training_group_source(prev: &Path) -> Result<Value> {
+    let s = group_source(prev)?;
+    let name = admission::source_name(prev)?;
+    Ok(json!({
+        "schema":1,"native_checkpoint_valid":true,"source_receipt_filename":name,
+        "source_execution_domain":if name == "cpu-cycle.json" {"native-cpu"} else {"native-gpu"},
+        "next_policy_version":s.policy_version,"biological_objective_version":BIOLOGICAL_OBJECTIVE_VERSION,
+        "critic_objective_version":critic_residual::OBJECTIVE_VERSION,"objective_state_reset":false,
+        "founder_seed_base":s.founder_seed_base,"foundation_digest":digest(&s.asset),
+        "learned_weight_count":s.actor.weights.len(),"actor_optimizer_step":s.actor.optimizer_step,
+        "actor_update_age_min":s.actor.update_ages.iter().min(),"actor_update_age_max":s.actor.update_ages.iter().max(),
+        "actor_checkpoint_sha256":admission::hash(&fs::read(prev.join("actor-checkpoint.json"))?),
+        "value_optimizer_step":s.value.optimizer_step,
+        "value_checkpoint_sha256":admission::hash(&fs::read(prev.join("value-checkpoint.json"))?),
+        "seed_reserved":false,"historical_freshness":"not_asserted","personal_lifetime_restored":false
+    }))
 }
 
-// Conservative replay peak: old/new packed sets can overlap during a shape
-// change. The reserve covers the persistent PPO objective, actor accumulation,
-// checkpoint/rollback/readback and bounded critic feature scratch. Runtime
-// class arenas are reported separately. This is a bound, not measured VRAM.
-fn replay_auxiliary_bound_bytes(neurons: u64, synapses: u64) -> u64 {
-    // Persistent accumulation + packed checkpoint readback, PPO objective/
-    // rollback, metrics readback, and bounded residual feature/head scratch.
-    synapses * 24
-        + neurons * 257 * 8
-        + (neurons + 1) * 64
+fn replay_peak_bytes(p: &BrainPhenotype, seq: &alife_training::TrainingSequence) -> Result<u64> {
+    let (n, s) = (u64::from(p.neuron_count()), p.synapses().len() as u64);
+    let aux = s * 24
+        + n * 257 * 8
+        + (n + 1) * 64
         + alife_training::MAX_TRAINING_SEQUENCE_TICKS as u64 * (64 + 45 + 8) * 4
-        + 2 * 1024 * 1024
+        + 2 * 1024 * 1024;
+    Ok(FoundationTrainer::replay_allocation_bytes(p, seq)? * 2 + aux)
 }
-fn replay_peak_bytes(
-    phenotype: &alife_core::BrainPhenotype,
-    sequence: &alife_training::TrainingSequence,
-) -> Result<u64> {
-    Ok(
-        FoundationTrainer::replay_allocation_bytes(phenotype, sequence)? * 2
-            + replay_auxiliary_bound_bytes(
-                u64::from(phenotype.neuron_count()),
-                phenotype.synapses().len() as u64,
-            ),
-    )
+fn check_limits(p: &BrainPhenotype, seq: &alife_training::TrainingSequence, l: ReplayLimits) -> Result<(u64, bool)> {
+    let peak = replay_peak_bytes(p, seq)?;
+    let over = peak > l.peak || FoundationTrainer::replay_storage_binding_bytes(p, seq)? > l.binding;
+    Ok((peak, over))
 }
-
-#[derive(Clone, Copy)]
-struct ReplayDeviceLimits {
-    peak: u64,
-    binding: u64,
-}
-
-fn load(
-    life: &Life,
-    span: Span,
-    source: &FoundationReplaySource,
-    phenotype: &alife_core::BrainPhenotype,
-    budget: FoundationReplayBudget,
-    limits: ReplayDeviceLimits,
-) -> Result<crate::FoundationReplayWindow> {
-    let replay = load_foundation_replay_window(
+fn load(life: &Life, sp: Span, ctx: &ReplayCtx<'_>) -> Result<crate::FoundationReplayWindow> {
+    let r = load_foundation_replay_window(
         &life.directory,
-        &life.references[span.burn..span.end],
-        span.start - span.burn,
-        source,
-        phenotype,
-        budget,
+        &life.references[sp.burn..sp.end],
+        sp.start - sp.burn,
+        ctx.source,
+        ctx.phenotype,
+        ctx.budget,
     )?;
-    let allocation = replay_peak_bytes(phenotype, &replay.sequence)?;
-    if allocation > limits.peak
-        || FoundationTrainer::replay_storage_binding_bytes(phenotype, &replay.sequence)?
-            > limits.binding
-    {
-        return Err(
-            "replay exceeds peak allocation or measured adapter storage binding limit".into(),
-        );
-    }
-    Ok(replay)
+    check!(
+        !check_limits(ctx.phenotype, &r.sequence, ctx.limits)?.1,
+        "replay exceeds peak allocation or measured adapter storage binding limit"
+    );
+    Ok(r)
+}
+fn make_runtime(
+    backend: GpuClosedLoopBackend,
+    world: alife_world::HeadlessWorld,
+    seed: u64,
+    sensor: SensorProfile,
+    lineage: PathBuf,
+    run_id: String,
+    sampling: GpuTrainingSamplingConfig,
+) -> Result<GpuLiveBrainRuntime> {
+    Ok(GpuLiveBrainRuntime::new_profiled_foundation_training(
+        backend,
+        world,
+        seed,
+        BrainScaleTier::Standard2048,
+        sensor,
+        LineageLibraryConfig::profile_default(lineage),
+        run_id,
+        ArchiveLearnedCapturePolicy::GeneticOnly,
+        sampling,
+    )?)
 }
 
 /// Native continuation with no optimizer reset or historical rollout injection.
-/// Seeds are reserved before any world/device operation, including failed runs.
-pub fn run_foundation_training_group(
-    request: FoundationGroupRequest<'_>,
-) -> Result<serde_json::Value> {
-    if request.seed == 0
-        || !(1..=2048).contains(&request.decisions_per_organism)
-        || request.replay_device_limit_bytes < 16 * 1024 * 1024
-        || request.replay_device_limit_bytes > 2 * 1024 * 1024 * 1024
-    {
-        return Err("group50 needs a nonzero seed, 1..=2048 decisions per organism and 16..=2048 MiB replay budget".into());
-    }
-    if request.output.exists() {
-        return Err("group output must be a new directory".into());
-    }
-    if request.replay_host_limit_bytes == 0
-        || request.replay_host_limit_bytes > 8 * 1024 * 1024 * 1024
-    {
-        return Err("group replay host ceiling must be in1..=8192 MiB".into());
-    }
-    cycle_ppo_config(request.sampling_temperature)?;
-    let admitted = group_source(request.previous)?;
-    let provenance = admission::admit(
-        request.previous,
-        request.seed_history,
-        request.output,
-        request.seed,
-        request.known_exclusions,
-    )?;
-    let lane = request
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(lane)?;
+pub fn run_foundation_training_group(req: FoundationGroupRequest<'_>) -> Result<Value> {
+    check!(
+        req.seed != 0
+            && (1..=2048).contains(&req.decisions_per_organism)
+            && (16 * 1024 * 1024..=2 * 1024 * 1024 * 1024).contains(&req.replay_device_limit_bytes),
+        "group50 needs a nonzero seed, 1..=2048 decisions per organism and 16..=2048 MiB replay budget"
+    );
+    check!(!req.output.exists(), "group output must be a new directory");
+    check!(
+        req.replay_host_limit_bytes > 0 && req.replay_host_limit_bytes <= 8 * 1024 * 1024 * 1024,
+        "group replay host ceiling must be in1..=8192 MiB"
+    );
+    cycle_ppo_config(req.sampling_temperature)?;
+    let admitted = group_source(req.previous)?;
+    let admit = || admission::admit(req.previous, req.seed_history, req.output, req.seed, req.known_exclusions);
+    let prov = admit()?;
+    let lane = admission::lane_dir(req.output);
+    fs::create_dir_all(lane)?;
     let lock_path = lane.join(".eat-held-food-owner.lock");
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)?;
-    struct Lock(PathBuf, Option<std::fs::File>);
+    let lock = fs::OpenOptions::new().write(true).create_new(true).open(&lock_path)?;
+    struct Lock(PathBuf, Option<fs::File>);
     impl Drop for Lock {
         fn drop(&mut self) {
             drop(self.1.take());
-            let _ = std::fs::remove_file(&self.0);
+            let _ = fs::remove_file(&self.0);
         }
     }
     let _lock = Lock(lock_path, Some(lock));
-    // Recheck under the shared lane lock; no stale snapshot can authorize a seed.
-    let provenance_locked = admission::admit(
-        request.previous,
-        request.seed_history,
-        request.output,
-        request.seed,
-        request.known_exclusions,
-    )?;
-    if provenance != provenance_locked {
-        return Err("seed evidence changed before reservation".into());
-    }
-    // Immutable, importable exclusion receipt. Creating this file is the seed
-    // reservation; a failed or uncertain attempt never removes it.
-    let ledger_path = lane.join(format!(".group50-seed-{}.json", request.seed));
-    let ledger = serde_json::json!({"schema":1,"kind":"grab-food-seed-ledger",
-        "training_seed_ranges":[[request.seed,request.seed]],"assessment_seeds":[],"allocations":[],
-        "group50_reservation":{"output":request.output,"world_seed":request.seed,"admission":provenance}});
-    let mut reservation = std::fs::OpenOptions::new()
+    check!(prov == admit()?, "seed evidence changed before reservation");
+    let ledger = json!({"schema":1,"kind":"grab-food-seed-ledger","training_seed_ranges":[[req.seed,req.seed]],
+        "assessment_seeds":[],"allocations":[],"group50_reservation":{"output":req.output,"world_seed":req.seed,"admission":prov}});
+    let mut res = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&ledger_path)?;
-    use std::io::Write;
-    reservation.write_all(&serde_json::to_vec(&ledger)?)?;
-    reservation.sync_all()?;
+        .open(lane.join(format!(".group50-seed-{}.json", req.seed)))?;
+    res.write_all(&serde_json::to_vec(&ledger)?)?;
+    res.sync_all()?;
     crate::foundation_training_output::in_new_directory(
-        request.output,
-        || run_owned(&request, admitted, &provenance),
-        |error| {
-            let _=std::fs::write(request.output.join("failure.json"),serde_json::to_vec_pretty(&serde_json::json!({"error":error.to_string(),"seed_admission":provenance,"seed_consumed":true})).unwrap_or_default());
+        req.output,
+        || run_owned(&req, admitted, &prov),
+        |e| {
+            let _ = write_json(
+                &req.output.join("failure.json"),
+                &json!({"error": e.to_string(), "seed_admission": prov, "seed_consumed": true}),
+            );
         },
     )
 }
 
-fn run_owned(
-    request: &FoundationGroupRequest<'_>,
-    admitted: SealedCycleContinuation,
-    provenance: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let output = request.output;
-    let source_name = admission::source_name(request.previous)?;
-    let (source_bytes, source_receipt) = admission::read(&request.previous.join(source_name))?;
-    let mut lineage =
-        alife_training::native_receipt::Lineage::load(&source_receipt, request.previous)?;
-    let mut output_provenance = provenance.clone();
-    output_provenance
-        .as_object_mut()
-        .ok_or("invalid group provenance")?
-        .remove("native_source_receipt");
-    output_provenance["native_source_receipt_ref"] =
-        serde_json::json!(admission::hash(&source_bytes));
-    let SealedCycleContinuation {
-        asset,
-        policy_version,
-        founder_seed_base,
-        actor,
-        value: old_value,
-        ..
-    } = admitted;
-    let started = Instant::now();
-    let progress = GroupProgress {
-        started,
-        next_phase: std::cell::Cell::new(0),
-    };
-    let setup_phase = progress.begin("source_copy_and_world_setup");
-    let budget = FoundationReplayBudget {
-        host_limit_bytes: request.replay_host_limit_bytes,
-    };
+fn copy_source(prev: &Path, out: &Path, prov: &Value, adm: &SealedCycleContinuation) -> Result<Value> {
+    let (sb, sr) = admission::read(&prev.join(admission::source_name(prev)?))?;
+    let mut lin = alife_training::native_receipt::Lineage::load(&sr, prev)?;
+    let mut out_prov = prov.clone();
+    out_prov.as_object_mut().ok_or("invalid group provenance")?.remove("native_source_receipt");
+    out_prov["native_source_receipt_ref"] = json!(admission::hash(&sb));
+    write_json(&out.join("seed-provenance.json"), prov)?;
+    let dir = out.join("source-receipts");
+    fs::create_dir(&dir)?;
+    for e in fs::read_dir(prev)? {
+        let e = e?;
+        if e.file_type()?.is_file()
+            && (e.path().extension().is_some_and(|x| x == "json")
+                || e.file_name() == "trained.alife-foundation"
+                || e.file_name() == "phase.txt")
+        {
+            fs::copy(e.path(), dir.join(e.file_name()))?;
+        }
+    }
+    lin.write_to(&dir)?;
+    lin.retain_parent(sb)?;
+    lin.write_to(out)?;
+    for (k, exp) in prov["source_sha256"].as_object().ok_or("missing native source bindings")? {
+        check!(
+            admission::hash(&fs::read(dir.join(k))?) == exp.as_str().ok_or("bad source hash")?,
+            "source changed between admission and immutable copy"
+        );
+    }
+    let c = group_source(&dir)?;
+    check!(
+        c.asset == adm.asset
+            && c.actor == adm.actor
+            && c.value == adm.value
+            && c.policy_version == adm.policy_version
+            && c.founder_seed_base == adm.founder_seed_base,
+        "copied source differs from admitted native optimizer state"
+    );
+    fs::write(out.join("initial.alife-foundation"), adm.asset.encode_canonical()?)?;
+    Ok(out_prov)
+}
+fn add_gap(
+    acts: &mut [(PpoJointAction, f32)],
+    prev: BiochemistryState,
+    next: BiochemistryState,
+    dt: u64,
+    p: &CreaturePhenotype,
+    hl: f32,
+) -> Result<()> {
+    let gap = MeasuredPhysiologyTransition::new(prev, next)?;
+    let disc = (-std::f32::consts::LN_2 * (dt as f32 / 20.0) / hl).exp();
+    let prior = acts.last_mut().ok_or("missing group gap predecessor")?;
+    prior.1 = (prior.1 + training_biological_value(&gap, p)? * disc).clamp(-1.0, 1.0);
+    Ok(())
+}
+fn fit_spans(life: &Life, rows: usize, idx: usize, ctx: &ReplayCtx<'_>, peak: &mut u64) -> Result<Vec<Span>> {
+    let (mut plan, mut i) = (spans(idx, &life.references, rows, 256), 0);
+    while i < plan.len() {
+        let s = plan[i];
+        let r = load_foundation_replay_window(
+            &life.directory,
+            &life.references[s.burn..s.end],
+            s.start - s.burn,
+            ctx.source,
+            ctx.phenotype,
+            ctx.budget,
+        )?;
+        let (bytes, over) = check_limits(ctx.phenotype, &r.sequence, ctx.limits)?;
+        if over {
+            check!(s.end - s.start > 1, "device replay ceiling cannot hold required burn-in");
+            let mid = s.start + (s.end - s.start) / 2;
+            plan[i] = Span { end: mid, ..s };
+            plan.insert(i + 1, Span { burn: mid.saturating_sub(128).max(s.burn), start: mid, ..s });
+        } else {
+            *peak = (*peak).max(bytes);
+            i += 1;
+        }
+    }
+    Ok(plan)
+}
+
+fn run_owned(req: &FoundationGroupRequest<'_>, admitted: SealedCycleContinuation, prov: &Value) -> Result<Value> {
+    let (out, started) = (req.output, Instant::now());
+    let pg = GroupProgress { started, next_phase: std::cell::Cell::new(0) };
+    let budget = FoundationReplayBudget { host_limit_bytes: req.replay_host_limit_bytes };
     budget.check_additional(256 * 1024 * 1024)?;
-    std::fs::write(
-        output.join("seed-provenance.json"),
-        serde_json::to_vec_pretty(provenance)?,
-    )?;
-    std::fs::create_dir(output.join("source-receipts"))?;
-    for entry in std::fs::read_dir(request.previous)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && (entry.path().extension().is_some_and(|e| e == "json")
-                || entry.file_name() == "trained.alife-foundation"
-                || entry.file_name() == "phase.txt")
-        {
-            std::fs::copy(
-                entry.path(),
-                output.join("source-receipts").join(entry.file_name()),
-            )?;
-        }
-    }
-    lineage.write_to(&output.join("source-receipts"))?;
-    lineage.retain_parent(source_bytes)?;
-    lineage.write_to(output)?;
-    for (name, expected) in provenance["source_sha256"]
-        .as_object()
-        .ok_or("missing native source bindings")?
-    {
-        if admission::hash(&std::fs::read(output.join("source-receipts").join(name))?)
-            != expected.as_str().ok_or("bad source hash")?
-        {
-            return Err("source changed between admission and immutable copy".into());
-        }
-    }
-    let copied = group_source(&output.join("source-receipts"))?;
-    if copied.asset != asset
-        || copied.actor != actor
-        || copied.value != old_value
-        || copied.policy_version != policy_version
-        || copied.founder_seed_base != founder_seed_base
-    {
-        return Err("copied source differs from admitted native optimizer state".into());
-    }
-    std::fs::write(
-        output.join("initial.alife-foundation"),
-        asset.encode_canonical()?,
-    )?;
-    let mut game = alife_world::create_canonical_foundation_training_group(
-        request.seed,
-        founder_seed_base,
-        &asset,
-    )?;
-    crate::foundation_training::ground_foundation_training_world(&mut game.world)?;
+    let setup = pg.begin("source_copy_and_world_setup");
+    let out_prov = copy_source(req.previous, out, prov, &admitted)?;
+    let SealedCycleContinuation { asset, policy_version: pv, founder_seed_base: fsb, actor, value: old_val, .. } =
+        admitted;
+    let mut game = create_canonical_foundation_training_group(req.seed, fsb, &asset)?;
+    ground_foundation_training_world(&mut game.world)?;
     game.world.set_age_death_disabled_for_new_game(true)?;
-    let population = game
+    let pop: Vec<_> = game
         .world
         .organism_registry()
         .iter()
-        .map(|r| {
-            (
-                r.organism_id(),
-                r.phenotype().clone(),
-                r.biochemistry().body.energy,
-            )
-        })
-        .collect::<Vec<_>>();
-    if population.len() != FOUNDATION_TRAINING_GROUP_SIZE {
-        return Err("group admission did not create fifty private organisms".into());
-    }
-    std::fs::write(
-        output.join("scenario.json"),
-        serde_json::to_vec_pretty(
-            &serde_json::json!({"world_seed":request.seed,"founder_seed_base":founder_seed_base,
-        "habitat":"shared_canonical_world","population":50,"founders":game.receipt.founders.iter().map(|f|serde_json::json!({"organism_id":f.organism_id.raw(),
-            "position":game.world.entity(f.world_entity_id).map(|e|e.position.to_array())})).collect::<Vec<_>>(),"age_death_disabled":true}),
-        )?,
+        .map(|r| (r.organism_id(), r.phenotype().clone(), r.biochemistry().body.energy))
+        .collect();
+    check!(pop.len() == FOUNDATION_TRAINING_GROUP_SIZE, "group admission did not create fifty private organisms");
+    let founders: Vec<_> = game.receipt.founders.iter()
+        .map(|f| json!({"organism_id":f.organism_id.raw(),"position":game.world.entity(f.world_entity_id).map(|e|e.position.to_array())})).collect();
+    write_json(
+        &out.join("scenario.json"),
+        &json!({"world_seed":req.seed,"founder_seed_base":fsb,
+        "habitat":"shared_canonical_world","population":50,"founders":founders,"age_death_disabled":true}),
     )?;
-    setup_phase.complete();
-    let phase = progress.begin("live_backend_create");
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
-    phase.complete();
-    let phase = progress.begin("live_runtime_create");
-    let mut runtime = GpuLiveBrainRuntime::new_profiled_foundation_training(
+    setup.complete();
+    let prof = GpuRuntimeProfile::production_v1();
+    let backend = pg.begin("live_backend_create").done(GpuClosedLoopBackend::new_required(prof)?);
+    let samp = cycle_sampling_config(req.seed, pv, req.sampling_temperature)?;
+    let mut rt = pg.begin("live_runtime_create").done(make_runtime(
         backend,
         game.world,
-        request.seed,
-        BrainScaleTier::Standard2048,
+        req.seed,
         asset.manifest().sensor_profile(),
-        alife_archive::LineageLibraryConfig::profile_default(output.join("lineage")),
-        format!("n2048-group50-{}", request.seed),
-        alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
-        cycle_sampling_config(request.seed, policy_version, request.sampling_temperature)?,
-    )?;
-    phase.complete();
-    let phase = progress.begin("initial_checkpoint_prepare");
-    let asset_root = output.join("world-assets");
-    std::fs::create_dir(&asset_root)?;
-    let save_path = output.join("world.json");
-    let mut config = alife_world::RuntimeConfig::deterministic_default(
-        request.seed,
-        BrainScaleTier::Standard2048,
-    );
-    config.features.gpu_backend_enabled = true;
-    let base = alife_world::PortableSaveFile::from_headless_world(
-        format!("n2048-group50-{}", request.seed),
-        runtime.world(),
-        config,
-        alife_world::AssetManifest::empty(),
-        game.creatures,
-    )?;
-    base.validate_with_asset_root(&asset_root)?;
-    phase.complete();
-    let phase = progress.begin("initial_boundary_attach");
-    runtime.attach_durable_checkpoint_boundary(&save_path, &asset_root, base)?;
-    phase.complete();
-    let phase = progress.begin("initial_checkpoint_capture");
-    let exact = runtime.capture_portable_checkpoint()?;
-    phase.complete();
-    let phase = progress.begin("initial_snapshot_publish");
-    let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &asset_root, &exact)?;
-    if published.save != exact {
-        return Err("group exact initial save changed".into());
-    }
-    phase.complete();
-    let phase = progress.begin("durable_boundary_rebind");
-    runtime.rebind_durable_checkpoint_boundary(&save_path, &asset_root, &exact)?;
-    phase.complete();
-    runtime.set_performance_measurement_enabled(true);
-    let collection_started = Instant::now();
-    let phase = progress.begin("first_runtime_tick");
-    runtime.tick()?;
-    phase.complete();
-    let mut batch_available_seconds = collection_started.elapsed().as_secs_f64();
-    let phase = progress.begin("first_capture_check");
-    let first = runtime.take_foundation_training_steps();
-    if first.len() != 50 {
-        return Err(format!(
-            "group initial tick expected50 GPU decisions, got{}",
-            first.len()
-        )
-        .into());
-    }
-    let phenotype = first[0].before.phenotype.as_ref().clone();
-    phase.complete();
-    let phase = progress.begin("trainer_staging_create");
-    let staging = runtime.new_staging_like_live()?;
-    phase.complete();
-    let phase = progress.begin("initial_trainer_memory_check");
-    let adapter_limits = staging.offline_training_device_queue()?.0.limits();
-    let limits = ReplayDeviceLimits {
-        peak: request.replay_device_limit_bytes,
-        binding: adapter_limits
-            .max_storage_buffer_binding_size
-            .min(adapter_limits.max_buffer_size),
+        out.join("lineage"),
+        format!("n2048-group50-{}", req.seed),
+        samp,
+    )?);
+    let (aroot, spath) = (out.join("world-assets"), out.join("world.json"));
+    let base = {
+        let p = pg.begin("initial_checkpoint_prepare");
+        fs::create_dir(&aroot)?;
+        let mut c = RuntimeConfig::deterministic_default(req.seed, BrainScaleTier::Standard2048);
+        c.features.gpu_backend_enabled = true;
+        let b = PortableSaveFile::from_headless_world(
+            format!("n2048-group50-{}", req.seed),
+            rt.world(),
+            c,
+            AssetManifest::empty(),
+            game.creatures,
+        )?;
+        b.validate_with_asset_root(&aroot)?;
+        p.done(b)
     };
-    let initial_sequence = crate::foundation_replay_sequence(&first[..1], 0)?;
-    if replay_peak_bytes(&phenotype, &initial_sequence)? > limits.peak
-        || FoundationTrainer::replay_storage_binding_bytes(&phenotype, &initial_sequence)?
-            > limits.binding
-    {
-        return Err("initial trainer exceeds replay allocation or adapter binding limit".into());
+    pg.begin("initial_boundary_attach").done(rt.attach_durable_checkpoint_boundary(&spath, &aroot, base)?);
+    let exact = pg.begin("initial_checkpoint_capture").done(rt.capture_portable_checkpoint()?);
+    let p = pg.begin("initial_snapshot_publish");
+    check!(
+        GpuDurableSaveManifest::publish_snapshot(&spath, &aroot, &exact)?.save == exact,
+        "group exact initial save changed"
+    );
+    p.complete();
+    pg.begin("durable_boundary_rebind").done(rt.rebind_durable_checkpoint_boundary(&spath, &aroot, &exact)?);
+    rt.set_performance_measurement_enabled(true);
+    let col_start = Instant::now();
+    pg.begin("first_runtime_tick").done(rt.tick()?);
+    let mut batch_sec = col_start.elapsed().as_secs_f64();
+    let p = pg.begin("first_capture_check");
+    let mut captured = rt.take_foundation_training_steps();
+    if captured.len() != 50 {
+        return Err(format!("group initial tick expected50 GPU decisions, got{}", captured.len()).into());
     }
-    phase.complete();
-    let phase = progress.begin("trainer_create");
-    let mut trainer = FoundationTrainer::from_session(
-        alife_runtime::GpuAuthoritativeSession::new(
-            staging,
-            alife_runtime::GpuSessionConsumerKind::Training,
-        ),
-        phenotype.clone(),
+    let pheno = captured[0].before.phenotype.as_ref().clone();
+    p.complete();
+    let staging = pg.begin("trainer_staging_create").done(rt.new_staging_like_live()?);
+    let limits = {
+        let p = pg.begin("initial_trainer_memory_check");
+        let l = staging.offline_training_device_queue()?.0.limits();
+        let lim = ReplayLimits {
+            peak: req.replay_device_limit_bytes,
+            binding: l.max_storage_buffer_binding_size.min(l.max_buffer_size),
+        };
+        let seq = crate::foundation_replay_sequence(&captured[..1], 0)?;
+        check!(
+            !check_limits(&pheno, &seq, lim)?.1,
+            "initial trainer exceeds replay allocation or adapter binding limit"
+        );
+        p.done(lim)
+    };
+    let mut trainer = pg.begin("trainer_create").done(FoundationTrainer::from_session(
+        GpuAuthoritativeSession::new(staging, GpuSessionConsumerKind::Training),
+        pheno.clone(),
         asset.clone(),
         actor.stage_mask.clone(),
         actor.config,
-    )?;
-    phase.complete();
-    let phase = progress.begin("actor_checkpoint_restore");
-    trainer.restore_checkpoint(&actor)?;
-    phase.complete();
-
-    let phase = progress.begin("replay_writers_create");
-    let checkpoint_bytes = initial_actor_checkpoint_bytes(Some(&actor), || {
-        Ok(serde_json::to_vec(&trainer.checkpoint()?)?)
-    })?;
-    let source = foundation_replay_source(&phenotype, &asset, policy_version, &checkpoint_bytes)?;
-    let mut replay_cohort = crate::foundation_training::CohortReplayWriter::new(
-        &output.join("replay"),
-        source.clone(),
-    )?;
-    let mut lives = population
+    )?);
+    pg.begin("actor_checkpoint_restore").done(trainer.restore_checkpoint(&actor)?);
+    let p = pg.begin("replay_writers_create");
+    let cb = initial_actor_checkpoint_bytes(Some(&actor), || Ok(serde_json::to_vec(&trainer.checkpoint()?)?))?;
+    let source = foundation_replay_source(&pheno, &asset, pv, &cb)?;
+    let mut cohort = CohortReplayWriter::new(&out.join("replay"), source.clone())?;
+    let mut lives = pop
         .into_iter()
-        .map(|(id, body, energy)| {
-            let directory = output.join("replay").join(format!("organism-{}", id.raw()));
+        .map(|(id, body, e)| {
+            let dir = out.join("replay").join(format!("organism-{}", id.raw()));
             Ok((
                 id.raw(),
                 Life {
                     id,
                     phenotype: body,
-                    writer: FoundationReplayWriter::new(
-                        &directory,
-                        source.clone(),
-                        phenotype.clone(),
-                        &asset,
-                        budget,
-                    )?,
-                    directory,
+                    writer: FoundationReplayWriter::new(&dir, source.clone(), pheno.clone(), &asset, budget)?,
+                    directory: dir,
                     references: Vec::new(),
                     features: Vec::new(),
                     death: None,
-                    initial_energy: energy,
-                    minimum_energy: energy,
-                    last_captured_energy: energy,
+                    initial_energy: e,
+                    minimum_energy: e,
+                    last_captured_energy: e,
                     initial_sensory_sha256: None,
                     successes: Vec::new(),
                 },
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    phase.complete();
-    let collection_phase = progress.begin("collection");
-    let mut captured = first;
-    let mut neural_work = alife_core::BrainWorkCounters::default();
-    let mut max_batch_rows = 0;
-    let mut no_progress_poll_count = 0u64;
-    let mut batch_histogram = BTreeMap::<usize, u64>::new();
-    let mut verified_replay_boundaries = 0u64;
-    let mut stalled = Instant::now();
-    let mut collector_tick_phase = None;
-    let mut collected_rows = 0usize;
+    p.complete();
+    let col_phase = pg.begin("collection");
+    let mut work = BrainWorkCounters::default();
+    let (mut max_rows, mut no_prog, mut verified, mut col_rows) = (0usize, 0u64, 0u64, 0usize);
+    let mut hist = BTreeMap::<usize, u64>::new();
+    let (mut stalled, mut tick_phase) = (Instant::now(), None);
+    let dpo = req.decisions_per_organism;
     loop {
-        let rows = captured.len();
-        max_batch_rows = max_batch_rows.max(rows);
-        if rows > 0 {
-            *batch_histogram.entry(rows).or_default() += 1;
+        max_rows = max_rows.max(captured.len());
+        if !captured.is_empty() {
+            *hist.entry(captured.len()).or_default() += 1;
         }
         for step in captured.drain(..) {
-            let life = lives
+            let l = lives
                 .get_mut(&step.frame.organism_id().raw())
                 .ok_or("unexpected organism admitted into pinned group")?;
-            if truncated(life.references.len(), request.decisions_per_organism) {
+            if truncated(l.references.len(), dpo) {
                 continue;
             }
-            if step.before.phenotype.as_ref() != &phenotype {
-                return Err("group organism does not share the pinned founder graph".into());
+            check!(step.before.phenotype.as_ref() == &pheno, "group organism does not share the pinned founder graph");
+            let new_seg = l.references.last().is_some_and(|r| r.tick + 1 != step.frame.tick().raw());
+            if l.references.is_empty() || new_seg {
+                let name = format!("replay_boundary_verify organism={} row={}", l.id.raw(), l.references.len());
+                pg.begin(name).done(verify_foundation_replay_step(&mut trainer, &step)?);
+                verified += 1;
             }
-            let new_segment = life
-                .references
-                .last()
-                .is_some_and(|r| r.tick + 1 != step.frame.tick().raw());
-            if life.references.is_empty() || new_segment {
-                let phase = progress.begin(format!(
-                    "replay_boundary_verify organism={} row={}",
-                    life.id.raw(),
-                    life.references.len()
-                ));
-                verify_foundation_replay_step(&mut trainer, &step)?;
-                phase.complete();
-                verified_replay_boundaries += 1;
+            if new_seg {
+                l.writer.start_segment()?;
             }
-            if new_segment {
-                life.writer.start_segment()?;
-            }
-            let measured = step
-                .patch
-                .outcome()
-                .measured_physiology
-                .ok_or("group patch lacks organism-owned biology")?;
-            life.minimum_energy = life.minimum_energy.min(measured.after.body.energy);
-            life.last_captured_energy = measured.after.body.energy;
-            if life.initial_sensory_sha256.is_none() {
-                life.initial_sensory_sha256 =
-                    Some(admission::hash(&serde_json::to_vec(step.frame.sensory())?));
+            let m = step.patch.outcome().measured_physiology.ok_or("group patch lacks organism-owned biology")?;
+            l.minimum_energy = l.minimum_energy.min(m.after.body.energy);
+            l.last_captured_energy = m.after.body.energy;
+            if l.initial_sensory_sha256.is_none() {
+                l.initial_sensory_sha256 = Some(admission::hash(&serde_json::to_vec(step.frame.sensory())?));
             }
             if consumed(&step) {
-                life.successes.push(serde_json::json!({"row":life.references.len(),"decision_tick":step.frame.tick().raw(),
-                "outcome_tick":step.patch.outcome().outcome_tick.raw(),"elapsed_seconds":batch_available_seconds,"patch":step.patch.header()}));
+                l.successes.push(json!({"row":l.references.len(),"decision_tick":step.frame.tick().raw(),
+                    "outcome_tick":step.patch.outcome().outcome_tick.raw(),"elapsed_seconds":batch_sec,"patch":step.patch.header()}));
             }
-            neural_work.microsteps = neural_work
-                .microsteps
-                .saturating_add(step.work.counters.microsteps);
-            neural_work.neuron_updates += step.work.counters.neuron_updates;
-            neural_work.synapse_ops += step.work.counters.synapse_ops;
-            neural_work.tile_visits += step.work.counters.tile_visits;
-            neural_work.decoder_candidate_ops += step.work.counters.decoder_candidate_ops;
-            neural_work.memory_context_ops += step.work.counters.memory_context_ops;
-            life.features
-                .push(crate::foundation_training::snapshot_activation(
-                    &step.after_inference,
-                )?);
-            life.references
-                .push(life.writer.append_cohort(&step, &mut replay_cohort)?);
-            collected_rows += 1;
-            progress.counts(
-                "collection_row_staged",
-                serde_json::json!({
-                "organism_id":life.id.raw(),"organism_rows":life.references.len(),
-                "organism_row_target":request.decisions_per_organism+1,
-                "captured_rows_total":collected_rows,
-                "maximum_captured_rows":50*(request.decisions_per_organism+1),
-                "decision_tick":step.frame.tick().raw()}),
-            );
+            let c = &step.work.counters;
+            work.microsteps = work.microsteps.saturating_add(c.microsteps);
+            work.neuron_updates += c.neuron_updates;
+            work.synapse_ops += c.synapse_ops;
+            work.tile_visits += c.tile_visits;
+            work.decoder_candidate_ops += c.decoder_candidate_ops;
+            work.memory_context_ops += c.memory_context_ops;
+            l.features.push(snapshot_activation(&step.after_inference)?);
+            l.references.push(l.writer.append_cohort(&step, &mut cohort)?);
+            col_rows += 1;
+            pg.counts("collection_row_staged", json!({"organism_id":l.id.raw(),"organism_rows":l.references.len(),
+                "organism_row_target":dpo+1,"captured_rows_total":col_rows,"maximum_captured_rows":50*(dpo+1),"decision_tick":step.frame.tick().raw()}));
         }
-        for life in lives.values_mut() {
-            // Once the real next decision is captured, this trajectory is a
-            // truncation. Later unrecorded actions/death cannot change its mask.
-            if life.death.is_some()
-                || truncated(life.references.len(), request.decisions_per_organism)
-            {
+        for l in lives.values_mut() {
+            if l.death.is_some() || truncated(l.references.len(), dpo) {
                 continue;
             }
-            if let Some(record) = runtime.world().organism_registry().get(life.id) {
-                life.minimum_energy = life.minimum_energy.min(record.biochemistry().body.energy);
-                if !record.lifecycle().is_alive() {
-                    life.death = Some((
-                        record
-                            .lifecycle()
-                            .death_tick()
-                            .ok_or("dead organism lacks death tick")?
-                            .raw(),
-                        *record.biochemistry(),
-                    ));
+            if let Some(rec) = rt.world().organism_registry().get(l.id) {
+                l.minimum_energy = l.minimum_energy.min(rec.biochemistry().body.energy);
+                if !rec.lifecycle().is_alive() {
+                    let d = rec.lifecycle().death_tick().ok_or("dead organism lacks death tick")?.raw();
+                    l.death = Some((d, *rec.biochemistry()));
                 }
             } else {
-                let death = runtime
-                    .archive_retirement_receipt(life.id)
+                let d = rt
+                    .archive_retirement_receipt(l.id)
                     .ok_or("group organism disappeared without archived retirement")?
                     .death_tick
                     .raw();
-                let biology = runtime
-                    .take_foundation_terminal_biology(life.id)
+                let bio = rt
+                    .take_foundation_terminal_biology(l.id)
                     .ok_or("archived group death lacks canonical terminal biology")?;
-                if biology.tick.raw() != death {
-                    return Err("terminal group biology tick mismatch".into());
-                }
-                life.death = Some((death, biology));
+                check!(bio.tick.raw() == d, "terminal group biology tick mismatch");
+                l.death = Some((d, bio));
             }
         }
-        if !runtime.last_memory_preparation_errors().is_empty()
-            || !runtime.last_post_seal_learning_failures().is_empty()
-        {
-            return Err(
-                "group encountered rejected canonical preparation/learning; refusing PPO".into(),
-            );
-        }
-        if lives.values().all(|life| {
-            life.death.is_some() || truncated(life.references.len(), request.decisions_per_organism)
-        }) {
+        check!(
+            rt.last_memory_preparation_errors().is_empty() && rt.last_post_seal_learning_failures().is_empty(),
+            "group encountered rejected canonical preparation/learning; refusing PPO"
+        );
+        if lives.values().all(|l| l.death.is_some() || truncated(l.references.len(), dpo)) {
             break;
         }
-        let tick = runtime.world().tick();
-        if tick.raw() > request.decisions_per_organism as u64 * 8 + 4096 {
-            return Err("group reached bounded world-tick limit".into());
-        }
+        let tick = rt.world().tick();
+        check!(tick.raw() <= dpo as u64 * 8 + 4096, "group reached bounded world-tick limit");
         budget.check_additional(256 * 1024 * 1024)?;
-        // Keep one phase open across no-progress polls until this tick advances.
-        collector_tick_phase.get_or_insert_with(|| {
-            progress.begin(format!(
-                "collector_tick_until_progress world_tick={}",
-                tick.raw()
-            ))
-        });
-        runtime.tick_outcome()?;
-        batch_available_seconds = collection_started.elapsed().as_secs_f64();
-        if runtime.world().tick() == tick {
-            no_progress_poll_count += 1;
-            if stalled.elapsed().as_secs() > 300 {
-                return Err("group checkpoint made no progress for five minutes".into());
-            }
+        tick_phase.get_or_insert_with(|| pg.begin(format!("collector_tick_until_progress world_tick={}", tick.raw())));
+        rt.tick_outcome()?;
+        batch_sec = col_start.elapsed().as_secs_f64();
+        if rt.world().tick() == tick {
+            no_prog += 1;
+            check!(stalled.elapsed().as_secs() <= 300, "group checkpoint made no progress for five minutes");
         } else {
             stalled = Instant::now();
-            if let Some(phase) = collector_tick_phase.take() {
-                phase.complete();
+            if let Some(p) = tick_phase.take() {
+                p.complete();
             }
         }
-        captured = runtime.take_foundation_training_steps();
+        captured = rt.take_foundation_training_steps();
     }
-    if lives.values().any(|life| {
-        life.references
-            .len()
-            .saturating_sub(usize::from(life.death.is_none()))
-            == 0
-    }) {
-        return Err(
-            "group organism has no complete learning transition; cohort remains uncommitted".into(),
-        );
-    }
-    let phase = progress.begin("replay_cohort_seal");
-    let replay_commit = replay_cohort.seal()?;
-    phase.complete();
-    progress.counts(
-        "replay_cohort_sealed",
-        serde_json::to_value(&replay_commit)?,
+    check!(
+        lives.values().all(|l| l.references.len().saturating_sub(usize::from(l.death.is_none())) > 0),
+        "group organism has no complete learning transition; cohort remains uncommitted"
     );
-    collection_phase.complete();
-    let collection_seconds = collection_started.elapsed().as_secs_f64();
-    let replay_phase = progress.begin("value_restore_and_replay_prepare");
-    let runtime_metrics = runtime.performance_metrics();
-    let training_capture_metrics = runtime.foundation_training_capture_metrics();
-    let mut value = PpoTrainingState::from_checkpoint(old_value.clone())?;
-    let mut batches = Vec::new();
-    let mut life_vec = Vec::new();
-    let mut all_spans = Vec::new();
-    let mut peak_replay_bytes = 0;
-    let mut critic_checkpoint = None;
-    for (life_index, life) in lives.into_values().enumerate() {
-        let phase = progress.begin(format!("replay_prepare organism={}", life.id.raw()));
-        let rows = life
-            .references
-            .len()
-            .saturating_sub(usize::from(life.death.is_none()));
-        if rows == 0 {
-            return Err("group organism has no complete learning transition".into());
-        }
-        std::fs::write(
-            life.directory.join("manifest.json"),
-            serde_json::to_vec(&life.references)?,
-        )?;
-        let mut values = Vec::new();
-        let mut actions = Vec::new();
-        let mut previous_after = None;
-        for span in spans(0, &life.references, life.references.len(), 128) {
-            let span = Span {
-                burn: span.start,
-                ..span
-            };
-            let replay = load(&life, span, &source, &phenotype, budget, limits)?;
-            peak_replay_bytes =
-                peak_replay_bytes.max(replay_peak_bytes(&phenotype, &replay.sequence)?);
-            values.extend(value.predict_values(&mut trainer, &replay.sequence)?);
-            if critic_checkpoint.is_none() {
-                let restored = value.checkpoint(trainer.session())?;
-                if restored != old_value {
-                    return Err("group value/Adam changed before any training".into());
-                }
-                critic_checkpoint = Some(restored);
+    let replay_commit = pg.begin("replay_cohort_seal").done(cohort.seal()?);
+    pg.counts("replay_cohort_sealed", serde_json::to_value(&replay_commit)?);
+    col_phase.complete();
+    let col_sec = col_start.elapsed().as_secs_f64();
+    let config = cycle_ppo_config(req.sampling_temperature)?;
+    let ctx = ReplayCtx { source: &source, phenotype: &pheno, budget, limits };
+    let (rt_m, cap_m) = (rt.performance_metrics(), rt.foundation_training_capture_metrics());
+    let rep_phase = pg.begin("value_restore_and_replay_prepare");
+    let mut value = PpoTrainingState::from_checkpoint(old_val.clone())?;
+    let (mut batches, mut lvec, mut all_spans) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut peak, mut c_ckpt) = (0u64, None);
+    for (idx, l) in lives.into_values().enumerate() {
+        let p = pg.begin(format!("replay_prepare organism={}", l.id.raw()));
+        let rows = l.references.len().saturating_sub(usize::from(l.death.is_none()));
+        check!(rows > 0, "group organism has no complete learning transition");
+        fs::write(l.directory.join("manifest.json"), serde_json::to_vec(&l.references)?)?;
+        let (mut vals, mut acts, mut prev_a) = (Vec::new(), Vec::new(), None);
+        for sp in spans(0, &l.references, l.references.len(), 128) {
+            let r = load(&l, Span { burn: sp.start, ..sp }, &ctx)?;
+            peak = peak.max(replay_peak_bytes(&pheno, &r.sequence)?);
+            vals.extend(value.predict_values(&mut trainer, &r.sequence)?);
+            if c_ckpt.is_none() {
+                let res = value.checkpoint(trainer.session())?;
+                check!(res == old_val, "group value/Adam changed before any training");
+                c_ckpt = Some(res);
             }
-            for (offset, (behavior, patch)) in
-                replay.behavior.iter().zip(&replay.patches).enumerate()
-            {
-                let i = span.start + offset;
-                let physiology = patch
-                    .outcome()
-                    .measured_physiology
-                    .ok_or("group replay lacks measured biology")?;
-                if i > 0 && life.references[i].tick > life.references[i - 1].tick + 1 {
-                    let gap = alife_core::MeasuredPhysiologyTransition::new(
-                        previous_after.ok_or("missing prior group biology")?,
-                        physiology.before,
+            for (off, (beh, patch)) in r.behavior.iter().zip(&r.patches).enumerate() {
+                let i = sp.start + off;
+                let ph = patch.outcome().measured_physiology.ok_or("group replay lacks measured biology")?;
+                if i > 0 && l.references[i].tick > l.references[i - 1].tick + 1 {
+                    let dt = l.references[i].tick - l.references[i - 1].tick - 1;
+                    add_gap(
+                        &mut acts,
+                        prev_a.ok_or("missing prior group biology")?,
+                        ph.before,
+                        dt,
+                        &l.phenotype,
+                        config.discount_half_life_seconds,
                     )?;
-                    let dt =
-                        (life.references[i].tick - life.references[i - 1].tick - 1) as f32 / 20.0;
-                    let discount = (-std::f32::consts::LN_2 * dt
-                        / cycle_ppo_config(request.sampling_temperature)?
-                            .discount_half_life_seconds)
-                        .exp();
-                    let prior: &mut (PpoJointAction, f32) =
-                        actions.last_mut().ok_or("missing group gap predecessor")?;
-                    prior.1 = (prior.1
-                        + training_biological_value(&gap, &life.phenotype)? * discount)
-                        .clamp(-1.0, 1.0);
                 }
-                previous_after = Some(physiology.after);
+                prev_a = Some(ph.after);
                 if i == rows {
                     continue;
                 }
-                let receptors = physiology.before.neural_receptor_frame(&life.phenotype)?;
-                let modulator = alife_core::OutcomeCreditPacket::from_sealed_patch(patch)?
-                    .with_biochemical_receptors(&receptors)?
-                    .modulator();
-                actions.push((
-                    joint_action(behavior)?,
-                    training_receptor_profile(&life.phenotype).project(&modulator.frame())?,
-                ));
+                let rec = ph.before.neural_receptor_frame(&l.phenotype)?;
+                let m = OutcomeCreditPacket::from_sealed_patch(patch)?.with_biochemical_receptors(&rec)?.modulator();
+                acts.push((joint_action(beh)?, training_receptor_profile(&l.phenotype).project(&m.frame())?));
             }
         }
-        if let Some((_, terminal)) = life.death {
-            let previous = previous_after.ok_or("terminal group life lacks sealed biology")?;
-            let gap = alife_core::MeasuredPhysiologyTransition::new(previous, terminal)?;
-            let dt = (terminal.tick.raw() - previous.tick.raw()) as f32 / 20.0;
-            let discount = (-std::f32::consts::LN_2 * dt
-                / cycle_ppo_config(request.sampling_temperature)?.discount_half_life_seconds)
-                .exp();
-            let prior = actions
-                .last_mut()
-                .ok_or("terminal group life lacks trainable action")?;
-            prior.1 = (prior.1 + training_biological_value(&gap, &life.phenotype)? * discount)
-                .clamp(-1.0, 1.0);
+        if let Some((_, term)) = l.death {
+            let prev = prev_a.ok_or("terminal group life lacks sealed biology")?;
+            add_gap(
+                &mut acts,
+                prev,
+                term,
+                term.tick.raw() - prev.tick.raw(),
+                &l.phenotype,
+                config.discount_half_life_seconds,
+            )?;
         }
-        let config = cycle_ppo_config(request.sampling_temperature)?;
-        let transitions = actions
+        let trs = acts
             .into_iter()
             .enumerate()
             .map(|(i, (action, reward))| {
-                let terminal = life.death.is_some() && i + 1 == rows;
-                let next_tick = if terminal {
-                    life.death.unwrap().0
+                let term = l.death.is_some() && i + 1 == rows;
+                let next_t = if term { l.death.unwrap().0 } else { l.references[i + 1].tick };
+                let boundary = if term {
+                    PpoBoundary::Terminated
+                } else if i + 1 == rows {
+                    PpoBoundary::Truncated
                 } else {
-                    life.references[i + 1].tick
+                    PpoBoundary::Continuing
                 };
                 PpoTransition {
-                    policy_version,
-                    trajectory_id: life.id.raw(),
+                    policy_version: pv,
+                    trajectory_id: l.id.raw(),
                     step: i as u64,
                     action,
                     reward,
-                    old_value: values[i],
-                    next_value: if terminal { 0.0 } else { values[i + 1] },
-                    elapsed_seconds: (next_tick - life.references[i].tick) as f32 / 20.0,
-                    boundary: if terminal {
-                        PpoBoundary::Terminated
-                    } else if i + 1 == rows {
-                        PpoBoundary::Truncated
-                    } else {
-                        PpoBoundary::Continuing
-                    },
+                    old_value: vals[i],
+                    next_value: if term { 0.0 } else { vals[i + 1] },
+                    elapsed_seconds: (next_t - l.references[i].tick) as f32 / 20.0,
+                    boundary,
                 }
             })
             .collect();
-        let batch = PpoBatch::from_rollout(policy_version, transitions, config)?;
-        let index = life_vec.len();
-        let mut planned = spans(index, &life.references, rows, 256);
-        // Fit actual packed buffers to the declared device ceiling. Splitting
-        // loss spans preserves each segment's full available 128-row burn-in.
-        let mut cursor = 0;
-        while cursor < planned.len() {
-            let span = planned[cursor];
-            let replay = load_foundation_replay_window(
-                &life.directory,
-                &life.references[span.burn..span.end],
-                span.start - span.burn,
-                &source,
-                &phenotype,
-                budget,
-            )?;
-            let bytes = replay_peak_bytes(&phenotype, &replay.sequence)?;
-            if bytes > limits.peak
-                || FoundationTrainer::replay_storage_binding_bytes(&phenotype, &replay.sequence)?
-                    > limits.binding
-            {
-                if span.end - span.start <= 1 {
-                    return Err("device replay ceiling cannot hold required burn-in".into());
-                }
-                let mid = span.start + (span.end - span.start) / 2;
-                planned[cursor] = Span { end: mid, ..span };
-                planned.insert(
-                    cursor + 1,
-                    Span {
-                        burn: mid.saturating_sub(128).max(span.burn),
-                        start: mid,
-                        ..span
-                    },
-                );
-            } else {
-                peak_replay_bytes = peak_replay_bytes.max(bytes);
-                cursor += 1;
-            }
-        }
-        all_spans.extend(planned);
-        batches.push(batch);
-        life_vec.push(life);
-        phase.complete();
-        progress.counts(
-            "replay_prepare",
-            serde_json::json!({
-            "lives_complete":life_index+1,"lives_total":50,
-            "windows_planned":all_spans.len()}),
-        );
+        batches.push(PpoBatch::from_rollout(pv, trs, config)?);
+        all_spans.extend(fit_spans(&l, rows, lvec.len(), &ctx, &mut peak)?);
+        lvec.push(l);
+        p.complete();
+        pg.counts("replay_prepare", json!({"lives_complete":idx+1,"lives_total":50,"windows_planned":all_spans.len()}));
     }
-    replay_phase.complete();
-    // Interleave individuals before effective batches; every window still keeps
-    // its exact private recurrent, chemistry, action, lifetime and sequence masks.
+    rep_phase.complete();
     all_spans.sort_by_key(|s| (s.start, s.life));
-    let config = cycle_ppo_config(request.sampling_temperature)?;
-    let actor_age = trainer.optimizer_step();
-    let update_started = Instant::now();
-    let phase = progress.begin("actor_update");
-    let mut actor_windows_loaded = 0usize;
-    let mut actor_window_phase: Option<GroupPhase<'_>> = None;
-    let update = train_recurrent_ppo_cohort(
+    let (actor_age, upd_start) = (trainer.optimizer_step(), Instant::now());
+    let act_phase = pg.begin("actor_update");
+    let (mut w_load, mut w_phase) = (0usize, None::<GroupPhase<'_>>);
+    let max_calls = all_spans.len() * (config.epochs as usize + 1);
+    let upd = train_recurrent_ppo_cohort(
         &mut trainer,
         &mut value,
         all_spans.len(),
         50,
         |index| {
-            if let Some(previous) = actor_window_phase.take() {
-                previous.complete();
-                progress.counts(
-                    "actor_windows",
-                    serde_json::json!({
-                    "windows_completed":actor_windows_loaded,
-                    "maximum_window_calls":all_spans.len()*(config.epochs as usize+1)}),
-                );
+            if let Some(prev) = w_phase.take() {
+                prev.complete();
+                pg.counts("actor_windows", json!({"windows_completed":w_load,"maximum_window_calls":max_calls}));
             }
-            actor_windows_loaded += 1;
-            progress.counts(
-                "actor_windows",
-                serde_json::json!({
-                "windows_started":actor_windows_loaded,"window_index":index,
-                "pass_index":(actor_windows_loaded-1)/all_spans.len(),
-                "windows_per_pass":all_spans.len(),
-                "maximum_window_calls":all_spans.len()*(config.epochs as usize+1)}),
-            );
-            // The next load (or cohort return) proves that this window's opaque
-            // trainer work returned. Do not add polls or infer an Adam commit.
-            actor_window_phase = Some(progress.begin(format!(
-                "actor_window_until_next_load_or_return index={index} call={actor_windows_loaded}"
-            )));
-            let span = all_spans[index];
-            let replay = load(
-                &life_vec[span.life],
-                span,
-                &source,
-                &phenotype,
-                budget,
-                limits,
-            )
-            .map_err(|_| {
-                alife_training::TrainingError::from(ScaffoldContractError::InvalidDecisionEvidence)
-            })?;
+            w_load += 1;
+            pg.counts("actor_windows", json!({"windows_started":w_load,"window_index":index,"pass_index":(w_load-1)/all_spans.len(),"windows_per_pass":all_spans.len(),"maximum_window_calls":max_calls}));
+            w_phase = Some(pg.begin(format!("actor_window_until_next_load_or_return index={index} call={w_load}")));
+            let sp = all_spans[index];
+            let r = load(&lvec[sp.life], sp, &ctx)
+                .map_err(|_| alife_training::TrainingError::from(ScaffoldContractError::InvalidDecisionEvidence))?;
             Ok(PpoTrainingWindow {
-                speech_targets: vec![None; replay.sequence.ticks.len()],
-                sequence: replay.sequence,
-                batch: batches[span.life].window(span.start..span.end)?,
+                speech_targets: vec![None; r.sequence.ticks.len()],
+                sequence: r.sequence,
+                batch: batches[sp.life].window(sp.start..sp.end)?,
                 auxiliary: None,
             })
         },
-        PpoConfig {
-            value_coefficient: 0.0,
-            ..config
-        },
-        policy_version,
+        PpoConfig { value_coefficient: 0.0, ..config },
+        pv,
     )?;
-    if let Some(last) = actor_window_phase.take() {
+    if let Some(last) = w_phase.take() {
         last.complete();
     }
-    progress.counts(
-        "actor_update",
-        serde_json::json!({
-        "windows_completed":actor_windows_loaded,"completed_epochs":update.completed_epochs,
-        "actor_optimizer_step":update.actor_optimizer_step,
-        "actor_optimizer_updates":update.actor_optimizer_step-actor_age,
-        "stopped_for_kl":update.stopped_for_kl}),
-    );
-    phase.complete();
-    let phase = progress.begin("critic_update");
-    let mut critic_checkpoint = critic_checkpoint.ok_or("group lacks restored value head")?;
-    // The accepted critic objective uses frozen actual production next features.
-    // One central value checkpoint/Adam history traverses all lives, including
-    // failures, in bounded windows; no bootstrap ever points to another life.
-    let mut critic_updates = 0u64;
-    let critic_epochs = update
-        .completed_epochs
-        .max(u32::from(update.actor_optimizer_step > actor_age));
-    let critic_total_updates =
-        batches.iter().map(|b| b.len().div_ceil(256)).sum::<usize>() * critic_epochs as usize;
-    for epoch in 0..critic_epochs {
-        for (life, batch) in life_vec.iter().zip(&batches) {
-            for start in (0..batch.len()).step_by(256) {
-                let end = (start + 256).min(batch.len());
-                let transitions = &batch.transitions()[start..end];
-                let feature_end = (end
-                    + usize::from(transitions.last().unwrap().boundary != PpoBoundary::Terminated))
-                .min(life.features.len());
-                progress.counts("critic_update", serde_json::json!({
-                    "completed_updates":critic_updates,"total_updates":critic_total_updates,
-                    "active_organism_id":life.id.raw(),"epoch_index":epoch,
-                    "loss_row_start":start,"value_optimizer_step":critic_checkpoint.optimizer_step}));
-                let critic_phase = progress.begin(format!(
-                    "critic_window_update organism={} epoch={epoch} start={start}",
-                    life.id.raw()
-                ));
-                let (next, _) = critic_residual::train(
-                    trainer.session(),
-                    critic_checkpoint,
-                    &life.features[start..feature_end],
-                    transitions,
-                    config,
-                    1,
-                    policy_version,
-                )?;
-                critic_checkpoint = next;
-                critic_updates += 1;
-                critic_phase.complete();
-                progress.counts(
-                    "critic_update",
-                    serde_json::json!({
-                    "completed_updates":critic_updates,"total_updates":critic_total_updates,
-                    "value_optimizer_step":critic_checkpoint.optimizer_step}),
-                );
+    pg.counts("actor_update", json!({"windows_completed":w_load,"completed_epochs":upd.completed_epochs,"actor_optimizer_step":upd.actor_optimizer_step,"actor_optimizer_updates":upd.actor_optimizer_step-actor_age,"stopped_for_kl":upd.stopped_for_kl}));
+    act_phase.complete();
+    let crit_phase = pg.begin("critic_update");
+    let mut c_ckpt = c_ckpt.ok_or("group lacks restored value head")?;
+    let mut c_upds = 0u64;
+    let c_ep = upd.completed_epochs.max(u32::from(upd.actor_optimizer_step > actor_age));
+    let c_tot = batches.iter().map(|b| b.len().div_ceil(256)).sum::<usize>() * c_ep as usize;
+    for ep in 0..c_ep {
+        for (l, b) in lvec.iter().zip(&batches) {
+            for s in (0..b.len()).step_by(256) {
+                let e = (s + 256).min(b.len());
+                let tr = &b.transitions()[s..e];
+                let fe =
+                    (e + usize::from(tr.last().unwrap().boundary != PpoBoundary::Terminated)).min(l.features.len());
+                pg.counts("critic_update", json!({"completed_updates":c_upds,"total_updates":c_tot,"active_organism_id":l.id.raw(),"epoch_index":ep,"loss_row_start":s,"value_optimizer_step":c_ckpt.optimizer_step}));
+                let cp = pg.begin(format!("critic_window_update organism={} epoch={ep} start={s}", l.id.raw()));
+                let (next, _) =
+                    critic_residual::train(trainer.session(), c_ckpt, &l.features[s..fe], tr, config, 1, pv)?;
+                c_ckpt = next;
+                c_upds += 1;
+                cp.complete();
+                pg.counts("critic_update", json!({"completed_updates":c_upds,"total_updates":c_tot,"value_optimizer_step":c_ckpt.optimizer_step}));
             }
         }
     }
-    if update.actor_optimizer_step == actor_age || critic_updates == 0 {
-        return Err("group completed without accepted actor/value updates".into());
-    }
-    phase.complete();
-    let update_seconds = update_started.elapsed().as_secs_f64();
-    let phase = progress.begin("candidate_export");
-    let trained = trainer.export_candidate(TrainingStageManifest::new(
-        1,
-        1,
-        u16::try_from(policy_version.checked_add(1).ok_or("stage overflow")?)?,
-    ))?;
-    std::fs::write(
-        output.join("trained.alife-foundation"),
-        trained.encode_canonical()?,
-    )?;
-    phase.complete();
-    let phase = progress.begin("next_world_and_staging_create");
-    let mut next_config = alife_world::CanonicalNewGameConfig::phase3(request.seed, 1)?;
-    next_config.brain_class = BrainScaleTier::Standard2048;
-    next_config.founder_seed_base = founder_seed_base;
-    next_config.sensor_profile = trained.manifest().sensor_profile();
-    let mut next_game =
-        alife_world::create_canonical_new_game_with_n2048_candidate(&next_config, &trained)?;
-    crate::foundation_training::ground_foundation_training_world(&mut next_game.world)?;
-    let next_staging = runtime.new_staging_like_live()?;
-    phase.complete();
-    let phase = progress.begin("next_runtime_create");
-    let mut next = GpuLiveBrainRuntime::new_profiled_foundation_training(
-        next_staging,
-        next_game.world,
-        request.seed,
-        BrainScaleTier::Standard2048,
-        next_config.sensor_profile,
-        alife_archive::LineageLibraryConfig::profile_default(output.join("next-lineage")),
-        next_cohort_run_id(request.seed),
-        alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
-        cycle_sampling_config(
-            request.seed,
-            policy_version
-                .checked_add(1)
-                .ok_or("next policy overflow")?,
-            request.sampling_temperature,
-        )?,
-    )?;
-    phase.complete();
-    let phase = progress.begin("next_runtime_tick_and_capture_check");
+    check!(upd.actor_optimizer_step != actor_age && c_upds > 0, "group completed without accepted actor/value updates");
+    crit_phase.complete();
+    let upd_sec = upd_start.elapsed().as_secs_f64();
+    let next_pv = pv.checked_add(1).ok_or("next policy overflow")?;
+    let p = pg.begin("candidate_export");
+    let trained = trainer.export_candidate(TrainingStageManifest::new(1, 1, u16::try_from(next_pv)?))?;
+    fs::write(out.join("trained.alife-foundation"), trained.encode_canonical()?)?;
+    p.complete();
+    let p = pg.begin("next_world_and_staging_create");
+    let mut ncfg = CanonicalNewGameConfig::phase3(req.seed, 1)?;
+    ncfg.brain_class = BrainScaleTier::Standard2048;
+    ncfg.founder_seed_base = fsb;
+    ncfg.sensor_profile = trained.manifest().sensor_profile();
+    let mut ng = create_canonical_new_game_with_n2048_candidate(&ncfg, &trained)?;
+    ground_foundation_training_world(&mut ng.world)?;
+    let nstg = rt.new_staging_like_live()?;
+    p.complete();
+    let nsamp = cycle_sampling_config(req.seed, next_pv, req.sampling_temperature)?;
+    let mut next = pg.begin("next_runtime_create").done(make_runtime(
+        nstg,
+        ng.world,
+        req.seed,
+        ncfg.sensor_profile,
+        out.join("next-lineage"),
+        next_cohort_run_id(req.seed),
+        nsamp,
+    )?);
+    let p = pg.begin("next_runtime_tick_and_capture_check");
     next.tick()?;
-    let next_steps = next.take_foundation_training_steps();
-    if next_steps.len() != 1 {
-        return Err("exported group policy did not produce native next-cohort decision".into());
-    }
-    phase.complete();
-    let phase = progress.begin("next_cohort_optimizer_rebind");
-    trainer.rebind_for_next_cohort(
-        next_steps[0].before.phenotype.as_ref().clone(),
-        trained.clone(),
-    )?;
-    phase.complete();
-    let phase = progress.begin("updated_checkpoints_write");
-    let actor_bytes = serde_json::to_vec(&trainer.checkpoint()?)?;
-    let value_bytes = serde_json::to_vec(&critic_checkpoint)?;
-    std::fs::write(output.join("actor-checkpoint.json"), &actor_bytes)?;
-    std::fs::write(output.join("value-checkpoint.json"), &value_bytes)?;
-    phase.complete();
-    let phase = progress.begin("final_receipt_write");
-    let decisions = batches.iter().map(PpoBatch::len).sum::<usize>();
-    let (actor_admitted_rows, actor_row_exposures) = admitted_actor_rows(
-        &all_spans,
-        update.actor_optimizer_step - actor_age,
-        life_vec.len(),
-    );
-    let admitted_decisions = actor_admitted_rows.iter().sum::<usize>();
-
-    let successes = life_vec.iter().filter(|l| !l.successes.is_empty()).count();
-    let episodes=life_vec.iter().zip(&batches).zip(&actor_admitted_rows).map(|((life,batch),admitted)|serde_json::json!({"organism_id":life.id.raw(),"world_seed":request.seed,"policy_version":policy_version,
-        "captured_rows":life.references.len(),"available_on_policy_decisions":batch.len(),"valid_learning_decisions":admitted,"terminal_death_tick":life.death.map(|v|v.0),"initial_energy":life.initial_energy,
-        "minimum_energy":life.minimum_energy,"last_captured_outcome_energy":life.last_captured_energy,
-        "initial_sensory_sha256":life.initial_sensory_sha256,
-        "success_definition":"sealed_world_consumption","successes":life.successes.iter().map(|event|{let mut e=event.clone();e["training_loss_row"]=serde_json::json!(event["row"].as_u64().is_some_and(|r|r<(batch.len() as u64)));e}).collect::<Vec<_>>(),"replay_manifest":life.directory.join("manifest.json"),
-        "disclosed_retry":false,"seed_admission":provenance["seed_admission"]})).collect::<Vec<_>>();
+    let nsteps = next.take_foundation_training_steps();
+    check!(nsteps.len() == 1, "exported group policy did not produce native next-cohort decision");
+    p.complete();
+    let p = pg.begin("next_cohort_optimizer_rebind");
+    trainer.rebind_for_next_cohort(nsteps[0].before.phenotype.as_ref().clone(), trained.clone())?;
+    p.complete();
+    let p = pg.begin("updated_checkpoints_write");
+    let (ab, vb) = (serde_json::to_vec(&trainer.checkpoint()?)?, serde_json::to_vec(&c_ckpt)?);
+    fs::write(out.join("actor-checkpoint.json"), &ab)?;
+    fs::write(out.join("value-checkpoint.json"), &vb)?;
+    p.complete();
+    let p = pg.begin("final_receipt_write");
+    let decs: usize = batches.iter().map(PpoBatch::len).sum();
+    let (adm_rows, exps) = admitted_actor_rows(&all_spans, upd.actor_optimizer_step - actor_age, lvec.len());
+    let adm_decs: usize = adm_rows.iter().sum();
+    let succ = lvec.iter().filter(|l| !l.successes.is_empty()).count();
+    let episodes: Vec<_> = lvec.iter().zip(&batches).zip(&adm_rows).map(|((l, b), adm)| {
+        let ls: Vec<_> = l.successes.iter().map(|ev| {
+            let mut e = ev.clone();
+            e["training_loss_row"] = json!(ev["row"].as_u64().is_some_and(|r| r < b.len() as u64));
+            e
+        }).collect();
+        json!({"organism_id":l.id.raw(),"world_seed":req.seed,"policy_version":pv,"captured_rows":l.references.len(),
+            "available_on_policy_decisions":b.len(),"valid_learning_decisions":adm,"terminal_death_tick":l.death.map(|v|v.0),
+            "initial_energy":l.initial_energy,"minimum_energy":l.minimum_energy,"last_captured_outcome_energy":l.last_captured_energy,
+            "initial_sensory_sha256":l.initial_sensory_sha256,"success_definition":"sealed_world_consumption","successes":ls,
+            "replay_manifest":l.directory.join("manifest.json"),"disclosed_retry":false,"seed_admission":prov["seed_admission"]})
+    }).collect();
     let elapsed = started.elapsed().as_secs_f64();
-    let receipt = serde_json::json!({"schema":1,"complete":true,"mode":"group50_shared_habitat","population":50,"world_seed":request.seed,"seed":request.seed,
-        "founder_seed_base":founder_seed_base,"policy_version":policy_version,"biological_objective_version":BIOLOGICAL_OBJECTIVE_VERSION,"critic_objective_version":critic_residual::OBJECTIVE_VERSION,
-        "objective_state_reset":false,"sampling_temperature":request.sampling_temperature,"source":source,"seed_provenance":output_provenance,"episodes":episodes,
-        "new_asset_digest":digest(&trained),"actor_checkpoint_sha256":admission::hash(&actor_bytes),"value_checkpoint_sha256":admission::hash(&value_bytes),
-        "actor_optimizer_step":update.actor_optimizer_step,"value_optimizer_step":critic_checkpoint.optimizer_step,"actor_optimizer_updates":update.actor_optimizer_step-actor_age,
-        "value_optimizer_updates":critic_updates,"next_cohort_optimizer_rebound":true,"completed_epochs":update.completed_epochs,"stopped_for_kl":update.stopped_for_kl,
-        "valid_learning_decisions":admitted_decisions,"available_on_policy_decisions":decisions,"actor_loss_row_exposures":actor_row_exposures,
-        "learning_counter_basis":"committed_actor_optimizer_steps_and_deterministic_window_schedule; unique_rows_separate_from_epoch_exposures","collection_seconds":collection_seconds,"update_seconds":update_seconds,"total_seconds":elapsed,
-        "valid_learning_decisions_per_collection_second":admitted_decisions as f64/collection_seconds,"valid_learning_decisions_per_total_second":admitted_decisions as f64/elapsed,
-        "successful_episodes":successes,
-        "successful_training_row_episodes":life_vec.iter().zip(&batches).filter(|(life,batch)|life.successes.iter().any(|s|s["row"].as_u64().is_some_and(|r|r<(batch.len() as u64)))).count(),
-        "distinct_initial_sensory_states":life_vec.iter().filter_map(|l|l.initial_sensory_sha256.as_ref()).collect::<std::collections::BTreeSet<_>>().len(),
-        "distinct_successful_initial_sensory_states":life_vec.iter().filter(|l|!l.successes.is_empty()).filter_map(|l|l.initial_sensory_sha256.as_ref()).collect::<std::collections::BTreeSet<_>>().len(),"successful_organism_ids":life_vec.iter().filter(|l|!l.successes.is_empty()).map(|l|l.id.raw()).collect::<Vec<_>>(),
-        "time_to_first_genuine_success_seconds":life_vec.iter().flat_map(|l|&l.successes).filter_map(|v|v["elapsed_seconds"].as_f64()).reduce(f64::min),
+    let receipt = json!({
+        "schema":1,"complete":true,"mode":"group50_shared_habitat","population":50,"world_seed":req.seed,"seed":req.seed,
+        "founder_seed_base":fsb,"policy_version":pv,"biological_objective_version":BIOLOGICAL_OBJECTIVE_VERSION,"critic_objective_version":critic_residual::OBJECTIVE_VERSION,
+        "objective_state_reset":false,"sampling_temperature":req.sampling_temperature,"source":source,"seed_provenance":out_prov,"episodes":episodes,
+        "new_asset_digest":digest(&trained),"actor_checkpoint_sha256":admission::hash(&ab),"value_checkpoint_sha256":admission::hash(&vb),
+        "actor_optimizer_step":upd.actor_optimizer_step,"value_optimizer_step":c_ckpt.optimizer_step,"actor_optimizer_updates":upd.actor_optimizer_step-actor_age,
+        "value_optimizer_updates":c_upds,"next_cohort_optimizer_rebound":true,"completed_epochs":upd.completed_epochs,"stopped_for_kl":upd.stopped_for_kl,
+        "valid_learning_decisions":adm_decs,"available_on_policy_decisions":decs,"actor_loss_row_exposures":exps,
+        "learning_counter_basis":"committed_actor_optimizer_steps_and_deterministic_window_schedule; unique_rows_separate_from_epoch_exposures",
+        "collection_seconds":col_sec,"update_seconds":upd_sec,"total_seconds":elapsed,
+        "valid_learning_decisions_per_collection_second":adm_decs as f64/col_sec,"valid_learning_decisions_per_total_second":adm_decs as f64/elapsed,
+        "successful_episodes":succ,"successful_training_row_episodes":lvec.iter().zip(&batches).filter(|(l,b)|l.successes.iter().any(|s|s["row"].as_u64().is_some_and(|r|r<b.len() as u64))).count(),
+        "distinct_initial_sensory_states":lvec.iter().filter_map(|l|l.initial_sensory_sha256.as_ref()).collect::<BTreeSet<_>>().len(),
+        "distinct_successful_initial_sensory_states":lvec.iter().filter(|l|!l.successes.is_empty()).filter_map(|l|l.initial_sensory_sha256.as_ref()).collect::<BTreeSet<_>>().len(),
+        "successful_organism_ids":lvec.iter().filter(|l|!l.successes.is_empty()).map(|l|l.id.raw()).collect::<Vec<_>>(),
+        "time_to_first_genuine_success_seconds":lvec.iter().flat_map(|l|&l.successes).filter_map(|v|v["elapsed_seconds"].as_f64()).reduce(f64::min),
         "success_diversity_scope":"distinct_organisms_and_initial_local_scenes_in_one_shared_world; correlated_outcomes_possible",
-        "retention_evidence":"unknown_requires_trainer_removed_followup","neural_work_captured":neural_work,"max_collector_batch_rows":max_batch_rows,"GPU_batch_path":"staged_tick/tick_memory_batch_training/class_arena_hardware_rows","collector_batch_row_histogram":batch_histogram,"no_progress_poll_count":no_progress_poll_count,
-        "runtime_performance":runtime_metrics,"training_capture":training_capture_metrics,"replay_persistence":replay_commit,"hardware":runtime.hardware_receipt(),"collector_admission":runtime.admission_receipt(),"replay_windows":all_spans.len(),"effective_gradient_batch_windows":50,
-        "active_BPTT_graphs":1,"transient_packed_buffer_sets_bound":2,"peak_replay_device_bound_bytes":peak_replay_bytes,"replay_device_limit_bytes":request.replay_device_limit_bytes,"adapter_storage_binding_limit_bytes":limits.binding,"replay_host_limit_bytes":request.replay_host_limit_bytes,
-        "verified_replay_boundaries":verified_replay_boundaries,"replay_numerical_tolerance":"abs<=1e-4+1e-4*abs(expected)",
-        "GPU_qualification":"requires_real_adapter_run; no_CPU_receipt_substitution"});
-    std::fs::write(
-        output.join("runtime-performance.json"),
-        serde_json::to_vec_pretty(&runtime_metrics)?,
-    )?;
-    std::fs::write(
-        output.join("group50.json"),
-        serde_json::to_vec_pretty(&receipt)?,
-    )?;
-    phase.complete();
+        "retention_evidence":"unknown_requires_trainer_removed_followup","neural_work_captured":work,"max_collector_batch_rows":max_rows,
+        "GPU_batch_path":"staged_tick/tick_memory_batch_training/class_arena_hardware_rows","collector_batch_row_histogram":hist,"no_progress_poll_count":no_prog,
+        "runtime_performance":rt_m,"training_capture":cap_m,"replay_persistence":replay_commit,"hardware":rt.hardware_receipt(),"collector_admission":rt.admission_receipt(),
+        "replay_windows":all_spans.len(),"effective_gradient_batch_windows":50,"active_BPTT_graphs":1,"transient_packed_buffer_sets_bound":2,
+        "peak_replay_device_bound_bytes":peak,"replay_device_limit_bytes":req.replay_device_limit_bytes,"adapter_storage_binding_limit_bytes":limits.binding,
+        "replay_host_limit_bytes":req.replay_host_limit_bytes,"verified_replay_boundaries":verified,
+        "replay_numerical_tolerance":"abs<=1e-4+1e-4*abs(expected)","GPU_qualification":"requires_real_adapter_run; no_CPU_receipt_substitution"
+    });
+    write_json(&out.join("runtime-performance.json"), &rt_m)?;
+    write_json(&out.join("group50.json"), &receipt)?;
+    p.complete();
     Ok(receipt)
 }

@@ -7,8 +7,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use alife_game_app::generational_survivor::{
-    run_generational_survivor_eval, ExecutionBackendMode, GenerationalHabitat,
-    GenerationalSurvivorConfig,
+    run_generational_survivor_eval, ExecutionBackendMode, GenerationalHabitat, GenerationalSurvivorConfig,
 };
 
 type Error = Box<dyn std::error::Error>;
@@ -51,15 +50,11 @@ struct CliArgs {
 }
 
 fn next_value(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, Error> {
-    iter.next()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("missing value for {flag}\n\n{USAGE}").into())
+    iter.next().filter(|value| !value.is_empty()).ok_or_else(|| format!("missing value for {flag}\n\n{USAGE}").into())
 }
 
 fn parse_str(value: OsString, flag: &str) -> Result<String, Error> {
-    value
-        .into_string()
-        .map_err(|_| format!("non-UTF-8 value for {flag}").into())
+    value.into_string().map_err(|_| format!("non-UTF-8 value for {flag}").into())
 }
 
 fn parse_args() -> Result<Option<CliArgs>, Error> {
@@ -78,9 +73,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     let mut thresholds = alife_game_app::generational_survivor::GraduationThresholds::default();
 
     while let Some(arg) = iter.next() {
-        let flag = arg
-            .to_str()
-            .ok_or_else(|| format!("non-UTF-8 argument\n\n{USAGE}"))?;
+        let flag = arg.to_str().ok_or_else(|| format!("non-UTF-8 argument\n\n{USAGE}"))?;
         match flag {
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -113,10 +106,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
                     "island" => GenerationalHabitat::Island,
                     "gardens" => GenerationalHabitat::Gardens,
                     other => {
-                        return Err(format!(
-                            "unsupported --habitat '{other}' (expected island|gardens)"
-                        )
-                        .into());
+                        return Err(format!("unsupported --habitat '{other}' (expected island|gardens)").into());
                     }
                 };
             }
@@ -131,10 +121,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
                 thresholds.min_gen2_born = raw.parse()?;
             }
             "--min-gen2-matured" => {
-                let raw = parse_str(
-                    next_value(&mut iter, "--min-gen2-matured")?,
-                    "--min-gen2-matured",
-                )?;
+                let raw = parse_str(next_value(&mut iter, "--min-gen2-matured")?, "--min-gen2-matured")?;
                 thresholds.min_gen2_matured = raw.parse()?;
             }
             "--min-gen3-born" => {
@@ -155,8 +142,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
         }
     }
 
-    let checkpoint_path =
-        checkpoint.ok_or_else(|| format!("--checkpoint <PATH> is required\n\n{USAGE}"))?;
+    let checkpoint_path = checkpoint.ok_or_else(|| format!("--checkpoint <PATH> is required\n\n{USAGE}"))?;
     let mut config = GenerationalSurvivorConfig::new(checkpoint_path);
     if let Some(value) = founders {
         config.founders = value;
@@ -186,15 +172,8 @@ fn main() -> Result<(), Error> {
     // Guard against writing report output into the read-only checkpoint directory.
     let resolved_out = if let Some(out) = &cli.out_path {
         let canonical_ckpt = cli.config.checkpoint_path.canonicalize()?;
-        let protected = canonical_ckpt
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .into_iter()
-            .collect::<Vec<_>>();
-        Some(alife_training::resolve_isolated_training_output(
-            out,
-            protected.iter().map(PathBuf::as_path),
-        )?)
+        let protected = canonical_ckpt.parent().map(std::path::Path::to_path_buf).into_iter().collect::<Vec<_>>();
+        Some(alife_training::resolve_isolated_training_output(out, protected.iter().map(PathBuf::as_path))?)
     } else {
         None
     };

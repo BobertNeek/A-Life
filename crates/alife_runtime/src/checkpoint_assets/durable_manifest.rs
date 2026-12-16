@@ -6,13 +6,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Mutex, MutexGuard,
     },
     time::Instant,
 };
 
 use alife_core::{
-    CanonicalDigestBuilder, ConsolidationState, OrganismId, ScaffoldContractError, SleepState,
+    CanonicalDigestBuilder, ConsolidationState, OrganismId, ScaffoldContractError, SleepPhase, SleepState,
     SleepTrigger, Tick, Validate,
 };
 use alife_world::persistence::{PortableAssetDigest, PortableSaveFile};
@@ -35,6 +35,31 @@ const AUTHORITY_STAGE_SAVE_PREPARED: u64 = 1;
 const AUTHORITY_STAGE_JOURNAL_PREPARED: u64 = 2;
 const AUTHORITY_STAGE_POINTER_COMMIT: u64 = 3;
 const AUTHORITY_STAGE_REOPEN: u64 = 4;
+
+fn invalid(msg: impl Into<String>) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend { message: msg.into() }
+}
+
+macro_rules! bail_if {
+    ($cond:expr, $err:expr) => {
+        if $cond {
+            return Err(($err).into());
+        }
+    };
+}
+
+fn lock_cas() -> Result<MutexGuard<'static, ()>, GameAppShellError> {
+    SAVE_CAS_GUARD.lock().map_err(|_| invalid("GPU checkpoint save CAS lock was poisoned"))
+}
+
+fn timed<T>(measure: bool, field: &mut u64, f: impl FnOnce() -> T) -> T {
+    let started = measure.then(Instant::now);
+    let out = f();
+    if let Some(s) = started {
+        *field = field.saturating_add(u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuSleepJournalPublicationTiming {
@@ -59,13 +84,6 @@ pub struct GpuSleepJournalPublicationReceipt {
     pub timing: GpuSleepJournalPublicationTiming,
 }
 
-fn record_elapsed_ns(field: &mut u64, started: Option<Instant>) {
-    if let Some(started) = started {
-        *field =
-            field.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
@@ -83,13 +101,8 @@ fn set_authority_test_failure(stage: AuthorityTestFailureStage) {
 
 fn maybe_fail_authority_stage(stage: u64) -> Result<(), GameAppShellError> {
     #[cfg(test)]
-    if AUTHORITY_TEST_FAILURE_STAGE
-        .compare_exchange(stage, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!("injected GPU checkpoint authority failure at stage {stage}"),
-        });
+    if AUTHORITY_TEST_FAILURE_STAGE.compare_exchange(stage, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        return Err(invalid(format!("injected GPU checkpoint authority failure at stage {stage}")));
     }
     let _ = stage;
     Ok(())
@@ -147,117 +160,81 @@ impl GpuSleepTransactionJournalEntryV2 {
         self.organism_id.validate()?;
         self.source.validate_contract()?;
         self.target.validate_contract()?;
-        let permitted = matches!(
-            (self.source.consolidation, self.target.consolidation),
-            (ConsolidationState::None, ConsolidationState::None)
-                | (ConsolidationState::None, ConsolidationState::Pending { .. })
-                | (
-                    ConsolidationState::Pending { .. },
-                    ConsolidationState::Prepared { .. }
-                )
-                | (
-                    ConsolidationState::Prepared { .. },
-                    ConsolidationState::Submitted { .. }
-                )
-                | (
-                    ConsolidationState::Completed { .. },
-                    ConsolidationState::Committed { .. }
-                )
-                | (
-                    ConsolidationState::Committed { .. },
-                    ConsolidationState::Committed { .. }
-                )
-                | (
-                    ConsolidationState::Committed { .. },
-                    ConsolidationState::None
-                )
+        bail_if!(
+            !self.rollback_to_exact_base
+                || self.transition_ordinal > 1
+                || self.transition_tick.raw() == 0
+                || self.source.phase_started_tick.raw() > self.transition_tick.raw()
+                || self.target.phase_started_tick.raw() > self.transition_tick.raw()
+                || self.entry_digest != self.recompute_digest()?,
+            ScaffoldContractError::ConsolidationGenerationMismatch
         );
-        if !permitted
-            || !self.rollback_to_exact_base
-            || self.transition_ordinal > 1
-            || self.transition_tick.raw() == 0
-            || self.source.phase_started_tick.raw() > self.transition_tick.raw()
-            || self.target.phase_started_tick.raw() > self.transition_tick.raw()
-            || self.entry_digest != self.recompute_digest()?
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        match (self.source.consolidation, self.target.consolidation) {
-            (ConsolidationState::None, ConsolidationState::None)
-                if canonical_pre_pending_phase_edge(self.source, self.target) => {}
-            (ConsolidationState::None, ConsolidationState::Pending { intent, .. })
-                if self.source.phase == alife_core::SleepPhase::Consolidating
+        let valid_edge = match (self.source.consolidation, self.target.consolidation) {
+            (ConsolidationState::None, ConsolidationState::None) => {
+                canonical_pre_pending_phase_edge(self.source, self.target)
+            }
+            (ConsolidationState::None, ConsolidationState::Pending { intent, .. }) => {
+                self.source.phase == SleepPhase::Consolidating
                     && intent.cycle_id == self.source.active_cycle_id
-                    && sleep_identity_unchanged_except_consolidation(self.source, self.target) => {}
+                    && sleep_identity_unchanged_except_consolidation(self.source, self.target)
+            }
             (
                 ConsolidationState::Pending {
-                    replay_digest,
-                    replay_event_count,
-                    replay_eligibility_sample_count,
-                    ..
+                    replay_digest, replay_event_count, replay_eligibility_sample_count, ..
                 },
                 ConsolidationState::Prepared { request },
-            ) if request.cycle_id == self.source.active_cycle_id
-                && request.replay_digest == replay_digest
-                && request.max_replay_events >= replay_event_count
-                && request.max_replay_eligibility_samples >= replay_eligibility_sample_count => {}
-            (
-                ConsolidationState::Prepared { request: source },
-                ConsolidationState::Submitted {
-                    request: target, ..
-                },
-            ) if source == target => {}
+            ) => {
+                request.cycle_id == self.source.active_cycle_id
+                    && request.replay_digest == replay_digest
+                    && request.max_replay_events >= replay_event_count
+                    && request.max_replay_eligibility_samples >= replay_eligibility_sample_count
+            }
+            (ConsolidationState::Prepared { request: s }, ConsolidationState::Submitted { request: t, .. }) => s == t,
             (
                 ConsolidationState::Completed { request, staged },
-                ConsolidationState::Committed {
-                    cycle_id,
-                    output_generation,
-                    output_digest,
-                },
-            ) if cycle_id == request.cycle_id
-                && output_generation == staged.output_generation
-                && output_digest == staged.output_digest
-                && sleep_identity_unchanged_except_consolidation(self.source, self.target) => {}
-            (ConsolidationState::Committed { .. }, ConsolidationState::Committed { .. })
-                if self.source.consolidation == self.target.consolidation => {}
-            (ConsolidationState::Committed { .. }, ConsolidationState::None)
-                if self.target.phase == alife_core::SleepPhase::Awake => {}
-            _ => return Err(ScaffoldContractError::ConsolidationGenerationMismatch),
-        }
+                ConsolidationState::Committed { cycle_id, output_generation, output_digest },
+            ) => {
+                (cycle_id, output_generation, output_digest)
+                    == (request.cycle_id, staged.output_generation, staged.output_digest)
+                    && sleep_identity_unchanged_except_consolidation(self.source, self.target)
+            }
+            (ConsolidationState::Committed { .. }, ConsolidationState::Committed { .. }) => {
+                self.source.consolidation == self.target.consolidation
+            }
+            (ConsolidationState::Committed { .. }, ConsolidationState::None) => self.target.phase == SleepPhase::Awake,
+            _ => false,
+        };
+        bail_if!(!valid_edge, ScaffoldContractError::ConsolidationGenerationMismatch);
         Ok(())
     }
 
     fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(SLEEP_JOURNAL_DIGEST_DOMAIN);
-        digest.write_u16(GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION);
-        digest.write_u64(self.organism_id.raw());
-        digest.write_u64(self.transition_tick.raw());
-        digest.write_u8(self.transition_ordinal);
-        write_sleep_identity(&mut digest, self.source)?;
-        write_sleep_identity(&mut digest, self.target)?;
-        digest.write_bool(self.rollback_to_exact_base);
-        Ok(digest.finish256())
+        let mut d = CanonicalDigestBuilder::new(SLEEP_JOURNAL_DIGEST_DOMAIN);
+        d.write_u16(GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION);
+        d.write_u64(self.organism_id.raw());
+        d.write_u64(self.transition_tick.raw());
+        d.write_u8(self.transition_ordinal);
+        write_sleep_identity(&mut d, self.source)?;
+        write_sleep_identity(&mut d, self.target)?;
+        d.write_bool(self.rollback_to_exact_base);
+        Ok(d.finish256())
     }
 }
 
-fn canonical_pre_pending_phase_edge(source: SleepState, target: SleepState) -> bool {
-    use alife_core::SleepPhase::{Awake, Consolidating, EnteringSleep, ForcedRecoverySleep};
-
-    match (source.phase, target.phase) {
-        (Awake, EnteringSleep) => {
-            source.active_cycle_id == 0
-                && source.entered_sleep_tick.is_none()
-                && target.entered_sleep_tick == Some(target.phase_started_tick)
-                && target.last_trigger == Some(SleepTrigger::FatigueThreshold)
-                && target.active_cycle_id == source.last_consolidated_cycle_id.saturating_add(1)
-                && sleep_cycle_fields_match(source, target)
-        }
-        (Awake, ForcedRecoverySleep) => {
-            source.active_cycle_id == 0
-                && source.entered_sleep_tick.is_none()
-                && target.entered_sleep_tick == Some(target.phase_started_tick)
-                && matches!(
-                    target.last_trigger,
+fn canonical_pre_pending_phase_edge(s: SleepState, t: SleepState) -> bool {
+    use SleepPhase::{Awake, Consolidating, EnteringSleep, ForcedRecoverySleep};
+    if (s.schema_version, s.cycles_completed, s.last_consolidated_cycle_id, s.consolidation)
+        != (t.schema_version, t.cycles_completed, t.last_consolidated_cycle_id, t.consolidation)
+    {
+        return false;
+    }
+    match (s.phase, t.phase) {
+        (Awake, EnteringSleep | ForcedRecoverySleep) => {
+            let trigger_ok = if t.phase == EnteringSleep {
+                t.last_trigger == Some(SleepTrigger::FatigueThreshold)
+            } else {
+                matches!(
+                    t.last_trigger,
                     Some(
                         SleepTrigger::ForcedRequest
                             | SleepTrigger::RecoveryProtocol
@@ -267,35 +244,41 @@ fn canonical_pre_pending_phase_edge(source: SleepState, target: SleepState) -> b
                             | SleepTrigger::UnsafeActiveState
                     )
                 )
-                && target.active_cycle_id == source.last_consolidated_cycle_id.saturating_add(1)
-                && sleep_cycle_fields_match(source, target)
+            };
+            s.active_cycle_id == 0
+                && s.entered_sleep_tick.is_none()
+                && t.entered_sleep_tick == Some(t.phase_started_tick)
+                && trigger_ok
+                && t.active_cycle_id == s.last_consolidated_cycle_id.saturating_add(1)
         }
         (EnteringSleep | ForcedRecoverySleep, Consolidating) => {
-            source.entered_sleep_tick == target.entered_sleep_tick
-                && source.last_trigger == target.last_trigger
-                && source.active_cycle_id == target.active_cycle_id
-                && sleep_cycle_fields_match(source, target)
+            (s.entered_sleep_tick, s.last_trigger, s.active_cycle_id)
+                == (t.entered_sleep_tick, t.last_trigger, t.active_cycle_id)
         }
         _ => false,
     }
 }
 
-fn sleep_cycle_fields_match(source: SleepState, target: SleepState) -> bool {
-    source.schema_version == target.schema_version
-        && source.cycles_completed == target.cycles_completed
-        && source.last_consolidated_cycle_id == target.last_consolidated_cycle_id
-        && source.consolidation == target.consolidation
-}
-
-fn sleep_identity_unchanged_except_consolidation(source: SleepState, target: SleepState) -> bool {
-    source.schema_version == target.schema_version
-        && source.phase == target.phase
-        && source.phase_started_tick == target.phase_started_tick
-        && source.entered_sleep_tick == target.entered_sleep_tick
-        && source.cycles_completed == target.cycles_completed
-        && source.last_trigger == target.last_trigger
-        && source.active_cycle_id == target.active_cycle_id
-        && source.last_consolidated_cycle_id == target.last_consolidated_cycle_id
+fn sleep_identity_unchanged_except_consolidation(s: SleepState, t: SleepState) -> bool {
+    (
+        s.schema_version,
+        s.phase,
+        s.phase_started_tick,
+        s.entered_sleep_tick,
+        s.cycles_completed,
+        s.last_trigger,
+        s.active_cycle_id,
+        s.last_consolidated_cycle_id,
+    ) == (
+        t.schema_version,
+        t.phase,
+        t.phase_started_tick,
+        t.entered_sleep_tick,
+        t.cycles_completed,
+        t.last_trigger,
+        t.active_cycle_id,
+        t.last_consolidated_cycle_id,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,11 +292,7 @@ pub struct GpuSleepTransactionJournalV2 {
 
 impl GpuSleepTransactionJournalV2 {
     pub fn empty(base: &GpuLoadedSaveManifest) -> Result<Self, ScaffoldContractError> {
-        Self::try_new(
-            base.exact_save_anchor_digest()?.0,
-            base.save.world.tick,
-            Vec::new(),
-        )
+        Self::try_new(base.exact_save_anchor_digest()?.0, base.save.world.tick, Vec::new())
     }
 
     pub fn try_new(
@@ -321,9 +300,10 @@ impl GpuSleepTransactionJournalV2 {
         exact_base_checkpoint_tick: Tick,
         entries: Vec<GpuSleepTransactionJournalEntryV2>,
     ) -> Result<Self, ScaffoldContractError> {
-        if entries.len() > GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
+        bail_if!(
+            entries.len() > GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
         let mut journal = Self {
             schema_version: GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION,
             exact_base_manifest_digest,
@@ -337,76 +317,58 @@ impl GpuSleepTransactionJournalV2 {
     }
 
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
-        if self.entries.len() > GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        let mut last_by_organism = BTreeMap::new();
-        let mut previous_key = None;
-        let mut previous_entry: Option<&GpuSleepTransactionJournalEntryV2> = None;
+        bail_if!(
+            self.entries.len() > GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        let mut prev: Option<((u64, u64, u8), &GpuSleepTransactionJournalEntryV2)> = None;
         for entry in &self.entries {
-            let key = (
-                entry.organism_id.raw(),
-                entry.transition_tick.raw(),
-                entry.transition_ordinal,
-            );
-            if previous_key.is_some_and(|previous| previous >= key) {
-                return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-            }
-            match previous_key {
-                Some((organism, tick, ordinal)) if organism == key.0 && tick == key.1 => {
-                    if ordinal.checked_add(1) != Some(key.2) {
-                        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                    }
-                    let Some(previous) = previous_entry else {
-                        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                    };
-                    if !matches!(
-                        (previous.source.consolidation, previous.target.consolidation),
-                        (ConsolidationState::None, ConsolidationState::None)
-                    ) || !matches!(
-                        (entry.source.consolidation, entry.target.consolidation),
-                        (ConsolidationState::None, ConsolidationState::Pending { .. })
-                    ) {
-                        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                    }
+            let key = (entry.organism_id.raw(), entry.transition_tick.raw(), entry.transition_ordinal);
+            let ok = match prev {
+                Some((pk, pe)) if pk < key && pk.0 == key.0 => {
+                    pe.target == entry.source
+                        && if pk.1 == key.1 {
+                            pk.2.checked_add(1) == Some(key.2)
+                                && matches!(
+                                    (pe.source.consolidation, pe.target.consolidation),
+                                    (ConsolidationState::None, ConsolidationState::None)
+                                )
+                                && matches!(
+                                    (entry.source.consolidation, entry.target.consolidation),
+                                    (ConsolidationState::None, ConsolidationState::Pending { .. })
+                                )
+                        } else {
+                            key.2 == 0
+                        }
                 }
-                _ if key.2 != 0 => {
-                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch)
-                }
-                _ => {}
-            }
-            if let Some(previous) = last_by_organism.insert(entry.organism_id.raw(), entry.target) {
-                if previous != entry.source {
-                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                }
-            }
-            previous_key = Some(key);
-            previous_entry = Some(entry);
+                Some((pk, _)) => pk < key && key.2 == 0,
+                None => key.2 == 0,
+            };
+            bail_if!(!ok, ScaffoldContractError::ConsolidationGenerationMismatch);
+            prev = Some((key, entry));
         }
-        if self.schema_version != GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION
-            || PortableAssetDigest(self.exact_base_manifest_digest.clone())
-                .validate_format()
-                .is_err()
-            || self.entries.iter().any(|entry| entry.validate().is_err())
-            || self.journal_digest != self.recompute_digest()?
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
+        bail_if!(
+            self.schema_version != GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION
+                || PortableAssetDigest(self.exact_base_manifest_digest.clone()).validate_format().is_err()
+                || self.entries.iter().any(|e| e.validate().is_err())
+                || self.journal_digest != self.recompute_digest()?,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
         Ok(())
     }
 
     fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(SLEEP_JOURNAL_DIGEST_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_utf8(&self.exact_base_manifest_digest);
-        digest.write_u64(self.exact_base_checkpoint_tick.raw());
-        digest.write_sequence_len(self.entries.len());
+        let mut d = CanonicalDigestBuilder::new(SLEEP_JOURNAL_DIGEST_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_utf8(&self.exact_base_manifest_digest);
+        d.write_u64(self.exact_base_checkpoint_tick.raw());
+        d.write_sequence_len(self.entries.len());
         for entry in &self.entries {
             for word in entry.entry_digest {
-                digest.write_u64(word);
+                d.write_u64(word);
             }
         }
-        Ok(digest.finish256())
+        Ok(d.finish256())
     }
 }
 
@@ -422,101 +384,48 @@ fn validate_journal_against_exact_base(
     {
         return Ok(SleepJournalAnchorDisposition::Superseded);
     }
-    let mut seen = BTreeMap::new();
+    let mut last_org = None;
     for entry in &journal.entries {
-        if entry.transition_tick.raw() <= exact_base_checkpoint_tick.raw() {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        if seen.insert(entry.organism_id.raw(), ()).is_none()
-            && exact_base_sleep_states.get(&entry.organism_id.raw()) != Some(&entry.source)
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        bail_if!(
+            entry.transition_tick.raw() <= exact_base_checkpoint_tick.raw(),
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        let org = entry.organism_id.raw();
+        if last_org != Some(org) {
+            last_org = Some(org);
+            bail_if!(
+                exact_base_sleep_states.get(&org) != Some(&entry.source),
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
         }
     }
     Ok(SleepJournalAnchorDisposition::Current)
 }
 
-fn exact_base_sleep_states(
-    save: &PortableSaveFile,
-) -> Result<BTreeMap<u64, SleepState>, ScaffoldContractError> {
-    let mut sleep_states = BTreeMap::new();
-    for creature in &save.creatures {
-        if let Some(gpu_brain) = &creature.gpu_brain {
-            if sleep_states
-                .insert(creature.organism_id.raw(), gpu_brain.sleep)
-                .is_some()
-            {
-                return Err(ScaffoldContractError::BrainOwnershipMismatch);
-            }
+fn exact_base_sleep_states(save: &PortableSaveFile) -> Result<BTreeMap<u64, SleepState>, ScaffoldContractError> {
+    let mut states = BTreeMap::new();
+    for c in &save.creatures {
+        if let Some(b) = &c.gpu_brain {
+            bail_if!(
+                states.insert(c.organism_id.raw(), b.sleep).is_some(),
+                ScaffoldContractError::BrainOwnershipMismatch
+            );
         }
     }
-    Ok(sleep_states)
+    Ok(states)
 }
 
-fn write_sleep_identity(
-    digest: &mut CanonicalDigestBuilder,
-    state: SleepState,
-) -> Result<(), ScaffoldContractError> {
-    state.validate_contract()?;
-    digest.write_u16(state.schema_version);
-    digest.write_u16(state.phase.raw());
-    digest.write_u64(state.phase_started_tick.raw());
-    digest.write_bool(state.entered_sleep_tick.is_some());
-    if let Some(tick) = state.entered_sleep_tick {
-        digest.write_u64(tick.raw());
+fn write_sleep_identity(d: &mut CanonicalDigestBuilder, s: SleepState) -> Result<(), ScaffoldContractError> {
+    s.validate_contract()?;
+    d.write_u16(s.schema_version);
+    d.write_u16(s.phase.raw());
+    d.write_u64(s.phase_started_tick.raw());
+    d.write_bool(s.entered_sleep_tick.is_some());
+    if let Some(tick) = s.entered_sleep_tick {
+        d.write_u64(tick.raw());
     }
-    digest.write_u32(state.cycles_completed);
-    digest.write_u8(sleep_trigger_journal_raw(state.last_trigger));
-    digest.write_u64(state.active_cycle_id);
-    digest.write_u64(state.last_consolidated_cycle_id);
-    digest.write_u16(state.consolidation.kind_raw());
-    match state.consolidation {
-        ConsolidationState::None => {}
-        ConsolidationState::Pending {
-            intent,
-            replay_digest,
-            replay_event_count,
-            replay_eligibility_sample_count,
-        } => {
-            digest.write_u64(intent.cycle_id);
-            for word in replay_digest {
-                digest.write_u64(word);
-            }
-            digest.write_u32(replay_event_count);
-            digest.write_u32(replay_eligibility_sample_count);
-        }
-        ConsolidationState::Prepared { request }
-        | ConsolidationState::Submitted { request, .. }
-        | ConsolidationState::Completed { request, .. } => {
-            for word in request.request_digest {
-                digest.write_u64(word);
-            }
-            if let ConsolidationState::Submitted { job_id, .. } = state.consolidation {
-                digest.write_u64(job_id.raw());
-            }
-            if let ConsolidationState::Completed { staged, .. } = state.consolidation {
-                for word in staged.staging_digest {
-                    digest.write_u64(word);
-                }
-            }
-        }
-        ConsolidationState::Committed {
-            cycle_id,
-            output_generation,
-            output_digest,
-        } => {
-            digest.write_u64(cycle_id);
-            digest.write_u64(output_generation);
-            for word in output_digest {
-                digest.write_u64(word);
-            }
-        }
-    }
-    Ok(())
-}
-
-const fn sleep_trigger_journal_raw(trigger: Option<SleepTrigger>) -> u8 {
-    match trigger {
+    d.write_u32(s.cycles_completed);
+    d.write_u8(match s.last_trigger {
         None => 0,
         Some(SleepTrigger::FatigueThreshold) => 1,
         Some(SleepTrigger::ForcedRequest) => 2,
@@ -525,7 +434,44 @@ const fn sleep_trigger_journal_raw(trigger: Option<SleepTrigger>) -> u8 {
         Some(SleepTrigger::CatatoniaEnergyHypoplasia) => 5,
         Some(SleepTrigger::ExtremeFatigue) => 6,
         Some(SleepTrigger::UnsafeActiveState) => 7,
+    });
+    d.write_u64(s.active_cycle_id);
+    d.write_u64(s.last_consolidated_cycle_id);
+    d.write_u16(s.consolidation.kind_raw());
+    match s.consolidation {
+        ConsolidationState::None => {}
+        ConsolidationState::Pending { intent, replay_digest, replay_event_count, replay_eligibility_sample_count } => {
+            d.write_u64(intent.cycle_id);
+            for w in replay_digest {
+                d.write_u64(w);
+            }
+            d.write_u32(replay_event_count);
+            d.write_u32(replay_eligibility_sample_count);
+        }
+        ConsolidationState::Prepared { request }
+        | ConsolidationState::Submitted { request, .. }
+        | ConsolidationState::Completed { request, .. } => {
+            for w in request.request_digest {
+                d.write_u64(w);
+            }
+            if let ConsolidationState::Submitted { job_id, .. } = s.consolidation {
+                d.write_u64(job_id.raw());
+            }
+            if let ConsolidationState::Completed { staged, .. } = s.consolidation {
+                for w in staged.staging_digest {
+                    d.write_u64(w);
+                }
+            }
+        }
+        ConsolidationState::Committed { cycle_id, output_generation, output_digest } => {
+            d.write_u64(cycle_id);
+            d.write_u64(output_generation);
+            for w in output_digest {
+                d.write_u64(w);
+            }
+        }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,19 +482,11 @@ pub struct GpuSaveManifestDigest {
 
 impl GpuSaveManifestDigest {
     fn for_bytes(bytes: &[u8]) -> Self {
-        Self {
-            save_content: PortableAssetDigest::for_bytes(bytes),
-            authority: None,
-        }
+        Self { save_content: PortableAssetDigest::for_bytes(bytes), authority: None }
     }
-
     fn for_authority(save_content: PortableAssetDigest, authority: [u64; 4]) -> Self {
-        Self {
-            save_content,
-            authority: Some(authority),
-        }
+        Self { save_content, authority: Some(authority) }
     }
-
     pub fn as_str(&self) -> &str {
         &self.save_content.0
     }
@@ -595,77 +533,74 @@ impl GpuCheckpointAuthorityPointerV1 {
         save: GpuCheckpointAuthoritySaveArtifactV1,
         journal: GpuCheckpointAuthorityJournalArtifactV1,
     ) -> Result<Self, GameAppShellError> {
-        let mut pointer = Self {
+        let mut p = Self {
             schema: GPU_CHECKPOINT_AUTHORITY_SCHEMA.to_string(),
             schema_version: GPU_CHECKPOINT_AUTHORITY_SCHEMA_VERSION,
             generation,
-            prior_generation: prior.map(|value| value.generation),
-            prior_authority_digest: prior.map(|value| value.authority_digest),
+            prior_generation: prior.map(|v| v.generation),
+            prior_authority_digest: prior.map(|v| v.authority_digest),
             asset_manifest_identity,
             save,
             journal,
             authority_digest: [0; 4],
         };
-        pointer.authority_digest = pointer.recompute_digest();
-        pointer.validate()?;
-        Ok(pointer)
+        p.authority_digest = p.recompute_digest();
+        p.validate()?;
+        Ok(p)
     }
 
     fn validate(&self) -> Result<(), GameAppShellError> {
         self.asset_manifest_identity.validate_format()?;
         self.save.digest.validate_format()?;
         self.journal.digest.validate_format()?;
-        let prior_is_valid = if self.generation == 1 {
+        let prior_ok = if self.generation == 1 {
             self.prior_generation.is_none() && self.prior_authority_digest.is_none()
         } else {
-            self.prior_generation == Some(self.generation - 1)
-                && self.prior_authority_digest.is_some()
+            self.prior_generation == Some(self.generation - 1) && self.prior_authority_digest.is_some()
         };
-        if self.schema != GPU_CHECKPOINT_AUTHORITY_SCHEMA
-            || self.schema_version != GPU_CHECKPOINT_AUTHORITY_SCHEMA_VERSION
-            || self.generation == 0
-            || !prior_is_valid
-            || self.save.size_bytes == 0
-            || self.save.save_schema.is_empty()
-            || self.save.save_schema_version == 0
-            || !valid_authority_artifact_file_name(&self.save.file_name)
-            || self.journal.size_bytes == 0
-            || self.journal.journal_schema_version != GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION
-            || !valid_authority_artifact_file_name(&self.journal.file_name)
-            || self.authority_digest != self.recompute_digest()
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority pointer is malformed or unsupported".to_string(),
-            });
-        }
+        bail_if!(
+            self.schema != GPU_CHECKPOINT_AUTHORITY_SCHEMA
+                || self.schema_version != GPU_CHECKPOINT_AUTHORITY_SCHEMA_VERSION
+                || self.generation == 0
+                || !prior_ok
+                || self.save.size_bytes == 0
+                || self.save.save_schema.is_empty()
+                || self.save.save_schema_version == 0
+                || !valid_authority_artifact_file_name(&self.save.file_name)
+                || self.journal.size_bytes == 0
+                || self.journal.journal_schema_version != GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION
+                || !valid_authority_artifact_file_name(&self.journal.file_name)
+                || self.authority_digest != self.recompute_digest(),
+            invalid("GPU checkpoint authority pointer is malformed or unsupported")
+        );
         Ok(())
     }
 
     fn recompute_digest(&self) -> [u64; 4] {
-        let mut digest = CanonicalDigestBuilder::new(GPU_CHECKPOINT_AUTHORITY_DIGEST_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_u64(self.generation);
+        let mut d = CanonicalDigestBuilder::new(GPU_CHECKPOINT_AUTHORITY_DIGEST_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_u64(self.generation);
         match (self.prior_generation, self.prior_authority_digest) {
-            (Some(generation), Some(authority_digest)) => {
-                digest.write_some();
-                digest.write_u64(generation);
-                for word in authority_digest {
-                    digest.write_u64(word);
+            (Some(g), Some(dig)) => {
+                d.write_some();
+                d.write_u64(g);
+                for w in dig {
+                    d.write_u64(w);
                 }
             }
-            _ => digest.write_none(),
+            _ => d.write_none(),
         }
-        digest.write_utf8(&self.asset_manifest_identity.0);
-        digest.write_utf8(&self.save.file_name);
-        digest.write_utf8(&self.save.digest.0);
-        digest.write_u64(self.save.size_bytes);
-        digest.write_utf8(&self.save.save_schema);
-        digest.write_u16(self.save.save_schema_version);
-        digest.write_utf8(&self.journal.file_name);
-        digest.write_utf8(&self.journal.digest.0);
-        digest.write_u64(self.journal.size_bytes);
-        digest.write_u16(self.journal.journal_schema_version);
-        digest.finish256()
+        d.write_utf8(&self.asset_manifest_identity.0);
+        d.write_utf8(&self.save.file_name);
+        d.write_utf8(&self.save.digest.0);
+        d.write_u64(self.save.size_bytes);
+        d.write_utf8(&self.save.save_schema);
+        d.write_u16(self.save.save_schema_version);
+        d.write_utf8(&self.journal.file_name);
+        d.write_utf8(&self.journal.digest.0);
+        d.write_u64(self.journal.size_bytes);
+        d.write_u16(self.journal.journal_schema_version);
+        d.finish256()
     }
 }
 
@@ -677,10 +612,7 @@ pub struct GpuLoadedSaveManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "this infrequent durable snapshot keeps its generation evidence inline"
-)]
+#[expect(clippy::large_enum_variant, reason = "this infrequent durable snapshot keeps its generation evidence inline")]
 enum GpuCheckpointAuthoritySource {
     LegacyDirectV1,
     GenerationV1(GpuCheckpointAuthorityPointerV1),
@@ -690,7 +622,7 @@ impl GpuCheckpointAuthoritySource {
     fn generation(&self) -> Option<&GpuCheckpointAuthorityPointerV1> {
         match self {
             Self::LegacyDirectV1 => None,
-            Self::GenerationV1(pointer) => Some(pointer),
+            Self::GenerationV1(p) => Some(p),
         }
     }
 }
@@ -701,23 +633,15 @@ impl GpuLoadedSaveManifest {
             .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
         Ok(PortableAssetDigest::for_bytes(&bytes))
     }
-
     pub fn authority_generation(&self) -> Option<u64> {
-        match &self.authority {
-            GpuCheckpointAuthoritySource::LegacyDirectV1 => None,
-            GpuCheckpointAuthoritySource::GenerationV1(pointer) => Some(pointer.generation),
-        }
+        self.authority.generation().map(|p| p.generation)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuSaveManifestCasOutcome {
-    Replaced {
-        replacement_digest: GpuSaveManifestDigest,
-    },
-    AlreadyApplied {
-        replacement_digest: GpuSaveManifestDigest,
-    },
+    Replaced { replacement_digest: GpuSaveManifestDigest },
+    AlreadyApplied { replacement_digest: GpuSaveManifestDigest },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,39 +651,32 @@ pub struct GpuDurableSaveManifest {
     _output_budget: Option<alife_storage::OutputBudget>,
 }
 
+fn parse_authority_pointer(bytes: &[u8]) -> Result<Option<GpuCheckpointAuthorityPointerV1>, GameAppShellError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    Ok(value.get(GPU_CHECKPOINT_AUTHORITY_FIELD).cloned().map(serde_json::from_value).transpose()?)
+}
+
 impl GpuDurableSaveManifest {
     fn sleep_journal_path(&self) -> Result<PathBuf, GameAppShellError> {
-        let file_name = self
+        let name = self
             .save_path
             .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint save manifest requires a UTF-8 file name".to_string(),
-            })?;
-        Ok(self
-            .save_path
-            .with_file_name(format!(".{file_name}.sleep-journal-v2.json")))
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| invalid("GPU checkpoint save manifest requires a UTF-8 file name"))?;
+        Ok(self.save_path.with_file_name(format!(".{name}.sleep-journal-v2.json")))
     }
 
-    pub fn open(
-        save_path: impl Into<PathBuf>,
-        asset_root: impl AsRef<Path>,
-    ) -> Result<Self, GameAppShellError> {
-        Self::open_loaded(save_path, asset_root).map(|(durable, _)| durable)
+    pub fn open(save_path: impl Into<PathBuf>, asset_root: impl AsRef<Path>) -> Result<Self, GameAppShellError> {
+        Self::open_loaded(save_path, asset_root).map(|(d, _)| d)
     }
 
     pub fn open_loaded(
         save_path: impl Into<PathBuf>,
         asset_root: impl AsRef<Path>,
     ) -> Result<(Self, GpuLoadedSaveManifest), GameAppShellError> {
-        let save_path = save_path.into();
-        let asset_root = fs::canonicalize(asset_root)?;
-        let canonical_save = fs::canonicalize(&save_path)?;
-        let durable = Self {
-            _output_budget: alife_storage::budget_for(&canonical_save)?,
-            save_path: canonical_save,
-            asset_root,
-        };
+        let (asset_root, canonical_save) = (fs::canonicalize(asset_root)?, fs::canonicalize(save_path.into())?);
+        let durable =
+            Self { _output_budget: alife_storage::budget_for(&canonical_save)?, save_path: canonical_save, asset_root };
         let loaded = durable.load()?;
         Ok((durable, loaded))
     }
@@ -767,129 +684,95 @@ impl GpuDurableSaveManifest {
     pub fn save_path(&self) -> &Path {
         &self.save_path
     }
-
     pub fn asset_root(&self) -> &Path {
         &self.asset_root
     }
 
     pub fn load(&self) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let bytes = fs::read(&self.save_path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let authority = value
-            .get(GPU_CHECKPOINT_AUTHORITY_FIELD)
-            .cloned()
-            .map(serde_json::from_value::<GpuCheckpointAuthorityPointerV1>)
-            .transpose()?;
-        let (save, digest, authority) = match authority {
+        let (save, digest, authority) = match parse_authority_pointer(&bytes)? {
             Some(pointer) => {
                 pointer.validate()?;
                 let save = self.read_authority_save(&pointer)?;
-                if pointer.asset_manifest_identity != asset_manifest_identity(&save)? {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: "GPU checkpoint authority asset-manifest identity mismatch"
-                            .to_string(),
-                    });
-                }
+                bail_if!(
+                    pointer.asset_manifest_identity != asset_manifest_identity(&save)?,
+                    invalid("GPU checkpoint authority asset-manifest identity mismatch")
+                );
                 self.read_authority_journal(&pointer, &save)?;
-                (
-                    save,
-                    GpuSaveManifestDigest::for_authority(
-                        pointer.save.digest.clone(),
-                        pointer.authority_digest,
-                    ),
-                    GpuCheckpointAuthoritySource::GenerationV1(pointer),
-                )
+                let digest =
+                    GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest);
+                (save, digest, GpuCheckpointAuthoritySource::GenerationV1(pointer))
             }
             None => {
-                let text = std::str::from_utf8(&bytes).map_err(|_| {
-                    GameAppShellError::InvalidProductionFrontend {
-                        message: "legacy GPU checkpoint save must be valid UTF-8 JSON".to_string(),
-                    }
-                })?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| invalid("legacy GPU checkpoint save must be valid UTF-8 JSON"))?;
                 let save = PortableSaveFile::from_json_str(text)?;
                 save.validate_with_asset_root(&self.asset_root)?;
-                (
-                    save,
-                    GpuSaveManifestDigest::for_bytes(&bytes),
-                    GpuCheckpointAuthoritySource::LegacyDirectV1,
-                )
+                (save, GpuSaveManifestDigest::for_bytes(&bytes), GpuCheckpointAuthoritySource::LegacyDirectV1)
             }
         };
-        Ok(GpuLoadedSaveManifest {
-            save,
-            digest,
-            authority,
-        })
+        Ok(GpuLoadedSaveManifest { save, digest, authority })
     }
 
     fn load_current_manifest_identity(
         &self,
     ) -> Result<(GpuSaveManifestDigest, GpuCheckpointAuthoritySource), GameAppShellError> {
         let bytes = fs::read(&self.save_path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let pointer = value
-            .get(GPU_CHECKPOINT_AUTHORITY_FIELD)
-            .cloned()
-            .map(serde_json::from_value::<GpuCheckpointAuthorityPointerV1>)
-            .transpose()?;
-        match pointer {
-            Some(pointer) => {
-                pointer.validate()?;
+        match parse_authority_pointer(&bytes)? {
+            Some(p) => {
+                p.validate()?;
                 Ok((
-                    GpuSaveManifestDigest::for_authority(
-                        pointer.save.digest.clone(),
-                        pointer.authority_digest,
-                    ),
-                    GpuCheckpointAuthoritySource::GenerationV1(pointer),
+                    GpuSaveManifestDigest::for_authority(p.save.digest.clone(), p.authority_digest),
+                    GpuCheckpointAuthoritySource::GenerationV1(p),
                 ))
             }
-            None => Ok((
-                GpuSaveManifestDigest::for_bytes(&bytes),
-                GpuCheckpointAuthoritySource::LegacyDirectV1,
-            )),
+            None => Ok((GpuSaveManifestDigest::for_bytes(&bytes), GpuCheckpointAuthoritySource::LegacyDirectV1)),
         }
+    }
+
+    fn read_verified_artifact(
+        &self,
+        file_name: &str,
+        size_bytes: u64,
+        digest: &PortableAssetDigest,
+        err_msg: &'static str,
+    ) -> Result<Vec<u8>, GameAppShellError> {
+        let bytes = fs::read(self.authority_artifact_path(file_name)?)?;
+        bail_if!(
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX) != size_bytes
+                || PortableAssetDigest::for_bytes(&bytes) != *digest,
+            invalid(err_msg)
+        );
+        Ok(bytes)
     }
 
     fn read_authority_save(
         &self,
         pointer: &GpuCheckpointAuthorityPointerV1,
     ) -> Result<PortableSaveFile, GameAppShellError> {
-        let bytes = fs::read(self.authority_artifact_path(&pointer.save.file_name)?)?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != pointer.save.size_bytes
-            || PortableAssetDigest::for_bytes(&bytes) != pointer.save.digest
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority save artifact mismatch".to_string(),
-            });
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority save artifact must be UTF-8 JSON".to_string(),
-            }
-        })?;
+        let bytes = self.read_verified_artifact(
+            &pointer.save.file_name,
+            pointer.save.size_bytes,
+            &pointer.save.digest,
+            "GPU checkpoint authority save artifact mismatch",
+        )?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| invalid("GPU checkpoint authority save artifact must be UTF-8 JSON"))?;
         let save = PortableSaveFile::from_json_str(text)?;
-        if save.schema != pointer.save.save_schema
-            || save.schema_version != pointer.save.save_schema_version
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority save schema identity mismatch".to_string(),
-            });
-        }
+        bail_if!(
+            save.schema != pointer.save.save_schema || save.schema_version != pointer.save.save_schema_version,
+            invalid("GPU checkpoint authority save schema identity mismatch")
+        );
         save.validate_with_asset_root(&self.asset_root)?;
         Ok(save)
     }
 
-    /// Loads a bounded rollback journal anchored to the exact save manifest.
-    /// A journal superseded by a newer exact checkpoint is discarded in
-    /// memory; it is never overlaid onto that newer world state.
     pub fn load_sleep_transaction_journal(
         &self,
         base: &GpuLoadedSaveManifest,
     ) -> Result<GpuSleepTransactionJournalV2, GameAppShellError> {
         let journal = match &base.authority {
-            GpuCheckpointAuthoritySource::GenerationV1(pointer) => {
-                self.read_authority_journal(pointer, &base.save)?
-            }
+            GpuCheckpointAuthoritySource::GenerationV1(p) => self.read_authority_journal(p, &base.save)?,
             GpuCheckpointAuthoritySource::LegacyDirectV1 => {
                 let path = self.sleep_journal_path()?;
                 if !path.exists() {
@@ -899,17 +782,15 @@ impl GpuDurableSaveManifest {
             }
         };
         journal.validate()?;
-        let base_sleep_states = exact_base_sleep_states(&base.save)?;
+        let states = exact_base_sleep_states(&base.save)?;
         match validate_journal_against_exact_base(
             &journal,
             &base.exact_save_anchor_digest()?.0,
             base.save.world.tick,
-            &base_sleep_states,
+            &states,
         )? {
             SleepJournalAnchorDisposition::Current => Ok(journal),
-            SleepJournalAnchorDisposition::Superseded => {
-                Ok(GpuSleepTransactionJournalV2::empty(base)?)
-            }
+            SleepJournalAnchorDisposition::Superseded => Ok(GpuSleepTransactionJournalV2::empty(base)?),
         }
     }
 
@@ -919,42 +800,31 @@ impl GpuDurableSaveManifest {
         save: &PortableSaveFile,
     ) -> Result<GpuSleepTransactionJournalV2, GameAppShellError> {
         pointer.validate()?;
-        let path = self.authority_artifact_path(&pointer.journal.file_name)?;
-        let bytes = fs::read(path)?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != pointer.journal.size_bytes
-            || PortableAssetDigest::for_bytes(&bytes) != pointer.journal.digest
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority journal artifact mismatch".to_string(),
-            });
-        }
+        let bytes = self.read_verified_artifact(
+            &pointer.journal.file_name,
+            pointer.journal.size_bytes,
+            &pointer.journal.digest,
+            "GPU checkpoint authority journal artifact mismatch",
+        )?;
         let journal: GpuSleepTransactionJournalV2 = serde_json::from_slice(&bytes)?;
         journal.validate()?;
-        let base_sleep_states = exact_base_sleep_states(save)?;
-        let exact_save_anchor = PortableAssetDigest::for_bytes(&serde_json::to_vec_pretty(save)?);
-        if validate_journal_against_exact_base(
-            &journal,
-            &exact_save_anchor.0,
-            save.world.tick,
-            &base_sleep_states,
-        )? != SleepJournalAnchorDisposition::Current
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
+        let states = exact_base_sleep_states(save)?;
+        let anchor = PortableAssetDigest::for_bytes(&serde_json::to_vec_pretty(save)?);
+        bail_if!(
+            validate_journal_against_exact_base(&journal, &anchor.0, save.world.tick, &states)?
+                != SleepJournalAnchorDisposition::Current,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
         Ok(journal)
     }
 
     fn authority_artifact_path(&self, file_name: &str) -> Result<PathBuf, GameAppShellError> {
-        if !valid_authority_artifact_file_name(file_name) {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority artifact name is invalid".to_string(),
-            });
-        }
-        let parent = self.save_path.parent().ok_or_else(|| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint save manifest has no parent directory".to_string(),
-            }
-        })?;
+        bail_if!(
+            !valid_authority_artifact_file_name(file_name),
+            invalid("GPU checkpoint authority artifact name is invalid")
+        );
+        let parent =
+            self.save_path.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
         Ok(parent.join(file_name))
     }
 
@@ -963,8 +833,7 @@ impl GpuDurableSaveManifest {
         base: &GpuLoadedSaveManifest,
         journal: &GpuSleepTransactionJournalV2,
     ) -> Result<(), GameAppShellError> {
-        self.publish_sleep_transaction_journal_profiled(base, journal, false)
-            .map(|_| ())
+        self.publish_sleep_transaction_journal_profiled(base, journal, false).map(|_| ())
     }
 
     pub fn publish_sleep_transaction_journal_profiled(
@@ -974,183 +843,124 @@ impl GpuDurableSaveManifest {
         measure: bool,
     ) -> Result<GpuSleepJournalPublicationReceipt, GameAppShellError> {
         let mut timing = GpuSleepJournalPublicationTiming::default();
-        let started = measure.then(Instant::now);
-        journal.validate()?;
-        let base_sleep_states = exact_base_sleep_states(&base.save)?;
-        if validate_journal_against_exact_base(
-            journal,
-            &base.exact_save_anchor_digest()?.0,
-            base.save.world.tick,
-            &base_sleep_states,
-        )? != SleepJournalAnchorDisposition::Current
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
-        record_elapsed_ns(&mut timing.input_validation_wall_ns, started);
-
-        let started = measure.then(Instant::now);
-        let guard =
-            SAVE_CAS_GUARD
-                .lock()
-                .map_err(|_| GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint save CAS lock was poisoned".to_string(),
-                })?;
-        record_elapsed_ns(&mut timing.cas_lock_wait_wall_ns, started);
-
-        let started = measure.then(Instant::now);
-        let (actual_digest, actual_authority) = self.load_current_manifest_identity()?;
-        record_elapsed_ns(&mut timing.cas_base_reload_wall_ns, started);
+        timed(measure, &mut timing.input_validation_wall_ns, || -> Result<(), GameAppShellError> {
+            journal.validate()?;
+            let states = exact_base_sleep_states(&base.save)?;
+            bail_if!(
+                validate_journal_against_exact_base(
+                    journal,
+                    &base.exact_save_anchor_digest()?.0,
+                    base.save.world.tick,
+                    &states
+                )? != SleepJournalAnchorDisposition::Current,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+            Ok(())
+        })?;
+        let guard = timed(measure, &mut timing.cas_lock_wait_wall_ns, lock_cas)?;
+        let (actual_digest, actual_authority) =
+            timed(measure, &mut timing.cas_base_reload_wall_ns, || self.load_current_manifest_identity())?;
         if actual_digest != base.digest || actual_authority != base.authority {
             return Err(GameAppShellError::GpuCheckpointManifestConflict {
                 expected: base.digest.as_str().to_string(),
                 actual: actual_digest.as_str().to_string(),
             });
         }
-        let pointer = self.prepare_journal_authority_generation_profiled(
-            base,
-            journal,
-            measure,
-            &mut timing,
-        )?;
-        let reopened = self.commit_reused_save_authority_pointer_profiled(
-            base,
-            &pointer,
-            measure,
-            &mut timing,
-        )?;
-        if reopened.authority.generation() != Some(&pointer) {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint journal authority generation failed reopen validation"
-                    .to_string(),
-            });
-        }
+        let reuse_save = base.authority.generation().is_some();
+        let pointer = self.prepare_authority_generation_profiled(base, journal, reuse_save, measure, &mut timing)?;
+        let reopened = self.commit_reused_save_authority_pointer_profiled(base, &pointer, measure, &mut timing)?;
+        bail_if!(
+            reopened.authority.generation() != Some(&pointer),
+            invalid("GPU checkpoint journal authority generation failed reopen validation")
+        );
         drop(guard);
-        Ok(GpuSleepJournalPublicationReceipt {
-            published: reopened,
-            timing,
-        })
+        Ok(GpuSleepJournalPublicationReceipt { published: reopened, timing })
     }
 
-    fn prepare_authority_generation(
+    #[allow(clippy::too_many_arguments)]
+    fn write_authority_json_artifact<T: Serialize>(
         &self,
-        base: &GpuLoadedSaveManifest,
-        journal: &GpuSleepTransactionJournalV2,
-    ) -> Result<GpuCheckpointAuthorityPointerV1, GameAppShellError> {
-        self.prepare_authority_generation_profiled(
-            base,
-            journal,
-            false,
-            &mut GpuSleepJournalPublicationTiming::default(),
-        )
-    }
-
-    fn prepare_journal_authority_generation_profiled(
-        &self,
-        base: &GpuLoadedSaveManifest,
-        journal: &GpuSleepTransactionJournalV2,
+        generation: u64,
+        kind: &str,
+        value: &T,
+        stage: u64,
         measure: bool,
-        timing: &mut GpuSleepJournalPublicationTiming,
-    ) -> Result<GpuCheckpointAuthorityPointerV1, GameAppShellError> {
-        let Some(prior) = base.authority.generation() else {
-            return self.prepare_authority_generation_profiled(base, journal, measure, timing);
-        };
-        let generation = prior.generation.checked_add(1).ok_or_else(|| {
-            GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint authority generation overflow".to_string(),
-            }
+        encode_ns: &mut u64,
+        write_ns: &mut u64,
+    ) -> Result<(String, PortableAssetDigest, u64), GameAppShellError> {
+        let (bytes, digest, name) = timed(measure, encode_ns, || -> Result<_, GameAppShellError> {
+            let bytes = serde_json::to_vec_pretty(value)?;
+            let digest = PortableAssetDigest::for_bytes(&bytes);
+            let name = authority_artifact_file_name(&self.save_path, generation, kind, &digest)?;
+            Ok((bytes, digest, name))
         })?;
-        let started = measure.then(Instant::now);
-        let journal_bytes = serde_json::to_vec_pretty(journal)?;
-        let journal_digest = PortableAssetDigest::for_bytes(&journal_bytes);
-        let journal_file_name =
-            authority_journal_file_name(&self.save_path, generation, &journal_digest)?;
-        record_elapsed_ns(&mut timing.journal_encode_wall_ns, started);
-        let started = measure.then(Instant::now);
-        write_immutable_authority_artifact(
-            &self.authority_artifact_path(&journal_file_name)?,
-            &journal_bytes,
-        )?;
-        record_elapsed_ns(&mut timing.journal_artifact_write_wall_ns, started);
-        maybe_fail_authority_stage(AUTHORITY_STAGE_JOURNAL_PREPARED)?;
-        let started = measure.then(Instant::now);
-        let pointer = GpuCheckpointAuthorityPointerV1::try_new(
-            generation,
-            Some(prior),
-            prior.asset_manifest_identity.clone(),
-            prior.save.clone(),
-            GpuCheckpointAuthorityJournalArtifactV1 {
-                file_name: journal_file_name,
-                digest: journal_digest,
-                size_bytes: u64::try_from(journal_bytes.len()).unwrap_or(u64::MAX),
-                journal_schema_version: GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION,
-            },
-        )?;
-        record_elapsed_ns(&mut timing.pointer_build_validation_wall_ns, started);
-        Ok(pointer)
+        timed(measure, write_ns, || write_immutable_authority_artifact(&self.authority_artifact_path(&name)?, &bytes))?;
+        maybe_fail_authority_stage(stage)?;
+        Ok((name, digest, u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
     }
 
     fn prepare_authority_generation_profiled(
         &self,
         base: &GpuLoadedSaveManifest,
         journal: &GpuSleepTransactionJournalV2,
+        reuse_prior_save: bool,
         measure: bool,
         timing: &mut GpuSleepJournalPublicationTiming,
     ) -> Result<GpuCheckpointAuthorityPointerV1, GameAppShellError> {
         let prior = base.authority.generation();
         let generation = match prior {
-            Some(pointer) => pointer.generation.checked_add(1).ok_or_else(|| {
-                GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint authority generation overflow".to_string(),
-                }
-            })?,
+            Some(p) => {
+                p.generation.checked_add(1).ok_or_else(|| invalid("GPU checkpoint authority generation overflow"))?
+            }
             None => 1,
         };
-        let started = measure.then(Instant::now);
-        let save_bytes = serde_json::to_vec_pretty(&base.save)?;
-        let save_digest = PortableAssetDigest::for_bytes(&save_bytes);
-        let save_file_name = authority_save_file_name(&self.save_path, generation, &save_digest)?;
-        record_elapsed_ns(&mut timing.save_encode_wall_ns, started);
-        let started = measure.then(Instant::now);
-        write_immutable_authority_artifact(
-            &self.authority_artifact_path(&save_file_name)?,
-            &save_bytes,
-        )?;
-        record_elapsed_ns(&mut timing.save_artifact_write_wall_ns, started);
-        maybe_fail_authority_stage(AUTHORITY_STAGE_SAVE_PREPARED)?;
-        let started = measure.then(Instant::now);
-        let journal_bytes = serde_json::to_vec_pretty(journal)?;
-        let journal_digest = PortableAssetDigest::for_bytes(&journal_bytes);
-        let journal_file_name =
-            authority_journal_file_name(&self.save_path, generation, &journal_digest)?;
-        record_elapsed_ns(&mut timing.journal_encode_wall_ns, started);
-        let started = measure.then(Instant::now);
-        write_immutable_authority_artifact(
-            &self.authority_artifact_path(&journal_file_name)?,
-            &journal_bytes,
-        )?;
-        record_elapsed_ns(&mut timing.journal_artifact_write_wall_ns, started);
-        maybe_fail_authority_stage(AUTHORITY_STAGE_JOURNAL_PREPARED)?;
-        let started = measure.then(Instant::now);
-        let pointer = GpuCheckpointAuthorityPointerV1::try_new(
+        let (asset_manifest_id, save_artifact) = match (reuse_prior_save, prior) {
+            (true, Some(p)) => (p.asset_manifest_identity.clone(), p.save.clone()),
+            _ => {
+                let (file_name, digest, size_bytes) = self.write_authority_json_artifact(
+                    generation,
+                    "save",
+                    &base.save,
+                    AUTHORITY_STAGE_SAVE_PREPARED,
+                    measure,
+                    &mut timing.save_encode_wall_ns,
+                    &mut timing.save_artifact_write_wall_ns,
+                )?;
+                (
+                    asset_manifest_identity(&base.save)?,
+                    GpuCheckpointAuthoritySaveArtifactV1 {
+                        file_name,
+                        digest,
+                        size_bytes,
+                        save_schema: base.save.schema.clone(),
+                        save_schema_version: base.save.schema_version,
+                    },
+                )
+            }
+        };
+        let (file_name, digest, size_bytes) = self.write_authority_json_artifact(
             generation,
-            prior,
-            asset_manifest_identity(&base.save)?,
-            GpuCheckpointAuthoritySaveArtifactV1 {
-                file_name: save_file_name,
-                digest: save_digest,
-                size_bytes: u64::try_from(save_bytes.len()).unwrap_or(u64::MAX),
-                save_schema: base.save.schema.clone(),
-                save_schema_version: base.save.schema_version,
-            },
-            GpuCheckpointAuthorityJournalArtifactV1 {
-                file_name: journal_file_name,
-                digest: journal_digest,
-                size_bytes: u64::try_from(journal_bytes.len()).unwrap_or(u64::MAX),
-                journal_schema_version: GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION,
-            },
+            "sleep-journal-v2",
+            journal,
+            AUTHORITY_STAGE_JOURNAL_PREPARED,
+            measure,
+            &mut timing.journal_encode_wall_ns,
+            &mut timing.journal_artifact_write_wall_ns,
         )?;
-        record_elapsed_ns(&mut timing.pointer_build_validation_wall_ns, started);
-        Ok(pointer)
+        timed(measure, &mut timing.pointer_build_validation_wall_ns, || {
+            GpuCheckpointAuthorityPointerV1::try_new(
+                generation,
+                prior,
+                asset_manifest_id,
+                save_artifact,
+                GpuCheckpointAuthorityJournalArtifactV1 {
+                    file_name,
+                    digest,
+                    size_bytes,
+                    journal_schema_version: GPU_SLEEP_TRANSACTION_JOURNAL_SCHEMA_VERSION,
+                },
+            )
+        })
     }
 
     fn commit_authority_pointer(
@@ -1158,45 +968,16 @@ impl GpuDurableSaveManifest {
         compatibility_save: &PortableSaveFile,
         pointer: &GpuCheckpointAuthorityPointerV1,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        self.commit_authority_pointer_profiled(
-            compatibility_save,
-            pointer,
-            false,
-            &mut GpuSleepJournalPublicationTiming::default(),
-        )
-    }
-
-    fn commit_authority_pointer_profiled(
-        &self,
-        compatibility_save: &PortableSaveFile,
-        pointer: &GpuCheckpointAuthorityPointerV1,
-        measure: bool,
-        timing: &mut GpuSleepJournalPublicationTiming,
-    ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        let started = measure.then(Instant::now);
+        let mut timing = GpuSleepJournalPublicationTiming::default();
         pointer.validate()?;
         let prepared_save = self.read_authority_save(pointer)?;
-        if prepared_save != *compatibility_save
-            || pointer.asset_manifest_identity != asset_manifest_identity(&prepared_save)?
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint prepared authority save does not match the candidate"
-                    .to_string(),
-            });
-        }
-        self.read_authority_journal(pointer, &prepared_save)?;
-        record_elapsed_ns(
-            &mut timing.prepared_artifact_reload_validation_wall_ns,
-            started,
+        bail_if!(
+            prepared_save != *compatibility_save
+                || pointer.asset_manifest_identity != asset_manifest_identity(&prepared_save)?,
+            invalid("GPU checkpoint prepared authority save does not match the candidate")
         );
-
-        self.commit_prevalidated_authority_pointer_profiled(
-            compatibility_save,
-            pointer,
-            measure,
-            timing,
-            true,
-        )
+        self.read_authority_journal(pointer, &prepared_save)?;
+        self.commit_prevalidated_authority_pointer_profiled(compatibility_save, pointer, false, &mut timing, true)
     }
 
     fn commit_reused_save_authority_pointer_profiled(
@@ -1206,37 +987,30 @@ impl GpuDurableSaveManifest {
         measure: bool,
         timing: &mut GpuSleepJournalPublicationTiming,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        let started = measure.then(Instant::now);
-        pointer.validate()?;
-        let Some(prior) = base.authority.generation() else {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        };
-        if pointer.prior_generation != Some(prior.generation)
-            || pointer.asset_manifest_identity != prior.asset_manifest_identity
-            || pointer.save != prior.save
-            || pointer.asset_manifest_identity != asset_manifest_identity(&base.save)?
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint reused authority save differs from its validated base"
-                    .to_string(),
-            });
-        }
-        let save_bytes = fs::read(self.authority_artifact_path(&pointer.save.file_name)?)?;
-        if u64::try_from(save_bytes.len()).unwrap_or(u64::MAX) != pointer.save.size_bytes
-            || PortableAssetDigest::for_bytes(&save_bytes) != pointer.save.digest
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint reused authority save artifact mismatch".to_string(),
-            });
-        }
-        record_elapsed_ns(
+        timed(
+            measure,
             &mut timing.prepared_artifact_reload_validation_wall_ns,
-            started,
-        );
-
-        self.commit_prevalidated_authority_pointer_profiled(
-            &base.save, pointer, measure, timing, false,
-        )
+            || -> Result<(), GameAppShellError> {
+                pointer.validate()?;
+                let prior =
+                    base.authority.generation().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+                bail_if!(
+                    pointer.prior_generation != Some(prior.generation)
+                        || pointer.asset_manifest_identity != prior.asset_manifest_identity
+                        || pointer.save != prior.save
+                        || pointer.asset_manifest_identity != asset_manifest_identity(&base.save)?,
+                    invalid("GPU checkpoint reused authority save differs from its validated base")
+                );
+                self.read_verified_artifact(
+                    &pointer.save.file_name,
+                    pointer.save.size_bytes,
+                    &pointer.save.digest,
+                    "GPU checkpoint reused authority save artifact mismatch",
+                )?;
+                Ok(())
+            },
+        )?;
+        self.commit_prevalidated_authority_pointer_profiled(&base.save, pointer, measure, timing, false)
     }
 
     fn commit_prevalidated_authority_pointer_profiled(
@@ -1249,58 +1023,37 @@ impl GpuDurableSaveManifest {
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let prior_public_pointer = match fs::read(&self.save_path) {
             Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
         };
         maybe_fail_authority_stage(AUTHORITY_STAGE_POINTER_COMMIT)?;
-        let started = measure.then(Instant::now);
-        let encoded = encode_authoritative_save(compatibility_save, pointer)?;
-        record_elapsed_ns(&mut timing.manifest_encode_wall_ns, started);
-        let started = measure.then(Instant::now);
-        write_atomic_manifest(&self.save_path, &encoded)?;
-        record_elapsed_ns(&mut timing.manifest_write_wall_ns, started);
-        let started = measure.then(Instant::now);
-        match maybe_fail_authority_stage(AUTHORITY_STAGE_REOPEN).and_then(|_| {
+        let encoded = timed(measure, &mut timing.manifest_encode_wall_ns, || {
+            encode_authoritative_save(compatibility_save, pointer)
+        })?;
+        timed(measure, &mut timing.manifest_write_wall_ns, || write_atomic_manifest(&self.save_path, &encoded))?;
+        let reopen_res = timed(measure, &mut timing.manifest_reload_validation_wall_ns, || {
+            maybe_fail_authority_stage(AUTHORITY_STAGE_REOPEN)?;
             if reload_after_commit {
                 self.load()
             } else {
                 Ok(GpuLoadedSaveManifest {
                     save: compatibility_save.clone(),
-                    digest: GpuSaveManifestDigest::for_authority(
-                        pointer.save.digest.clone(),
-                        pointer.authority_digest,
-                    ),
+                    digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
                     authority: GpuCheckpointAuthoritySource::GenerationV1(pointer.clone()),
                 })
             }
-        }) {
-            Ok(reopened) => {
-                record_elapsed_ns(&mut timing.manifest_reload_validation_wall_ns, started);
-                Ok(reopened)
+        });
+        reopen_res.map_err(|reopen_error| {
+            let message = match self.restore_prior_authority_pointer(prior_public_pointer.as_deref(), pointer.prior_generation) {
+                Ok(()) => format!("{reopen_error}; attempted authority generation was rolled back to the byte-identical prior pointer"),
+                Err(e) => format!("{reopen_error}; authority rollback could not be proven: {e}"),
+            };
+            GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                committed_generation: pointer.generation,
+                last_known_good_generation: pointer.prior_generation.unwrap_or(0),
+                message,
             }
-            Err(reopen_error) => {
-                record_elapsed_ns(&mut timing.manifest_reload_validation_wall_ns, started);
-                let rollback = self.restore_prior_authority_pointer(
-                    prior_public_pointer.as_deref(),
-                    pointer.prior_generation,
-                );
-                let message = match rollback {
-                    Ok(()) => format!(
-                        "{reopen_error}; attempted authority generation was rolled back to the byte-identical prior pointer"
-                    ),
-                    Err(rollback_error) => format!(
-                        "{reopen_error}; authority rollback could not be proven: {rollback_error}"
-                    ),
-                };
-                Err(
-                    GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
-                        committed_generation: pointer.generation,
-                        last_known_good_generation: pointer.prior_generation.unwrap_or(0),
-                        message,
-                    },
-                )
-            }
-        }
+        })
     }
 
     fn restore_prior_authority_pointer(
@@ -1311,39 +1064,30 @@ impl GpuDurableSaveManifest {
         match prior_public_pointer {
             Some(bytes) => {
                 write_atomic_manifest(&self.save_path, bytes)?;
-                if fs::read(&self.save_path)? != bytes {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: "GPU checkpoint prior authority pointer rollback changed bytes"
-                            .to_string(),
-                    });
-                }
-                let restored = self.load()?;
-                if restored.authority_generation() != prior_generation {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message:
-                            "GPU checkpoint prior authority pointer rollback generation mismatch"
-                                .to_string(),
-                    });
-                }
+                bail_if!(
+                    fs::read(&self.save_path)? != bytes,
+                    invalid("GPU checkpoint prior authority pointer rollback changed bytes")
+                );
+                bail_if!(
+                    self.load()?.authority_generation() != prior_generation,
+                    invalid("GPU checkpoint prior authority pointer rollback generation mismatch")
+                );
             }
             None => {
                 match alife_storage::remove_file(&self.save_path) {
                     Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
                 }
-                sync_parent_directory(self.save_path.parent().ok_or_else(|| {
-                    GameAppShellError::InvalidProductionFrontend {
-                        message: "GPU checkpoint save manifest has no parent directory".to_string(),
-                    }
-                })?)?;
-                if self.save_path.exists() {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message:
-                            "GPU checkpoint new authority pointer rollback left a public manifest"
-                                .to_string(),
-                    });
-                }
+                let parent = self
+                    .save_path
+                    .parent()
+                    .ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
+                sync_parent_directory(parent)?;
+                bail_if!(
+                    self.save_path.exists(),
+                    invalid("GPU checkpoint new authority pointer rollback left a public manifest")
+                );
             }
         }
         Ok(())
@@ -1354,91 +1098,64 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
     ) -> Result<GpuSaveManifestDigest, GameAppShellError> {
         replacement.validate_with_asset_root(&self.asset_root)?;
-        Ok(GpuSaveManifestDigest::for_bytes(
-            &serde_json::to_vec_pretty(replacement)?,
-        ))
+        Ok(GpuSaveManifestDigest::for_bytes(&serde_json::to_vec_pretty(replacement)?))
     }
 
-    /// Atomically publishes a complete manual/autosave checkpoint, including
-    /// first creation of the target manifest. The save may live in a selected
-    /// save directory while neural assets remain validated against the
-    /// separate asset root.
+    fn publish_replacement_under_lock(
+        &self,
+        replacement: &PortableSaveFile,
+        replacement_digest: GpuSaveManifestDigest,
+        prior: GpuCheckpointAuthoritySource,
+    ) -> Result<(GpuLoadedSaveManifest, GpuCheckpointAuthorityPointerV1, GpuSleepTransactionJournalV2), GameAppShellError>
+    {
+        let base = GpuLoadedSaveManifest { save: replacement.clone(), digest: replacement_digest, authority: prior };
+        let journal = GpuSleepTransactionJournalV2::empty(&base)?;
+        let mut timing = GpuSleepJournalPublicationTiming::default();
+        let pointer = self.prepare_authority_generation_profiled(&base, &journal, false, false, &mut timing)?;
+        let committed = self.commit_authority_pointer(replacement, &pointer)?;
+        Ok((committed, pointer, journal))
+    }
+
     pub fn publish_snapshot(
         save_path: impl AsRef<Path>,
         asset_root: impl AsRef<Path>,
         replacement: &PortableSaveFile,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let asset_root = fs::canonicalize(asset_root)?;
-        let requested = save_path.as_ref();
-        let requested = if requested.is_absolute() {
-            requested.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(requested)
-        };
-        let parent =
-            requested
-                .parent()
-                .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint save manifest has no parent directory".to_string(),
-                })?;
+        let req = save_path.as_ref();
+        let req = if req.is_absolute() { req.to_path_buf() } else { std::env::current_dir()?.join(req) };
+        let parent = req.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
         fs::create_dir_all(parent)?;
-        let parent = fs::canonicalize(parent)?;
-        let file_name =
-            requested
-                .file_name()
-                .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint save manifest requires a file name".to_string(),
-                })?;
-        let save_path = parent.join(file_name);
+        let file_name = req.file_name().ok_or_else(|| invalid("GPU checkpoint save manifest requires a file name"))?;
+        let save_path = fs::canonicalize(parent)?.join(file_name);
         replacement.validate_with_asset_root(&asset_root)?;
-        let replacement_bytes = serde_json::to_vec_pretty(replacement)?;
-        let replacement_content_digest = GpuSaveManifestDigest::for_bytes(&replacement_bytes);
+        let replacement_digest = GpuSaveManifestDigest::for_bytes(&serde_json::to_vec_pretty(replacement)?);
         let durable = Self {
             _output_budget: alife_storage::budget_for(&save_path)?,
             save_path: save_path.clone(),
             asset_root: asset_root.clone(),
         };
-        let _guard =
-            SAVE_CAS_GUARD
-                .lock()
-                .map_err(|_| GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint save CAS lock was poisoned".to_string(),
-                })?;
-        let prior = if save_path.exists() {
-            durable.load()?.authority
-        } else {
-            GpuCheckpointAuthoritySource::LegacyDirectV1
-        };
-        let replacement_base = GpuLoadedSaveManifest {
-            save: replacement.clone(),
-            digest: replacement_content_digest,
-            authority: prior,
-        };
-        let journal = GpuSleepTransactionJournalV2::empty(&replacement_base)?;
-        let pointer = durable.prepare_authority_generation(&replacement_base, &journal)?;
-        let committed = durable.commit_authority_pointer(replacement, &pointer)?;
-        drop(_guard);
+        let guard = lock_cas()?;
+        let prior =
+            if save_path.exists() { durable.load()?.authority } else { GpuCheckpointAuthoritySource::LegacyDirectV1 };
+        let (published, pointer, journal) =
+            durable.publish_replacement_under_lock(replacement, replacement_digest, prior)?;
+        drop(guard);
 
         let durable = Self {
             _output_budget: alife_storage::budget_for(&save_path)?,
             save_path: fs::canonicalize(&save_path)?,
             asset_root,
         };
-        let published = committed;
-        if published.save != *replacement {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "atomic GPU checkpoint publication changed the replacement save"
-                    .to_string(),
-            });
-        }
-        if published.authority.generation() != Some(&pointer)
-            || durable.load_sleep_transaction_journal(&published)? != journal
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "atomic GPU checkpoint authority generation failed reopen validation"
-                    .to_string(),
-            });
-        }
+        bail_if!(
+            published.save != *replacement,
+            invalid("atomic GPU checkpoint publication changed the replacement save")
+        );
+        bail_if!(
+            published.authority.generation() != Some(&pointer)
+                || durable.load_sleep_transaction_journal(&published)? != journal,
+            invalid("atomic GPU checkpoint authority generation failed reopen validation")
+        );
         Ok(published)
     }
 
@@ -1448,20 +1165,11 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
     ) -> Result<GpuSaveManifestCasOutcome, GameAppShellError> {
         replacement.validate_with_asset_root(&self.asset_root)?;
-        let replacement_bytes = serde_json::to_vec_pretty(replacement)?;
-        let replacement_content_digest = GpuSaveManifestDigest::for_bytes(&replacement_bytes);
-        let _guard =
-            SAVE_CAS_GUARD
-                .lock()
-                .map_err(|_| GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint save CAS lock was poisoned".to_string(),
-                })?;
-
+        let replacement_digest = GpuSaveManifestDigest::for_bytes(&serde_json::to_vec_pretty(replacement)?);
+        let _guard = lock_cas()?;
         let current = self.load()?;
-        if current.digest.as_str() == replacement_content_digest.as_str() {
-            return Ok(GpuSaveManifestCasOutcome::AlreadyApplied {
-                replacement_digest: current.digest,
-            });
+        if current.digest.as_str() == replacement_digest.as_str() {
+            return Ok(GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest });
         }
         if &current.digest != expected {
             return Err(GameAppShellError::GpuCheckpointManifestConflict {
@@ -1469,72 +1177,30 @@ impl GpuDurableSaveManifest {
                 actual: current.digest.as_str().to_string(),
             });
         }
-
-        let pre_replace = self.load()?;
-        if &pre_replace.digest != expected {
-            return Err(GameAppShellError::GpuCheckpointManifestConflict {
-                expected: expected.as_str().to_string(),
-                actual: pre_replace.digest.as_str().to_string(),
-            });
-        }
-        let replacement_base = GpuLoadedSaveManifest {
-            save: replacement.clone(),
-            digest: replacement_content_digest,
-            authority: pre_replace.authority,
-        };
-        let reset_journal = GpuSleepTransactionJournalV2::empty(&replacement_base)?;
-        let pointer = self.prepare_authority_generation(&replacement_base, &reset_journal)?;
-        let published = self.commit_authority_pointer(replacement, &pointer)?;
-        if published.save != *replacement
-            || published.authority.generation() != Some(&pointer)
-            || self.load_sleep_transaction_journal(&published)? != reset_journal
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "atomic GPU checkpoint authority generation failed reopen validation"
-                    .to_string(),
-            });
-        }
-        Ok(GpuSaveManifestCasOutcome::Replaced {
-            replacement_digest: published.digest,
-        })
+        let (published, pointer, journal) =
+            self.publish_replacement_under_lock(replacement, replacement_digest, current.authority)?;
+        bail_if!(
+            published.save != *replacement
+                || published.authority.generation() != Some(&pointer)
+                || self.load_sleep_transaction_journal(&published)? != journal,
+            invalid("atomic GPU checkpoint authority generation failed reopen validation")
+        );
+        Ok(GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest })
     }
 }
 
-fn valid_authority_artifact_file_name(file_name: &str) -> bool {
-    !file_name.is_empty()
-        && file_name.len() <= 240
-        && !file_name.contains('/')
-        && !file_name.contains('\\')
-        && file_name != "."
-        && file_name != ".."
-        && file_name.is_ascii()
+fn valid_authority_artifact_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && name.is_ascii()
 }
 
-fn asset_manifest_identity(
-    save: &PortableSaveFile,
-) -> Result<PortableAssetDigest, GameAppShellError> {
-    // AssetManifest is itself a versioned wire record. Its content digest is
-    // stable across filesystem relocation; validate_with_asset_root separately
-    // proves that the supplied root owns the named bytes.
-    Ok(PortableAssetDigest::for_bytes(&serde_json::to_vec(
-        &save.assets,
-    )?))
-}
-
-fn authority_save_file_name(
-    save_path: &Path,
-    generation: u64,
-    digest: &PortableAssetDigest,
-) -> Result<String, GameAppShellError> {
-    authority_artifact_file_name(save_path, generation, "save", digest)
-}
-
-fn authority_journal_file_name(
-    save_path: &Path,
-    generation: u64,
-    digest: &PortableAssetDigest,
-) -> Result<String, GameAppShellError> {
-    authority_artifact_file_name(save_path, generation, "sleep-journal-v2", digest)
+fn asset_manifest_identity(save: &PortableSaveFile) -> Result<PortableAssetDigest, GameAppShellError> {
+    Ok(PortableAssetDigest::for_bytes(&serde_json::to_vec(&save.assets)?))
 }
 
 fn authority_artifact_file_name(
@@ -1546,21 +1212,17 @@ fn authority_artifact_file_name(
     digest.validate_format()?;
     let save_name = save_path
         .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint save manifest requires a UTF-8 file name".to_string(),
-        })?;
-    let digest_hex = digest.0.strip_prefix("fnv1a64:").ok_or_else(|| {
-        GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint journal digest uses an unsupported algorithm".to_string(),
-        }
-    })?;
-    let file_name = format!(".{save_name}.{kind}-g{generation:020}-{digest_hex}.json");
-    if !valid_authority_artifact_file_name(&file_name) {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint authority journal file name is invalid".to_string(),
-        });
-    }
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("GPU checkpoint save manifest requires a UTF-8 file name"))?;
+    let hex = digest
+        .0
+        .strip_prefix("fnv1a64:")
+        .ok_or_else(|| invalid("GPU checkpoint journal digest uses an unsupported algorithm"))?;
+    let file_name = format!(".{save_name}.{kind}-g{generation:020}-{hex}.json");
+    bail_if!(
+        !valid_authority_artifact_file_name(&file_name),
+        invalid("GPU checkpoint authority journal file name is invalid")
+    );
     Ok(file_name)
 }
 
@@ -1570,16 +1232,8 @@ fn encode_authoritative_save(
 ) -> Result<Vec<u8>, GameAppShellError> {
     pointer.validate()?;
     let mut value = serde_json::to_value(save)?;
-    let object =
-        value
-            .as_object_mut()
-            .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint save must encode as a JSON object".to_string(),
-            })?;
-    object.insert(
-        GPU_CHECKPOINT_AUTHORITY_FIELD.to_string(),
-        serde_json::to_value(pointer)?,
-    );
+    let obj = value.as_object_mut().ok_or_else(|| invalid("GPU checkpoint save must encode as a JSON object"))?;
+    obj.insert(GPU_CHECKPOINT_AUTHORITY_FIELD.to_string(), serde_json::to_value(pointer)?);
     Ok(serde_json::to_vec_pretty(&value)?)
 }
 
@@ -1591,116 +1245,59 @@ fn write_immutable_authority_artifact(path: &Path, bytes: &[u8]) -> Result<(), G
                 file.sync_all()?;
                 drop(file);
                 sync_parent_directory(path.parent().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "authority artifact has no parent",
-                    )
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "authority artifact has no parent")
                 })?)
             })() {
                 let _ = alife_storage::remove_file(path);
                 return Err(error.into());
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::read(path)? != bytes {
-                return Err(GameAppShellError::InvalidProductionFrontend {
-                    message: "GPU checkpoint immutable authority artifact conflicts".to_string(),
-                });
-            }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail_if!(fs::read(path)? != bytes, invalid("GPU checkpoint immutable authority artifact conflicts"));
         }
-        Err(error) => return Err(error.into()),
+        Err(e) => return Err(e.into()),
     }
-    if fs::read(path)? != bytes {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint immutable authority artifact failed verification".to_string(),
-        });
-    }
+    bail_if!(fs::read(path)? != bytes, invalid("GPU checkpoint immutable authority artifact failed verification"));
     Ok(())
 }
 
 fn write_atomic_manifest(save_path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
-    let temporary = prepare_atomic_manifest(save_path, bytes)?;
-    if let Err(error) = commit_prepared_manifest(&temporary, save_path) {
-        let _ = alife_storage::remove_file(&temporary);
-        return Err(error.into());
-    }
-    if fs::read(save_path)? != bytes {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "atomic GPU checkpoint publication digest mismatch".to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn prepare_atomic_manifest(save_path: &Path, bytes: &[u8]) -> Result<PathBuf, GameAppShellError> {
-    let parent =
-        save_path
-            .parent()
-            .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                message: "GPU checkpoint save manifest has no parent directory".to_string(),
-            })?;
-    let nonce = SAVE_CAS_NONCE.fetch_add(1, Ordering::Relaxed);
-    let file_name = save_path
+    let parent = save_path.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
+    let name = save_path
         .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-            message: "GPU checkpoint save manifest requires a UTF-8 file name".to_string(),
-        })?;
-    let temporary = parent.join(format!(
-        ".{file_name}.gpu-cas-{}-{nonce}.tmp",
-        std::process::id()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("GPU checkpoint save manifest requires a UTF-8 file name"))?;
+    let temp = parent.join(format!(
+        ".{name}.gpu-cas-{}-{}.tmp",
+        std::process::id(),
+        SAVE_CAS_NONCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    if let Err(error) = (|| -> std::io::Result<()> {
-        alife_storage::write_all(&temporary, &mut file, bytes)?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        alife_storage::write_all(&temp, &mut file, bytes)?;
         file.sync_all()?;
         drop(file);
-        Ok(())
-    })() {
-        let _ = alife_storage::remove_file(&temporary);
-        return Err(error.into());
+        atomic_replace(&temp, save_path)?;
+        sync_parent_directory(parent)
+    })();
+    if let Err(e) = write_res {
+        let _ = alife_storage::remove_file(&temp);
+        return Err(e.into());
     }
-    Ok(temporary)
-}
-
-fn commit_prepared_manifest(temporary: &Path, save_path: &Path) -> std::io::Result<()> {
-    let parent = save_path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "manifest has no parent")
-    })?;
-    atomic_replace(temporary, save_path)?;
-    sync_parent_directory(parent)
+    bail_if!(fs::read(save_path)? != bytes, invalid("atomic GPU checkpoint publication digest mismatch"));
+    Ok(())
 }
 
 #[cfg(windows)]
 fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     alife_storage::replace_with(source, destination, || {
-        let source = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let destination = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        // SAFETY: both pointers reference live, NUL-terminated UTF-16 buffers for
-        // the duration of the call, and both paths are on the same directory tree.
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let src: Vec<u16> = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst: Vec<u16> = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: both pointers reference live, NUL-terminated UTF-16 buffers for the duration of the call.
+        let moved =
+            unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
         if moved == 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -1716,9 +1313,8 @@ fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn sync_parent_directory(parent: &Path) -> std::io::Result<()> {
-    std::fs::File::open(parent)?.sync_all()
+    fs::File::open(parent)?.sync_all()
 }
-
 #[cfg(not(unix))]
 fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
     Ok(())
@@ -1727,19 +1323,15 @@ fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alife_core::{
-        BrainScaleTier, ConsolidationState, SleepPhase, Vec3f, SLEEP_CONSOLIDATION_SCHEMA_VERSION,
-    };
+    use alife_core::{BrainScaleTier, ConsolidationState, SleepPhase, Vec3f, SLEEP_CONSOLIDATION_SCHEMA_VERSION};
     use alife_world::{
         persistence::{AssetManifest, RuntimeConfig},
         HeadlessScenarioBuilder,
     };
 
     fn current_authority_save(save_id: &str) -> PortableSaveFile {
-        let world = HeadlessScenarioBuilder::new(73_128)
-            .food("authority-stage-food", Vec3f::ZERO, 0.25)
-            .build()
-            .unwrap();
+        let world =
+            HeadlessScenarioBuilder::new(73_128).food("authority-stage-food", Vec3f::ZERO, 0.25).build().unwrap();
         PortableSaveFile::from_headless_world(
             save_id,
             &world,
@@ -1760,114 +1352,52 @@ mod tests {
             last_trigger: None,
             active_cycle_id: 1,
             last_consolidated_cycle_id: 0,
-            consolidation: ConsolidationState::Committed {
-                cycle_id: 1,
-                output_generation: 2,
-                output_digest: [7; 4],
-            },
+            consolidation: ConsolidationState::Committed { cycle_id: 1, output_generation: 2, output_digest: [7; 4] },
         }
     }
 
     #[test]
     fn journal_rejects_interleaved_broken_organism_chain() {
-        let a_source = committed_sleep(SleepPhase::Consolidating, 1);
-        let a_target = committed_sleep(SleepPhase::Waking, 1);
-        let b_source = committed_sleep(SleepPhase::Consolidating, 1);
-        let b_target = committed_sleep(SleepPhase::Waking, 1);
+        let (s, t) = (committed_sleep(SleepPhase::Consolidating, 1), committed_sleep(SleepPhase::Waking, 1));
         let entries = vec![
-            GpuSleepTransactionJournalEntryV2::try_new(
-                OrganismId(1),
-                Tick::new(2),
-                a_source,
-                a_target,
-            )
-            .unwrap(),
-            GpuSleepTransactionJournalEntryV2::try_new(
-                OrganismId(2),
-                Tick::new(3),
-                b_source,
-                b_target,
-            )
-            .unwrap(),
-            GpuSleepTransactionJournalEntryV2::try_new(
-                OrganismId(1),
-                Tick::new(4),
-                a_source,
-                a_target,
-            )
-            .unwrap(),
+            GpuSleepTransactionJournalEntryV2::try_new(OrganismId(1), Tick::new(2), s, t).unwrap(),
+            GpuSleepTransactionJournalEntryV2::try_new(OrganismId(2), Tick::new(3), s, t).unwrap(),
+            GpuSleepTransactionJournalEntryV2::try_new(OrganismId(1), Tick::new(4), s, t).unwrap(),
         ];
-        assert!(GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            entries,
-        )
-        .is_err());
+        assert!(GpuSleepTransactionJournalV2::try_new("fnv1a64:0123456789abcdef".to_string(), Tick::new(1), entries)
+            .is_err());
     }
 
     #[test]
-    fn journal_vs_base_rejects_first_source_mismatch() {
-        let source = committed_sleep(SleepPhase::Consolidating, 2);
-        let target = committed_sleep(SleepPhase::Waking, 3);
-        let journal = GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![GpuSleepTransactionJournalEntryV2::try_new(
+    fn journal_checks_the_first_source_only_for_the_matching_base() {
+        let digest = "fnv1a64:0123456789abcdef";
+        let journal = |tick| {
+            let entry = GpuSleepTransactionJournalEntryV2::try_new(
                 OrganismId(1),
-                Tick::new(3),
-                source,
-                target,
+                Tick::new(tick),
+                committed_sleep(SleepPhase::Consolidating, 2),
+                committed_sleep(SleepPhase::Waking, tick),
             )
-            .unwrap()],
-        )
-        .unwrap();
-        let mut exact_base_sleep_states = BTreeMap::new();
-        exact_base_sleep_states.insert(OrganismId(1).raw(), SleepState::awake_at(Tick::new(1)));
-
-        assert!(validate_journal_against_exact_base(
-            &journal,
-            "fnv1a64:0123456789abcdef",
-            Tick::new(1),
-            &exact_base_sleep_states,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn journal_vs_base_discards_superseded_ahead_journal() {
-        let source = committed_sleep(SleepPhase::Consolidating, 2);
-        let target = committed_sleep(SleepPhase::Waking, 30);
-        let journal = GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![GpuSleepTransactionJournalEntryV2::try_new(
-                OrganismId(1),
-                Tick::new(30),
-                source,
-                target,
-            )
-            .unwrap()],
-        )
-        .unwrap();
-
+            .unwrap();
+            GpuSleepTransactionJournalV2::try_new(digest.to_owned(), Tick::new(1), vec![entry]).unwrap()
+        };
+        let states = BTreeMap::from([(OrganismId(1).raw(), SleepState::awake_at(Tick::new(1)))]);
+        assert!(validate_journal_against_exact_base(&journal(3), digest, Tick::new(1), &states).is_err());
         assert_eq!(
             validate_journal_against_exact_base(
-                &journal,
+                &journal(30),
                 "fnv1a64:fedcba9876543210",
                 Tick::new(2),
-                &BTreeMap::new(),
+                &BTreeMap::new()
             )
             .unwrap(),
-            SleepJournalAnchorDisposition::Superseded,
+            SleepJournalAnchorDisposition::Superseded
         );
     }
 
     #[test]
     fn authority_failure_stages_never_expose_a_mixed_pair() {
-        let root = std::env::temp_dir().join(format!(
-            "alife-gpu-authority-stage-failure-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("alife-gpu-authority-stage-failure-{}", std::process::id()));
         if root.exists() {
             alife_storage::remove_dir_all(&root).unwrap();
         }
@@ -1887,36 +1417,25 @@ mod tests {
             AuthorityTestFailureStage::PointerCommit,
         ] {
             set_authority_test_failure(stage);
-            assert!(durable
-                .compare_and_swap(&loaded.digest, &replacement)
-                .is_err());
+            assert!(durable.compare_and_swap(&loaded.digest, &replacement).is_err());
             assert_eq!(fs::read(&save_path).unwrap(), old_pointer_bytes);
-            let still_current = durable.load().unwrap();
-            assert_eq!(still_current.save, loaded.save);
-            assert_eq!(still_current.authority_generation(), Some(1));
+            let still = durable.load().unwrap();
+            assert_eq!((&still.save, still.authority_generation()), (&loaded.save, Some(1)));
         }
 
         set_authority_test_failure(AuthorityTestFailureStage::Reopen);
         assert!(matches!(
             durable.compare_and_swap(&loaded.digest, &replacement),
-            Err(
-                GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
-                    committed_generation: 2,
-                    last_known_good_generation: 1,
-                    ..
-                }
-            )
+            Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                committed_generation: 2,
+                last_known_good_generation: 1,
+                ..
+            })
         ));
         assert_eq!(fs::read(&save_path).unwrap(), old_pointer_bytes);
         let committed = durable.load().unwrap();
-        assert_eq!(committed.save, loaded.save);
-        assert_eq!(committed.authority_generation(), Some(1));
-        assert!(durable
-            .load_sleep_transaction_journal(&committed)
-            .unwrap()
-            .entries
-            .is_empty());
-
+        assert_eq!((&committed.save, committed.authority_generation()), (&loaded.save, Some(1)));
+        assert!(durable.load_sleep_transaction_journal(&committed).unwrap().entries.is_empty());
         alife_storage::remove_dir_all(root).unwrap();
     }
 }

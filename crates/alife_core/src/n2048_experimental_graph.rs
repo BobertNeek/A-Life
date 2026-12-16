@@ -1,7 +1,7 @@
 //! Explicit, fresh-founder research graph. Never a V1 coordinate migration.
 use crate::{
-    BrainCapacityClass, CanonicalDigestBuilder, FoundationWeightAsset, FoundationWeightAssetRef,
-    ScaffoldContractError, SensorProfile,
+    BrainCapacityClass, CanonicalDigestBuilder, FoundationWeightAsset, FoundationWeightAssetRef, ScaffoldContractError,
+    SensorProfile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,12 +18,7 @@ pub struct N2048ExperimentalGraphV1 {
 impl N2048ExperimentalGraphV1 {
     pub fn fresh(sensor_profile: SensorProfile) -> Result<Self, ScaffoldContractError> {
         SensorProfile::try_from_raw(sensor_profile.raw())?;
-        Ok(Self {
-            schema_version: 1,
-            sensor_profile,
-            recipe_digest: Self::recipe_digest(),
-            foundation_bytes: None,
-        })
+        Ok(Self { schema_version: 1, sensor_profile, recipe_digest: Self::recipe_digest(), foundation_bytes: None })
     }
     /// Fresh opt-in anchored graph using an explicitly selected physical profile.
     /// Existing SlotsV1 is unchanged; terrain profiles add their existing sensing
@@ -38,9 +33,7 @@ impl N2048ExperimentalGraphV1 {
         Ok(v)
     }
     /// Fresh opt-in identity: V2 coordinates with signed recurrent motor genes.
-    pub fn fresh_signed_motor_v3(
-        sensor_profile: SensorProfile,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn fresh_signed_motor_v3(sensor_profile: SensorProfile) -> Result<Self, ScaffoldContractError> {
         // Signed-motor V3 remains its original SlotsV1-only contract.
         if sensor_profile != SensorProfile::GroundedObjectSlotsV1 {
             return Err(ScaffoldContractError::PhenotypeCompile);
@@ -73,8 +66,7 @@ impl N2048ExperimentalGraphV1 {
         self.is_anchored_v2() || self.is_signed_motor_v3()
     }
     pub fn anchored_recipe_digest() -> [u64; 4] {
-        let mut d =
-            CanonicalDigestBuilder::new(b"alife.n2048.experimental-anchored-sensor-graph.v2");
+        let mut d = CanonicalDigestBuilder::new(b"alife.n2048.experimental-anchored-sensor-graph.v2");
         for word in Self::recipe_digest() {
             d.write_u64(word);
         }
@@ -122,10 +114,7 @@ impl N2048ExperimentalGraphV1 {
         self.sensor_profile
     }
     pub fn asset(&self) -> Result<Option<FoundationWeightAsset>, ScaffoldContractError> {
-        self.foundation_bytes
-            .as_deref()
-            .map(FoundationWeightAsset::decode_canonical)
-            .transpose()
+        self.foundation_bytes.as_deref().map(FoundationWeightAsset::decode_canonical).transpose()
     }
     pub fn asset_ref(&self) -> Option<FoundationWeightAssetRef> {
         self.asset().ok().flatten().map(|asset| asset.asset_ref())
@@ -137,8 +126,7 @@ impl N2048ExperimentalGraphV1 {
     ) -> Result<(), ScaffoldContractError> {
         if !((self.schema_version == 1 && self.recipe_digest == Self::recipe_digest())
             || (self.schema_version == 2 && self.recipe_digest == Self::anchored_recipe_digest())
-            || (self.schema_version == 3
-                && self.recipe_digest == Self::signed_motor_recipe_digest()))
+            || (self.schema_version == 3 && self.recipe_digest == Self::signed_motor_recipe_digest()))
             || capacity.id() != BrainCapacityClass::N2048_ID
             || self.sensor_profile != profile
             || (self.is_anchored_v2() && !Self::supports_anchored_profile(profile))

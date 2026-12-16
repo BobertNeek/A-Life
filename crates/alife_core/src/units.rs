@@ -10,19 +10,13 @@ pub struct Tick(pub u64);
 
 impl Tick {
     pub const ZERO: Self = Self(0);
-
     pub const fn new(raw: u64) -> Self {
         Self(raw)
     }
-
     pub const fn raw(self) -> u64 {
         self.0
     }
-
-    pub fn validate_monotonic(
-        previous: Self,
-        current: Self,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn validate_monotonic(previous: Self, current: Self) -> Result<Self, ScaffoldContractError> {
         if current.0 >= previous.0 {
             Ok(current)
         } else {
@@ -37,11 +31,9 @@ pub struct DurationTicks(pub u32);
 
 impl DurationTicks {
     pub const ZERO: Self = Self(0);
-
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
-
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -60,7 +52,6 @@ impl Seconds {
             Err(ScaffoldContractError::ScalarOutOfRange)
         }
     }
-
     pub const fn raw(self) -> f32 {
         self.0
     }
@@ -71,10 +62,8 @@ macro_rules! bounded_scalar {
         #[repr(transparent)]
         #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
         pub struct $name(pub f32);
-
         impl $name {
             pub const ZERO: Self = Self(0.0);
-
             pub fn new(value: f32) -> Result<Self, ScaffoldContractError> {
                 validate_finite(value)?;
                 if ($min..=$max).contains(&value) {
@@ -83,7 +72,6 @@ macro_rules! bounded_scalar {
                     Err(ScaffoldContractError::ScalarOutOfRange)
                 }
             }
-
             pub const fn raw(self) -> f32 {
                 self.0
             }
@@ -103,10 +91,7 @@ pub struct FixedPointScale {
 
 impl FixedPointScale {
     pub const Q8_8: Self = Self { fractional_bits: 8 };
-    pub const Q16_16: Self = Self {
-        fractional_bits: 16,
-    };
-
+    pub const Q16_16: Self = Self { fractional_bits: 16 };
     pub fn new(fractional_bits: u8) -> Result<Self, ScaffoldContractError> {
         if fractional_bits <= 30 {
             Ok(Self { fractional_bits })

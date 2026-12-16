@@ -1,13 +1,12 @@
 use alife_core::{
-    BrainCapacityClass, BrainScaleTier, FoundationGeneticIdentity, FoundationWeightAsset, GenomeId,
-    LineageId, OrganismId, ScaffoldContractError, SensorProfile, Tick, Vec3f, WorldEntityId,
+    BrainCapacityClass, BrainScaleTier, FoundationGeneticIdentity, FoundationWeightAsset, GenomeId, LineageId,
+    OrganismId, ScaffoldContractError, SensorProfile, Tick, Vec3f, WorldEntityId,
 };
 
 use crate::{
-    CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState, EcologyZoneId,
-    HabitatAuthority, HabitatId, HeadlessWorld, LearningTraceSaveSummary, PortableAssetDigest,
-    TerrainZone, TerrainZoneKind, WeightLayerSaveSummary, WorldEditorSpawnSpec, WorldObjectKind,
-    WorldOrganismRecord,
+    CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState, EcologyZoneId, HabitatAuthority, HabitatId,
+    HeadlessWorld, LearningTraceSaveSummary, PortableAssetDigest, TerrainZone, TerrainZoneKind, WeightLayerSaveSummary,
+    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord,
 };
 
 pub const PHASE3_NEW_GAME_SCHEMA_VERSION: u16 = 1;
@@ -32,23 +31,10 @@ impl CanonicalNewGameConfig {
     pub fn phase3(world_seed: u64, founder_count: u16) -> Result<Self, ScaffoldContractError> {
         Self::with_population_limit(world_seed, founder_count, PHASE3_MAX_POPULATION)
     }
-
-    pub fn rendered_performance(
-        world_seed: u64,
-        founder_count: u16,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::with_population_limit(
-            world_seed,
-            founder_count,
-            RENDERED_PERFORMANCE_MAX_POPULATION,
-        )
+    pub fn rendered_performance(world_seed: u64, founder_count: u16) -> Result<Self, ScaffoldContractError> {
+        Self::with_population_limit(world_seed, founder_count, RENDERED_PERFORMANCE_MAX_POPULATION)
     }
-
-    fn with_population_limit(
-        world_seed: u64,
-        founder_count: u16,
-        maximum: u16,
-    ) -> Result<Self, ScaffoldContractError> {
+    fn with_population_limit(world_seed: u64, founder_count: u16, maximum: u16) -> Result<Self, ScaffoldContractError> {
         if world_seed == 0 || !(PHASE3_MIN_POPULATION..=maximum).contains(&founder_count) {
             return Err(ScaffoldContractError::InvalidId);
         }
@@ -96,9 +82,7 @@ pub fn create_canonical_new_game(
 }
 
 /// Isolated renderer load fixture using ordinary, independently admitted founders.
-pub fn create_canonical_render_benchmark(
-    world_seed: u64,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
+pub fn create_canonical_render_benchmark(world_seed: u64) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let mut config = CanonicalNewGameConfig::phase3(world_seed, PHASE3_DEFAULT_POPULATION)?;
     config.founder_count = 50;
     let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
@@ -214,9 +198,7 @@ pub fn create_canonical_new_game_with_n2048_checkpoint(
     config: &CanonicalNewGameConfig,
     inputs: &alife_core::PhenotypeCompilerInputs,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = inputs
-        .n2048_candidate_asset()
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let foundation = inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
     if foundation.is_n2048_experimental_graph() {
         return create_canonical_new_game_with_n2048_experimental_candidate(config, foundation);
     }
@@ -268,16 +250,11 @@ pub fn create_canonical_rendered_performance_cohort(
     candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
-    let single = CanonicalNewGameConfig {
-        founder_count: 1,
-        ..*config
-    };
+    let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
     match config.brain_class {
         BrainScaleTier::Nano512 => {
             validate_phase3_inputs(&single, foundation)?;
-            if candidate
-                .is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile)
-            {
+            if candidate.is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile) {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
         }
@@ -383,24 +360,18 @@ fn create_new_game_with_identity_and_research(
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
         manifest.foundation_id().raw(),
-        u16::try_from(manifest.foundation_version().raw())
-            .map_err(|_| ScaffoldContractError::InvalidId)?,
+        u16::try_from(manifest.foundation_version().raw()).map_err(|_| ScaffoldContractError::InvalidId)?,
         manifest.compatibility_family_id().raw(),
         config.brain_class.default_class_id(),
     )?;
     let mut world = HeadlessWorld::new(config.world_seed);
     let mut habitats = HabitatAuthority::default();
-    let mut creatures: Vec<CreatureSaveState> =
-        Vec::with_capacity(usize::from(config.founder_count));
+    let mut creatures: Vec<CreatureSaveState> = Vec::with_capacity(usize::from(config.founder_count));
     let mut founders = Vec::with_capacity(usize::from(config.founder_count));
-
     for slot in 0..config.founder_count {
         let ordinal = u64::from(slot) + 1;
-        let organism_id = OrganismId(
-            first_organism_id
-                .checked_add(u64::from(slot))
-                .ok_or(ScaffoldContractError::InvalidId)?,
-        );
+        let organism_id =
+            OrganismId(first_organism_id.checked_add(u64::from(slot)).ok_or(ScaffoldContractError::InvalidId)?);
         let founder_seed = config
             .founder_seed_base
             .checked_mul(16)
@@ -408,11 +379,7 @@ fn create_new_game_with_identity_and_research(
             .ok_or(ScaffoldContractError::InvalidId)?;
         let world_label = format!("founder-{ordinal:02}");
         let position = if training_group {
-            Vec3f::new(
-                (f32::from(slot % 10) - 4.5) * 24.0,
-                (f32::from(slot / 10) - 2.0) * 24.0,
-                0.0,
-            )
+            Vec3f::new((f32::from(slot % 10) - 4.5) * 24.0, (f32::from(slot / 10) - 2.0) * 24.0, 0.0)
         } else if config.founder_count > PHASE3_MAX_POPULATION {
             // Stagger residents for a dense local view, with several out to LOD1
             // and LOD2 distances. Slot zero remains the Nursery anchor.
@@ -423,19 +390,13 @@ fn create_new_game_with_identity_and_research(
         } else {
             founder_position(slot)
         };
-        let mut genome =
-            alife_core::CreatureGenome::early_mammal_founder(founder_seed, foundation_identity)?;
+        let mut genome = alife_core::CreatureGenome::early_mammal_founder(founder_seed, foundation_identity)?;
         // Founder reserve economics are inherited biology, not a survival timer.
         // The allele midpoint expresses ~1/400 legacy turnover; ordinary genetic
         // recombination/mutation can make descendants faster or slower.
         let turnover_log2 = (1.0_f32 / 400.0).log2();
-        genome.body.metabolic_turnover_log2 = alife_core::ContinuousLocus::with_bounds(
-            turnover_log2 - 0.1,
-            turnover_log2 + 0.1,
-            -10.0,
-            0.0,
-            0.5,
-        )?;
+        genome.body.metabolic_turnover_log2 =
+            alife_core::ContinuousLocus::with_bounds(turnover_log2 - 0.1, turnover_log2 + 0.1, -10.0, 0.0, 0.5)?;
         calibrate_inherited_founder_biochemistry(&mut genome)?;
         enable_inherited_newborn_nociception(&mut genome)?;
         if recovery_research != FreshRecoveryResearch::None {
@@ -461,21 +422,13 @@ fn create_new_game_with_identity_and_research(
         }
         let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;
-        let mut record = WorldOrganismRecord::newborn(
-            organism_id,
-            world_entity_id,
-            genome,
-            phenotype,
-            Tick::ZERO,
-        )
-        .map_err(|_| ScaffoldContractError::InvalidId)?;
+        let mut record = WorldOrganismRecord::newborn(organism_id, world_entity_id, genome, phenotype, Tick::ZERO)
+            .map_err(|_| ScaffoldContractError::InvalidId)?;
         let mut creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
         // Give each fresh founder pair a chance to reproduce. The first sex
         // is seed-derived. Offspring roll independently at conception.
         if !training_group && slot % 2 == 1 {
-            creature.appearance = creature
-                .appearance
-                .complement_founder(creatures[usize::from(slot - 1)].appearance);
+            creature.appearance = creature.appearance.complement_founder(creatures[usize::from(slot - 1)].appearance);
         }
         record.birth_appearance = Some(creature.appearance);
         let receipt = CanonicalFounderReceipt {
@@ -492,19 +445,13 @@ fn create_new_game_with_identity_and_research(
         creatures.push(creature);
         founders.push(receipt);
     }
-
-    world
-        .replace_habitat_authority(habitats)
-        .map_err(|_| ScaffoldContractError::InvalidId)?;
+    world.replace_habitat_authority(habitats).map_err(|_| ScaffoldContractError::InvalidId)?;
     spawn_phase3_ecology(&mut world)?;
     if training_group {
         // Ordinary physical walls prevent accidental competition between plots.
         let mut obstacles = Vec::new();
         for founder in &founders {
-            let p = world
-                .entity(founder.world_entity_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .position;
+            let p = world.entity(founder.world_entity_id).ok_or(ScaffoldContractError::InvalidId)?.position;
             // Terrain admission converts legacy X/Y into grounded X/Z.
             let (x, z) = (p.x, p.y);
             obstacles.extend([
@@ -533,17 +480,11 @@ fn create_new_game_with_identity_and_research(
         // A shared habitat, with distinct local starting scenes. No success
         // labels or scores enter perception; all resources are ordinary objects.
         for founder in &founders {
-            let position = world
-                .entity(founder.world_entity_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .position;
-            let angle = ((config.world_seed ^ founder.organism_id.raw().wrapping_mul(0x9e3779b9))
-                % 6283) as f32
-                / 1000.0;
+            let position = world.entity(founder.world_entity_id).ok_or(ScaffoldContractError::InvalidId)?.position;
+            let angle =
+                ((config.world_seed ^ founder.organism_id.raw().wrapping_mul(0x9e3779b9)) % 6283) as f32 / 1000.0;
             let distance = 0.6
-                + ((config.world_seed.rotate_left(17)
-                    ^ founder.organism_id.raw().wrapping_mul(7919))
-                    % 1800) as f32
+                + ((config.world_seed.rotate_left(17) ^ founder.organism_id.raw().wrapping_mul(7919)) % 1800) as f32
                     / 1000.0;
             let food = world.editor_spawn_object(WorldEditorSpawnSpec {
                 label: format!("group-food-{}", founder.organism_id.raw()),
@@ -559,20 +500,14 @@ fn create_new_game_with_identity_and_research(
                 radius: 0.45,
                 token_id: None,
             })?;
-            world.set_food_variety(
-                food,
-                crate::FoodVariety::from_seed(config.world_seed ^ founder.organism_id.raw()),
-            )?;
+            world
+                .set_food_variety(food, crate::FoodVariety::from_seed(config.world_seed ^ founder.organism_id.raw()))?;
             if founder.organism_id.raw() % 3 == 0 {
                 world.editor_spawn_object(WorldEditorSpawnSpec {
                     label: format!("group-hazard-{}", founder.organism_id.raw()),
                     kind: WorldObjectKind::Hazard,
                     organism_id: None,
-                    position: Vec3f::new(
-                        position.x - angle.sin() * 3.0,
-                        0.0,
-                        position.z + angle.cos() * 3.0,
-                    ),
+                    position: Vec3f::new(position.x - angle.sin() * 3.0, 0.0, position.z + angle.cos() * 3.0),
                     nutrition: 0.0,
                     hazard_pain: 0.12,
                     radius: 0.5,
@@ -581,17 +516,12 @@ fn create_new_game_with_identity_and_research(
             } else {
                 world.spawn_toy(
                     &format!("group-toy-{}", founder.organism_id.raw()),
-                    Vec3f::new(
-                        position.x - angle.cos() * 2.5,
-                        0.0,
-                        position.z - angle.sin() * 2.5,
-                    ),
+                    Vec3f::new(position.x - angle.cos() * 2.5, 0.0, position.z - angle.sin() * 2.5),
                     founder.organism_id.raw() % 2 == 0,
                 )?;
             }
         }
     }
-
     Ok(CanonicalNewGame {
         world,
         creatures,
@@ -637,34 +567,22 @@ fn calibrate_inherited_founder_biochemistry(
     genome.chemistry.graph.calibrate_founder_signals()
 }
 
-fn enable_inherited_newborn_nociception(
-    genome: &mut alife_core::CreatureGenome,
-) -> Result<(), ScaffoldContractError> {
-    use alife_core::{
-        AlleleSide, BiochemicalDriveChannel, BiochemicalSourceLocus, BiochemicalTargetLocus,
-    };
+fn enable_inherited_newborn_nociception(genome: &mut alife_core::CreatureGenome) -> Result<(), ScaffoldContractError> {
+    use alife_core::{AlleleSide, BiochemicalDriveChannel, BiochemicalSourceLocus, BiochemicalTargetLocus};
     let graph = genome.chemistry.graph.expressed();
     let pain = graph
         .receptors()
         .iter()
-        .find(|receptor| {
-            receptor.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Pain)
-        })
+        .find(|receptor| receptor.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Pain))
         .ok_or(ScaffoldContractError::PhenotypeCompile)?
         .source;
     let emitter = graph
         .emitters()
         .iter()
-        .position(|emitter| {
-            emitter.source == BiochemicalSourceLocus::Damage && emitter.target == pain
-        })
+        .position(|emitter| emitter.source == BiochemicalSourceLocus::Damage && emitter.target == pain)
         .ok_or(ScaffoldContractError::PhenotypeCompile)?;
     for allele in [AlleleSide::Maternal, AlleleSide::Paternal] {
-        genome.chemistry.graph = genome
-            .chemistry
-            .graph
-            .clone()
-            .with_emitter_expression_floor(allele, emitter, 1.0)?;
+        genome.chemistry.graph = genome.chemistry.graph.clone().with_emitter_expression_floor(allele, emitter, 1.0)?;
     }
     Ok(())
 }
@@ -680,7 +598,6 @@ fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> Result<(), ScaffoldContrac
         0.8,
         0.0,
     )?)?;
-
     let food_id = world.editor_spawn_object(WorldEditorSpawnSpec {
         label: "food-01".to_string(),
         kind: WorldObjectKind::Food,
@@ -695,7 +612,6 @@ fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> Result<(), ScaffoldContrac
     world.track_resource_lifecycle(food_id, meadow, 48, 240)?;
     world.spawn_toy("meadow-ball", Vec3f::new(4.0, 0.0, 0.0), true)?;
     world.spawn_toy("meadow-activity-toy", Vec3f::new(-4.0, 0.0, 0.0), false)?;
-
     world.editor_spawn_object(WorldEditorSpawnSpec {
         label: "hazard-01".to_string(),
         kind: WorldObjectKind::Hazard,
@@ -706,10 +622,7 @@ fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> Result<(), ScaffoldContrac
         radius: 0.8,
         token_id: None,
     })?;
-    for (label, position) in [
-        ("obstacle-01", Vec3f::new(0.0, -7.0, 0.0)),
-        ("obstacle-02", Vec3f::new(0.0, 7.0, 0.0)),
-    ] {
+    for (label, position) in [("obstacle-01", Vec3f::new(0.0, -7.0, 0.0)), ("obstacle-02", Vec3f::new(0.0, 7.0, 0.0))] {
         world.editor_spawn_object(WorldEditorSpawnSpec {
             label: label.to_string(),
             kind: WorldObjectKind::Obstacle,
@@ -730,8 +643,7 @@ fn validate_phase3_inputs(
 ) -> Result<(), ScaffoldContractError> {
     let canonical = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
     if *config != canonical
-        || foundation
-            != &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?
+        || foundation != &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?
     {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
@@ -755,8 +667,7 @@ fn initial_creature_save(
     brain_class: BrainScaleTier,
 ) -> Result<CreatureSaveState, ScaffoldContractError> {
     let biochemistry = record.biochemistry();
-    let genome_bytes =
-        serde_json::to_vec(record.genome()).map_err(|_| ScaffoldContractError::InvalidId)?;
+    let genome_bytes = serde_json::to_vec(record.genome()).map_err(|_| ScaffoldContractError::InvalidId)?;
     Ok(CreatureSaveState {
         organism_id: record.organism_id(),
         genome_id: record.genome().id,
@@ -797,6 +708,3 @@ fn initial_creature_save(
         gpu_brain: None,
     })
 }
-
-#[cfg(test)]
-mod recovery_timescale_tests;

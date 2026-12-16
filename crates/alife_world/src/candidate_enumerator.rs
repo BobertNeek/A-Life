@@ -3,16 +3,15 @@
 use std::collections::BTreeSet;
 
 use alife_core::{
-    ActionCandidate, ActionId, ActionKind, ActionTarget, AffordanceBits, CandidateActionFamily,
-    CandidateFeatureVector, CandidateObservationRef, CandidateOpportunityCoverageV1, Confidence,
-    DurationTicks, NormalizedScalar, PerceptionFrameDraft, ScaffoldContractError, SensorProfile,
-    TrackedObjectId, Validate, Vec3f, WorldEntityId, CANDIDATE_FEATURE_COUNT,
-    MAX_ACTION_CANDIDATES,
+    ActionCandidate, ActionId, ActionKind, ActionTarget, AffordanceBits, CandidateActionFamily, CandidateFeatureVector,
+    CandidateObservationRef, CandidateOpportunityCoverageV1, Confidence, DurationTicks, NormalizedScalar,
+    PerceptionFrameDraft, ScaffoldContractError, SensorProfile, TrackedObjectId, Validate, Vec3f, WorldEntityId,
+    CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
 };
 
 use crate::{
-    headless::HEADLESS_CONTACT_RADIUS, GroundedSensingFrame, HeadlessActionIds,
-    HeadlessSensoryReport, VisibleWorldEntity,
+    headless::HEADLESS_CONTACT_RADIUS, GroundedSensingFrame, HeadlessActionIds, HeadlessSensoryReport,
+    VisibleWorldEntity,
 };
 
 pub const HEADLESS_VISION_RADIUS: f32 = 8.0;
@@ -31,42 +30,12 @@ pub const CANDIDATE_FEATURE_RESERVED_START_LANE: usize = 18;
 // features keep their physical meanings, including angular speed in lane 20.
 const INTRINSIC_CANDIDATE_COUNT: usize = 3;
 const OBJECT_ACTIONS: [(ActionId, ActionKind, CandidateActionFamily, f32); 6] = [
-    (
-        ActionKind::Inspect.canonical_id(),
-        ActionKind::Inspect,
-        CandidateActionFamily::Inspect,
-        0.1,
-    ),
-    (
-        HeadlessActionIds::APPROACH,
-        ActionKind::Move,
-        CandidateActionFamily::Approach,
-        0.3,
-    ),
-    (
-        HeadlessActionIds::FLEE,
-        ActionKind::Move,
-        CandidateActionFamily::Avoid,
-        0.3,
-    ),
-    (
-        HeadlessActionIds::EAT,
-        ActionKind::Interact,
-        CandidateActionFamily::Ingest,
-        0.2,
-    ),
-    (
-        HeadlessActionIds::GRAB,
-        ActionKind::Interact,
-        CandidateActionFamily::Contact,
-        0.2,
-    ),
-    (
-        HeadlessActionIds::PLAY,
-        ActionKind::Interact,
-        CandidateActionFamily::Other,
-        0.2,
-    ),
+    (ActionKind::Inspect.canonical_id(), ActionKind::Inspect, CandidateActionFamily::Inspect, 0.1),
+    (HeadlessActionIds::APPROACH, ActionKind::Move, CandidateActionFamily::Approach, 0.3),
+    (HeadlessActionIds::FLEE, ActionKind::Move, CandidateActionFamily::Avoid, 0.3),
+    (HeadlessActionIds::EAT, ActionKind::Interact, CandidateActionFamily::Ingest, 0.2),
+    (HeadlessActionIds::GRAB, ActionKind::Interact, CandidateActionFamily::Contact, 0.2),
+    (HeadlessActionIds::PLAY, ActionKind::Interact, CandidateActionFamily::Other, 0.2),
 ];
 const MAX_CANDIDATE_OBJECTS: usize = (MAX_ACTION_CANDIDATES - INTRINSIC_CANDIDATE_COUNT) / 6;
 const KNOWN_AFFORDANCE_MASK: u32 = (1 << CANDIDATE_FEATURE_AFFORDANCE_COUNT) - 1;
@@ -143,18 +112,14 @@ impl GroundedCandidateBinding {
             maze_heading2346: false,
         }
     }
-
     pub(crate) fn with_maze_heading2346(mut self) -> Self {
         self.grounded_orientation_v3 = true;
         self.maze_heading2346 = true;
         self
     }
     pub fn with_coverage(mut self, plan: CandidateOpportunityCoveragePlan) -> Self {
-        let capacity = if self.profile.has_terrain_vision() || self.grounded_orientation_v3 {
-            3
-        } else {
-            MAX_CANDIDATE_OBJECTS
-        };
+        let capacity =
+            if self.profile.has_terrain_vision() || self.grounded_orientation_v3 { 3 } else { MAX_CANDIDATE_OBJECTS };
         self.coverage_plan = (self.grounded.slots().len() > capacity).then_some(plan);
         self
     }
@@ -180,16 +145,10 @@ impl GroundedCandidateBinding {
         focal_object: Option<TrackedObjectId>,
         already_charged_work: u64,
     ) -> Result<
-        (
-            Vec<ActionCandidate>,
-            Option<CandidateOpportunityCoverageV1>,
-            ActiveApproachOpportunityReceipt,
-        ),
+        (Vec<ActionCandidate>, Option<CandidateOpportunityCoverageV1>, ActiveApproachOpportunityReceipt),
         ScaffoldContractError,
     > {
-        let active = self
-            .active_approach
-            .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+        let active = self.active_approach.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
         if self.coverage_plan.is_none() {
             if already_charged_work != 0 {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -235,23 +194,16 @@ impl GroundedCandidateBinding {
             }
             return Ok((candidates, None, proof));
         }
-        let (original, receipt) =
-            self.candidates_for_focus_with_coverage(draft, focal_object, already_charged_work)?;
+        let (original, receipt) = self.candidates_for_focus_with_coverage(draft, focal_object, already_charged_work)?;
         let receipt = receipt.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
         let mut overlay = active_opportunity_overlay(self.grounded.slots(), &receipt, active)?;
         let mut candidates = original;
         if overlay.admitted {
             // Replace exactly one existing six-action object group, not a second
             // full candidate build. Original indices and all primitive semantics stay.
-            let observed = overlay
-                .observed_slot
-                .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+            let observed = overlay.observed_slot.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
             let mut displaced = None;
-            for (&old, &new) in overlay
-                .original_selected_slots
-                .iter()
-                .zip(&overlay.final_selected_slots)
-            {
+            for (&old, &new) in overlay.original_selected_slots.iter().zip(&overlay.final_selected_slots) {
                 overlay.work_units += 2; // pair visit/equality
                 if old != new {
                     displaced = Some(old);
@@ -267,10 +219,7 @@ impl GroundedCandidateBinding {
                 return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
             let features = slot.candidate_features()?;
-            let target = ActionTarget::new(
-                Some(transport.transport_entity),
-                Some(transport.target_position),
-            );
+            let target = ActionTarget::new(Some(transport.transport_entity), Some(transport.target_position));
             // One bounded feature materialization/validation and target construction.
             overlay.work_units += 2 * CANDIDATE_FEATURE_COUNT as u64 + 2;
             let mut changed = 0;
@@ -325,11 +274,8 @@ impl GroundedCandidateBinding {
         draft: &PerceptionFrameDraft,
         focal_object: Option<TrackedObjectId>,
         already_charged_work: u64,
-    ) -> Result<(Vec<ActionCandidate>, Option<CandidateOpportunityCoverageV1>), ScaffoldContractError>
-    {
-        let plan = self
-            .coverage_plan
-            .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+    ) -> Result<(Vec<ActionCandidate>, Option<CandidateOpportunityCoverageV1>), ScaffoldContractError> {
+        let plan = self.coverage_plan.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
         draft.validate()?;
         if draft.organism_id() != self.grounded.sensory().organism_id
             || draft.tick() != self.grounded.sensory().tick
@@ -359,9 +305,8 @@ impl GroundedCandidateBinding {
         }
         // The validation selector really ran, so its work is additional, not free.
         let validation_work = initial_receipt.as_ref().map_or(0, |r| r.work_units());
-        let carried = already_charged_work
-            .checked_add(validation_work)
-            .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+        let carried =
+            already_charged_work.checked_add(validation_work).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
         enumerate_grounded_candidates_with_coverage_impl(
             &self.grounded,
             self.profile,
@@ -373,7 +318,6 @@ impl GroundedCandidateBinding {
             self.maze_heading2346,
         )
     }
-
     pub fn candidates_for_focus(
         &self,
         draft: &PerceptionFrameDraft,
@@ -422,30 +366,21 @@ pub fn enumerate_privileged_candidates(
         return Err(ScaffoldContractError::SensorProfileMismatch);
     }
     validate_report(report)?;
-
     let mut visible = report.visible_entities.iter().collect::<Vec<_>>();
     visible.sort_by(|left, right| {
-        left.distance
-            .total_cmp(&right.distance)
-            .then_with(|| left.id.raw().cmp(&right.id.raw()))
+        left.distance.total_cmp(&right.distance).then_with(|| left.id.raw().cmp(&right.id.raw()))
     });
     visible.truncate(MAX_CANDIDATE_OBJECTS);
-
     let mut candidates = Vec::with_capacity(INTRINSIC_CANDIDATE_COUNT + visible.len() * 6);
     push_intrinsic_candidates(&mut candidates)?;
-
     for entity in visible {
         let features = features_for(report, entity)?;
-        let target_position = add(
-            report.core_snapshot.observer_position,
-            entity.relative_position,
-        );
+        let target_position = add(report.core_snapshot.observer_position, entity.relative_position);
         let target = ActionTarget::new(Some(entity.id), Some(target_position));
         let observation = CandidateObservationRef::None;
         for (action_id, kind, family, effort) in OBJECT_ACTIONS {
             candidates.push(ActionCandidate::new(
-                u16::try_from(candidates.len())
-                    .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+                u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
                 action_id,
                 kind,
                 family,
@@ -494,9 +429,7 @@ pub fn enumerate_grounded_candidates_with_orientation_v3(
     architecture: &alife_core::genome::CognitiveArchitectureGenomeParameters,
 ) -> Result<Vec<ActionCandidate>, ScaffoldContractError> {
     architecture.validate_contract()?;
-    if !architecture.grounded_orientation_repertoire()
-        || profile != SensorProfile::GroundedObjectSlotsV1
-    {
+    if !architecture.grounded_orientation_repertoire() || profile != SensorProfile::GroundedObjectSlotsV1 {
         return Err(ScaffoldContractError::InvalidPerceptionFrame);
     }
     enumerate_grounded_candidates_impl(grounded, profile, active_contact, focal_object, true)
@@ -557,11 +490,7 @@ fn enumerate_grounded_candidates_with_coverage_impl(
     already_charged_work: u64,
     heading_only: bool,
 ) -> Result<(Vec<ActionCandidate>, Option<CandidateOpportunityCoverageV1>), ScaffoldContractError> {
-    let capacity = if profile.has_terrain_vision() || grounded_orientation_v3 {
-        3
-    } else {
-        MAX_CANDIDATE_OBJECTS
-    };
+    let capacity = if profile.has_terrain_vision() || grounded_orientation_v3 { 3 } else { MAX_CANDIDATE_OBJECTS };
     if grounded.slots().len() <= capacity {
         if already_charged_work != 0 {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -583,16 +512,9 @@ fn enumerate_grounded_candidates_with_coverage_impl(
     {
         return Err(ScaffoldContractError::InvalidPerceptionFrame);
     }
-    let (selected, contact, focal, work) = coverage_selection(
-        grounded,
-        active_contact,
-        focal_object,
-        capacity,
-        plan.phase(),
-    )?;
-    let work = already_charged_work
-        .checked_add(work)
-        .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+    let (selected, contact, focal, work) =
+        coverage_selection(grounded, active_contact, focal_object, capacity, plan.phase())?;
+    let work = already_charged_work.checked_add(work).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
     let receipt = CandidateOpportunityCoverageV1::new(
         grounded.slots().len() as u16,
         capacity as u8,
@@ -704,12 +626,7 @@ fn coverage_selection(
     let mut contact = None;
     let mut focal = None;
     let mut roster = Vec::with_capacity(n);
-    for (i, (slot, transport)) in grounded
-        .slots()
-        .iter()
-        .zip(grounded.transports())
-        .enumerate()
-    {
+    for (i, (slot, transport)) in grounded.slots().iter().zip(grounded.transports()).enumerate() {
         work += 4; // visit, slot/transport agreement, contact identity, focal identity
         if slot.slot_index as usize != i || transport.slot_index != slot.slot_index {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -879,7 +796,6 @@ fn enumerate_grounded_candidates_selected(
     {
         return Err(ScaffoldContractError::InvalidPerceptionFrame);
     }
-
     let terrain_vision = profile.has_terrain_vision() || grounded_orientation_v3;
     let object_limit = if terrain_vision {
         // Leave room for locomotion, body/head orientation, and an explicit
@@ -895,30 +811,11 @@ fn enumerate_grounded_candidates_selected(
             + if terrain_vision { 7 } else { 0 },
     );
     push_intrinsic_candidates(&mut candidates)?;
-
     if terrain_vision {
         for (action_id, kind, family, bearing_sin, bearing_cos) in [
-            (
-                HeadlessActionIds::STEP_FORWARD,
-                ActionKind::Move,
-                CandidateActionFamily::Approach,
-                0.0,
-                1.0,
-            ),
-            (
-                HeadlessActionIds::TURN_LEFT,
-                ActionKind::Look,
-                CandidateActionFamily::Inspect,
-                1.0,
-                0.0,
-            ),
-            (
-                HeadlessActionIds::TURN_RIGHT,
-                ActionKind::Look,
-                CandidateActionFamily::Inspect,
-                -1.0,
-                0.0,
-            ),
+            (HeadlessActionIds::STEP_FORWARD, ActionKind::Move, CandidateActionFamily::Approach, 0.0, 1.0),
+            (HeadlessActionIds::TURN_LEFT, ActionKind::Look, CandidateActionFamily::Inspect, 1.0, 0.0),
+            (HeadlessActionIds::TURN_RIGHT, ActionKind::Look, CandidateActionFamily::Inspect, -1.0, 0.0),
         ] {
             let mut features = [0.0; CANDIDATE_FEATURE_COUNT];
             features[CANDIDATE_FEATURE_BEARING_SIN_LANE] = bearing_sin;
@@ -927,8 +824,7 @@ fn enumerate_grounded_candidates_selected(
             // observed object lanes 19/23 can also be nonzero.
             features[CANDIDATE_FEATURE_RESERVED_START_LANE + 1] = 1.0;
             candidates.push(ActionCandidate::new(
-                u16::try_from(candidates.len())
-                    .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+                u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
                 action_id,
                 kind,
                 family,
@@ -955,15 +851,13 @@ fn enumerate_grounded_candidates_selected(
                 look_features[CANDIDATE_FEATURE_BEARING_COS_LANE] = bearing_cos;
                 look_features[CANDIDATE_FEATURE_RESERVED_START_LANE] = 1.0;
                 candidates.push(ActionCandidate::new(
-                    u16::try_from(candidates.len())
-                        .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+                    u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
                     action_id,
                     ActionKind::Look,
                     CandidateActionFamily::Inspect,
                     CandidateObservationRef::None,
                     ActionTarget::NONE,
-                    CandidateFeatureVector(look_features)
-                        .with_intrinsic_action_basis(ActionKind::Look),
+                    CandidateFeatureVector(look_features).with_intrinsic_action_basis(ActionKind::Look),
                     Confidence::new(1.0)?,
                     NormalizedScalar::new(0.02)?,
                     DurationTicks::new(1),
@@ -988,18 +882,10 @@ fn enumerate_grounded_candidates_selected(
                 }
             }
         }
-        if let Some(index) = grounded
-            .slots()
-            .iter()
-            .position(|slot| Some(slot.tracked_object_id) == focal_object)
-        {
+        if let Some(index) = grounded.slots().iter().position(|slot| Some(slot.tracked_object_id) == focal_object) {
             if !selected.contains(&index) {
                 // Contact retains its reservation when focus competes for capacity.
-                if let Some(replaced) = selected
-                    .iter_mut()
-                    .rev()
-                    .find(|i| Some(**i) != contact_index)
-                {
+                if let Some(replaced) = selected.iter_mut().rev().find(|i| Some(**i) != contact_index) {
                     *replaced = index;
                 }
             }
@@ -1013,15 +899,11 @@ fn enumerate_grounded_candidates_selected(
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
         let features = slot.candidate_features()?;
-        let target = ActionTarget::new(
-            Some(transport.transport_entity),
-            Some(transport.target_position),
-        );
+        let target = ActionTarget::new(Some(transport.transport_entity), Some(transport.target_position));
         let observation = CandidateObservationRef::ObjectSlot(slot.slot_index);
         for (action_id, kind, family, effort) in OBJECT_ACTIONS {
             candidates.push(ActionCandidate::new(
-                u16::try_from(candidates.len())
-                    .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+                u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
                 action_id,
                 kind,
                 family,
@@ -1038,8 +920,7 @@ fn enumerate_grounded_candidates_selected(
     // A visible object must not force movement, rest, or manipulation. These
     // targetless choices remain in the existing motor channels.
     candidates.push(ActionCandidate::new(
-        u16::try_from(candidates.len())
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+        u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
         HeadlessActionIds::NO_LOCOMOTION,
         ActionKind::Move,
         CandidateActionFamily::Approach,
@@ -1052,8 +933,7 @@ fn enumerate_grounded_candidates_selected(
         DurationTicks::new(1),
     )?);
     candidates.push(ActionCandidate::new(
-        u16::try_from(candidates.len())
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+        u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
         HeadlessActionIds::NO_MANIPULATION,
         ActionKind::Interact,
         CandidateActionFamily::Contact,
@@ -1066,8 +946,7 @@ fn enumerate_grounded_candidates_selected(
         DurationTicks::new(1),
     )?);
     candidates.push(ActionCandidate::new(
-        u16::try_from(candidates.len())
-            .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+        u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
         HeadlessActionIds::NO_POSTURE,
         ActionKind::Hold,
         CandidateActionFamily::Other,
@@ -1082,17 +961,14 @@ fn enumerate_grounded_candidates_selected(
     Ok(candidates)
 }
 
-fn push_intrinsic_candidates(
-    candidates: &mut Vec<ActionCandidate>,
-) -> Result<(), ScaffoldContractError> {
+fn push_intrinsic_candidates(candidates: &mut Vec<ActionCandidate>) -> Result<(), ScaffoldContractError> {
     for (kind, family, effort) in [
         (ActionKind::Idle, CandidateActionFamily::Idle, 0.0),
         (ActionKind::Rest, CandidateActionFamily::Rest, 0.05),
         (ActionKind::Vocalize, CandidateActionFamily::Other, 0.05),
     ] {
         candidates.push(ActionCandidate::new(
-            u16::try_from(candidates.len())
-                .map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
+            u16::try_from(candidates.len()).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?,
             kind.canonical_id(),
             kind,
             family,
@@ -1109,24 +985,12 @@ fn push_intrinsic_candidates(
 }
 
 fn validate_report(report: &HeadlessSensoryReport) -> Result<(), ScaffoldContractError> {
-    report
-        .core_snapshot
-        .validate_contract()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-    report
-        .ecology
-        .validate()
-        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    report.core_snapshot.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    report.ecology.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
     let mut ids = BTreeSet::new();
     for entity in &report.visible_entities {
-        entity
-            .id
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-        entity
-            .relative_position
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+        entity.id.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+        entity.relative_position.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
         let measured_distance = length(entity.relative_position);
         if !entity.distance.is_finite()
             || entity.distance < 0.0
@@ -1140,14 +1004,8 @@ fn validate_report(report: &HeadlessSensoryReport) -> Result<(), ScaffoldContrac
     }
     let mut contact_ids = BTreeSet::new();
     for contact_id in &report.contact_entities {
-        contact_id
-            .validate()
-            .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-        let Some(visible) = report
-            .visible_entities
-            .iter()
-            .find(|entity| entity.id == *contact_id)
-        else {
+        contact_id.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+        let Some(visible) = report.visible_entities.iter().find(|entity| entity.id == *contact_id) else {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         };
         if !contact_ids.insert(contact_id.raw()) || visible.distance > HEADLESS_CONTACT_RADIUS {
@@ -1175,10 +1033,7 @@ fn features_for(
     // Match the grounded profile and Y-up game space, preserving [sin, cos].
     let planar_length = entity.relative_position.x.hypot(entity.relative_position.z);
     let (bearing_sin, bearing_cos) = if planar_length > f32::EPSILON {
-        (
-            entity.relative_position.z / planar_length,
-            entity.relative_position.x / planar_length,
-        )
+        (entity.relative_position.z / planar_length, entity.relative_position.x / planar_length)
     } else {
         (0.0, 1.0)
     };
@@ -1192,17 +1047,9 @@ fn features_for(
     for lane_offset in 0..CANDIDATE_FEATURE_AFFORDANCE_COUNT {
         let bit = AffordanceBits(1 << lane_offset);
         values[CANDIDATE_FEATURE_AFFORDANCE_START_LANE + lane_offset] =
-            if entity.affordances.contains(bit) {
-                1.0
-            } else {
-                0.0
-            };
+            if entity.affordances.contains(bit) { 1.0 } else { 0.0 };
     }
-    values[CANDIDATE_FEATURE_CONTACT_LANE] = if report.contact_entities.contains(&entity.id) {
-        1.0
-    } else {
-        0.0
-    };
+    values[CANDIDATE_FEATURE_CONTACT_LANE] = if report.contact_entities.contains(&entity.id) { 1.0 } else { 0.0 };
     values[CANDIDATE_FEATURE_EVIDENCE_LANE] = 1.0;
     let features = CandidateFeatureVector(values);
     features.validate()?;
@@ -1240,52 +1087,22 @@ mod founder_basis_tests {
             .unwrap();
         for candidate in frame.candidates() {
             if candidate.target == ActionTarget::NONE {
-                assert_eq!(
-                    candidate.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE],
-                    1.0
-                );
+                assert_eq!(candidate.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE], 1.0);
             } else if let CandidateObservationRef::ObjectSlot(index) = candidate.observation {
-                let slot = frame
-                    .grounded_object_slots()
-                    .iter()
-                    .find(|s| s.slot_index == index)
-                    .unwrap();
-                assert_eq!(
-                    candidate.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE],
-                    slot.terrain[1]
-                );
+                let slot = frame.grounded_object_slots().iter().find(|s| s.slot_index == index).unwrap();
+                assert_eq!(candidate.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE], slot.terrain[1]);
                 assert_eq!(candidate.features.0[15], 0.0, "distant taste stays absent");
             }
         }
-        assert!(frame
-            .sensory()
-            .channels
-            .smell_chemistry
-            .iter()
-            .any(|v| *v > 0.0));
-        let rest = frame
-            .candidates()
-            .iter()
-            .find(|c| c.family == CandidateActionFamily::Rest)
-            .unwrap();
-        let vocal = frame
-            .candidates()
-            .iter()
-            .find(|c| c.kind == ActionKind::Vocalize)
-            .unwrap();
-        let hold = frame
-            .candidates()
-            .iter()
-            .find(|c| c.action_id == HeadlessActionIds::NO_POSTURE)
-            .unwrap();
+        assert!(frame.sensory().channels.smell_chemistry.iter().any(|v| *v > 0.0));
+        let rest = frame.candidates().iter().find(|c| c.family == CandidateActionFamily::Rest).unwrap();
+        let vocal = frame.candidates().iter().find(|c| c.kind == ActionKind::Vocalize).unwrap();
+        let hold = frame.candidates().iter().find(|c| c.action_id == HeadlessActionIds::NO_POSTURE).unwrap();
         assert_eq!(vocal.family, hold.family);
         assert_ne!(vocal.features, hold.features);
         // d(logit)/d(weight) = motor * feature is now nonzero for a nonzero
         // motor activation, so both offline and local action learning can act.
-        assert_ne!(
-            0.5 * rest.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE],
-            0.0
-        );
+        assert_ne!(0.5 * rest.features.0[CandidateFeatureVector::INTRINSIC_ACTION_BASIS_LANE], 0.0);
         let mut forged = frame.candidates().to_vec();
         forged[usize::from(rest.candidate_index)].features.0[22] = 1.0;
         assert_eq!(
@@ -1315,19 +1132,12 @@ mod opportunity_coverage_tests {
         fixture_shape(count, reverse, false)
     }
     fn fixture_shape(count: usize, reverse: bool, ties: bool) -> GroundedSensingFrame {
-        let mut builder =
-            HeadlessScenarioBuilder::new(2313).agent("owner", OrganismId(1), Vec3f::ZERO);
+        let mut builder = HeadlessScenarioBuilder::new(2313).agent("owner", OrganismId(1), Vec3f::ZERO);
         for i in 0..count {
-            builder = builder.toy(
-                &format!("o{i}"),
-                Vec3f::new(0.5 + i as f32 * 0.4, 0.0, 0.0),
-                true,
-            );
+            builder = builder.toy(&format!("o{i}"), Vec3f::new(0.5 + i as f32 * 0.4, 0.0, 0.0), true);
         }
         let world = builder.build().unwrap();
-        let mut snapshot = world
-            .physical_observation_snapshot(OrganismId(1), Tick::ZERO)
-            .unwrap();
+        let mut snapshot = world.physical_observation_snapshot(OrganismId(1), Tick::ZERO).unwrap();
         snapshot.visible.last_mut().unwrap().contact = true;
         if ties {
             for o in &mut snapshot.visible {
@@ -1337,11 +1147,7 @@ mod opportunity_coverage_tests {
         if reverse {
             snapshot.visible.reverse();
         }
-        GroundedSensorExtractor::extract(
-            &snapshot,
-            &mut TrackedObjectRegistry::new(2313, 16).unwrap(),
-        )
-        .unwrap()
+        GroundedSensorExtractor::extract(&snapshot, &mut TrackedObjectRegistry::new(2313, 16).unwrap()).unwrap()
     }
     #[test]
     fn crowded_stable_roster_covers_every_object_without_overwriting_protection() {
@@ -1367,17 +1173,12 @@ mod opportunity_coverage_tests {
                 assert!(r.selected_slots().contains(&7));
                 assert!(r.selected_slots().contains(&6));
                 assert_eq!(r.selected_slots().len(), cap);
-                assert_eq!(
-                    r.selected_slots().iter().collect::<BTreeSet<_>>().len(),
-                    cap
-                );
+                assert_eq!(r.selected_slots().iter().collect::<BTreeSet<_>>().len(), cap);
                 covered.extend(r.selected_slots().iter().copied());
                 assert!(c.len() <= 32);
                 for &slot in r.selected_slots() {
                     assert_eq!(
-                        c.iter()
-                            .filter(|x| x.observation == CandidateObservationRef::ObjectSlot(slot))
-                            .count(),
+                        c.iter().filter(|x| x.observation == CandidateObservationRef::ObjectSlot(slot)).count(),
                         6
                     );
                 }

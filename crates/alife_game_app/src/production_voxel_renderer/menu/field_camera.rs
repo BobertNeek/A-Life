@@ -27,10 +27,7 @@ mod plates;
 pub(super) use album::{paper, PlateControl};
 
 pub(super) fn latest_near_save(folder: &Path) -> Option<image::DynamicImage> {
-    let latest = plates::index(&folder.join("field-photographs"))
-        .ok()?
-        .into_iter()
-        .next()?;
+    let latest = plates::index(&folder.join("field-photographs")).ok()?.into_iter().next()?;
     image::open(latest).ok()
 }
 
@@ -63,11 +60,7 @@ struct PlateReadiness(Arc<AtomicU8>);
 impl PlateReadiness {
     fn observe(&self, has_scene: bool, compiling: bool) {
         let previous = self.0.load(Ordering::Relaxed);
-        let next = if has_scene && !compiling {
-            previous.saturating_add(1)
-        } else {
-            0
-        };
+        let next = if has_scene && !compiling { previous.saturating_add(1) } else { 0 };
         self.0.store(next, Ordering::Release);
     }
 
@@ -98,10 +91,7 @@ pub(super) fn install(app: &mut App) {
     }
     app.init_resource::<Shelf>().add_systems(
         Update,
-        develop
-            .after(super::handle_input)
-            .before(super::sync_ui)
-            .in_set(ProductionVoxelPresentationSet::RootReaders),
+        develop.after(super::handle_input).before(super::sync_ui).in_set(ProductionVoxelPresentationSet::RootReaders),
     );
 }
 fn refresh(s: &mut Shelf) -> io::Result<()> {
@@ -129,22 +119,10 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     else {
         return false;
     };
-    let (pose, projection, clear_color, ambient, fog, tonemapping, fxaa) = (
-        *pose,
-        proj.clone(),
-        camera.clear_color,
-        ambient.clone(),
-        fog.clone(),
-        *tone,
-        fxaa.clone(),
-    );
+    let (pose, projection, clear_color, ambient, fog, tonemapping, fxaa) =
+        (*pose, proj.clone(), camera.clear_color, ambient.clone(), fog.clone(), *tone, fxaa.clone());
     let (msaa, shadows, grading, hdr) = (*msaa, *shadows, grading.clone(), hdr.is_some());
-    let mut target = Image::new_target_texture(
-        plates::WIDTH,
-        plates::HEIGHT,
-        TextureFormat::Rgba8UnormSrgb,
-        None,
-    );
+    let mut target = Image::new_target_texture(plates::WIDTH, plates::HEIGHT, TextureFormat::Rgba8UnormSrgb, None);
     target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let texture = world.resource_mut::<Assets<Image>>().add(target);
     let readiness = PlateReadiness::default();
@@ -152,11 +130,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
         .spawn((
             Name::new("Disposable field camera"),
             Camera3d::default(),
-            Camera {
-                order: -2,
-                clear_color,
-                ..default()
-            },
+            Camera { order: -2, clear_color, ..default() },
             RenderTarget::Image(texture.clone().into()),
             pose,
             projection,
@@ -173,13 +147,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     if hdr {
         world.entity_mut(camera).insert(Hdr);
     }
-    s.flight = Some(Flight {
-        camera,
-        texture,
-        readiness,
-        started: Instant::now(),
-        shutter: None,
-    });
+    s.flight = Some(Flight { camera, texture, readiness, started: Instant::now(), shutter: None });
     s.failed = false;
     #[cfg(feature = "gpu-runtime")]
     if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
@@ -188,26 +156,16 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     true
 }
 fn received(shot: On<ScreenshotCaptured>, mut shelf: ResMut<Shelf>, mut commands: Commands) {
-    if shelf
-        .flight
-        .as_ref()
-        .is_none_or(|s| s.shutter != Some(shot.entity))
-    {
+    if shelf.flight.as_ref().is_none_or(|s| s.shutter != Some(shot.entity)) {
         return;
     }
     let flight = shelf.flight.take().unwrap();
     commands.entity(flight.camera).despawn();
     let image = shot.image.clone();
     let folder = shelf.folder.clone();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     shelf.write = Some(IoTaskPool::get().spawn(async move {
-        let rgba = image
-            .try_into_dynamic()
-            .map_err(io::Error::other)?
-            .to_rgba8();
+        let rgba = image.try_into_dynamic().map_err(io::Error::other)?.to_rgba8();
         plates::store(&folder, stamp, &rgba)
     }));
 }
@@ -215,37 +173,19 @@ fn develop(world: &mut World) {
     let action = world.resource_mut::<MenuState>().plate_action.take();
     let viewing = world.resource::<MenuState>().screen == Screen::Photos;
     let shelf = world.resource::<Shelf>();
-    if !viewing
-        && !shelf.album_open
-        && action.is_none()
-        && shelf.flight.is_none()
-        && shelf.write.is_none()
-    {
+    if !viewing && !shelf.album_open && action.is_none() && shelf.flight.is_none() && shelf.write.is_none() {
         return;
     }
-    let debug_mode = world
-        .resource::<Fvr05ProductionUxStateResource>()
-        .debug_mode;
+    let debug_mode = world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
     let can_expose = action == Some(Action::Expose)
         && !debug_mode
-        && world
-            .query_filtered::<&Window, With<PrimaryWindow>>()
-            .iter(world)
-            .next()
-            .is_some_and(|w| w.focused);
+        && world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_some_and(|w| w.focused);
     world.resource_scope(|world, mut s: Mut<Shelf>| {
         let ux = world.resource::<Fvr05ProductionUxStateResource>();
         let save = Path::new(&ux.settings.runtime_save_path);
         let managed = super::sanctuary::directory(ux);
-        let root = if save.starts_with(&managed) {
-            save
-        } else {
-            &ux.ui_settings_path
-        };
-        let folder = root
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("field-photographs");
+        let root = if save.starts_with(&managed) { save } else { &ux.ui_settings_path };
+        let folder = root.parent().unwrap_or(Path::new(".")).join("field-photographs");
         if s.folder != folder && s.flight.is_none() && s.write.is_none() {
             s.folder = folder;
             s.failed = refresh(&mut s).is_err();
@@ -257,16 +197,12 @@ fn develop(world: &mut World) {
                 let fired = expose(world, &mut s);
                 s.failed = !fired;
                 if fired {
-                    if let Some(mut queue) =
-                        world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>()
-                    {
+                    if let Some(mut queue) = world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>() {
                         queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
                     }
                 }
             }
-            Some(Action::Older) => {
-                s.selected = (s.selected + 1).min(s.entries.len().saturating_sub(1))
-            }
+            Some(Action::Older) => s.selected = (s.selected + 1).min(s.entries.len().saturating_sub(1)),
             Some(Action::Newer) => s.selected = s.selected.saturating_sub(1),
             _ => {}
         }
@@ -298,12 +234,7 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
             }
             s.failed = true;
         } else if flight.readiness.ready() && flight.shutter.is_none() {
-            flight.shutter = Some(
-                world
-                    .spawn(Screenshot::image(flight.texture.clone()))
-                    .observe(received)
-                    .id(),
-            );
+            flight.shutter = Some(world.spawn(Screenshot::image(flight.texture.clone())).observe(received).id());
         }
     }
     if let Some(done) = s.write.as_mut().and_then(|task| block_on(poll_once(task))) {
