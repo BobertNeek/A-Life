@@ -862,14 +862,8 @@ impl CreatureBlueprint {
                     }
                 }
 
-                let deepen = |rgb: [u8; 3], amount: f32| -> [u8; 3] {
-                    [
-                        (f32::from(rgb[0]) * (1.0 - amount)).clamp(0.0, 255.0) as u8,
-                        (f32::from(rgb[1]) * (1.0 - amount)).clamp(0.0, 255.0) as u8,
-                        (f32::from(rgb[2]) * (1.0 - amount)).clamp(0.0, 255.0) as u8,
-                    ]
-                };
-                out.coat.secondary_rgb = deepen(out.coat.secondary_rgb, 0.14);
+                out.coat.secondary_rgb =
+                    out.coat.secondary_rgb.map(|channel| (f32::from(channel) * (1.0 - 0.14)) as u8);
                 out.coat.marking_density = (out.coat.marking_density + 0.12).clamp(0.0, 1.0);
                 out.coat.fur_fluff = (out.coat.fur_fluff + 0.06).clamp(0.0, 1.0);
             }

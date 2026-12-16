@@ -18,14 +18,15 @@ use crate::runtime::{CreatureAttachmentMesh, CreatureBodyMesh};
 use scaling::ScaleDrag;
 
 use bevy::{
+    ecs::system::SystemParam,
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
 };
 use creature_forge_core::{
     analyze_morphology, crossover_and_mutate, math, resolve_limb_joint_points, solve_creature_pose, AnimationActivity,
     AttachmentAnchor, BodyCore, BreedingConfig, CoatAppearance, CoatPattern, CreatureBlueprint, CreatureFormId,
-    CreatureVariantSet, EndEffectorKind, ModularAttachment, SpineNode, SpineSdf, SurfaceTexture, SymmetryMode,
-    STARTER_PART_CATEGORIES,
+    CreatureVariantSet, EndEffectorKind, ModularAttachment, MorphologyMetrics, SpineNode, SpineSdf, SurfaceTexture,
+    SymmetryMode, STARTER_PART_CATEGORIES,
 };
 
 use crate::runtime::{
@@ -251,40 +252,26 @@ pub struct StudioCreatureRoot;
 struct StudioCamera;
 
 #[derive(Component)]
-struct MetricsText;
-
-#[derive(Component)]
-struct ComplexityLabel;
+enum StudioLabel {
+    Metrics,
+    Complexity,
+    Status,
+    Mode,
+    SelectedPart,
+}
 
 #[derive(Component)]
 struct ComplexityBarFill;
 
 #[derive(Component)]
-struct StatusText;
-
-#[derive(Component)]
-struct ModeBadgeText;
-
-#[derive(Component)]
-struct SelectedPartLabel;
-
-#[derive(Component)]
-struct SculptPanel;
-
-#[derive(Component)]
-struct PaintPanel;
-
-#[derive(Component)]
-struct TestDrivePanel;
-
-#[derive(Component)]
-struct SelectedPartPanel;
+enum StudioPanel {
+    Tab(StudioTab),
+    Selection,
+    Category(String),
+}
 
 #[derive(Component)]
 struct ColorSwatchButton([u8; 3]);
-
-#[derive(Component)]
-struct PartCategoryItem(String);
 
 #[derive(Resource)]
 pub struct StudioState {
@@ -653,7 +640,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
         ))
         .with_children(|parent| {
             parent.spawn((
-                ModeBadgeText,
+                StudioLabel::Mode,
                 Text::new("SCULPT MODE"),
                 TextFont { font_size: 13.0, ..default() },
                 header_color,
@@ -671,7 +658,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
                 ],
             );
             parent.spawn((
-                StatusText,
+                StudioLabel::Status,
                 Text::new("Ready"),
                 TextFont { font_size: 11.2, ..default() },
                 TextColor(Color::srgb(0.86, 0.89, 0.94)),
@@ -710,7 +697,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
             // --- TAB 1: SCULPT & PARTS ---
             parent
                 .spawn((
-                    SculptPanel,
+                    StudioPanel::Tab(StudioTab::Sculpt),
                     Node {
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(5.0),
@@ -745,7 +732,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
                     // Context-sensitive Selected Part Inspector.
                     sculpt
                         .spawn((
-                            SelectedPartPanel,
+                            StudioPanel::Selection,
                             Node {
                                 flex_direction: FlexDirection::Column,
                                 row_gap: Val::Px(4.0),
@@ -757,7 +744,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
                         ))
                         .with_children(|inspector| {
                             inspector.spawn((
-                                SelectedPartLabel,
+                                StudioLabel::SelectedPart,
                                 Text::new("SELECTED PART"),
                                 TextFont { font_size: 11.2, ..default() },
                                 TextColor(Color::srgb(0.45, 0.96, 0.82)),
@@ -822,7 +809,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
                                 grid.spawn((
                                     Button,
                                     StudioAction::SelectPart(desc.id.clone()),
-                                    PartCategoryItem(desc.category.clone()),
+                                    StudioPanel::Category(desc.category.clone()),
                                     Node {
                                         padding: UiRect::axes(Val::Px(6.0), Val::Px(3.5)),
                                         display: if show_initially { Display::Flex } else { Display::None },
@@ -845,7 +832,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
             // --- TAB 2: PAINT & FUR ---
             parent
                 .spawn((
-                    PaintPanel,
+                    StudioPanel::Tab(StudioTab::Paint),
                     Node {
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(6.0),
@@ -923,7 +910,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
             // --- TAB 3: TEST DRIVE ---
             parent
                 .spawn((
-                    TestDrivePanel,
+                    StudioPanel::Tab(StudioTab::TestDrive),
                     Node {
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(7.0),
@@ -993,7 +980,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
         .with_children(|parent| {
             spawn_section_label(parent, "COMPLEXITY METER", header_color);
             parent.spawn((
-                ComplexityLabel,
+                StudioLabel::Complexity,
                 Text::new("0 / 100"),
                 TextFont { font_size: 11.5, ..default() },
                 TextColor(Color::srgb(0.86, 0.92, 0.96)),
@@ -1014,7 +1001,7 @@ fn setup_studio_ui(mut commands: Commands, registry: Res<CreaturePartRegistry>) 
 
             spawn_section_label(parent, "MORPHOLOGY & COAT", header_color);
             parent.spawn((
-                MetricsText,
+                StudioLabel::Metrics,
                 Text::new("Calculating..."),
                 TextFont { font_size: 11.8, ..default() },
                 TextColor(Color::srgb(0.86, 0.90, 0.96)),
@@ -1059,70 +1046,20 @@ fn spawn_small_button(parent: &mut ChildSpawnerCommands, label: &str, action: St
         });
 }
 
-fn sync_tab_visibility(
-    state: Res<StudioState>,
-    mut sculpt_q: Query<
-        &mut Node,
-        (
-            With<SculptPanel>,
-            Without<PaintPanel>,
-            Without<TestDrivePanel>,
-            Without<SelectedPartPanel>,
-            Without<PartCategoryItem>,
-        ),
-    >,
-    mut paint_q: Query<
-        &mut Node,
-        (
-            With<PaintPanel>,
-            Without<SculptPanel>,
-            Without<TestDrivePanel>,
-            Without<SelectedPartPanel>,
-            Without<PartCategoryItem>,
-        ),
-    >,
-    mut test_q: Query<
-        &mut Node,
-        (
-            With<TestDrivePanel>,
-            Without<SculptPanel>,
-            Without<PaintPanel>,
-            Without<SelectedPartPanel>,
-            Without<PartCategoryItem>,
-        ),
-    >,
-    mut selected_part_q: Query<
-        &mut Node,
-        (
-            With<SelectedPartPanel>,
-            Without<SculptPanel>,
-            Without<PaintPanel>,
-            Without<TestDrivePanel>,
-            Without<PartCategoryItem>,
-        ),
-    >,
-    mut part_items_q: Query<
-        (&PartCategoryItem, &mut Node),
-        (Without<SculptPanel>, Without<PaintPanel>, Without<TestDrivePanel>, Without<SelectedPartPanel>),
-    >,
-) {
+fn sync_tab_visibility(state: Res<StudioState>, mut panels: Query<(&StudioPanel, &mut Node)>) {
     if !state.is_changed() {
         return;
     }
-    if let Ok(mut node) = sculpt_q.single_mut() {
-        node.display = if state.active_tab == StudioTab::Sculpt { Display::Flex } else { Display::None };
-    }
-    if let Ok(mut node) = paint_q.single_mut() {
-        node.display = if state.active_tab == StudioTab::Paint { Display::Flex } else { Display::None };
-    }
-    if let Ok(mut node) = test_q.single_mut() {
-        node.display = if state.active_tab == StudioTab::TestDrive { Display::Flex } else { Display::None };
-    }
-    if let Ok(mut node) = selected_part_q.single_mut() {
-        node.display = if state.selected_attachment.is_some() { Display::Flex } else { Display::None };
-    }
-    for (PartCategoryItem(cat), mut node) in &mut part_items_q {
-        node.display = if *cat == state.active_part_category { Display::Flex } else { Display::None };
+    for (panel, mut node) in &mut panels {
+        let visible = match panel {
+            StudioPanel::Tab(tab) => state.active_tab == *tab,
+            StudioPanel::Selection => state.selected_attachment.is_some(),
+            StudioPanel::Category(cat) => *cat == state.active_part_category,
+        };
+        let display = if visible { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
     }
 }
 
@@ -1153,13 +1090,13 @@ fn sync_active_button_styles(
             _ => false,
         };
 
-        *bg = match (*interaction, is_active) {
+        bg.set_if_neq(match (*interaction, is_active) {
             (Interaction::Pressed, _) => BackgroundColor(Color::srgb(0.86, 0.64, 0.24)),
             (Interaction::Hovered, true) => BackgroundColor(Color::srgb(0.82, 0.62, 0.26)),
             (Interaction::None, true) => BackgroundColor(Color::srgb(0.66, 0.48, 0.18)),
             (Interaction::Hovered, false) => BackgroundColor(Color::srgb(0.30, 0.36, 0.46)),
             (Interaction::None, false) => BackgroundColor(Color::srgb(0.20, 0.24, 0.30)),
-        };
+        });
     }
 }
 
@@ -1306,9 +1243,6 @@ fn apply_studio_action(
         StudioAction::AutoGenAllForms => {
             // Save edits to current form; if currently on Female use it as base, otherwise regenerate from stored Female.
             bank.store_current(&bp_comp.blueprint);
-            if bank.active_form != CreatureFormId::AdultFemale {
-                // If user sculpted Male/etc. and hit Auto-Gen, keep Female as canonical source unless Female is active.
-            }
             bank.regenerate_all_from_female();
             bp_comp.blueprint = bank.get_form(bank.active_form);
             bp_comp.mark_dirty();
@@ -1420,9 +1354,8 @@ fn apply_studio_action(
         StudioAction::RotateSelectedPart(rot_delta) => {
             if let Some(att_id) = state.selected_attachment {
                 if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    for i in 0..3 {
-                        att.rotation_xyz[i] =
-                            (att.rotation_xyz[i] + rot_delta[i]).clamp(-std::f32::consts::PI, std::f32::consts::PI);
+                    for (angle, delta) in att.rotation_xyz.iter_mut().zip(rot_delta) {
+                        *angle = (*angle + delta).clamp(-std::f32::consts::PI, std::f32::consts::PI);
                     }
                     let name = att.part_id.clone();
                     bp_comp.mark_dirty();
@@ -1732,14 +1665,26 @@ fn cursor_over_sidebar(window: &Window) -> bool {
     pos.x < 266.0 || pos.x > (window.width() - 258.0) || pos.y < 84.0
 }
 
+#[derive(SystemParam)]
+struct ViewportControls<'w, 's> {
+    history: ResMut<'w, StudioHistory>,
+    mouse_buttons: Res<'w, ButtonInput<MouseButton>>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    windows: Query<'w, 's, &'static Window>,
+    state: ResMut<'w, StudioState>,
+}
+
+#[derive(SystemParam)]
+struct SculptPicking<'w, 's> {
+    mesh_cast: MeshRayCast<'w, 's>,
+    parts: Query<'w, 's, &'static CreatureAttachmentMesh>,
+    bodies: Query<'w, 's, (), With<CreatureBodyMesh>>,
+}
+
 fn update_orbit_camera_and_wheel_sculpt(
-    mut history: ResMut<StudioHistory>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    ViewportControls { mut history, mouse_buttons, keys, windows, mut state }: ViewportControls,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
-    windows: Query<&Window>,
-    mut state: ResMut<StudioState>,
     mut orbit: ResMut<StudioOrbitCamera>,
     mut cam_q: Query<&mut Transform, With<StudioCamera>>,
     mut creature_q: Query<&mut CreatureBlueprintComponent, With<StudioCreatureRoot>>,
@@ -1851,16 +1796,10 @@ fn shoulder_at(
 fn handle_viewport_sculpt_and_snap(
     mut drag_start: Local<Option<Vec2>>,
     mut grab_offset: Local<Vec3>,
-    mut mesh_cast: MeshRayCast,
-    parts: Query<&CreatureAttachmentMesh>,
-    bodies: Query<(), With<CreatureBodyMesh>>,
-    mut history: ResMut<StudioHistory>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window>,
+    SculptPicking { mut mesh_cast, parts, bodies }: SculptPicking,
+    ViewportControls { mut history, mouse_buttons, keys, windows, mut state }: ViewportControls,
     cam_q: Query<(&Camera, &GlobalTransform), With<StudioCamera>>,
     registry: Res<CreaturePartRegistry>,
-    mut state: ResMut<StudioState>,
     mut creature_q: Query<(&mut CreatureBlueprintComponent, &CreatureAnimationDriver), With<StudioCreatureRoot>>,
 ) {
     let Ok(window) = windows.single() else {
@@ -2492,161 +2431,128 @@ fn draw_studio_gizmos(
     }
 }
 
-#[allow(clippy::type_complexity)]
+type StudioSubject<'a> = (Entity, Ref<'a, CreatureBlueprintComponent>, &'a CreatureAnimationDriver);
+
 fn update_metrics_and_status_hud(
     state: Res<StudioState>,
     bank: Res<StudioFormBank>,
-    registry: Res<CreaturePartRegistry>,
-    formatter: Res<CreatureStatsFormatter>,
-    creature_q: Query<(&CreatureBlueprintComponent, &CreatureAnimationDriver), With<StudioCreatureRoot>>,
-    mut metrics_q: Query<
-        &mut Text,
-        (
-            With<MetricsText>,
-            Without<StatusText>,
-            Without<ModeBadgeText>,
-            Without<SelectedPartLabel>,
-            Without<ComplexityLabel>,
-        ),
-    >,
-    mut status_q: Query<
-        &mut Text,
-        (
-            With<StatusText>,
-            Without<MetricsText>,
-            Without<ModeBadgeText>,
-            Without<SelectedPartLabel>,
-            Without<ComplexityLabel>,
-        ),
-    >,
-    mut mode_q: Query<
-        &mut Text,
-        (
-            With<ModeBadgeText>,
-            Without<MetricsText>,
-            Without<StatusText>,
-            Without<SelectedPartLabel>,
-            Without<ComplexityLabel>,
-        ),
-    >,
-    mut sel_part_q: Query<
-        &mut Text,
-        (
-            With<SelectedPartLabel>,
-            Without<MetricsText>,
-            Without<StatusText>,
-            Without<ModeBadgeText>,
-            Without<ComplexityLabel>,
-        ),
-    >,
-    mut complexity_text_q: Query<
-        &mut Text,
-        (
-            With<ComplexityLabel>,
-            Without<MetricsText>,
-            Without<StatusText>,
-            Without<ModeBadgeText>,
-            Without<SelectedPartLabel>,
-        ),
-    >,
-    mut complexity_bar_q: Query<(&mut Node, &mut BackgroundColor), With<ComplexityBarFill>>,
+    (registry, formatter): (Res<CreaturePartRegistry>, Res<CreatureStatsFormatter>),
+    creature_q: Query<StudioSubject, With<StudioCreatureRoot>>,
+    mut labels: Query<(&StudioLabel, &mut Text)>,
+    mut bar: Query<(&mut Node, &mut BackgroundColor), With<ComplexityBarFill>>,
+    mut metrics: Local<Option<(Entity, MorphologyMetrics)>>,
 ) {
-    let Ok((bp_comp, driver)) = creature_q.single() else {
+    let Ok((owner, creature, driver)) = creature_q.single() else {
+        *metrics = None;
         return;
     };
-
-    let form_label = bank.active_form.label();
-
-    if let Ok(mut text) = mode_q.single_mut() {
-        let mode = match (state.active_tab, &state.placing_part_id, state.selected_attachment) {
-            (StudioTab::Paint, _, _) => {
-                format!("2. PAINT ({} channel)", state.paint_channel.label())
-            }
-            (StudioTab::TestDrive, _, _) => "3. TEST DRIVE".into(),
-            (StudioTab::Sculpt, Some(part), _) => format!("1. SCULPT: SNAP '{part}'"),
-            (StudioTab::Sculpt, None, Some(id)) => format!("1. SCULPT: EDIT PART #{id}"),
-            (StudioTab::Sculpt, None, None) => "1. SCULPT: SPINE & PARTS".into(),
-        };
-        text.0 = format!("{mode}  |  FORM: {form_label}  |  POSE: {:?}", driver.activity);
+    let bp = &creature.blueprint;
+    // Pose changes do not affect the volume integral over the blueprint.
+    if creature.is_changed() || registry.is_changed() || metrics.as_ref().is_some_and(|(id, _)| *id != owner) {
+        *metrics = None;
     }
-
-    if let Ok(mut text) = status_q.single_mut() {
-        text.0 = state.status_message.clone();
-    }
-
-    if let (Ok(mut text), Some(att_id)) = (sel_part_q.single_mut(), state.selected_attachment) {
-        if let Some(att) = bp_comp.blueprint.attachments.iter().find(|a| a.id == att_id) {
-            let mount = match att.anchor {
-                AttachmentAnchor::LimbJoint { .. } => "Limb",
-                AttachmentAnchor::BoneSocket { .. } => "Socket",
-                AttachmentAnchor::SdfSurface { .. } => "Spine",
-            };
-            text.0 = format!("PART: {} ({mount}, {:?}, {:.2}x)", att.part_id, att.symmetry, att.scale[0]);
-        }
-    }
-
-    let m = analyze_morphology(&bp_comp.blueprint, &registry.catalog);
+    let refresh = metrics.is_none() || bank.is_changed() || formatter.is_changed() || formatter.has_callback();
+    let (_, m) = metrics.get_or_insert_with(|| (owner, analyze_morphology(bp, &registry.catalog)));
     let pct = (f32::from(m.complexity_points) / f32::from(m.complexity_budget).max(1.0) * 100.0).clamp(0.0, 100.0);
-
-    if let Ok(mut text) = complexity_text_q.single_mut() {
-        text.0 = format!("{} / {} pts ({:.0}%)", m.complexity_points, m.complexity_budget, pct);
-    }
-    if let Ok((mut node, mut bg)) = complexity_bar_q.single_mut() {
-        node.width = Val::Percent(pct);
-        *bg = if pct < 65.0 {
+    if let Ok((mut node, mut bg)) = bar.single_mut() {
+        if node.width != Val::Percent(pct) {
+            node.width = Val::Percent(pct);
+        }
+        bg.set_if_neq(if pct < 65.0 {
             BackgroundColor(Color::srgb(0.28, 0.84, 0.52))
         } else if pct < 85.0 {
             BackgroundColor(Color::srgb(0.95, 0.72, 0.24))
         } else {
             BackgroundColor(Color::srgb(0.94, 0.32, 0.28))
-        };
+        });
     }
-
-    if let Ok(mut text) = metrics_q.single_mut() {
-        let coat = &bp_comp.blueprint.coat;
-        let fur_shells =
-            if matches!(coat.surface, SurfaceTexture::Fur | SurfaceTexture::Woolly | SurfaceTexture::Feathery)
-                && coat.fur_fluff >= 0.06
-            {
-                format!("ON ({:.0}% loft)", coat.fur_fluff * 100.0)
-            } else {
-                "OFF".into()
-            };
-
-        let mut lines = vec![
-            format!("Name: {} ({form_label})", bp_comp.blueprint.name),
-            format!("Surface: {}  |  Pattern: {}", coat.surface.label(), coat.pattern.label()),
-            format!("3D Fur Shells: {fur_shells}"),
-            format!("Markings: {:.0}%  |  VRAM: ~2 MB", coat.marking_density * 100.0),
-            String::new(),
-            format!("Volume: {:.3} m3", m.total_volume_m3),
-            format!("Height: {:.2} m  Radius: {:.2} m", m.height_m, m.bounding_radius_m),
-            format!("Legs: {}  Arms: {}  Eyes: {}", m.leg_count, m.manipulator_count, m.eye_count),
-            format!("Symmetry: {:.0}%", m.limb_symmetry * 100.0),
-            format!("Vision: {:.0}%  Hearing: {:.0}%", m.vision_score * 100.0, m.hearing_score * 100.0),
-            format!("Armor: {:.0}%  Insulation: {:.0}%", m.armor_score * 100.0, m.insulation_score * 100.0),
-            format!("Metabolic Cost: {:.0}%", m.metabolic_cost_index * 100.0),
-            String::new(),
-            format!("ECOLOGY & NICHE"),
-            format!("Diet: {}  |  Voice: {:.0} Hz", m.diet.label(), m.vocal_pitch_hz),
-            format!("Swim: {:.0}%  Glide: {:.0}%", m.swim_score * 100.0, m.glide_score * 100.0),
-            format!("Cold: {:.0}%  Heat: {:.0}%", m.cold_tolerance * 100.0, m.heat_tolerance * 100.0),
-            format!(
-                "Social Display: {:.0}%  Parts: {}",
-                m.social_display_score * 100.0,
-                bp_comp.blueprint.attachments.len()
-            ),
-        ];
-
-        let custom = formatter.format(&bp_comp.blueprint, &m);
-        if !custom.is_empty() {
-            lines.push(String::new());
-            for (k, v) in custom {
-                lines.push(format!("{k}: {v}"));
+    let form_label = bank.active_form.label();
+    for (label, mut text) in &mut labels {
+        let next = match label {
+            StudioLabel::Mode => {
+                let mode = match (state.active_tab, &state.placing_part_id, state.selected_attachment) {
+                    (StudioTab::Paint, _, _) => {
+                        format!("2. PAINT ({} channel)", state.paint_channel.label())
+                    }
+                    (StudioTab::TestDrive, _, _) => "3. TEST DRIVE".into(),
+                    (StudioTab::Sculpt, Some(part), _) => format!("1. SCULPT: SNAP '{part}'"),
+                    (StudioTab::Sculpt, None, Some(id)) => format!("1. SCULPT: EDIT PART #{id}"),
+                    (StudioTab::Sculpt, None, None) => "1. SCULPT: SPINE & PARTS".into(),
+                };
+                format!("{mode}  |  FORM: {form_label}  |  POSE: {:?}", driver.activity)
             }
+            StudioLabel::Status => {
+                if text.0 != state.status_message {
+                    text.0.clone_from(&state.status_message);
+                }
+                continue;
+            }
+            StudioLabel::SelectedPart => {
+                let Some(att) = state.selected_attachment.and_then(|id| bp.attachments.iter().find(|a| a.id == id))
+                else {
+                    continue;
+                };
+                let mount = match att.anchor {
+                    AttachmentAnchor::LimbJoint { .. } => "Limb",
+                    AttachmentAnchor::BoneSocket { .. } => "Socket",
+                    AttachmentAnchor::SdfSurface { .. } => "Spine",
+                };
+                format!("PART: {} ({mount}, {:?}, {:.2}x)", att.part_id, att.symmetry, att.scale[0])
+            }
+            StudioLabel::Complexity => format!("{} / {} pts ({:.0}%)", m.complexity_points, m.complexity_budget, pct),
+            StudioLabel::Metrics if refresh || text.is_added() => format_metrics(bp, m, form_label, &formatter),
+            StudioLabel::Metrics => continue,
+        };
+        if text.0 != next {
+            text.0 = next;
         }
-        text.0 = lines.join("\n");
     }
+}
+
+fn format_metrics(
+    bp: &CreatureBlueprint,
+    m: &MorphologyMetrics,
+    form_label: &str,
+    formatter: &CreatureStatsFormatter,
+) -> String {
+    let coat = &bp.coat;
+    let fur_shells = if matches!(coat.surface, SurfaceTexture::Fur | SurfaceTexture::Woolly | SurfaceTexture::Feathery)
+        && coat.fur_fluff >= 0.06
+    {
+        format!("ON ({:.0}% loft)", coat.fur_fluff * 100.0)
+    } else {
+        "OFF".into()
+    };
+
+    let mut lines = vec![
+        format!("Name: {} ({form_label})", bp.name),
+        format!("Surface: {}  |  Pattern: {}", coat.surface.label(), coat.pattern.label()),
+        format!("3D Fur Shells: {fur_shells}"),
+        format!("Markings: {:.0}%  |  VRAM: ~2 MB", coat.marking_density * 100.0),
+        String::new(),
+        format!("Volume: {:.3} m3", m.total_volume_m3),
+        format!("Height: {:.2} m  Radius: {:.2} m", m.height_m, m.bounding_radius_m),
+        format!("Legs: {}  Arms: {}  Eyes: {}", m.leg_count, m.manipulator_count, m.eye_count),
+        format!("Symmetry: {:.0}%", m.limb_symmetry * 100.0),
+        format!("Vision: {:.0}%  Hearing: {:.0}%", m.vision_score * 100.0, m.hearing_score * 100.0),
+        format!("Armor: {:.0}%  Insulation: {:.0}%", m.armor_score * 100.0, m.insulation_score * 100.0),
+        format!("Metabolic Cost: {:.0}%", m.metabolic_cost_index * 100.0),
+        String::new(),
+        "ECOLOGY & NICHE".into(),
+        format!("Diet: {}  |  Voice: {:.0} Hz", m.diet.label(), m.vocal_pitch_hz),
+        format!("Swim: {:.0}%  Glide: {:.0}%", m.swim_score * 100.0, m.glide_score * 100.0),
+        format!("Cold: {:.0}%  Heat: {:.0}%", m.cold_tolerance * 100.0, m.heat_tolerance * 100.0),
+        format!("Social Display: {:.0}%  Parts: {}", m.social_display_score * 100.0, bp.attachments.len()),
+    ];
+
+    let custom = formatter.format(bp, m);
+    if !custom.is_empty() {
+        lines.push(String::new());
+        for (k, v) in custom {
+            lines.push(format!("{k}: {v}"));
+        }
+    }
+    lines.join("\n")
 }
 
 fn ray_sphere_distance(origin: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
@@ -2663,4 +2569,39 @@ fn ray_sphere_distance(origin: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Op
     } else {
         None
     }
+}
+
+#[test]
+fn studio_changes_tabs_and_refreshes_metrics_only_after_edits() {
+    let mut app = App::new();
+    app.add_plugins(CreatureForgeEditorPlugin::default())
+        .insert_resource(CreaturePartRegistry::starter())
+        .init_resource::<CreatureStatsFormatter>();
+    let world = app.world_mut();
+    let subject = world
+        .spawn((
+            StudioCreatureRoot,
+            CreatureBlueprintComponent::new(CreatureBlueprint::preset_biped()),
+            CreatureAnimationDriver::default(),
+        ))
+        .id();
+    let panel = world.spawn((StudioPanel::Tab(StudioTab::Paint), Node::default())).id();
+    let label = world.spawn((StudioLabel::Metrics, Text::default())).id();
+    let update = |world: &mut World| {
+        world.run_system_cached(sync_tab_visibility).unwrap();
+        world.run_system_cached(update_metrics_and_status_hud).unwrap();
+    };
+    update(world);
+    assert_eq!(world.get::<Node>(panel).unwrap().display, Display::None);
+    let initial = world.get::<Text>(label).unwrap().0.clone();
+    assert!(!initial.is_empty());
+    world.clear_trackers();
+    world.resource_mut::<StudioState>().active_tab = StudioTab::Paint;
+    world.get_mut::<CreatureAnimationDriver>(subject).unwrap().time_sec += 1.0;
+    update(world);
+    assert_eq!(world.get::<Node>(panel).unwrap().display, Display::Flex);
+    assert!(!world.entity(label).get_ref::<Text>().unwrap().is_changed());
+    world.get_mut::<CreatureBlueprintComponent>(subject).unwrap().blueprint = CreatureBlueprint::preset_serpent();
+    update(world);
+    assert_ne!(world.get::<Text>(label).unwrap().0, initial);
 }

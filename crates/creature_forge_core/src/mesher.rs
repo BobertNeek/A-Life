@@ -445,11 +445,11 @@ pub fn bake_procedural_part_mesh(part_id: &str, role: PartRole, coat: &CoatAppea
         }
         "ear-frill" => {
             let mut m = BakedMesh::empty();
-            for i in 0..3 {
+            for i in 0_i32..3 {
                 let spread = (i as f32 - 1.0) * 0.055;
                 let frond = bake_tapered_tube(
                     [0.0, 0.0, 0.0],
-                    [-0.015, spread, 0.18 + (1 - (i as i32 - 1).abs()) as f32 * 0.04],
+                    [-0.015, spread, 0.18 + (1 - (i - 1).abs()) as f32 * 0.04],
                     [0.016, 0.022],
                     [0.008, 0.010],
                     accent,

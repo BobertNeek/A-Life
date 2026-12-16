@@ -519,7 +519,7 @@ fn generate_strand_height_image(size: usize, feathers: bool) -> Image {
                             // Signed offset from lock root center: ly in [-0.45..+0.95] flows along V.
                             let ly = (fy - (cy as f32 + oy)) / cell_len;
                             let lx = (fx - (cx as f32 + ox)) - sway * ly.clamp(-0.3, 1.0);
-                            if ly < -0.42 || ly > 0.96 {
+                            if !(-0.42..=0.96).contains(&ly) {
                                 continue;
                             }
                             let along = ((ly + 0.42) / 1.38).clamp(0.0, 1.0);

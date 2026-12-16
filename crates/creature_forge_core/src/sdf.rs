@@ -114,7 +114,7 @@ impl SpineSdf {
                     let cap = add(root, scale(outward, base_r * 0.30));
                     let inner = add(sub(root, scale(outward, base_r * 0.94)), [0., base_r * 0.35, 0.]);
                     let shoulder = SpineNode::new(cap, base_r * 1.18);
-                    collars.push((SpineNode::new(inner, base_r * 0.89), shoulder.clone(), k));
+                    collars.push((SpineNode::new(inner, base_r * 0.89), shoulder, k));
                     collars.push((
                         shoulder,
                         SpineNode::new(add(cap, scale(dir, collar_len * 1.32)), base_r * 0.82),

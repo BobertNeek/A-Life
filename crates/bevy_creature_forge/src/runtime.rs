@@ -18,15 +18,9 @@ use crate::{
 };
 
 /// Drop-in runtime plugin: bake, cache, spawn, and animate `CreatureBlueprint` entities.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreatureForgeRuntimePlugin {
     pub mesh_config: MeshConfig,
-}
-
-impl Default for CreatureForgeRuntimePlugin {
-    fn default() -> Self {
-        Self { mesh_config: MeshConfig::default() }
-    }
 }
 
 impl Plugin for CreatureForgeRuntimePlugin {
@@ -64,20 +58,20 @@ impl CreaturePartRegistry {
     }
 }
 
+type StatsCallback = dyn Fn(&CreatureBlueprint, &MorphologyMetrics) -> Vec<(String, String)> + Send + Sync;
+
 /// Optional game hook to append custom derived stats (e.g. A-Life biology or RPG stats)
 /// into the studio HUD without coupling `bevy_creature_forge` to any game crate.
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Default)]
 pub struct CreatureStatsFormatter {
-    formatter: Option<Arc<dyn Fn(&CreatureBlueprint, &MorphologyMetrics) -> Vec<(String, String)> + Send + Sync>>,
-}
-
-impl Default for CreatureStatsFormatter {
-    fn default() -> Self {
-        Self { formatter: None }
-    }
+    formatter: Option<Arc<StatsCallback>>,
 }
 
 impl CreatureStatsFormatter {
+    pub(crate) fn has_callback(&self) -> bool {
+        self.formatter.is_some()
+    }
+
     pub fn with_formatter<F>(f: F) -> Self
     where
         F: Fn(&CreatureBlueprint, &MorphologyMetrics) -> Vec<(String, String)> + Send + Sync + 'static,
