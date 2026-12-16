@@ -2,11 +2,13 @@
 
 `hearthling.blend` is the editable biped. The renderer samples the skinned
 `hearthling.glb` and its detail and age variants between committed world poses.
-Walk and Carry walk cover 0.2467 model units per cycle. Run covers 0.618.
+Walk and Carry walk cover 0.36 model units per cycle. Run covers 0.704.
 These distances come from the planted foot tracks and scale with the creature's
 forward size and life stage. All three clips share the same left-foot phase.
 When a carrier stops, the final planted pose of Pick up with both paws keeps
-the grip steady.
+the grip steady. Body turns accelerate and brake at display rate with a
+2.7 rad/s speed limit. Gaze moves separately. A stationary turn advances
+the step phase by the displayed arc at the feet.
 
 During ordinary idle, the existing Hungry expression adds a small forward ear
 lean with a short fade. Pain, fear, sleep, movement, and player holding take
@@ -14,15 +16,30 @@ priority; returning to Neutral fades the cue out. Pause freezes its blend.
 This is transient presentation state reconstructed after loading, not a change
 to biology, learned behavior, saved creature identity, or the shipping model.
 
-## Sculpt and groom
+## Current sculpt and gait
 
-Run `blender -b --python-exit-code 1 -P scripts/export_hearthling.py` to build the
-adult, elder, distance meshes, shared groom maps and editable Blender file.
-The system Python needs NumPy, SciPy, Pillow and fast-simplification. Set
-`HEARTHLING_PYTHON` to select its executable. Keep Git commit `61df1be9`
-available as the source of rest transforms, bind matrices and animation tracks.
-Run `scripts/render_hearthling_hero.py` in Blender with `-- plates` to measure
-stage heights, then run `python scripts/register_approved_art.py` to refresh digests.
+From the repository root, use Python with NumPy and SciPy, then Blender 5.2.
+Keep revisions `c0fe074a` and `d7d120c1` available for the reference proportions
+and spring-fur rig. The fitter rebuilds the adult, elder and both distance
+meshes. The Blender step imports the fitted adult and its 24 actions. Each
+step refreshes its own production manifest entries.
+
+```sh
+python scripts/fit_hearthling.py
+blender -b --python-exit-code 1 -P scripts/render_hearthling_hero.py -- editable
+python scripts/test_hearthling_gait.py
+python scripts/test_hearthling_skin_bounds.py
+```
+
+The eye fit expands the globes, socket rims and blink shapes together.
+The anatomy pass rounds the rear skull, blends the shoulder and chest weights
+and distributes bends across the elbows, hips and knees. The gait pass solves
+both legs against planted foot paths without changing the bind skeleton.
+
+## Earlier sculpt history
+
+The older 34-joint pipeline in `scripts/export_hearthling.py` and the notes
+below describe previous assets. Running that exporter replaces the current rig.
 
 All groom textures use UV0. Adult and Elder albedo use sRGB. Sample the tangent
 normal, packed roughness/AO, flow and ear masks as linear data. In
@@ -33,8 +50,6 @@ ear membrane. The fur cards use `groom/guard-hairs.png` and a 0.27 alpha cutoff.
 The distance GLBs contain six adult materials followed by six Elder counterparts
 in matching order. Run `python scripts/build_hearthling_lod_verify.py` to check
 the animation streams, material variants and sampled silhouettes.
-
-## Earlier sculpt history
 
 The selected 09/16/19 pass rounds the existing digits and palm transition,
 softens the crown, and bakes finer fur relief into the existing shared atlas.

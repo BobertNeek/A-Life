@@ -70,13 +70,13 @@
     {
       "asset_id": "approved-hearthling",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:2f33b5c8e4fe2bdf",
+      "digest": "fnv1a64:88b6d4e557749c60",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/fit_hearthling.py",
-        "date": "2026-12-12",
+        "date": "2026-12-15",
         "seed": "hearthling",
         "tool": "Hearthling shared skinned mesh fit"
       },
@@ -85,7 +85,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 6208432,
+      "size_bytes": 6214848,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -3018,13 +3018,13 @@
     {
       "asset_id": "approved-hearthling-lod1",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:8200dafaefbc8cc2",
+      "digest": "fnv1a64:1f127994c9d6d010",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/fit_hearthling.py",
-        "date": "2026-12-12",
+        "date": "2026-12-15",
         "seed": "hearthling_lod1",
         "tool": "Hearthling shared skinned mesh fit"
       },
@@ -3033,20 +3033,20 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod1.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 543560,
+      "size_bytes": 548664,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-lod2",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:26a31bfecfdf231e",
+      "digest": "fnv1a64:681e0dfa119db961",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/fit_hearthling.py",
-        "date": "2026-12-12",
+        "date": "2026-12-15",
         "seed": "hearthling_lod2",
         "tool": "Hearthling shared skinned mesh fit"
       },
@@ -3055,20 +3055,20 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod2.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 406924,
+      "size_bytes": 412032,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-elder",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:3b65611a05d7b853",
+      "digest": "fnv1a64:ed905ffd8ffa63dc",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/fit_hearthling.py",
-        "date": "2026-12-12",
+        "date": "2026-12-15",
         "seed": "hearthling_elder",
         "tool": "Hearthling shared skinned mesh fit"
       },
@@ -3077,7 +3077,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_elder.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 6208444,
+      "size_bytes": 6214860,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -8210,22 +8210,22 @@
     {
       "asset_id": "approved-hearthling-artist-mesh",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:3db86bee83e91fa8",
+      "digest": "fnv1a64:74c60e1dc180a41c",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/render_hearthling_hero.py",
-        "date": "2026-12-08",
+        "date": "2026-12-15",
         "seed": "hearthling",
-        "tool": "Hearthling sculpt and groom bake"
+        "tool": "Hearthling editable rig and actions"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling.blend",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 2504290,
+      "size_bytes": 5819271,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },

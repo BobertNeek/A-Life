@@ -1,6 +1,6 @@
-"""Bake the Dapple silhouette onto the spring-fur rig, preserving skin, UVs and clips.
+"""Bake the Dapple silhouette and fitted locomotion on the spring-fur rig.
 
-Run from the repository root with Python and NumPy. Both source sculptures
+Run from the repository root with Python, NumPy and SciPy. Both source sculptures
 are pinned to their authored revisions so repeated bakes never compound.
 """
 
@@ -12,8 +12,12 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
+    from .hearthling_anatomy import sculpt
+    from .hearthling_gait import bake_gaits
     from .hearthling_locks import feather_brush, feather_locks, sculpt_locks
 else:
+    from hearthling_anatomy import sculpt
+    from hearthling_gait import bake_gaits
     from hearthling_locks import feather_brush, feather_locks, sculpt_locks
 
 
@@ -44,6 +48,7 @@ def skin(d, blob, q):
 
 
 ROOT = Path("crates/alife_game_app/assets/creatures/hearthling")
+EYE_SCALE = 1.10
 
 
 def source(revision, name):
@@ -273,6 +278,14 @@ def fit(doc, data, donor, base):
         if mask.any():
             brush, t[mask] = brush_points(pos[mask], tail)
             out[mask] += (brush - out[mask]) * smooth(tail_weight[mask, None] / 0.65)
+        # A shared field keeps both globes, their lids (including blink
+        # targets) and the orbital rims together on the full and reduced
+        # rigs. Let the extra volume taper to zero before the nose bridge.
+        local = out - np.column_stack(
+            (np.sign(x) * 0.089, np.full(len(x), 0.714), np.full(len(x), 0.122))
+        )
+        rim = smooth((abs(local) - [0.052, 0.045, 0.038]) / [0.028, 0.027, 0.027])
+        out += local * (EYE_SCALE - 1) * (1 - rim).prod(1, keepdims=True)
         return out, t
 
     extra = []
@@ -401,11 +414,14 @@ def fit(doc, data, donor, base):
                 delta[:] = deform(old + delta, tw, ew)[0] - neutral
                 # The shell follows the convex cornea. Bias the partially
                 # closed rest pose, retaining full travel at blink weight 1.
-                slide = np.clip(abs(delta[:, 1]) / 0.016, 0, 1)
-                delta[:, 2] += 0.009 * slide
+                slide = np.clip(abs(delta[:, 1]) / (0.016 * EYE_SCALE), 0, 1)
+                delta[:, 2] += 0.009 * EYE_SCALE * slide
                 rest = np.where(delta[:, 1] < 0, 0.21, 0.25)
                 warped += delta * rest[:, None]
                 delta *= 1.0 - rest[:, None]
+                # Let the enlarged rims meet at the outer corners at full
+                # closure without narrowing the open eye.
+                delta[:, 1] += 0.0024 * slide * np.sign(delta[:, 1])
                 doc["accessors"][target["POSITION"]].update(
                     min=delta.min(0).tolist(), max=delta.max(0).tolist()
                 )
@@ -640,6 +656,13 @@ def bake():
         blob = sculpt_locks(doc, blob, arr)
         blob = feather_locks(doc, blob, arr)
         blob = feather_brush(doc, blob, arr, BRUSH_POSE, curve)
+        sculpt(doc, blob, arr)
+        bake_gaits(doc, blob, arr)
+        for mesh in doc["meshes"]:
+            for primitive in mesh["primitives"]:
+                attrs = primitive["attributes"]
+                joints = arr(doc, blob, attrs["JOINTS_0"])
+                joints[arr(doc, blob, attrs["WEIGHTS_0"]) == 0] = 0
         # Repack once after extending the groom. Leave no obsolete vertex
         # or inverse-bind data in the runtime file.
         packed = bytearray()
@@ -667,7 +690,7 @@ def bake():
         entry.update(size_bytes=len(payload), digest=f"fnv1a64:{digest:016x}")
         entry["generator"].update(
             config_path="scripts/fit_hearthling.py",
-            date="2026-12-12",
+            date="2026-12-15",
             tool="Hearthling shared skinned mesh fit",
         )
         print(file.name, len(payload))

@@ -58,7 +58,7 @@ impl Track {
         let t = step.fraction;
         let distance = delta.xz().length();
         let moving = if distance > 0.0001 { 1. } else { 0. };
-        let pose = if t >= 1. {
+        let mut pose = if t >= 1. {
             target.pose
         } else {
             Transform {
@@ -67,6 +67,17 @@ impl Track {
                 ..target.pose
             }
         };
+        // A single committed observation can reverse an animal's course.
+        // Limit the visible turn even after positional interpolation ends.
+        let previous = self.current.pose.rotation;
+        let angle = previous.angle_between(pose.rotation);
+        if step.frame_seconds == 0. {
+            pose.rotation = previous;
+        } else if angle > 0.001 {
+            let travel =
+                (3.1 * step.frame_seconds).min(angle * (1. - (-step.frame_seconds / 0.065).exp()));
+            pose.rotation = previous.slerp(pose.rotation, travel / angle);
+        }
         self.current = Sample {
             pose,
             swim: start.swim + (target.swim - start.swim) * t,
@@ -89,13 +100,13 @@ impl Track {
 // evenly in front of and behind the authored sole.
 fn stride(kind: WildlifeKind) -> f32 {
     match kind {
-        BristleBoar => 0.44,
-        RiverOtter => 0.46,
-        MeadowBunny => 0.22,
-        MossTortoise => 0.20,
-        PondFrog => 0.086,
-        TideCrab => 0.14,
-        DewBeetle => 0.062,
+        BristleBoar => 0.54,
+        RiverOtter => 0.56,
+        MeadowBunny => 0.27,
+        MossTortoise => 0.24,
+        PondFrog => 0.105,
+        TideCrab => 0.17,
+        DewBeetle => 0.076,
         MeadowHopper => 0.48,
         _ => 1.,
     }
@@ -118,7 +129,8 @@ impl Sample {
             let swing = (phase - 0.5) * 2.;
             let arc = 4. * swing * (1. - swing);
             (
-                0.5 * swing * swing * (3. - 2. * swing) - 0.25,
+                // Match the planted foot's velocity at both ends of the arc.
+                swing * swing * (3. - 2. * swing) - 0.5 * swing - 0.25,
                 arc * arc * 0.105,
             )
         };
@@ -153,6 +165,7 @@ mod tests {
 
     fn step(changed: bool, fraction: f32) -> MotionStep {
         MotionStep {
+            frame_seconds: 1. / 60.,
             changed,
             reset: false,
             fraction,
@@ -205,10 +218,22 @@ mod tests {
         bird.pose.rotation = Quat::from_rotation_y(-3.);
         bird.pose.translation.x = 0.2;
         let halfway = track.advance(bird, step(true, 0.5));
-        assert!((halfway.pose.rotation * Vec3::X).distance(Vec3::NEG_X) < 1e-5);
+        let travel = halfway
+            .pose
+            .rotation
+            .angle_between(Quat::from_rotation_y(3.));
+        assert!(travel > 0. && travel < 0.053);
+        assert!((halfway.pose.rotation * Vec3::X).distance(Vec3::NEG_X) < 0.14);
         assert_eq!(halfway.pose.translation.x, 0.1);
-        assert_eq!(track.advance(bird, step(false, 0.5)).pose, halfway.pose);
-        assert_eq!(track.advance(bird, step(false, 1.)).pose, bird.pose);
+        let paused = MotionStep {
+            frame_seconds: 0.,
+            ..step(false, 0.5)
+        };
+        assert_eq!(track.advance(bird, paused).pose, halfway.pose);
+        for _ in 0..60 {
+            track.advance(bird, step(false, 1.));
+        }
+        assert_eq!(track.current.pose, bird.pose);
     }
 
     #[test]

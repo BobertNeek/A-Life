@@ -12,6 +12,7 @@ pub(super) struct MotionClock {
 
 #[derive(Clone, Copy)]
 pub(super) struct MotionStep {
+    pub frame_seconds: f32,
     pub changed: bool,
     pub reset: bool,
     pub fraction: f32,
@@ -56,6 +57,7 @@ impl MotionClock {
         }
         self.elapsed += dt;
         MotionStep {
+            frame_seconds: dt,
             changed,
             reset,
             committed_seconds,
@@ -70,6 +72,7 @@ impl MotionClock {
             1.0
         };
         MotionStep {
+            frame_seconds: 0.,
             committed_seconds: 0.0,
             stalled: self.elapsed - self.duration >= 0.25,
             changed: false,

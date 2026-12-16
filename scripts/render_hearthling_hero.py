@@ -298,11 +298,19 @@ if group == "editable":
     studio.clear()
     bpy.ops.import_scene.gltf(filepath=str(HERE / "hearthling.glb"))
     rig = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
-    mesh = next(
-        o
-        for o in bpy.context.scene.objects
-        if o.type == "MESH" and o.name.startswith("Hearthling_Runtime")
+    mesh = max(
+        (
+            o for o in bpy.context.scene.objects
+            if o.type == "MESH" and o.find_armature() == rig
+        ),
+        key=lambda o: len(o.data.vertices),
     )
+    if "Walk" in bpy.data.actions:
+        scene.render.fps = 24
+        scene.frame_start, scene.frame_end = 0, 27
+        rig.animation_data.action = bpy.data.actions["Walk"]
+        rig.animation_data.action_slot = rig.animation_data.action.slots[0]
+        scene.frame_set(0)
     # Join coplanar triangle pairs within material and UV boundaries in the artist mesh.
     import bmesh
 
@@ -331,15 +339,27 @@ if group == "editable":
                 im.unpack(method="REMOVE")
             im.filepath = "//groom/" + Path(bpy.path.abspath(im.filepath)).name
     cam.location = (2.1, -6.5, 2.05)
+    height = life["source_rest_height_m"]
     cam.rotation_euler = (
-        (Vector((0, 0, 1.1)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+        (Vector((0, 0, height / 2)) - cam.location).to_track_quat("-Z", "Y").to_euler()
     )
     cam.data.type = "ORTHO"
-    cam.data.ortho_scale = 3.0
+    cam.data.ortho_scale = height * 1.5
     bpy.context.view_layer.objects.active = mesh
     bpy.ops.wm.save_as_mainfile(
         filepath=str(HERE / "hearthling.blend"), compress=True, relative_remap=False
     )
+    # Refresh this editable alone. The runtime meshes have their own fitter.
+    manifest = HERE.parents[1] / "production_voxel_v1/production_asset_manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    editable = HERE / "hearthling.blend"
+    entry = next(e for e in doc["entries"] if e["local_path"] == editable.relative_to(ROOT).as_posix())
+    digest = 0xCBF29CE484222325
+    for byte in editable.read_bytes():
+        digest = ((digest ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    entry.update(size_bytes=editable.stat().st_size, digest=f"fnv1a64:{digest:016x}")
+    entry["generator"].update(date="2026-12-15", tool="Hearthling editable rig and actions")
+    manifest.write_bytes((json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode())
 elif group in ("draft", "plates", "close", "rows"):
     if group == "draft":
         for tag, yaw in (("side", math.pi / 2), ("angled", 0.63)):

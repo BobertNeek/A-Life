@@ -7,12 +7,14 @@ const RUN: usize = 15;
 const CARRY_WALK: usize = 16;
 pub(super) const HOLD: usize = 17;
 
-// Stance travel extrapolated over one full cycle of the exported Foot tracks.
+// Full stance travel per cycle, baked by scripts/hearthling_gait.py.
 // Walk and Carry walk share contacts but have different clip durations.
-const WALK_STRIDE: f32 = 0.2467;
-const RUN_STRIDE: f32 = 0.618;
+const WALK_STRIDE: f32 = 0.36;
+const RUN_STRIDE: f32 = 0.704;
 const PIVOT_RADIUS: f32 = 0.136;
 const FADE_SECONDS: f32 = 0.12;
+const TURN_RATE: f32 = 2.7;
+const GAZE_RATE: f32 = 4.5;
 
 #[derive(Clone, Copy, Default)]
 struct Pose {
@@ -21,18 +23,23 @@ struct Pose {
     head: f32,
 }
 
-impl Pose {
-    fn interpolate(self, target: Self, t: f32) -> Self {
-        if t >= 1.0 {
-            return target;
-        }
-        let turn = target.body - self.body;
-        Self {
-            at: self.at + (target.at - self.at) * t,
-            body: self.body + turn.sin().atan2(turn.cos()) * t,
-            // Head yaw is a limited offset, never a wrapping compass bearing.
-            head: self.head + (target.head - self.head) * t,
-        }
+fn shortest_turn(delta: f32) -> f32 {
+    delta.sin().atan2(delta.cos())
+}
+
+// Ease into a turn and brake over its last few degrees. Integrate the
+// exponential velocity response over the frame, including a reversal.
+fn turn(error: f32, velocity: &mut f32, limit: f32, dt: f32) -> f32 {
+    const RESPONSE: f32 = 0.04;
+    let desired = (error * 10.).clamp(-limit, limit);
+    let change = (desired - *velocity) * (1. - (-dt / RESPONSE).exp());
+    let travel = desired * dt - change * RESPONSE;
+    if error.abs() < 0.0001 || (travel.signum() == error.signum() && travel.abs() >= error.abs()) {
+        *velocity = 0.;
+        error
+    } else {
+        *velocity += change;
+        travel
     }
 }
 
@@ -43,7 +50,10 @@ pub(super) struct Locomotion {
     backing: bool,
     reverse_pending: bool,
     pivot: bool,
-    from: Pose,
+    from: Vec2,
+    sampled: Vec2,
+    turn_speed: f32,
+    gaze_speed: f32,
     shown: Pose,
     phase: f32,
     running: bool,
@@ -83,7 +93,7 @@ impl HearthlingVisual {
             // The radius and stride scale together for a planted pivot.
             let cycles = if motion.pivot {
                 let yaw = motion.shown.body - previous.body;
-                yaw.sin().atan2(yaw.cos()).abs() * PIVOT_RADIUS / WALK_STRIDE
+                shortest_turn(yaw).abs() * PIVOT_RADIUS / WALK_STRIDE
             } else {
                 let stride = if gait == RUN { RUN_STRIDE } else { WALK_STRIDE };
                 let distance = motion.shown.at.distance(previous.at);
@@ -134,7 +144,10 @@ impl Locomotion {
         self.initialized = true;
         self.held = held;
         if snap {
-            self.from = target;
+            self.from = target.at;
+            self.sampled = target.at;
+            self.turn_speed = 0.;
+            self.gaze_speed = 0.;
             self.shown = target;
             self.committed = target;
             self.stop();
@@ -143,17 +156,42 @@ impl Locomotion {
         if dt <= 0.0 {
             return;
         }
+        // A heading can change by half a circle in one world observation.
+        // Finish the turn even if the next ticks have no movement at all.
+        let yaw = shortest_turn(target.body - self.shown.body);
+        self.shown.body += turn(yaw, &mut self.turn_speed, TURN_RATE, dt);
+        // Head yaw is a bounded offset, not a wrapping compass bearing.
+        self.shown.head += turn(
+            target.head - self.shown.head,
+            &mut self.gaze_speed,
+            GAZE_RATE,
+            dt,
+        );
         if step.changed {
-            self.from = self.shown;
+            // A second observation at the same location confirms the stop.
+            // Ease out the remaining distance now, even if a worker stall
+            // stretched the previous interpolation interval.
+            self.from = if target.at == self.committed.at {
+                target.at
+            } else {
+                self.sampled
+            };
+        }
+        self.sampled = self.from.lerp(target.at, step.fraction);
+        // Absorb uneven worker intervals without extrapolating. Use the
+        // unfiltered endpoints above, so the lag never accumulates per tick.
+        let remaining = self.sampled - self.shown.at;
+        self.shown.at = if remaining.length_squared() < 1e-8 {
+            self.sampled
+        } else {
+            self.shown.at + remaining * (1. - (-dt / 0.045).exp())
+        };
+        if step.changed {
             let delta = target.at - self.committed.at;
-            let yaw = target.body - self.committed.body;
             self.committed = target;
             let distance = delta.length();
-            self.pivot =
-                distance <= 0.001 && yaw.sin().atan2(yaw.cos()).abs() >= 2_f32.to_radians();
-            if distance == 0. && !self.pivot {
-                self.stop();
-            } else {
+            self.pivot = distance <= 0.001 && yaw.abs() >= 2_f32.to_radians();
+            if distance > 0. || self.pivot {
                 let elapsed = step.committed_seconds;
                 let alpha = 1. - (-elapsed / 0.15).exp();
                 self.speed += alpha * (distance / (scale * elapsed) - self.speed);
@@ -176,10 +214,14 @@ impl Locomotion {
                     WALK
                 });
             }
-        } else if step.stalled {
+        }
+        if self.pivot {
+            if yaw.abs() < 0.5_f32.to_radians() {
+                self.stop();
+            }
+        } else if step.stalled || (self.shown.at == target.at && self.from == target.at) {
             self.stop();
         }
-        self.shown = self.from.interpolate(target, step.fraction);
     }
 
     fn sample(&self, clip: usize) -> Option<f32> {
@@ -335,7 +377,19 @@ mod tests {
                     dt,
                     false,
                 );
+                // A single blocked tick should not flicker back to idle
+                // while the displayed pose is still catching up.
+                for _ in 0..fps / 2 {
+                    visual.present(
+                        &marker,
+                        &mut root,
+                        clock.advance(tick + 2, dt, false),
+                        dt,
+                        false,
+                    );
+                }
                 assert_eq!(visual.motion.gait, None);
+                assert_eq!(root.translation.x, marker.base_translation.x);
             }
         }
     }
@@ -420,8 +474,8 @@ mod tests {
             0.05,
             false,
         );
-        assert!((root.rotation * Vec3::Z).abs_diff_eq(Vec3::NEG_X, 1e-5));
-        assert!((visual.motion.head_yaw() - 0.3).abs() < 1e-5);
+        assert!((3.0..3.14).contains(&visual.motion.shown.body));
+        assert!((0.0..0.3).contains(&visual.motion.head_yaw()));
         assert!(
             !visual.motion.backing,
             "one observation cannot reverse the cycle"
@@ -441,6 +495,39 @@ mod tests {
             );
             assert_eq!(root.translation.x, x);
             assert_eq!(visual.motion.phase, phase);
+            assert_eq!(visual.motion.gait, None);
+        }
+    }
+
+    #[test]
+    fn half_turn_eases_in_finishes_on_idle_ticks_and_never_spins_in_place() {
+        for fps in [30, 60, 120] {
+            let mut visual = HearthlingVisual::new(Default::default());
+            let mut root = Transform::default();
+            let mut marker = marker();
+            let mut clock = motion_clock::MotionClock::default();
+            let dt = 1. / fps as f32;
+            visual.present(&marker, &mut root, clock.advance(1, dt, false), dt, false);
+            marker.body_yaw = 3.1;
+            marker.head_yaw = -0.8;
+            for frame in 0..fps * 2 {
+                let before = visual.motion.shown;
+                let step = clock.advance(2 + frame * 20 / fps, dt, false);
+                visual.present(&marker, &mut root, step, dt, false);
+                let travel = visual.motion.shown.body - before.body;
+                assert!((0.0..=TURN_RATE * dt + 1e-6).contains(&travel));
+                assert!((visual.motion.shown.head - before.head).abs() <= GAZE_RATE * dt + 1e-6);
+                if frame == 0 {
+                    assert!(travel < 0.5 * TURN_RATE * dt);
+                }
+                if frame == fps / 2 {
+                    assert!((1.2..1.4).contains(&visual.motion.shown.body));
+                    assert_eq!(visual.motion.gait, Some(WALK));
+                }
+                assert_eq!(root.translation, Vec3::ZERO);
+            }
+            assert!((visual.motion.shown.body - marker.body_yaw).abs() < 1e-5);
+            assert_eq!(visual.motion.shown.head, marker.head_yaw);
             assert_eq!(visual.motion.gait, None);
         }
     }
