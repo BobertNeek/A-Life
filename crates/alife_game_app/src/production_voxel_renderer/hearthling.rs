@@ -8,6 +8,8 @@ use bevy::{
 };
 
 mod details;
+#[cfg(feature = "forge-creatures")]
+mod forge;
 mod fur;
 mod motion;
 mod pregnancy;
@@ -15,6 +17,8 @@ mod shells;
 mod spring_fur;
 
 pub(super) fn install_fur(app: &mut App) {
+    #[cfg(feature = "forge-creatures")]
+    forge::install(app);
     fur::install(app);
     spring_fur::install(app);
     pregnancy::install(app);
@@ -481,6 +485,10 @@ impl HearthlingModel {
 }
 
 pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppearanceGenome) {
+    #[cfg(feature = "forge-creatures")]
+    if forge::attach(world, root, appearance) {
+        return;
+    }
     world.init_resource::<SharedHearthlingAssets>();
     let Some(server) = world.get_resource::<AssetServer>() else { return };
     let gltf: Handle<Gltf> = server.load(PATH);
@@ -541,6 +549,10 @@ pub(super) fn update_models(
     else {
         return;
     };
+    #[cfg(feature = "forge-creatures")]
+    if models.is_empty() {
+        return;
+    }
     let handles = handles.get_or_insert_with(|| LOD_PATHS.map(|p| server.load(p)));
     let ready = handles.each_ref().map(|h| {
         let g = gltfs.get(h)?;

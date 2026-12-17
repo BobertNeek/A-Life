@@ -147,6 +147,7 @@ dependencies = [
  "alife_world",
  "bevy",
  "bevy_anti_alias",
+ "bevy_creature_forge",
  "bevy_hanabi",
  "bincode",
  "blake3",
