@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 
 pub mod blender;
 mod files;
+mod framing;
 mod icons;
 mod paint;
 mod scaling;
@@ -99,6 +100,7 @@ impl Plugin for CreatureForgeEditorPlugin {
         .init_resource::<ui::Artwork>()
         .init_resource::<drive::Drive>()
         .add_systems(Startup, (stage::setup, drive::setup))
+        .add_systems(PostUpdate, framing::frame_subject.after(bevy::transform::TransformSystems::Propagate))
         .add_systems(
             Update,
             (
@@ -1138,7 +1140,7 @@ fn update_orbit_camera_and_wheel_sculpt(
             }
         }
         if !consumed_by_sculpt {
-            orbit.distance = (orbit.distance * (1.0 - scroll * 0.1)).clamp(1.1, 7.5);
+            orbit.distance = (orbit.distance * (1.0 - scroll * 0.1)).clamp(1.1, framing::MAX_DISTANCE);
         }
     }
 

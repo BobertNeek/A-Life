@@ -278,7 +278,6 @@ pub(super) fn apply(
 
 pub(super) fn advance(
     mut state: ResMut<StudioState>,
-    mut orbit: ResMut<StudioOrbitCamera>,
     window: Query<&Window>,
     mut subject: Query<
         (&mut CreatureAnimationDriver, &mut crate::RenderTier, &CreatureBlueprintComponent),
@@ -288,15 +287,6 @@ pub(super) fn advance(
     mut key: Query<&mut DirectionalLight, With<stage::Key>>,
 ) {
     let Ok((mut driver, mut tier, comp)) = subject.single_mut() else { return };
-    if state.tools.frame {
-        let (lo, hi) = SpineSdf::from_blueprint(&comp.blueprint).bounds();
-        let (a, b) = (Vec3::from_array(lo), Vec3::from_array(hi));
-        *orbit = StudioOrbitCamera::default();
-        orbit.target = (a + b) * 0.5;
-        orbit.target.y = (orbit.target.y - 0.098).max(0.1);
-        orbit.distance = ((b - a).length() * 2.05).clamp(1.5, 7.5);
-        state.tools.frame = false;
-    }
     for (bg, mut material) in &mut background {
         if material.0 != bg.0[state.tools.light] {
             material.0 = bg.0[state.tools.light].clone();

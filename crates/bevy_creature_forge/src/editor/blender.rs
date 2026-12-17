@@ -434,6 +434,32 @@ assert max((a-b).length for a,b in zip(before,after))>0.03
     )
     .unwrap();
     let again = convert(&output).unwrap();
+    // Opening our animated GLB should also leave both feet at rest, even
+    // when the Blender glTF importer activates the first walk keyframe.
+    let glb = tmp.0.join("walking.glb");
+    fs::write(&glb, creature_forge_core::export_glb(&CreatureBlueprint::preset_biped()).unwrap()).unwrap();
+    let imported = convert(&glb).unwrap();
+    let feet = |bp: &CreatureBlueprint| {
+        let sdf = SpineSdf::from_blueprint(bp);
+        let mut heights = bp
+            .attachments
+            .iter()
+            .filter(|part| part.part_id.contains("leg-"))
+            .map(|part| {
+                let center = sdf.resolve_anchor(&part.anchor, part.symmetry)[0].position;
+                let mesh = part.design.source.as_ref().unwrap();
+                center[1] + bounds(mesh.vertices.iter().copied()).0.y
+            })
+            .collect::<Vec<_>>();
+        heights.sort_by(f32::total_cmp);
+        heights
+    };
+    let native = feet(&again);
+    let interchange = feet(&imported);
+    assert_eq!(native.len(), 2);
+    assert_eq!(interchange.len(), 2);
+    assert!((interchange[1] - interchange[0]).abs() < 0.005, "Feet differ in height by more than 5 mm");
+    assert!((native[0] - interchange[0]).abs() < 0.005);
     assert!(again.design.source.is_some());
     assert!(!again.attachments.is_empty());
     let pose = solve_creature_pose(&again, AnimationActivity::Idle, 0., 0., 0.);

@@ -16,7 +16,17 @@ def open_source():
         return
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if kind in {".glb", ".gltf"}:
-        bpy.ops.import_scene.gltf(filepath=SOURCE)
+        options = {"filepath": SOURCE}
+        if "disable_bone_shape" in bpy.ops.import_scene.gltf.get_rna_type().properties:
+            options["disable_bone_shape"] = True
+        bpy.ops.import_scene.gltf(**options)
+        # The glTF importer can activate the first animation, baking a
+        # walk cycle into the editable geometry. A native .blend above
+        # still evaluates exactly as its author saved it.
+        for obj in bpy.context.scene.objects:
+            if obj.type == "ARMATURE" and obj.animation_data:
+                obj.data.pose_position = "REST"
+        bpy.context.view_layer.update()
     elif kind == ".obj":
         bpy.ops.wm.obj_import(filepath=SOURCE)
     elif kind == ".fbx":

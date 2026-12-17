@@ -278,20 +278,33 @@ pub(super) fn muzzle(primary: V3, accent: V3) -> BakedMesh {
         let x = rx * c;
         let lower = if s < 0. { 1. - 0.51 * smooth(0.017, 0.093, z) } else { 1. };
         let y = ry * s * lower + lift + 0.006 * smooth(0., 0.06, z) * (1. - s.abs()) * (ry / 0.035).min(1.);
-        let bridge = smooth(-0.006, 0.046, y - 0.25 * x.abs());
-        let front = smooth(-0.022, 0.075, z + 0.018 * (1. - s));
-        let tint = lerp3(primary, cream, front * (1.0 - bridge * 0.86));
-        let cleft = 0.003 * (1.0 - smooth(0., 0.023, x.abs())) * smooth(0.085, 0.117, z);
-        ([x, y, z - cleft], tint)
+        let bridge = smooth(-0.006, 0.044, y - 0.43 * x.abs());
+        // Light cheeks wrap around the sides and meet the lower face.
+        // Keep pigment on the upper bridge right to the tip of the nose.
+        let front = smooth(-0.033, 0.065, z + 0.037 * (1. - s));
+        let tint = lerp3(primary, cream, front * (1. - bridge * 0.91));
+        let cleft = 0.004 * (1. - smooth(0., 0.020, x.abs())) * smooth(0.085, 0.117, z);
+        let pad = smooth(0.004, 0.038, x.abs()) * (1. - smooth(0.012, 0.04, y.abs()));
+        ([x, y, z - cleft + 0.0045 * pad * smooth(0.06, 0.104, z)], tint)
     });
     close_tip(&mut m, 40);
     // Short hair over the bridge and cheeks ends at the nose leather.
     for uv in &mut m.uvs {
-        uv[1] = -1.0 + 0.21 * (1.0 - smooth(0.07, 0.54, uv[1]));
+        uv[1] = -1.0 + 0.37 * (1.0 - smooth(0.06, 0.68, uv[1]));
     }
     let skin_start = m.positions.len();
     let leather = [0.15, 0.10, 0.10];
     let seam = [0.22, 0.12, 0.10];
+    // Small, irregular whisker roots sit flush with the cheek. Sample the
+    // swept surface directly so both sides follow the muzzle profile.
+    for (row, offset, radius) in [(5, 1, 0.0023), (6, -1, 0.0028), (6, 2, 0.0021), (7, 0, 0.0024)] {
+        for column in [offset, 20 - offset] {
+            let k = (row * 40 + (column + 40) % 40) as usize;
+            let p = sub(m.positions[k], scale(m.normals[k], radius * 0.38));
+            let tint = lerp3(cream, seam, 0.60);
+            m.append(&bake_ellipsoid(p, [radius; 3], tint, 8, 4));
+        }
+    }
     // Rounded triangular nose leather, wider at the top than at the philtrum.
     let mut nose = bake_ellipsoid([0., 0.017, 0.117], [0.031, 0.021, 0.019], leather, 24, 14);
     for (p, n) in nose.positions.iter_mut().zip(&mut nose.normals) {

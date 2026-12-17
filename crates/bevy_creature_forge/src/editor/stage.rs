@@ -95,13 +95,13 @@ pub(super) fn setup(
         materials.add(StandardMaterial { unlit: true, base_color_texture: Some(images.add(backdrop(i))), ..default() })
     });
     commands.spawn((
-        Mesh3d(meshes.add(Rectangle::new(43., 17.))),
+        Mesh3d(meshes.add(Rectangle::new(172., 68.))),
         MeshMaterial3d(mats[0].clone()),
         Backdrop(mats),
         NotShadowCaster,
         NotShadowReceiver,
         NoFrustumCulling,
-        Transform::from_xyz(0., 0., -20.),
+        Transform::from_xyz(0., 0., -80.),
         ChildOf(camera),
     ));
     commands.spawn((

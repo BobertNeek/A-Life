@@ -379,8 +379,15 @@ mod tests {
             world.run_system(system).unwrap();
         }
         let edited = &world.get::<CreatureBlueprintComponent>(creature).unwrap().blueprint;
-        let mut expected = bp.clone();
-        shoulder.apply(&bp, &mut expected, (38.0_f32 / 82.).exp2()).unwrap();
+        // Projecting a pixel coordinate onto a diagonal handle rounds at
+        // f32 precision. Check the gesture in pixels and everything else exactly.
+        let arm = bp.attachments.iter().position(|a| a.id == 4).unwrap();
+        let actual = edited.attachments[arm].limb_chain.as_ref().unwrap().segments[0].start_radius;
+        let mut expected = bp;
+        let radius = &mut expected.attachments[arm].limb_chain.as_mut().unwrap().segments[0].start_radius;
+        let pixels = 82. * (actual / *radius).log2();
+        assert!((pixels - 38.).abs() < 0.001, "projected drag was {pixels} px");
+        *radius = actual;
         assert_eq!(edited, &expected);
         assert_eq!(world.resource::<StudioHistory>().undo_stack.len(), 1);
         assert!(world.resource::<StudioState>().scale_drag.is_none());
