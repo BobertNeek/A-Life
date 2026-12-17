@@ -1,0 +1,62 @@
+[package]
+name = "bevy_ferracotta"
+default-run = "ferracotta"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "3D creature creator for Bevy with procedural animation, coat painting and Blender import and export"
+keywords = ["bevy", "creature", "editor", "animation", "blender"]
+categories = ["game-development", "graphics"]
+
+[features]
+default = ["editor"]
+window = [
+    "bevy/default_app", "bevy/default_platform", "bevy/png",
+    "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/zstd_c",
+]
+editor = [
+    "window", "dep:tiny-skia", "dep:png", "dep:rfd", "dep:serde", "dep:serde_json",
+    "bevy/bevy_post_process", "bevy/bevy_gizmos", "bevy/bevy_gizmos_render",
+    "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_text",
+    "bevy/bevy_sprite", "bevy/bevy_sprite_render", "bevy/bevy_picking",
+    "bevy/ui_picking", "bevy/mesh_picking", "bevy/default_font",
+]
+
+[dependencies]
+blake3 = "1.8"
+ferracotta_core = { version = "0.1.0", path = "../ferracotta_core" }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+png = { version = "0.18", optional = true }
+rfd = { version = "0.15.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+bevy = { version = "0.18", default-features = false, features = [
+    "bevy_log",
+    "bevy_core_pipeline",
+    "bevy_render",
+    "bevy_pbr",
+    "bevy_gltf",
+] }
+
+[[bin]]
+name = "ferracotta"
+path = "src/main.rs"
+required-features = ["editor"]
+
+[[bin]]
+name = "ferracotta-studio"
+path = "src/gui.rs"
+required-features = ["editor"]
+test = false
+
+[[example]]
+name = "studio"
+required-features = ["editor"]
+
+[[example]]
+name = "herd"
+required-features = ["window"]
+
+[[example]]
+name = "host"
+required-features = ["window"]

@@ -8,8 +8,8 @@ use bevy::{
 };
 
 mod details;
-#[cfg(feature = "forge-creatures")]
-mod forge;
+#[cfg(feature = "ferracotta-creatures")]
+mod ferracotta;
 mod fur;
 mod motion;
 mod pregnancy;
@@ -17,8 +17,8 @@ mod shells;
 mod spring_fur;
 
 pub(super) fn install_fur(app: &mut App) {
-    #[cfg(feature = "forge-creatures")]
-    forge::install(app);
+    #[cfg(feature = "ferracotta-creatures")]
+    ferracotta::install(app);
     fur::install(app);
     spring_fur::install(app);
     pregnancy::install(app);
@@ -485,8 +485,8 @@ impl HearthlingModel {
 }
 
 pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppearanceGenome) {
-    #[cfg(feature = "forge-creatures")]
-    if forge::attach(world, root, appearance) {
+    #[cfg(feature = "ferracotta-creatures")]
+    if ferracotta::attach(world, root, appearance) {
         return;
     }
     world.init_resource::<SharedHearthlingAssets>();
@@ -549,7 +549,7 @@ pub(super) fn update_models(
     else {
         return;
     };
-    #[cfg(feature = "forge-creatures")]
+    #[cfg(feature = "ferracotta-creatures")]
     if models.is_empty() {
         return;
     }

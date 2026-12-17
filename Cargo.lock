@@ -146,7 +146,7 @@ dependencies = [
  "alife_world",
  "bevy",
  "bevy_anti_alias",
- "bevy_creature_forge",
+ "bevy_ferracotta",
  "bevy_hanabi",
  "bincode",
  "blake3",
@@ -858,19 +858,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bevy_creature_forge"
-version = "0.1.0"
-dependencies = [
- "bevy",
- "blake3",
- "creature_forge_core",
- "png",
- "rfd",
- "serde_json",
- "tiny-skia",
-]
-
-[[package]]
 name = "bevy_derive"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1015,6 +1002,20 @@ dependencies = [
  "bevy_ui_widgets",
  "bevy_window",
  "smol_str",
+]
+
+[[package]]
+name = "bevy_ferracotta"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "blake3",
+ "ferracotta_core",
+ "png",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]
@@ -2465,16 +2466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "creature_forge_core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2817,6 +2808,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "ferracotta_core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

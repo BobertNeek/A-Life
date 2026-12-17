@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "regenerate": true,
+  "operations": [
+    { "op": "rename", "name": "Cinders" },
+    {
+      "op": "coat",
+      "primary": [53, 103, 122],
+      "secondary": [27, 47, 65],
+      "accent": [232, 218, 172],
+      "iris": [255, 166, 35],
+      "surface": "terracotta",
+      "pattern": "saddle"
+    },
+    { "op": "part", "target": 7, "scale": [1.12, 1.18, 1.26], "morph": [0.18, 0.22, -0.12] },
+    { "op": "part", "target": 8, "pigment": [190, 85, 40] }
+  ]
+}

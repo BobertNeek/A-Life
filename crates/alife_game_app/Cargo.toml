@@ -88,7 +88,7 @@ blake3.workspace = true
 bincode.workspace = true
 bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
-bevy_creature_forge = { path = "../bevy_creature_forge", default-features = false, optional = true }
+bevy_ferracotta = { path = "../bevy_ferracotta", default-features = false, optional = true }
 bevy_anti_alias = { version = "=0.18.1", default-features = false, optional = true }
 bevy_hanabi = { version = "=0.18.0", default-features = false, optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
@@ -156,7 +156,8 @@ gpu-tests = [
     "alife_runtime/gpu-tests",
 ]
 vfx-hanabi = ["bevy-app", "dep:bevy_hanabi", "bevy_hanabi/3d"]
-forge-creatures = ["production-voxel-frontend", "dep:bevy_creature_forge"]
+ferracotta-creatures = ["production-voxel-frontend", "dep:bevy_ferracotta"]
+forge-creatures = ["ferracotta-creatures"] # Existing local launch configurations
 production-voxel-frontend = [
     "bevy-app",
     "bevy/jpeg",

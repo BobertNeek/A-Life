@@ -29,8 +29,9 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $FeatureList = "production-voxel-frontend"
-if (-not [string]::IsNullOrWhiteSpace($env:ALIFE_FORGE_SKIN)) {
-    $FeatureList += ",forge-creatures"
+if (-not [string]::IsNullOrWhiteSpace($env:ALIFE_FERRACOTTA_SKIN) -or
+    -not [string]::IsNullOrWhiteSpace($env:ALIFE_FORGE_SKIN)) {
+    $FeatureList += ",ferracotta-creatures"
 }
 if ($RecordPerformance -and $BuildProfile -ne "release") {
     throw "Performance recording requires the optimized release build."

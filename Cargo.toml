@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/creature_forge_core", "crates/bevy_creature_forge"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta"]
 resolver = "2"
 
 [workspace.package]
@@ -11,8 +11,8 @@ repository = "https://github.com/BobertNeek/A-Life"
 [workspace.dependencies]
 alife_storage = { path = "crates/alife_storage" }
 alife_core = { path = "crates/alife_core" }
-creature_forge_core = { path = "crates/creature_forge_core" }
-bevy_creature_forge = { path = "crates/bevy_creature_forge" }
+ferracotta_core = { path = "crates/ferracotta_core" }
+bevy_ferracotta = { path = "crates/bevy_ferracotta" }
 bevy = { version = "=0.18.0", default-features = false }
 bincode = { version = "2.0.1", features = ["serde"] }
 blake3 = "1.8.2"
@@ -89,8 +89,8 @@ opt-level = 2
 [profile.dev.package.sha2]
 opt-level = 2
 
-[profile.test.package.creature_forge_core]
+[profile.test.package.ferracotta_core]
 opt-level = 2
 
-[profile.dev.package.creature_forge_core]
+[profile.dev.package.ferracotta_core]
 opt-level = 2
