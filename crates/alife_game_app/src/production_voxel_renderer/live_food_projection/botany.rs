@@ -85,7 +85,7 @@ fn skin_roughness(image: &mut Image, multiplier: f32) {
         let v = (y as f32 + 0.5) / height as f32;
         let t = ((v - 0.22) * 2.).clamp(0., 1.).max(1. - 12. * v);
         let bloom = (extra * t * t * (3. - 2. * t)).round() as u8;
-        for texel in row.chunks_exact_mut(4) {
+        for texel in row.as_chunks_mut::<4>().0 {
             texel[1] = texel[1].saturating_add(bloom);
         }
     }

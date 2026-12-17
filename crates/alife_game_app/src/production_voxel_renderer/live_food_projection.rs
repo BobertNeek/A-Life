@@ -248,7 +248,7 @@ pub(super) fn sync_care_objects(
                 } else if a == "lantern_pear" {
                     parent.commands().spawn((
                         ChildOf(art),
-                        LanternPearLight((id % 1024) as f32 * 1.618_034),
+                        LanternPearLight((id % 1024) as f32 * std::f32::consts::GOLDEN_RATIO),
                         care_point_light(if evening { 280. } else { 0. }, 2.2, Color::srgb(1.0, 0.74, 0.34), 0.08),
                         Transform::from_xyz(0., 0.18, 0.),
                     ));

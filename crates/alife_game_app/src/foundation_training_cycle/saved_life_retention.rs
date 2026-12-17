@@ -4,6 +4,7 @@ use crate::foundation_training::food_outcome::{ownership, FoodOutcomeObservation
 use crate::gpu_live_runtime::{FoundationTrainingStep, SemanticPriorMetrics};
 use crate::{FoundationFoodOutcome, GpuCheckpointAssetStore};
 use alife_core::{BiochemistryState, MeasuredPhysiologyTransition, OrganismId, UtteranceSourceKind, Validate};
+use alife_training::native_receipt::sha256 as digest;
 use alife_training::{
     CheckpointSeedsV1, CurrentTrainingCheckpointV1, FoundationContinuationKindV1, SameIndividualProgressV1,
     MAX_CURRENT_CHECKPOINT_BYTES,
@@ -35,9 +36,6 @@ fn merge(dst: &mut Value, src: Value) {
 }
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 fn is_alive(w: &HeadlessWorld, id: OrganismId) -> bool {
     w.organism_registry().get(id).is_some_and(|r| r.lifecycle().is_alive())

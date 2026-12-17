@@ -54,7 +54,7 @@ pub(super) fn preparation_worker_count(rows: usize, available: usize) -> usize {
     )
 }
 
-pub(super) fn upload_error(error: GpuClosedLoopError) -> ScaffoldContractError {
+fn upload_error(error: GpuClosedLoopError) -> ScaffoldContractError {
     match error {
         GpuClosedLoopError::LayoutMismatch => ScaffoldContractError::GpuLayoutMismatch,
         GpuClosedLoopError::StaleOrForeignHandle => ScaffoldContractError::BrainOwnershipMismatch,
@@ -64,6 +64,42 @@ pub(super) fn upload_error(error: GpuClosedLoopError) -> ScaffoldContractError {
         GpuClosedLoopError::CapacityExceeded
         | GpuClosedLoopError::ArithmeticOverflow
         | GpuClosedLoopError::SubmissionFailed => ScaffoldContractError::NeuralBackendUnavailable,
+    }
+}
+
+impl CpuPreparationJob<'_> {
+    pub(super) fn upload(
+        &self,
+        frame: &PerceptionFrame,
+        memory_recall: &FinalizedMemoryRecall,
+    ) -> Result<GpuMemoryContextUpload, ScaffoldContractError> {
+        let slot = self.slot.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let r = slot.record();
+        let binding = alife_gpu_backend::GpuPerceptionFrameBinding {
+            perception_header_index: 0,
+            slot: r.slot,
+            slot_generation: r.slot_generation,
+            tick: frame.tick(),
+            candidate_count: frame.candidates().len() as u16,
+            base_frame_digest: frame.base_digest(),
+            context_digest: frame.context().canonical_digest(),
+            final_frame_digest: frame.frame_digest(),
+        };
+        GpuMemoryContextUpload::try_from_finalized_runtime(
+            frame,
+            memory_recall,
+            binding,
+            slot,
+            self.input.forecast_enabled,
+        )
+        .map_err(upload_error)?
+        .bind_neural_receptor_effects(self.input.canonical.receptor_effects)
+        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)
+    }
+
+    pub(super) fn prepare(&self, measure: bool) -> Result<CpuPreparationOutcome, ScaffoldContractError> {
+        catch_unwind(AssertUnwindSafe(|| prepare_cpu_row(self, measure)))
+            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)
     }
 }
 
@@ -92,28 +128,7 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
     let result = outcome.result.and_then(|prepared| {
         let started = measure.then(Instant::now);
         stage = "GPU memory upload";
-        let slot = job.slot.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let r = slot.record();
-        let binding = alife_gpu_backend::GpuPerceptionFrameBinding {
-            perception_header_index: 0,
-            slot: r.slot,
-            slot_generation: r.slot_generation,
-            tick: prepared.frame.tick(),
-            candidate_count: prepared.frame.candidates().len() as u16,
-            base_frame_digest: prepared.frame.base_digest(),
-            context_digest: prepared.frame.context().canonical_digest(),
-            final_frame_digest: prepared.frame.frame_digest(),
-        };
-        let memory_upload = GpuMemoryContextUpload::try_from_finalized_runtime(
-            &prepared.frame,
-            &prepared.memory_recall,
-            binding,
-            slot,
-            input.forecast_enabled,
-        )
-        .map_err(upload_error)?
-        .bind_neural_receptor_effects(input.canonical.receptor_effects)
-        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let memory_upload = job.upload(&prepared.frame, &prepared.memory_recall)?;
         timing.gpu_upload_wall_ns = timing.gpu_upload_wall_ns.saturating_add(started.map_or(0, elapsed_ns));
         Ok(PreparedCpuFrame { frame: prepared.frame, memory_recall: prepared.memory_recall, memory_upload })
     });

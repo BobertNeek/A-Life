@@ -47,26 +47,14 @@ impl MemoryChannelPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn target_latent_lane_start(&self) -> u32 {
-        self.target_latent_lane_start
-    }
-    pub const fn family_value_lane_start(&self) -> u32 {
-        self.family_value_lane_start
-    }
-    pub const fn decoder_input_stride(&self) -> u32 {
-        self.decoder_input_stride
-    }
-    pub const fn max_candidate_gain(&self) -> f32 {
-        self.max_candidate_gain
-    }
-    pub const fn memory_decoder_synapse_count(&self) -> u32 {
-        self.memory_decoder_synapse_count
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        schema_version: u16,
+        target_latent_lane_start: u32,
+        family_value_lane_start: u32,
+        decoder_input_stride: u32,
+        max_candidate_gain: f32,
+        memory_decoder_synapse_count: u32,
+        canonical_digest: [u64; 4],
     }
     pub const fn synapses_per_family(&self) -> u32 {
         self.memory_decoder_synapse_count / Self::FAMILY_COUNT

@@ -60,7 +60,7 @@ fn vine_mesh(source: &Mesh, vigor: f32) -> Option<Mesh> {
     };
     let indices: Vec<_> = source.try_indices().ok()?.iter().collect();
     let (mut back, mut blades) = (Vec::new(), vec![false; pts.len()]);
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         if tri.iter().any(|&i| uv[i][1] > 0.) {
             for &i in tri.iter().rev() {
                 blades[i] = true;

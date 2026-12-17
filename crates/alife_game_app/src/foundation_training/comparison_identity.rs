@@ -1,9 +1,10 @@
 //! Read-only comparison evidence. Never replace the ordinary world identity.
 use alife_core::{Blake3Digest, FoundationWeightAsset};
+use alife_training::native_receipt::sha256 as sha;
+use alife_training::native_receipt::sha256_file;
 use alife_world::{
     HeadlessFreshFoundationCheckpointComparisonSignatureV1, HeadlessPolicyWeightComparisonSignatureV1, HeadlessWorld,
 };
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,13 +57,12 @@ pub(super) fn initial_identity(
     if admitted != asset {
         return Err(super::invalid().into());
     }
-    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
     Ok(FoundationProbeComparisonIdentityV1 {
         schema_version: 1,
         exclusion: "subject_n2048_policy_weights_v1".into(),
         world: world.policy_weight_comparison_signature_v1(subject)?,
         policy_asset_digest: asset.digest(),
         policy_sha256: sha(&asset.encode_canonical()?),
-        executable_sha256: sha(&std::fs::read(std::env::current_exe()?)?),
+        executable_sha256: sha256_file(std::env::current_exe()?)?,
     })
 }

@@ -199,7 +199,7 @@ fn v11_player_actions_execute_live_school_and_managed_breeding() {
     let before_stale_world =
         runtime.world_snapshot().canonical_signature_digest().expect("canonical world signature before stale breeding");
     let stale_breeding = alife_world::HabitatBreedingReceipt { tick: Tick::ZERO, ..breeding.clone() };
-    assert!(runtime.apply_managed_breed_receipt(stale_breeding, OrganismId(3), 0xBEEF_1301).is_err());
+    assert!(runtime.apply_managed_breed_receipt(stale_breeding, OrganismId(4), 0xBEEF_1301).is_err());
     assert_eq!(
         runtime.world_snapshot().canonical_signature_digest().expect("canonical world signature after stale breeding"),
         before_stale_world
@@ -208,8 +208,11 @@ fn v11_player_actions_execute_live_school_and_managed_breeding() {
     let child_id = runtime
         .execute_managed_breed(breeding)
         .expect("managed breeding must execute through the live runtime executor");
-    assert_eq!(child_id, OrganismId(3));
+    // The external teacher already owns ID 3, even without a resident brain.
+    assert_eq!(child_id, OrganismId(4));
     let child_world = runtime.world_snapshot();
+    let teacher_entity = child_world.entity_id("teacher").unwrap();
+    assert_eq!(child_world.entity(teacher_entity).unwrap().organism_id, Some(OrganismId(3)));
     let child = child_world.organism_registry().get(child_id).expect("live managed-breeding child record");
     assert!(child.archive().birth_manifest_digest().is_some());
     assert_eq!(runtime.lineage_archive_manifest_count().unwrap(), Some(3));

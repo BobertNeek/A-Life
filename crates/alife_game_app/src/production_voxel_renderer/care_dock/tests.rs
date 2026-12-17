@@ -39,7 +39,7 @@ fn reference(kind: StableVoxelRefKind, id: Option<WorldEntityId>) -> StableVoxel
     StableVoxelObjectRef { kind, stable_id: id, chunk: VoxelChunkCoord::for_tile(16, tile), tile: Some(tile) }
 }
 
-fn ux() -> Fvr05ProductionUxStateResource {
+pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResource {
     let profile = ProductionFrontendProfileId::MinimumSettings30x30;
     Fvr05ProductionUxStateResource {
         settings: Fvr05ProductionUxSettings {

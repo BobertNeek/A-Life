@@ -310,18 +310,11 @@ mod gpu {
 
     #[test]
     fn n2048_gpu_adamw_and_speech_payload_train_and_export() {
-        let cap = BrainCapacityClass::n2048();
-        let genome = BrainGenome::scaffold(0xA11F_2048, cap.id());
-        let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
-        let foundation = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-        let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
-            &genome,
-            &cap,
-            &dev,
-            SensorProfile::GroundedObjectSlotsV1,
-            &foundation,
-        )
-        .unwrap();
+        // Export uses the current trainable ABI. Migrated v1 assets are bound
+        // to their source digest and cannot represent a changed policy.
+        let source = n2048_handoff().admit().unwrap();
+        let phenotype = source.phenotype;
+        let foundation = source.foundation;
         let n = phenotype.neuron_count() as usize;
         let chosen = phenotype
             .synapses()
@@ -404,6 +397,7 @@ mod gpu {
         }
         let exported = trainer.export_candidate(TrainingStageManifest::new(1, 1, 1)).unwrap();
         exported.validate_against(&phenotype).unwrap();
+        assert_eq!(exported.weights(), after);
     }
 
     #[test]

@@ -198,6 +198,10 @@ fn paused_sanctuary(label: &str, population: u16) -> (App, PathBuf, PathBuf, bev
     launch.graphics_backend = "existing".to_string();
     launch.dry_run = true;
     launch.ui_settings_path = Some(root.join("player-ui.json"));
+    let mut settings = alife_game_app::PlayerSettings::with_hardware(None, None, None, launch.profile_id);
+    settings.display.resolution = launch.resolution;
+    settings.accessibility.reduced_motion = true;
+    settings.save_atomic(&alife_game_app::default_player_settings_path_for_launch(&launch)).unwrap();
 
     let (mut app, _) = build_production_voxel_frontend_app_shell_with_runtime(&launch, created.runtime)
         .expect("production graphical/runtime app");
@@ -208,8 +212,8 @@ fn paused_sanctuary(label: &str, population: u16) -> (App, PathBuf, PathBuf, bev
         .world_mut()
         .spawn((bevy::window::Window { focused: true, ..Default::default() }, bevy::window::PrimaryWindow))
         .id();
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion = true;
     app.update();
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion);
     press_key(&mut app, KeyCode::Enter);
 
     let reached_meaningful_state = (0..384).any(|_| {
@@ -222,6 +226,13 @@ fn paused_sanctuary(label: &str, population: u16) -> (App, PathBuf, PathBuf, bev
     assert!(reached_meaningful_state, "canonical New Game must reach an ordinary sealed production GPU tick");
 
     press_key(&mut app, KeyCode::KeyP);
+    // A tick dispatched before Pause still owns the runtime until its frame is published.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !alife_game_app::bevy_shell::authoritative_worker_idle_for_test(&app) {
+        assert!(std::time::Instant::now() < deadline, "worker did not finish the last running tick");
+        std::thread::sleep(Duration::from_millis(2));
+        app.update();
+    }
     assert!(
         app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused,
         "manual save starts from a bounded paused state"

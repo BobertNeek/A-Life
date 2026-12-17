@@ -81,6 +81,33 @@ impl ResidentAuthority {
         Ok(())
     }
 }
+
+/// The same research identity selects the schema on save and cold admission.
+/// Validate mode compatibility separately so malformed combinations still fail.
+fn research_schema(
+    joint: Option<u16>,
+    coverage: Option<u16>,
+    maze: Option<u16>,
+    navigation: Option<u16>,
+) -> Option<u16> {
+    Some(match (navigation, maze, coverage, joint) {
+        (Some(1..=3), _, _, _) => 20,
+        (_, Some(1), _, _) => 19,
+        (_, _, Some(3), _) => 18,
+        (_, _, Some(2), _) => 17,
+        (_, _, Some(_), _) => 16,
+        (_, _, _, Some(14 | 15)) => 15,
+        (_, _, _, Some(12 | 13)) => 14,
+        (_, _, _, Some(10 | 11)) => 13,
+        (_, _, _, Some(8 | 9)) => 12,
+        (_, _, _, Some(6 | 7)) => 10,
+        (_, _, _, Some(4 | 5)) => 9,
+        (_, _, _, Some(1)) => 8,
+        (_, _, _, Some(_)) => 7,
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CpuReplayEvent {
     event: SleepReplayEvent,
@@ -1110,6 +1137,31 @@ impl CpuCanonicalHost {
         self.enable_joint_mode(founder, if apply_projection { 14 } else { 15 })
     }
 
+    /// The expected checkpoint is the original with only the approved fields
+    /// changed. Verify every serialized byte, including float signs, then reuse
+    /// the comparison buffer to check the native cold restore.
+    fn validate_fork(
+        expected: CpuCanonicalCheckpoint,
+        after: CpuCanonicalCheckpoint,
+        founder: &CpuFoundationTrainer,
+        changed: &'static str,
+        cold_changed: &'static str,
+    ) -> Result<(), CpuHostError> {
+        let mut bytes = serde_json::to_vec(&expected)?;
+        drop(expected);
+        let actual = serde_json::to_vec(&after)?;
+        if bytes != actual {
+            return Err(CpuHostError::State(changed));
+        }
+        bytes.clear();
+        let cold = Self::from_checkpoint(after, founder)?;
+        serde_json::to_writer(&mut bytes, &cold.checkpoint(founder)?)?;
+        if bytes != actual {
+            return Err(CpuHostError::State(cold_changed));
+        }
+        Ok(())
+    }
+
     fn validate_navigation_fork(
         before: CpuCanonicalCheckpoint,
         after: CpuCanonicalCheckpoint,
@@ -1282,7 +1334,7 @@ impl CpuCanonicalHost {
         founder: &CpuFoundationTrainer,
     ) -> Result<Self, CpuHostError> {
         self.validate_founder(founder)?;
-        let before = self.checkpoint(founder)?;
+        let mut before = self.checkpoint(founder)?;
         if before.schema_version != 18
             || self.maze_program2346.is_some()
             || self.candidate_opportunity_coverage2313 != Some(3)
@@ -1293,16 +1345,15 @@ impl CpuCanonicalHost {
         let mut next = self.clone();
         next.maze_program2346 = Some(1);
         let after = next.checkpoint(founder)?;
-        let mut norm = after.clone();
-        norm.schema_version = before.schema_version;
-        norm.maze_program2346 = None;
-        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
-            return Err(CpuHostError::State("maze attachment changed retained state"));
-        }
-        let cold = Self::from_checkpoint(after.clone(), founder)?;
-        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
-            return Err(CpuHostError::State("maze cold attachment mismatch"));
-        }
+        before.schema_version = after.schema_version;
+        before.maze_program2346 = after.maze_program2346;
+        Self::validate_fork(
+            before,
+            after,
+            founder,
+            "maze attachment changed retained state",
+            "maze cold attachment mismatch",
+        )?;
         Ok(next)
     }
 
@@ -1317,20 +1368,19 @@ impl CpuCanonicalHost {
         {
             return Err(CpuHostError::State("active opportunity requires CP17 coverage2 without intent"));
         }
-        let before = self.checkpoint(founder)?;
+        let mut before = self.checkpoint(founder)?;
         let mut next = self.clone();
         next.candidate_opportunity_coverage2313 = Some(3);
         let after = next.checkpoint(founder)?;
-        let mut normalized = after.clone();
-        normalized.schema_version = before.schema_version;
-        normalized.candidate_opportunity_coverage2313 = before.candidate_opportunity_coverage2313;
-        if serde_json::to_vec(&normalized)? != serde_json::to_vec(&before)? {
-            return Err(CpuHostError::State("active opportunity attachment changed state"));
-        }
-        let cold = Self::from_checkpoint(after.clone(), founder)?;
-        if serde_json::to_vec(&cold.checkpoint(founder)?)? != serde_json::to_vec(&after)? {
-            return Err(CpuHostError::State("active opportunity cold attachment changed state"));
-        }
+        before.schema_version = after.schema_version;
+        before.candidate_opportunity_coverage2313 = after.candidate_opportunity_coverage2313;
+        Self::validate_fork(
+            before,
+            after,
+            founder,
+            "active opportunity attachment changed state",
+            "active opportunity cold attachment changed state",
+        )?;
         Ok(next)
     }
 
@@ -1347,20 +1397,19 @@ impl CpuCanonicalHost {
         {
             return Err(CpuHostError::State("Approach feedback requires CP16 coverage1 mode14/15 Slots"));
         }
-        let before = self.checkpoint(founder)?;
+        let mut before = self.checkpoint(founder)?;
         let mut next = self.clone();
         next.candidate_opportunity_coverage2313 = Some(2);
         let after = next.checkpoint(founder)?;
-        let mut normalized = after.clone();
-        normalized.schema_version = before.schema_version;
-        normalized.candidate_opportunity_coverage2313 = before.candidate_opportunity_coverage2313;
-        if serde_json::to_vec(&normalized)? != serde_json::to_vec(&before)? {
-            return Err(CpuHostError::State("Approach feedback fork changed acquired state"));
-        }
-        let cold = Self::from_checkpoint(after.clone(), founder)?;
-        if serde_json::to_vec(&cold.checkpoint(founder)?)? != serde_json::to_vec(&after)? {
-            return Err(CpuHostError::State("Approach feedback fork cold validation changed state"));
-        }
+        before.schema_version = after.schema_version;
+        before.candidate_opportunity_coverage2313 = after.candidate_opportunity_coverage2313;
+        Self::validate_fork(
+            before,
+            after,
+            founder,
+            "Approach feedback fork changed acquired state",
+            "Approach feedback fork cold validation changed state",
+        )?;
         Ok(next)
     }
 
@@ -1378,15 +1427,13 @@ impl CpuCanonicalHost {
         {
             return Err(CpuHostError::State("candidate adapter requires unchanged mode14/15 Slots policy"));
         }
-        let before = serde_json::to_value(self.checkpoint(founder)?)?;
+        let before = self.checkpoint(founder)?;
         self.candidate_opportunity_coverage2313 = Some(1);
         let result = (|| {
-            let mut old = before;
-            let mut new = serde_json::to_value(self.checkpoint(founder)?)?;
-            old.as_object_mut().unwrap().remove("schema_version");
-            new.as_object_mut().unwrap().remove("schema_version");
-            new.as_object_mut().unwrap().remove("candidate_opportunity_coverage2313");
-            if serde_json::to_vec(&old)? != serde_json::to_vec(&new)? {
+            let mut normalized = self.checkpoint(founder)?;
+            normalized.schema_version = before.schema_version;
+            normalized.candidate_opportunity_coverage2313 = None;
+            if serde_json::to_vec(&before)? != serde_json::to_vec(&normalized)? {
                 return Err(CpuHostError::State("candidate adapter attachment changed retained state"));
             }
             Ok(())
@@ -1457,22 +1504,21 @@ impl CpuCanonicalHost {
         if serde_json::to_vec(&old)? != serde_json::to_vec(&normalized)? {
             return Err(CpuHostError::State("readout calibration changed optimizer or checkpoint metadata"));
         }
-        let before = self.checkpoint(previous)?;
+        let mut before = self.checkpoint(previous)?;
         let mut staged = self.clone();
         staged.founder_weight_digest = weight_digest(next)?;
         if staged.founder_weight_digest == self.founder_weight_digest {
             return Err(CpuHostError::State("readout calibration requires distinct policy digest"));
         }
         let after = staged.checkpoint(next)?;
-        let mut normalized_after = after.clone();
-        normalized_after.founder_weight_digest = before.founder_weight_digest;
-        if serde_json::to_vec(&before)? != serde_json::to_vec(&normalized_after)? {
-            return Err(CpuHostError::State("readout calibration changed retained state"));
-        }
-        let cold = Self::from_checkpoint(after.clone(), next)?;
-        if serde_json::to_vec(&cold.checkpoint(next)?)? != serde_json::to_vec(&after)? {
-            return Err(CpuHostError::State("readout calibration cold restore changed retained state"));
-        }
+        before.founder_weight_digest = after.founder_weight_digest;
+        Self::validate_fork(
+            before,
+            after,
+            next,
+            "readout calibration changed retained state",
+            "readout calibration cold restore changed retained state",
+        )?;
         *self = staged;
         Ok(())
     }
@@ -1495,19 +1541,18 @@ impl CpuCanonicalHost {
                 return Err(CpuHostError::State("age-policy fork cannot revive dead residents"));
             }
         }
-        let before = self.checkpoint(founder)?;
+        let mut before = self.checkpoint(founder)?;
         let mut fork = self.clone();
         fork.world = self.world.fork_without_age_death_for_research()?;
         let after = fork.checkpoint(founder)?;
-        let mut normalized = after.clone();
-        normalized.world.world.disable_age_death = before.world.world.disable_age_death;
-        if serde_json::to_vec(&before)? != serde_json::to_vec(&normalized)? {
-            return Err(CpuHostError::State("age-policy fork changed retained state beyond flag"));
-        }
-        let cold = Self::from_checkpoint(after.clone(), founder)?;
-        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
-            return Err(CpuHostError::State("age-policy fork cold restore changed state"));
-        }
+        before.world.world.disable_age_death = after.world.world.disable_age_death;
+        Self::validate_fork(
+            before,
+            after,
+            founder,
+            "age-policy fork changed retained state beyond flag",
+            "age-policy fork cold restore changed state",
+        )?;
         Ok(fork)
     }
 
@@ -1692,32 +1737,19 @@ impl CpuCanonicalHost {
             candidate_opportunity_coverage2313: self.candidate_opportunity_coverage2313,
             joint_membership2177: self.joint_membership2177,
             terminal_context2135: self.terminal_context2135.clone(),
-            schema_version: if matches!(self.experienced_navigation2349, Some(1..=3)) {
-                20
-            } else if self.maze_program2346 == Some(1) {
-                19
-            } else if self.candidate_opportunity_coverage2313 == Some(3) {
-                18
-            } else if self.candidate_opportunity_coverage2313 == Some(2) {
-                17
-            } else if self.candidate_opportunity_coverage2313.is_some() {
-                16
-            } else if self.joint_membership2177.is_some() {
-                match self.joint_membership2177 {
-                    Some(1) => 8,
-                    Some(4 | 5) => 9,
-                    Some(6 | 7) => 10,
-                    Some(8 | 9) => 12,
-                    Some(10 | 11) => 13,
-                    Some(12 | 13) => 14,
-                    Some(14 | 15) => 15,
-                    _ => 7,
+            schema_version: research_schema(
+                self.joint_membership2177,
+                self.candidate_opportunity_coverage2313,
+                self.maze_program2346,
+                self.experienced_navigation2349,
+            )
+            .unwrap_or_else(|| {
+                if self.residents.values().any(|r| r.memory_readout.is_some()) {
+                    5
+                } else {
+                    terminal_host_checkpoint_schema2135(self.terminal_context2135.is_some())
                 }
-            } else if self.residents.values().any(|r| r.memory_readout.is_some()) {
-                5
-            } else {
-                terminal_host_checkpoint_schema2135(self.terminal_context2135.is_some())
-            },
+            }),
             phenotype_hash: self.phenotype_hash,
             founder_weight_digest: self.founder_weight_digest,
             sampling_seed: self.sampling_seed,
@@ -1740,20 +1772,15 @@ impl CpuCanonicalHost {
                 "version1 CPU checkpoint lacks tracked-object identity; exact private-life restore requires version2",
             ));
         }
+        let expected_schema = research_schema(
+            checkpoint.joint_membership2177,
+            checkpoint.candidate_opportunity_coverage2313,
+            checkpoint.maze_program2346,
+            checkpoint.experienced_navigation2349,
+        );
         if let Some(version) = checkpoint.candidate_opportunity_coverage2313 {
             if !matches!(version, 1..=3)
-                || checkpoint.schema_version
-                    != if matches!(checkpoint.experienced_navigation2349, Some(1..=3)) {
-                        20
-                    } else if checkpoint.maze_program2346 == Some(1) {
-                        19
-                    } else {
-                        match version {
-                            3 => 18,
-                            2 => 17,
-                            _ => 16,
-                        }
-                    }
+                || Some(checkpoint.schema_version) != expected_schema
                 || !matches!(checkpoint.joint_membership2177, Some(14 | 15))
                 || founder.phenotype().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
             {
@@ -1811,31 +1838,7 @@ impl CpuCanonicalHost {
         let has_readout = checkpoint.residents.iter().any(|r| r.memory_readout.is_some());
         if let Some(version) = checkpoint.joint_membership2177 {
             if !matches!(version, 1..=15)
-                || checkpoint.schema_version
-                    != match version {
-                        1 => 8,
-                        4 | 5 => 9,
-                        6 | 7 => 10,
-                        8 | 9 => 12,
-                        10 | 11 => 13,
-                        12 | 13 => 14,
-                        14 | 15 => {
-                            if matches!(checkpoint.experienced_navigation2349, Some(1..=3)) {
-                                20
-                            } else if checkpoint.maze_program2346 == Some(1) {
-                                19
-                            } else if checkpoint.candidate_opportunity_coverage2313 == Some(3) {
-                                18
-                            } else if checkpoint.candidate_opportunity_coverage2313 == Some(2) {
-                                17
-                            } else if checkpoint.candidate_opportunity_coverage2313.is_some() {
-                                16
-                            } else {
-                                15
-                            }
-                        }
-                        _ => 7,
-                    }
+                || Some(checkpoint.schema_version) != expected_schema
                 || has_readout
                 || checkpoint.terminal_context2135.is_some()
             {
@@ -2911,7 +2914,9 @@ impl CpuSleepCycle<'_> {
                     self.predictor,
                     self.topology,
                 )?;
-                let structural = structural_sleep_evidence(p, &evidence.batch);
+                let structural = evidence.batch.structural_evidence(p, true, |index| {
+                    p.synapses().get(index).map(|synapse| (synapse.source(), synapse.target()))
+                });
                 self.v11.apply_structural_phase(&structural)?;
                 let mut topology = self.v11.checkpoint();
                 topology.pending_lifetime_synapse = None;
@@ -3155,60 +3160,4 @@ fn resident_authority(
         Some(channels) => json_digest(b"ALIFE-CPU-CHANNEL-TERMINAL-PRIVATE-V1", &(ordinary, channels))?,
     };
     Ok(ResidentAuthority { brain, memory: active_bank.active_bank_digest, sampling_seed, sampling_counter })
-}
-
-fn structural_sleep_evidence(p: &BrainPhenotype, replay: &BoundedReplayBatch) -> Vec<alife_core::CoactivationEvidence> {
-    let active = replay
-        .synapse_spans
-        .iter()
-        .filter_map(|span| {
-            let start = usize::try_from(span.sample_start).ok()?;
-            let count = usize::try_from(span.sample_count).ok()?;
-            let samples = replay.eligibility_samples.get(start..start.checked_add(count)?)?;
-            let eligibility =
-                samples.iter().map(|sample| u32::from(sample.eligibility_q15.unsigned_abs())).max().unwrap_or(0);
-            if eligibility == 0 {
-                return None;
-            }
-            let synapse = p.synapses().get(usize::try_from(span.local_synapse_id).ok()?)?;
-            Some((synapse.source(), synapse.target(), eligibility))
-        })
-        .take(32)
-        .collect::<Vec<_>>();
-
-    let Some(&(source, target, eligibility)) = active.first() else { return Vec::new() };
-    // Only the proposed pairs need a membership test. Keep their replay order and
-    // multiplicity, even if two successive proposals target the same synapse.
-    let proposals = active.windows(2).map(|pair| (pair[0].0, pair[1].1, pair[0].2));
-    let fallback = (1..=8_u32).map(|offset| {
-        let count = p.neuron_count();
-        (source, (target % count).wrapping_add(offset) % count, eligibility)
-    });
-    let mut missing: std::collections::BTreeSet<_> = proposals
-        .clone()
-        .chain(fallback.clone())
-        .filter(|(from, to, _)| from != to)
-        .map(|(from, to, _)| (from, to))
-        .collect();
-    for edge in p.synapses() {
-        missing.remove(&(edge.source(), edge.target()));
-        if missing.is_empty() {
-            return Vec::new();
-        }
-    }
-    let evidence = |(source, target, eligibility)| {
-        missing.contains(&(source, target)).then_some(CoactivationEvidence {
-            region: 0,
-            source,
-            target,
-            coactivation: 1,
-            eligibility,
-            concept_gap_support: 0,
-        })
-    };
-    let mut result: Vec<_> = proposals.filter_map(evidence).collect();
-    if result.is_empty() {
-        result.extend(fallback.filter_map(evidence).take(1));
-    }
-    result
 }

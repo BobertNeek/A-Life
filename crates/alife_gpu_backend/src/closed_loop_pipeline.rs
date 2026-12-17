@@ -33,9 +33,19 @@ enum BatchLifecycleStage {
     EligibilityRecorded,
 }
 
-pub(crate) struct GpuTimedFastPlasticityResult {
-    pub records: Vec<GpuFastPlasticityCommitRecord>,
-    pub timestamp_delta_ticks: u64,
+/// Borrow a mapped result in place. Release the view before unmapping, even
+/// when a malformed row causes an early return from the decoder.
+fn decode_readback<T>(
+    buffer: &wgpu::Buffer,
+    bytes: u64,
+    decode: impl FnOnce(&[u32]) -> Result<T, GpuClosedLoopError>,
+) -> Result<T, GpuClosedLoopError> {
+    let result = {
+        let view = buffer.slice(..bytes).get_mapped_range();
+        decode(bytemuck::cast_slice(&view))
+    };
+    buffer.unmap();
+    result
 }
 
 pub(crate) struct GpuTimestampQueryResources<'a> {
@@ -51,6 +61,32 @@ impl<'a> GpuTimestampQueryResources<'a> {
         readback_buffer: &'a wgpu::Buffer,
     ) -> Self {
         Self { query_set, resolve_buffer, readback_buffer }
+    }
+
+    pub(crate) fn begin(&self, encoder: &mut wgpu::CommandEncoder) {
+        let _timestamp_start = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("closed-loop-fast-plasticity-timestamp-start"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: self.query_set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: None,
+            }),
+        });
+    }
+
+    pub(crate) fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
+        {
+            let _timestamp_end = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("closed-loop-fast-plasticity-timestamp-end"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: self.query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(1),
+                }),
+            });
+        }
+        encoder.resolve_query_set(self.query_set, 0..2, self.resolve_buffer, 0);
+        encoder.copy_buffer_to_buffer(self.resolve_buffer, 0, self.readback_buffer, 0, 16);
     }
 }
 
@@ -1152,6 +1188,18 @@ pub(crate) struct GpuCompactMapTicket {
 }
 
 impl GpuCompactMapTicket {
+    pub(crate) fn register(command: &wgpu::CommandBuffer, buffer: &wgpu::Buffer, bytes: u64) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        command.map_buffer_on_submit(buffer, wgpu::MapMode::Read, 0..bytes, move |result| {
+            let _ = sender.send(result);
+        });
+        Self { receiver }
+    }
+
+    pub(crate) fn wait_for_mapping(self) -> bool {
+        matches!(self.receiver.recv(), Ok(Ok(())))
+    }
+
     pub(crate) fn mapping_succeeded(self) -> bool {
         matches!(self.receiver.try_recv(), Ok(Ok(())))
     }
@@ -2169,6 +2217,7 @@ impl GpuClosedLoopPipelines {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_fast_plasticity_chunk(
         &self,
         device: &wgpu::Device,
@@ -2177,20 +2226,7 @@ impl GpuClosedLoopPipelines {
         buffers: &GpuFixedClassArenaBuffers,
         entries: &[GpuFastPlasticityBatchEntry<'_>],
         prepared: &PreparedFastPlasticityChunk,
-    ) -> Result<(), GpuClosedLoopError> {
-        self.encode_fast_plasticity_chunk_inner(device, queue, encoder, buffers, entries, prepared, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_fast_plasticity_chunk_inner(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        buffers: &GpuFixedClassArenaBuffers,
-        entries: &[GpuFastPlasticityBatchEntry<'_>],
-        prepared: &PreparedFastPlasticityChunk,
-        timestamp: Option<GpuTimestampQueryResources<'_>>,
+        timestamp: Option<&GpuTimestampQueryResources<'_>>,
     ) -> Result<(), GpuClosedLoopError> {
         #[cfg(feature = "gpu-tests")]
         let fault_buffer = if let Some(faults) = &prepared.faults {
@@ -2232,15 +2268,8 @@ impl GpuClosedLoopPipelines {
         let neural = buffers.neural_buffers();
         queue.write_buffer(neural[4], 0, bytemuck::cast_slice(&prepared.dispatch_words));
         queue.write_buffer(neural[5], 0, bytemuck::cast_slice(&prepared.frame_words));
-        if let Some(ts) = &timestamp {
-            let _timestamp_start = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("closed-loop-fast-plasticity-timestamp-start"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set: ts.query_set,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: None,
-                }),
-            });
+        if let Some(ts) = timestamp {
+            ts.begin(encoder);
         }
         let stages = [
             ("closed-loop-initialize-fast-plasticity-pass", &self.kernels.initialize_fast_plasticity_pipeline, 1),
@@ -2300,19 +2329,8 @@ impl GpuClosedLoopPipelines {
                 pass.dispatch_workgroups(groups, prepared.rows, 1);
             }
         }
-        if let Some(ts) = &timestamp {
-            {
-                let _timestamp_end = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("closed-loop-fast-plasticity-timestamp-end"),
-                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                        query_set: ts.query_set,
-                        beginning_of_pass_write_index: None,
-                        end_of_pass_write_index: Some(1),
-                    }),
-                });
-            }
-            encoder.resolve_query_set(ts.query_set, 0..2, ts.resolve_buffer, 0);
-            encoder.copy_buffer_to_buffer(ts.resolve_buffer, 0, ts.readback_buffer, 0, 16);
+        if let Some(ts) = timestamp {
+            ts.finish(encoder);
         }
         for (row, entry) in entries.iter().enumerate() {
             encoder.copy_buffer_to_buffer(
@@ -2332,16 +2350,22 @@ impl GpuClosedLoopPipelines {
         entries: &[GpuFastPlasticityBatchEntry<'_>],
         readback_bytes: usize,
     ) -> Result<Vec<GpuFastPlasticityCommitRecord>, GpuClosedLoopError> {
+        decode_readback(buffers.compact_readback(), readback_bytes as u64, |words| {
+            self.decode_fast_plasticity_records(entries, words)
+        })
+    }
+
+    fn decode_fast_plasticity_records(
+        &mut self,
+        entries: &[GpuFastPlasticityBatchEntry<'_>],
+        words: &[u32],
+    ) -> Result<Vec<GpuFastPlasticityCommitRecord>, GpuClosedLoopError> {
         macro_rules! malformed {
             ($receipt:expr) => {{
                 self.last_fast_plasticity_malformed = Some($receipt);
                 return Err(GpuClosedLoopError::MalformedUpload);
             }};
         }
-        let mapped = buffers.compact_readback().slice(..readback_bytes as u64).get_mapped_range();
-        let words = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
-        drop(mapped);
-        buffers.compact_readback().unmap();
         if words.len() != entries.len() * GPU_FAST_PLASTICITY_COMMIT_WORDS {
             return Err(GpuClosedLoopError::SubmissionFailed);
         }
@@ -2453,74 +2477,6 @@ impl GpuClosedLoopPipelines {
         }
         Ok(records)
     }
-}
-
-impl GpuClosedLoopPipelines {
-    pub(crate) fn apply_fast_plasticity(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        buffers: &GpuFixedClassArenaBuffers,
-        entries: &[GpuFastPlasticityBatchEntry<'_>],
-        timestamp: GpuTimestampQueryResources<'_>,
-        submission_started: &mut bool,
-    ) -> Result<GpuTimedFastPlasticityResult, GpuClosedLoopError> {
-        *submission_started = false;
-        let prepared = self.prepare_fast_plasticity_chunk(buffers, entries)?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("closed-loop-fast-plasticity-batch"),
-        });
-        self.encode_fast_plasticity_chunk_inner(
-            device,
-            queue,
-            &mut encoder,
-            buffers,
-            entries,
-            &prepared,
-            Some(GpuTimestampQueryResources::new(
-                timestamp.query_set,
-                timestamp.resolve_buffer,
-                timestamp.readback_buffer,
-            )),
-        )?;
-        let command_buffer = encoder.finish();
-        let (sender, receiver) = mpsc::channel();
-        command_buffer.map_buffer_on_submit(
-            buffers.compact_readback(),
-            wgpu::MapMode::Read,
-            0..prepared.readback_bytes as u64,
-            move |result| {
-                let _ = sender.send(result);
-            },
-        );
-        let (timestamp_sender, timestamp_receiver) = mpsc::channel();
-        command_buffer.map_buffer_on_submit(timestamp.readback_buffer, wgpu::MapMode::Read, 0..16, move |result| {
-            let _ = timestamp_sender.send(result);
-        });
-        *submission_started = true;
-        let submission = queue.submit(Some(command_buffer));
-        if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err()
-            || receiver.recv().ok().and_then(Result::ok).is_none()
-            || timestamp_receiver.recv().ok().and_then(Result::ok).is_none()
-        {
-            buffers.compact_readback().unmap();
-            timestamp.readback_buffer.unmap();
-            return Err(GpuClosedLoopError::SubmissionFailed);
-        }
-        let timestamp_mapped = timestamp.readback_buffer.slice(..16).get_mapped_range();
-        let timestamp_begin =
-            u64::from_le_bytes(timestamp_mapped[0..8].try_into().map_err(|_| GpuClosedLoopError::SubmissionFailed)?);
-        let timestamp_end =
-            u64::from_le_bytes(timestamp_mapped[8..16].try_into().map_err(|_| GpuClosedLoopError::SubmissionFailed)?);
-        drop(timestamp_mapped);
-        timestamp.readback_buffer.unmap();
-        let Some(timestamp_delta_ticks) = timestamp_end.checked_sub(timestamp_begin).filter(|ticks| *ticks != 0) else {
-            buffers.compact_readback().unmap();
-            return Err(GpuClosedLoopError::SubmissionFailed);
-        };
-        let records = self.decode_mapped_fast_plasticity_chunk(buffers, entries, prepared.readback_bytes)?;
-        Ok(GpuTimedFastPlasticityResult { records, timestamp_delta_ticks })
-    }
 
     pub(crate) fn discard_pending_eligibility(
         &mut self,
@@ -2625,29 +2581,19 @@ impl GpuClosedLoopPipelines {
             selection_bytes,
         );
         let command_buffer = encoder.finish();
-        let (sender, receiver) = mpsc::channel();
-        command_buffer.map_buffer_on_submit(
-            buffers.compact_readback(),
-            wgpu::MapMode::Read,
-            0..selection_bytes,
-            move |result| {
-                let _ = sender.send(result);
-            },
-        );
+        let mapping = GpuCompactMapTicket::register(&command_buffer, buffers.compact_readback(), selection_bytes);
         let submission = queue.submit(Some(command_buffer));
         if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err()
-            || receiver.recv().ok().and_then(Result::ok).is_none()
+            || !mapping.wait_for_mapping()
         {
             return Err(GpuClosedLoopError::SubmissionFailed);
         }
-        let mapped = buffers.compact_readback().slice(..selection_bytes).get_mapped_range();
-        let words = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
-        drop(mapped);
-        buffers.compact_readback().unmap();
-        let discard_words = std::mem::size_of::<GpuEligibilityDiscardRecord>() / 4;
-        let record = GpuEligibilityDiscardRecord::from_words(
-            words.get(..discard_words).ok_or(GpuClosedLoopError::SubmissionFailed)?,
-        )?;
+        let record = decode_readback(buffers.compact_readback(), selection_bytes, |words| {
+            let discard_words = std::mem::size_of::<GpuEligibilityDiscardRecord>() / 4;
+            GpuEligibilityDiscardRecord::from_words(
+                words.get(..discard_words).ok_or(GpuClosedLoopError::SubmissionFailed)?,
+            )
+        })?;
         if record.schema_version != u32::from(SchemaVersions::CURRENT.learning.raw())
             || record.slot != slot.record().slot
             || record.slot_generation != slot.record().slot_generation
@@ -2835,16 +2781,7 @@ impl GpuClosedLoopPipelines {
         self.validate_buffers_and_dispatch(buffers, batch)?;
         self.authority.require_stage(batch.authority_nonce, BatchLifecycleStage::EligibilityRecorded)?;
         let readback_bytes = self.readback_bytes(buffers, batch)?;
-        let (sender, receiver) = mpsc::channel();
-        command_buffer.map_buffer_on_submit(
-            buffers.compact_readback(),
-            wgpu::MapMode::Read,
-            0..readback_bytes,
-            move |result| {
-                let _ = sender.send(result);
-            },
-        );
-        Ok(GpuCompactMapTicket { receiver })
+        Ok(GpuCompactMapTicket::register(command_buffer, buffers.compact_readback(), readback_bytes))
     }
 
     pub(crate) fn register_selector_diagnostic_mapping(
@@ -2854,11 +2791,7 @@ impl GpuClosedLoopPipelines {
         batch: &GpuActiveBatchUpload,
     ) -> Result<GpuCompactMapTicket, GpuClosedLoopError> {
         let bytes = batch.selector_diagnostic_bytes()?;
-        let (sender, receiver) = mpsc::channel();
-        command_buffer.map_buffer_on_submit(readback, wgpu::MapMode::Read, 0..bytes, move |result| {
-            let _ = sender.send(result);
-        });
-        Ok(GpuCompactMapTicket { receiver })
+        Ok(GpuCompactMapTicket::register(command_buffer, readback, bytes))
     }
 
     pub(crate) fn decode_mapped_selector_diagnostics(
@@ -2867,10 +2800,13 @@ impl GpuClosedLoopPipelines {
         batch: &GpuActiveBatchUpload,
     ) -> Result<Vec<GpuSelectorLogitCapture>, GpuClosedLoopError> {
         let bytes = batch.selector_diagnostic_bytes()?;
-        let mapped = readback.slice(..bytes).get_mapped_range();
-        let words: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
-        drop(mapped);
-        readback.unmap();
+        decode_readback(readback, bytes, |words| Self::decode_selector_diagnostics(batch, words))
+    }
+
+    fn decode_selector_diagnostics(
+        batch: &GpuActiveBatchUpload,
+        words: &[u32],
+    ) -> Result<Vec<GpuSelectorLogitCapture>, GpuClosedLoopError> {
         let logit_words = batch
             .headers
             .iter()
@@ -2981,7 +2917,7 @@ impl GpuClosedLoopPipelines {
         Ok(captures)
     }
 
-    /// Copies and validates compact GPU records but deliberately leaves the
+    /// Decodes and validates compact GPU records but deliberately leaves the
     /// class active-side authority unchanged until `commit_validated_batch`.
     pub(crate) fn decode_validate_mapped_records(
         &mut self,
@@ -3006,16 +2942,9 @@ impl GpuClosedLoopPipelines {
         batch: &GpuActiveBatchUpload,
         mut diagnostic: Option<&mut GpuDecodeMappedRecordsDiagnostic>,
     ) -> Result<GpuValidatedClassBatch, GpuClosedLoopError> {
-        if let Err(error) = self.validate_buffers_and_dispatch(buffers, batch) {
-            if matches!(error, GpuClosedLoopError::SubmissionFailed) {
-                if let Some(diagnostic) = diagnostic.as_deref_mut() {
-                    diagnostic.substage = Some(GpuDecodeMappedRecordsSubstage::AuthorityPoisoned);
-                }
-            }
-            return Err(error);
-        }
-        if let Err(error) =
-            self.authority.require_stage(batch.authority_nonce, BatchLifecycleStage::EligibilityRecorded)
+        if let Err(error) = self
+            .validate_buffers_and_dispatch(buffers, batch)
+            .and_then(|_| self.authority.require_stage(batch.authority_nonce, BatchLifecycleStage::EligibilityRecorded))
         {
             if matches!(error, GpuClosedLoopError::SubmissionFailed) {
                 if let Some(diagnostic) = diagnostic.as_deref_mut() {
@@ -3025,12 +2954,20 @@ impl GpuClosedLoopPipelines {
             return Err(error);
         }
         let readback_bytes = self.readback_bytes(buffers, batch)?;
-        let mapped = buffers.compact_readback().slice(..readback_bytes).get_mapped_range();
-        let words: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
-        drop(mapped);
-        buffers.compact_readback().unmap();
-        let row_words = GPU_CLOSED_LOOP_TICK_READBACK_BYTES / 4;
-        let expected_words = batch.row_count() * row_words;
+        decode_readback(buffers.compact_readback(), readback_bytes, |words| {
+            self.decode_compact_records(batch, words, readback_bytes, diagnostic)
+        })
+    }
+
+    fn decode_compact_records(
+        &mut self,
+        batch: &GpuActiveBatchUpload,
+        words: &[u32],
+        readback_bytes: u64,
+        mut diagnostic: Option<&mut GpuDecodeMappedRecordsDiagnostic>,
+    ) -> Result<GpuValidatedClassBatch, GpuClosedLoopError> {
+        const ROW_WORDS: usize = GPU_CLOSED_LOOP_TICK_READBACK_BYTES / 4;
+        let expected_words = batch.row_count() * ROW_WORDS;
         if words.len() != expected_words {
             if let Some(diagnostic) = diagnostic.as_deref_mut() {
                 diagnostic.substage = Some(GpuDecodeMappedRecordsSubstage::CompactWordCount);
@@ -3043,7 +2980,7 @@ impl GpuClosedLoopPipelines {
         let mut records = Vec::with_capacity(batch.row_count());
         let mut speech_payloads = Vec::with_capacity(batch.row_count());
         let mut factorized_motor_candidates = Vec::with_capacity(batch.row_count());
-        for (index, row) in words.chunks_exact(row_words).enumerate() {
+        for (index, row) in words.as_chunks::<ROW_WORDS>().0.iter().enumerate() {
             records.push(GpuSelectionRecord::from_words(&row[..selection_words])?);
             let speech_record = GpuSpeechPayloadRecord::from_words(&row[selection_words..])?;
             let mode = *batch.joint_motor_modes.get(index).ok_or(GpuClosedLoopError::MalformedUpload)?;

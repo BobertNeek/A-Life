@@ -3,6 +3,7 @@ use super::*;
 use crate::foundation_training_cycle::{
     admit_native_cpu_care_collection_seed, admit_native_cpu_care_seed, read_native_cpu_care_evidence as read_raw_ev,
 };
+use alife_training::native_receipt::sha256_file;
 use alife_training::{FoundationTrainerCheckpoint, FoundationTrainingBackendV1, PpoValueHeadCheckpoint};
 use std::{collections::BTreeSet, io::Write, path::Component};
 
@@ -316,7 +317,7 @@ fn verify_pin_map(dir: &Path, pins: &Map<String, Value>, allow_coop: bool) -> Re
         if let Some(ref b) = base {
             ok(p.canonicalize()?.starts_with(b), "pinned path escaped")?;
         }
-        ok(exp.as_str() == Some(sha(&fs::read(p)?).as_str()), "pinned bytes changed")?;
+        ok(exp.as_str() == Some(sha256_file(p)?.as_str()), "pinned bytes changed")?;
     }
     Ok(())
 }

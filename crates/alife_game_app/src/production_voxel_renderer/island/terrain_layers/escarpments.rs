@@ -438,7 +438,7 @@ fn escarpments_ribs_cliffs_and_gorge_stones_are_watertight_and_bounded() {
         tris += stone.indices.len() / 3;
         verts += stone.positions.len();
         let mut edges = BTreeMap::new();
-        for f in stone.indices.chunks_exact(3) {
+        for f in stone.indices.as_chunks::<3>().0 {
             let p = |i: usize| stone.positions[f[i] as usize];
             let area = (Vec3::from_array(p(1)) - Vec3::from_array(p(0)))
                 .cross(Vec3::from_array(p(2)) - Vec3::from_array(p(0)));
@@ -455,7 +455,7 @@ fn escarpments_ribs_cliffs_and_gorge_stones_are_watertight_and_bounded() {
     for r in [0.15, 0.66, 0.68, 1.65] {
         let (mut s, c, mut edges) = (Stone::default(), CHUTES[0].impact, BTreeMap::new());
         s.river_stone(c, r, 827);
-        for f in s.indices.chunks_exact(3) {
+        for f in s.indices.as_chunks::<3>().0 {
             let at = |i: usize| Vec3::from_array(s.positions[f[i] as usize]) - c;
             assert!(at(0).dot(at(1).cross(at(2))) > 0.);
             for i in 0..3 {
@@ -473,7 +473,7 @@ fn escarpments_ribs_cliffs_and_gorge_stones_are_watertight_and_bounded() {
             && g.indices.len() / 3 < 32_000
             && g.normals.iter().all(|n| Vec3::from_array(*n).is_normalized())
     );
-    for f in g.indices.chunks_exact(3) {
+    for f in g.indices.as_chunks::<3>().0 {
         let at = |i: usize| Vec3::from_array(g.positions[f[i] as usize]);
         assert!((at(1) - at(0)).cross(at(2) - at(0)).dot(Vec3::from_array(g.normals[f[0] as usize])) > 0.);
     }

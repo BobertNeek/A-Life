@@ -359,6 +359,10 @@ impl MemorySidecarState {
         for record in bank.candidate_store.records.values_mut() {
             record.organism_id_raw = organism_id.raw();
             record.tracked_object_id_raw = 0;
+            // Receipts prove contacts and actions by the original organism in
+            // its world. Keep the learned values, never relabel that evidence.
+            record.outcome_contact = None;
+            record.executed_actions_json = None;
         }
         bank.candidate_store.last_sequence_by_organism.clear();
         if previous_sequence != 0 {

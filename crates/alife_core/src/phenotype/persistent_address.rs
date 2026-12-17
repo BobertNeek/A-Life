@@ -102,14 +102,10 @@ pub struct PersistentDecoderAddressEntry {
 }
 
 impl PersistentDecoderAddressEntry {
-    pub const fn address(&self) -> PersistentDecoderAddress {
-        self.address
-    }
-    pub const fn synapse_address(&self) -> PersistentSynapseAddress {
-        self.synapse_address
-    }
-    pub const fn packed_synapse_index(&self) -> u32 {
-        self.packed_synapse_index
+    copy_getters! {
+        address: PersistentDecoderAddress,
+        synapse_address: PersistentSynapseAddress,
+        packed_synapse_index: u32,
     }
 }
 

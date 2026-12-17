@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     allocate_checkpoint_output, archive_metadata_is_reparse_point, checkpoint_decode_plan,
-    decode_checkpoint_page_bounded, digest_bytes, digest_hex, integrity, write_content_addressed, ArchiveError,
+    decode_checkpoint_page_bounded, digest_bytes, integrity, write_content_addressed, ArchiveError,
     CheckpointDecodeBudget, CheckpointDecodePlan, LineageLibrary, TEMP_SEQUENCE,
 };
 
@@ -196,7 +196,7 @@ impl LineageLibrary {
         digest: Blake3Digest,
         entries: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<(), ArchiveError> {
-        let manifest_path = format!("manifests/{}.json", digest_hex(digest));
+        let manifest_path = format!("manifests/{digest}.json");
         let manifest_bytes = fs::read(self.config.root.join(&manifest_path))?;
         if digest_bytes(&manifest_bytes) != digest {
             return Err(integrity("creature manifest digest mismatch"));
@@ -215,9 +215,9 @@ impl LineageLibrary {
         ];
         if let Some(life) = &manifest.life {
             if let ArchiveCheckpointDisposition::Stored(cp) = &life.checkpoint {
-                let cp_root = format!("checkpoints/{}", digest_hex(cp.digest));
+                let cp_root = format!("checkpoints/{}", cp.digest);
                 for (i, page) in cp.pages.iter().enumerate() {
-                    let path = format!("{cp_root}/{i:08}-{}.zst", digest_hex(page.digest));
+                    let path = format!("{cp_root}/{i:08}-{}.zst", page.digest);
                     let bytes = fs::read(self.config.root.join(&path))?;
                     if bytes.len() != page.compressed_bytes as usize || digest_bytes(&bytes) != page.digest {
                         return Err(integrity("learned checkpoint page digest mismatch"));
@@ -235,7 +235,7 @@ impl LineageLibrary {
             }
         }
         for asset in assets.into_iter().flatten() {
-            let path = format!("assets/{}/payload.bin", digest_hex(asset.digest));
+            let path = format!("assets/{}/payload.bin", asset.digest);
             let bytes = fs::read(self.config.root.join(&path))?;
             if bytes.len() as u64 != asset.size_bytes || digest_bytes(&bytes) != asset.digest {
                 return Err(integrity("archive asset digest mismatch"));
@@ -751,7 +751,7 @@ fn validate_manifest_graph(
     referenced: &mut BTreeSet<String>,
     budget: &mut CheckpointDecodeBudget,
 ) -> Result<(), ArchiveError> {
-    let manifest_path = format!("manifests/{}.json", digest_hex(expected_digest));
+    let manifest_path = format!("manifests/{expected_digest}.json");
     let entry =
         entries.get(manifest_path.as_str()).ok_or_else(|| integrity("selected creature manifest is missing"))?;
     if entry.digest != expected_digest {
@@ -771,7 +771,7 @@ fn validate_manifest_graph(
     .into_iter()
     .flatten()
     {
-        let path = format!("assets/{}/payload.bin", digest_hex(asset.digest));
+        let path = format!("assets/{}/payload.bin", asset.digest);
         let actual = entries.get(path.as_str()).ok_or_else(|| integrity("bundle asset is missing"))?;
         if actual.bytes.len() as u64 != asset.size_bytes || actual.digest != asset.digest {
             return Err(integrity("bundle asset does not match its manifest"));
@@ -783,9 +783,9 @@ fn validate_manifest_graph(
     }
     if let Some(ArchiveCheckpointDisposition::Stored(cp)) = manifest.life.as_ref().map(|l| &l.checkpoint) {
         let plan = checkpoint_decode_plan(cp)?;
-        let cp_hex = digest_hex(cp.digest);
+        let cp_hex = cp.digest.to_string();
         for (i, page) in cp.pages.iter().enumerate() {
-            let path = format!("checkpoints/{cp_hex}/{i:08}-{}.zst", digest_hex(page.digest));
+            let path = format!("checkpoints/{cp_hex}/{i:08}-{}.zst", page.digest);
             let actual = entries.get(path.as_str()).ok_or_else(|| integrity("checkpoint page is missing"))?;
             if actual.bytes.len() != page.compressed_bytes as usize || actual.digest != page.digest {
                 return Err(integrity("checkpoint page does not match its manifest"));
@@ -835,7 +835,7 @@ fn decode_checkpoint_from_entries(
     budget.charge(plan)?;
     let mut out = allocate_checkpoint_output(plan)?;
     for (i, page) in cp.pages.iter().enumerate() {
-        let path = format!("checkpoints/{cp_hex}/{i:08}-{}.zst", digest_hex(page.digest));
+        let path = format!("checkpoints/{cp_hex}/{i:08}-{}.zst", page.digest);
         let entry = entries.get(path.as_str()).ok_or_else(|| integrity("checkpoint page is missing"))?;
         out.extend_from_slice(&decode_checkpoint_page_bounded(&entry.bytes, page)?);
     }

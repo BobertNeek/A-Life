@@ -290,7 +290,7 @@ fn build_room_replay(
     }
     let activations: Vec<f32> = act_bits.iter().copied().map(f32::from_bits).collect();
     let (mut activity_ema, mut metabolic_load) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for pair in parts.neuron_homeostasis_bits.chunks_exact(2) {
+    for pair in parts.neuron_homeostasis_bits.as_chunks::<2>().0 {
         activity_ema.push(f32::from_bits(pair[0]));
         metabolic_load.push(f32::from_bits(pair[1]));
     }

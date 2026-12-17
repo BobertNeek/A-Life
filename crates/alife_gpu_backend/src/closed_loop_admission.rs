@@ -198,7 +198,7 @@ impl GpuRuntimeBudget {
 
     /// Synthetic admission limits for developer contract fixtures; no adapter
     /// is requested and this budget is not hardware admission evidence.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn minimum_for_testing(
         profile: GpuRuntimeProfile,
         execution: &BrainExecutionBudget,
@@ -432,6 +432,8 @@ pub enum GpuAllocationEventKind {
     AdmitFromRetainedSlot = 2,
     ReleaseToRetainedSlot = 3,
     ReleaseAndDropEmptyChunk = 4,
+    /// A single transaction replaces all residents using previously free slots.
+    ReplaceCuratedCohort = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,10 +506,25 @@ impl GpuAllocationEventReceipt {
                     && self.physical_allocated_after_bytes < self.physical_allocated_before_bytes
                     && self.physical_unused_after_bytes <= self.physical_unused_before_bytes
             }
+            value if value == GpuAllocationEventKind::ReplaceCuratedCohort as u16 => {
+                // All new residents must fit before any old slot is retired.
+                // The net change can have either sign, or be zero. No arena,
+                // shared allocation or alignment padding changes at cutover.
+                let before = self.logical_committed_before_bytes.checked_add(self.physical_unused_before_bytes);
+                let after = self.logical_committed_after_bytes.checked_add(self.physical_unused_after_bytes);
+                self.class_id_raw == BrainCapacityClass::N512_ID.raw()
+                    && self.logical_committed_after_bytes > 0
+                    && self.logical_committed_after_bytes <= self.physical_unused_before_bytes
+                    && self.physical_allocated_after_bytes == self.physical_allocated_before_bytes
+                    && self.physical_shared_after_bytes == self.physical_shared_before_bytes
+                    && before == after
+                    && before
+                        .and_then(|bytes| bytes.checked_add(self.physical_shared_before_bytes))
+                        .is_some_and(|bytes| bytes <= self.physical_allocated_before_bytes)
+            }
             _ => false,
         };
         if self.schema_version != ADMISSION_SCHEMA_VERSION
-            || !(1..=4).contains(&self.event_kind_raw)
             || self.handle_generation == 0
             || !transition_is_valid
             || self.event_digest != self.recompute_digest()

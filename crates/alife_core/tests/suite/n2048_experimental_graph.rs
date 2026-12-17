@@ -30,6 +30,18 @@ fn distances(p: &BrainPhenotype, source: u32) -> Vec<usize> {
 }
 #[test]
 fn experimental_native_graph_covers_grounded_inputs_and_exact_budgets() {
+    for capacity in BrainCapacityClass::supported_classes() {
+        let bytes = serde_json::to_vec(&capacity).unwrap();
+        let decoded: BrainCapacityClass = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        assert_eq!(decoded.canonical_digest(), capacity.canonical_digest());
+        let canonical = serde_json::to_value(capacity).unwrap();
+        for (field, limit) in canonical["execution"].as_object().unwrap() {
+            let mut forged = canonical.clone();
+            forged["execution"][field] = (limit.as_u64().unwrap() ^ 1).into();
+            assert!(serde_json::from_value::<BrainCapacityClass>(forged).is_err(), "{field}");
+        }
+    }
     let (p, _) = compile();
     assert_eq!(p.neuron_count(), 2048);
     assert_eq!(p.synapses().len(), 32768);
@@ -117,10 +129,20 @@ fn experimental_identity_roundtrips_but_never_admits_as_default_foundation() {
         &asset
     )
     .is_err());
+    // A candidate must replace the procedural weights without moving any addresses.
+    let mut weights = asset.weights().to_vec();
+    let changed = weights.iter().position(|w| *w != 0.0).unwrap();
+    weights[changed] *= 0.5;
+    let asset = FoundationWeightAsset::from_trained_weights(&new, weights, asset.manifest().training_stage()).unwrap();
     let (bound, bound_inputs) =
         PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(g.clone(), d.clone(), asset.clone())
             .unwrap();
     asset.validate_against(&bound).unwrap();
+    assert_ne!(bound.synapses()[changed].genetic_weight(), new.synapses()[changed].genetic_weight());
+    assert_eq!(bound.persistent_address_map(), new.persistent_address_map());
+    assert_eq!(bound.route_abi_digest(), new.route_abi_digest());
+    assert_eq!(bound.plasticity_abi_digest(), new.plasticity_abi_digest());
+    assert_eq!(bound.recompute_phenotype_hash().unwrap(), bound.phenotype_hash());
     assert!(bound.synapses().iter().zip(asset.weights()).all(|(s, w)| s.genetic_weight().to_bits() == w.to_bits()));
     let round_inputs: PhenotypeCompilerInputs =
         serde_json::from_slice(&serde_json::to_vec(&bound_inputs).unwrap()).unwrap();

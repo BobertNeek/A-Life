@@ -1,5 +1,6 @@
 //! Admission/migration for the one durable fresh-cohort checkpoint.
 use super::*;
+use alife_training::native_receipt::sha256 as sha;
 pub use alife_training::SameIndividualProgressV1;
 use alife_training::{CheckpointSeedsV1, CurrentTrainingCheckpointV1};
 use serde_json::{json, Value};
@@ -24,9 +25,6 @@ pub use new_life::{
     check_new_individual_retained_neural, check_new_individual_training_life,
 };
 
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(bytes)?;

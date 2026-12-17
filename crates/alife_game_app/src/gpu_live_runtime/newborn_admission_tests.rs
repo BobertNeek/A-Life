@@ -171,15 +171,19 @@ impl GpuSleepConsolidationDriver for PassiveSleepDriver {
 fn archived_newborn_runtime(label: &str) -> (GpuLiveBrainRuntime, PathBuf) {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let archive_root = std::env::temp_dir().join(format!("alife-gpu-newborn-{label}-{}-{nonce}", std::process::id()));
-    let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-        .expect("in-process GPU backend");
+    (open_newborn_runtime(&archive_root), archive_root)
+}
+
+#[cfg(feature = "gpu-tests")]
+fn open_newborn_runtime(archive_root: &std::path::Path) -> GpuLiveBrainRuntime {
+    let backend = GpuClosedLoopBackend::new_test_session().expect("in-process GPU backend");
     let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
         backend,
         ready_parent_world(),
         SEED,
         BrainScaleTier::Nano512,
         SensorProfile::PrivilegedAffordanceV1,
-        LineageLibraryConfig::profile_default(&archive_root),
+        LineageLibraryConfig::profile_default(archive_root),
         "task-4.3b1-newborn",
         ArchiveLearnedCapturePolicy::GeneticOnly,
     )
@@ -187,7 +191,7 @@ fn archived_newborn_runtime(label: &str) -> (GpuLiveBrainRuntime, PathBuf) {
     for parent in PARENTS {
         runtime.request_recovery_sleep(parent).unwrap();
     }
-    (runtime, archive_root)
+    runtime
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -265,6 +269,12 @@ fn failed_newborn_admission_publishes_nothing_and_retry_reuses_manifest() {
         .unwrap()
         .expect("birth was archived before injected GPU admission failure");
     assert_eq!(runtime.lineage_archive_manifest_count().unwrap(), Some(archive_count_before + 1));
+    // The injected backend loss is terminal. Recreate the deterministic
+    // pre-birth session against the same archive and retry on a fresh backend.
+    assert!(runtime.backend.ensure_neural_actions_available().is_err());
+    drop(runtime);
+    let mut runtime = open_newborn_runtime(&archive_root);
+    assert_eq!(runtime.world.canonical_signature_digest().unwrap(), before);
     runtime.tick_with_sleep_driver(&mut PassiveSleepDriver).unwrap();
     assert_eq!(assert_admitted_newborn(&runtime, birth_tick), retained);
     assert_eq!(runtime.lineage_archive_manifest_count().unwrap(), Some(archive_count_before + 1));

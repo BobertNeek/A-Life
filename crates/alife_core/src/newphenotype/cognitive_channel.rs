@@ -38,14 +38,10 @@ impl CognitiveChannelExtensionV1 {
         value.validate_contract()?;
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn source_identity(&self) -> FoundationGeneticIdentity {
-        self.source_identity
-    }
-    pub const fn action_candidate_credit_profile(&self) -> ActionCandidateCreditProfileV1 {
-        self.action_candidate_credit_profile
+    copy_getters! {
+        schema_version: u16,
+        source_identity: FoundationGeneticIdentity,
+        action_candidate_credit_profile: ActionCandidateCreditProfileV1,
     }
     pub(crate) fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) {
         digest.write_u16(self.schema_version);
@@ -100,35 +96,21 @@ impl CognitiveChannelPlanV1 {
         value.canonical_digest = value.recompute_digest();
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn decoder_synapse_start(&self) -> u32 {
-        self.decoder_synapse_start
-    }
-    pub const fn decoder_synapse_count(&self) -> u32 {
-        self.decoder_synapse_count
-    }
-    pub const fn input_lane_start(&self) -> u16 {
-        self.input_lane_start
-    }
-    pub const fn input_lane_count(&self) -> u16 {
-        self.input_lane_count
+    copy_getters! {
+        schema_version: u16,
+        decoder_synapse_start: u32,
+        decoder_synapse_count: u32,
+        input_lane_start: u16,
+        input_lane_count: u16,
     }
     pub const fn input_lane_end(&self) -> u16 {
         self.input_lane_start + self.input_lane_count
     }
-    pub const fn family_count(&self) -> u8 {
-        self.family_count
-    }
-    pub const fn decoder_head_raw(&self) -> u32 {
-        self.decoder_head_raw
-    }
-    pub const fn projection_role_raw(&self) -> u8 {
-        self.projection_role_raw
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        family_count: u8,
+        decoder_head_raw: u32,
+        projection_role_raw: u8,
+        canonical_digest: [u64; 4],
     }
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_shape()?;

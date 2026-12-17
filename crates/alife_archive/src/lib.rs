@@ -861,7 +861,7 @@ impl LineageLibrary {
         for row in rows {
             let (digest_text, source_run_id, org_text, genome_text, is_life_raw, death_text) = row?;
             let digest = parse_digest_hex(&digest_text)?;
-            if digest_hex(digest) != digest_text {
+            if digest.to_string() != digest_text {
                 return Err(integrity("archive index contains a noncanonical manifest digest"));
             }
             validate_run_id(&source_run_id)?;
@@ -920,7 +920,7 @@ impl LineageLibrary {
             let stem =
                 path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| integrity("invalid manifest file name"))?;
             let digest = parse_digest_hex(stem)?;
-            if digest_hex(digest) != stem {
+            if digest.to_string() != stem {
                 return Err(integrity("manifest path does not use canonical digest spelling"));
             }
             let checked = checked_archive_path(archive_root, &path)?;
@@ -969,7 +969,7 @@ impl LineageLibrary {
     pub(crate) fn read_archive_asset(&self, r: &ArchiveAssetRef) -> Result<Vec<u8>, ArchiveError> {
         r.validate_contract()?;
         let root = canonical_archive_root(&self.config.root)?;
-        let path = root.join("assets").join(digest_hex(r.digest)).join("payload.bin");
+        let path = root.join("assets").join(r.digest.to_string()).join("payload.bin");
         let bytes = fs::read(&checked_archive_path(&root, &path)?.canonical_path)?;
         if checked_byte_len(bytes.len())? != r.size_bytes || digest_bytes(&bytes) != r.digest {
             return Err(integrity(format!("archive asset digest mismatch at {}", path.display())));
@@ -1075,7 +1075,7 @@ impl LineageLibrary {
         archive_root: &Path,
         digest: Blake3Digest,
     ) -> Result<(Vec<u8>, CreatureArchiveManifest), ArchiveError> {
-        let path = archive_root.join("manifests").join(format!("{}.json", digest_hex(digest)));
+        let path = archive_root.join("manifests").join(format!("{digest}.json"));
         let bytes = fs::read(&checked_archive_path(archive_root, &path)?.canonical_path)?;
         if digest_bytes(&bytes) != digest {
             return Err(integrity("creature manifest digest mismatch"));
@@ -1088,10 +1088,10 @@ impl LineageLibrary {
     pub fn read_checkpoint(&self, r: &ArchiveCheckpointRef) -> Result<Vec<u8>, ArchiveError> {
         let plan = checkpoint_decode_plan(r)?;
         let archive_root = canonical_archive_root(&self.config.root)?;
-        let root = archive_root.join("checkpoints").join(digest_hex(r.digest));
+        let root = archive_root.join("checkpoints").join(r.digest.to_string());
         let mut out = allocate_checkpoint_output(plan)?;
         for (i, page) in r.pages.iter().enumerate() {
-            let path = root.join(format!("{i:08}-{}.zst", digest_hex(page.digest)));
+            let path = root.join(format!("{i:08}-{}.zst", page.digest));
             let checked = checked_archive_path(&archive_root, &path)?;
             out.extend_from_slice(&read_checkpoint_page_bounded(&checked.canonical_path, page)?);
         }
@@ -1262,7 +1262,7 @@ impl LineageLibrary {
             let digest = digest_bytes(&bytes);
             let stem =
                 path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| integrity("invalid manifest file name"))?;
-            if stem != digest_hex(digest) {
+            if stem != digest.to_string() {
                 return Err(integrity("manifest path does not match content digest"));
             }
             let manifest: CreatureArchiveManifest = serde_json::from_slice(&bytes)?;
@@ -1299,7 +1299,7 @@ impl LineageLibrary {
         }
         let digest = digest_bytes(bytes);
         let root = canonical_archive_root(&self.config.root)?;
-        let dest = root.join("assets").join(digest_hex(digest)).join("payload.bin");
+        let dest = root.join("assets").join(digest.to_string()).join("payload.bin");
         write_archive_content_addressed(&root, &root.join("staging"), &dest, bytes)?;
         Ok(ArchiveAssetRef { kind, digest, size_bytes: bytes.len() as u64 })
     }
@@ -1308,7 +1308,7 @@ impl LineageLibrary {
         let bytes = serde_json::to_vec(manifest)?;
         let digest = digest_bytes(&bytes);
         let root = canonical_archive_root(&self.config.root)?;
-        let dest = root.join("manifests").join(format!("{}.json", digest_hex(digest)));
+        let dest = root.join("manifests").join(format!("{digest}.json"));
         write_archive_content_addressed(&root, &root.join("staging"), &dest, &bytes)?;
         Ok(digest)
     }
@@ -1368,7 +1368,7 @@ impl LineageLibrary {
             pages: page_refs,
         };
         checkpoint_decode_plan(&reference)?;
-        let dest = self.config.root.join("checkpoints").join(digest_hex(digest));
+        let dest = self.config.root.join("checkpoints").join(digest.to_string());
         if retention != ArchiveCheckpointRetention::Pinned {
             let used: u64 = self.connection.query_row(
                 "SELECT COALESCE(SUM(compressed_bytes),0) FROM (SELECT digest,MAX(compressed_bytes) AS compressed_bytes FROM checkpoint_manifests GROUP BY digest)",
@@ -1385,14 +1385,13 @@ impl LineageLibrary {
             self.read_checkpoint(&reference)?;
         } else {
             let staged = self.config.root.join("staging").join(format!(
-                "checkpoint-{}-{}-{}",
-                digest_hex(digest),
+                "checkpoint-{digest}-{}-{}",
                 std::process::id(),
                 TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&staged)?;
             for (i, (p, c)) in reference.pages.iter().zip(&compressed_pages).enumerate() {
-                alife_storage::write(staged.join(format!("{i:08}-{}.zst", digest_hex(p.digest))), c)?;
+                alife_storage::write(staged.join(format!("{i:08}-{}.zst", p.digest)), c)?;
             }
             let cleanup = || -> Result<(), ArchiveError> {
                 let root = canonical_archive_root(&self.config.root)?;
@@ -1497,8 +1496,8 @@ fn collect_target_observations(
 
 fn prepared_payload_path(root: &Path, dest: PreparedPayloadDestination, digest: Blake3Digest) -> PathBuf {
     match dest {
-        PreparedPayloadDestination::Asset(_) => root.join("assets").join(digest_hex(digest)).join("payload.bin"),
-        PreparedPayloadDestination::Manifest => root.join("manifests").join(format!("{}.json", digest_hex(digest))),
+        PreparedPayloadDestination::Asset(_) => root.join("assets").join(digest.to_string()).join("payload.bin"),
+        PreparedPayloadDestination::Manifest => root.join("manifests").join(format!("{digest}.json")),
     }
 }
 
@@ -1705,7 +1704,7 @@ fn stage_composite_payloads(
     let mut idx = 0_u64;
     for p in payloads {
         for &dest in &p.destinations {
-            let staged_path = batch_staging.join(format!("payload-{idx:08}-{}", digest_hex(p.digest)));
+            let staged_path = batch_staging.join(format!("payload-{idx:08}-{}", p.digest));
             idx = idx.checked_add(1).ok_or_else(|| integrity("composite staging file index overflow"))?;
             let mut file = OpenOptions::new().create_new(true).write(true).open(&staged_path)?;
             publications.push(StagedCompositePublication {
@@ -2135,7 +2134,7 @@ fn index_composite_manifest_transaction(
     if manifest.life.is_some() || digest_bytes(&serde_json::to_vec(manifest)?) != digest {
         return Err(integrity("composite batch can index only an exact birth manifest"));
     }
-    let hex = digest_hex(digest);
+    let hex = digest.to_string();
     let org_str = manifest.genetic.organism_id.raw().to_string();
     let gen_str = manifest.genetic.genome_id.raw().to_string();
     let key = params![hex, manifest.genetic.source_run_id, org_str, gen_str];
@@ -2390,7 +2389,7 @@ fn index_manifest_transaction(
     digest: Blake3Digest,
     manifest: &CreatureArchiveManifest,
 ) -> Result<(), ArchiveError> {
-    let hex = digest_hex(digest);
+    let hex = digest.to_string();
     tx.execute(
         "INSERT OR REPLACE INTO manifests(digest,source_run_id,organism_id,genome_id,is_life,death_tick) VALUES(?1,?2,?3,?4,?5,?6)",
         params![
@@ -2403,7 +2402,7 @@ fn index_manifest_transaction(
     {
         tx.execute(
             "INSERT OR REPLACE INTO checkpoint_manifests(digest,source_run_id,retention,compressed_bytes,manifest_digest) VALUES(?1,?2,?3,?4,?5)",
-            params![digest_hex(r.digest), manifest.genetic.source_run_id, retention_slug(r.retention), r.total_compressed_bytes, hex],
+            params![r.digest.to_string(), manifest.genetic.source_run_id, retention_slug(r.retention), r.total_compressed_bytes, hex],
         )?;
     }
     Ok(())
@@ -2516,24 +2515,6 @@ pub(crate) fn digest_bytes(bytes: &[u8]) -> Blake3Digest {
     Blake3Digest::from_bytes(*blake3::hash(bytes).as_bytes())
 }
 
-pub(crate) fn digest_hex(digest: Blake3Digest) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest.bytes() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
-}
-
 fn parse_digest_hex(value: &str) -> Result<Blake3Digest, ArchiveError> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(integrity("invalid BLAKE3-256 archive digest"));
-    }
-    let mut bytes = [0_u8; 32];
-    for (i, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
-        let text = std::str::from_utf8(chunk).map_err(|_| integrity("invalid digest UTF-8"))?;
-        bytes[i] = u8::from_str_radix(text, 16).map_err(|_| integrity("invalid digest hex"))?;
-    }
-    Ok(Blake3Digest::from_bytes(bytes))
+    value.parse().map_err(|_| integrity("invalid BLAKE3-256 archive digest"))
 }

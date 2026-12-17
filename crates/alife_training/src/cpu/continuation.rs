@@ -1,6 +1,7 @@
 //! Native CPU continuation with shared admission, full optimizer and export semantics.
 use super::*;
 use crate::{
+    native_receipt::{sha256 as hash, sha256_file},
     resolve_isolated_training_output, AdamWConfig, FoundationSerialHandoffBindingV1, FoundationTrainerCheckpoint,
     FoundationTrainingBackendV1, FoundationTrainingHandoffV1, PpoConfig, PpoValueHeadCheckpoint, StageTrainableMask,
     SERIAL_HANDOFF_BINDING_FILE, SERIAL_HANDOFF_FILE, SERIAL_HANDOFF_SOURCE_FILES,
@@ -9,7 +10,6 @@ use alife_core::*;
 use alife_runtime::canonical_preparation::foundation_construction_development;
 use alife_world::*;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -21,9 +21,6 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const RECEIPT_NAMES: [&str; 3] = ["cycle.json", "cpu-cycle.json", "group50.json"];
 
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 fn asset_digest(asset: &FoundationWeightAsset) -> String {
     asset.digest().bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -38,7 +35,7 @@ fn verify_source_dir(
     msg: &'static str,
 ) -> Result<()> {
     for (name, expected) in hashes {
-        if hash(&fs::read(previous.join(name))?) != *expected {
+        if sha256_file(previous.join(name))? != *expected {
             return Err(msg.into());
         }
     }
@@ -285,7 +282,7 @@ impl CpuCollectedEpisode {
             return Err("collector private recovery changed before seal".into());
         }
         for (name, exp) in &self.episode_hashes {
-            if hash(&fs::read(self.args.output.join(name))?) != *exp {
+            if sha256_file(self.args.output.join(name))? != *exp {
                 return Err("episode artifact changed before seal".into());
             }
         }
@@ -363,7 +360,7 @@ impl CpuCollectedEpisode {
             if !fs::symlink_metadata(&full)?.is_file() {
                 return Err("episode artifact must be a regular file".into());
             }
-            hashes.insert(name.clone(), hash(&fs::read(full)?));
+            hashes.insert(name.clone(), sha256_file(full)?);
         }
         self.episode_receipt = Some(ep);
         self.episode_hashes = hashes;
@@ -738,7 +735,7 @@ pub fn run_cpu_continuation_with_replay_execution(
     let output_hashes: BTreeMap<_, _> =
         ["training-handoff.json", "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"]
             .into_iter()
-            .map(|n| Ok((n.to_owned(), hash(&fs::read(args.output.join(n))?))))
+            .map(|n| Ok((n.to_owned(), sha256_file(args.output.join(n))?)))
             .collect::<Result<_>>()?;
     let ancestry_hashes: BTreeMap<_, _> = source_hashes
         .iter()
@@ -785,7 +782,7 @@ pub fn run_cpu_continuation_with_replay_execution(
         receipt["cpu_replay_execution"] = json!("cadence-csr");
         receipt["cpu_collection_execution"] = json!("reference");
     }
-    receipt["consumer_build"] = json!({"git_head":option_env!("ALIFE_CONSUMER_GIT_HEAD"),"git_tree":option_env!("ALIFE_CONSUMER_GIT_TREE"),"executable_sha256":std::env::current_exe().ok().and_then(|p| fs::read(p).ok()).map(|b| hash(&b))});
+    receipt["consumer_build"] = json!({"git_head":option_env!("ALIFE_CONSUMER_GIT_HEAD"),"git_tree":option_env!("ALIFE_CONSUMER_GIT_TREE"),"executable_sha256":std::env::current_exe().ok().and_then(|p| sha256_file(p).ok())});
     receipt["episode"] = episode_receipt.metadata;
     receipt["episode_artifact_sha256"] = json!(episode_hashes);
     receipt["actor_optimizer_updates"] = json!(trainer.optimizer_step() - before_actor.optimizer_step);

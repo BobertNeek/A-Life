@@ -60,20 +60,12 @@ impl N512FrozenAbiRecipe {
     pub const fn foundation_abi(&self) -> &FoundationAbiSelection {
         &self.foundation_abi
     }
-    pub const fn layout_digest(&self) -> Blake3Digest {
-        self.layout_digest
-    }
-    pub const fn address_map_digest(&self) -> Blake3Digest {
-        self.address_map_digest
-    }
-    pub const fn decoder_digest(&self) -> [u64; 4] {
-        self.decoder_digest
-    }
-    pub const fn route_abi_digest(&self) -> Blake3Digest {
-        self.route_abi_digest
-    }
-    pub const fn plasticity_abi_digest(&self) -> Blake3Digest {
-        self.plasticity_abi_digest
+    copy_getters! {
+        layout_digest: Blake3Digest,
+        address_map_digest: Blake3Digest,
+        decoder_digest: [u64; 4],
+        route_abi_digest: Blake3Digest,
+        plasticity_abi_digest: Blake3Digest,
     }
     pub const fn coordinate_genome(&self) -> &BrainGenome {
         &self.coordinate_genome
@@ -83,28 +75,30 @@ impl N512FrozenAbiRecipe {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct N512FounderProjectionReceipt {
-    schema_version: u16,
-    source_genome_id: GenomeId,
-    lineage_id: LineageId,
-    source_inputs_digest: [u64; 4],
-    foundation_id: FoundationId,
-    foundation_version: FoundationVersion,
-    compatibility_family_id: FoundationCompatibilityFamilyId,
-    capacity_class_id: BrainClassId,
-    sensor_profile: SensorProfile,
-    foundation_asset_digest: Blake3Digest,
-    coordinate_layout_digest: Blake3Digest,
-    coordinate_address_map_digest: Blake3Digest,
-    coordinate_decoder_digest: [u64; 4],
-    coordinate_route_abi_digest: Blake3Digest,
-    coordinate_plasticity_abi_digest: Blake3Digest,
-    runtime_development_digest: [u64; 4],
-    genetic_provenance_digest: [u64; 4],
-    overlay_seed: u64,
-    phenotype_hash: PhenotypeHash,
-    digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct N512FounderProjectionReceipt {
+        schema_version: u16,
+        source_genome_id: GenomeId,
+        lineage_id: LineageId,
+        source_inputs_digest: [u64; 4],
+        foundation_id: FoundationId,
+        foundation_version: FoundationVersion,
+        compatibility_family_id: FoundationCompatibilityFamilyId,
+        capacity_class_id: BrainClassId,
+        sensor_profile: SensorProfile,
+        foundation_asset_digest: Blake3Digest,
+        coordinate_layout_digest: Blake3Digest,
+        coordinate_address_map_digest: Blake3Digest,
+        coordinate_decoder_digest: [u64; 4],
+        coordinate_route_abi_digest: Blake3Digest,
+        coordinate_plasticity_abi_digest: Blake3Digest,
+        runtime_development_digest: [u64; 4],
+        genetic_provenance_digest: [u64; 4],
+        overlay_seed: u64,
+        phenotype_hash: PhenotypeHash,
+        digest: [u64; 4],
+    } => validate
 }
 
 impl N512FounderProjectionReceipt {
@@ -154,50 +148,22 @@ impl N512FounderProjectionReceipt {
         value.validate()?;
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn source_genome_id(&self) -> GenomeId {
-        self.source_genome_id
-    }
-    pub const fn lineage_id(&self) -> LineageId {
-        self.lineage_id
-    }
-    pub const fn source_inputs_digest(&self) -> [u64; 4] {
-        self.source_inputs_digest
-    }
-    pub const fn foundation_id(&self) -> FoundationId {
-        self.foundation_id
-    }
-    pub const fn foundation_version(&self) -> FoundationVersion {
-        self.foundation_version
-    }
-    pub const fn compatibility_family_id(&self) -> FoundationCompatibilityFamilyId {
-        self.compatibility_family_id
-    }
-    pub const fn capacity_class_id(&self) -> BrainClassId {
-        self.capacity_class_id
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.sensor_profile
-    }
-    pub const fn foundation_asset_digest(&self) -> Blake3Digest {
-        self.foundation_asset_digest
-    }
-    pub const fn overlay_seed(&self) -> u64 {
-        self.overlay_seed
-    }
-    pub const fn runtime_development_digest(&self) -> [u64; 4] {
-        self.runtime_development_digest
-    }
-    pub const fn genetic_provenance_digest(&self) -> [u64; 4] {
-        self.genetic_provenance_digest
-    }
-    pub const fn phenotype_hash(&self) -> PhenotypeHash {
-        self.phenotype_hash
-    }
-    pub const fn digest(&self) -> [u64; 4] {
-        self.digest
+    copy_getters! {
+        schema_version: u16,
+        source_genome_id: GenomeId,
+        lineage_id: LineageId,
+        source_inputs_digest: [u64; 4],
+        foundation_id: FoundationId,
+        foundation_version: FoundationVersion,
+        compatibility_family_id: FoundationCompatibilityFamilyId,
+        capacity_class_id: BrainClassId,
+        sensor_profile: SensorProfile,
+        foundation_asset_digest: Blake3Digest,
+        overlay_seed: u64,
+        runtime_development_digest: [u64; 4],
+        genetic_provenance_digest: [u64; 4],
+        phenotype_hash: PhenotypeHash,
+        digest: [u64; 4],
     }
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         let foundation = FoundationWeightAsset::builtin_nano512_v1(self.sensor_profile)
@@ -257,62 +223,6 @@ impl N512FounderProjectionReceipt {
         digest.write_u64(self.overlay_seed);
         write_digest4(&mut digest, self.phenotype_hash.0);
         digest.finish256()
-    }
-}
-
-impl<'de> Deserialize<'de> for N512FounderProjectionReceipt {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            source_genome_id: GenomeId,
-            lineage_id: LineageId,
-            source_inputs_digest: [u64; 4],
-            foundation_id: FoundationId,
-            foundation_version: FoundationVersion,
-            compatibility_family_id: FoundationCompatibilityFamilyId,
-            capacity_class_id: BrainClassId,
-            sensor_profile: SensorProfile,
-            foundation_asset_digest: Blake3Digest,
-            coordinate_layout_digest: Blake3Digest,
-            coordinate_address_map_digest: Blake3Digest,
-            coordinate_decoder_digest: [u64; 4],
-            coordinate_route_abi_digest: Blake3Digest,
-            coordinate_plasticity_abi_digest: Blake3Digest,
-            runtime_development_digest: [u64; 4],
-            genetic_provenance_digest: [u64; 4],
-            overlay_seed: u64,
-            phenotype_hash: PhenotypeHash,
-            digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            source_genome_id: wire.source_genome_id,
-            lineage_id: wire.lineage_id,
-            source_inputs_digest: wire.source_inputs_digest,
-            foundation_id: wire.foundation_id,
-            foundation_version: wire.foundation_version,
-            compatibility_family_id: wire.compatibility_family_id,
-            capacity_class_id: wire.capacity_class_id,
-            sensor_profile: wire.sensor_profile,
-            foundation_asset_digest: wire.foundation_asset_digest,
-            coordinate_layout_digest: wire.coordinate_layout_digest,
-            coordinate_address_map_digest: wire.coordinate_address_map_digest,
-            coordinate_decoder_digest: wire.coordinate_decoder_digest,
-            coordinate_route_abi_digest: wire.coordinate_route_abi_digest,
-            coordinate_plasticity_abi_digest: wire.coordinate_plasticity_abi_digest,
-            runtime_development_digest: wire.runtime_development_digest,
-            genetic_provenance_digest: wire.genetic_provenance_digest,
-            overlay_seed: wire.overlay_seed,
-            phenotype_hash: wire.phenotype_hash,
-            digest: wire.digest,
-        };
-        value.validate().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

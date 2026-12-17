@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionId, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, ExperienceSequenceId,
-    NeuromodulatorSample, PerceptionFrameDigest, PredictionTargetReceipt, ReplayCapturePlan, ScaffoldContractError,
-    Tick, Validate,
+    ActionId, BrainPhenotype, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder,
+    CoactivationEvidence, ExperienceSequenceId, NeuromodulatorSample, PerceptionFrameDigest, PredictionTargetReceipt,
+    ReplayCapturePlan, ScaffoldContractError, Tick, Validate,
 };
 
 pub const BOUNDED_REPLAY_BATCH_SCHEMA_VERSION: u16 = 1;
@@ -64,6 +64,71 @@ pub struct BoundedReplayBatch {
 }
 
 impl BoundedReplayBatch {
+    /// Derive bounded growth proposals from eligible replay spans. The caller
+    /// resolves local IDs against its active topology and may filter targets.
+    /// Unit coactivation denotes proposal support, not an observed firing count.
+    pub fn structural_evidence(
+        &self,
+        phenotype: &BrainPhenotype,
+        allow_fallback: bool,
+        resolve: impl Fn(usize) -> Option<(u32, u32)>,
+    ) -> Vec<CoactivationEvidence> {
+        let active = self
+            .synapse_spans
+            .iter()
+            .filter_map(|span| {
+                let start = usize::try_from(span.sample_start).ok()?;
+                let count = usize::try_from(span.sample_count).ok()?;
+                let samples = self.eligibility_samples.get(start..start.checked_add(count)?)?;
+                let eligibility =
+                    samples.iter().map(|sample| u32::from(sample.eligibility_q15.unsigned_abs())).max().unwrap_or(0);
+                if eligibility == 0 {
+                    return None;
+                }
+                let (source, target) = resolve(usize::try_from(span.local_synapse_id).ok()?)?;
+                Some((source, target, eligibility))
+            })
+            .take(32)
+            .collect::<smallvec::SmallVec<[_; 32]>>();
+
+        let Some(&(source, target, eligibility)) = active.first() else { return Vec::new() };
+        // Only the proposed pairs need a membership test. Keep their replay order and
+        // multiplicity, even if two successive proposals target the same synapse.
+        let proposals = active.array_windows::<2>().map(|[a, b]| (a.0, b.1, a.2));
+        let offsets = if allow_fallback { 8_u32 } else { 0 };
+        let fallback = (1..=offsets).map(|offset| {
+            let count = phenotype.neuron_count();
+            (source, (target % count).wrapping_add(offset) % count, eligibility)
+        });
+        let mut missing: std::collections::BTreeSet<_> = proposals
+            .clone()
+            .chain(fallback.clone())
+            .filter(|(from, to, _)| from != to)
+            .map(|(from, to, _)| (from, to))
+            .collect();
+        for edge in phenotype.synapses() {
+            missing.remove(&(edge.source(), edge.target()));
+            if missing.is_empty() {
+                return Vec::new();
+            }
+        }
+        let evidence = |(source, target, eligibility)| {
+            missing.contains(&(source, target)).then_some(CoactivationEvidence {
+                region: 0,
+                source,
+                target,
+                coactivation: 1,
+                eligibility,
+                concept_gap_support: 0,
+            })
+        };
+        let mut result: Vec<_> = proposals.filter_map(evidence).collect();
+        if result.is_empty() {
+            result.extend(fallback.filter_map(evidence).take(1));
+        }
+        result
+    }
+
     pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let mut digest = CanonicalDigestBuilder::new(REPLAY_BATCH_DIGEST_DOMAIN);
         digest.write_u16(self.schema_version);

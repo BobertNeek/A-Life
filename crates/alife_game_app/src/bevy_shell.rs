@@ -14,6 +14,12 @@ pub fn enable_authoritative_worker_for_test(app: &mut bevy::prelude::App) {
 
 #[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
 #[doc(hidden)]
+pub fn authoritative_worker_idle_for_test(app: &bevy::prelude::App) -> bool {
+    app.world().get_non_send_resource::<ProductionGpuBrainRuntimeResource>().is_some()
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[doc(hidden)]
 pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) -> String {
     let world = app.world();
     let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
@@ -556,18 +562,16 @@ fn resume_age(source: &PortableSaveFile, cached: &PortableSaveFile) -> ResumeAge
 fn prepare_production_gpu_runtime_launch(
     launch: &ProductionVoxelLaunchConfig,
     summary: &ProductionVoxelLaunchSummary,
+    source: PortableSaveFile,
 ) -> Result<(AppShellLaunchConfig, alife_world::RuntimeConfig), GameAppShellError> {
     let runtime_save_path = PathBuf::from(&summary.ui_settings.runtime_save_path);
-    let source = PortableSaveFile::from_json_file(&summary.save_path)?;
     let legacy_path = runtime_save_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(format!("{}_runtime_save.json", summary.profile_id.label()));
-    let resumed = if launch.dry_run {
-        None
-    } else if runtime_save_path.exists() {
+    let resumed = if runtime_save_path.exists() {
         Some((PortableSaveFile::from_json_file(&runtime_save_path)?, false))
-    } else if legacy_path.exists() {
+    } else if !launch.dry_run && legacy_path.exists() {
         let saved = PortableSaveFile::from_json_file(&legacy_path)?;
         (resume_age(&source, &saved) == ResumeAge::Current).then_some((saved, true))
     } else {
@@ -603,14 +607,7 @@ fn prepare_production_gpu_runtime_launch(
             crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save_path, &summary.asset_root, &existing)?;
         }
     } else {
-        let prod = crate::production_voxel_save_with_population(
-            &source,
-            &summary.asset_root,
-            summary.profile_id,
-            summary.effective_population,
-        )?
-        .with_gpu_runtime_state(summary.gpu_runtime_state.clone())?;
-        crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save_path, &summary.asset_root, &prod)?;
+        crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save_path, &summary.asset_root, &source)?;
     }
     let mut runtime_launch = launch.app_launch.clone();
     runtime_launch.save_path = runtime_save_path;
@@ -888,8 +885,8 @@ fn prepare_production_runtime(
         return Ok((admitted, summary, created.runtime));
     }
 
-    let summary = crate::run_production_voxel_frontend_preflight(launch)?;
-    let (runtime_launch, world_config) = prepare_production_gpu_runtime_launch(launch, &summary)?;
+    let (summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
+    let (runtime_launch, world_config) = prepare_production_gpu_runtime_launch(launch, &summary, save)?;
     let backend =
         alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
             .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;

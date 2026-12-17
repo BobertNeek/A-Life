@@ -66,7 +66,7 @@ impl GpuLiveBrainRuntime {
         organism_id: OrganismId,
     ) -> Result<Option<Vec<u8>>, GameAppShellError> {
         #[cfg(feature = "foundation-training")]
-        if let Some(s) = self.training_sampling {
+        if let Some(s) = self.training.sampling {
             s.validate()?;
             return Ok(Some(serde_json::to_vec(&s)?));
         }
@@ -83,11 +83,11 @@ impl GpuLiveBrainRuntime {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
         #[cfg(feature = "foundation-training")]
-        if self.training_sampling.is_some() {
+        if self.training.sampling.is_some() {
             if self.training_sampling_resume.values().any(|p| p != bytes) {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
-            self.training_sampling = Some(decode_sampling(bytes)?);
+            self.training.sampling = Some(decode_sampling(bytes)?);
         }
         self.training_sampling_resume.insert(organism_id.raw(), bytes.clone());
         Ok(())
@@ -95,7 +95,7 @@ impl GpuLiveBrainRuntime {
 
     #[cfg(feature = "foundation-training")]
     pub fn foundation_training_sampling_state(&self) -> Option<alife_gpu_backend::GpuTrainingSamplingConfig> {
-        self.training_sampling
+        self.training.sampling
     }
 
     #[cfg(feature = "foundation-training")]
@@ -162,8 +162,8 @@ impl GpuLiveBrainRuntime {
         let alive = self.world.organism_registry().get(organism_id).is_some_and(|r| r.lifecycle().is_alive());
         if !alive
             || self.foundation_training_policy_install_blocked_by_sleep(organism_id)?
-            || self.training_sampling.is_none()
-            || !self.last_foundation_training_steps.is_empty()
+            || self.training.sampling.is_none()
+            || !self.training.steps.is_empty()
             || !self.retained_learning.is_empty()
             || self.sleep_journal_publication_worker.is_some()
             || !self.pending_sleep_journal_entries.is_empty()
@@ -196,7 +196,7 @@ impl GpuLiveBrainRuntime {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
         let receptors = ResidentNeuralReceptors::compile(transition.next_phenotype())?;
-        let sampling = self.training_sampling;
+        let sampling = self.training.sampling;
         let result = self.backend.install_live_foundation_policy(handle, transition);
         if let Err(err) = &result {
             self.backend.record_contract_failure(err);
@@ -218,7 +218,7 @@ impl GpuLiveBrainRuntime {
             };
             self.sleep_journal_neural_authorities.insert(raw, auth);
         }
-        debug_assert_eq!(self.training_sampling, sampling);
+        debug_assert_eq!(self.training.sampling, sampling);
         Ok(receipt)
     }
 }

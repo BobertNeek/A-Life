@@ -75,64 +75,14 @@ fn compile_inner(
     synapses.extend(decoders.synapses);
     receipts.extend(decoders.receipts);
     if inputs.cognitive_channel_extension().is_some() {
-        let route_index = u16::try_from(projections.len()).map_err(|_| compile_error())?;
-        let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
-        let episodic = layout
-            .region(crate::LobeKind::MemoryInterface)
-            .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_LANE_COUNT))
-            .ok_or_else(compile_error)?;
-        let core = layout
-            .region(crate::LobeKind::TemporalPredictive)
-            .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_FAMILY_COUNT))
-            .ok_or_else(compile_error)?;
-        let mut cognitive_synapses = Vec::with_capacity(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize);
-        for raw in 0_u8..crate::COGNITIVE_CHANNEL_FAMILY_COUNT {
-            let family = crate::CandidateActionFamily::try_from_raw(raw)?;
-            for lane in crate::COGNITIVE_CHANNEL_LANE_START..crate::COGNITIVE_CHANNEL_LANE_END {
-                let motor_index = u16::from(raw);
-                let source = episodic.start + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len;
-                let target = core.start + u32::from(motor_index);
-                cognitive_synapses.push(super::CompiledSynapse::new(
-                    source,
-                    target,
-                    super::io_compile::genetic_weight(genome.genetic_prior_seed, route_index, source, target),
-                    super::topology_compile::inherited_memory_decoder_alpha(genome),
-                    route_index,
-                    super::CompiledSynapseKind::Decoder(super::DecoderSynapseCoordinate::new(
-                        super::DecoderHeadKind::CognitiveContext,
-                        family,
-                        lane,
-                        motor_index,
-                    )),
-                ));
-            }
-        }
-        synapses.extend(cognitive_synapses);
-        let count = crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES;
-        projections.push(super::CompiledProjection::new(
-            route_index,
-            crate::LobeKind::MemoryInterface,
-            crate::LobeKind::TemporalPredictive,
-            crate::ProjectionType::Feedback,
-            crate::ActiveTilePolicy::EssentialReservation,
+        receipts.push(append_cognitive_channel(
+            genome,
+            &layout,
+            &mut projections,
+            &mut synapses,
             crate::UpdateCadence::Hot60Hz,
             crate::BiologicalPriority::Essential,
-            0,
-            start,
-            count,
-            0,
-        ));
-        receipts.push(super::RouteBudgetReceipt {
-            route_index,
-            active_tiles: 0,
-            recurrent_synapses: 0,
-            action_decoder_synapses: 0,
-            memory_decoder_synapses: count,
-            immutable_payload_words: count,
-            tile_ceiling: 0,
-            synapse_ceiling: count,
-            payload_word_ceiling: count,
-        });
+        )?);
     }
     super::topology_compile::validate_alpha_matches(genome, &projections, &synapses, &layout)?;
     let learning = super::learning::compile_learning_plans(genome, development, capacity, &projections, &mut synapses)?;
@@ -182,102 +132,19 @@ fn compile_inner(
         value if value < 2.0 / 3.0 => 3,
         _ => 4,
     };
-    if let Some(foundation) = foundation {
-        if let Some(descriptor) = inputs.legacy_foundation_compatibility_abi() {
-            if descriptor.source_weight_asset() != foundation.asset_ref()
-                || foundation.weights().len() != synapses.len()
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            for (global_index, (synapse, weight)) in synapses.iter_mut().zip(foundation.weights()).enumerate() {
-                let Some(overlay_seed) = overlay_seed else {
-                    synapse.set_genetic_weight(*weight);
-                    continue;
-                };
-                let projection = projections
-                    .get(usize::from(synapse.route_index()))
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                let delta = genome_weight_delta(overlay_seed, global_index as u32);
-                let mut composed = *weight + delta;
-                match inputs.foundation_abi().genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
-                    super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
-                        composed = -0.000_1;
-                    }
-                    super::GeneticWeightSignPolicy::Nonnegative if composed < 0.0 => {
-                        composed = 0.000_1;
-                    }
-                    _ => {}
-                }
-                // This overlay constructs a new genetic founder from the
-                // builtin source, rather than importing learned candidate weights.
-                composed = builtin_birth_distance_weight(synapse, composed);
-                synapse.set_genetic_weight(composed);
-            }
-        } else {
-            let coordinate_plan = BrainPhenotype::try_new(
-                inputs,
-                capacity,
-                execution.max_neurons(),
-                microstep_count,
-                layout.clone(),
-                projections.clone(),
-                synapses.clone(),
-                dynamics.clone(),
-                encoder.clone(),
-                decoders.candidate.clone(),
-                decoders.speech.clone(),
-                decoders.memory.clone(),
-                learning.receptors.clone(),
-                learning.replay.clone(),
-                learning.sleep,
-                learning.digest,
-                budgets.clone(),
-            )?;
-            if let Some(descriptor) = inputs.migrated_n2048_foundation_v1() {
-                descriptor.validate_source_asset(foundation)?;
-            } else {
-                foundation.validate_against(&coordinate_plan)?;
-            }
-            for (global_index, (synapse, weight)) in synapses.iter_mut().zip(foundation.weights()).enumerate() {
-                let projection = projections
-                    .get(usize::from(synapse.route_index()))
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                let delta = if inputs.n2048_candidate_asset().is_some()
-                    || inputs.foundation_abi().n2048_experimental_graph().is_some()
-                {
-                    0.0
-                } else {
-                    genome_weight_delta(overlay_seed.unwrap_or(genome.genetic_prior_seed), global_index as u32)
-                };
-                let exact_candidate = inputs.n2048_candidate_asset().is_some()
-                    || inputs.foundation_abi().n2048_experimental_graph().is_some();
-                let mut composed = if exact_candidate { *weight } else { *weight + delta };
-                match inputs.foundation_abi().genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
-                    super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
-                        composed = -0.000_1;
-                    }
-                    super::GeneticWeightSignPolicy::Nonnegative if composed < 0.0 => {
-                        composed = 0.000_1;
-                    }
-                    _ => {}
-                }
-                // The migrated descriptor admits only the canonical builtin.
-                // Apply the birth disposition after its stored weights replace
-                // procedural initialization; exact/private candidates keep theirs.
-                if inputs.migrated_n2048_foundation_v1().is_some() && !exact_candidate {
-                    composed = builtin_birth_distance_weight(synapse, composed);
-                }
-                if exact_candidate && composed.to_bits() != weight.to_bits() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                synapse.set_genetic_weight(composed);
-            }
-        }
-    } else if inputs.legacy_foundation_compatibility_abi().is_some() || inputs.migrated_n2048_foundation_v1().is_some()
-    {
+    let legacy = inputs.legacy_foundation_compatibility_abi();
+    let migrated = inputs.migrated_n2048_foundation_v1();
+    if foundation.is_none() && (legacy.is_some() || migrated.is_some()) {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
-    BrainPhenotype::try_new(
+    // Legacy coordinates are only valid with their original foundation.
+    if let (Some(asset), Some(descriptor)) = (foundation, legacy) {
+        if descriptor.source_weight_asset() != asset.asset_ref() || asset.weights().len() != synapses.len() {
+            return Err(ScaffoldContractError::PhenotypeCompile);
+        }
+        compose_weights(inputs, asset, overlay_seed, &projections, &mut synapses)?;
+    }
+    let plan = BrainPhenotype::try_new(
         inputs,
         capacity,
         execution.max_neurons(),
@@ -295,7 +162,121 @@ fn compile_inner(
         learning.sleep,
         learning.digest,
         budgets,
-    )
+        None,
+    )?;
+    if let Some(asset) = foundation.filter(|_| legacy.is_none()) {
+        if let Some(descriptor) = migrated {
+            descriptor.validate_source_asset(asset)?;
+        } else {
+            asset.validate_against(&plan)?;
+        }
+        return plan.with_foundation_weights(inputs, capacity, asset, overlay_seed);
+    }
+    Ok(plan)
+}
+
+// Exact candidates must retain every weight bit. Only built-in founders receive
+// the birth disposition after composition with their genetic overlay.
+pub(super) fn compose_weights(
+    inputs: &PhenotypeCompilerInputs,
+    asset: &crate::FoundationWeightAsset,
+    overlay_seed: Option<u64>,
+    projections: &[super::CompiledProjection],
+    synapses: &mut [super::CompiledSynapse],
+) -> Result<(), ScaffoldContractError> {
+    let legacy = inputs.legacy_foundation_compatibility_abi().is_some();
+    let exact = !legacy
+        && (inputs.n2048_candidate_asset().is_some() || inputs.foundation_abi().n2048_experimental_graph().is_some());
+    let builtin = legacy || inputs.migrated_n2048_foundation_v1().is_some();
+    let seed = overlay_seed.unwrap_or(inputs.genome().genetic_prior_seed);
+    for (global_index, (synapse, &weight)) in synapses.iter_mut().zip(asset.weights()).enumerate() {
+        if legacy && overlay_seed.is_none() {
+            synapse.set_genetic_weight(weight);
+            continue;
+        }
+        let projection = projections.get(usize::from(synapse.route_index())).ok_or_else(compile_error)?;
+        let mut composed = if exact { weight } else { weight + genome_weight_delta(seed, global_index as u32) };
+        match inputs.foundation_abi().genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
+            super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => composed = -0.000_1,
+            super::GeneticWeightSignPolicy::Nonnegative if composed < 0.0 => composed = 0.000_1,
+            _ => {}
+        }
+        if builtin && !exact {
+            composed = builtin_birth_distance_weight(synapse, composed);
+        }
+        if exact && composed.to_bits() != weight.to_bits() {
+            return Err(ScaffoldContractError::PhenotypeCompile);
+        }
+        synapse.set_genetic_weight(composed);
+    }
+    Ok(())
+}
+
+pub(super) fn append_cognitive_channel(
+    genome: &BrainGenome,
+    layout: &crate::LobeLayout,
+    projections: &mut Vec<super::CompiledProjection>,
+    synapses: &mut Vec<super::CompiledSynapse>,
+    cadence: crate::UpdateCadence,
+    priority: crate::BiologicalPriority,
+) -> Result<super::RouteBudgetReceipt, ScaffoldContractError> {
+    let route_index = u16::try_from(projections.len()).map_err(|_| compile_error())?;
+    let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
+    let episodic = layout
+        .region(crate::LobeKind::MemoryInterface)
+        .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_LANE_COUNT))
+        .ok_or_else(compile_error)?;
+    let core = layout
+        .region(crate::LobeKind::TemporalPredictive)
+        .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_FAMILY_COUNT))
+        .ok_or_else(compile_error)?;
+    synapses.reserve(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize);
+    for raw in 0_u8..crate::COGNITIVE_CHANNEL_FAMILY_COUNT {
+        let family = crate::CandidateActionFamily::try_from_raw(raw)?;
+        for lane in crate::COGNITIVE_CHANNEL_LANE_START..crate::COGNITIVE_CHANNEL_LANE_END {
+            let motor_index = u16::from(raw);
+            let source = episodic.start + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len;
+            let target = core.start + u32::from(motor_index);
+            synapses.push(super::CompiledSynapse::new(
+                source,
+                target,
+                super::io_compile::genetic_weight(genome.genetic_prior_seed, route_index, source, target),
+                super::topology_compile::inherited_memory_decoder_alpha(genome),
+                route_index,
+                super::CompiledSynapseKind::Decoder(super::DecoderSynapseCoordinate::new(
+                    super::DecoderHeadKind::CognitiveContext,
+                    family,
+                    lane,
+                    motor_index,
+                )),
+            ));
+        }
+    }
+    let count = crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES;
+    projections.push(super::CompiledProjection::new(
+        route_index,
+        crate::LobeKind::MemoryInterface,
+        crate::LobeKind::TemporalPredictive,
+        crate::ProjectionType::Feedback,
+        crate::ActiveTilePolicy::EssentialReservation,
+        cadence,
+        priority,
+        0,
+        start,
+        count,
+        0,
+    ));
+    Ok(super::RouteBudgetReceipt {
+        route_index,
+        active_tiles: 0,
+        recurrent_synapses: 0,
+        action_decoder_synapses: 0,
+        memory_decoder_synapses: count,
+        immutable_payload_words: count,
+        tile_ceiling: 0,
+        synapse_ceiling: count,
+        payload_word_ceiling: count,
+    })
 }
 
 fn validate_supported_inputs(genome: &BrainGenome, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {

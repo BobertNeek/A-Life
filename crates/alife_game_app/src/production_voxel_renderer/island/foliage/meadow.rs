@@ -272,7 +272,7 @@ fn meadow_tiers_sway_bounds_and_contact_map_stay_consistent() {
         patch.grow(tier);
         let count = patch.positions.len();
         assert!(mesh(tier).count_vertices() == count && count <= [5400, 9600, 17000][tier]);
-        for f in patch.indices[idx0..].chunks_exact(3) {
+        for f in patch.indices[idx0..].as_chunks::<3>().0 {
             assert!(f.iter().all(|&v| v >= first && usize::from(v) < count));
             let pt = |i: usize| Vec3::from_array(patch.positions[usize::from(f[i])]);
             assert!((pt(1) - pt(0)).cross(pt(2) - pt(0)).length_squared() > 1e-16);
@@ -285,7 +285,7 @@ fn meadow_tiers_sway_bounds_and_contact_map_stay_consistent() {
                 );
             }
         }
-        let filled = pixels.chunks_exact(4).filter(|p| p[tier] > 0).count();
+        let filled = pixels.as_chunks::<4>().0.iter().filter(|p| p[tier] > 0).count();
         assert!(filled > 1000 && filled < pixels.len() / 8);
         for v in usize::from(first)..count {
             if patch.positions[v][1] == 0. {

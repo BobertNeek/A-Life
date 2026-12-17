@@ -24,7 +24,7 @@ use crate::{
     grounded_sensing::GroundedPhysicalProperties,
     habitat::{HabitatAuthority, HabitatAuthorityError, HabitatId},
     headless::{HeadlessWorld, WorldObject, WorldObjectKind},
-    organism::{OrganismRegistryError, WorldOrganismRecord, WorldOrganismRegistry},
+    organism::WorldOrganismRecord,
     persistent_voxel::{migrated_voxel_backend_for_world, PersistentVoxelProfileId, PersistentVoxelWorldSaveState},
     tracked_objects::{PhysicalTrackingKey, PhysicalTrackingProvenance, PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION},
     AudibleUtterance,
@@ -1249,22 +1249,9 @@ impl<'de> Deserialize<'de> for WorldSaveState {
         let max_utterance_id =
             wire.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
         let next_utterance_id = wire.next_utterance_id.unwrap_or_else(|| max_utterance_id.saturating_add(1));
-        let max_present_organism_id = objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Agent)
-            .filter_map(|object| object.organism_id.map(OrganismId::raw))
-            .chain(
-                wire.organism_records
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|records| records.iter())
-                    .map(|record| record.organism_id().raw()),
-            )
-            .max()
-            .unwrap_or(0);
         let next_organism_id = match wire.next_organism_id {
             Some(value) => value,
-            None => max_present_organism_id
+            None => max_organism_id(&objects, wire.organism_records.as_deref())
                 .checked_add(1)
                 .ok_or_else(|| D::Error::custom("world organism identity space exhausted"))?,
         };
@@ -1359,6 +1346,28 @@ impl PortableSaveFile {
         Ok(save)
     }
     pub fn from_json_str(text: &str) -> Result<Self, PersistenceError> {
+        // A current checkpoint can be decoded straight into its typed banks. Only migrations
+        // and schema diagnostics need an additional, mutable JSON tree.
+        let mut save = match serde_json::from_str::<Self>(text) {
+            Ok(save)
+                if save.schema == P34_SAVE_FILE_SCHEMA
+                    && save.schema_version == P34_SAVE_FILE_SCHEMA_VERSION
+                    && text.trim_start().starts_with('{') =>
+            {
+                save
+            }
+            _ => Self::decode_versioned_save(text)?,
+        };
+        // WorldSaveState already checked the registry. Recheck only after migration changes membership.
+        if save.world.habitat_authority_was_missing {
+            save.world.habitats = HabitatAuthority::default();
+            save.world.populate_default_habitat_memberships_if_unassigned(&save.creatures)?;
+            save.world.habitat_authority_was_missing = false;
+            save.world.validate_organism_records()?;
+        }
+        Ok(save)
+    }
+    fn decode_versioned_save(text: &str) -> Result<Self, PersistenceError> {
         let value: serde_json::Value = serde_json::from_str(text)?;
         let actual_schema = value.get("schema").and_then(serde_json::Value::as_str).unwrap_or_default();
         if actual_schema != P34_SAVE_FILE_SCHEMA {
@@ -1390,10 +1399,7 @@ impl PortableSaveFile {
                 });
             }
         };
-        let mut save: Self = serde_json::from_value(migrated)?;
-        save.world.migrate_legacy_habitats(&save.creatures)?;
-        save.world.validate_organism_records()?;
-        Ok(save)
+        Ok(serde_json::from_value(migrated)?)
     }
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         Self::from_json_str(&fs::read_to_string(path)?)
@@ -1405,8 +1411,7 @@ impl PortableSaveFile {
     /// Publish a complete sibling file so failures before replacement preserve
     /// the previous save. Staging also counts against any shared output budget.
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), PersistenceError> {
-        atomic_save::write(path.as_ref(), &serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        atomic_save::write(path.as_ref(), self)
     }
     pub fn validate_with_asset_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
         require_named_schema(&self.schema, P34_SAVE_FILE_SCHEMA, self.schema_version, P34_SAVE_FILE_SCHEMA_VERSION)?;
@@ -1459,51 +1464,40 @@ impl PortableSaveFile {
         let Some(records) = &self.world.organism_records else {
             return Ok(());
         };
+        if self.creatures.is_empty() {
+            return Ok(());
+        }
+        // Public save fields can be edited between validation and restore. Mark
+        // duplicate IDs as ambiguous rather than picking the last record.
+        let mut by_id = BTreeMap::new();
+        for record in records {
+            by_id.entry(record.organism_id().raw()).and_modify(|entry| *entry = None).or_insert(Some(record));
+        }
         for creature in &self.creatures {
-            let mut matching = records.iter().filter(|record| record.organism_id() == creature.organism_id);
-            let Some(record) = matching.next() else {
+            let Some(Some(record)) = by_id.get(&creature.organism_id.raw()) else {
                 return Err(PersistenceError::InvalidConfig {
                     field: "creature.organism_id",
                     message: "creature summary must match exactly one world organism record",
                 });
             };
-            if matching.next().is_some() {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.organism_id",
-                    message: "creature summary must match exactly one world organism record",
-                });
-            }
             let biochemistry = record.biochemistry();
-            if creature.genome_id != record.genome().id {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.genome_id",
-                    message: "creature summary disagrees with world organism record",
-                });
-            }
-            if creature.brain_class.default_class_id() != record.genome().foundation.brain_class_id {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.brain_class",
-                    message: "creature summary disagrees with world organism record",
-                });
-            }
-            if creature.mind.tick != biochemistry.tick {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.mind.tick",
-                    message: "creature summary disagrees with world organism record",
-                });
-            }
-            if creature.mind.homeostasis != biochemistry.homeostasis {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.mind.homeostasis",
-                    message: "creature summary disagrees with world organism record",
-                });
-            }
-            if creature.development_tick != biochemistry.development.last_update_tick {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "creature.development_tick",
-                    message: "creature summary disagrees with world organism record",
-                });
-            }
+            let mismatch = if creature.genome_id != record.genome().id {
+                "creature.genome_id"
+            } else if creature.brain_class.default_class_id() != record.genome().foundation.brain_class_id {
+                "creature.brain_class"
+            } else if creature.mind.tick != biochemistry.tick {
+                "creature.mind.tick"
+            } else if creature.mind.homeostasis != biochemistry.homeostasis {
+                "creature.mind.homeostasis"
+            } else if creature.development_tick != biochemistry.development.last_update_tick {
+                "creature.development_tick"
+            } else {
+                continue;
+            };
+            return Err(PersistenceError::InvalidConfig {
+                field: mismatch,
+                message: "creature summary disagrees with world organism record",
+            });
         }
         Ok(())
     }
@@ -1892,12 +1886,17 @@ fn creature_ids(creatures: &[CreatureSaveState]) -> Result<Vec<OrganismId>, Pers
     Ok(ids)
 }
 
-fn map_organism_registry_error(error: OrganismRegistryError) -> PersistenceError {
-    match error {
-        OrganismRegistryError::InvalidRecord(error) => PersistenceError::Contract(error),
-        _ => PersistenceError::Contract(ScaffoldContractError::InvalidId),
-    }
+fn max_organism_id(objects: &[WorldObjectSaveState], records: Option<&[WorldOrganismRecord]>) -> u64 {
+    objects
+        .iter()
+        .filter(|object| object.kind == WorldObjectKind::Agent)
+        .filter_map(|object| object.organism_id.map(OrganismId::raw))
+        .chain(records.into_iter().flatten().map(|record| record.organism_id().raw()))
+        .max()
+        .unwrap_or(0)
 }
+
+type SavedOrganisms<'a> = BTreeMap<u64, &'a WorldOrganismRecord>;
 
 impl WorldSaveState {
     fn populate_default_habitat_memberships_if_unassigned(
@@ -1913,89 +1912,61 @@ impl WorldSaveState {
         self.habitats.validate_at_tick(&ids, self.tick)?;
         Ok(())
     }
-    fn migrate_legacy_habitats(&mut self, creatures: &[CreatureSaveState]) -> Result<(), PersistenceError> {
-        if self.habitat_authority_was_missing {
-            self.habitats = HabitatAuthority::default();
-            self.populate_default_habitat_memberships_if_unassigned(creatures)?;
-            self.habitat_authority_was_missing = false;
+    fn validate_organism_records(&self) -> Result<SavedOrganisms<'_>, PersistenceError> {
+        let invalid = || PersistenceError::Contract(ScaffoldContractError::InvalidId);
+        if self.next_organism_id <= max_organism_id(&self.objects, self.organism_records.as_deref()) {
+            return Err(invalid());
         }
-        Ok(())
-    }
-    fn validate_organism_records(&self) -> Result<(), PersistenceError> {
-        let max_present_organism_id = self
-            .objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Agent)
-            .filter_map(|object| object.organism_id.map(OrganismId::raw))
-            .chain(
-                self.organism_records
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|records| records.iter())
-                    .map(|record| record.organism_id().raw()),
-            )
-            .max()
-            .unwrap_or(0);
-        if self.next_organism_id == 0
-            || max_present_organism_id == u64::MAX
-            || self.next_organism_id <= max_present_organism_id
-        {
-            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-        }
+        let mut registered = BTreeMap::new();
         let Some(records) = &self.organism_records else {
             if self.external_actor_ids.is_some() {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+                return Err(invalid());
             }
-            return Ok(());
+            return Ok(registered);
         };
-        let registry =
-            WorldOrganismRegistry::from_exact_records(records.clone()).map_err(map_organism_registry_error)?;
-        let mut objects_by_entity = BTreeMap::new();
-        let mut agent_bindings = BTreeMap::new();
-        for object in &self.objects {
-            if objects_by_entity.insert(object.id.raw(), object).is_some() {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-            }
-            if object.kind != WorldObjectKind::Agent {
-                continue;
-            }
-            let organism_id = object.organism_id.ok_or(PersistenceError::Contract(ScaffoldContractError::InvalidId))?;
-            organism_id.validate()?;
-            if agent_bindings.insert(organism_id.raw(), object.id).is_some() {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+        // Validate borrowed records in place. Only a live world needs an owned registry.
+        let mut entities = BTreeSet::new();
+        for record in records {
+            record.validate_contract()?;
+            if registered.insert(record.organism_id().raw(), record).is_some()
+                || !entities.insert(record.world_entity_id().raw())
+            {
+                return Err(invalid());
             }
         }
-        let registered_ids = registry.iter().map(|record| record.organism_id().raw()).collect::<BTreeSet<_>>();
-        let agent_ids = agent_bindings.keys().copied().collect::<BTreeSet<_>>();
-        // An omitted biological record must never turn its Agent into a
-        // teacher. Old saves without this seal are valid only if their registry
-        // is complete; ambiguous partial cohorts require explicit migration.
-        let mut external_ids = BTreeSet::new();
+        entities.clear();
+        let mut agents = BTreeMap::new();
+        for object in &self.objects {
+            if !entities.insert(object.id.raw()) {
+                return Err(invalid());
+            }
+            if object.kind == WorldObjectKind::Agent {
+                let id = object.organism_id.ok_or_else(invalid)?;
+                id.validate()?;
+                if agents.insert(id.raw(), object.id).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        // Consume each agent exactly once. Missing biology cannot silently
+        // promote a creature to an external teacher, even on older saves.
+        for (&id, record) in &registered {
+            if agents.remove(&id) != Some(record.world_entity_id()) {
+                return Err(invalid());
+            }
+        }
         for id in self.external_actor_ids.iter().flatten() {
             id.validate()?;
-            if !external_ids.insert(id.raw()) || registered_ids.contains(&id.raw()) {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+            if agents.remove(&id.raw()).is_none() {
+                return Err(invalid());
             }
         }
-        let sealed_ids = registered_ids.union(&external_ids).copied().collect::<BTreeSet<_>>();
-        if sealed_ids != agent_ids {
-            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-        }
-        // Habitat membership declares biological creatures, unlike external
-        // teacher objects. A present registry cannot silently lose their state.
-        if self.habitats.memberships().iter().any(|membership| !registered_ids.contains(&membership.organism_id.raw()))
+        if !agents.is_empty()
+            || self.habitats.memberships().iter().any(|m| !registered.contains_key(&m.organism_id.raw()))
         {
-            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+            return Err(invalid());
         }
-        for record in registry.iter() {
-            let Some(object) = objects_by_entity.get(&record.world_entity_id().raw()) else {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-            };
-            if object.kind != WorldObjectKind::Agent || object.organism_id != Some(record.organism_id()) {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-            }
-        }
-        Ok(())
+        Ok(registered)
     }
     fn validate(&self) -> Result<(), PersistenceError> {
         if self.seed == 0 {
@@ -2004,14 +1975,14 @@ impl WorldSaveState {
         let terrain = crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
         self.validate_toy_rolls()?;
         self.validate_pressure_gates(terrain.as_ref())?;
-        let mut ids = BTreeSet::new();
+        let mut objects = BTreeMap::new();
         let mut labels = BTreeSet::new();
         let mut max_id = 0_u64;
         let mut spawn_sequences = BTreeSet::new();
         let mut max_spawn_sequence = 0_u64;
         for object in &self.objects {
             object.validate()?;
-            if !ids.insert(object.id.raw()) || !labels.insert(object.label.clone()) {
+            if objects.insert(object.id.raw(), object).is_some() || !labels.insert(&object.label) {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
             max_id = max_id.max(object.id.raw());
@@ -2028,21 +1999,11 @@ impl WorldSaveState {
         if self.next_spawn_sequence == 0 || self.next_spawn_sequence <= max_spawn_sequence {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
-        let max_utterance_id =
-            self.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
-        if self.next_utterance_id == 0 || self.next_utterance_id <= max_utterance_id {
-            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-        }
-        let mut cooldown_organisms = BTreeSet::new();
-        for (organism, tick) in &self.last_creature_utterance_ticks {
-            organism.validate()?;
-            if tick.raw() > self.tick.raw() || !cooldown_organisms.insert(organism.raw()) {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
-            }
-        }
+        self.validate_speech_clock()?;
+        self.validate_speech_cooldowns()?;
         for touched in &self.last_touched_entities {
             touched.validate()?;
-            if !ids.contains(&touched.raw()) {
+            if !objects.contains_key(&touched.raw()) {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
@@ -2055,10 +2016,9 @@ impl WorldSaveState {
         self.ecology.validate()?;
         for c in &self.ecology.autonomous_critters {
             if c.last_tick.raw() > self.tick.raw()
-                || !self
-                    .objects
-                    .iter()
-                    .any(|o| o.id == c.object_id && o.kind == WorldObjectKind::Food && o.organism_id.is_none())
+                || !objects
+                    .get(&c.object_id.raw())
+                    .is_some_and(|o| o.kind == WorldObjectKind::Food && o.organism_id.is_none())
             {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
@@ -2073,34 +2033,54 @@ impl WorldSaveState {
             voxel_backend.validate().map_err(PersistenceError::Contract)?;
         }
         for resource in &self.ecology.resources {
-            if !ids.contains(&resource.object_id.raw()) {
+            if !objects.contains_key(&resource.object_id.raw()) {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
-        self.validate_organism_records()?;
+        let records = self.validate_organism_records()?;
         for (id, observation) in &self.ingestion_observations {
             observation.validate_at(self.tick)?;
             if !self
                 .objects
                 .iter()
                 .any(|object| object.kind == WorldObjectKind::Agent && object.organism_id == Some(OrganismId(*id)))
-                || self.organism_records.as_ref().is_some_and(|records| {
-                    records
-                        .iter()
-                        .any(|record| record.organism_id() == OrganismId(*id) && !record.lifecycle().is_alive())
-                })
+                || records.get(id).is_some_and(|record| !record.lifecycle().is_alive())
             {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
+        self.validate_interactions(|id| records.get(&id).is_some_and(|record| record.lifecycle().is_alive()))?;
+        let habitat_creatures =
+            self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
+        self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;
+        Ok(())
+    }
+    pub(crate) fn validate_speech_clock(&self) -> Result<(), ScaffoldContractError> {
+        let max_utterance_id =
+            self.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
+        if self.next_utterance_id == 0 || self.next_utterance_id <= max_utterance_id {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_speech_cooldowns(&self) -> Result<(), ScaffoldContractError> {
+        let mut cooldown_organisms = BTreeSet::new();
+        for (organism, tick) in &self.last_creature_utterance_ticks {
+            organism.validate()?;
+            if tick.raw() > self.tick.raw() || !cooldown_organisms.insert(organism.raw()) {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_interactions(&self, is_alive: impl Fn(u64) -> bool) -> Result<(), ScaffoldContractError> {
         for (&actor, push) in &self.peer_pushes {
             push.validate(actor, self.tick)?;
         }
         for (id, event) in &self.pending_player_care {
             event.validate_contract()?;
-            if !self.organism_records.as_ref().is_some_and(|records| {
-                records.iter().any(|record| record.organism_id().raw() == *id && record.lifecycle().is_alive())
-            }) || event.energy != 0.0
+            if !is_alive(*id)
+                || event.energy != 0.0
                 || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
@@ -2112,12 +2092,9 @@ impl WorldSaveState {
                 || event.mating_opportunity != 0.0
                 || event.mate_scent != 0.0
             {
-                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+                return Err(ScaffoldContractError::InvalidId);
             }
         }
-        let habitat_creatures =
-            self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
-        self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;
         Ok(())
     }
     fn restore(&self) -> Result<HeadlessWorld, PersistenceError> {

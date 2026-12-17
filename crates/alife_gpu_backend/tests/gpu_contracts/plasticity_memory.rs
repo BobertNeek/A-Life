@@ -287,8 +287,7 @@ mod fast_plasticity {
             alife_core::OrganismId(4_133),
             alife_core::OrganismId(4_134),
         ];
-        let mut backend =
-            GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+        let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
         let handles = [
             backend.insert_brain(organisms[0], learning_phenotype.clone()).unwrap(),
             backend.insert_brain(organisms[1], control_phenotype.clone()).unwrap(),
@@ -447,8 +446,7 @@ mod fast_plasticity {
     fn replayed_sealed_credit_is_rejected_without_blocking_a_later_tick() {
         let (genome, development, phenotype) = controlled_learning_fixture(1.0);
         let organism = alife_core::OrganismId(4_121);
-        let mut backend =
-            GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+        let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
         let handle = backend.insert_brain(organism, phenotype.clone()).unwrap();
         let physiology = support::test_physiology(organism.raw(), &phenotype).unwrap();
         let frame = support::perception_frame_for_profile_at_tick(

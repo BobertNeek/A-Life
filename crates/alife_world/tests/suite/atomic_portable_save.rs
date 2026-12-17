@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use alife_core::{BrainScaleTier, OrganismId, Vec3f};
 use alife_world::{
-    persistence::{AssetManifest, PortableSaveFile, RuntimeConfig},
+    persistence::{AssetManifest, PersistenceError, PortableSaveFile, RuntimeConfig},
     HeadlessScenarioBuilder,
 };
 
@@ -35,13 +35,12 @@ fn save_creation_and_replacement_preserve_exact_world_state_and_budget() {
     let path = root.join("creature.alife.json");
     let mut save = fixture("first");
     save.to_json_file(&path).unwrap();
-    save.save_id = "replacement".to_string();
+    save.save_id = "replacement \"\r\n\u{1f340}".repeat(8_192);
     save.to_json_file(&path).unwrap();
     let bytes = fs::read(&path).unwrap();
     assert_eq!(bytes, save.to_json_string_pretty().unwrap().as_bytes());
     let restored = PortableSaveFile::from_json_file(&path).unwrap();
-    assert_eq!(restored.save_id, save.save_id);
-    assert_eq!(restored.world, save.world);
+    assert_eq!(restored, save);
     assert_eq!(
         restored.restore_headless_world().unwrap().canonical_signature_digest().unwrap(),
         save.restore_headless_world().unwrap().canonical_signature_digest().unwrap()
@@ -57,12 +56,12 @@ fn failed_save_write_keeps_previous_save_readable_and_releases_staging_budget() 
     let root = temp_root("write-failure");
     let original = fixture("previous");
     let bytes = original.to_json_string_pretty().unwrap().into_bytes();
-    let budget = alife_storage::OutputBudget::register(&root, bytes.len() as u64 + 1).unwrap();
+    let budget = alife_storage::OutputBudget::register(&root, bytes.len() as u64 + 64 * 1024).unwrap();
     let path = root.join("creature.alife.json");
     alife_storage::write(&path, &bytes).unwrap();
     let mut replacement = original.clone();
-    replacement.save_id = "larger replacement".repeat(1024);
-    assert!(replacement.to_json_file(&path).is_err());
+    replacement.save_id = "larger\nreplacement".repeat(8_192);
+    assert!(matches!(replacement.to_json_file(&path), Err(PersistenceError::Io(_))));
     assert!(fs::read(&path).unwrap() == bytes, "previous save changed");
     let restored = PortableSaveFile::from_json_file(&path).unwrap();
     assert_eq!(restored.save_id, original.save_id);
@@ -71,6 +70,7 @@ fn failed_save_write_keeps_previous_save_readable_and_releases_staging_budget() 
     let usage = budget.usage().unwrap();
     assert_eq!(usage.used, bytes.len() as u64);
     assert_eq!(usage.reserved, 0);
+    assert!(usage.high_water > usage.used, "a partial staged write should have been charged");
     assert!(usage.high_water <= usage.limit);
     alife_storage::remove_dir_all(&root).unwrap();
 }

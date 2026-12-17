@@ -1,23 +1,32 @@
+use super::{PersistenceError, PortableSaveFile};
 use std::{
     fs::{File, OpenOptions},
-    io,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn write(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write(destination: &Path, save: &PortableSaveFile) -> Result<(), PersistenceError> {
     let parent = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let (staged, mut file) = create_staged_file(parent)?;
-    let result = (|| {
-        alife_storage::write_all(&staged, &mut file, bytes)?;
-        file.sync_all()
+    let (staged, file) = create_staged_file(parent)?;
+    let result = (|| -> Result<(), PersistenceError> {
+        let mut output = BufWriter::with_capacity(64 * 1024, alife_storage::writer(&staged, file)?);
+        serde_json::to_writer_pretty(&mut output, save).map_err(|error| {
+            if error.is_io() {
+                PersistenceError::Io(error.into())
+            } else {
+                PersistenceError::Json(error)
+            }
+        })?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        Ok(())
     })();
-    // Windows requires the staging handle to be closed before replacement or
-    // cleanup. Only the file created by this call is eligible for cleanup.
-    drop(file);
-    if let Err(error) = result.and_then(|()| alife_storage::rename(&staged, destination)) {
+    // The staged writer must close before replacement or cleanup on Windows.
+    if let Err(error) = result.and_then(|()| alife_storage::rename(&staged, destination).map_err(PersistenceError::Io))
+    {
         let _ = alife_storage::remove_file(&staged);
         return Err(error);
     }

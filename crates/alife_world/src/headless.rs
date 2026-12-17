@@ -2838,6 +2838,29 @@ impl HeadlessWorld {
         Ok(())
     }
 
+    /// Supply same-tick evidence for a harness without rebuilding the organism
+    /// or changing its chemical graph. The next biology step derives a fresh
+    /// snapshot from that graph, including during sleep.
+    pub fn apply_homeostasis_for_evidence(
+        &mut self,
+        organism_id: OrganismId,
+        homeostasis: HomeostaticSnapshot,
+    ) -> Result<(), ScaffoldContractError> {
+        homeostasis.validate_contract()?;
+        if homeostasis.tick != self.tick {
+            return Err(ScaffoldContractError::NonMonotonicTick);
+        }
+        self.organism_registry
+            .with_biology_mut(organism_id, |bio| {
+                if homeostasis.tick != bio.tick {
+                    return Err(ScaffoldContractError::NonMonotonicTick.into());
+                }
+                bio.homeostasis = homeostasis;
+                Ok(())
+            })
+            .map_err(map_organism_registry_error)
+    }
+
     /// Harness/training chemical override helper. Mutates the organism's
     /// biochemistry transactionally and reseals its authoritative state digest.
     pub fn apply_organism_chemical_overrides(
@@ -2882,27 +2905,20 @@ impl HeadlessWorld {
     }
     fn validate_complete_organism_bindings(&self, allow_external_actors: bool) -> Result<(), ScaffoldContractError> {
         self.validate_organism_bindings()?;
-        let mut agent_cohort = BTreeMap::new();
+        let mut agent_ids = BTreeSet::new();
         for object in self.objects.values() {
             if object.kind != WorldObjectKind::Agent {
                 continue;
             }
             let organism_id = object.organism_id.ok_or(ScaffoldContractError::InvalidId)?;
             organism_id.validate()?;
-            if agent_cohort.insert(organism_id.raw(), object.id).is_some() {
+            if !agent_ids.insert(organism_id.raw()) {
                 return Err(ScaffoldContractError::InvalidId);
             }
         }
-        let registered_ids =
-            self.organism_registry.iter().map(|record| record.organism_id().raw()).collect::<BTreeSet<_>>();
-        let cohort_ids = agent_cohort.keys().copied().collect::<BTreeSet<_>>();
-        if if allow_external_actors { !registered_ids.is_subset(&cohort_ids) } else { registered_ids != cohort_ids } {
+        // Every registered record already matched its unique agent above.
+        if !allow_external_actors && agent_ids.len() != self.organism_registry.len() {
             return Err(ScaffoldContractError::InvalidId);
-        }
-        for record in self.organism_registry.iter() {
-            if agent_cohort.get(&record.organism_id().raw()) != Some(&record.world_entity_id()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
         }
         Ok(())
     }
@@ -3257,13 +3273,12 @@ impl HeadlessWorld {
         let next_organism_id = max_present_organism_id
             .checked_add(1)
             .map_or(self.next_organism_id, |derived| self.next_organism_id.max(derived));
-        let external_actor_ids = organism_records.as_ref().map(|records| {
-            let registered_ids = records.iter().map(|record| record.organism_id().raw()).collect::<BTreeSet<_>>();
+        let external_actor_ids = organism_records.as_ref().map(|_| {
             self.objects
                 .values()
                 .filter(|object| object.kind == WorldObjectKind::Agent)
                 .filter_map(|object| object.organism_id.map(OrganismId::raw))
-                .filter(|id| !registered_ids.contains(id))
+                .filter(|id| self.organism_registry.get(OrganismId(*id)).is_none())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(OrganismId)
@@ -3332,28 +3347,16 @@ impl HeadlessWorld {
             .objects
             .iter()
             .filter_map(|object| object.organism_id.map(OrganismId::raw))
-            .chain(
-                state
-                    .organism_records
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|records| records.iter())
-                    .map(|record| record.organism_id().raw()),
-            )
+            .chain(state.organism_records.iter().flatten().map(|record| record.organism_id().raw()))
             .max()
             .unwrap_or(0);
-        if state.next_organism_id == 0
-            || max_present_organism_id == u64::MAX
-            || state.next_organism_id <= max_present_organism_id
-        {
+        if state.next_organism_id <= max_present_organism_id {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let organism_records = state.organism_records.clone();
-        let has_authoritative_organism_records = organism_records.is_some();
-        let organism_registry = match organism_records {
-            Some(records) => WorldOrganismRegistry::from_exact_records(records).map_err(map_organism_registry_error)?,
-            None => WorldOrganismRegistry::default(),
-        };
+        let has_authoritative_organism_records = state.organism_records.is_some();
+        let organism_registry =
+            WorldOrganismRegistry::from_exact_records(state.organism_records.iter().flatten().cloned())
+                .map_err(map_organism_registry_error)?;
         let mut objects = BTreeMap::new();
         let mut labels = BTreeMap::new();
         let mut tracking_keys = std::collections::BTreeSet::new();
@@ -3388,20 +3391,10 @@ impl HeadlessWorld {
         if state.next_spawn_sequence <= max_spawn_sequence || state.next_spawn_sequence == 0 {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let max_utterance_id =
-            state.audible_utterances.iter().map(|utterance| utterance.utterance_id.raw()).max().unwrap_or(0);
-        if state.next_utterance_id == 0 || state.next_utterance_id <= max_utterance_id {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        state.validate_speech_clock()?;
         state.validate_toy_rolls()?;
         state.validate_pressure_gates(terrain.as_ref())?;
-        let mut cooldown_organisms = std::collections::BTreeSet::new();
-        for (organism, tick) in &state.last_creature_utterance_ticks {
-            organism.validate()?;
-            if tick.raw() > state.tick.raw() || !cooldown_organisms.insert(organism.raw()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
+        state.validate_speech_cooldowns()?;
         state.ecology.validate()?;
         if state.ecology.orchard_beds.iter().any(|b| b.cycle_started.raw() > state.tick.raw()) {
             return Err(ScaffoldContractError::InvalidId);
@@ -3426,27 +3419,9 @@ impl HeadlessWorld {
                 return Err(ScaffoldContractError::InvalidId);
             }
         }
-        for (&actor, push) in &state.peer_pushes {
-            push.validate(actor, state.tick)?;
-        }
-        for (id, event) in &state.pending_player_care {
-            event.validate_contract()?;
-            if !organism_registry.get(OrganismId(*id)).is_some_and(|record| record.lifecycle().is_alive())
-                || event.energy != 0.0
-                || (event.damage != 0.0 && event.damage != 0.02)
-                || event.temperature_stress != 0.0
-                || event.nutrition != 0.0
-                || event.ingested_repair_v1 != 0.0
-                || event.play_stimulation != 0.0
-                || event.perceived_novelty != 0.0
-                || event.investigation != 0.0
-                || event.sleep_recovery != 0.0
-                || event.mating_opportunity != 0.0
-                || event.mate_scent != 0.0
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
+        state.validate_interactions(|id| {
+            organism_registry.get(OrganismId(id)).is_some_and(|record| record.lifecycle().is_alive())
+        })?;
         let world = Self {
             thermal_contact_candidate: None,
             seed: state.seed,
@@ -8990,6 +8965,48 @@ mod task_3_2a_tests {
     }
     fn task_4_1_record_state(world: &HeadlessWorld, organism_id: OrganismId) -> WorldOrganismRecord {
         world.organism_registry().get(organism_id).unwrap().clone()
+    }
+
+    #[test]
+    fn same_tick_sleep_evidence_preserves_the_organism_and_rejects_invalid_updates() {
+        let id = TASK_4_1_LOW_ORGANISM;
+        let mut world = task_4_1_world_with_registration_order(&[id]);
+        let mut before = task_4_1_record_state(&world, id);
+        before.seal_sleep_phase(alife_core::SleepPhase::Consolidating, 1, world.tick(), 17).unwrap();
+        world.replace_organism_record_exact(before.clone()).unwrap();
+        let mut snapshot = before.biochemistry().homeostasis;
+        snapshot.drives.fatigue = 0.99;
+        snapshot.hormones.sleep_pressure = 0.99;
+        world.apply_homeostasis_for_evidence(id, snapshot).unwrap();
+        let after = task_4_1_record_state(&world, id);
+        let input = after.authoritative_sleep_input().unwrap();
+        assert_eq!(input.homeostasis, snapshot);
+        assert_eq!(input.seal, before.sleep_seal());
+        let mut expected = *before.biochemistry();
+        expected.homeostasis = snapshot;
+        assert_eq!(after.biochemistry(), &expected);
+        assert_eq!(after.state_graph().brain, before.state_graph().brain);
+        assert_eq!(after.state_graph().memory, before.state_graph().memory);
+        assert_eq!(after.world_entity_id(), before.world_entity_id());
+        assert_ne!(
+            after.state_graph().body_biochemistry.content_digest,
+            before.state_graph().body_biochemistry.content_digest
+        );
+        snapshot.tick = Tick::new(1);
+        assert!(world.apply_homeostasis_for_evidence(id, snapshot).is_err());
+        snapshot.tick = world.tick();
+        snapshot.drives.fatigue = f32::NAN;
+        assert!(world.apply_homeostasis_for_evidence(id, snapshot).is_err());
+        assert_eq!(task_4_1_record_state(&world, id), after);
+        let mut saved = world.save_state();
+        let restored: crate::WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(restored.external_actor_ids, Some(vec![TASK_4_1_HIGH_ORGANISM]));
+        assert_eq!(HeadlessWorld::from_save_state(&restored).unwrap().organism_registry().get(id), Some(&after));
+        let external = TASK_4_1_HIGH_ORGANISM;
+        for actors in [vec![], vec![external, external], vec![id, external]] {
+            saved.external_actor_ids = Some(actors);
+            assert!(serde_json::from_slice::<crate::WorldSaveState>(&serde_json::to_vec(&saved).unwrap()).is_err());
+        }
     }
 
     #[test]

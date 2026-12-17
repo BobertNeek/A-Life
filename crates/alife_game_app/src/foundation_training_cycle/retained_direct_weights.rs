@@ -1,9 +1,9 @@
 //! Native full-life direct weight calibration. No optimizer reset, birth or fabricated PPO update.
 use super::*;
 use alife_core::{CompiledSynapseKind, DecoderHeadKind, N2048LivePolicyTransition, OrganismId};
+use alife_training::native_receipt::sha256 as sha;
 use alife_training::{CurrentTrainingCheckpointV1, FoundationTrainingHandoffV1, SameIndividualProgressV1};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,10 +12,6 @@ pub struct DirectWeightEditRequest {
     pub source_current_sha256: String,
     pub generator_id: String,
     pub edits: Vec<(usize, u32)>,
-}
-
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn validate_direct_weights(

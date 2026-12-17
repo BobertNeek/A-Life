@@ -588,6 +588,19 @@ fn cpu_collector_seals_biology_sleep_low_atp_and_rejects_tampering() {
         assert_eq!(bytes, serde_json::to_vec(&restored.checkpoint(&trainer).unwrap()).unwrap());
         saved.joint_membership2177 = Some(15);
         assert!(CpuCanonicalHost::from_checkpoint(saved, &trainer).is_err());
+        branch.enable_candidate_opportunity_coverage2313(&trainer).unwrap();
+        let maze = branch
+            .fork_with_approach_attention_feedback_for_research(&trainer)
+            .unwrap()
+            .fork_with_active_approach_opportunity_for_research(&trainer)
+            .unwrap()
+            .fork_with_maze_program_for_research2346(&trainer)
+            .unwrap();
+        let mut saved = maze.checkpoint(&trainer).unwrap();
+        assert_eq!(saved.schema_version, 19);
+        saved.schema_version = 18;
+        assert!(CpuCanonicalHost::from_checkpoint(saved, &trainer).is_err());
+        assert_eq!(branch.checkpoint(&trainer).unwrap().schema_version, 16);
     }
     for _ in 0..3 {
         let step = host.step(&trainer, 1.0).unwrap();
@@ -627,6 +640,32 @@ fn cpu_collector_seals_biology_sleep_low_atp_and_rejects_tampering() {
     assert!(CpuCanonicalHost::from_checkpoint(tampered.checkpoint(&trainer).unwrap(), &trainer).is_err());
 
     // 2. Recovery sleep consolidates and roundtrips authority.
+    // A live resolver may see different coordinates from the immutable scaffold.
+    // Preserve duplicate proposals in replay order, including signed Q15 extremes.
+    let p = trainer.phenotype();
+    let target =
+        (1..p.neuron_count()).find(|&to| !p.synapses().iter().any(|s| s.source() == 0 && s.target() == to)).unwrap();
+    let batch = BoundedReplayBatch {
+        schema_version: 1,
+        events: vec![],
+        synapse_spans: (0..4)
+            .map(|id| ReplaySynapseSpan { local_synapse_id: id, sample_start: id, sample_count: 1, reserved: 0 })
+            .collect(),
+        eligibility_samples: [0, -7, i16::MIN, 13]
+            .into_iter()
+            .map(|eligibility_q15| ReplayEligibilitySample { event_index: 0, eligibility_q15 })
+            .collect(),
+        canonical_digest: [0; 4],
+    };
+    let proposal =
+        CoactivationEvidence { region: 0, source: 0, target, coactivation: 1, eligibility: 7, concept_gap_support: 0 };
+    assert_eq!(
+        batch.structural_evidence(p, true, |_| Some((0, target))),
+        [proposal, CoactivationEvidence { eligibility: 32768, ..proposal }]
+    );
+    let one = |id: usize| (id == 1).then_some((0, target - 1));
+    assert!(batch.structural_evidence(p, false, one).is_empty());
+    assert_eq!(batch.structural_evidence(p, true, one), [proposal]);
     let id = host.world().organism_registry().iter().next().unwrap().organism_id();
     host.request_recovery_sleep(id).unwrap();
     let mut saw_sleep = false;

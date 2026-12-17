@@ -49,8 +49,8 @@ impl Trail {
         }
         let n = elapsed as usize;
         self.path.copy_within(..ROWS - n, n);
-        for i in 0..n {
-            self.path[i] = at.lerp(old, i as f32 / n as f32);
+        for (i, point) in self.path[..n].iter_mut().enumerate() {
+            *point = at.lerp(old, i as f32 / n as f32);
         }
         self.steps = (self.steps + n).min(ROWS - 1);
         self.tick = tick;
@@ -248,7 +248,7 @@ fn wake_trail_interpolates_restarts_fades_at_banks_and_keeps_upward_winding() {
     }
     let (points, colors) = bank_trail.ribbon(2., 1., false, |p| (!(0.25..0.6).contains(&p.x)).then_some((18., 1.)));
     assert!(points.len() == VERTICES && colors.len() == VERTICES);
-    for arm in colors.chunks_exact(VERTICES / 2) {
+    for arm in colors.as_chunks::<{ VERTICES / 2 }>().0 {
         assert!(arm.iter().any(|c| c[3] > 0.1) && arm[4 * 4..].iter().all(|c| c[3] == 0.));
     }
     assert!(points.iter().zip(&colors).all(|(p, c)| c[3] == 0. || (p[0] >= 0.6 && (18.0..18.03).contains(&p[1]))));
@@ -258,9 +258,9 @@ fn wake_trail_interpolates_restarts_fades_at_banks_and_keeps_upward_winding() {
         let phase = tick as f32 * 0.05 * 0.53;
         let speed = turn.advance(27, tick, Vec2::new(0.75 * phase.sin(), 5.2 * phase.cos()));
         let (pts, cols) = turn.ribbon(speed, 1., true, |_| Some((18., 2.)));
-        for tri in idx.chunks_exact(3) {
+        for tri in idx.as_chunks::<3>().0 {
             if tri.iter().any(|&i| cols[i as usize][3] > 0.) {
-                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from_array(pts[i as usize]));
+                let [a, b, c] = tri.map(|i| Vec3::from_array(pts[i as usize]));
                 assert!((b - a).cross(c - a).y > 0.);
             }
         }

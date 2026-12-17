@@ -245,14 +245,10 @@ impl PhenotypeCompilerInputs {
             Some(FoundationWeightApplication::Nano512FounderOverlayV1 { seed }),
         )
     }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.sensor_profile
-    }
-    pub const fn capacity_class_id(&self) -> BrainClassId {
-        self.capacity_class_id
+    copy_getters! {
+        canonical_digest: [u64; 4],
+        sensor_profile: SensorProfile,
+        capacity_class_id: BrainClassId,
     }
     pub const fn foundation_abi_selection(&self) -> &FoundationAbiSelection {
         &self.foundation_abi_selection

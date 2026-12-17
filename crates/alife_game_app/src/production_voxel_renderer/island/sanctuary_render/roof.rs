@@ -17,7 +17,7 @@ pub(super) fn grain(source: &Mesh) -> Option<Mesh> {
     if pts.len() != uv.len() || !pts.len().is_multiple_of(BEAM) {
         return None;
     }
-    for (i, (p, map)) in pts.chunks_exact(BEAM).zip(uv.chunks_exact_mut(BEAM)).enumerate() {
+    for (i, (p, map)) in pts.as_chunks::<BEAM>().0.iter().zip(uv.as_chunks_mut::<BEAM>().0).enumerate() {
         let seed = i as u32 * 3;
         let (mut u, v, scale) = (scatter(seed), scatter(seed + 1), 1.03 + 0.28 * scatter(seed + 2));
         for k in (0..32).step_by(4) {
@@ -46,7 +46,9 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
     let Some(mesh) = meshes.get_mut(id) else { return };
     let Ok(Indices::U32(indices)) = mesh.try_indices() else { return };
     let reeds = indices
-        .chunks_exact(24)
+        .as_chunks::<24>()
+        .0
+        .iter()
         .enumerate()
         .take_while(|(i, s)| {
             let start = *i as u32 * 9;
@@ -63,7 +65,7 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
         }
     }
     let (Some(Float32x3(pts)), Some(Float32x4(cols))) = (pos, col) else { return };
-    for (p, c) in pts.chunks_exact_mut(9).zip(cols.chunks_exact_mut(9)).take(reeds) {
+    for (p, c) in pts.as_chunks_mut::<9>().0.iter_mut().zip(cols.as_chunks_mut::<9>().0).take(reeds) {
         let (shoulder, tip) = (Vec3::from_array(p[4]), Vec3::from_array(p[7]));
         let across = (Vec3::from_array(p[5]) - Vec3::from_array(p[3])).normalize_or_zero();
         let warp = 0.06 * (shoulder.x * 4.5 + shoulder.z * 4.9).sin();

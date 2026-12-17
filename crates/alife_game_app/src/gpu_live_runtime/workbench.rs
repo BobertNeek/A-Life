@@ -92,7 +92,7 @@ impl GpuLiveBrainRuntime {
                 biochemical_atp: false,
                 world: self.world.clone(),
                 actor,
-                sampling: self.training_sampling.ok_or("training sampler missing")?,
+                sampling: self.training.sampling.ok_or("training sampler missing")?,
                 sensor_profile: self.sensor_profile,
                 residents: self.residents.clone(),
                 memory: self.memories.get(&raw).ok_or("memory missing")?.clone(),
@@ -289,7 +289,7 @@ impl WorkbenchRoom {
         &mut self,
         handle: GpuBrainHandle,
         slot: alife_gpu_backend::GpuBrainSlot,
-    ) -> Result<PreparedGpuBrainFrame> {
+    ) -> Result<InferenceRow> {
         let tick = self.world.tick();
         let record = self.world.organism_registry().get(self.actor).ok_or("actor missing")?;
         let world_entity_id = record.world_entity_id();
@@ -326,53 +326,49 @@ impl WorkbenchRoom {
                 receptor_effects,
             },
         };
-        let mut prepared = prepare_cpu_rows(
-            &[CpuPreparationJob {
-                input: &captured,
-                slot: Some(&slot),
-                memory: Some(&self.memory),
-                topology: Some(&self.topology),
-                predictor: Some(&res.predictor),
-            }],
-            1,
-            false,
-        )?;
+        let outcome = CpuPreparationJob {
+            input: &captured,
+            slot: Some(&slot),
+            memory: Some(&self.memory),
+            topology: Some(&self.topology),
+            predictor: Some(&res.predictor),
+        }
+        .prepare(false)?;
         if let (Some(tp2), Some(tp3)) = (tp2, tp3) {
             add_atomic_ns(&WORKBENCH_PROFILE.prep_perc_ns, tp3.duration_since(tp2));
             add_atomic_ns(&WORKBENCH_PROFILE.prep_mem_ns, tp3.elapsed());
         }
-        let outcome = prepared.pop().ok_or("CPU preparation returned no row")?;
         let row = outcome.result?;
         if let Some(h) = outcome.hysteresis {
             res.attention_hysteresis = h;
         }
-        Ok(PreparedGpuBrainFrame {
-            handle,
-            world_entity_id,
-            frame: row.frame,
-            memory_recall: row.memory_recall,
-            memory_upload: row.memory_upload,
-            neural_receptors: captured.canonical.neural_receptors,
-            receptor_effects: captured.canonical.receptor_effects,
-        })
+        Ok((
+            PreparedGpuBrainFrame {
+                handle,
+                world_entity_id,
+                frame: row.frame,
+                memory_recall: row.memory_recall,
+                neural_receptors: captured.canonical.neural_receptors,
+                receptor_effects: captured.canonical.receptor_effects,
+            },
+            row.memory_upload,
+        ))
     }
 
     fn seal_with_generation(
         &mut self,
         hw_generation: u64,
-        prepared: PreparedGpuBrainFrame,
-        tick: GpuClosedLoopTick,
+        (prepared, upload): InferenceRow,
+        mut tick: GpuClosedLoopTick,
         token: &alife_gpu_backend::WorkbenchRowToken,
         capture_replay: bool,
     ) -> Result<DecisionEvidenceRow> {
-        let behavior = tick.training_rollout.clone().ok_or("GPU sampler evidence missing")?;
+        let behavior = tick.training_rollout.take().ok_or("GPU sampler evidence missing")?;
         let candidates = prepared.frame.candidates().to_vec();
         let (brain_atp_q16, microsteps) = (tick.pressure.brain_atp_fraction_q16, tick.throttle.microsteps);
         let replay_capture = if capture_replay {
-            let effects = prepared
-                .memory_upload
-                .neural_receptor_effects()
-                .ok_or("neural receptor effects missing for replay capture")?;
+            let effects =
+                upload.neural_receptor_effects().ok_or("neural receptor effects missing for replay capture")?;
             let pheno = &self.residents[&self.actor.raw()].phenotype;
             let drives = prepared.frame.homeostasis().drives;
             let innate_biases = candidates
@@ -759,13 +755,9 @@ pub(crate) fn tick_rooms_with_replay(
         .iter()
         .zip(&prepared)
         .enumerate()
-        .map(|(index, (room, frame))| {
+        .map(|(index, (room, (frame, upload)))| {
             Ok(WorkbenchTickInput {
-                tick_input: GpuClosedLoopMemoryTickInput::try_new_runtime(
-                    frame.handle,
-                    &frame.frame,
-                    &frame.memory_upload,
-                )?,
+                tick_input: GpuClosedLoopMemoryTickInput::try_new_runtime(frame.handle, &frame.frame, upload)?,
                 neural_receptors: &frame.neural_receptors,
                 sampling: room.sampling,
                 room_index: index,
@@ -968,7 +960,7 @@ pub(crate) fn produce_workbench_fixture(backend: GpuClosedLoopBackend, root: &Pa
     for _ in 0..3 {
         runtime.tick()?;
     }
-    let (tick, sample) = (runtime.world.tick().raw(), runtime.training_sampling.unwrap());
+    let (tick, sample) = (runtime.world.tick().raw(), runtime.training.sampling.unwrap());
     let exact = runtime.capture_portable_checkpoint()?;
     GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)?;
     drop(runtime);

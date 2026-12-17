@@ -99,7 +99,7 @@ fn selected_source_fixture(policy: u64) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("alife-inspection-checkpoints-{}-{nanos}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let adig: String = asset.digest().bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let adig: String = asset.digest().to_string();
     write_json(
         &dir.join("cycle.json"),
         &json!({

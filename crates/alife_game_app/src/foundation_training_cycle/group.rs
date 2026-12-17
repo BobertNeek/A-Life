@@ -9,6 +9,7 @@ use alife_core::{
     MeasuredPhysiologyTransition, OrganismId, OutcomeCreditPacket,
 };
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
+use alife_training::native_receipt::sha256_file;
 use alife_training::{FoundationTrainerCheckpoint, PpoValueHeadCheckpoint};
 use alife_world::{
     create_canonical_foundation_training_group, create_canonical_new_game_with_n2048_candidate, AssetManifest,
@@ -255,9 +256,9 @@ pub fn validate_foundation_training_group_source(prev: &Path) -> Result<Value> {
         "founder_seed_base":s.founder_seed_base,"foundation_digest":digest(&s.asset),
         "learned_weight_count":s.actor.weights.len(),"actor_optimizer_step":s.actor.optimizer_step,
         "actor_update_age_min":s.actor.update_ages.iter().min(),"actor_update_age_max":s.actor.update_ages.iter().max(),
-        "actor_checkpoint_sha256":admission::hash(&fs::read(prev.join("actor-checkpoint.json"))?),
+        "actor_checkpoint_sha256":sha256_file(prev.join("actor-checkpoint.json"))?,
         "value_optimizer_step":s.value.optimizer_step,
-        "value_checkpoint_sha256":admission::hash(&fs::read(prev.join("value-checkpoint.json"))?),
+        "value_checkpoint_sha256":sha256_file(prev.join("value-checkpoint.json"))?,
         "seed_reserved":false,"historical_freshness":"not_asserted","personal_lifetime_restored":false
     }))
 }
@@ -387,7 +388,7 @@ fn copy_source(prev: &Path, out: &Path, prov: &Value, adm: &SealedCycleContinuat
     lin.write_to(out)?;
     for (k, exp) in prov["source_sha256"].as_object().ok_or("missing native source bindings")? {
         check!(
-            admission::hash(&fs::read(dir.join(k))?) == exp.as_str().ok_or("bad source hash")?,
+            sha256_file(dir.join(k))? == exp.as_str().ok_or("bad source hash")?,
             "source changed between admission and immutable copy"
         );
     }

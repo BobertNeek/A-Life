@@ -117,7 +117,9 @@ fn drain(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GameAppShellError> {
 #[test]
 fn scaled_exact_journal_backpressure_preserves_state_then_real_drain_allows_progress() {
     let mut runtime = sleep_atomicity_tests::recovery_fixture("capacity-exact");
-    runtime.sleep_journal_capacity_override = Some(16);
+    // Reserve exactly one overlapping tick plus one finalization tick,
+    // regardless of the minimum population chosen by the new-game fixture.
+    runtime.sleep_journal_capacity_override = Some(2 * sleep_journal_tick_reserve(runtime.handles.len()).unwrap());
     assert!(runtime.next_checkpoint_worker_start_gate.is_none());
     let (sender, receiver) = mpsc::sync_channel(1);
     runtime.next_checkpoint_worker_start_gate = Some(receiver);

@@ -22,6 +22,13 @@ pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Hash a checkpoint or receipt without loading the entire file into memory.
+pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 struct Unique(Value);
 impl<'de> serde::Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -570,9 +577,12 @@ mod tests {
         let mut wrong = root.clone();
         wrong["seed_provenance"]["native_source_receipt_ref"] = json!("other");
         assert!(Lineage::load(&wrong, &tree.0).is_err());
-        fs::write(tree.0.join(DIRECTORY).join(format!("{digest}.json")), b"{}").unwrap();
+        let path = tree.0.join(DIRECTORY).join(format!("{digest}.json"));
+        assert_eq!(sha256_file(&path).unwrap(), digest);
+        fs::write(&path, b"{}").unwrap();
         assert!(Lineage::load(&root, &tree.0).is_err());
-        fs::remove_file(tree.0.join(DIRECTORY).join(format!("{digest}.json"))).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(sha256_file(path).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(Lineage::load(&root, &tree.0).is_err());
         assert!(Lineage::load(&reference("cycle.json", "../outside", 8), &tree.0).is_err());
     }

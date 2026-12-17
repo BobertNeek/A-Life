@@ -178,7 +178,7 @@ fn update(
         let Some(img) = images.get(&shared.thinness_and_length) else { return };
         shared.authored_lengths = Some(img.data.as_ref().is_some_and(|px| {
             matches!(img.texture_descriptor.format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb)
-                && px.chunks_exact(4).any(|p| p[1] > 1 && p[1] != p[0])
+                && px.as_chunks::<4>().0.iter().any(|p| p[1] > 1 && p[1] != p[0])
         }));
     }
     let shared = &mut *shared;

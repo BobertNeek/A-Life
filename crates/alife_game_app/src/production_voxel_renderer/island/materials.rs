@@ -345,7 +345,7 @@ pub(super) fn mark_banks(
     surface: &alife_world::TerrainSurface,
 ) {
     let Some(data) = images.get_mut(&mat.heights).and_then(|i| i.data.as_mut()) else { return };
-    for (cell, px) in data.chunks_exact_mut(4).enumerate() {
+    for (cell, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if px[2] == 0 {
             continue;
         }

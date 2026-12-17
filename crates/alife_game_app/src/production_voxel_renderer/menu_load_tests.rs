@@ -1,8 +1,8 @@
 //! Native CPU tests of production menu modal/input/load/quit transitions.
 use super::*;
+use crate::production_voxel_renderer::care_dock::tests::ux;
 use bevy::ecs::message::Messages;
 use bevy::input::keyboard::Key;
-use serde_json::json;
 
 fn keys(codes: &[KeyCode]) -> ButtonInput<KeyCode> {
     let mut k = ButtonInput::default();
@@ -32,47 +32,6 @@ fn prompt(origin: Screen, paused: bool) -> MenuState {
 struct ReaderRuns(usize);
 fn ready_input(world: &mut World) {
     handle_input_with_availability(world, LoadAvailability::Ready);
-}
-
-pub(super) fn ux() -> Fvr05ProductionUxStateResource {
-    let profile = ProductionFrontendProfileId::MinimumSettings30x30;
-    Fvr05ProductionUxStateResource {
-        settings: Fvr05ProductionUxSettings {
-            schema: "alife.fvr05.production_ux.v1".into(), schema_version: 1, selected_profile: profile,
-            preferred_profile_for_next_launch: profile, active_inspector_tab: Fvr05ProductionInspectorTab::Creature,
-            enabled_overlays: vec![], camera_mode: "orbit".into(), paused: false, run_mode: None, simulation_speed: 1.0,
-            follow_selection: false, show_menu: false, show_settings: false, show_overlays: false, pause_on_focus_loss: true,
-            preferences: Default::default(), selected_stable_id: None, source_save_path: String::new(),
-            runtime_save_path: String::new(), created_world_save_path: String::new(), asset_manifest_path: String::new(),
-            backend_descriptor: "UI-only fixture".into(), validation_receipt: String::new(),
-        },
-        animation_speed: 0.0, debug_mode: false, show_help: false, ui_settings_path: PathBuf::new(),
-        source_save_path: PathBuf::new(), asset_root: PathBuf::new(), profile_id: profile, profile_budget: profile.budget(),
-        population: 0, resolution: (1280, 720),
-        save_metadata: ProductionSaveMetadata {
-            save_id: "UI-only fixture".into(), deterministic_seed: 21, selected_profile: profile.label().into(),
-            profile_budget_version: 1, save_schema: String::new(), save_schema_version: 1, config_schema: String::new(),
-            config_schema_version: 1, object_count: 0, creature_count: 0, asset_count: 0, voxel_backend_schema: None,
-            voxel_visible_chunk_signatures: 0, voxel_materialized_chunks: 0, voxel_resource_hazard_refs: 0,
-            voxel_stable_selection_refs: 0, voxel_dirty_region_count: 0, gpu_runtime_schema: None,
-            gpu_runtime_selected_backend: "Unavailable".into(), gpu_runtime_unavailable_reason: Some("CPU UI fixture".into()),
-            gpu_runtime_no_active_bulk_readback: true, gpu_runtime_compact_action_readback_bytes: 0, gpu_runtime_checkpoint_label: String::new(),
-        },
-        selected_backend: "Unavailable".into(), adapter_name: String::new(), backend_api: String::new(),
-        graphics_backend: String::new(), unavailable_reason: "CPU UI fixture".into(), renderer_profile: String::new(),
-        state_trace: String::new(),
-        gpu_runtime_state: serde_json::from_value(json!({
-            "schema":"UI-only fixture","schema_version":1,"requested_backend_mode":"GpuAuthoritative",
-            "selected_backend_mode":"Unavailable","adapter_identity":{"adapter_name":null,"backend_api":null,"adapter_type":null,"driver":null,"driver_info":null},
-            "validation_profile":"UI-only fixture","brain_residency_slots":{"hot_slots":0,"warm_slots":0,"cold_slots":0},"class_bucket_allocations":[],
-            "active_profile_caps":{"target_fps":0,"target_frame_ms":0.0,"renderer_reserve_ms":0.0,"gpu_neural_budget_ms":0.0,"neural_heap_mb":0,"staging_readback_budget_kib":0,"chunk_activation_radius":0,"active_chunk_cap":0,"vfx_budget":"none","adaptive_throttling_order":[]},
-            "shader_abi_versions":{"shader_manifest":[],"abi_manifest":[]},"authority":{"authoritative":false,"failure_stops_learned_actions":true,"finite_rejections":0},
-            "last_safe_checkpoint":{"save_id":"UI-only fixture","world_tick":0,"sealed_patch_boundary":true,"checkpoint_label":"UI-only fixture"},
-            "unavailable_reason":"CPU UI fixture","selected_scale_profile":"UI-only fixture","compact_action_readback_bytes_per_creature":0,"no_active_bulk_readback":true
-        })).unwrap(),
-        last_action: String::new(), last_error: None, pending_food_move: None,
-        #[cfg(feature = "gpu-runtime")] last_manual_checkpoint_status: None,
-    }
 }
 
 fn input_app() -> App {

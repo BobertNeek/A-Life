@@ -684,44 +684,20 @@ impl FoundationManifest {
             weight_asset,
         })
     }
-    pub const fn foundation_id(&self) -> FoundationId {
-        self.foundation_id
-    }
-    pub const fn foundation_version(&self) -> FoundationVersion {
-        self.foundation_version
-    }
-    pub const fn compatibility_family_id(&self) -> FoundationCompatibilityFamilyId {
-        self.compatibility_family_id
-    }
-    pub const fn capacity_class_id(&self) -> BrainClassId {
-        self.capacity_class_id
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.sensor_profile
-    }
-    pub const fn layout_digest(&self) -> Blake3Digest {
-        self.layout_digest
-    }
-    pub const fn route_abi_digest(&self) -> Blake3Digest {
-        self.route_abi_digest
-    }
-    pub const fn plasticity_abi_digest(&self) -> Blake3Digest {
-        self.plasticity_abi_digest
-    }
-    pub const fn address_map_digest(&self) -> Blake3Digest {
-        self.address_map_digest
-    }
-    pub const fn action_decoder_digest(&self) -> [u64; 4] {
-        self.action_decoder_digest
-    }
-    pub const fn weight_asset(&self) -> FoundationWeightAssetRef {
-        self.weight_asset
-    }
-    pub const fn training_stage(&self) -> TrainingStageManifest {
-        self.training_stage
-    }
-    pub const fn promotion_receipt(&self) -> FoundationPromotionReceipt {
-        self.promotion_receipt
+    copy_getters! {
+        foundation_id: FoundationId,
+        foundation_version: FoundationVersion,
+        compatibility_family_id: FoundationCompatibilityFamilyId,
+        capacity_class_id: BrainClassId,
+        sensor_profile: SensorProfile,
+        layout_digest: Blake3Digest,
+        route_abi_digest: Blake3Digest,
+        plasticity_abi_digest: Blake3Digest,
+        address_map_digest: Blake3Digest,
+        action_decoder_digest: [u64; 4],
+        weight_asset: FoundationWeightAssetRef,
+        training_stage: TrainingStageManifest,
+        promotion_receipt: FoundationPromotionReceipt,
     }
     pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         let selection = phenotype.foundation_abi();
@@ -1143,20 +1119,25 @@ impl FoundationWeightAsset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FoundationAbiBinding {
-    schema_version: u16,
-    capacity_class_id: BrainClassId,
-    layout_id: FoundationLayoutId,
-    layout_digest: Blake3Digest,
-    foundation_id: Option<FoundationId>,
-    foundation_version: Option<FoundationVersion>,
-    compatibility_family_id: Option<FoundationCompatibilityFamilyId>,
-    weight_asset: Option<FoundationWeightAssetRef>,
-    language_codebook: LanguageCodebookV1,
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct FoundationAbiBinding {
+        schema_version: u16,
+        capacity_class_id: BrainClassId,
+        layout_id: FoundationLayoutId,
+        layout_digest: Blake3Digest,
+        foundation_id: Option<FoundationId>,
+        foundation_version: Option<FoundationVersion>,
+        compatibility_family_id: Option<FoundationCompatibilityFamilyId>,
+        weight_asset: Option<FoundationWeightAssetRef>,
+        language_codebook: LanguageCodebookV1,
+    } => validate_decoded
 }
 
 impl FoundationAbiBinding {
+    fn validate_decoded(&self) -> Result<(), ScaffoldContractError> {
+        self.validate_against(&BrainCapacityClass::supported_for_id(self.capacity_class_id)?)
+    }
     pub fn canonical_for_capacity(capacity: &BrainCapacityClass) -> Result<Self, ScaffoldContractError> {
         capacity.validate_contract()?;
         let layout = if capacity.execution().max_neurons() == N2048FoundationLayoutV1::NEURON_COUNT {
@@ -1194,26 +1175,18 @@ impl FoundationAbiBinding {
         value.validate_against(capacity)?;
         Ok(value)
     }
-    pub const fn layout_id(&self) -> FoundationLayoutId {
-        self.layout_id
-    }
-    pub const fn capacity_class_id(&self) -> BrainClassId {
-        self.capacity_class_id
-    }
-    pub const fn layout_digest(&self) -> Blake3Digest {
-        self.layout_digest
+    copy_getters! {
+        layout_id: FoundationLayoutId,
+        capacity_class_id: BrainClassId,
+        layout_digest: Blake3Digest,
     }
     pub const fn language_codebook(&self) -> &LanguageCodebookV1 {
         &self.language_codebook
     }
-    pub const fn foundation_id(&self) -> Option<FoundationId> {
-        self.foundation_id
-    }
-    pub const fn foundation_version(&self) -> Option<FoundationVersion> {
-        self.foundation_version
-    }
-    pub const fn compatibility_family_id(&self) -> Option<FoundationCompatibilityFamilyId> {
-        self.compatibility_family_id
+    copy_getters! {
+        foundation_id: Option<FoundationId>,
+        foundation_version: Option<FoundationVersion>,
+        compatibility_family_id: Option<FoundationCompatibilityFamilyId>,
     }
     pub const fn foundation_payload_digest(&self) -> Option<Blake3Digest> {
         match self.weight_asset {
@@ -1270,41 +1243,6 @@ fn foundation_asset_magic(class_id: BrainClassId) -> Result<[u8; 8], ScaffoldCon
         BrainCapacityClass::N512_ID => Ok(FOUNDATION_ASSET_MAGIC_N512),
         BrainCapacityClass::N2048_ID => Ok(FOUNDATION_ASSET_MAGIC_N2048),
         _ => Err(ScaffoldContractError::PhenotypeCompile),
-    }
-}
-
-impl<'de> Deserialize<'de> for FoundationAbiBinding {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            capacity_class_id: BrainClassId,
-            layout_id: FoundationLayoutId,
-            layout_digest: Blake3Digest,
-            foundation_id: Option<FoundationId>,
-            foundation_version: Option<FoundationVersion>,
-            compatibility_family_id: Option<FoundationCompatibilityFamilyId>,
-            weight_asset: Option<FoundationWeightAssetRef>,
-            language_codebook: LanguageCodebookV1,
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: w.schema_version,
-            capacity_class_id: w.capacity_class_id,
-            layout_id: w.layout_id,
-            layout_digest: w.layout_digest,
-            foundation_id: w.foundation_id,
-            foundation_version: w.foundation_version,
-            compatibility_family_id: w.compatibility_family_id,
-            weight_asset: w.weight_asset,
-            language_codebook: w.language_codebook,
-        };
-        let capacity = BrainCapacityClass::supported_for_id(value.capacity_class_id).map_err(D::Error::custom)?;
-        value.validate_against(&capacity).map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

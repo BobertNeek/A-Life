@@ -19,23 +19,13 @@ pub struct NeuronDynamics {
 }
 
 impl NeuronDynamics {
-    pub const fn bias(&self) -> f32 {
-        self.bias
-    }
-    pub const fn leak(&self) -> f32 {
-        self.leak
-    }
-    pub const fn activation(&self) -> ActivationFunction {
-        self.activation
-    }
-    pub const fn activity_ema_decay(&self) -> f32 {
-        self.activity_ema_decay
-    }
-    pub const fn metabolic_decay(&self) -> f32 {
-        self.metabolic_decay
-    }
-    pub const fn homeostatic_gain(&self) -> f32 {
-        self.homeostatic_gain
+    copy_getters! {
+        bias: f32,
+        leak: f32,
+        activation: ActivationFunction,
+        activity_ema_decay: f32,
+        metabolic_decay: f32,
+        homeostatic_gain: f32,
     }
     pub(super) fn validate(&self) -> Result<(), ScaffoldContractError> {
         if ![self.bias, self.leak, self.activity_ema_decay, self.metabolic_decay, self.homeostatic_gain]
@@ -123,17 +113,11 @@ pub struct DecoderSynapseCoordinate {
 }
 
 impl DecoderSynapseCoordinate {
-    pub const fn head(&self) -> DecoderHeadKind {
-        self.head
-    }
-    pub const fn family(&self) -> CandidateActionFamily {
-        self.family
-    }
-    pub const fn input_lane(&self) -> u16 {
-        self.input_lane
-    }
-    pub const fn motor_index(&self) -> u16 {
-        self.motor_index
+    copy_getters! {
+        head: DecoderHeadKind,
+        family: CandidateActionFamily,
+        input_lane: u16,
+        motor_index: u16,
     }
     pub(super) const fn new(
         head: DecoderHeadKind,
@@ -180,26 +164,14 @@ pub struct CompiledSynapse {
 }
 
 impl CompiledSynapse {
-    pub const fn source(&self) -> u32 {
-        self.source
-    }
-    pub const fn target(&self) -> u32 {
-        self.target
-    }
-    pub const fn genetic_weight(&self) -> f32 {
-        self.genetic_weight
-    }
-    pub const fn alpha(&self) -> f32 {
-        self.alpha
-    }
-    pub const fn route_index(&self) -> u16 {
-        self.route_index
-    }
-    pub const fn receptor_index(&self) -> u16 {
-        self.receptor_index
-    }
-    pub const fn kind(&self) -> CompiledSynapseKind {
-        self.kind
+    copy_getters! {
+        source: u32,
+        target: u32,
+        genetic_weight: f32,
+        alpha: f32,
+        route_index: u16,
+        receptor_index: u16,
+        kind: CompiledSynapseKind,
     }
     pub(super) const fn new(
         source: u32,
@@ -285,29 +257,15 @@ pub struct CompiledProjection {
 }
 
 impl CompiledProjection {
-    pub const fn route_index(&self) -> u16 {
-        self.route_index
-    }
-    pub const fn source_lobe(&self) -> LobeKind {
-        self.source_lobe
-    }
-    pub const fn target_lobe(&self) -> LobeKind {
-        self.target_lobe
-    }
-    pub const fn projection_type(&self) -> ProjectionType {
-        self.projection_type
-    }
-    pub const fn active_tile_policy(&self) -> ActiveTilePolicy {
-        self.active_tile_policy
-    }
-    pub const fn update_cadence(&self) -> UpdateCadence {
-        self.update_cadence
-    }
-    pub const fn priority(&self) -> BiologicalPriority {
-        self.priority
-    }
-    pub const fn delay_microsteps(&self) -> u8 {
-        self.delay_microsteps
+    copy_getters! {
+        route_index: u16,
+        source_lobe: LobeKind,
+        target_lobe: LobeKind,
+        projection_type: ProjectionType,
+        active_tile_policy: ActiveTilePolicy,
+        update_cadence: UpdateCadence,
+        priority: BiologicalPriority,
+        delay_microsteps: u8,
     }
     pub const fn synapse_range(&self) -> (u32, u32) {
         (self.synapse_start, self.synapse_len)

@@ -1,8 +1,8 @@
 //! Validate critic-correction files and preservation of the source checkpoint.
 use crate::foundation_training_cycle::{validate_cycle_optimizer_handoff, FoundationCycleReceipt};
 use alife_core::FoundationWeightAsset;
+use alife_training::native_receipt::sha256 as sha;
 use alife_training::{FoundationTrainerCheckpoint, PpoTrainingState, PpoValueHeadCheckpoint};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -50,9 +50,6 @@ fn chk(ok: bool, msg: &'static str) -> Result<()> {
     } else {
         Err(msg.into())
     }
-}
-fn sha(b: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(b))
 }
 fn valid_sha(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -189,7 +186,7 @@ pub(crate) fn validate_cycle_optimizer_handoff_at(
     let sval: PpoValueHeadCheckpoint = pinned_json(&src, "value-checkpoint.json", &sf)?;
     validate_residual(&src, &sr)?;
     validate_cycle_optimizer_handoff(&sr, &sa, &sact, &sval)?;
-    let sdig: String = sa.digest().bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let sdig: String = sa.digest().to_string();
     let ph = crate::foundation_archived_success_replay::compile_source(sa.clone(), sr.seed, sr.founder_seed_base)?;
     sact.validate_for(&ph, sa.digest())?;
     PpoTrainingState::from_checkpoint(sval.clone())?;

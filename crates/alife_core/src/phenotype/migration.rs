@@ -427,9 +427,7 @@ impl PhenotypeGrowthMigration {
                 replay_capture_synapse_count: replay.global_synapse_ids().len() as u32,
             },
         };
-        let phenotype = BrainPhenotype::try_new_for_n2048_growth(
-            source,
-            source_inputs,
+        let phenotype = BrainPhenotype::try_new(
             &target_inputs,
             &target_capacity,
             N4096ResearchLayoutV1::NEURON_COUNT,
@@ -447,6 +445,7 @@ impl PhenotypeGrowthMigration {
             *source.sleep_consolidation_plan(),
             plasticity_digest,
             budgets,
+            Some((source, source_inputs)),
         )?;
         let receipt = PhenotypeGrowthReceipt {
             source_hash: source.phenotype_hash(),

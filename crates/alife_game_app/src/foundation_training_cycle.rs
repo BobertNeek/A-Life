@@ -1,5 +1,6 @@
 //! Collect through the game runtime, update actor/value state, and validate continuation.
 
+use alife_training::native_receipt::sha256_file;
 use std::{path::Path, time::Instant};
 
 use alife_core::{
@@ -460,7 +461,7 @@ pub struct FoundationCycleReceipt {
 }
 
 fn digest(asset: &FoundationWeightAsset) -> String {
-    asset.digest().bytes().iter().map(|b| format!("{b:02x}")).collect()
+    asset.digest().to_string()
 }
 pub(crate) fn cycle_replay_dose(captured: usize, trained: usize, meals: &[usize]) -> Result<(usize, usize)> {
     let boot = captured.checked_sub(trained).ok_or("trained replay row count exceeds captured rows")?;
@@ -1646,7 +1647,6 @@ fn write_critic_capture(
     val: &mut PpoTrainingState,
     init_cp: &[u8],
 ) -> Result<Value> {
-    use sha2::{Digest, Sha256};
     let n = c.transitions.len();
     ensure(
         c.features.len() == c.refs.len()
@@ -1662,7 +1662,7 @@ fn write_critic_capture(
     st::write(c.output.join("critic-features.f32le"), &fbytes)?;
     let mut src_files = serde_json::Map::new();
     for f in ["cycle.json", "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"] {
-        src_files.insert(f.into(), json!(format!("{:x}", Sha256::digest(std::fs::read(c.previous.join(f))?))));
+        src_files.insert(f.into(), json!(sha256_file(c.previous.join(f))?));
     }
     for f in ["actor-checkpoint.json", "value-checkpoint.json"] {
         st::copy(c.previous.join(f), c.output.join(f))?;
@@ -1683,7 +1683,7 @@ fn write_critic_capture(
         "normal_production_biology_and_lifetime_learning":true,"age_death_policy_matches_existing_training":true,
         "requested_decisions":c.spec.training_ticks,"transition_count":n,"captured_feature_rows":c.features.len(),"feature_states":c.features.len(),
         "feature_count":c.phenotype.neuron_count(),"feature_file":"critic-features.f32le","features_file":"critic-features.f32le",
-        "features_encoding":"row_major_f32_little_endian","features_sha256":format!("{:x}", Sha256::digest(&fbytes)),
+        "features_encoding":"row_major_f32_little_endian","features_sha256":alife_training::native_receipt::sha256(&fbytes),
         "features_authority":"production_GPU_after_inference_active_activation_bank",
         "discount_half_life_seconds":c.ppo.discount_half_life_seconds,"gae_half_life_seconds":c.ppo.gae_half_life_seconds,
         "terminal_death_tick":c.death_tick,"world_ticks_elapsed":c.world_ticks,"collection_seconds":c.coll_secs,
@@ -2308,10 +2308,7 @@ fn run_foundation_training_cycle_in_owned_output(
     update.value_optimizer_step = res_cp.optimizer_step;
     val = PpoTrainingState::from_checkpoint(res_cp)?;
     let res_bytes = serde_json::to_vec_pretty(&res_rec)?;
-    let res_sha = {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(&res_bytes))
-    };
+    let res_sha = { alife_training::native_receipt::sha256(&res_bytes) };
     st::write(output.join("critic-residual-update.json"), res_bytes)?;
     p_st.finish();
     let acquisition_rehearsal = if spec.rehearsal_epochs != 0 {
@@ -2568,8 +2565,7 @@ mod founder_refresh_tests {
             let (mut r, terrain, mut actor, val) = cycle_handoff();
             let rb = b"{\"optimizer_updates\":2}";
             if residual {
-                use sha2::{Digest, Sha256};
-                r.critic_residual_update_sha256 = Some(format!("{:x}", Sha256::digest(rb)));
+                r.critic_residual_update_sha256 = Some(alife_training::native_receipt::sha256(rb));
             }
             let (g, d) =
                 founder_genome_and_dev(r.seed, r.founder_seed_base, terrain.manifest().sensor_profile(), &terrain)

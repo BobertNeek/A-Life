@@ -3,6 +3,46 @@
 /// Fixed simulation clock used by world motion, physiology and lifespan.
 pub const WORLD_TICKS_PER_SECOND: u32 = 20;
 
+// Direct, by-value accessors for immutable protocol fields.
+macro_rules! copy_getters {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        $(
+            pub const fn $field(&self) -> $ty {
+                self.$field
+            }
+        )+
+    };
+}
+
+// Keep field order, serde defaults and validation together. The private wire
+// type is never exposed before the record's domain checks succeed.
+macro_rules! validated_record {
+    (
+        $(#[$attr:meta])*
+        pub struct $name:ident {
+            $($(#[$field_attr:meta])* $field:ident: $ty:ty,)+
+        } => $validate:ident
+    ) => {
+        $(#[$attr])*
+        pub struct $name {
+            $($(#[$field_attr])* $field: $ty,)+
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                struct Wire {
+                    $($(#[$field_attr])* $field: $ty,)+
+                }
+                let wire = Wire::deserialize(deserializer)?;
+                let value = Self { $($field: wire.$field,)+ };
+                value.$validate().map_err(D::Error::custom)?;
+                Ok(value)
+            }
+        }
+    };
+}
+
 pub mod action;
 pub mod activity;
 pub mod archive;

@@ -32,7 +32,6 @@ use alife_world::{
     WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary};
 
@@ -1107,7 +1106,7 @@ pub fn evaluate_graduation_criteria(
 
 fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = alife_training::native_receipt::sha256(&bytes);
     let checkpoint = CurrentTrainingCheckpointV1::decode(&bytes)?;
     let policy_version = checkpoint.handoff.policy_version;
     let foundation = checkpoint

@@ -335,28 +335,30 @@ impl FoundationAbiSelection {
     }
 }
 
-/// Authenticated admission of the immutable pre-v2 N2048 payload into the
-/// current nine-homologue runtime. Source and target ABIs remain distinct.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MigratedN2048FoundationV1Descriptor {
-    schema_version: u16,
-    source_foundation_id: FoundationId,
-    source_foundation_version: FoundationVersion,
-    source_compatibility_family_id: FoundationCompatibilityFamilyId,
-    source_sensor_profile: SensorProfile,
-    source_weight_asset: FoundationWeightAssetRef,
-    source_layout_digest: Blake3Digest,
-    source_route_abi_digest: Blake3Digest,
-    source_plasticity_abi_digest: Blake3Digest,
-    source_address_map_digest: Blake3Digest,
-    runtime_abi_id: ProductionRuntimeAbiId,
-    runtime_path: ProductionRuntimePath,
-    runtime_layout_digest: Blake3Digest,
-    runtime_route_abi_digest: Blake3Digest,
-    runtime_plasticity_abi_digest: Blake3Digest,
-    runtime_address_map_digest: Blake3Digest,
-    migration_recipe_digest: [u64; 4],
-    descriptor_digest: [u64; 4],
+validated_record! {
+    /// Authenticated admission of the immutable pre-v2 N2048 payload into the
+    /// current nine-homologue runtime. Source and target ABIs remain distinct.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct MigratedN2048FoundationV1Descriptor {
+        schema_version: u16,
+        source_foundation_id: FoundationId,
+        source_foundation_version: FoundationVersion,
+        source_compatibility_family_id: FoundationCompatibilityFamilyId,
+        source_sensor_profile: SensorProfile,
+        source_weight_asset: FoundationWeightAssetRef,
+        source_layout_digest: Blake3Digest,
+        source_route_abi_digest: Blake3Digest,
+        source_plasticity_abi_digest: Blake3Digest,
+        source_address_map_digest: Blake3Digest,
+        runtime_abi_id: ProductionRuntimeAbiId,
+        runtime_path: ProductionRuntimePath,
+        runtime_layout_digest: Blake3Digest,
+        runtime_route_abi_digest: Blake3Digest,
+        runtime_plasticity_abi_digest: Blake3Digest,
+        runtime_address_map_digest: Blake3Digest,
+        migration_recipe_digest: [u64; 4],
+        descriptor_digest: [u64; 4],
+    } => validate_contract
 }
 
 impl MigratedN2048FoundationV1Descriptor {
@@ -518,58 +520,6 @@ impl MigratedN2048FoundationV1Descriptor {
     }
 }
 
-impl<'de> Deserialize<'de> for MigratedN2048FoundationV1Descriptor {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            source_foundation_id: FoundationId,
-            source_foundation_version: FoundationVersion,
-            source_compatibility_family_id: FoundationCompatibilityFamilyId,
-            source_sensor_profile: SensorProfile,
-            source_weight_asset: FoundationWeightAssetRef,
-            source_layout_digest: Blake3Digest,
-            source_route_abi_digest: Blake3Digest,
-            source_plasticity_abi_digest: Blake3Digest,
-            source_address_map_digest: Blake3Digest,
-            runtime_abi_id: ProductionRuntimeAbiId,
-            runtime_path: ProductionRuntimePath,
-            runtime_layout_digest: Blake3Digest,
-            runtime_route_abi_digest: Blake3Digest,
-            runtime_plasticity_abi_digest: Blake3Digest,
-            runtime_address_map_digest: Blake3Digest,
-            migration_recipe_digest: [u64; 4],
-            descriptor_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            source_foundation_id: wire.source_foundation_id,
-            source_foundation_version: wire.source_foundation_version,
-            source_compatibility_family_id: wire.source_compatibility_family_id,
-            source_sensor_profile: wire.source_sensor_profile,
-            source_weight_asset: wire.source_weight_asset,
-            source_layout_digest: wire.source_layout_digest,
-            source_route_abi_digest: wire.source_route_abi_digest,
-            source_plasticity_abi_digest: wire.source_plasticity_abi_digest,
-            source_address_map_digest: wire.source_address_map_digest,
-            runtime_abi_id: wire.runtime_abi_id,
-            runtime_path: wire.runtime_path,
-            runtime_layout_digest: wire.runtime_layout_digest,
-            runtime_route_abi_digest: wire.runtime_route_abi_digest,
-            runtime_plasticity_abi_digest: wire.runtime_plasticity_abi_digest,
-            runtime_address_map_digest: wire.runtime_address_map_digest,
-            migration_recipe_digest: wire.migration_recipe_digest,
-            descriptor_digest: wire.descriptor_digest,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
 fn canonical_n2048_runtime_address_digest(
     sensor_profile: SensorProfile,
 ) -> Result<Blake3Digest, ScaffoldContractError> {
@@ -600,23 +550,25 @@ fn compute_canonical_n2048_runtime_address_digest(
     Ok(phenotype.persistent_address_map().digest())
 }
 
-/// Separately typed source ABI selected only from exact asset metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LegacyNano512CompatibilityAbiDescriptor {
-    schema_version: u16,
-    source_abi_id: LegacyFoundationAbiId,
-    source_foundation_id: FoundationId,
-    source_foundation_version: FoundationVersion,
-    source_compatibility_family_id: FoundationCompatibilityFamilyId,
-    source_sensor_profile: SensorProfile,
-    source_weight_asset: FoundationWeightAssetRef,
-    source_layout_digest: Blake3Digest,
-    source_route_abi_digest: Blake3Digest,
-    source_address_map_digest: Blake3Digest,
-    runtime_abi_id: ProductionRuntimeAbiId,
-    runtime_path: ProductionRuntimePath,
-    runtime_layout_digest: Blake3Digest,
-    descriptor_digest: [u64; 4],
+validated_record! {
+    /// Separately typed source ABI selected only from exact asset metadata.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct LegacyNano512CompatibilityAbiDescriptor {
+        schema_version: u16,
+        source_abi_id: LegacyFoundationAbiId,
+        source_foundation_id: FoundationId,
+        source_foundation_version: FoundationVersion,
+        source_compatibility_family_id: FoundationCompatibilityFamilyId,
+        source_sensor_profile: SensorProfile,
+        source_weight_asset: FoundationWeightAssetRef,
+        source_layout_digest: Blake3Digest,
+        source_route_abi_digest: Blake3Digest,
+        source_address_map_digest: Blake3Digest,
+        runtime_abi_id: ProductionRuntimeAbiId,
+        runtime_path: ProductionRuntimePath,
+        runtime_layout_digest: Blake3Digest,
+        descriptor_digest: [u64; 4],
+    } => validate_contract
 }
 
 impl LegacyNano512CompatibilityAbiDescriptor {
@@ -652,17 +604,11 @@ impl LegacyNano512CompatibilityAbiDescriptor {
         value.validate_contract()?;
         Ok(value)
     }
-    pub const fn source_abi_id(&self) -> LegacyFoundationAbiId {
-        self.source_abi_id
-    }
-    pub const fn source_weight_asset(&self) -> FoundationWeightAssetRef {
-        self.source_weight_asset
-    }
-    pub const fn runtime_abi_id(&self) -> ProductionRuntimeAbiId {
-        self.runtime_abi_id
-    }
-    pub const fn runtime_path(&self) -> ProductionRuntimePath {
-        self.runtime_path
+    copy_getters! {
+        source_abi_id: LegacyFoundationAbiId,
+        source_weight_asset: FoundationWeightAssetRef,
+        runtime_abi_id: ProductionRuntimeAbiId,
+        runtime_path: ProductionRuntimePath,
     }
     pub const fn canonical_digest(&self) -> [u64; 4] {
         self.descriptor_digest
@@ -733,60 +679,18 @@ impl LegacyNano512CompatibilityAbiDescriptor {
     }
 }
 
-impl<'de> Deserialize<'de> for LegacyNano512CompatibilityAbiDescriptor {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            source_abi_id: LegacyFoundationAbiId,
-            source_foundation_id: FoundationId,
-            source_foundation_version: FoundationVersion,
-            source_compatibility_family_id: FoundationCompatibilityFamilyId,
-            source_sensor_profile: SensorProfile,
-            source_weight_asset: FoundationWeightAssetRef,
-            source_layout_digest: Blake3Digest,
-            source_route_abi_digest: Blake3Digest,
-            source_address_map_digest: Blake3Digest,
-            runtime_abi_id: ProductionRuntimeAbiId,
-            runtime_path: ProductionRuntimePath,
-            runtime_layout_digest: Blake3Digest,
-            descriptor_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            source_abi_id: wire.source_abi_id,
-            source_foundation_id: wire.source_foundation_id,
-            source_foundation_version: wire.source_foundation_version,
-            source_compatibility_family_id: wire.source_compatibility_family_id,
-            source_sensor_profile: wire.source_sensor_profile,
-            source_weight_asset: wire.source_weight_asset,
-            source_layout_digest: wire.source_layout_digest,
-            source_route_abi_digest: wire.source_route_abi_digest,
-            source_address_map_digest: wire.source_address_map_digest,
-            runtime_abi_id: wire.runtime_abi_id,
-            runtime_path: wire.runtime_path,
-            runtime_layout_digest: wire.runtime_layout_digest,
-            descriptor_digest: wire.descriptor_digest,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LegacyNano512CompatibilityReceipt {
-    schema_version: u16,
-    descriptor: LegacyNano512CompatibilityAbiDescriptor,
-    runtime_phenotype_hash: PhenotypeHash,
-    runtime_route_abi_digest: Blake3Digest,
-    runtime_address_map_digest: Blake3Digest,
-    endpoint_digest: Blake3Digest,
-    graph_weight_digest: Blake3Digest,
-    receipt_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct LegacyNano512CompatibilityReceipt {
+        schema_version: u16,
+        descriptor: LegacyNano512CompatibilityAbiDescriptor,
+        runtime_phenotype_hash: PhenotypeHash,
+        runtime_route_abi_digest: Blake3Digest,
+        runtime_address_map_digest: Blake3Digest,
+        endpoint_digest: Blake3Digest,
+        graph_weight_digest: Blake3Digest,
+        receipt_digest: [u64; 4],
+    } => validate_contract
 }
 
 impl LegacyNano512CompatibilityReceipt {
@@ -866,38 +770,6 @@ impl LegacyNano512CompatibilityReceipt {
         write_blake3(&mut digest, self.endpoint_digest);
         write_blake3(&mut digest, self.graph_weight_digest);
         digest.finish256()
-    }
-}
-
-impl<'de> Deserialize<'de> for LegacyNano512CompatibilityReceipt {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            descriptor: LegacyNano512CompatibilityAbiDescriptor,
-            runtime_phenotype_hash: PhenotypeHash,
-            runtime_route_abi_digest: Blake3Digest,
-            runtime_address_map_digest: Blake3Digest,
-            endpoint_digest: Blake3Digest,
-            graph_weight_digest: Blake3Digest,
-            receipt_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            descriptor: wire.descriptor,
-            runtime_phenotype_hash: wire.runtime_phenotype_hash,
-            runtime_route_abi_digest: wire.runtime_route_abi_digest,
-            runtime_address_map_digest: wire.runtime_address_map_digest,
-            endpoint_digest: wire.endpoint_digest,
-            graph_weight_digest: wire.graph_weight_digest,
-            receipt_digest: wire.receipt_digest,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

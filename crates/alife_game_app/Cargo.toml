@@ -70,16 +70,8 @@ name = "bevy_texture_decode"
 required-features = ["bevy-app"]
 
 [[test]]
-name = "fvr03_voxel_renderer"
-required-features = ["bevy-app"]
-
-[[test]]
 name = "gpu_integration"
 required-features = ["gpu-tests"]
-
-[[test]]
-name = "phase3_save_load_continuity"
-required-features = ["gpu-tests", "production-voxel-frontend"]
 
 [dependencies]
 alife_storage.workspace = true

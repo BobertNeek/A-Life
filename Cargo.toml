@@ -15,7 +15,6 @@ creature_forge_core = { path = "crates/creature_forge_core" }
 bevy_creature_forge = { path = "crates/bevy_creature_forge" }
 bevy = { version = "=0.18.0", default-features = false }
 bincode = { version = "2.0.1", features = ["serde"] }
-bitflags = "2.13.0"
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }
 pollster = "0.4.0"
@@ -37,6 +36,9 @@ debug = "line-tables-only"
 opt-level = 1
 
 [profile.dev.package.alife_world]
+opt-level = 1
+
+[profile.dev.package.alife_runtime]
 opt-level = 1
 
 [profile.dev.package.alife_game_app]

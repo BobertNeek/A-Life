@@ -219,14 +219,11 @@ fn inspect_package(
         file_digests: FILES
             .into_iter()
             .chain(["rehearsal-continuation.json"])
-            .map(|name| {
-                use sha2::{Digest, Sha256};
-                crate::FoundationCheckpointFileDigest {
-                    file_name: name,
-                    encoded_bytes: bytes[name].len(),
-                    digest: alife_core::Blake3Digest::from_bytes(*blake3::hash(&bytes[name]).as_bytes()),
-                    sha256: format!("{:x}", Sha256::digest(&bytes[name])),
-                }
+            .map(|name| crate::FoundationCheckpointFileDigest {
+                file_name: name,
+                encoded_bytes: bytes[name].len(),
+                digest: alife_core::Blake3Digest::from_bytes(*blake3::hash(&bytes[name]).as_bytes()),
+                sha256: alife_training::native_receipt::sha256(&bytes[name]),
             })
             .collect(),
         neural_execution: false,

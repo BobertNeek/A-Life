@@ -62,26 +62,14 @@ pub struct CandidateDecoderFamilyPlan {
 }
 
 impl CandidateDecoderFamilyPlan {
-    pub const fn family(&self) -> CandidateActionFamily {
-        self.family
-    }
-    pub const fn bias(&self) -> f32 {
-        self.bias
-    }
-    pub const fn innate_drive_mask(&self) -> u32 {
-        self.innate_drive_mask
-    }
-    pub const fn innate_gain(&self) -> f32 {
-        self.innate_gain
-    }
-    pub const fn innate_cue_lane(&self) -> Option<u8> {
-        self.innate_cue_lane
-    }
-    pub const fn innate_cue_inverted(&self) -> bool {
-        self.innate_cue_inverted
-    }
-    pub const fn innate_requires_reach(&self) -> bool {
-        self.innate_requires_reach
+    copy_getters! {
+        family: CandidateActionFamily,
+        bias: f32,
+        innate_drive_mask: u32,
+        innate_gain: f32,
+        innate_cue_lane: Option<u8>,
+        innate_cue_inverted: bool,
+        innate_requires_reach: bool,
     }
     /// Innate salience is a gene-compiled part of this decoder, not a world score.
     pub fn innate_contribution(&self, drives: DriveSnapshot, features: CandidateFeatureVector) -> f32 {
@@ -168,33 +156,27 @@ impl CandidateDecoderFamilyPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CandidateDecoderPlan {
-    schema_version: u16,
-    motor_start: u32,
-    motor_width: u16,
-    feature_count: u16,
-    flattened_input_lane_count: u16,
-    memory_channel: Option<MemoryChannelPlan>,
-    families: Vec<CandidateDecoderFamilyPlan>,
-    canonical_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct CandidateDecoderPlan {
+        schema_version: u16,
+        motor_start: u32,
+        motor_width: u16,
+        feature_count: u16,
+        flattened_input_lane_count: u16,
+        memory_channel: Option<MemoryChannelPlan>,
+        families: Vec<CandidateDecoderFamilyPlan>,
+        canonical_digest: [u64; 4],
+    } => validate_local
 }
 
 impl CandidateDecoderPlan {
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn motor_start(&self) -> u32 {
-        self.motor_start
-    }
-    pub const fn motor_width(&self) -> u16 {
-        self.motor_width
-    }
-    pub const fn feature_count(&self) -> u16 {
-        self.feature_count
-    }
-    pub const fn flattened_input_lane_count(&self) -> u16 {
-        self.flattened_input_lane_count
+    copy_getters! {
+        schema_version: u16,
+        motor_start: u32,
+        motor_width: u16,
+        feature_count: u16,
+        flattened_input_lane_count: u16,
     }
     pub const fn memory_channel(&self) -> Option<&MemoryChannelPlan> {
         self.memory_channel.as_ref()
@@ -399,16 +381,18 @@ impl CandidateDecoderPlan {
 const AUXILIARY_DECODER_SCHEMA_VERSION: u16 = 1;
 const AUXILIARY_DECODER_DOMAIN: &[u8] = b"alife.phenotype.auxiliary-decoder.v1";
 
-/// A bounded decoder head reserved inside the immutable phenotype ABI.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AuxiliaryDecoderPlan {
-    schema_version: u16,
-    head: DecoderHeadKind,
-    input_width: u16,
-    output_width: u16,
-    decoder_synapse_start: u32,
-    decoder_synapse_count: u32,
-    canonical_digest: [u64; 4],
+validated_record! {
+    /// A bounded decoder head reserved inside the immutable phenotype ABI.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct AuxiliaryDecoderPlan {
+        schema_version: u16,
+        head: DecoderHeadKind,
+        input_width: u16,
+        output_width: u16,
+        decoder_synapse_start: u32,
+        decoder_synapse_count: u32,
+        canonical_digest: [u64; 4],
+    } => validate_local
 }
 
 impl AuxiliaryDecoderPlan {
@@ -432,23 +416,13 @@ impl AuxiliaryDecoderPlan {
         value.canonical_digest = value.recompute_digest();
         Ok(value)
     }
-    pub const fn head(&self) -> DecoderHeadKind {
-        self.head
-    }
-    pub const fn input_width(&self) -> u16 {
-        self.input_width
-    }
-    pub const fn output_width(&self) -> u16 {
-        self.output_width
-    }
-    pub const fn decoder_synapse_start(&self) -> u32 {
-        self.decoder_synapse_start
-    }
-    pub const fn decoder_synapse_count(&self) -> u32 {
-        self.decoder_synapse_count
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        head: DecoderHeadKind,
+        input_width: u16,
+        output_width: u16,
+        decoder_synapse_start: u32,
+        decoder_synapse_count: u32,
+        canonical_digest: [u64; 4],
     }
     pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_local()?;
@@ -504,67 +478,5 @@ impl AuxiliaryDecoderPlan {
         d.write_u32(self.decoder_synapse_start);
         d.write_u32(self.decoder_synapse_count);
         d.finish256()
-    }
-}
-
-impl<'de> Deserialize<'de> for AuxiliaryDecoderPlan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            head: DecoderHeadKind,
-            input_width: u16,
-            output_width: u16,
-            decoder_synapse_start: u32,
-            decoder_synapse_count: u32,
-            canonical_digest: [u64; 4],
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: w.schema_version,
-            head: w.head,
-            input_width: w.input_width,
-            output_width: w.output_width,
-            decoder_synapse_start: w.decoder_synapse_start,
-            decoder_synapse_count: w.decoder_synapse_count,
-            canonical_digest: w.canonical_digest,
-        };
-        value.validate_local().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
-impl<'de> Deserialize<'de> for CandidateDecoderPlan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            motor_start: u32,
-            motor_width: u16,
-            feature_count: u16,
-            flattened_input_lane_count: u16,
-            memory_channel: Option<MemoryChannelPlan>,
-            families: Vec<CandidateDecoderFamilyPlan>,
-            canonical_digest: [u64; 4],
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: w.schema_version,
-            motor_start: w.motor_start,
-            motor_width: w.motor_width,
-            feature_count: w.feature_count,
-            flattened_input_lane_count: w.flattened_input_lane_count,
-            memory_channel: w.memory_channel,
-            families: w.families,
-            canonical_digest: w.canonical_digest,
-        };
-        value.validate_local().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }

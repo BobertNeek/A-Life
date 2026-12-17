@@ -12,6 +12,8 @@ use crate::{
 };
 use alife_core::{LanguageTokenId, OrganismId, TeacherPerceptionChannel, Vec3f, WorldEntityId};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
+use alife_training::native_receipt::sha256;
+use alife_training::native_receipt::sha256_file;
 use alife_world::{
     persistence::AssetPresence, EcologyZoneId, HeadlessWorld, TerrainZone, TerrainZoneKind, WorldEditorSpawnSpec,
     WorldObjectKind, WorldOrganismRecord,
@@ -119,10 +121,6 @@ struct TeacherCue {
 struct PlayerQuery {
     tokens: Vec<u16>,
     position: Vec3f,
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn copy_closed_life_inner(source: &Path, destination: &Path, allow_hardlink: bool) -> Result<()> {
@@ -840,7 +838,7 @@ pub fn run_qualia_population_with_backend(
         "reopened_growth_endpoint":reopened_growth,
         "closed_creatures":closed_creatures,
         "endpoint":endpoint,
-        "endpoint_sha256":if fast_metrics_only { String::new() } else { sha256(&fs::read(output.join(endpoint))?) },
+        "endpoint_sha256":if fast_metrics_only { String::new() } else { sha256_file(output.join(endpoint))? },
         "trace_sha256":format!("{:x}", trace_sha.finalize()),
         "prior":runtime.semantic_prior_metrics(),
         "fast_metrics":fast_metrics,

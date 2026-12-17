@@ -92,7 +92,7 @@ impl Detail {
             return;
         };
         let faces: Vec<_> = indices.iter().collect();
-        let mut tris = faces.chunks_exact(3).map(|f| [f[0], f[1], f[2]]).peekable();
+        let mut tris = faces.as_chunks::<3>().0.iter().copied().peekable();
         let mut seed = 0;
         while let Some([a, b, c]) = tris.next() {
             if uv[a][1] < 1.47 || uv[b][1] < 1.47 || uv[c][1] > 0.01 {

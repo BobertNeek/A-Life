@@ -86,6 +86,12 @@ pub(crate) struct DetectedMonitorInfo {
 }
 
 impl DetectedMonitorInfo {
+    pub(super) fn select<'a>(monitors: &'a [Self], name: Option<&str>) -> Option<&'a Self> {
+        name.and_then(|n| monitors.iter().find(|m| m.name == n))
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+    }
+
     pub(crate) fn exclusive_modes(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         self.video_modes.iter().copied().filter(move |&(w, h, hz)| {
             (640..=7680).contains(&w)
@@ -313,42 +319,26 @@ impl PlayerSettingsState {
         self.status_notice = Some("Discarded unapplied changes".to_string());
     }
 
-    pub(crate) fn action_pressed(&self, keyboard: &ButtonInput<KeyCode>, action: GameAction) -> bool {
-        let slot = self.draft.kbm.slot_for(action);
-        [slot.primary, slot.secondary].into_iter().flatten().any(|k| keyboard.pressed(bindable_to_keycode(k)))
-    }
-
-    pub(crate) fn action_just_pressed(&self, keyboard: &ButtonInput<KeyCode>, action: GameAction) -> bool {
-        let slot = self.draft.kbm.slot_for(action);
-        [slot.primary, slot.secondary].into_iter().flatten().any(|k| keyboard.just_pressed(bindable_to_keycode(k)))
-    }
-
     pub(crate) fn first_key_label(&self, action: GameAction) -> &'static str {
         let slot = self.draft.kbm.slot_for(action);
         slot.primary.or(slot.secondary).map_or("Unbound", BindableKey::label)
     }
 
-    fn find_monitor(&self, name: Option<&str>) -> Option<&DetectedMonitorInfo> {
-        name.and_then(|n| self.monitors.iter().find(|m| m.name == n))
-            .or_else(|| self.monitors.iter().find(|m| m.is_primary))
-            .or_else(|| self.monitors.first())
-    }
-
     pub(crate) fn selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
-        self.find_monitor(self.applied.display.monitor_name.as_deref())
-    }
-
-    pub(crate) fn draft_selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
-        self.find_monitor(self.draft.display.monitor_name.as_deref())
+        DetectedMonitorInfo::select(&self.monitors, self.applied.display.monitor_name.as_deref())
     }
 
     fn constrain_draft_display(&mut self) {
-        if let Some(monitor) = self.draft_selected_monitor() {
-            let mut display = self.draft.display.clone();
-            monitor.constrain_exclusive_mode(&mut display);
-            self.draft.display = display;
+        let display = &mut self.draft.display;
+        if let Some(monitor) = DetectedMonitorInfo::select(&self.monitors, display.monitor_name.as_deref()) {
+            monitor.constrain_exclusive_mode(display);
         }
     }
+}
+
+fn action_keys(settings: Option<&PlayerSettingsState>, action: GameAction) -> impl Iterator<Item = KeyCode> {
+    let slot = settings.map_or_else(|| action.default_slot(), |s| s.draft.kbm.slot_for(action));
+    [slot.primary, slot.secondary].into_iter().flatten().map(bindable_to_keycode)
 }
 
 pub(crate) fn is_action_pressed(
@@ -356,12 +346,7 @@ pub(crate) fn is_action_pressed(
     keyboard: &ButtonInput<KeyCode>,
     action: GameAction,
 ) -> bool {
-    if let Some(s) = settings {
-        s.action_pressed(keyboard, action)
-    } else {
-        let slot = action.default_slot();
-        [slot.primary, slot.secondary].into_iter().flatten().any(|k| keyboard.pressed(bindable_to_keycode(k)))
-    }
+    action_keys(settings, action).any(|k| keyboard.pressed(k))
 }
 
 pub(crate) fn is_action_just_pressed(
@@ -369,12 +354,7 @@ pub(crate) fn is_action_just_pressed(
     keyboard: &ButtonInput<KeyCode>,
     action: GameAction,
 ) -> bool {
-    if let Some(s) = settings {
-        s.action_just_pressed(keyboard, action)
-    } else {
-        let slot = action.default_slot();
-        [slot.primary, slot.secondary].into_iter().flatten().any(|k| keyboard.just_pressed(bindable_to_keycode(k)))
-    }
+    action_keys(settings, action).any(|k| keyboard.just_pressed(k))
 }
 
 macro_rules! bi_map_same {
@@ -395,15 +375,22 @@ bi_map_same!(
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
 );
 
-macro_rules! bi_map_pairs {
-    ($to_fn:ident, $from_fn:ident, $a:ident, $b:ident; $($av:ident <=> $bv:ident),* $(,)?) => {
-        pub(crate) fn $to_fn(v: $a) -> $b { match v { $($a::$av => $b::$bv,)* } }
-        pub(crate) fn $from_fn(v: $b) -> Option<$a> { Some(match v { $($b::$bv => $a::$av,)* _ => return None }) }
+// Declaration order preserves capture priority when several buttons are pressed in one frame.
+macro_rules! gamepad_bindings {
+    ($($button:ident <=> $input:ident),* $(,)?) => {
+        pub(super) const CAPTURE_BUTTONS: &[GamepadButton] = &[$(GamepadButton::$input,)*];
+
+        pub(crate) fn bindable_to_gamepad_button(v: BindableGamepadButton) -> GamepadButton {
+            match v { $(BindableGamepadButton::$button => GamepadButton::$input,)* }
+        }
+
+        pub(crate) fn gamepad_button_to_bindable(v: GamepadButton) -> Option<BindableGamepadButton> {
+            Some(match v { $(GamepadButton::$input => BindableGamepadButton::$button,)* _ => return None })
+        }
     };
 }
 
-bi_map_pairs!(
-    bindable_to_gamepad_button, gamepad_button_to_bindable, BindableGamepadButton, GamepadButton;
+gamepad_bindings!(
     South <=> South, East <=> East, West <=> West, North <=> North,
     LeftBumper <=> LeftTrigger, RightBumper <=> RightTrigger,
     LeftTrigger2 <=> LeftTrigger2, RightTrigger2 <=> RightTrigger2,

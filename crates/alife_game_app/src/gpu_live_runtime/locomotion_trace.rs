@@ -14,7 +14,7 @@ pub(super) fn enabled() -> bool {
 
 pub(super) fn infer(
     runtime: &mut GpuLiveBrainRuntime,
-    batch: &[PreparedGpuBrainFrame],
+    batch: &[InferenceRow],
     memory_batch: &GpuClosedLoopMemoryBatchInput<'_>,
     inputs: Option<Vec<GpuClosedLoopMemoryTickInput<'_>>>,
 ) -> Result<Vec<GpuClosedLoopTick>, GameAppShellError> {
@@ -31,7 +31,7 @@ pub(super) fn infer(
         })?);
     }
     let world = &runtime.world;
-    for (prepared, tick) in batch.iter().zip(&ticks) {
+    for ((prepared, _), tick) in batch.iter().zip(&ticks) {
         let frame = &prepared.frame;
         let agent = world.entity(prepared.world_entity_id).unwrap();
         let diag = tick.selector_diagnostic.as_ref().unwrap();
