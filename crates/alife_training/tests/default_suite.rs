@@ -312,9 +312,11 @@ mod gpu {
     fn n2048_gpu_adamw_and_speech_payload_train_and_export() {
         // Export uses the current trainable ABI. Migrated v1 assets are bound
         // to their source digest and cannot represent a changed policy.
-        let source = n2048_handoff().admit().unwrap();
+        let handoff = n2048_handoff();
+        let genome = handoff.compiler_inputs.genome().clone();
+        let development = handoff.compiler_inputs.development().clone();
+        let source = handoff.admit().unwrap();
         let phenotype = source.phenotype;
-        let foundation = source.foundation;
         let n = phenotype.neuron_count() as usize;
         let chosen = phenotype
             .synapses()
@@ -326,7 +328,7 @@ mod gpu {
         let mask = StageTrainableMask::from_synapse_indices(&phenotype, &[chosen]).unwrap();
         let mut trainer = FoundationTrainer::new_required(
             phenotype.clone(),
-            foundation.clone(),
+            source.foundation,
             mask,
             AdamWConfig { learning_rate: 1.0e-2, ..AdamWConfig::default() },
         )
@@ -396,8 +398,12 @@ mod gpu {
             }
         }
         let exported = trainer.export_candidate(TrainingStageManifest::new(1, 1, 1)).unwrap();
-        exported.validate_against(&phenotype).unwrap();
         assert_eq!(exported.weights(), after);
+        // The original phenotype remains bound to the pre-update weights.
+        assert!(exported.validate_against(&phenotype).is_err());
+        let (updated, _) =
+            PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, exported.clone()).unwrap();
+        exported.validate_against(&updated).unwrap();
     }
 
     #[test]
