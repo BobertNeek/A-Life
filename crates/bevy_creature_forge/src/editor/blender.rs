@@ -250,12 +250,13 @@ fn fit(title: &str, mut objects: Vec<Object>) -> Result<CreatureBlueprint, Strin
     if extent < 1.0e-6 || !extent.is_finite() {
         return Err("No measurable object size".into());
     }
-    let front_to_side = (hi.x - lo.x) > (hi.z - lo.z).max(hi.y - lo.y) * 1.45;
+    // The Blender bridge already converts the coordinate system. A wide
+    // silhouette can be spread wings or a T-pose, never a reliable facing.
     let shift = Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5);
     for (_, mesh) in &mut objects {
         for p in &mut mesh.vertices {
             let v = (Vec3::from_array(*p) - shift) * (1.40 / extent);
-            *p = if front_to_side { [v.z, v.y, -v.x] } else { v.to_array() };
+            *p = v.to_array();
         }
     }
     let (_, mut body) = objects.remove(0);
@@ -318,6 +319,21 @@ fn fit(title: &str, mut objects: Vec<Object>) -> Result<CreatureBlueprint, Strin
     };
     bp.validate().map_err(|e| e.to_string())?;
     Ok(bp)
+}
+
+#[test]
+fn wide_models_keep_their_wings_across_the_mirror_plane() {
+    let mesh = SourceMesh {
+        vertices: vec![[-4., 0., 0.], [4., 0., 0.], [0., 1., -1.], [0., 0., 1.]],
+        triangles: vec![[0, 1, 2], [1, 0, 3], [0, 2, 3], [1, 3, 2]],
+        colors: vec![[255; 3]; 4],
+        rest: vec![],
+        contacts: vec![],
+    };
+    let bp = fit("Glider", vec![("Body".into(), mesh)]).unwrap();
+    let v = &bp.design.source.as_ref().unwrap().vertices;
+    assert!(v[0][0] < -0.69 && v[1][0] > 0.69);
+    assert!(v[2][2] < 0.0 && v[3][2] > 0.0);
 }
 
 #[test]

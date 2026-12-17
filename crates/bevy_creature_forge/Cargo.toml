@@ -34,6 +34,11 @@ bevy = { version = "0.18", default-features = false, features = [
     "bevy_gltf",
 ] }
 
+[[bin]]
+name = "creature-forge"
+path = "src/main.rs"
+required-features = ["editor"]
+
 [[example]]
 name = "studio"
 required-features = ["editor"]

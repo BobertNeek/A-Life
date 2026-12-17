@@ -1,6 +1,6 @@
 # Creature Forge
 
-A visual creature editor and a procedural character renderer for Bevy 0.18. Start with a bare spine, a fox, a prowler, a serpent, a glider or a model of your own. Shape it, paint it, try a gait and save a portable family of five forms.
+A free, open-source 3D creature creator and procedural character renderer for Bevy 0.18. Start with a bare spine, a fox, a prowler, a serpent, a glider or a model of your own. Shape it, paint it, try a gait and save a portable family of five forms.
 
 The workspace includes all the original procedural parts, shaders and icons. There is no game installation, asset pack, network service or Blender dependency for ordinary editing.
 
@@ -9,8 +9,10 @@ The workspace includes all the original procedural parts, shaders and icons. The
 Use stable Rust with Cargo, the native build tools for your platform and a graphics driver supported by Bevy. The desktop application is tested on Windows x64. Other desktop targets need the corresponding Bevy windowing dependencies and a native file dialog backend.
 
 ```sh
-cargo run --locked --release -p bevy_creature_forge --example studio
+cargo run --locked --release --bin creature-forge
 ```
+
+To install the desktop application from this checkout, run `cargo install --locked --path crates/bevy_creature_forge`. Launch `creature-forge` or pass a model, JSON family or PNG card as the first argument. Windows users can drop a file onto the executable. The installed application keeps gallery cards in `Creature Forge/creature_gallery` under your home folder. The `studio` example uses the working directory and prints command line errors to the console.
 
 The first build compiles Bevy. For a quicker development build omit `--release`. Use a two-button mouse with a wheel. The editor has icon menus. Hover over a tool for its name, gesture or shortcut. Press **G** and choose the last starter to begin with an empty body.
 
@@ -88,7 +90,7 @@ cargo run --locked --release -p bevy_creature_forge --example studio -- --captur
 cargo run --locked --release -p bevy_creature_forge --example herd
 ```
 
-With Blender installed, also run `cargo test --locked -p bevy_creature_forge --lib -- --ignored --test-threads=1`. Use `--open path/to/model.blend --capture preview.png --clean` after Studio's `--` to capture a conversion. Graphics checks use a hidden desktop window and require an available graphics adapter and window system.
+With Blender installed, also run `cargo test --locked -p bevy_creature_forge --lib -- --ignored --test-threads=1`. Use `--open path/to/model.blend --capture preview.png --clean` after Studio's `--` to capture a conversion. Pick fresh output paths and an empty showcase folder. Use `--help` for all the launch options. Graphics checks use a hidden desktop window and require an available graphics adapter and window system.
 
 The herd example measures 1, 10, 25 and 50 distinct moving and paused creatures. Set `FORGE_FRAMES`, `FORGE_COUNT` or `FORGE_TIER` (`studio`, `near`, `mid`, `far`) to control the workload. `FORGE_LAYERS=entities` enables the ordinary shell path for comparison. Timing is hardware and build dependent. Mesh allocator bytes cover Bevy's mesh buffers only. Missing GPU diagnostics are reported as unavailable. Entity counts do not measure GPU draw calls.
 
