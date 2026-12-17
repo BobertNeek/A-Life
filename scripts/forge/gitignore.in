@@ -1,0 +1,9 @@
+/target
+/creature_gallery
+/creature_blueprint.json
+*.blend1
+*.blend2
+*.tmp
+__pycache__/
+.DS_Store
+Thumbs.db

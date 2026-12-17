@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["crates/creature_forge_core", "crates/bevy_creature_forge"]
+
+# Keep iteration fast while making interactive mesh edits usable in dev builds.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.wgpu-hal]
+debug = 0
+
+[profile.dev.package.creature_forge_core]
+opt-level = 2
+
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.release]
+strip = "debuginfo"
