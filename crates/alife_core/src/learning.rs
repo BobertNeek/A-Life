@@ -287,50 +287,22 @@ impl OutcomeCreditPacket {
             modulator,
         })
     }
-    pub const fn policy_backend(&self) -> crate::PolicyBackend {
-        self.policy_backend
-    }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn organism_id(&self) -> OrganismId {
-        self.organism_id
-    }
-    pub const fn phenotype_hash(&self) -> PhenotypeHash {
-        self.phenotype_hash
-    }
-    pub const fn sequence_id(&self) -> ExperienceSequenceId {
-        self.sequence_id
-    }
-    pub const fn originating_tick(&self) -> Tick {
-        self.originating_tick
-    }
-    pub const fn outcome_tick(&self) -> Tick {
-        self.outcome_tick
-    }
-    pub const fn frame_digest(&self) -> PerceptionFrameDigest {
-        self.frame_digest
-    }
-    pub const fn active_activation_side(&self) -> u8 {
-        self.active_activation_side
-    }
-    pub const fn selected_candidate(&self) -> u16 {
-        self.selected_candidate
-    }
-    pub const fn selected_family(&self) -> CandidateActionFamily {
-        self.selected_family
-    }
-    pub const fn selected_action(&self) -> ActionId {
-        self.selected_action
-    }
-    pub const fn candidate_feature_digest(&self) -> CandidateFeatureDigest {
-        self.candidate_feature_digest
-    }
-    pub const fn dispatch_generation(&self) -> u64 {
-        self.dispatch_generation
-    }
-    pub const fn modulator(&self) -> NeuromodulatorSample {
-        self.modulator
+    copy_getters! {
+        policy_backend: crate::PolicyBackend,
+        schema_version: u16,
+        organism_id: OrganismId,
+        phenotype_hash: PhenotypeHash,
+        sequence_id: ExperienceSequenceId,
+        originating_tick: Tick,
+        outcome_tick: Tick,
+        frame_digest: PerceptionFrameDigest,
+        active_activation_side: u8,
+        selected_candidate: u16,
+        selected_family: CandidateActionFamily,
+        selected_action: ActionId,
+        candidate_feature_digest: CandidateFeatureDigest,
+        dispatch_generation: u64,
+        modulator: NeuromodulatorSample,
     }
     pub fn with_biochemical_receptors(
         mut self,

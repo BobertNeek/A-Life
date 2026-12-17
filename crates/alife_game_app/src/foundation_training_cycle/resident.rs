@@ -1,13 +1,14 @@
 //! Opt-in finite resident learner; canonical Current stays immutable until owner publication.
 use super::*;
 use alife_storage as st;
+use alife_training::native_receipt::sha256 as hash;
 use alife_training::{CheckpointSeedsV1, MAX_CURRENT_CHECKPOINT_BYTES as MAX_CP};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -118,21 +119,7 @@ struct Retirement {
 fn now_seconds() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-fn hash_file(path: &Path) -> Result<String> {
-    let (mut f, mut h, mut buf) = (fs::File::open(path)?, Sha256::new(), [0u8; 64 * 1024]);
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(format!("{:x}", h.finalize()))
-}
+use alife_training::native_receipt::sha256_file as hash_file;
 #[cfg(windows)]
 fn reparse(m: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -806,7 +793,7 @@ fn validate_retired_remainder(run: &Path, rec: &Retirement) -> Result<()> {
         )?;
         if let Some(exp) = &e.binding_sha256 {
             regular(&item.path(), if name == "recovered-current.alife-checkpoint" { MAX_CP } else { MAX_META_ENV })?;
-            ensure(hash_file(&item.path())? == *exp, "retired binding entry changed after cleanup commitment")?;
+            ensure(hash_file(item.path())? == *exp, "retired binding entry changed after cleanup commitment")?;
         }
         if name == VALIDATION_DIR {
             for child in fs::read_dir(item.path())? {
@@ -929,7 +916,7 @@ fn prepare_retirement(store: &Path, cur_hash: &str) -> Result<(Retirement, st::O
             Some(cur_hash.to_string())
         } else if matches!(name.as_str(), "run.json" | "seed-wal.bin" | "resident-frontier.bin" | "recovery-intent.bin")
         {
-            Some(hash_file(&entry.path())?)
+            Some(hash_file(entry.path())?)
         } else {
             None
         };

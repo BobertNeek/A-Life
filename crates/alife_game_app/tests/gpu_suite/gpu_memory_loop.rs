@@ -9,7 +9,11 @@ use alife_game_app::{GpuLiveBrainRuntime, LiveBrainCausalStage};
 use alife_gpu_backend::GpuClosedLoopBackend;
 use alife_world::{HeadlessScenarioBuilder, HeadlessWorld, WorldOrganismRecord};
 
-fn registered_runtime(backend: GpuClosedLoopBackend, mut world: HeadlessWorld, seed: u64) -> GpuLiveBrainRuntime {
+pub(super) fn registered_runtime(
+    backend: GpuClosedLoopBackend,
+    mut world: HeadlessWorld,
+    seed: u64,
+) -> GpuLiveBrainRuntime {
     let asset = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
     let manifest = asset.manifest();
     let foundation = FoundationGeneticIdentity::new(
@@ -36,8 +40,7 @@ fn registered_runtime(backend: GpuClosedLoopBackend, mut world: HeadlessWorld, s
 fn live_loop_observes_sealed_patches_even_when_learning_must_retry() {
     let organism_id = OrganismId(1);
     for (seed, nutrition, reject) in [(9_301, 0.8, false), (9_304, 1.0, true)] {
-        let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required GPU adapter");
+        let backend = GpuClosedLoopBackend::new_test_session().expect("required GPU adapter");
         let world = HeadlessScenarioBuilder::new(seed)
             .agent("learner", organism_id, Vec3f::ZERO)
             .food("food", Vec3f::new(1.0, 0.0, 0.0), nutrition)
@@ -78,6 +81,8 @@ fn live_loop_observes_sealed_patches_even_when_learning_must_retry() {
             assert_eq!(
                 summary.causal_stages,
                 vec![
+                    LiveBrainCausalStage::EvaluateSleep,
+                    LiveBrainCausalStage::AdvanceSleep,
                     LiveBrainCausalStage::GatherSensory,
                     LiveBrainCausalStage::RecallMemory,
                     LiveBrainCausalStage::GpuBrainTick,
@@ -100,7 +105,8 @@ fn live_loop_observes_sealed_patches_even_when_learning_must_retry() {
             continue;
         }
         assert_eq!(summary.learning_updates, 0);
-        assert_eq!(runtime.sealed_patches().len(), 1);
+        assert_eq!(summary.sealed_patch_count, 1);
+        assert!(runtime.sealed_patches().is_empty(), "uncommitted learning entered replay");
         assert_eq!(runtime.last_memory_update_receipts().len(), 1);
         assert_eq!(runtime.last_topology_observations().len(), 1);
         assert!(runtime.last_topology_observations()[0].was_observed());
@@ -108,11 +114,12 @@ fn live_loop_observes_sealed_patches_even_when_learning_must_retry() {
         assert!(runtime.last_post_seal_learning_failures()[0].retained_for_recovery);
         let retained = runtime.retained_learning_recovery(organism_id).expect("sealed learning transaction retained");
         assert_eq!(retained.attempts, 0);
-        assert_eq!(retained.sequence_id, runtime.sealed_patches()[0].header().sequence_id);
+        assert_eq!(Some(retained.sequence_id.raw()), summary.patch_sequence_id);
 
         let second = runtime.tick().unwrap();
         assert!(runtime.retained_learning_recovery(organism_id).is_none());
         assert_eq!(runtime.sealed_patches().len(), 2);
+        assert_eq!(retained.sequence_id, runtime.sealed_patches()[0].header().sequence_id);
         assert_eq!(runtime.last_memory_update_receipts().len(), 1);
         assert_eq!(second[0].learning_updates, 1);
         assert_eq!(second[0].memory_updates, 1);

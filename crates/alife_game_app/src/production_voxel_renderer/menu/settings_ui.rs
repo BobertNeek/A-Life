@@ -35,7 +35,7 @@ use crate::{
         sanctuary_ink as ink,
         settings_runtime::{
             bindable_to_gamepad_button, gamepad_button_to_bindable, keycode_to_bindable, ActiveInputKind,
-            DetectedMonitorInfo, PlayerSettingsState,
+            DetectedMonitorInfo, PlayerSettingsState, CAPTURE_BUTTONS,
         },
         ui_kit::{set_display_if_changed, set_text_if_changed, set_width_pct_if_changed},
     },
@@ -97,9 +97,116 @@ pub(crate) enum ControlKind {
     Action,
 }
 
-// Keep each identifier in its tab order. Keyboard and controller bindings follow the fixed rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettingMeta {
+    pub title: &'static str,
+    pub description: &'static str,
+    pub kind: ControlKind,
+    pub apply_mode: SettingApplyMode,
+    pub gpu: ImpactLevel,
+    pub cpu: ImpactLevel,
+    pub vram: ImpactLevel,
+}
+
+struct Toggle {
+    read: fn(&PlayerSettings) -> bool,
+    flip: fn(&mut PlayerSettings),
+}
+
+struct Slider {
+    read: fn(&PlayerSettings) -> u16,
+    write: fn(&mut PlayerSettings, u16),
+    min: u16,
+    max: u16,
+    drag_step: u16,
+    key_step: u16,
+}
+
+enum Control {
+    Toggle(Toggle),
+    Slider(Slider),
+    AudioBus(Slider, Toggle),
+    Choice { label: fn(&PlayerSettings) -> &'static str, step: fn(&mut PlayerSettings, i8) },
+    DisplayMode,
+    Monitor,
+    Resolution,
+    RefreshRate,
+    GameplayFpsLimit,
+    GraphicsPreset,
+    WorldScaleProfile,
+    HudPreset,
+    PadScheme,
+    TestAudio,
+    PadTestVibration,
+    Keybind(GameAction),
+    PadBind(GamepadAction),
+}
+
+impl Control {
+    fn kind(&self) -> ControlKind {
+        match self {
+            Self::Slider(_) | Self::GameplayFpsLimit => ControlKind::Slider,
+            Self::AudioBus(..) => ControlKind::AudioBus,
+            Self::Toggle(_) => ControlKind::Toggle,
+            Self::Keybind(_) => ControlKind::Keybind,
+            Self::PadBind(_) => ControlKind::GamepadBind,
+            Self::TestAudio | Self::PadTestVibration => ControlKind::Action,
+            _ => ControlKind::Stepper,
+        }
+    }
+}
+
+// Sanitization syncs presets, mono audio and linked Y from X. Keep Y edits authoritative too.
+fn link_drag_y(s: &mut PlayerSettings) {
+    if s.kbm.link_drag_xy {
+        s.kbm.drag_sensitivity_x = s.kbm.drag_sensitivity_y;
+    }
+}
+
+macro_rules! toggle {
+    ($group:ident.$field:ident) => {
+        Toggle { read: |s| s.$group.$field, flip: |s| s.$group.$field = !s.$group.$field }
+    };
+}
+
+macro_rules! slider {
+    ($group:ident.$field:ident, $min:expr, $max:expr, $drag:expr, $key:expr $(, $sync:ident)?) => {
+        Slider {
+            read: |s| s.$group.$field.into(),
+            write: |s, value| {
+                // Slider bounds fit the backing field, including the u8 percentages.
+                s.$group.$field = value as _;
+                $($sync(s);)?
+            },
+            min: $min,
+            max: $max,
+            drag_step: $drag,
+            key_step: $key,
+        }
+    };
+}
+
+macro_rules! audio_bus {
+    ($volume:ident, $muted:ident) => {
+        Control::AudioBus(slider!(audio.$volume, 0, 100, 1, 5), toggle!(audio.$muted))
+    };
+}
+
+macro_rules! choice {
+    ($group:ident.$field:ident, $ty:ty) => {
+        Control::Choice {
+            label: |s| s.$group.$field.label(),
+            step: |s, dir| s.$group.$field = cycle_slice(&<$ty>::ALL, s.$group.$field, dir),
+        }
+    };
+}
+
+// One declaration supplies tab order, the field and its behavior, and the inspector metadata.
+// Bindings for every action follow the fixed rows on the keyboard and controller tabs.
 macro_rules! setting_rows {
-    ($( $tab:ident => [$($row:ident,)+] $(+ $binding:ident($action:ident))?, )+) => {
+    ($( $tab:ident => [
+        $($row:ident => $control:expr, $apply:ident, [$gpu:ident, $cpu:ident, $vram:ident], $title:literal, $desc:literal;)+
+    ] $(+ $binding:ident($action:ident, $help:literal))?, )+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) enum SettingId {
             $( $($row,)+ $($binding($action),)? )+
@@ -116,451 +223,251 @@ macro_rules! setting_rows {
             });
             &ROWS[tab.index()]
         }
+
+        impl SettingId {
+            fn control(self) -> Control {
+                match self {
+                    $( $(Self::$row => $control,)+ $(Self::$binding(a) => Control::$binding(a),)? )+
+                }
+            }
+        }
+
+        pub(crate) fn meta(id: SettingId) -> SettingMeta {
+            use ImpactLevel::*;
+            use SettingApplyMode::*;
+            let kind = id.control().kind();
+            let (title, description, apply_mode, gpu, cpu, vram) = match id {
+                $( $(SettingId::$row => ($title, $desc, $apply, $gpu, $cpu, $vram),)+
+                    $(SettingId::$binding(a) => (a.label(), $help, LivePreview, Low, Low, Low),)? )+
+            };
+            SettingMeta { title, description, kind, apply_mode, gpu, cpu, vram }
+        }
     };
 }
 
 setting_rows! {
     Display => [
-        DisplayMode,
-        Monitor,
-        Resolution,
-        AspectRatio,
-        RefreshRate,
-        Vsync,
-        GameplayFpsLimit,
-        MenuFpsLimit,
-        BackgroundFpsLimit,
-        Brightness,
-        SafeArea,
+        DisplayMode => Control::DisplayMode, RequiresApply, [Low, Low, Low],
+            "Display Mode", "Windowed mode across OS monitors. Borderless Windowed switches seamlessly; Exclusive Fullscreen locks video mode.";
+        Monitor => Control::Monitor, RequiresApply, [Low, Low, Low],
+            "Display Monitor", "Selects which connected display hosts the Sanctuary window.";
+        Resolution => Control::Resolution, RequiresApply, [High, Low, Medium],
+            "Resolution", "Output window dimensions in pixels. Higher resolutions sharpen terrain and creatures at higher GPU fill cost.";
+        AspectRatio => choice!(display.aspect_ratio, AspectRatioMode), RequiresApply, [Low, Low, Low],
+            "Aspect Ratio", "Constrains the camera viewport aspect ratio (Auto fills the window; fixed ratios add letterboxing/pillarboxing).";
+        RefreshRate => Control::RefreshRate, RequiresApply, [Medium, Low, Low],
+            "Refresh Rate", "Target monitor refresh rate in Exclusive Fullscreen mode.";
+        Vsync => choice!(display.vsync, VSyncMode), RequiresApply, [Low, Low, Low],
+            "V-Sync", "Synchronizes presentation with display vblank to prevent tearing. Half-Rate caps to half monitor Hz.";
+        GameplayFpsLimit => Control::GameplayFpsLimit, LivePreview, [Medium, Medium, Low],
+            "FPS Limit (Gameplay)", "Caps frame pacing during active habitat play (30-300 FPS or Unlimited) to manage GPU heat.";
+        MenuFpsLimit => choice!(display.menu_fps_limit, MenuFpsLimit), LivePreview, [Low, Low, Low],
+            "FPS Limit (Menus)", "Caps frame rate while the Sanctuary menu is open to prevent coil whine.";
+        BackgroundFpsLimit => choice!(display.background_fps_limit, BackgroundFpsLimit), LivePreview, [Low, Low, Low],
+            "Background FPS Limit", "Limits frame rate while unfocused or Alt-Tabbed to save power.";
+        Brightness => Control::Slider(slider!(display.brightness_percent, 0, 100, 1, 5)), LivePreview, [Low, Low, Low],
+            "Brightness / Gamma", "Adjusts midtone gamma and exposure using live ColorGrading. Use the 3-swatch calibration chart to tune darks and highlights.";
+        SafeArea => Control::Slider(slider!(display.safe_area_percent, 85, 100, 1, 1)), LivePreview, [Low, Low, Low],
+            "Safe Area / Screen Bounds", "Insets corner HUD panels, Status Bar, Care Dock, and performance overlays inward from display edges (85%-100%).";
     ],
     Graphics => [
-        GraphicsPreset,
-        WorldScaleProfile,
-        AntiAliasing,
-        Sharpening,
-        AnisotropicFiltering,
-        ShadowQuality,
-        SoftContactShadows,
-        AmbientOcclusion,
-        AtmosphericFog,
-        ViewDistance,
-        FoliageDensity,
-        EffectsQuality,
-        WaterQuality,
-        Tonemapping,
-        Vignette,
+        GraphicsPreset => Control::GraphicsPreset, RequiresApply, [High, Medium, Medium],
+            "Graphics Preset", "Sets coordinated visual quality tiers. Automatically switches to Custom if any graphics option is changed.";
+        WorldScaleProfile => Control::WorldScaleProfile, RestartRequired, [High, High, High],
+            "World Scale Profile", "Selects next-launch habitat scale, creature capacity budget, and neural heap allocation.";
+        AntiAliasing => choice!(graphics.anti_aliasing, AntiAliasingMode), RequiresApply, [Medium, Low, Medium],
+            "Anti-Aliasing", "Smooths jagged polygon edges using FXAA, SMAA (Low/Med/High), or 4x MSAA.";
+        Sharpening => Control::Slider(slider!(graphics.sharpening_percent, 0, 100, 5, 5)), LivePreview, [Low, Low, Low],
+            "Contrast Sharpening", "Post-process Contrast Adaptive Sharpening intensity over terrain details and foliage.";
+        AnisotropicFiltering => choice!(graphics.anisotropic_filtering, AnisotropicLevel), RequiresApply, [Low, Low, Low],
+            "Texture Filtering", "Improves oblique ground and terrain texture clarity at grazing angles.";
+        ShadowQuality => choice!(graphics.shadow_quality, ShadowQuality), RequiresApply, [High, Medium, Medium],
+            "Shadow Quality", "Controls directional sun shadow map resolution, cascade count, and shadow edge filtering.";
+        SoftContactShadows => Control::Toggle(toggle!(graphics.soft_contact_shadows)), RequiresApply, [Low, Low, Low],
+            "Contact Shadows", "Renders soft penumbra pools directly beneath resting creatures, toys, and food.";
+        AmbientOcclusion => choice!(graphics.ambient_occlusion, QualityLevelWithOff), RequiresApply, [Low, Low, Low],
+            "Terrain AO", "Baked horizon-angle crevice darkening across island valleys and ridges.";
+        AtmosphericFog => choice!(graphics.atmospheric_fog, QualityLevelWithOff), RequiresApply, [Low, Low, Low],
+            "Atmospheric Fog", "Controls warm aerial distance haze and far-plane softening across the island.";
+        ViewDistance => choice!(graphics.view_distance, QualityLevel), RequiresApply, [High, Medium, Low],
+            "View / Draw Distance", "Scales prop culling distance across the island diorama.";
+        FoliageDensity => choice!(graphics.foliage_density, ShadowQuality), RequiresApply, [High, Low, Low],
+            "Foliage / Grass Density", "Thins or enriches instanced groundcover tuft clusters across meadows and coasts.";
+        EffectsQuality => choice!(graphics.effects_quality, QualityLevelWithOff), RequiresApply, [Medium, Low, Low],
+            "Effects / Particles", "Toggles and scales GPU particle emitters and care feedback sparkles.";
+        WaterQuality => choice!(graphics.water_shader_quality, QualityLevel), RequiresApply, [Medium, Low, Low],
+            "Water Shader Quality", "Scales shoreline wave strength, animated hexagonal ripples, and coastal foam density.";
+        Tonemapping => choice!(graphics.tonemapping, TonemappingMode), RequiresApply, [Low, Low, Low],
+            "Tonemapping", "Selects HDR-to-display filmic tone curve (TonyMcMapface, ACES Fitted, AgX, Reinhard, None).";
+        Vignette => Control::Toggle(toggle!(graphics.vignette)), LivePreview, [Low, Low, Low],
+            "Edge Vignette", "Adds a gentle, tactile dark perimeter frame around the viewport edges.";
     ],
     Audio => [
-        MasterVolume,
-        MusicVolume,
-        SfxVolume,
-        VoiceVolume,
-        AmbientVolume,
-        UiVolume,
-        DynamicRange,
-        SpatialAudio,
-        MonoAudio,
-        MuteWhenUnfocused,
-        TestAudio,
+        MasterVolume => audio_bus!(master_volume, master_muted), LivePreview, [Low, Low, Low],
+            "Master Volume", "Overall gain applied across every Sanctuary audio bus. Includes quick Mute toggle.";
+        MusicVolume => audio_bus!(music_volume, music_muted), LivePreview, [Low, Low, Low],
+            "Music Volume", "Controls the gentle procedural pentatonic sanctuary bed.";
+        SfxVolume => audio_bus!(sfx_volume, sfx_muted), LivePreview, [Low, Low, Low],
+            "SFX Volume", "Controls creature care touches, pebbles, shutter clicks, and save chimes.";
+        VoiceVolume => audio_bus!(voice_volume, voice_muted), LivePreview, [Low, Low, Low],
+            "Creature Voice Volume", "Controls vocalized creature chirps and syllable tones.";
+        AmbientVolume => audio_bus!(ambient_volume, ambient_muted), LivePreview, [Low, Low, Low],
+            "Ambient Volume", "Controls gentle habitat wind breeze and continuous environmental ambience.";
+        UiVolume => audio_bus!(ui_volume, ui_muted), LivePreview, [Low, Low, Low],
+            "UI / Menu Sounds", "Controls tactile menu hover, navigation, toggle, and confirm sounds.";
+        DynamicRange => choice!(audio.dynamic_range, DynamicRangeMode), LivePreview, [Low, Low, Low],
+            "Dynamic Range", "Shapes stereo dynamics between Wide Cinema, Standard, and compressed Night Mode.";
+        SpatialAudio => Control::Toggle(toggle!(audio.spatial_audio)), LivePreview, [Low, Low, Low],
+            "Spatial / 3D Stereo", "Applies gentle stereo left/right panning to creature voices and world cues.";
+        MonoAudio => Control::Toggle(toggle!(audio.mono_audio)), LivePreview, [Low, Low, Low],
+            "Mono Audio", "Mixes left and right stereo channels equally into mono output (mirrored in Accessibility).";
+        MuteWhenUnfocused => Control::Toggle(toggle!(audio.mute_when_unfocused)), LivePreview, [Low, Low, Low],
+            "Mute When Unfocused", "Silences all active audio buses automatically while Alt-Tabbed away.";
+        TestAudio => Control::TestAudio, LivePreview, [Low, Low, Low],
+            "Test Audio Output", "Plays a brief 3-note chime across stereo channels using current volume and mix settings.";
     ],
     Keyboard => [
-        KbmPanSens,
-        KbmDragSensX,
-        KbmDragSensY,
-        KbmLinkDragXy,
-        KbmZoomSens,
-        KbmEdgeScrolling,
-        KbmInvertDragX,
-        KbmInvertDragY,
-        KbmInvertZoom,
-    ] + Keybind(GameAction),
+        KbmPanSens => Control::Slider(slider!(kbm.pan_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
+            "Pan Sensitivity", "Scales keyboard and screen-edge camera pan speed (20%-300%).";
+        KbmDragSensX => Control::Slider(slider!(kbm.drag_sensitivity_x, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
+            "Mouse Drag X", "Scales horizontal middle-mouse camera drag speed.";
+        KbmDragSensY => Control::Slider(slider!(kbm.drag_sensitivity_y, 20, 300, 5, 10, link_drag_y)), LivePreview, [Low, Low, Low],
+            "Mouse Drag Y", "Scales vertical middle-mouse camera drag speed (tracks X while Linked).";
+        KbmLinkDragXy => Control::Toggle(toggle!(kbm.link_drag_xy)), LivePreview, [Low, Low, Low],
+            "Link Drag X/Y", "Keeps horizontal and vertical middle-mouse drag sensitivity synchronized.";
+        KbmZoomSens => Control::Slider(slider!(kbm.zoom_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
+            "Zoom Sensitivity", "Scales scroll wheel camera zoom step speed.";
+        KbmEdgeScrolling => Control::Toggle(toggle!(kbm.edge_scrolling)), LivePreview, [Low, Low, Low],
+            "Edge Scrolling", "Pans the camera when the cursor rests near the edges of the focused window.";
+        KbmInvertDragX => Control::Toggle(toggle!(kbm.invert_drag_x)), LivePreview, [Low, Low, Low],
+            "Invert Drag X", "Reverses horizontal middle-mouse camera dragging direction.";
+        KbmInvertDragY => Control::Toggle(toggle!(kbm.invert_drag_y)), LivePreview, [Low, Low, Low],
+            "Invert Drag Y", "Reverses vertical middle-mouse camera dragging direction.";
+        KbmInvertZoom => Control::Toggle(toggle!(kbm.invert_zoom)), LivePreview, [Low, Low, Low],
+            "Invert Zoom Scroll", "Reverses scroll wheel zoom direction.";
+    ] + Keybind(GameAction, "Primary & Secondary keyboard bindings. Click a slot or press Enter to rebind (Esc cancels, Del/Backspace clears; conflicts swap cleanly)."),
     Controller => [
-        PadButtonPrompts,
-        PadScheme,
-        PadSensX,
-        PadSensY,
-        PadInvertX,
-        PadInvertY,
-        PadInvertZoom,
-        PadResponseCurve,
-        PadLeftDeadInner,
-        PadLeftDeadOuter,
-        PadRightDeadInner,
-        PadRightDeadOuter,
-        PadTriggerDeadzone,
-        PadVibrationEnabled,
-        PadVibrationIntensity,
-        PadTestVibration,
-    ] + PadBind(GamepadAction),
+        PadButtonPrompts => choice!(controller.button_prompts, ControllerPromptStyle), LivePreview, [Low, Low, Low],
+            "Button Prompts", "Overrides on-screen controller glyph style (Auto-Detect uses USB vendor ID).";
+        PadScheme => Control::PadScheme, LivePreview, [Low, Low, Low],
+            "Control Scheme", "Default (Left Stick pan, Right Stick zoom) or Southpaw (swapped sticks).";
+        PadSensX => Control::Slider(slider!(controller.stick_sensitivity_x, 10, 200, 5, 10)), LivePreview, [Low, Low, Low],
+            "Stick Sens X", "Scales horizontal analog stick camera pan rate (10%-200%).";
+        PadSensY => Control::Slider(slider!(controller.stick_sensitivity_y, 10, 200, 5, 10)), LivePreview, [Low, Low, Low],
+            "Stick Sens Y", "Scales vertical stick pan & zoom rate (10%-200%).";
+        PadInvertX => Control::Toggle(toggle!(controller.invert_stick_x)), LivePreview, [Low, Low, Low],
+            "Invert Stick X", "Reverses horizontal controller pan axis.";
+        PadInvertY => Control::Toggle(toggle!(controller.invert_stick_y)), LivePreview, [Low, Low, Low],
+            "Invert Stick Y", "Reverses vertical controller pan axis.";
+        PadInvertZoom => Control::Toggle(toggle!(controller.invert_zoom)), LivePreview, [Low, Low, Low],
+            "Invert Stick Zoom", "Reverses controller zoom stick direction.";
+        PadResponseCurve => choice!(controller.response_curve, StickResponseCurve), LivePreview, [Low, Low, Low],
+            "Response Curve", "Shapes stick ramp across Standard exponential, Linear, or S-Curve Dynamic.";
+        PadLeftDeadInner => Control::Slider(slider!(controller.left_deadzone_inner, 0, 40, 1, 2)), LivePreview, [Low, Low, Low],
+            "Left Stick Inner DZ", "Ignores slight left-stick drift near center (0%-40%).";
+        PadLeftDeadOuter => Control::Slider(slider!(controller.left_deadzone_outer, 70, 100, 1, 2)), LivePreview, [Low, Low, Low],
+            "Left Stick Outer DZ", "Outer deflection saturation threshold for Left Stick (70%-100%).";
+        PadRightDeadInner => Control::Slider(slider!(controller.right_deadzone_inner, 0, 40, 1, 2)), LivePreview, [Low, Low, Low],
+            "Right Stick Inner DZ", "Ignores slight right-stick drift near center (0%-40%).";
+        PadRightDeadOuter => Control::Slider(slider!(controller.right_deadzone_outer, 70, 100, 1, 2)), LivePreview, [Low, Low, Low],
+            "Right Stick Outer DZ", "Outer deflection saturation threshold for Right Stick (70%-100%).";
+        PadTriggerDeadzone => Control::Slider(slider!(controller.trigger_deadzone, 0, 50, 1, 2)), LivePreview, [Low, Low, Low],
+            "Trigger Deadzone", "Minimum depression before LT/RT triggers register input.";
+        PadVibrationEnabled => Control::Toggle(toggle!(controller.vibration_enabled)), LivePreview, [Low, Low, Low],
+            "Vibration / Haptics", "Enables subtle haptic rumble on tactile actions and confirmation pulses.";
+        PadVibrationIntensity => Control::Slider(slider!(controller.vibration_intensity, 0, 100, 5, 5)), LivePreview, [Low, Low, Low],
+            "Vibration Intensity", "Scales motor strength when gamepad vibration triggers (0%-100%).";
+        PadTestVibration => Control::PadTestVibration, LivePreview, [Low, Low, Low],
+            "Test Vibration", "Pulses connected controllers using the configured haptic strength.";
+    ] + PadBind(GamepadAction, "Custom gamepad button assignment. Conflicts automatically swap with the displaced action."),
     Gameplay => [
-        PauseOnFocusLoss,
-        DefaultSpeed,
-        IslandHatchLimit,
-        AutoSave,
-        DefaultCameraMode,
-        DefaultCameraDistance,
-        AutoFollowSelection,
-        SmoothPortraitCamera,
-        ContextualHints,
-        Footprints,
-        CareSleepCues,
+        PauseOnFocusLoss => Control::Toggle(toggle!(gameplay.pause_on_focus_loss)), LivePreview, [Low, Low, Low],
+            "Pause on Focus Loss", "Automatically pauses world time when window loses focus.";
+        DefaultSpeed => choice!(gameplay.default_speed, DefaultPlaybackSpeed), LivePreview, [Low, Medium, Low],
+            "Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).";
+        IslandHatchLimit => Control::Slider(slider!(gameplay.island_hatch_limit, 0, u16::from(MAX_ISLAND_HATCH_LIMIT), 1, 1)), RequiresApply, [High, High, High],
+            "Island Hatch Limit", "Eggs wait when the living population reaches this number. Eggs don't count toward it. Set to 0 to pause hatching. Larger populations use more memory.";
+        AutoSave => choice!(gameplay.auto_save, AutoSaveFrequency), LivePreview, [Low, Low, Low],
+            "Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.";
+        DefaultCameraMode => choice!(gameplay.default_camera_mode, CameraViewMode), LivePreview, [Low, Low, Low],
+            "Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.";
+        DefaultCameraDistance => choice!(gameplay.default_camera_distance, CameraDistancePreset), LivePreview, [Low, Low, Low],
+            "Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).";
+        AutoFollowSelection => Control::Toggle(toggle!(gameplay.auto_follow_selection)), LivePreview, [Low, Low, Low],
+            "Auto-Follow Selection", "Locks camera tracking onto newly clicked or selected creatures.";
+        SmoothPortraitCamera => Control::Toggle(toggle!(gameplay.smooth_portrait_camera)), LivePreview, [Low, Low, Low],
+            "Smooth Portrait Camera", "Tilts gently into close creature framing and keepsake focus glides.";
+        ContextualHints => Control::Toggle(toggle!(gameplay.contextual_hints)), LivePreview, [Low, Low, Low],
+            "Contextual Hints", "Shows first-visit floating invitation hints beside the Care Dock.";
+        Footprints => Control::Toggle(toggle!(gameplay.field_signs_footprints)), LivePreview, [Low, Low, Low],
+            "Creature Footprints", "Renders tactile soft soil trails behind moving creatures.";
+        CareSleepCues => Control::Toggle(toggle!(gameplay.care_and_sleep_cues)), LivePreview, [Low, Low, Low],
+            "Care & Sleep World Cues", "Renders 3D floating care feedback icons and sleep bubbles above creatures.";
     ],
     Interface => [
-        UiScale,
-        HudOpacity,
-        HudPreset,
-        ShowStatusBar,
-        ShowCreaturePanel,
-        ShowCareDock,
-        ShowCornerButtons,
-        ShowFocusLantern,
-        SubtitlesMode,
-        SpeechFrequency,
-        SubtitleSize,
-        SubtitleBgOpacity,
-        SubtitleSpeakerNames,
-        SubtitleColor,
-        PerfOverlay,
-        OverlayPosition,
+        UiScale => Control::Slider(slider!(interface.ui_scale_percent, 75, 150, 5, 5)), LivePreview, [Low, Low, Low],
+            "HUD / UI Scale", "Scales interface layout across high-DPI displays (75%-150%; safely locked on small viewports).";
+        HudOpacity => Control::Slider(slider!(interface.hud_opacity_percent, 25, 100, 5, 5)), LivePreview, [Low, Low, Low],
+            "HUD Opacity", "Controls background translucency for Status Bar and Care Dock (25%-100%).";
+        HudPreset => Control::HudPreset, LivePreview, [Low, Low, Low],
+            "HUD Preset", "Switches between Full, Minimal, Off, and Custom HUD element visibility.";
+        ShowStatusBar => Control::Toggle(toggle!(interface.show_status_bar)), LivePreview, [Low, Low, Low],
+            "Status Bar", "Shows top-left rendered creature counter and playback speed chip.";
+        ShowCreaturePanel => Control::Toggle(toggle!(interface.show_creature_panel)), LivePreview, [Low, Low, Low],
+            "Creature Needs Panel", "Shows top-left selected creature drive bars when a creature is selected.";
+        ShowCareDock => Control::Toggle(toggle!(interface.show_care_dock)), LivePreview, [Low, Low, Low],
+            "Care Dock", "Shows bottom-center food, pet, toy, praise, scold, garden, and fieldglass tools.";
+        ShowCornerButtons => Control::Toggle(toggle!(interface.show_corner_buttons)), LivePreview, [Low, Low, Low],
+            "Menu & Shutter Buttons", "Shows top-right corner Menu and Field Camera shutter buttons.";
+        ShowFocusLantern => Control::Toggle(toggle!(interface.show_focus_lantern)), LivePreview, [Low, Low, Low],
+            "Focus Lantern Marker", "Displays floating 3D marker lantern above hovered/selected creatures.";
+        SubtitlesMode => choice!(interface.subtitles_mode, SubtitlesMode), LivePreview, [Low, Low, Low],
+            "Dialogue Subtitles", "Displays creature vocalizations and rendered SLM translations at the bottom banner.";
+        SpeechFrequency => choice!(interface.speech_frequency, SpeechFrequencySetting), LivePreview, [Low, Low, Low],
+            "Speech Frequency", "Controls how frequently nearby creature utterances surface visually.";
+        SubtitleSize => choice!(interface.subtitle_text_size, SubtitleSize), LivePreview, [Low, Low, Low],
+            "Subtitle Text Size", "Sets Dialogue Subtitle banner typography scale (Small to Extra Large).";
+        SubtitleBgOpacity => Control::Slider(slider!(interface.subtitle_bg_opacity_percent, 0, 100, 5, 10)), LivePreview, [Low, Low, Low],
+            "Subtitle Backing Opacity", "Controls contrast plate darkness behind Dialogue Subtitles (0%-100%).";
+        SubtitleSpeakerNames => Control::Toggle(toggle!(interface.subtitle_speaker_names)), LivePreview, [Low, Low, Low],
+            "Subtitle Speaker Names", "Prefixes active subtitles with the speaking creature's name.";
+        SubtitleColor => choice!(interface.subtitle_text_color, SubtitleColor), LivePreview, [Low, Low, Low],
+            "Subtitle Text Color", "Selects high-legibility ink tint for dialogue subtitles.";
+        PerfOverlay => choice!(interface.performance_overlay, PerformanceOverlayMode), LivePreview, [Low, Low, Low],
+            "Performance Overlay", "Displays real-time FPS, frame time ms, CPU/RAM usage, adapter, and simulation tick.";
+        OverlayPosition => choice!(interface.overlay_position, OverlayCorner), LivePreview, [Low, Low, Low],
+            "Overlay Position", "Selects screen corner for the Performance Telemetry overlay.";
     ],
     Accessibility => [
-        ColorblindMode,
-        ColorblindScope,
-        ColorblindIntensity,
-        HighContrastMode,
-        UiTextSize,
-        ReducedMotion,
-        UrgentNeedCaptions,
-        HoldToGrabTiming,
-        AccessMonoAudio,
+        ColorblindMode => choice!(accessibility.colorblind_mode, ColorblindMode), LivePreview, [Low, Low, Low],
+            "Colorblind Mode", "Applies Daltonization shift to warning meters, subtitles, and optional full-world color grading.";
+        ColorblindScope => choice!(accessibility.colorblind_scope, ColorblindScope), LivePreview, [Low, Low, Low],
+            "Colorblind Scope", "Choose between UI/HUD Only or Full World + UI color adaptation.";
+        ColorblindIntensity => Control::Slider(slider!(accessibility.colorblind_intensity_percent, 0, 100, 5, 10)), LivePreview, [Low, Low, Low],
+            "Colorblind Intensity", "Scales blend strength of the active colorblind transformation (0%-100%).";
+        HighContrastMode => Control::Toggle(toggle!(accessibility.high_contrast_mode)), LivePreview, [Low, Low, Low],
+            "High Contrast Mode", "Maximizes borders, text brightness, and subtitle contrast cards for high legibility.";
+        UiTextSize => choice!(accessibility.ui_text_size, UiTextSize), LivePreview, [Low, Low, Low],
+            "UI Text Size", "Enlarges menu, settings, and subtitle typography (Normal vs Large).";
+        ReducedMotion => Control::Toggle(toggle!(accessibility.reduced_motion)), LivePreview, [Low, Low, Low],
+            "Reduced Motion", "Disables grass wind sway, camera portrait tilt sweeps, and floating cue bobbing.";
+        UrgentNeedCaptions => Control::Toggle(toggle!(accessibility.urgent_need_captions)), LivePreview, [Low, Low, Low],
+            "Off-Screen Urgent Captions", "Shows a clear visual alert pill whenever any creature has an urgent unaddressed need.";
+        HoldToGrabTiming => choice!(accessibility.hold_to_grab_timing, HoldTimingMode), LivePreview, [Low, Low, Low],
+            "Hold-to-Grab Timing", "Reduces mouse hold duration required to pick up creatures or food (Standard, Short, Instant).";
+        AccessMonoAudio => Control::Toggle(toggle!(audio.mono_audio)), LivePreview, [Low, Low, Low],
+            "Mono Audio (Synced)", "Mixes stereo audio down to mono output (mirrored with Audio tab).";
     ],
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SettingMeta {
-    pub title: &'static str,
-    pub description: &'static str,
-    pub kind: ControlKind,
-    pub apply_mode: SettingApplyMode,
-    pub gpu: ImpactLevel,
-    pub cpu: ImpactLevel,
-    pub vram: ImpactLevel,
-}
-
-pub(crate) fn meta(id: SettingId) -> SettingMeta {
-    use ControlKind::*;
-    use ImpactLevel::*;
-    use SettingApplyMode::*;
-    let m = |title, description, kind, apply_mode, gpu, cpu, vram| SettingMeta {
-        title,
-        description,
-        kind,
-        apply_mode,
-        gpu,
-        cpu,
-        vram,
-    };
-    match id {
-        SettingId::DisplayMode => m("Display Mode", "Windowed mode across OS monitors. Borderless Windowed switches seamlessly; Exclusive Fullscreen locks video mode.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::Monitor => m("Display Monitor", "Selects which connected display hosts the Sanctuary window.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::Resolution => m("Resolution", "Output window dimensions in pixels. Higher resolutions sharpen terrain and creatures at higher GPU fill cost.", Stepper, RequiresApply, High, Low, Medium),
-        SettingId::AspectRatio => m("Aspect Ratio", "Constrains the camera viewport aspect ratio (Auto fills the window; fixed ratios add letterboxing/pillarboxing).", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::RefreshRate => m("Refresh Rate", "Target monitor refresh rate in Exclusive Fullscreen mode.", Stepper, RequiresApply, Medium, Low, Low),
-        SettingId::Vsync => m("V-Sync", "Synchronizes presentation with display vblank to prevent tearing. Half-Rate caps to half monitor Hz.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::GameplayFpsLimit => m("FPS Limit (Gameplay)", "Caps frame pacing during active habitat play (30-300 FPS or Unlimited) to manage GPU heat.", Slider, LivePreview, Medium, Medium, Low),
-        SettingId::MenuFpsLimit => m("FPS Limit (Menus)", "Caps frame rate while the Sanctuary menu is open to prevent coil whine.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::BackgroundFpsLimit => m("Background FPS Limit", "Limits frame rate while unfocused or Alt-Tabbed to save power.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::Brightness => m("Brightness / Gamma", "Adjusts midtone gamma and exposure using live ColorGrading. Use the 3-swatch calibration chart to tune darks and highlights.", Slider, LivePreview, Low, Low, Low),
-        SettingId::SafeArea => m("Safe Area / Screen Bounds", "Insets corner HUD panels, Status Bar, Care Dock, and performance overlays inward from display edges (85%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::GraphicsPreset => m("Graphics Preset", "Sets coordinated visual quality tiers. Automatically switches to Custom if any graphics option is changed.", Stepper, RequiresApply, High, Medium, Medium),
-        SettingId::WorldScaleProfile => m("World Scale Profile", "Selects next-launch habitat scale, creature capacity budget, and neural heap allocation.", Stepper, RestartRequired, High, High, High),
-        SettingId::AntiAliasing => m("Anti-Aliasing", "Smooths jagged polygon edges using FXAA, SMAA (Low/Med/High), or 4x MSAA.", Stepper, RequiresApply, Medium, Low, Medium),
-        SettingId::Sharpening => m("Contrast Sharpening", "Post-process Contrast Adaptive Sharpening intensity over terrain details and foliage.", Slider, LivePreview, Low, Low, Low),
-        SettingId::AnisotropicFiltering => m("Texture Filtering", "Improves oblique ground and terrain texture clarity at grazing angles.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::ShadowQuality => m("Shadow Quality", "Controls directional sun shadow map resolution, cascade count, and shadow edge filtering.", Stepper, RequiresApply, High, Medium, Medium),
-        SettingId::SoftContactShadows => m("Contact Shadows", "Renders soft penumbra pools directly beneath resting creatures, toys, and food.", Toggle, RequiresApply, Low, Low, Low),
-        SettingId::AmbientOcclusion => m("Terrain AO", "Baked horizon-angle crevice darkening across island valleys and ridges.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::AtmosphericFog => m("Atmospheric Fog", "Controls warm aerial distance haze and far-plane softening across the island.", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::ViewDistance => m("View / Draw Distance", "Scales prop culling distance across the island diorama.", Stepper, RequiresApply, High, Medium, Low),
-        SettingId::FoliageDensity => m("Foliage / Grass Density", "Thins or enriches instanced groundcover tuft clusters across meadows and coasts.", Stepper, RequiresApply, High, Low, Low),
-        SettingId::EffectsQuality => m("Effects / Particles", "Toggles and scales GPU particle emitters and care feedback sparkles.", Stepper, RequiresApply, Medium, Low, Low),
-        SettingId::WaterQuality => m("Water Shader Quality", "Scales shoreline wave strength, animated hexagonal ripples, and coastal foam density.", Stepper, RequiresApply, Medium, Low, Low),
-        SettingId::Tonemapping => m("Tonemapping", "Selects HDR-to-display filmic tone curve (TonyMcMapface, ACES Fitted, AgX, Reinhard, None).", Stepper, RequiresApply, Low, Low, Low),
-        SettingId::Vignette => m("Edge Vignette", "Adds a gentle, tactile dark perimeter frame around the viewport edges.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::MasterVolume => m("Master Volume", "Overall gain applied across every Sanctuary audio bus. Includes quick Mute toggle.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::MusicVolume => m("Music Volume", "Controls the gentle procedural pentatonic sanctuary bed.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::SfxVolume => m("SFX Volume", "Controls creature care touches, pebbles, shutter clicks, and save chimes.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::VoiceVolume => m("Creature Voice Volume", "Controls vocalized creature chirps and syllable tones.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::AmbientVolume => m("Ambient Volume", "Controls gentle habitat wind breeze and continuous environmental ambience.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::UiVolume => m("UI / Menu Sounds", "Controls tactile menu hover, navigation, toggle, and confirm sounds.", AudioBus, LivePreview, Low, Low, Low),
-        SettingId::DynamicRange => m("Dynamic Range", "Shapes stereo dynamics between Wide Cinema, Standard, and compressed Night Mode.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::SpatialAudio => m("Spatial / 3D Stereo", "Applies gentle stereo left/right panning to creature voices and world cues.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::MonoAudio => m("Mono Audio", "Mixes left and right stereo channels equally into mono output (mirrored in Accessibility).", Toggle, LivePreview, Low, Low, Low),
-        SettingId::MuteWhenUnfocused => m("Mute When Unfocused", "Silences all active audio buses automatically while Alt-Tabbed away.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::TestAudio => m("Test Audio Output", "Plays a brief 3-note chime across stereo channels using current volume and mix settings.", Action, LivePreview, Low, Low, Low),
-        SettingId::KbmPanSens => m("Pan Sensitivity", "Scales keyboard and screen-edge camera pan speed (20%-300%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::KbmDragSensX => m("Mouse Drag X", "Scales horizontal middle-mouse camera drag speed.", Slider, LivePreview, Low, Low, Low),
-        SettingId::KbmDragSensY => m("Mouse Drag Y", "Scales vertical middle-mouse camera drag speed (tracks X while Linked).", Slider, LivePreview, Low, Low, Low),
-        SettingId::KbmLinkDragXy => m("Link Drag X/Y", "Keeps horizontal and vertical middle-mouse drag sensitivity synchronized.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::KbmZoomSens => m("Zoom Sensitivity", "Scales scroll wheel camera zoom step speed.", Slider, LivePreview, Low, Low, Low),
-        SettingId::KbmEdgeScrolling => m("Edge Scrolling", "Pans the camera when the cursor rests near the edges of the focused window.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::KbmInvertDragX => m("Invert Drag X", "Reverses horizontal middle-mouse camera dragging direction.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::KbmInvertDragY => m("Invert Drag Y", "Reverses vertical middle-mouse camera dragging direction.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::KbmInvertZoom => m("Invert Zoom Scroll", "Reverses scroll wheel zoom direction.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::Keybind(act) => m(act.label(), "Primary & Secondary keyboard bindings. Click a slot or press Enter to rebind (Esc cancels, Del/Backspace clears; conflicts swap cleanly).", Keybind, LivePreview, Low, Low, Low),
-        SettingId::PadButtonPrompts => m("Button Prompts", "Overrides on-screen controller glyph style (Auto-Detect uses USB vendor ID).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::PadScheme => m("Control Scheme", "Default (Left Stick pan, Right Stick zoom) or Southpaw (swapped sticks).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::PadSensX => m("Stick Sens X", "Scales horizontal analog stick camera pan rate (10%-200%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadSensY => m("Stick Sens Y", "Scales vertical stick pan & zoom rate (10%-200%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadInvertX => m("Invert Stick X", "Reverses horizontal controller pan axis.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::PadInvertY => m("Invert Stick Y", "Reverses vertical controller pan axis.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::PadInvertZoom => m("Invert Stick Zoom", "Reverses controller zoom stick direction.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::PadResponseCurve => m("Response Curve", "Shapes stick ramp across Standard exponential, Linear, or S-Curve Dynamic.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::PadLeftDeadInner => m("Left Stick Inner DZ", "Ignores slight left-stick drift near center (0%-40%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadLeftDeadOuter => m("Left Stick Outer DZ", "Outer deflection saturation threshold for Left Stick (70%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadRightDeadInner => m("Right Stick Inner DZ", "Ignores slight right-stick drift near center (0%-40%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadRightDeadOuter => m("Right Stick Outer DZ", "Outer deflection saturation threshold for Right Stick (70%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadTriggerDeadzone => m("Trigger Deadzone", "Minimum depression before LT/RT triggers register input.", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadVibrationEnabled => m("Vibration / Haptics", "Enables subtle haptic rumble on tactile actions and confirmation pulses.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::PadVibrationIntensity => m("Vibration Intensity", "Scales motor strength when gamepad vibration triggers (0%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::PadTestVibration => m("Test Vibration", "Pulses connected controllers using the configured haptic strength.", Action, LivePreview, Low, Low, Low),
-        SettingId::PadBind(act) => m(act.label(), "Custom gamepad button assignment. Conflicts automatically swap with the displaced action.", GamepadBind, LivePreview, Low, Low, Low),
-        SettingId::PauseOnFocusLoss => m("Pause on Focus Loss", "Automatically pauses world time when window loses focus.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::DefaultSpeed => m("Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).", Stepper, LivePreview, Low, Medium, Low),
-        SettingId::IslandHatchLimit => m("Island Hatch Limit", "Eggs wait when the living population reaches this number. Eggs don't count toward it. Set to 0 to pause hatching. Larger populations use more memory.", Slider, RequiresApply, High, High, High),
-        SettingId::AutoSave => m("Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::DefaultCameraMode => m("Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::DefaultCameraDistance => m("Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::AutoFollowSelection => m("Auto-Follow Selection", "Locks camera tracking onto newly clicked or selected creatures.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::SmoothPortraitCamera => m("Smooth Portrait Camera", "Tilts gently into close creature framing and keepsake focus glides.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::ContextualHints => m("Contextual Hints", "Shows first-visit floating invitation hints beside the Care Dock.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::Footprints => m("Creature Footprints", "Renders tactile soft soil trails behind moving creatures.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::CareSleepCues => m("Care & Sleep World Cues", "Renders 3D floating care feedback icons and sleep bubbles above creatures.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::UiScale => m("HUD / UI Scale", "Scales interface layout across high-DPI displays (75%-150%; safely locked on small viewports).", Slider, LivePreview, Low, Low, Low),
-        SettingId::HudOpacity => m("HUD Opacity", "Controls background translucency for Status Bar and Care Dock (25%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::HudPreset => m("HUD Preset", "Switches between Full, Minimal, Off, and Custom HUD element visibility.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::ShowStatusBar => m("Status Bar", "Shows top-left rendered creature counter and playback speed chip.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::ShowCreaturePanel => m("Creature Needs Panel", "Shows top-left selected creature drive bars when a creature is selected.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::ShowCareDock => m("Care Dock", "Shows bottom-center food, pet, toy, praise, scold, garden, and fieldglass tools.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::ShowCornerButtons => m("Menu & Shutter Buttons", "Shows top-right corner Menu and Field Camera shutter buttons.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::ShowFocusLantern => m("Focus Lantern Marker", "Displays floating 3D marker lantern above hovered/selected creatures.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::SubtitlesMode => m("Dialogue Subtitles", "Displays creature vocalizations and rendered SLM translations at the bottom banner.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::SpeechFrequency => m("Speech Frequency", "Controls how frequently nearby creature utterances surface visually.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::SubtitleSize => m("Subtitle Text Size", "Sets Dialogue Subtitle banner typography scale (Small to Extra Large).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::SubtitleBgOpacity => m("Subtitle Backing Opacity", "Controls contrast plate darkness behind Dialogue Subtitles (0%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::SubtitleSpeakerNames => m("Subtitle Speaker Names", "Prefixes active subtitles with the speaking creature's name.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::SubtitleColor => m("Subtitle Text Color", "Selects high-legibility ink tint for dialogue subtitles.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::PerfOverlay => m("Performance Overlay", "Displays real-time FPS, frame time ms, CPU/RAM usage, adapter, and simulation tick.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::OverlayPosition => m("Overlay Position", "Selects screen corner for the Performance Telemetry overlay.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::ColorblindMode => m("Colorblind Mode", "Applies Daltonization shift to warning meters, subtitles, and optional full-world color grading.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::ColorblindScope => m("Colorblind Scope", "Choose between UI/HUD Only or Full World + UI color adaptation.", Stepper, LivePreview, Low, Low, Low),
-        SettingId::ColorblindIntensity => m("Colorblind Intensity", "Scales blend strength of the active colorblind transformation (0%-100%).", Slider, LivePreview, Low, Low, Low),
-        SettingId::HighContrastMode => m("High Contrast Mode", "Maximizes borders, text brightness, and subtitle contrast cards for high legibility.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::UiTextSize => m("UI Text Size", "Enlarges menu, settings, and subtitle typography (Normal vs Large).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::ReducedMotion => m("Reduced Motion", "Disables grass wind sway, camera portrait tilt sweeps, and floating cue bobbing.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::UrgentNeedCaptions => m("Off-Screen Urgent Captions", "Shows a clear visual alert pill whenever any creature has an urgent unaddressed need.", Toggle, LivePreview, Low, Low, Low),
-        SettingId::HoldToGrabTiming => m("Hold-to-Grab Timing", "Reduces mouse hold duration required to pick up creatures or food (Standard, Short, Instant).", Stepper, LivePreview, Low, Low, Low),
-        SettingId::AccessMonoAudio => m("Mono Audio (Synced)", "Mixes stereo audio down to mono output (mirrored with Audio tab).", Toggle, LivePreview, Low, Low, Low),
-    }
-}
-
-// ---------- Declarative Setting Binding Tables ----------
-
-#[derive(Clone, Copy)]
-enum PostHook {
-    None,
-    Gfx,
-    Hud,
-    LinkDragX,
-    LinkDragY,
-    LinkToggle,
-    Mono,
-}
-
-impl PostHook {
-    fn apply(self, d: &mut PlayerSettings) {
-        match self {
-            Self::None => {}
-            Self::Gfx => d.graphics.sync_preset_from_subsettings(),
-            Self::Hud => d.interface.sync_hud_preset(),
-            Self::LinkDragX if d.kbm.link_drag_xy => {
-                d.kbm.drag_sensitivity_y = d.kbm.drag_sensitivity_x;
-            }
-            Self::LinkDragY if d.kbm.link_drag_xy => {
-                d.kbm.drag_sensitivity_x = d.kbm.drag_sensitivity_y;
-            }
-            Self::LinkToggle if d.kbm.link_drag_xy => {
-                d.kbm.drag_sensitivity_y = d.kbm.drag_sensitivity_x;
-            }
-            Self::Mono => d.set_mono_audio(d.audio.mono_audio),
-            _ => {}
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SliderSpec {
-    U8 {
-        get: fn(&PlayerSettings) -> u8,
-        get_mut: fn(&mut PlayerSettings) -> &mut u8,
-        min: u8,
-        max: u8,
-        drag_step: u8,
-        key_step: u8,
-        post: PostHook,
-    },
-    U16 {
-        get: fn(&PlayerSettings) -> u16,
-        get_mut: fn(&mut PlayerSettings) -> &mut u16,
-        min: u16,
-        max: u16,
-        drag_step: u16,
-        key_step: u16,
-        post: PostHook,
-    },
-    Fps,
-}
-
-fn slider_spec(id: SettingId) -> Option<SliderSpec> {
-    use PostHook::*;
-    macro_rules! u8s {
-        ($field:tt, $min:expr, $max:expr, $ds:expr, $ks:expr, $post:expr) => {
-            Some(SliderSpec::U8 {
-                get: |s| s.$field,
-                get_mut: |s| &mut s.$field,
-                min: $min,
-                max: $max,
-                drag_step: $ds,
-                key_step: $ks,
-                post: $post,
-            })
-        };
-        ($a:ident . $b:ident, $min:expr, $max:expr, $ds:expr, $ks:expr, $post:expr) => {
-            Some(SliderSpec::U8 {
-                get: |s| s.$a.$b,
-                get_mut: |s| &mut s.$a.$b,
-                min: $min,
-                max: $max,
-                drag_step: $ds,
-                key_step: $ks,
-                post: $post,
-            })
-        };
-    }
-    macro_rules! u16s {
-        ($a:ident . $b:ident, $min:expr, $max:expr, $ds:expr, $ks:expr, $post:expr) => {
-            Some(SliderSpec::U16 {
-                get: |s| s.$a.$b,
-                get_mut: |s| &mut s.$a.$b,
-                min: $min,
-                max: $max,
-                drag_step: $ds,
-                key_step: $ks,
-                post: $post,
-            })
-        };
-    }
-    match id {
-        SettingId::GameplayFpsLimit => Some(SliderSpec::Fps),
-        SettingId::IslandHatchLimit => u8s!(gameplay.island_hatch_limit, 0, MAX_ISLAND_HATCH_LIMIT, 1, 1, None),
-        SettingId::Brightness => u8s!(display.brightness_percent, 0, 100, 1, 5, None),
-        SettingId::SafeArea => u8s!(display.safe_area_percent, 85, 100, 1, 1, None),
-        SettingId::Sharpening => u8s!(graphics.sharpening_percent, 0, 100, 5, 5, Gfx),
-        SettingId::MasterVolume => u8s!(audio.master_volume, 0, 100, 1, 5, None),
-        SettingId::MusicVolume => u8s!(audio.music_volume, 0, 100, 1, 5, None),
-        SettingId::SfxVolume => u8s!(audio.sfx_volume, 0, 100, 1, 5, None),
-        SettingId::VoiceVolume => u8s!(audio.voice_volume, 0, 100, 1, 5, None),
-        SettingId::AmbientVolume => u8s!(audio.ambient_volume, 0, 100, 1, 5, None),
-        SettingId::UiVolume => u8s!(audio.ui_volume, 0, 100, 1, 5, None),
-        SettingId::KbmPanSens => u16s!(kbm.pan_sensitivity, 20, 300, 5, 10, None),
-        SettingId::KbmDragSensX => u16s!(kbm.drag_sensitivity_x, 20, 300, 5, 10, LinkDragX),
-        SettingId::KbmDragSensY => u16s!(kbm.drag_sensitivity_y, 20, 300, 5, 10, LinkDragY),
-        SettingId::KbmZoomSens => u16s!(kbm.zoom_sensitivity, 20, 300, 5, 10, None),
-        SettingId::PadSensX => u8s!(controller.stick_sensitivity_x, 10, 200, 5, 10, None),
-        SettingId::PadSensY => u8s!(controller.stick_sensitivity_y, 10, 200, 5, 10, None),
-        SettingId::PadLeftDeadInner => u8s!(controller.left_deadzone_inner, 0, 40, 1, 2, None),
-        SettingId::PadLeftDeadOuter => u8s!(controller.left_deadzone_outer, 70, 100, 1, 2, None),
-        SettingId::PadRightDeadInner => u8s!(controller.right_deadzone_inner, 0, 40, 1, 2, None),
-        SettingId::PadRightDeadOuter => u8s!(controller.right_deadzone_outer, 70, 100, 1, 2, None),
-        SettingId::PadTriggerDeadzone => u8s!(controller.trigger_deadzone, 0, 50, 1, 2, None),
-        SettingId::PadVibrationIntensity => u8s!(controller.vibration_intensity, 0, 100, 5, 5, None),
-        SettingId::UiScale => u8s!(interface.ui_scale_percent, 75, 150, 5, 5, None),
-        SettingId::HudOpacity => u8s!(interface.hud_opacity_percent, 25, 100, 5, 5, None),
-        SettingId::SubtitleBgOpacity => u8s!(interface.subtitle_bg_opacity_percent, 0, 100, 5, 10, None),
-        SettingId::ColorblindIntensity => u8s!(accessibility.colorblind_intensity_percent, 0, 100, 5, 10, None),
-        _ => Option::None,
-    }
-}
-
-type ToggleSpec = (fn(&PlayerSettings) -> bool, fn(&mut PlayerSettings) -> &mut bool, PostHook);
-fn toggle_spec(id: SettingId) -> Option<ToggleSpec> {
-    use PostHook::*;
-    macro_rules! tog {
-        ($a:ident . $b:ident, $post:expr) => {
-            Some((|s| s.$a.$b, |s| &mut s.$a.$b, $post))
-        };
-    }
-    match id {
-        SettingId::SoftContactShadows => tog!(graphics.soft_contact_shadows, Gfx),
-        SettingId::Vignette => tog!(graphics.vignette, Gfx),
-        SettingId::SpatialAudio => tog!(audio.spatial_audio, None),
-        SettingId::MonoAudio | SettingId::AccessMonoAudio => tog!(audio.mono_audio, Mono),
-        SettingId::MuteWhenUnfocused => tog!(audio.mute_when_unfocused, None),
-        SettingId::KbmLinkDragXy => tog!(kbm.link_drag_xy, LinkToggle),
-        SettingId::KbmEdgeScrolling => tog!(kbm.edge_scrolling, None),
-        SettingId::KbmInvertDragX => tog!(kbm.invert_drag_x, None),
-        SettingId::KbmInvertDragY => tog!(kbm.invert_drag_y, None),
-        SettingId::KbmInvertZoom => tog!(kbm.invert_zoom, None),
-        SettingId::PadInvertX => tog!(controller.invert_stick_x, None),
-        SettingId::PadInvertY => tog!(controller.invert_stick_y, None),
-        SettingId::PadInvertZoom => tog!(controller.invert_zoom, None),
-        SettingId::PadVibrationEnabled => tog!(controller.vibration_enabled, None),
-        SettingId::PauseOnFocusLoss => tog!(gameplay.pause_on_focus_loss, None),
-        SettingId::AutoFollowSelection => tog!(gameplay.auto_follow_selection, None),
-        SettingId::SmoothPortraitCamera => tog!(gameplay.smooth_portrait_camera, None),
-        SettingId::ContextualHints => tog!(gameplay.contextual_hints, None),
-        SettingId::Footprints => tog!(gameplay.field_signs_footprints, None),
-        SettingId::CareSleepCues => tog!(gameplay.care_and_sleep_cues, None),
-        SettingId::ShowStatusBar => tog!(interface.show_status_bar, Hud),
-        SettingId::ShowCreaturePanel => tog!(interface.show_creature_panel, Hud),
-        SettingId::ShowCareDock => tog!(interface.show_care_dock, Hud),
-        SettingId::ShowCornerButtons => tog!(interface.show_corner_buttons, Hud),
-        SettingId::ShowFocusLantern => tog!(interface.show_focus_lantern, Hud),
-        SettingId::SubtitleSpeakerNames => tog!(interface.subtitle_speaker_names, None),
-        SettingId::HighContrastMode => tog!(accessibility.high_contrast_mode, None),
-        SettingId::ReducedMotion => tog!(accessibility.reduced_motion, None),
-        SettingId::UrgentNeedCaptions => tog!(accessibility.urgent_need_captions, None),
-        _ => Option::None,
-    }
-}
-
-fn audio_bus_mute_ref(s: &mut PlayerSettings, id: SettingId) -> Option<&mut bool> {
-    match id {
-        SettingId::MasterVolume => Some(&mut s.audio.master_muted),
-        SettingId::MusicVolume => Some(&mut s.audio.music_muted),
-        SettingId::SfxVolume => Some(&mut s.audio.sfx_muted),
-        SettingId::VoiceVolume => Some(&mut s.audio.voice_muted),
-        SettingId::AmbientVolume => Some(&mut s.audio.ambient_muted),
-        SettingId::UiVolume => Some(&mut s.audio.ui_muted),
-        _ => None,
-    }
 }
 
 fn audio_bus_muted(s: &PlayerSettings, id: SettingId) -> Option<bool> {
-    Some(match id {
-        SettingId::MasterVolume => s.audio.master_muted,
-        SettingId::MusicVolume => s.audio.music_muted,
-        SettingId::SfxVolume => s.audio.sfx_muted,
-        SettingId::VoiceVolume => s.audio.voice_muted,
-        SettingId::AmbientVolume => s.audio.ambient_muted,
-        SettingId::UiVolume => s.audio.ui_muted,
-        _ => return None,
-    })
+    let Control::AudioBus(_, mute) = id.control() else { return None };
+    Some((mute.read)(s))
 }
 
 fn toggle_audio_bus_mute(s: &mut PlayerSettings, id: SettingId) {
-    if let Some(m) = audio_bus_mute_ref(s, id) {
-        *m = !*m;
+    if let Control::AudioBus(_, mute) = id.control() {
+        (mute.flip)(s);
     }
 }
 
@@ -1425,11 +1332,12 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
 
 // ---------- Value Reading, Formatting & Mutation ----------
 
-fn monitor_choices(monitors: &[DetectedMonitorInfo]) -> Vec<Option<String>> {
+fn monitor_choices(monitors: &[DetectedMonitorInfo]) -> Vec<Option<&str>> {
     let mut list = vec![None];
     for mon in monitors {
-        if !list.iter().any(|e| e.as_deref() == Some(mon.name.as_str())) {
-            list.push(Some(mon.name.clone()));
+        let name = Some(mon.name.as_str());
+        if !list.contains(&name) {
+            list.push(name);
         }
     }
     list
@@ -1506,38 +1414,17 @@ fn cycle_slice<T: PartialEq + Copy>(slice: &[T], current: T, dir: i8) -> T {
     slice[if dir >= 0 { (pos + 1) % slice.len() } else { (pos + slice.len() - 1) % slice.len() }]
 }
 
-fn step_u8(val: u8, min: u8, max: u8, step: u8, dir: i8) -> u8 {
-    if dir >= 0 {
-        val.saturating_add(step).min(max)
-    } else {
-        val.saturating_sub(step).max(min)
-    }
-}
-
-fn step_u16(val: u16, min: u16, max: u16, step: u16, dir: i8) -> u16 {
-    if dir >= 0 {
-        val.saturating_add(step).min(max)
-    } else {
-        val.saturating_sub(step).max(min)
-    }
-}
-
 fn slider_numeric_spec(settings: &PlayerSettings, id: SettingId) -> Option<(f64, f64, f64, f64)> {
-    Some(match slider_spec(id)? {
-        SliderSpec::U8 { get, min, max, drag_step, .. } => {
-            (f64::from(get(settings).clamp(min, max)), f64::from(min), f64::from(max), f64::from(drag_step))
+    match id.control() {
+        Control::Slider(spec) | Control::AudioBus(spec, _) => {
+            let value = (spec.read)(settings).clamp(spec.min, spec.max);
+            Some((value.into(), spec.min.into(), spec.max.into(), spec.drag_step.into()))
         }
-        SliderSpec::U16 { get, min, max, drag_step, .. } => {
-            (f64::from(get(settings).clamp(min, max)), f64::from(min), f64::from(max), f64::from(drag_step))
+        Control::GameplayFpsLimit => {
+            Some((settings.display.gameplay_fps_limit.as_slider_value().into(), 30., 305., 5.))
         }
-        SliderSpec::Fps => {
-            let val = match settings.display.gameplay_fps_limit {
-                FpsLimit::Fixed(fps) => f64::from(fps.clamp(30, 300)),
-                FpsLimit::Unlimited => 305.0,
-            };
-            (val, 30.0, 305.0, 5.0)
-        }
-    })
+        _ => None,
+    }
 }
 
 fn slider_fraction(settings: &PlayerSettings, id: SettingId) -> Option<f32> {
@@ -1547,21 +1434,13 @@ fn slider_fraction(settings: &PlayerSettings, id: SettingId) -> Option<f32> {
 
 fn apply_slider_fraction(settings: &mut PlayerSettings, id: SettingId, t: f32) {
     let t = t.clamp(0.0, 1.0);
-    let Some(spec) = slider_spec(id) else { return };
-    match spec {
-        SliderSpec::U8 { get_mut, min, max, drag_step, post, .. } => {
-            let raw = f32::from(min) + t * f32::from(max - min);
-            *get_mut(settings) =
-                (((raw / f32::from(drag_step)).round() as u8).saturating_mul(drag_step)).clamp(min, max);
-            post.apply(settings);
+    match id.control() {
+        Control::Slider(spec) | Control::AudioBus(spec, _) => {
+            let raw = f32::from(spec.min) + t * f32::from(spec.max - spec.min);
+            let step = (raw / f32::from(spec.drag_step)).round() as u16;
+            (spec.write)(settings, step.saturating_mul(spec.drag_step).clamp(spec.min, spec.max));
         }
-        SliderSpec::U16 { get_mut, min, max, drag_step, post, .. } => {
-            let raw = f32::from(min) + t * f32::from(max - min);
-            *get_mut(settings) =
-                (((raw / f32::from(drag_step)).round() as u16).saturating_mul(drag_step)).clamp(min, max);
-            post.apply(settings);
-        }
-        SliderSpec::Fps => {
+        Control::GameplayFpsLimit => {
             let v = 30.0 + t * 275.0;
             settings.display.gameplay_fps_limit = if v >= 303.0 {
                 FpsLimit::Unlimited
@@ -1569,6 +1448,7 @@ fn apply_slider_fraction(settings: &mut PlayerSettings, id: SettingId, t: f32) {
                 FpsLimit::Fixed(((v / 5.0).round() as u16).saturating_mul(5).clamp(30, 300))
             };
         }
+        _ => return,
     }
     settings.sanitize();
 }
@@ -1584,70 +1464,40 @@ fn apply_slider_numeric_value(settings: &mut PlayerSettings, id: SettingId, valu
 
 fn value_label(settings_state: &PlayerSettingsState, id: SettingId) -> String {
     let s = &settings_state.draft;
-    if let Some((get, _, _)) = toggle_spec(id) {
-        return if get(s) { "On" } else { "Off" }.to_string();
-    }
-    if let Some(spec) = slider_spec(id) {
-        return match id {
-            SettingId::IslandHatchLimit => match s.gameplay.island_hatch_limit {
-                0 => "Paused".to_string(),
-                n => n.to_string(),
-            },
-            SettingId::GameplayFpsLimit => s.display.gameplay_fps_limit.label(),
-            _ => match spec {
-                SliderSpec::U8 { get, .. } => format!("{}%", get(s)),
-                SliderSpec::U16 { get, .. } => format!("{}%", get(s)),
-                SliderSpec::Fps => s.display.gameplay_fps_limit.label(),
-            },
-        };
-    }
-    match id {
-        SettingId::DisplayMode => s.display.display_mode.label().to_string(),
-        SettingId::Monitor => s.display.monitor_name.clone().unwrap_or_else(|| "Primary Display".into()),
-        SettingId::Resolution if s.display.display_mode == DisplayMode::BorderlessWindowed => {
+    match id.control() {
+        Control::Toggle(toggle) => if (toggle.read)(s) { "On" } else { "Off" }.into(),
+        Control::Slider(spec) if id == SettingId::IslandHatchLimit => match (spec.read)(s) {
+            0 => "Paused".into(),
+            n => n.to_string(),
+        },
+        Control::Slider(spec) | Control::AudioBus(spec, _) => format!("{}%", (spec.read)(s)),
+        Control::GameplayFpsLimit => s.display.gameplay_fps_limit.label(),
+        Control::Choice { label, .. } => label(s).into(),
+        Control::PadBind(_) | Control::Keybind(_) => String::new(),
+        Control::DisplayMode => s.display.display_mode.label().to_string(),
+        Control::Monitor => s.display.monitor_name.clone().unwrap_or_else(|| "Primary Display".into()),
+        Control::Resolution if s.display.display_mode == DisplayMode::BorderlessWindowed => {
             format!("{}x{} (Desktop in Borderless)", s.display.resolution.0, s.display.resolution.1)
         }
-        SettingId::Resolution => format!("{}x{}", s.display.resolution.0, s.display.resolution.1),
-        SettingId::AspectRatio => s.display.aspect_ratio.label().to_string(),
-        SettingId::RefreshRate => s.display.refresh_rate_hz.map_or_else(|| "Native".into(), |hz| format!("{hz} Hz")),
-        SettingId::Vsync => s.display.vsync.label().to_string(),
-        SettingId::MenuFpsLimit => s.display.menu_fps_limit.label().to_string(),
-        SettingId::BackgroundFpsLimit => s.display.background_fps_limit.label().to_string(),
-        SettingId::GraphicsPreset => s.graphics.preset.label().to_string(),
-        SettingId::WorldScaleProfile => s.graphics.world_scale_profile.label().to_string(),
-        SettingId::AntiAliasing => s.graphics.anti_aliasing.label().to_string(),
-        SettingId::AnisotropicFiltering => s.graphics.anisotropic_filtering.label().to_string(),
-        SettingId::ShadowQuality => s.graphics.shadow_quality.label().to_string(),
-        SettingId::AmbientOcclusion => s.graphics.ambient_occlusion.label().to_string(),
-        SettingId::AtmosphericFog => s.graphics.atmospheric_fog.label().to_string(),
-        SettingId::ViewDistance => s.graphics.view_distance.label().to_string(),
-        SettingId::FoliageDensity => s.graphics.foliage_density.label().to_string(),
-        SettingId::EffectsQuality => s.graphics.effects_quality.label().to_string(),
-        SettingId::WaterQuality => s.graphics.water_shader_quality.label().to_string(),
-        SettingId::Tonemapping => s.graphics.tonemapping.label().to_string(),
-        SettingId::DynamicRange => s.audio.dynamic_range.label().to_string(),
-        SettingId::TestAudio => "Play Chime".into(),
-        SettingId::PadButtonPrompts => s.controller.button_prompts.label().to_string(),
-        SettingId::PadScheme => s.controller.control_scheme.label().to_string(),
-        SettingId::PadResponseCurve => s.controller.response_curve.label().to_string(),
-        SettingId::PadTestVibration => "Pulse".into(),
-        SettingId::DefaultSpeed => s.gameplay.default_speed.label().to_string(),
-        SettingId::AutoSave => s.gameplay.auto_save.label().to_string(),
-        SettingId::DefaultCameraMode => s.gameplay.default_camera_mode.label().to_string(),
-        SettingId::DefaultCameraDistance => s.gameplay.default_camera_distance.label().to_string(),
-        SettingId::HudPreset => s.interface.hud_preset.label().to_string(),
-        SettingId::SubtitlesMode => s.interface.subtitles_mode.label().to_string(),
-        SettingId::SpeechFrequency => s.interface.speech_frequency.label().to_string(),
-        SettingId::SubtitleSize => s.interface.subtitle_text_size.label().to_string(),
-        SettingId::SubtitleColor => s.interface.subtitle_text_color.label().to_string(),
-        SettingId::PerfOverlay => s.interface.performance_overlay.label().to_string(),
-        SettingId::OverlayPosition => s.interface.overlay_position.label().to_string(),
-        SettingId::ColorblindMode => s.accessibility.colorblind_mode.label().to_string(),
-        SettingId::ColorblindScope => s.accessibility.colorblind_scope.label().to_string(),
-        SettingId::UiTextSize => s.accessibility.ui_text_size.label().to_string(),
-        SettingId::HoldToGrabTiming => s.accessibility.hold_to_grab_timing.label().to_string(),
-        _ => String::new(),
+        Control::Resolution => format!("{}x{}", s.display.resolution.0, s.display.resolution.1),
+        Control::RefreshRate => s.display.refresh_rate_hz.map_or_else(|| "Native".into(), |hz| format!("{hz} Hz")),
+        Control::GraphicsPreset => s.graphics.preset.label().to_string(),
+        Control::WorldScaleProfile => s.graphics.world_scale_profile.label().to_string(),
+        Control::TestAudio => "Play Chime".into(),
+        Control::PadScheme => s.controller.control_scheme.label().to_string(),
+        Control::PadTestVibration => "Pulse".into(),
+        Control::HudPreset => s.interface.hud_preset.label().to_string(),
     }
+}
+
+// Arrows select the next preset even when the slider is between two presets.
+fn step_fps(limit: FpsLimit, dir: i8) -> FpsLimit {
+    const STEPS: [u16; 8] = [30, 60, 90, 120, 144, 165, 240, 300];
+    let FpsLimit::Fixed(fps) = limit else {
+        return FpsLimit::Fixed(if dir >= 0 { 30 } else { 300 });
+    };
+    let next = if dir >= 0 { STEPS.into_iter().find(|&n| n > fps) } else { STEPS.into_iter().rev().find(|&n| n < fps) };
+    next.map_or(FpsLimit::Unlimited, FpsLimit::Fixed)
 }
 
 pub(crate) fn adjust_setting(
@@ -1657,201 +1507,106 @@ pub(crate) fn adjust_setting(
     dir: i8,
     audio: &mut Option<AudioEventQueue>,
 ) {
-    let sel_mon = state.draft_selected_monitor().cloned();
     let d = &mut state.draft;
-    if let Some((_, get_mut, post)) = toggle_spec(id) {
-        let b = get_mut(d);
-        *b = !*b;
-        post.apply(d);
-    } else if let Some(spec) = slider_spec(id) {
-        match spec {
-            SliderSpec::U8 { get_mut, min, max, key_step, post, .. } => {
-                let v = get_mut(d);
-                *v = step_u8(*v, min, max, key_step, dir);
-                post.apply(d);
-            }
-            SliderSpec::U16 { get_mut, min, max, key_step, post, .. } => {
-                let v = get_mut(d);
-                *v = step_u16(*v, min, max, key_step, dir);
-                post.apply(d);
-            }
-            SliderSpec::Fps => {
-                const PRESETS: [FpsLimit; 9] = [
-                    FpsLimit::Fixed(30),
-                    FpsLimit::Fixed(60),
-                    FpsLimit::Fixed(90),
-                    FpsLimit::Fixed(120),
-                    FpsLimit::Fixed(144),
-                    FpsLimit::Fixed(165),
-                    FpsLimit::Fixed(240),
-                    FpsLimit::Fixed(300),
-                    FpsLimit::Unlimited,
-                ];
-                let cur = d.display.gameplay_fps_limit;
-                d.display.gameplay_fps_limit = if let Some(pos) = PRESETS.iter().position(|&p| p == cur) {
-                    PRESETS
-                        [if dir >= 0 { (pos + 1) % PRESETS.len() } else { (pos + PRESETS.len() - 1) % PRESETS.len() }]
-                } else if let FpsLimit::Fixed(v) = cur {
-                    if dir >= 0 {
-                        PRESETS
-                            .into_iter()
-                            .find(|p| matches!(*p, FpsLimit::Fixed(f) if f > v))
-                            .unwrap_or(FpsLimit::Unlimited)
-                    } else {
-                        PRESETS
-                            .into_iter()
-                            .rev()
-                            .find(|p| matches!(*p, FpsLimit::Fixed(f) if f < v))
-                            .unwrap_or(FpsLimit::Unlimited)
-                    }
-                } else {
-                    FpsLimit::Fixed(if dir >= 0 { 120 } else { 60 })
-                };
-            }
-        }
-    } else {
-        macro_rules! step_enum {
-            ($field:expr, $ty:ty) => {
-                $field = cycle_slice(&<$ty>::ALL, $field, dir)
+    let display = &mut d.display;
+    let selected = |name: Option<&str>| DetectedMonitorInfo::select(&state.monitors, name);
+    match id.control() {
+        Control::Toggle(toggle) => (toggle.flip)(d),
+        Control::Choice { step, .. } => step(d, dir),
+        Control::Slider(spec) | Control::AudioBus(spec, _) => {
+            let current = (spec.read)(d);
+            let next = if dir >= 0 {
+                current.saturating_add(spec.key_step).min(spec.max)
+            } else {
+                current.saturating_sub(spec.key_step).max(spec.min)
             };
-            ($field:expr, $ty:ty, gfx) => {{
-                step_enum!($field, $ty);
-                d.graphics.sync_preset_from_subsettings();
-            }};
+            (spec.write)(d, next);
         }
-        match id {
-            SettingId::DisplayMode => {
-                step_enum!(d.display.display_mode, DisplayMode);
-                if let Some(mon) = &sel_mon {
-                    mon.constrain_exclusive_mode(&mut d.display);
-                }
+        Control::GameplayFpsLimit => display.gameplay_fps_limit = step_fps(display.gameplay_fps_limit, dir),
+        Control::DisplayMode => {
+            display.display_mode = cycle_slice(&DisplayMode::ALL, display.display_mode, dir);
+            if let Some(mon) = selected(display.monitor_name.as_deref()) {
+                mon.constrain_exclusive_mode(display);
             }
-            SettingId::Monitor => {
+        }
+        Control::Monitor | Control::Resolution => {
+            if id == SettingId::Monitor {
                 let choices = monitor_choices(&state.monitors);
-                let pos = choices.iter().position(|c| *c == d.display.monitor_name).unwrap_or(0);
-                let next = if dir >= 0 { (pos + 1) % choices.len() } else { (pos + choices.len() - 1) % choices.len() };
-                d.display.monitor_name = choices[next].clone();
-                let next_mon = match d.display.monitor_name.as_deref() {
-                    Some(name) => state.monitors.iter().find(|m| m.name == name),
-                    None => state.monitors.iter().find(|m| m.is_primary).or_else(|| state.monitors.first()),
-                };
-                if let Some(mon) = next_mon {
-                    let native = (mon.physical_size.x.max(640), mon.physical_size.y.max(360));
-                    mon.constrain_exclusive_mode(&mut d.display);
-                    if !resolution_choices(Some(mon), native, d.display.display_mode).contains(&d.display.resolution) {
-                        d.display.resolution = native;
-                    }
-                    let valid_rates = refresh_choices(Some(mon), d.display.resolution, None, d.display.display_mode);
-                    if d.display.refresh_rate_hz.is_some_and(|hz| !valid_rates.contains(&Some(hz))) {
-                        d.display.refresh_rate_hz = None;
-                    }
+                display.monitor_name = cycle_slice(&choices, display.monitor_name.as_deref(), dir).map(str::to_owned);
+            }
+            let monitor = selected(display.monitor_name.as_deref());
+            if id == SettingId::Resolution {
+                let choices = resolution_choices(monitor, display.resolution, display.display_mode);
+                display.resolution = cycle_slice(&choices, display.resolution, dir);
+            } else if let Some(mon) = monitor {
+                let native = (mon.physical_size.x.max(640), mon.physical_size.y.max(360));
+                mon.constrain_exclusive_mode(display);
+                if !resolution_choices(monitor, native, display.display_mode).contains(&display.resolution) {
+                    display.resolution = native;
                 }
             }
-            SettingId::Resolution => {
-                let choices = resolution_choices(sel_mon.as_ref(), d.display.resolution, d.display.display_mode);
-                d.display.resolution = cycle_slice(&choices, d.display.resolution, dir);
-                if let Some(mon) = sel_mon.as_ref() {
-                    let valid_rates = refresh_choices(Some(mon), d.display.resolution, None, d.display.display_mode);
-                    if d.display.refresh_rate_hz.is_some_and(|hz| !valid_rates.contains(&Some(hz))) {
-                        d.display.refresh_rate_hz = None;
-                    }
+            if monitor.is_some() && display.refresh_rate_hz.is_some() {
+                let rates = refresh_choices(monitor, display.resolution, None, display.display_mode);
+                if !rates.contains(&display.refresh_rate_hz) {
+                    display.refresh_rate_hz = None;
                 }
             }
-            SettingId::AspectRatio => step_enum!(d.display.aspect_ratio, AspectRatioMode),
-            SettingId::RefreshRate => {
-                let choices = refresh_choices(
-                    sel_mon.as_ref(),
-                    d.display.resolution,
-                    d.display.refresh_rate_hz,
-                    d.display.display_mode,
-                );
-                d.display.refresh_rate_hz = cycle_slice(&choices, d.display.refresh_rate_hz, dir);
+        }
+        Control::RefreshRate => {
+            let monitor = selected(display.monitor_name.as_deref());
+            let choices = refresh_choices(monitor, display.resolution, display.refresh_rate_hz, display.display_mode);
+            display.refresh_rate_hz = cycle_slice(&choices, display.refresh_rate_hz, dir);
+        }
+        Control::GraphicsPreset => {
+            let base =
+                if d.graphics.preset == GraphicsPreset::Custom { GraphicsPreset::High } else { d.graphics.preset };
+            d.graphics.apply_preset(cycle_slice(&GraphicsPreset::SELECTABLE, base, dir));
+        }
+        Control::WorldScaleProfile => {
+            d.graphics.world_scale_profile =
+                cycle_slice(ProductionFrontendProfileId::all(), d.graphics.world_scale_profile, dir);
+        }
+        Control::TestAudio => {
+            if let Some(q) = audio {
+                q.push(AudioCue::TestTone);
             }
-            SettingId::Vsync => step_enum!(d.display.vsync, VSyncMode),
-            SettingId::MenuFpsLimit => step_enum!(d.display.menu_fps_limit, MenuFpsLimit),
-            SettingId::BackgroundFpsLimit => step_enum!(d.display.background_fps_limit, BackgroundFpsLimit),
-            SettingId::GraphicsPreset => {
-                let base =
-                    if d.graphics.preset == GraphicsPreset::Custom { GraphicsPreset::High } else { d.graphics.preset };
-                d.graphics.apply_preset(cycle_slice(&GraphicsPreset::SELECTABLE, base, dir));
+            return;
+        }
+        Control::Keybind(action) => {
+            if ui.sub_slot == 2 {
+                d.kbm.clear_key(action, BindingSlotIndex::Primary);
+                d.kbm.clear_key(action, BindingSlotIndex::Secondary);
+            } else {
+                let slot = if ui.sub_slot == 1 { BindingSlotIndex::Secondary } else { BindingSlotIndex::Primary };
+                ui.active_modal = Some(SettingsModal::CaptureKey { action, slot });
+                ui.release_gate = true;
             }
-            SettingId::WorldScaleProfile => {
-                d.graphics.world_scale_profile =
-                    cycle_slice(ProductionFrontendProfileId::all(), d.graphics.world_scale_profile, dir);
+        }
+        Control::PadScheme => {
+            let next =
+                cycle_slice(&[ControllerScheme::Default, ControllerScheme::Southpaw], d.controller.control_scheme, dir);
+            d.controller.set_control_scheme(next);
+        }
+        Control::PadTestVibration => {
+            state.test_rumble_requested = true;
+            return;
+        }
+        Control::PadBind(action) => {
+            if ui.sub_slot == 2 {
+                d.controller.clear_button(action);
+            } else {
+                ui.active_modal = Some(SettingsModal::CaptureGamepad { action });
+                ui.release_gate = true;
             }
-            SettingId::AntiAliasing => step_enum!(d.graphics.anti_aliasing, AntiAliasingMode, gfx),
-            SettingId::AnisotropicFiltering => step_enum!(d.graphics.anisotropic_filtering, AnisotropicLevel, gfx),
-            SettingId::ShadowQuality => step_enum!(d.graphics.shadow_quality, ShadowQuality, gfx),
-            SettingId::AmbientOcclusion => step_enum!(d.graphics.ambient_occlusion, QualityLevelWithOff, gfx),
-            SettingId::AtmosphericFog => step_enum!(d.graphics.atmospheric_fog, QualityLevelWithOff, gfx),
-            SettingId::ViewDistance => step_enum!(d.graphics.view_distance, QualityLevel, gfx),
-            SettingId::FoliageDensity => step_enum!(d.graphics.foliage_density, ShadowQuality, gfx),
-            SettingId::EffectsQuality => step_enum!(d.graphics.effects_quality, QualityLevelWithOff, gfx),
-            SettingId::WaterQuality => step_enum!(d.graphics.water_shader_quality, QualityLevel, gfx),
-            SettingId::Tonemapping => step_enum!(d.graphics.tonemapping, TonemappingMode, gfx),
-            SettingId::DynamicRange => step_enum!(d.audio.dynamic_range, DynamicRangeMode),
-            SettingId::TestAudio => {
-                if let Some(q) = audio {
-                    q.push(AudioCue::TestTone);
-                }
-                return;
-            }
-            SettingId::Keybind(action) => {
-                if ui.sub_slot == 2 {
-                    d.kbm.clear_key(action, BindingSlotIndex::Primary);
-                    d.kbm.clear_key(action, BindingSlotIndex::Secondary);
-                } else {
-                    let slot = if ui.sub_slot == 1 { BindingSlotIndex::Secondary } else { BindingSlotIndex::Primary };
-                    ui.active_modal = Some(SettingsModal::CaptureKey { action, slot });
-                    ui.release_gate = true;
-                }
-            }
-            SettingId::PadButtonPrompts => step_enum!(d.controller.button_prompts, ControllerPromptStyle),
-            SettingId::PadScheme => {
-                let next = cycle_slice(
-                    &[ControllerScheme::Default, ControllerScheme::Southpaw],
-                    d.controller.control_scheme,
-                    dir,
-                );
-                d.controller.set_control_scheme(next);
-            }
-            SettingId::PadResponseCurve => step_enum!(d.controller.response_curve, StickResponseCurve),
-            SettingId::PadTestVibration => {
-                state.test_rumble_requested = true;
-                return;
-            }
-            SettingId::PadBind(action) => {
-                if ui.sub_slot == 2 {
-                    d.controller.clear_button(action);
-                } else {
-                    ui.active_modal = Some(SettingsModal::CaptureGamepad { action });
-                    ui.release_gate = true;
-                }
-            }
-            SettingId::DefaultSpeed => step_enum!(d.gameplay.default_speed, DefaultPlaybackSpeed),
-            SettingId::AutoSave => step_enum!(d.gameplay.auto_save, AutoSaveFrequency),
-            SettingId::DefaultCameraMode => step_enum!(d.gameplay.default_camera_mode, CameraViewMode),
-            SettingId::DefaultCameraDistance => step_enum!(d.gameplay.default_camera_distance, CameraDistancePreset),
-            SettingId::HudPreset => {
-                let base =
-                    if d.interface.hud_preset == HudPreset::Custom { HudPreset::Full } else { d.interface.hud_preset };
-                d.interface.apply_hud_preset(cycle_slice(
-                    &[HudPreset::Full, HudPreset::Minimal, HudPreset::Off],
-                    base,
-                    dir,
-                ));
-            }
-            SettingId::SubtitlesMode => step_enum!(d.interface.subtitles_mode, SubtitlesMode),
-            SettingId::SpeechFrequency => step_enum!(d.interface.speech_frequency, SpeechFrequencySetting),
-            SettingId::SubtitleSize => step_enum!(d.interface.subtitle_text_size, SubtitleSize),
-            SettingId::SubtitleColor => step_enum!(d.interface.subtitle_text_color, SubtitleColor),
-            SettingId::PerfOverlay => step_enum!(d.interface.performance_overlay, PerformanceOverlayMode),
-            SettingId::OverlayPosition => step_enum!(d.interface.overlay_position, OverlayCorner),
-            SettingId::ColorblindMode => step_enum!(d.accessibility.colorblind_mode, ColorblindMode),
-            SettingId::ColorblindScope => step_enum!(d.accessibility.colorblind_scope, ColorblindScope),
-            SettingId::UiTextSize => step_enum!(d.accessibility.ui_text_size, UiTextSize),
-            SettingId::HoldToGrabTiming => step_enum!(d.accessibility.hold_to_grab_timing, HoldTimingMode),
-            _ => {}
+        }
+        Control::HudPreset => {
+            let base =
+                if d.interface.hud_preset == HudPreset::Custom { HudPreset::Full } else { d.interface.hud_preset };
+            d.interface.apply_hud_preset(cycle_slice(
+                &[HudPreset::Full, HudPreset::Minimal, HudPreset::Off],
+                base,
+                dir,
+            ));
         }
     }
     state.draft.sanitize();
@@ -1879,21 +1634,21 @@ struct KeySnap {
 }
 
 impl KeySnap {
-    fn read(
+    fn read<'a>(
         kb: &ButtonInput<KeyCode>,
-        key_msgs: &[KeyboardInput],
+        key_msgs: impl Iterator<Item = &'a KeyboardInput>,
         window_id: Option<Entity>,
         need_capture: bool,
     ) -> Self {
         let jp = |k| kb.just_pressed(k);
-        let enter_fresh = [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space].into_iter().any(|key| {
-            if !jp(key) {
-                return false;
+        // Synthetic button presses may lack messages. When present, require a fresh press in this window.
+        let mut activate = [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space].map(|k| (k, None));
+        for m in key_msgs.filter(|m| m.state == ButtonState::Pressed) {
+            if let Some((_, fresh)) = activate.iter_mut().find(|(k, _)| *k == m.key_code) {
+                *fresh.get_or_insert(false) |= !m.repeat && window_id.is_none_or(|w| m.window == w);
             }
-            let mut presses =
-                key_msgs.iter().filter(|m| m.key_code == key && m.state == ButtonState::Pressed).peekable();
-            presses.peek().is_none() || presses.any(|m| !m.repeat && window_id.is_none_or(|w| m.window == w))
-        });
+        }
+        let enter_fresh = activate.into_iter().any(|(key, fresh)| jp(key) && fresh.unwrap_or(true));
         let capture_key = need_capture
             .then(|| {
                 kb.get_just_pressed()
@@ -1977,12 +1732,15 @@ pub(super) fn handle_input(world: &mut World) {
 
     let need_capture =
         matches!(world.resource::<SettingsUiState>().active_modal, Some(SettingsModal::CaptureKey { .. }));
-    let (key_msgs, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x) = {
-        let key_msgs: Vec<KeyboardInput> = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
-            world
-                .get_resource::<Messages<KeyboardInput>>()
-                .map(|m| cursors.nav_key_reader.read(m).cloned().collect())
-                .unwrap_or_default()
+    let (keys, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x) = {
+        let keys = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
+            let events = world.get_resource::<Messages<KeyboardInput>>().map(|m| cursors.nav_key_reader.read(m));
+            KeySnap::read(
+                world.resource::<ButtonInput<KeyCode>>(),
+                events.into_iter().flatten(),
+                window_id,
+                need_capture,
+            )
         });
         let acc_reqs: Vec<(u64, AccessibleAction, Option<accesskit::ActionData>)> =
             world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
@@ -2025,9 +1783,8 @@ pub(super) fn handle_input(world: &mut World) {
                 })
                 .sum()
         });
-        (key_msgs, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x)
+        (keys, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x)
     };
-    let keys = KeySnap::read(world.resource::<ButtonInput<KeyCode>>(), &key_msgs, window_id, need_capture);
 
     let tab_click = pressed_control::<SettingsTabBtn>(world, left_pressed).map(|b| b.0);
     let footer_click = pressed_control::<SettingsFooterBtn>(world, left_pressed).map(|b| (b.0, b.1));
@@ -2053,24 +1810,6 @@ pub(super) fn handle_input(world: &mut World) {
     let (mut gp_confirm, mut back_pressed_by, mut gp_tab_next, mut gp_tab_prev, mut gp_apply, mut gp_reset_tab) =
         (false, None, false, false, false, false);
     let (mut gp_dpad_x, mut gp_dpad_y, mut nav_stick, mut gp_any_bind) = (0_i8, 0_i8, Vec2::ZERO, None);
-    const ALL_GP_BTNS: [GamepadButton; 16] = [
-        GamepadButton::South,
-        GamepadButton::East,
-        GamepadButton::West,
-        GamepadButton::North,
-        GamepadButton::LeftTrigger,
-        GamepadButton::RightTrigger,
-        GamepadButton::LeftTrigger2,
-        GamepadButton::RightTrigger2,
-        GamepadButton::LeftThumb,
-        GamepadButton::RightThumb,
-        GamepadButton::Select,
-        GamepadButton::Start,
-        GamepadButton::DPadUp,
-        GamepadButton::DPadDown,
-        GamepadButton::DPadLeft,
-        GamepadButton::DPadRight,
-    ];
     for (entity, pad) in world.query::<(Entity, &Gamepad)>().iter(world) {
         gp_confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
         if back_btn.is_some_and(|b| pad.just_pressed(b)) {
@@ -2097,7 +1836,8 @@ pub(super) fn handle_input(world: &mut World) {
             nav_stick = stick;
         }
         if gp_any_bind.is_none() {
-            gp_any_bind = ALL_GP_BTNS.into_iter().find(|&b| pad.just_pressed(b)).and_then(gamepad_button_to_bindable);
+            gp_any_bind =
+                CAPTURE_BUTTONS.iter().copied().find(|&b| pad.just_pressed(b)).and_then(gamepad_button_to_bindable);
         }
     }
     let dir = if nav_stick.abs().max_element() <= 0.55 {
@@ -2971,48 +2711,35 @@ impl PadShortcuts {
     }
 }
 
-/// Cached presentation snapshot compared by reference (zero allocations/clones on unchanged frames!).
-#[derive(Resource)]
-struct SettingsPresentation {
+// Navigation changes frequently. Keep it separate so moving focus never clones key maps or monitors.
+#[derive(PartialEq)]
+struct SettingsView {
     viewport: Vec2,
     tab: SettingsTab,
     focus: (FocusZone, usize, usize, usize),
     hovered_row: Option<usize>,
+    hovered_button: Option<Entity>,
     scroll_y: f32,
     modal: Option<SettingsModal>,
-    conflict: Option<String>,
-    draft: PlayerSettings,
     dirty: bool,
     input: ActiveInputKind,
     prompts: ControllerPromptStyle,
     restart: bool,
-    notices: [Option<String>; 3],
     seconds: Option<u32>,
+}
+
+#[derive(Resource)]
+struct SettingsPresentation {
+    view: SettingsView,
+    conflict: Option<String>,
+    draft: PlayerSettings,
+    notices: [Option<String>; 3],
     monitors: Vec<(Entity, UVec2, String, Option<u32>)>,
-    hovered_button: Option<Entity>,
 }
 
 impl SettingsPresentation {
-    fn matches(
-        &self,
-        viewport: Vec2,
-        ui: &SettingsUiState,
-        ps: &PlayerSettingsState,
-        hovered_button: Option<Entity>,
-    ) -> bool {
-        self.viewport == viewport
-            && self.tab == ui.tab
-            && self.focus == (ui.focus_zone, ui.selected_row, ui.selected_footer, ui.sub_slot)
-            && self.hovered_row == ui.hovered_row
-            && self.scroll_y == ui.scroll_y
-            && self.modal == ui.active_modal
-            && self.hovered_button == hovered_button
-            && self.dirty == ps.is_dirty()
-            && self.input == ps.active_input
-            && self.prompts == ps.effective_prompt_style()
-            && self.restart == ps.restart_required_pending
-            && self.seconds == ps.pending_display_revert.as_ref().map(|r| r.remaining_secs.ceil() as u32)
-            && self.conflict == ui.last_conflict_notice
+    fn matches_settings(&self, ui: &SettingsUiState, ps: &PlayerSettingsState) -> bool {
+        self.conflict == ui.last_conflict_notice
             && self.notices[0] == ps.save_error_notice
             && self.notices[1] == ps.recovery_notice
             && self.notices[2] == ps.status_notice
@@ -3023,31 +2750,6 @@ impl SettingsPresentation {
                 .zip(&ps.monitors)
                 .all(|(a, b)| a.0 == b.entity && a.1 == b.physical_size && a.2 == b.name && a.3 == b.native_refresh_hz)
             && self.draft == ps.draft
-    }
-
-    fn capture(viewport: Vec2, ui: &SettingsUiState, ps: &PlayerSettingsState, hovered_button: Option<Entity>) -> Self {
-        Self {
-            viewport,
-            tab: ui.tab,
-            focus: (ui.focus_zone, ui.selected_row, ui.selected_footer, ui.sub_slot),
-            hovered_row: ui.hovered_row,
-            scroll_y: ui.scroll_y,
-            modal: ui.active_modal,
-            conflict: ui.last_conflict_notice.clone(),
-            draft: ps.draft.clone(),
-            dirty: ps.is_dirty(),
-            input: ps.active_input,
-            prompts: ps.effective_prompt_style(),
-            restart: ps.restart_required_pending,
-            notices: [ps.save_error_notice.clone(), ps.recovery_notice.clone(), ps.status_notice.clone()],
-            seconds: ps.pending_display_revert.as_ref().map(|r| r.remaining_secs.ceil() as u32),
-            monitors: ps
-                .monitors
-                .iter()
-                .map(|m| (m.entity, m.physical_size, m.name.clone(), m.native_refresh_hz))
-                .collect(),
-            hovered_button,
-        }
     }
 }
 
@@ -3079,14 +2781,38 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
 
     if let (Some(ui), Some(ps)) = (world.get_resource::<SettingsUiState>(), world.get_resource::<PlayerSettingsState>())
     {
-        if world
-            .get_resource::<SettingsPresentation>()
-            .is_some_and(|cached| cached.matches(viewport, ui, ps, hovered_button))
-        {
-            return;
+        let view = SettingsView {
+            viewport,
+            tab: ui.tab,
+            focus: (ui.focus_zone, ui.selected_row, ui.selected_footer, ui.sub_slot),
+            hovered_row: ui.hovered_row,
+            hovered_button,
+            scroll_y: ui.scroll_y,
+            modal: ui.active_modal,
+            dirty: ps.is_dirty(),
+            input: ps.active_input,
+            prompts: ps.effective_prompt_style(),
+            restart: ps.restart_required_pending,
+            seconds: ps.pending_display_revert.as_ref().map(|r| r.remaining_secs.ceil() as u32),
+        };
+        if let Some(cache) = world.get_resource::<SettingsPresentation>().filter(|c| c.matches_settings(ui, ps)) {
+            if cache.view == view {
+                return;
+            }
+            world.resource_mut::<SettingsPresentation>().view = view;
+        } else {
+            world.insert_resource(SettingsPresentation {
+                view,
+                conflict: ui.last_conflict_notice.clone(),
+                draft: ps.draft.clone(),
+                notices: [ps.save_error_notice.clone(), ps.recovery_notice.clone(), ps.status_notice.clone()],
+                monitors: ps
+                    .monitors
+                    .iter()
+                    .map(|m| (m.entity, m.physical_size, m.name.clone(), m.native_refresh_hz))
+                    .collect(),
+            });
         }
-        let next = SettingsPresentation::capture(viewport, ui, ps, hovered_button);
-        world.insert_resource(next);
     }
 
     world.resource_scope(|world, mut ui: Mut<SettingsUiState>| {
@@ -3179,7 +2905,7 @@ fn sync_open_settings(
                     node.set_hidden();
                     continue;
                 }
-                let val_str = settings_opt.map_or_else(String::new, |s| value_label(s, sid));
+                let val_str = settings_opt.filter(|_| sb.dir == 0).map_or_else(String::new, |s| value_label(s, sid));
                 let lbl = match sb.dir {
                     -1 => format!("{}: Previous", m.title),
                     0 if val_str.is_empty() => m.title.to_string(),
@@ -3719,20 +3445,6 @@ mod tests {
 
     fn test_settings_state(dir: &std::path::Path) -> PlayerSettingsState {
         PlayerSettingsState {
-            path: dir.join("config/player_settings.json"),
-            applied: PlayerSettings::default(),
-            draft: PlayerSettings::default(),
-            hardware_preset: GraphicsPreset::High,
-            default_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
-            launch_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
-            recovery_notice: None,
-            status_notice: None,
-            save_error_notice: None,
-            pending_display_revert: None,
-            restart_required_pending: false,
-            active_input: ActiveInputKind::KeyboardMouse,
-            detected_vendor_style: ControllerPromptStyle::Xbox,
-            vendor_detected: false,
             monitors: vec![DetectedMonitorInfo {
                 entity: Entity::PLACEHOLDER,
                 name: "Primary Test Monitor".into(),
@@ -3744,14 +3456,9 @@ mod tests {
                 raw_video_modes: Vec::new(),
             }],
             detected_monitors_validated: true,
-            dirty_display_apply: false,
-            dirty_graphics_apply: false,
-            auto_save_elapsed_secs: 0.0,
-            record_performance: false,
-            dry_run: false,
             adapter_name: Some("Test GPU".into()),
             backend_api: Some("Vulkan".into()),
-            test_rumble_requested: false,
+            ..crate::production_voxel_renderer::settings_runtime::tests::test_state(dir)
         }
     }
 
@@ -3842,34 +3549,98 @@ mod tests {
         let mut state = test_settings_state(&dir.0);
         let mut ui = SettingsUiState::default();
         let mut audio = Some(AudioEventQueue::default());
-        let mut test_tones = Vec::new();
         for tab in SettingsTab::ALL {
+            ui.select_tab(tab);
             let rows = rows_for_tab(tab);
             assert!(rows.len() <= MAX_ROWS_POOL && !rows.is_empty());
             for &id in rows {
                 let m = meta(id);
                 assert!(!m.title.is_empty() && !m.description.is_empty());
-                let _ = value_label(&state, id);
-                if matches!(m.kind, ControlKind::Slider | ControlKind::AudioBus) {
-                    assert!(slider_fraction(&state.draft, id).is_some());
-                    apply_slider_fraction(&mut state.draft, id, 0.5);
-                    apply_slider_numeric_value(&mut state.draft, id, 50.0);
-                }
-                if !matches!(m.kind, ControlKind::Keybind | ControlKind::GamepadBind) {
-                    for dir in [1, -1] {
-                        adjust_setting(&mut state, &mut ui, id, dir, &mut audio);
-                        // Drain each action before later UI clicks evict it from the bounded queue.
-                        for cue in audio.as_mut().unwrap().pending.drain(..) {
-                            if matches!(cue, AudioCue::TestTone) {
-                                test_tones.push((id, dir));
-                            }
+                let before = value_label(&state, id);
+                let mut changed = false;
+                for dir in [1, -1] {
+                    adjust_setting(&mut state, &mut ui, id, dir, &mut audio);
+                    match id {
+                        SettingId::TestAudio => {
+                            assert!(matches!(audio.as_ref().unwrap().pending.last(), Some(AudioCue::TestTone)))
+                        }
+                        SettingId::PadTestVibration => assert!(std::mem::take(&mut state.test_rumble_requested)),
+                        SettingId::Keybind(action) => assert_eq!(
+                            ui.active_modal.take(),
+                            Some(SettingsModal::CaptureKey { action, slot: BindingSlotIndex::Primary })
+                        ),
+                        SettingId::PadBind(action) => {
+                            assert_eq!(ui.active_modal.take(), Some(SettingsModal::CaptureGamepad { action }))
+                        }
+                        _ => {
+                            changed |= value_label(&state, id) != before && state.is_dirty();
+                            assert_eq!(state.draft.audio.mono_audio, state.draft.accessibility.mono_audio);
+                            assert_eq!(state.draft.kbm.drag_sensitivity_x, state.draft.kbm.drag_sensitivity_y);
                         }
                     }
+                    audio.as_mut().unwrap().pending.clear();
+                    state.discard_draft();
                 }
+                if !matches!(m.kind, ControlKind::Keybind | ControlKind::GamepadBind | ControlKind::Action) {
+                    assert!(changed && !before.is_empty(), "{id:?}");
+                }
+                if matches!(m.kind, ControlKind::Slider | ControlKind::AudioBus) {
+                    for end in [0., 1.] {
+                        apply_slider_fraction(&mut state.draft, id, end);
+                        assert_eq!(slider_fraction(&state.draft, id), Some(end), "{id:?}");
+                    }
+                    apply_slider_fraction(&mut state.draft, id, 0.5);
+                    apply_slider_numeric_value(&mut state.draft, id, 50.);
+                    let value = value_label(&state, id);
+                    apply_slider_numeric_value(&mut state.draft, id, f64::NAN);
+                    if m.kind == ControlKind::AudioBus {
+                        toggle_audio_bus_mute(&mut state.draft, id);
+                        assert_eq!(audio_bus_muted(&state.draft, id), Some(true));
+                    }
+                    assert_eq!(value_label(&state, id), value);
+                    state.discard_draft();
+                }
+                assert!(!state.is_dirty() && value_label(&state, id) == before);
             }
         }
-        assert!(state.test_rumble_requested);
-        assert_eq!(test_tones, [(SettingId::TestAudio, 1), (SettingId::TestAudio, -1)]);
+
+        let hatch = SettingId::IslandHatchLimit;
+        apply_slider_numeric_value(&mut state.draft, hatch, 0.);
+        assert_eq!(state.draft.gameplay.island_hatch_limit, 0);
+        adjust_setting(&mut state, &mut ui, hatch, 1, &mut audio);
+        assert_eq!(state.draft.gameplay.island_hatch_limit, 1);
+
+        use FpsLimit::{Fixed, Unlimited};
+        for (from, dir, to) in [
+            (Fixed(245), 1, Fixed(300)),
+            (Fixed(300), 1, Unlimited),
+            (Unlimited, -1, Fixed(300)),
+            (Fixed(148), -1, Fixed(144)),
+        ] {
+            state.draft.display.gameplay_fps_limit = from;
+            adjust_setting(&mut state, &mut ui, SettingId::GameplayFpsLimit, dir, &mut audio);
+            assert_eq!(state.draft.display.gameplay_fps_limit, to);
+        }
+
+        // Unsupported exclusive resolution and rate must fall back to a pair on this display.
+        let custom = (1600, 900);
+        let exclusive = DisplayMode::ExclusiveFullscreen;
+        let monitor = state.monitors.first();
+        assert_eq!(resolution_choices(monitor, custom, exclusive), [(1280, 720), (1920, 1080)]);
+        assert_eq!(refresh_choices(monitor, (1280, 720), Some(144), exclusive), [None, Some(60)]);
+        assert!(resolution_choices(monitor, custom, DisplayMode::Windowed).contains(&custom));
+        assert!(resolution_choices(None, custom, exclusive).contains(&custom));
+        state.draft.display.resolution = custom;
+        state.draft.display.refresh_rate_hz = Some(60);
+        adjust_setting(&mut state, &mut ui, SettingId::DisplayMode, -1, &mut audio);
+        assert_eq!(state.draft.display.display_mode, exclusive);
+        assert_eq!(state.draft.display.resolution, (1920, 1080));
+        assert_eq!(state.draft.display.refresh_rate_hz, None);
+        adjust_setting(&mut state, &mut ui, SettingId::RefreshRate, 1, &mut audio);
+        assert_eq!(state.draft.display.refresh_rate_hz, Some(144));
+        adjust_setting(&mut state, &mut ui, SettingId::Resolution, 1, &mut audio);
+        assert_eq!(state.draft.display.resolution, (1280, 720));
+        assert_eq!(state.draft.display.refresh_rate_hz, None);
     }
 
     #[test]
@@ -3974,6 +3745,23 @@ mod tests {
         let dir = TempDir::new("a11y");
         let mut app = settings_test_app(&dir.0);
         step(&mut app);
+
+        // A repeat on the primary window and a fresh press elsewhere cannot confirm a row.
+        let w = app.world_mut();
+        let primary = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+        let foreign = w.spawn_empty().id();
+        for (window, repeat) in [(foreign, false), (primary, true)] {
+            w.write_message(KeyboardInput {
+                key_code: KeyCode::Space,
+                logical_key: bevy::input::keyboard::Key::Space,
+                state: ButtonState::Pressed,
+                repeat,
+                text: None,
+                window,
+            });
+        }
+        tap_key(&mut app, KeyCode::Space);
+        assert!(!app.world().resource::<PlayerSettingsState>().is_dirty());
 
         // Switch to Audio tab via AccessKit Click
         let audio_tab = app

@@ -67,20 +67,12 @@ impl PlasticityReceptorPlan {
         value.validate_contract()?;
         Ok(value)
     }
-    pub const fn eligibility_decay(&self) -> f32 {
-        self.eligibility_decay
-    }
-    pub const fn learning_rate(&self) -> f32 {
-        self.learning_rate
-    }
-    pub const fn sleep_replay_rate(&self) -> f32 {
-        self.sleep_replay_rate
-    }
-    pub const fn normalization_rate(&self) -> f32 {
-        self.normalization_rate
-    }
-    pub const fn receptor_profile(&self) -> PlasticityReceptorProfile {
-        self.receptor_profile
+    copy_getters! {
+        eligibility_decay: f32,
+        learning_rate: f32,
+        sleep_replay_rate: f32,
+        normalization_rate: f32,
+        receptor_profile: PlasticityReceptorProfile,
     }
     pub const fn fast_weight_bounds(&self) -> (f32, f32) {
         (self.fast_weight_min, self.fast_weight_max)
@@ -154,14 +146,16 @@ impl<'de> Deserialize<'de> for PlasticityReceptorPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReplayCapturePlan {
-    schema_version: u16,
-    global_synapse_ids: Vec<u32>,
-    samples_per_event: u16,
-    event_capacity: u32,
-    sample_capacity: u32,
-    canonical_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct ReplayCapturePlan {
+        schema_version: u16,
+        global_synapse_ids: Vec<u32>,
+        samples_per_event: u16,
+        event_capacity: u32,
+        sample_capacity: u32,
+        canonical_digest: [u64; 4],
+    } => validate_local
 }
 
 impl ReplayCapturePlan {
@@ -189,17 +183,11 @@ impl ReplayCapturePlan {
     pub fn global_synapse_ids(&self) -> &[u32] {
         &self.global_synapse_ids
     }
-    pub const fn samples_per_event(&self) -> u16 {
-        self.samples_per_event
-    }
-    pub const fn event_capacity(&self) -> u32 {
-        self.event_capacity
-    }
-    pub const fn sample_capacity(&self) -> u32 {
-        self.sample_capacity
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        samples_per_event: u16,
+        event_capacity: u32,
+        sample_capacity: u32,
+        canonical_digest: [u64; 4],
     }
     pub fn validate_against(
         &self,
@@ -266,43 +254,17 @@ impl ReplayCapturePlan {
     }
 }
 
-impl<'de> Deserialize<'de> for ReplayCapturePlan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            global_synapse_ids: Vec<u32>,
-            samples_per_event: u16,
-            event_capacity: u32,
-            sample_capacity: u32,
-            canonical_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            global_synapse_ids: wire.global_synapse_ids,
-            samples_per_event: wire.samples_per_event,
-            event_capacity: wire.event_capacity,
-            sample_capacity: wire.sample_capacity,
-            canonical_digest: wire.canonical_digest,
-        };
-        value.validate_local().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct SleepConsolidationPlan {
-    schema_version: u16,
-    staging_rate: f32,
-    weight_limit: f32,
-    fast_decay_rate: f32,
-    eligibility_reset_policy_raw: u16,
-    replay_consume_policy_raw: u16,
-    canonical_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct SleepConsolidationPlan {
+        schema_version: u16,
+        staging_rate: f32,
+        weight_limit: f32,
+        fast_decay_rate: f32,
+        eligibility_reset_policy_raw: u16,
+        replay_consume_policy_raw: u16,
+        canonical_digest: [u64; 4],
+    } => validate_contract
 }
 
 impl SleepConsolidationPlan {
@@ -324,26 +286,14 @@ impl SleepConsolidationPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn staging_rate(&self) -> f32 {
-        self.staging_rate
-    }
-    pub const fn weight_limit(&self) -> f32 {
-        self.weight_limit
-    }
-    pub const fn fast_decay_rate(&self) -> f32 {
-        self.fast_decay_rate
-    }
-    pub const fn eligibility_reset_policy_raw(&self) -> u16 {
-        self.eligibility_reset_policy_raw
-    }
-    pub const fn replay_consume_policy_raw(&self) -> u16 {
-        self.replay_consume_policy_raw
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        schema_version: u16,
+        staging_rate: f32,
+        weight_limit: f32,
+        fast_decay_rate: f32,
+        eligibility_reset_policy_raw: u16,
+        replay_consume_policy_raw: u16,
+        canonical_digest: [u64; 4],
     }
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_fields()?;
@@ -378,36 +328,6 @@ impl SleepConsolidationPlan {
         digest.write_u16(self.eligibility_reset_policy_raw);
         digest.write_u16(self.replay_consume_policy_raw);
         Ok(digest.finish256())
-    }
-}
-
-impl<'de> Deserialize<'de> for SleepConsolidationPlan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            staging_rate: f32,
-            weight_limit: f32,
-            fast_decay_rate: f32,
-            eligibility_reset_policy_raw: u16,
-            replay_consume_policy_raw: u16,
-            canonical_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            staging_rate: wire.staging_rate,
-            weight_limit: wire.weight_limit,
-            fast_decay_rate: wire.fast_decay_rate,
-            eligibility_reset_policy_raw: wire.eligibility_reset_policy_raw,
-            replay_consume_policy_raw: wire.replay_consume_policy_raw,
-            canonical_digest: wire.canonical_digest,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

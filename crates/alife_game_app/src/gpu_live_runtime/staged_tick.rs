@@ -29,23 +29,14 @@ impl GpuLiveBrainRuntime {
         }
     }
 
-    pub(super) fn tick_with_sleep_progress_staged<F>(
+    pub(super) fn tick_with_sleep_progress_staged(
         &mut self,
-        progress: &mut F,
-    ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError>
-    where
-        F: FnMut(
-            &mut GpuClosedLoopBackend,
-            GpuBrainHandle,
-            OrganismId,
-            SleepState,
-            Option<ConsolidationIntent>,
-        ) -> SleepProgressResult,
-    {
+        progress: &mut SleepProgress<'_>,
+    ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
         #[cfg(feature = "foundation-training")]
         {
-            self.last_foundation_training_steps.clear();
-            self.last_foundation_terminal_biology.clear();
+            self.training.steps.clear();
+            self.training.terminal_biology.clear();
         }
         let preamble_started = Instant::now();
         let curated_first = match self.curated_first_tick_residency_gate() {
@@ -58,7 +49,7 @@ impl GpuLiveBrainRuntime {
         let curated_first_tick = curated_first.is_some();
         self.retire_dead_organisms()?;
         #[cfg(feature = "foundation-training")]
-        self.recent_foundation_activity.retain(|id, _| self.handles.contains_key(id));
+        self.training.recent_activity.retain(|id, _| self.handles.contains_key(id));
         self.reconcile_population()?;
         if let Some(prior) = self.semantic_prior.as_mut() {
             prior.retain_lives(&self.handles);
@@ -165,6 +156,14 @@ impl GpuLiveBrainRuntime {
         let mut sleep_timing = SleepPreparationTiming::default();
         let mut cpu_timing = cpu_preparation::CpuPreparationTiming::default();
 
+        let mut collection = CpuPreparationCollection {
+            batch: &mut batch,
+            summaries: &mut summaries_by_organism,
+            tick_before,
+            tick_after,
+            timing: &mut cpu_timing,
+            measure,
+        };
         for (raw, handle, world_entity_id) in scheduled_handles {
             let sleep_t0 = measure.then(Instant::now);
             let retained_learning_pending = self.retry_retained_learning(OrganismId(raw), tick_before)?;
@@ -414,7 +413,7 @@ impl GpuLiveBrainRuntime {
                 } else {
                     Self::sleeping_tick_summary(OrganismId(raw), tick_before, tick_after, self.sealed_patch_count)
                 };
-                summaries_by_organism.insert(raw, summary);
+                collection.summaries.insert(raw, summary);
                 continue;
             }
 
@@ -486,66 +485,29 @@ impl GpuLiveBrainRuntime {
             })();
             match preparation {
                 Ok(captured) if workers == 1 => {
-                    let outcome = self
-                        .prepare_captured_cpu_rows(std::slice::from_ref(&captured), 1, measure)?
-                        .into_iter()
-                        .next()
-                        .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-                    collect_preparation(
-                        self,
-                        captured,
-                        outcome,
-                        &mut CpuPreparationCollection {
-                            batch: &mut batch,
-                            summaries: &mut summaries_by_organism,
-                            tick_before,
-                            tick_after,
-                            timing: &mut cpu_timing,
-                            measure,
-                        },
-                    )?;
+                    let slot = self.capture_cpu_slot(&captured);
+                    let mut outcome = self.cpu_job(&captured, &slot).prepare(measure)?;
+                    readmit_preparation(self, &captured, slot, &mut outcome);
+                    collect_preparation(self, captured, outcome, &mut collection)?;
                 }
                 Ok(captured) => captured_rows.push(captured),
-                Err(error) => {
-                    if std::env::var_os("ALIFE_FOUNDATION_PROFILE").is_some() {
-                        eprintln!("foundation perception preparation failed at {tick_before:?} in {stage}: {error:?}");
-                    }
-                    self.last_memory_preparation_errors.push((OrganismId(raw), error));
-                    summaries_by_organism.insert(
-                        raw,
-                        Self::preparation_failure_summary(
-                            OrganismId(raw),
-                            tick_before,
-                            tick_after,
-                            self.sealed_patch_count,
-                        ),
-                    );
-                }
+                Err(error) => collection.record_failure(self, raw, stage, error),
             }
         }
         if !captured_rows.is_empty() {
-            let outcomes = self.prepare_captured_cpu_rows(
-                &captured_rows,
-                preparation_worker_count(captured_rows.len(), workers),
-                measure,
-            )?;
+            let workers = preparation_worker_count(captured_rows.len(), workers);
+            let slots: Vec<_> = captured_rows.iter().map(|r| self.capture_cpu_slot(r)).collect();
+            let jobs: Vec<_> = captured_rows.iter().zip(&slots).map(|(r, slot)| self.cpu_job(r, slot)).collect();
+            let mut outcomes = prepare_cpu_rows(&jobs, workers, measure && workers == 1)?;
             if outcomes.len() != captured_rows.len() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
+            // Check the entire batch before publishing any outcome.
+            for ((row, slot), outcome) in captured_rows.iter().zip(slots).zip(&mut outcomes) {
+                readmit_preparation(self, row, slot, outcome);
+            }
             for (captured, outcome) in captured_rows.into_iter().zip(outcomes) {
-                collect_preparation(
-                    self,
-                    captured,
-                    outcome,
-                    &mut CpuPreparationCollection {
-                        batch: &mut batch,
-                        summaries: &mut summaries_by_organism,
-                        tick_before,
-                        tick_after,
-                        timing: &mut cpu_timing,
-                        measure,
-                    },
-                )?;
+                collect_preparation(self, captured, outcome, &mut collection)?;
             }
         }
 
@@ -626,11 +588,11 @@ impl GpuLiveBrainRuntime {
             let rows_t0 = measure.then(Instant::now);
             let memory_inputs = batch
                 .iter()
-                .map(|p| {
+                .map(|(p, upload)| {
                     if audited_cognition {
-                        GpuClosedLoopMemoryTickInput::try_new(p.handle, &p.frame, &p.memory_upload)
+                        GpuClosedLoopMemoryTickInput::try_new(p.handle, &p.frame, upload)
                     } else {
-                        GpuClosedLoopMemoryTickInput::try_new_runtime(p.handle, &p.frame, &p.memory_upload)
+                        GpuClosedLoopMemoryTickInput::try_new_runtime(p.handle, &p.frame, upload)
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -645,11 +607,12 @@ impl GpuLiveBrainRuntime {
             add_ns(&mut self.performance_metrics.neural_input_batch_validation_wall_ns, val_t0.map_or(0, elapsed_ns));
             let inference_rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);
             #[cfg(feature = "foundation-training")]
-            let before_training = if self.training_sampling.is_some() {
-                let keys: Vec<_> = batch.iter().map(|p| (p.handle, p.frame.tick())).collect();
-                self.backend.capture_training_states(&keys)?
+            let (training_keys, before_training) = if self.training.sampling.is_some() {
+                let keys: Vec<_> = batch.iter().map(|(p, _)| (p.handle, p.frame.tick())).collect();
+                let before = self.backend.capture_training_states(&keys)?;
+                (keys, before)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let inf_t0 = Instant::now();
             #[cfg(all(test, not(feature = "foundation-training")))]
@@ -659,13 +622,13 @@ impl GpuLiveBrainRuntime {
                 GameAppShellError::InvalidProductionFrontend { message: format!("neural execution failed: {e}") }
             })?;
             #[cfg(feature = "foundation-training")]
-            let gpu_ticks = if let Some(sampling) = self.training_sampling {
+            let gpu_ticks = if let Some(sampling) = self.training.sampling {
                 let count = u32::try_from(batch.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
                 let next_counter =
                     sampling.counter.checked_add(count).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
                 let mut configs = Vec::with_capacity(batch.len());
-                for (i, p) in batch.iter().enumerate() {
-                    let demonstrator = match self.training_demonstrator.as_mut() {
+                for (i, (p, _)) in batch.iter().enumerate() {
+                    let demonstrator = match self.training.demonstrator.as_mut() {
                         Some(teacher) => {
                             Some(teacher(&p.frame, self.backend.training_enabled_motor_channels(p.handle)?)?)
                         }
@@ -677,48 +640,25 @@ impl GpuLiveBrainRuntime {
                         ..sampling
                     });
                 }
-                self.training_sampling.as_mut().expect("training enabled").counter = next_counter;
+                self.training.sampling.as_mut().expect("training enabled").counter = next_counter;
                 self.backend.tick_memory_batch_training(&memory_batch, &configs)?
             } else {
                 self.backend.tick_memory_batch(&memory_batch)?
             };
             #[cfg(feature = "foundation-training")]
-            let after_training = if self.training_sampling.is_some() {
-                let keys: Vec<_> = batch.iter().map(|p| (p.handle, p.frame.tick())).collect();
-                self.backend.capture_training_states(&keys)?
-            } else {
-                Vec::new()
-            };
-            #[cfg(feature = "foundation-training")]
-            let mut training_rows = Vec::new();
-            #[cfg(feature = "foundation-training")]
-            if self.training_sampling.is_some() {
-                if before_training.len() != batch.len()
-                    || after_training.len() != batch.len()
-                    || gpu_ticks.len() != batch.len()
+            let after_training = if self.training.sampling.is_some() {
+                let after = self.backend.capture_training_states(&training_keys)?;
+                if before_training.len() != batch.len() || after.len() != batch.len() || gpu_ticks.len() != batch.len()
                 {
                     return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
                 }
-                for (((p, gt), before), after) in batch.iter().zip(&gpu_ticks).zip(before_training).zip(after_training)
-                {
-                    let behavior = gt.training_rollout.clone().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-                    let sources = if self.capture_foundation_recall_sources {
-                        p.memory_recall.context().candidates.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    training_rows.push((
-                        p.frame.clone(),
-                        p.memory_upload.clone(),
-                        sources,
-                        before,
-                        after,
-                        behavior,
-                        gt.work.clone(),
-                        gt.throttle.clone(),
-                    ));
+                if gpu_ticks.iter().any(|t| t.training_rollout.is_none()) {
+                    return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                 }
-            }
+                after
+            } else {
+                Vec::new()
+            };
             self.performance_metrics.inference_batches = self.performance_metrics.inference_batches.saturating_add(1);
             self.performance_metrics.inference_rows =
                 self.performance_metrics.inference_rows.saturating_add(inference_rows);
@@ -729,19 +669,19 @@ impl GpuLiveBrainRuntime {
             self.record_gpu_tick_metrics(&gpu_ticks)?;
             #[cfg(feature = "hot-weight-workbench")]
             if let Some(uploads) = &mut self.qualia_candidate_uploads {
-                for (prepared, gpu_tick) in batch.iter().zip(&gpu_ticks) {
+                for ((prepared, upload), gpu_tick) in batch.iter().zip(&gpu_ticks) {
                     if gpu_tick.frame_digest != prepared.frame.frame_digest() {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                     }
                     uploads.push((
                         prepared.frame.organism_id(),
                         gpu_tick.frame_digest,
-                        prepared.memory_upload.cognitive_records().to_vec(),
+                        upload.cognitive_records().to_vec(),
                     ));
                 }
             }
             if let Some(prior) = self.semantic_prior.as_mut() {
-                for (p, gt) in batch.iter().zip(&gpu_ticks) {
+                for ((p, _), gt) in batch.iter().zip(&gpu_ticks) {
                     if gt.frame_digest != p.frame.frame_digest() || gt.base_digest != p.frame.base_digest() {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                     }
@@ -757,14 +697,38 @@ impl GpuLiveBrainRuntime {
                     );
                 }
             }
+            let rows = batch.into_iter().zip(gpu_ticks);
+            #[cfg(not(feature = "foundation-training"))]
+            let rows = rows.map(|((frame, _), tick)| (frame, tick));
+            #[cfg(feature = "foundation-training")]
+            let mut training_rows = Vec::with_capacity(before_training.len());
+            #[cfg(feature = "foundation-training")]
+            let capture = self.training.sampling.map(|_| self.training.capture_recall_sources);
+            #[cfg(feature = "foundation-training")]
+            let rows = rows.map(|((p, upload), mut tick)| {
+                if let Some(capture_sources) = capture {
+                    let sources =
+                        if capture_sources { p.memory_recall.context().candidates.clone() } else { Vec::new() };
+                    let behavior = tick.training_rollout.take().expect("validated batch");
+                    training_rows.push((
+                        p.frame.clone(),
+                        upload,
+                        sources,
+                        behavior,
+                        tick.work.clone(),
+                        tick.throttle.clone(),
+                    ));
+                }
+                (p, tick)
+            });
             let summaries = self
-                .process_selection_batch_in_staged_tick(batch.into_iter().zip(gpu_ticks).collect())
+                .process_selection_batch_with_rollback(rows, WorldMutationRollback::EnclosingStagedTick)
                 .map_err(|e| GameAppShellError::InvalidProductionFrontend {
                     message: format!("selected action processing failed: {e}"),
                 })?;
             #[cfg(feature = "foundation-training")]
-            for (frame, memory_upload, memory_sources, before, after_inference, behavior, work, throttle) in
-                training_rows
+            for (((frame, memory_upload, memory_sources, behavior, work, throttle), before), after_inference) in
+                training_rows.into_iter().zip(before_training).zip(after_training)
             {
                 let patch = self
                     .last_sealed_patches
@@ -785,13 +749,13 @@ impl GpuLiveBrainRuntime {
                 let activity_evidence =
                     summaries.iter().find_map(|s| FoundationActivityEvidence::from_summary(s, &patch));
                 if let Some(ev) = &activity_evidence {
-                    let recent = self.recent_foundation_activity.entry(frame.organism_id().raw()).or_default();
+                    let recent = self.training.recent_activity.entry(frame.organism_id().raw()).or_default();
                     if recent.len() == 2 {
                         recent.remove(0);
                     }
                     recent.push(ev.clone());
                 }
-                self.last_foundation_training_steps.push(FoundationTrainingStep {
+                self.training.steps.push(FoundationTrainingStep {
                     outcome_credit: alife_core::OutcomeCreditPacket::from_sealed_patch(&patch)?,
                     activity_evidence,
                     frame,
@@ -916,58 +880,50 @@ impl GpuLiveBrainRuntime {
         Ok(summaries_by_organism.into_values().collect())
     }
 
-    fn prepare_captured_cpu_rows(
+    fn capture_cpu_slot(
         &mut self,
-        captured: &[CapturedLivePreparation],
-        workers: usize,
-        measure: bool,
-    ) -> Result<Vec<CpuPreparationOutcome>, ScaffoldContractError> {
-        let slots: Vec<_> = captured
-            .iter()
-            .map(|r| {
-                self.backend.memory_context_slot(
-                    r.handle,
-                    r.input.canonical.draft.organism_id(),
-                    r.input.canonical.draft.sensor_profile(),
-                )
-            })
-            .collect();
-        let jobs: Vec<_> = captured
-            .iter()
-            .zip(&slots)
-            .map(|(r, slot)| {
-                let raw = r.input.canonical.draft.organism_id().raw();
-                CpuPreparationJob {
-                    input: &r.input,
-                    slot: slot.as_ref().ok(),
-                    memory: self.memories.get(&raw),
-                    topology: self.topologies.get(&raw).map(std::sync::Arc::as_ref),
-                    predictor: self.residents.get(&raw).map(|res| &res.predictor),
-                }
-            })
-            .collect();
-        let mut outcomes = prepare_cpu_rows(&jobs, workers, measure && workers == 1)?;
-        drop(jobs);
-        for ((r, slot), outcome) in captured.iter().zip(slots).zip(&mut outcomes) {
-            match slot {
-                Err(error) if outcome.stage == "GPU memory upload" => outcome.result = Err(error),
-                Ok(slot) => {
-                    if let Ok(prepared) = &outcome.result {
-                        let live = self.backend.memory_context_slot(
-                            r.handle,
-                            prepared.frame.organism_id(),
-                            prepared.frame.sensor_profile(),
-                        );
-                        if let Err(error) = readmit_cpu_slot(&slot, live) {
-                            outcome.stage = "GPU memory re-admission";
-                            outcome.result = Err(error);
-                        }
-                    }
-                }
-                _ => {}
+        row: &CapturedLivePreparation,
+    ) -> Result<alife_gpu_backend::GpuBrainSlot, ScaffoldContractError> {
+        let draft = &row.input.canonical.draft;
+        self.backend.memory_context_slot(row.handle, draft.organism_id(), draft.sensor_profile())
+    }
+
+    fn cpu_job<'a>(
+        &'a self,
+        row: &'a CapturedLivePreparation,
+        slot: &'a Result<alife_gpu_backend::GpuBrainSlot, ScaffoldContractError>,
+    ) -> CpuPreparationJob<'a> {
+        let raw = row.input.canonical.draft.organism_id().raw();
+        CpuPreparationJob {
+            input: &row.input,
+            slot: slot.as_ref().ok(),
+            memory: self.memories.get(&raw),
+            topology: self.topologies.get(&raw).map(std::sync::Arc::as_ref),
+            predictor: self.residents.get(&raw).map(|res| &res.predictor),
+        }
+    }
+}
+
+fn readmit_preparation(
+    runtime: &mut GpuLiveBrainRuntime,
+    row: &CapturedLivePreparation,
+    slot: Result<alife_gpu_backend::GpuBrainSlot, ScaffoldContractError>,
+    outcome: &mut CpuPreparationOutcome,
+) {
+    match (slot, &outcome.result) {
+        (Err(error), _) if outcome.stage == "GPU memory upload" => outcome.result = Err(error),
+        (Ok(slot), Ok(prepared)) => {
+            let live = runtime.backend.memory_context_slot(
+                row.handle,
+                prepared.frame.organism_id(),
+                prepared.frame.sensor_profile(),
+            );
+            if let Err(error) = readmit_cpu_slot(&slot, live) {
+                outcome.stage = "GPU memory re-admission";
+                outcome.result = Err(error);
             }
         }
-        Ok(outcomes)
+        _ => {}
     }
 }
 
@@ -983,12 +939,36 @@ fn readmit_cpu_slot(
 }
 
 struct CpuPreparationCollection<'a> {
-    batch: &'a mut Vec<PreparedGpuBrainFrame>,
+    batch: &'a mut Vec<InferenceRow>,
     summaries: &'a mut BTreeMap<u64, LiveBrainTickSummary>,
     tick_before: Tick,
     tick_after: Tick,
     timing: &'a mut cpu_preparation::CpuPreparationTiming,
     measure: bool,
+}
+
+impl CpuPreparationCollection<'_> {
+    fn record_failure(
+        &mut self,
+        runtime: &mut GpuLiveBrainRuntime,
+        raw: u64,
+        stage: &str,
+        error: ScaffoldContractError,
+    ) {
+        if std::env::var_os("ALIFE_FOUNDATION_PROFILE").is_some() {
+            eprintln!("foundation perception preparation failed at {:?} in {stage}: {error:?}", self.tick_before);
+        }
+        runtime.last_memory_preparation_errors.push((OrganismId(raw), error));
+        self.summaries.insert(
+            raw,
+            GpuLiveBrainRuntime::preparation_failure_summary(
+                OrganismId(raw),
+                self.tick_before,
+                self.tick_after,
+                runtime.sealed_patch_count,
+            ),
+        );
+    }
 }
 
 fn collect_preparation(
@@ -1012,33 +992,18 @@ fn collect_preparation(
         col.timing.accumulate(&outcome.timing);
     }
     match outcome.result {
-        Ok(p) => col.batch.push(PreparedGpuBrainFrame {
-            handle: captured.handle,
-            world_entity_id: captured.world_entity_id,
-            frame: p.frame,
-            memory_recall: p.memory_recall,
-            memory_upload: p.memory_upload,
-            neural_receptors: captured.input.canonical.neural_receptors,
-            receptor_effects: captured.input.canonical.receptor_effects,
-        }),
-        Err(error) => {
-            if std::env::var_os("ALIFE_FOUNDATION_PROFILE").is_some() {
-                eprintln!(
-                    "foundation perception preparation failed at {:?} in {}: {error:?}",
-                    col.tick_before, outcome.stage
-                );
-            }
-            runtime.last_memory_preparation_errors.push((OrganismId(raw), error));
-            col.summaries.insert(
-                raw,
-                GpuLiveBrainRuntime::preparation_failure_summary(
-                    OrganismId(raw),
-                    col.tick_before,
-                    col.tick_after,
-                    runtime.sealed_patch_count,
-                ),
-            );
-        }
+        Ok(p) => col.batch.push((
+            PreparedGpuBrainFrame {
+                handle: captured.handle,
+                world_entity_id: captured.world_entity_id,
+                frame: p.frame,
+                memory_recall: p.memory_recall,
+                neural_receptors: captured.input.canonical.neural_receptors,
+                receptor_effects: captured.input.canonical.receptor_effects,
+            },
+            p.memory_upload,
+        )),
+        Err(error) => col.record_failure(runtime, raw, outcome.stage, error),
     }
     Ok(())
 }

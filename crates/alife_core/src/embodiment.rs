@@ -149,20 +149,12 @@ impl EmbodimentState {
         value.validate_contract()?;
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn adapter_id(&self) -> u64 {
-        self.adapter_id
-    }
-    pub const fn entity_id(&self) -> WorldEntityId {
-        self.entity_id
-    }
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-    pub const fn source_tick(&self) -> Tick {
-        self.source_tick
+    copy_getters! {
+        schema_version: u16,
+        adapter_id: u64,
+        entity_id: WorldEntityId,
+        revision: u64,
+        source_tick: Tick,
     }
     pub fn sensors(&self) -> &[SensorPortDescriptor] {
         &self.sensors

@@ -567,14 +567,10 @@ impl FinalizedMemoryRecall {
         }
         Ok(())
     }
-    pub const fn base_frame_digest(&self) -> PerceptionBaseDigest {
-        self.base_frame_digest
-    }
-    pub const fn context_digest(&self) -> PerceptionContextDigest {
-        self.context_digest
-    }
-    pub const fn final_frame_digest(&self) -> PerceptionFrameDigest {
-        self.final_frame_digest
+    copy_getters! {
+        base_frame_digest: PerceptionBaseDigest,
+        context_digest: PerceptionContextDigest,
+        final_frame_digest: PerceptionFrameDigest,
     }
     pub const fn context(&self) -> &EpisodicRetrievalContextV1 {
         &self.context

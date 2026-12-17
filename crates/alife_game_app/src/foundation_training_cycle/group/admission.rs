@@ -1,8 +1,9 @@
 //! Read-only seed admission. A lack of historical evidence never becomes freshness.
 use super::super::Result;
+pub(super) use alife_training::native_receipt::sha256 as hash;
+use alife_training::native_receipt::sha256_file;
 use alife_training::native_receipt::Lineage;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -12,9 +13,6 @@ use std::{
 
 pub(super) fn lane_dir(out: &Path) -> &Path {
     out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-pub(super) fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 pub(super) fn read(path: &Path) -> Result<(Vec<u8>, Value)> {
     Ok(alife_training::native_receipt::read(path)?)
@@ -229,7 +227,7 @@ fn admit_impl(
     check!(has_src, "consumed history must include the native source seed");
     let mut sh = serde_json::Map::new();
     for f in [name, "trained.alife-foundation", "actor-checkpoint.json", "value-checkpoint.json"] {
-        sh.insert(f.into(), json!(hash(&fs::read(prev.join(f))?)));
+        sh.insert(f.into(), json!(sha256_file(prev.join(f))?));
     }
     check!(
         doc["source_sha256"] == Value::Object(sh.clone()),

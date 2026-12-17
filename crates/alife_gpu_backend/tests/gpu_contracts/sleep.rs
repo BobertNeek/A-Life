@@ -51,8 +51,7 @@ fn learned_backend(
     organism_raw: u64,
 ) -> (GpuClosedLoopBackend, alife_gpu_backend::GpuBrainHandle, alife_core::BrainPhenotype) {
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
-    let mut backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
     let handle = backend.insert_brain(alife_core::OrganismId(organism_raw), phenotype.clone()).unwrap();
     let source = support::perception_frame_for_profile_at_tick(
         organism_raw,
@@ -168,8 +167,7 @@ fn replay_learning_payload_changes_behavior_within_post_wake_probe_window() {
 
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
     let organisms = [alife_core::OrganismId(5_008), alife_core::OrganismId(5_009)];
-    let mut backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
     let handles = organisms.map(|organism| backend.insert_brain(organism, phenotype.clone()).unwrap());
     let physiology_fixture = support::test_physiology(5_008, &phenotype).unwrap();
 

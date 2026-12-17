@@ -623,13 +623,28 @@ impl GpuCheckpointAssetStore {
             ScaffoldContractError::ConsolidationGenerationMismatch
         );
         let restored = self.restore_brain(backend, manifest, source_state)?;
+        let source_parts =
+            snapshot_and_remove(backend, restored.receipt.handle, source_state.checkpoint_tick)?.into_parts();
         let durable_state = restored
             .exact_cognitive_state
             .as_ref()
             .map(ExactCognitiveCheckpointState::to_durable_founder)
             .transpose()?;
-        let source_parts =
-            snapshot_and_remove(backend, restored.receipt.handle, source_state.checkpoint_tick)?.into_parts();
+        let memory = restored.memory.durable_founder_clone(target_organism_id)?;
+        let topology = restored.topology.durable_founder_clone(target_organism_id)?;
+        let tracked_objects = TrackedObjectRegistrySaveState {
+            schema_version: TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
+            world_seed: target_world_seed,
+            organism_id: target_organism_id,
+            capacity: restored.tracked_objects.capacity,
+            next_id: initial_tracked_object_id(target_world_seed, target_organism_id.raw()),
+            records: Vec::new(),
+        };
+        tracked_objects.validate_contract()?;
+        let statistics = PassiveLifeStatistics::new(target_organism_id, target_tick)?;
+        let next_experience_sequence_raw =
+            memory.latest_durable_sequence_raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?.max(1);
+
         let learned_lifetime = if source_parts.active_weight_bank == 0 {
             source_parts.lifetime_bank_0_bits
         } else {
@@ -652,20 +667,6 @@ impl GpuCheckpointAssetStore {
             )?
             .handle;
 
-        let memory = restored.memory.durable_founder_clone(target_organism_id)?;
-        let topology = restored.topology.durable_founder_clone(target_organism_id)?;
-        let tracked_objects = TrackedObjectRegistrySaveState {
-            schema_version: TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
-            world_seed: target_world_seed,
-            organism_id: target_organism_id,
-            capacity: restored.tracked_objects.capacity,
-            next_id: initial_tracked_object_id(target_world_seed, target_organism_id.raw()),
-            records: Vec::new(),
-        };
-        tracked_objects.validate_contract()?;
-        let statistics = PassiveLifeStatistics::new(target_organism_id, target_tick)?;
-        let next_experience_sequence_raw =
-            memory.latest_durable_sequence_raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?.max(1);
         let checkpoint = self.capture_brain(
             backend,
             target_handle,

@@ -4,7 +4,6 @@ use std::path::Path;
 use super::ensure;
 use alife_training::{PpoBatch, PpoBoundary, PpoConfig};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::FoundationReplayRecordRef;
 
@@ -56,7 +55,7 @@ pub(super) fn write_if_enabled(
         obj.insert("actor_advantage_centering_mean".into(), json!(mean));
     }
     let bytes = serde_json::to_vec_pretty(&diag)?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = alife_training::native_receipt::sha256(&bytes);
     alife_storage::write(output.join("ppo-rollout-diagnostics.json"), bytes)?;
     Ok(Some(digest))
 }

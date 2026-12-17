@@ -6,7 +6,6 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
-bitflags.workspace = true
 blake3.workspace = true
 bytemuck.workspace = true
 serde.workspace = true

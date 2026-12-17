@@ -138,27 +138,8 @@ fn strip_corner_buttons_and_shortcut_labels_follow_player_settings() {
         path: dir.join("player_settings.json"),
         applied: loaded.clone(),
         draft: loaded,
-        hardware_preset: crate::player_settings::GraphicsPreset::High,
-        default_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
-        launch_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
-        recovery_notice: None,
-        status_notice: None,
-        save_error_notice: None,
-        pending_display_revert: None,
-        restart_required_pending: false,
-        active_input: crate::production_voxel_renderer::settings_runtime::ActiveInputKind::KeyboardMouse,
-        detected_vendor_style: crate::player_settings::ControllerPromptStyle::Xbox,
-        vendor_detected: false,
-        monitors: vec![],
-        detected_monitors_validated: false,
-        dirty_display_apply: false,
-        dirty_graphics_apply: false,
-        auto_save_elapsed_secs: 0.0,
-        record_performance: false,
         dry_run: true,
-        adapter_name: None,
-        backend_api: None,
-        test_rumble_requested: false,
+        ..crate::production_voxel_renderer::settings_runtime::tests::test_state(&dir)
     };
     ps.draft.interface.show_corner_buttons = false;
     ps.draft.kbm.rebind_key(

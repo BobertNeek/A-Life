@@ -1,6 +1,6 @@
-#[cfg(feature = "gpu-runtime")]
-use alife_game_app::ProductionFrontendProfileId;
+use alife_core::PolicyBackend;
 use alife_game_app::{default_environment_manifest_path, select_environment_scenario};
+use alife_game_app::{GraphicalBrainPolicyMode, ProductionFrontendProfileId, ProductionVoxelLaunchConfig};
 
 #[cfg(feature = "gpu-runtime")]
 use alife_game_app::{run_production_voxel_frontend_dry_run, ProductionAppState, FVR01_PRODUCTION_FRONTEND_SCHEMA};
@@ -8,11 +8,10 @@ use alife_game_app::{run_production_voxel_frontend_dry_run, ProductionAppState, 
 use alife_world::FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA;
 
 #[cfg(feature = "gpu-runtime")]
-#[path = "../support/current_production_launch.rs"]
-mod current_production_launch;
+use super::current_production_launch::CurrentProductionLaunchFixture;
 
 #[test]
-fn fvr01_default_environment_selects_production_voxel_not_alpha() {
+fn default_environment_selects_the_production_voxel_world_with_gpu_cognition() {
     let manifest_path = default_environment_manifest_path();
     let selection = select_environment_scenario(&manifest_path, None).unwrap();
     assert_eq!(selection.entry.id, "production-voxel");
@@ -21,14 +20,22 @@ fn fvr01_default_environment_selects_production_voxel_not_alpha() {
     assert!(selection.entry.tags.iter().any(|tag| tag == "production"));
     assert!(selection.entry.tags.iter().any(|tag| tag == "voxel"));
     assert!(!selection.entry.tags.iter().any(|tag| tag == "alpha"));
+    let launch = ProductionVoxelLaunchConfig::from_manifest(
+        manifest_path,
+        None,
+        ProductionFrontendProfileId::MinSpecComfort1080p,
+    )
+    .unwrap();
+    assert_eq!(launch.app_launch.brain_policy, PolicyBackend::NeuralClosedLoopGpu);
+    assert_eq!(launch.gpu_mode, GraphicalBrainPolicyMode::GpuRequired);
+    assert!(launch.app_launch.brain_policy.requires_gpu());
 }
 
 #[test]
 #[cfg(feature = "gpu-runtime")]
-fn fvr01_dry_run_uses_real_save_and_production_state_pipeline() {
-    let fixture = current_production_launch::CurrentProductionLaunchFixture::new();
-    let launch = fixture.launch.clone();
-    let summary = run_production_voxel_frontend_dry_run(&launch).unwrap();
+fn both_profiles_load_the_same_real_population_through_the_production_pipeline() {
+    let fixture = CurrentProductionLaunchFixture::new();
+    let summary = run_production_voxel_frontend_dry_run(&fixture.launch).unwrap();
     assert_eq!(summary.schema, FVR01_PRODUCTION_FRONTEND_SCHEMA);
     assert_eq!(summary.profile_id, ProductionFrontendProfileId::MinSpecComfort1080p);
     assert_eq!(
@@ -61,13 +68,8 @@ fn fvr01_dry_run_uses_real_save_and_production_state_pipeline() {
     assert!(!summary.diagnostics.renderer_profile.is_empty());
     assert!(!summary.diagnostics.save_path.as_os_str().is_empty());
     assert!(!summary.diagnostics.asset_manifest_path.as_os_str().is_empty());
-}
 
-#[test]
-#[cfg(feature = "gpu-runtime")]
-fn fvr01_minimum_profile_is_available_as_hard_fallback_floor() {
-    let fixture = current_production_launch::CurrentProductionLaunchFixture::new();
-    let mut launch = fixture.launch.clone();
+    let mut launch = fixture.launch;
     launch.profile_id = ProductionFrontendProfileId::MinimumSettings30x30;
     launch.population = Some(30);
     launch.dry_run = true;

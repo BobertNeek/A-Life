@@ -202,28 +202,7 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
 
         stage = "GPU memory upload";
         let tu = measure.then(Instant::now);
-        let slot = job.slot.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let r = slot.record();
-        let binding = alife_gpu_backend::GpuPerceptionFrameBinding {
-            perception_header_index: 0,
-            slot: r.slot,
-            slot_generation: r.slot_generation,
-            tick: frame.tick(),
-            candidate_count: frame.candidates().len() as u16,
-            base_frame_digest: frame.base_digest(),
-            context_digest: frame.context().canonical_digest(),
-            final_frame_digest: frame.frame_digest(),
-        };
-        let memory_upload = GpuMemoryContextUpload::try_from_finalized_runtime(
-            &frame,
-            &memory_recall,
-            binding,
-            slot,
-            job.input.forecast_enabled,
-        )
-        .map_err(super::cpu_preparation::upload_error)?
-        .bind_neural_receptor_effects(input.receptor_effects)
-        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let memory_upload = job.upload(&frame, &memory_recall)?;
         timing.gpu_upload_wall_ns = tu.map_or(0, elapsed_ns);
         if !slots.iter().map(|s| s.tracked_object_id).eq(old.targets.iter().copied()) {
             next.targets = slots.iter().map(|s| s.tracked_object_id).collect();

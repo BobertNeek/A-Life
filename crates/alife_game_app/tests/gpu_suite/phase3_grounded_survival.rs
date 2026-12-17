@@ -1,67 +1,47 @@
-#![cfg(feature = "gpu-tests")]
-
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-use alife_core::{BrainScaleTier, Vec3f};
-use alife_game_app::{create_canonical_new_game_runtime, CanonicalNewGameLaunchRequest, LiveBrainCausalStage};
-use alife_world::{AssetManifest, RuntimeConfig, WorldObjectKind};
+use alife_core::{BrainScaleTier, FoundationWeightAsset};
+use alife_game_app::{GpuLiveBrainRuntime, LiveBrainCausalStage};
+use alife_gpu_backend::GpuClosedLoopBackend;
+use alife_world::{create_canonical_new_game, CanonicalNewGameConfig, WorldObjectKind};
 
 const MAX_SLEEP_TO_ORDINARY_TICKS: usize = 384;
-static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
-
-fn new_game_request(label: &str) -> CanonicalNewGameLaunchRequest {
-    let nonce =
-        SystemTime::now().duration_since(UNIX_EPOCH).expect("system time must follow the Unix epoch").as_nanos();
-    let ordinal = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("alife-phase3-grounded-{label}-{}-{nonce}-{ordinal}", std::process::id()));
-    let mut config = RuntimeConfig::deterministic_default(240_825, BrainScaleTier::Nano512);
-    config.features.gpu_backend_enabled = true;
-    std::fs::create_dir_all(root.join("assets")).expect("isolated canonical New Game asset root must be creatable");
-    CanonicalNewGameLaunchRequest {
-        world_seed: 240_825,
-        population: 4,
-        disable_age_death: false,
-        save_path: root.join("phase3-save.json"),
-        asset_root: root.join("assets"),
-        config,
-        assets: AssetManifest::empty(),
-    }
-}
-
-fn planar_distance(left: Vec3f, right: Vec3f) -> f32 {
-    (left.x - right.x).hypot(left.z - right.z)
-}
 
 #[test]
 fn ordinary_gpu_tick_reaches_registered_transaction_and_applies_contact_hazard() {
-    let mut launched = create_canonical_new_game_runtime(new_game_request("hazard"))
-        .expect("canonical New Game must launch on the required production GPU");
-    let initial = launched.runtime.world_snapshot();
-    let resource_founder = launched.receipt.founders[0].clone();
-    let hazard_founder = launched.receipt.founders[1].clone();
+    // The nursery island keeps hazards away from newborns. Place the canonical
+    // world's hazard deliberately so this exercises a real contact transaction.
+    let seed = 240_825;
+    let config = CanonicalNewGameConfig::phase3(seed, 4).unwrap();
+    let asset = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+    let game = create_canonical_new_game(&config, &asset).unwrap();
+    let resource_founder = &game.receipt.founders[0];
+    let hazard_founder = &game.receipt.founders[1];
+    let mut initial = game.world;
+    // Damage can injure at birth. The inherited cortisol emitter needs the
+    // first developmental update before it can respond to that injury.
+    for _ in 0..alife_core::BiochemistryCadence::early_mammal().development_ticks {
+        initial.try_advance_tick().unwrap();
+    }
+    let biology = initial.organism_registry().get(hazard_founder.organism_id).unwrap().biochemistry();
+    assert!(biology.development.biochemical_expression > 0.0);
     let food = initial.entity_id("food-01").expect("one canonical resource");
     let hazard = initial.entity_id("hazard-01").expect("one canonical hazard");
     assert_eq!(initial.object_snapshots().iter().filter(|object| object.kind == WorldObjectKind::Hazard).count(), 1);
-    assert!(
-        planar_distance(
-            initial.entity(resource_founder.world_entity_id).unwrap().position,
-            initial.entity(food).unwrap().position,
-        ) <= initial.entity(food).unwrap().radius
-    );
-    assert!(
-        planar_distance(
-            initial.entity(hazard_founder.world_entity_id).unwrap().position,
-            initial.entity(hazard).unwrap().position,
-        ) <= initial.entity(hazard).unwrap().radius
-    );
-
+    for (item, founder) in [(food, resource_founder), (hazard, hazard_founder)] {
+        let position = initial.entity(founder.world_entity_id).unwrap().position;
+        initial.editor_move_object(item, position).unwrap();
+        assert_eq!(initial.entity(item).unwrap().position, position);
+    }
+    let mut runtime = GpuLiveBrainRuntime::new_profiled(
+        GpuClosedLoopBackend::new_test_session().unwrap(),
+        initial,
+        seed,
+        BrainScaleTier::Nano512,
+        config.sensor_profile,
+    )
+    .unwrap();
     for _ in 0..MAX_SLEEP_TO_ORDINARY_TICKS {
-        let before = launched.runtime.world_snapshot();
-        let summaries = launched.runtime.tick().expect("ordinary production GPU tick");
+        let before = runtime.world_snapshot();
+        let summaries = runtime.tick().expect("ordinary production GPU tick");
         let Some(hazard_summary) = summaries.iter().find(|summary| {
             summary.organism_id == hazard_founder.organism_id
                 && summary.causal_stages.contains(&LiveBrainCausalStage::ExecuteAction)
@@ -75,7 +55,7 @@ fn ordinary_gpu_tick_reaches_registered_transaction_and_applies_contact_hazard()
         assert!(resource_summary.causal_stages.contains(&LiveBrainCausalStage::ExecuteAction));
         assert!(resource_summary.patch_sealed);
         assert!(hazard_summary.patch_sealed);
-        let after = launched.runtime.world_snapshot();
+        let after = runtime.world_snapshot();
         let biology_before = before
             .organism_registry()
             .get(hazard_founder.organism_id)

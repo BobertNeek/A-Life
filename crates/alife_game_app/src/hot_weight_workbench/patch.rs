@@ -390,12 +390,12 @@ impl Session {
         }
         drop(verifier);
         ensure_src(
-            format!("{:x}", Sha256::digest(fs::read(&self.source_path)?)) == self.source_sha256,
+            alife_training::native_receipt::sha256_file(&self.source_path)? == self.source_sha256,
             "source checkpoint changed during export",
         )?;
         let receipt = serde_json::json!({
             "schema": 1, "source_sha256": self.source_sha256,
-            "calibrated_checkpoint_sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "calibrated_checkpoint_sha256": alife_training::native_receipt::sha256(&bytes),
             "portable_world_path": PORTABLE_WORLD, "calibrated_checkpoint_path": CHECKPOINT_NAME,
             "receipt_path": RECEIPT_NAME, "cold_verified": true,
             "exported_phenotype_hash": hex_words(self.current.phenotype.phenotype_hash().0),

@@ -99,9 +99,6 @@ fn chk_v(ok: bool) -> Result<()> {
         Err(invalid().into())
     }
 }
-fn digest_hex(d: Blake3Digest) -> String {
-    d.bytes().iter().map(|b| format!("{b:02x}")).collect()
-}
 fn write_json(path: PathBuf, v: &impl serde::Serialize, pretty: bool) -> Result<()> {
     let b = if pretty { serde_json::to_vec_pretty(v)? } else { serde_json::to_vec(v)? };
     alife_storage::write(path, b)?;
@@ -701,7 +698,7 @@ pub fn run_adapted_foundation_teacher_pilot(
         serde_json::from_slice(&std::fs::read(source.join("adaptation.json"))?)?;
     let a = FoundationWeightAsset::decode_canonical(&std::fs::read(source.join("trained.alife-foundation"))?)?;
     chk(
-        digest_hex(a.digest()) == r.adapted_asset_digest
+        a.digest().to_string() == r.adapted_asset_digest
             && a.manifest().sensor_profile() == SensorProfile::GroundedTerrainVisionV1,
         "teacher source is not the sealed terrain adaptation",
     )?;
@@ -1740,7 +1737,7 @@ fn run_pilot(output: &Path, seed: u64, founder: u64, ticks: usize, o: Opts) -> R
         maximum_activation_error: max_e[1],
         maximum_activity_ema_error: max_e[2],
         maximum_metabolic_error: max_e[3],
-        source_asset_digest: digest_hex(asset.digest()),
+        source_asset_digest: asset.digest().to_string(),
         teacher_mode: o.teacher_mode,
         initial_sampling: Some(sampling),
         consumed_events,

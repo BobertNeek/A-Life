@@ -717,6 +717,10 @@ impl KeyboardMouseSettings {
         self.drag_sensitivity_y =
             if self.link_drag_xy { self.drag_sensitivity_x } else { self.drag_sensitivity_y.clamp(20, 300) };
         self.zoom_sensitivity = self.zoom_sensitivity.clamp(20, 300);
+        // The map is keyed by the complete enum. Only older or partial saves can lack an action.
+        if self.keybindings.len() == GameAction::ALL.len() {
+            return;
+        }
         if !self.keybindings.contains_key(&GameAction::Speed2x)
             && self.keybindings.get(&GameAction::SpeedMax)
                 == Some(&KeyBindingSlot {
@@ -791,55 +795,27 @@ settings_enum! {
 
 impl ControllerPromptStyle {
     pub const fn confirm_glyph(self) -> &'static str {
-        match self {
-            Self::AutoDetect | Self::Xbox => "A",
-            Self::PlayStation => "Cross",
-            Self::NintendoSwitch => "B",
-            Self::Generic => "Btn 1",
-        }
+        BindableGamepadButton::South.label_for(self)
     }
 
     pub const fn back_glyph(self) -> &'static str {
-        match self {
-            Self::AutoDetect | Self::Xbox => "B",
-            Self::PlayStation => "Circle",
-            Self::NintendoSwitch => "A",
-            Self::Generic => "Btn 2",
-        }
+        BindableGamepadButton::East.label_for(self)
     }
 
     pub const fn apply_glyph(self) -> &'static str {
-        match self {
-            Self::AutoDetect | Self::Xbox => "X",
-            Self::PlayStation => "Square",
-            Self::NintendoSwitch => "Y",
-            Self::Generic => "Btn 3",
-        }
+        BindableGamepadButton::West.label_for(self)
     }
 
     pub const fn reset_glyph(self) -> &'static str {
-        match self {
-            Self::AutoDetect | Self::Xbox => "Y",
-            Self::PlayStation => "Triangle",
-            Self::NintendoSwitch => "X",
-            Self::Generic => "Btn 4",
-        }
+        BindableGamepadButton::North.label_for(self)
     }
 
     pub const fn tab_prev_glyph(self) -> &'static str {
-        match self {
-            Self::PlayStation | Self::Generic => "L1",
-            Self::NintendoSwitch => "L",
-            _ => "LB",
-        }
+        BindableGamepadButton::LeftBumper.label_for(self)
     }
 
     pub const fn tab_next_glyph(self) -> &'static str {
-        match self {
-            Self::PlayStation | Self::Generic => "R1",
-            Self::NintendoSwitch => "R",
-            _ => "RB",
-        }
+        BindableGamepadButton::RightBumper.label_for(self)
     }
 }
 
@@ -901,51 +877,30 @@ pub enum BindableGamepadButton {
 }
 
 impl BindableGamepadButton {
-    pub fn label_for(self, style: ControllerPromptStyle) -> &'static str {
-        use ControllerPromptStyle as S;
-        match self {
-            Self::South => style.confirm_glyph(),
-            Self::East => style.back_glyph(),
-            Self::West => style.apply_glyph(),
-            Self::North => style.reset_glyph(),
-            Self::LeftBumper => style.tab_prev_glyph(),
-            Self::RightBumper => style.tab_next_glyph(),
-            Self::LeftTrigger2 => match style {
-                S::PlayStation | S::Generic => "L2",
-                S::NintendoSwitch => "ZL",
-                _ => "LT",
-            },
-            Self::RightTrigger2 => match style {
-                S::PlayStation | S::Generic => "R2",
-                S::NintendoSwitch => "ZR",
-                _ => "RT",
-            },
-            Self::LeftThumb => match style {
-                S::PlayStation => "L3",
-                S::Generic => "L-Stick",
-                _ => "LS",
-            },
-            Self::RightThumb => match style {
-                S::PlayStation => "R3",
-                S::Generic => "R-Stick",
-                _ => "RS",
-            },
-            Self::Select => match style {
-                S::PlayStation => "Create",
-                S::NintendoSwitch => "Minus",
-                S::Generic => "Back",
-                _ => "View",
-            },
-            Self::Start => match style {
-                S::PlayStation => "Options",
-                S::NintendoSwitch => "Plus",
-                S::Generic => "Start",
-                _ => "Menu",
-            },
-            Self::DPadUp => "D-Pad Up",
-            Self::DPadDown => "D-Pad Down",
-            Self::DPadLeft => "D-Pad Left",
-            Self::DPadRight => "D-Pad Right",
+    pub const fn label_for(self, style: ControllerPromptStyle) -> &'static str {
+        let (xbox, playstation, switch, generic) = match self {
+            Self::South => ("A", "Cross", "B", "Btn 1"),
+            Self::East => ("B", "Circle", "A", "Btn 2"),
+            Self::West => ("X", "Square", "Y", "Btn 3"),
+            Self::North => ("Y", "Triangle", "X", "Btn 4"),
+            Self::LeftBumper => ("LB", "L1", "L", "L1"),
+            Self::RightBumper => ("RB", "R1", "R", "R1"),
+            Self::LeftTrigger2 => ("LT", "L2", "ZL", "L2"),
+            Self::RightTrigger2 => ("RT", "R2", "ZR", "R2"),
+            Self::LeftThumb => ("LS", "L3", "LS", "L-Stick"),
+            Self::RightThumb => ("RS", "R3", "RS", "R-Stick"),
+            Self::Select => ("View", "Create", "Minus", "Back"),
+            Self::Start => ("Menu", "Options", "Plus", "Start"),
+            Self::DPadUp => return "D-Pad Up",
+            Self::DPadDown => return "D-Pad Down",
+            Self::DPadLeft => return "D-Pad Left",
+            Self::DPadRight => return "D-Pad Right",
+        };
+        match style {
+            ControllerPromptStyle::AutoDetect | ControllerPromptStyle::Xbox => xbox,
+            ControllerPromptStyle::PlayStation => playstation,
+            ControllerPromptStyle::NintendoSwitch => switch,
+            ControllerPromptStyle::Generic => generic,
         }
     }
 }
@@ -1051,8 +1006,10 @@ impl ControllerSettings {
         } else if self.control_scheme == ControllerScheme::Default {
             self.swap_sticks = false;
         }
-        for action in GamepadAction::ALL {
-            self.button_map.entry(action).or_insert_with(|| Some(action.default_button()));
+        if self.button_map.len() < GamepadAction::ALL.len() {
+            for action in GamepadAction::ALL {
+                self.button_map.entry(action).or_insert_with(|| Some(action.default_button()));
+            }
         }
     }
 
@@ -1552,7 +1509,9 @@ impl PlayerSettings {
     }
 
     pub fn sanitize(&mut self) {
-        self.schema = PLAYER_SETTINGS_SCHEMA.to_string();
+        if self.schema != PLAYER_SETTINGS_SCHEMA {
+            PLAYER_SETTINGS_SCHEMA.clone_into(&mut self.schema);
+        }
         self.schema_version = PLAYER_SETTINGS_SCHEMA_VERSION;
         self.display.sanitize();
         self.graphics.sanitize();

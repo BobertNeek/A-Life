@@ -275,20 +275,12 @@ impl PassiveLifeStatistics {
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         self.survival_ticks.checked_sub(known_ticks).ok_or(ScaffoldContractError::ScalarOutOfRange)
     }
-    pub const fn gpu_dispatches(&self) -> u64 {
-        self.gpu_dispatches
-    }
-    pub const fn gpu_throttled_dispatches(&self) -> u64 {
-        self.gpu_throttled_dispatches
-    }
-    pub const fn heard_token_exposures(&self) -> u64 {
-        self.heard_token_exposures
-    }
-    pub const fn narration_utterances(&self) -> u64 {
-        self.narration_utterances
-    }
-    pub const fn death_tick(&self) -> Option<Tick> {
-        self.death_tick
+    copy_getters! {
+        gpu_dispatches: u64,
+        gpu_throttled_dispatches: u64,
+        heard_token_exposures: u64,
+        narration_utterances: u64,
+        death_tick: Option<Tick>,
     }
     pub fn observe(&mut self, event: PassiveLifeEvent) -> Result<(), ScaffoldContractError> {
         if self.death_tick.is_some() {

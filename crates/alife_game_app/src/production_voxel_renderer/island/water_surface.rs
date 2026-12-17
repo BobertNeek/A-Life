@@ -206,8 +206,8 @@ pub(super) fn feathered_waterfall_edges(mesh: &Mesh) -> Option<Image> {
     let VertexAttributeValues::Float32x2(uv) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)? else { return None };
     let indices: Vec<_> = mesh.indices().map_or_else(|| (0..uv.len()).collect(), |i| i.iter().collect());
     let mut outline = [(1.0_f32, 0.0_f32); ROWS];
-    for face in indices.chunks_exact(3) {
-        let [a, b, c] = [uv[face[0]], uv[face[1]], uv[face[2]]];
+    for face in indices.as_chunks::<3>().0 {
+        let [a, b, c] = face.map(|i| uv[i]);
         for ([ax, ay], [bx, by]) in [(a, b), (b, c), (c, a)] {
             let dy = by - ay;
             if dy.abs() < 1e-6 {

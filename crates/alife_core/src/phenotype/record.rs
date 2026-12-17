@@ -14,8 +14,8 @@ use super::abi_validation::{
 };
 use super::{
     AuxiliaryDecoderPlan, CandidateDecoderPlan, CompiledBudgets, CompiledProjection, CompiledSynapse,
-    CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate, NeuronDynamics, PersistentAddressMap,
-    PhenotypeCompilerInputs, PlasticityReceptorPlan, ReplayCapturePlan, SensorEncoderPlan, SleepConsolidationPlan,
+    CompiledSynapseKind, DecoderHeadKind, NeuronDynamics, PersistentAddressMap, PhenotypeCompilerInputs,
+    PlasticityReceptorPlan, ReplayCapturePlan, SensorEncoderPlan, SleepConsolidationPlan,
 };
 
 const PHENOTYPE_SCHEMA_VERSION: u16 = 5;
@@ -96,109 +96,62 @@ impl CognitiveArchitecturePlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BrainPhenotype {
-    schema_version: u16,
-    compiler_inputs_digest: [u64; 4],
-    brain_class_id: BrainClassId,
-    neuron_count: u32,
-    microstep_count: u8,
-    sensor_profile: SensorProfile,
-    foundation_abi_selection: FoundationAbiSelection,
-    language_codebook: LanguageCodebookV1,
-    cognitive_architecture: CognitiveArchitecturePlan,
-    lobe_layout: LobeLayout,
-    projections: Vec<CompiledProjection>,
-    synapses: Vec<CompiledSynapse>,
-    neuron_dynamics: Vec<NeuronDynamics>,
-    sensor_encoder: SensorEncoderPlan,
-    decoder: CandidateDecoderPlan,
-    speech_decoder: Option<AuxiliaryDecoderPlan>,
-    memory_decoder: Option<AuxiliaryDecoderPlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cognitive_decoder: Option<AuxiliaryDecoderPlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cognitive_channel_plan: Option<crate::CognitiveChannelPlanV1>,
-    plasticity_receptors: Vec<PlasticityReceptorPlan>,
-    replay_capture_plan: ReplayCapturePlan,
-    sleep_consolidation_plan: SleepConsolidationPlan,
-    plasticity_plan_digest: [u64; 4],
-    persistent_address_map: PersistentAddressMap,
-    route_abi_digest: Blake3Digest,
-    plasticity_abi_digest: Blake3Digest,
-    budgets: CompiledBudgets,
-    phenotype_hash: PhenotypeHash,
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct BrainPhenotype {
+        schema_version: u16,
+        compiler_inputs_digest: [u64; 4],
+        brain_class_id: BrainClassId,
+        neuron_count: u32,
+        microstep_count: u8,
+        sensor_profile: SensorProfile,
+        foundation_abi_selection: FoundationAbiSelection,
+        language_codebook: LanguageCodebookV1,
+        cognitive_architecture: CognitiveArchitecturePlan,
+        lobe_layout: LobeLayout,
+        projections: Vec<CompiledProjection>,
+        synapses: Vec<CompiledSynapse>,
+        neuron_dynamics: Vec<NeuronDynamics>,
+        sensor_encoder: SensorEncoderPlan,
+        decoder: CandidateDecoderPlan,
+        speech_decoder: Option<AuxiliaryDecoderPlan>,
+        memory_decoder: Option<AuxiliaryDecoderPlan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cognitive_decoder: Option<AuxiliaryDecoderPlan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cognitive_channel_plan: Option<crate::CognitiveChannelPlanV1>,
+        plasticity_receptors: Vec<PlasticityReceptorPlan>,
+        replay_capture_plan: ReplayCapturePlan,
+        sleep_consolidation_plan: SleepConsolidationPlan,
+        plasticity_plan_digest: [u64; 4],
+        persistent_address_map: PersistentAddressMap,
+        route_abi_digest: Blake3Digest,
+        plasticity_abi_digest: Blake3Digest,
+        budgets: CompiledBudgets,
+        phenotype_hash: PhenotypeHash,
+    } => validate_decoded
 }
 
 impl BrainPhenotype {
+    fn validate_decoded(&self) -> Result<(), ScaffoldContractError> {
+        self.validate_against(&BrainCapacityClass::supported_for_id(self.brain_class_id)?)
+    }
     pub(super) fn with_action_credit_candidate(
         mut self,
         inputs: &PhenotypeCompilerInputs,
     ) -> Result<Self, ScaffoldContractError> {
         if let Some(extension) = inputs.cognitive_channel_extension() {
             extension.validate_contract()?;
-            let route_index =
-                u16::try_from(self.projections.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
             let start = u32::try_from(self.synapses.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-            let episodic = self
-                .lobe_layout
-                .region(crate::LobeKind::MemoryInterface)
-                .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_LANE_COUNT))
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let core = self
-                .lobe_layout
-                .region(crate::LobeKind::TemporalPredictive)
-                .filter(|region| region.enabled && region.len >= u32::from(crate::COGNITIVE_CHANNEL_FAMILY_COUNT))
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            for raw in 0_u8..crate::COGNITIVE_CHANNEL_FAMILY_COUNT {
-                let family = crate::CandidateActionFamily::try_from_raw(raw)?;
-                for lane in crate::COGNITIVE_CHANNEL_LANE_START..crate::COGNITIVE_CHANNEL_LANE_END {
-                    let motor_index = u16::from(raw);
-                    self.synapses.push(CompiledSynapse::new(
-                        episodic.start + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len,
-                        core.start + u32::from(motor_index),
-                        super::io_compile::genetic_weight(
-                            inputs.genome().genetic_prior_seed,
-                            route_index,
-                            episodic.start + u32::from(lane - crate::COGNITIVE_CHANNEL_LANE_START) % episodic.len,
-                            core.start + u32::from(motor_index),
-                        ),
-                        super::topology_compile::inherited_memory_decoder_alpha(inputs.genome()),
-                        route_index,
-                        CompiledSynapseKind::Decoder(DecoderSynapseCoordinate::new(
-                            DecoderHeadKind::CognitiveContext,
-                            family,
-                            lane,
-                            motor_index,
-                        )),
-                    ));
-                }
-            }
-            let count = crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES;
-            self.projections.push(CompiledProjection::new(
-                route_index,
-                crate::LobeKind::MemoryInterface,
-                crate::LobeKind::TemporalPredictive,
-                crate::ProjectionType::Feedback,
-                crate::ActiveTilePolicy::EssentialReservation,
+            let receipt = super::construction::append_cognitive_channel(
+                inputs.genome(),
+                &self.lobe_layout,
+                &mut self.projections,
+                &mut self.synapses,
                 crate::UpdateCadence::Hot5To15Hz,
                 crate::BiologicalPriority::High,
-                0,
-                start,
-                count,
-                0,
-            ));
-            let receipt = super::RouteBudgetReceipt {
-                route_index,
-                active_tiles: 0,
-                recurrent_synapses: 0,
-                action_decoder_synapses: 0,
-                memory_decoder_synapses: count,
-                immutable_payload_words: count,
-                tile_ceiling: 0,
-                synapse_ceiling: count,
-                payload_word_ceiling: count,
-            };
+            )?;
+            let count = receipt.memory_decoder_synapses;
             self.budgets.routes.push(receipt);
             self.budgets.global.memory_decoder_synapses = self
                 .budgets
@@ -263,26 +216,14 @@ impl BrainPhenotype {
         self.phenotype_hash = self.recompute_phenotype_hash()?;
         Ok(self)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn brain_class_id(&self) -> BrainClassId {
-        self.brain_class_id
-    }
-    pub const fn neuron_count(&self) -> u32 {
-        self.neuron_count
-    }
-    pub const fn microstep_count(&self) -> u8 {
-        self.microstep_count
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.sensor_profile
-    }
-    pub const fn compiler_inputs_digest(&self) -> [u64; 4] {
-        self.compiler_inputs_digest
-    }
-    pub const fn phenotype_hash(&self) -> PhenotypeHash {
-        self.phenotype_hash
+    copy_getters! {
+        schema_version: u16,
+        brain_class_id: BrainClassId,
+        neuron_count: u32,
+        microstep_count: u8,
+        sensor_profile: SensorProfile,
+        compiler_inputs_digest: [u64; 4],
+        phenotype_hash: PhenotypeHash,
     }
     pub const fn lobe_layout(&self) -> &LobeLayout {
         &self.lobe_layout
@@ -378,90 +319,6 @@ impl BrainPhenotype {
         sleep_consolidation_plan: SleepConsolidationPlan,
         plasticity_plan_digest: [u64; 4],
         budgets: CompiledBudgets,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_encoder_origin(
-            inputs,
-            capacity,
-            neuron_count,
-            microstep_count,
-            lobe_layout,
-            projections,
-            synapses,
-            neuron_dynamics,
-            sensor_encoder,
-            decoder,
-            speech_decoder,
-            memory_decoder,
-            plasticity_receptors,
-            replay_capture_plan,
-            sleep_consolidation_plan,
-            plasticity_plan_digest,
-            budgets,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_new_for_n2048_growth(
-        source: &BrainPhenotype,
-        source_inputs: &PhenotypeCompilerInputs,
-        inputs: &PhenotypeCompilerInputs,
-        capacity: &BrainCapacityClass,
-        neuron_count: u32,
-        microstep_count: u8,
-        lobe_layout: LobeLayout,
-        projections: Vec<CompiledProjection>,
-        synapses: Vec<CompiledSynapse>,
-        neuron_dynamics: Vec<NeuronDynamics>,
-        sensor_encoder: SensorEncoderPlan,
-        decoder: CandidateDecoderPlan,
-        speech_decoder: Option<AuxiliaryDecoderPlan>,
-        memory_decoder: Option<AuxiliaryDecoderPlan>,
-        plasticity_receptors: Vec<PlasticityReceptorPlan>,
-        replay_capture_plan: ReplayCapturePlan,
-        sleep_consolidation_plan: SleepConsolidationPlan,
-        plasticity_plan_digest: [u64; 4],
-        budgets: CompiledBudgets,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_encoder_origin(
-            inputs,
-            capacity,
-            neuron_count,
-            microstep_count,
-            lobe_layout,
-            projections,
-            synapses,
-            neuron_dynamics,
-            sensor_encoder,
-            decoder,
-            speech_decoder,
-            memory_decoder,
-            plasticity_receptors,
-            replay_capture_plan,
-            sleep_consolidation_plan,
-            plasticity_plan_digest,
-            budgets,
-            Some((source, source_inputs)),
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn try_new_with_encoder_origin(
-        inputs: &PhenotypeCompilerInputs,
-        capacity: &BrainCapacityClass,
-        neuron_count: u32,
-        microstep_count: u8,
-        lobe_layout: LobeLayout,
-        projections: Vec<CompiledProjection>,
-        synapses: Vec<CompiledSynapse>,
-        neuron_dynamics: Vec<NeuronDynamics>,
-        sensor_encoder: SensorEncoderPlan,
-        decoder: CandidateDecoderPlan,
-        speech_decoder: Option<AuxiliaryDecoderPlan>,
-        memory_decoder: Option<AuxiliaryDecoderPlan>,
-        plasticity_receptors: Vec<PlasticityReceptorPlan>,
-        replay_capture_plan: ReplayCapturePlan,
-        sleep_consolidation_plan: SleepConsolidationPlan,
-        plasticity_plan_digest: [u64; 4],
-        budgets: CompiledBudgets,
         growth_source: Option<(&BrainPhenotype, &PhenotypeCompilerInputs)>,
     ) -> Result<Self, ScaffoldContractError> {
         inputs.validate_against(capacity)?;
@@ -538,6 +395,22 @@ impl BrainPhenotype {
         value.validate_against(capacity)?;
         Ok(value)
     }
+    // Weight replacement leaves the validated coordinates, persistent addresses
+    // and ABI digests intact. Reuse their storage, then authenticate the new plan.
+    pub(super) fn with_foundation_weights(
+        mut self,
+        inputs: &PhenotypeCompilerInputs,
+        capacity: &BrainCapacityClass,
+        asset: &crate::FoundationWeightAsset,
+        overlay_seed: Option<u64>,
+    ) -> Result<Self, ScaffoldContractError> {
+        super::construction::compose_weights(inputs, asset, overlay_seed, &self.projections, &mut self.synapses)?;
+        self.sensor_encoder.validate_against_inputs(&self, inputs)?;
+        self.phenotype_hash = self.recompute_phenotype_hash()?;
+        self.validate_against(capacity)?;
+        Ok(self)
+    }
+
     pub fn recompute_phenotype_hash(&self) -> Result<PhenotypeHash, ScaffoldContractError> {
         let mut d = CanonicalDigestBuilder::new(PHENOTYPE_DOMAIN);
         d.write_u16(self.schema_version);
@@ -923,81 +796,6 @@ impl BrainPhenotype {
 fn write_blake3(d: &mut CanonicalDigestBuilder, digest: Blake3Digest) {
     for byte in digest.bytes() {
         d.write_u8(*byte);
-    }
-}
-
-impl<'de> Deserialize<'de> for BrainPhenotype {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            compiler_inputs_digest: [u64; 4],
-            brain_class_id: BrainClassId,
-            neuron_count: u32,
-            microstep_count: u8,
-            sensor_profile: SensorProfile,
-            foundation_abi_selection: FoundationAbiSelection,
-            language_codebook: LanguageCodebookV1,
-            cognitive_architecture: CognitiveArchitecturePlan,
-            lobe_layout: LobeLayout,
-            projections: Vec<CompiledProjection>,
-            synapses: Vec<CompiledSynapse>,
-            neuron_dynamics: Vec<NeuronDynamics>,
-            sensor_encoder: SensorEncoderPlan,
-            decoder: CandidateDecoderPlan,
-            speech_decoder: Option<AuxiliaryDecoderPlan>,
-            memory_decoder: Option<AuxiliaryDecoderPlan>,
-            #[serde(default)]
-            cognitive_decoder: Option<AuxiliaryDecoderPlan>,
-            #[serde(default)]
-            cognitive_channel_plan: Option<crate::CognitiveChannelPlanV1>,
-            plasticity_receptors: Vec<PlasticityReceptorPlan>,
-            replay_capture_plan: ReplayCapturePlan,
-            sleep_consolidation_plan: SleepConsolidationPlan,
-            plasticity_plan_digest: [u64; 4],
-            persistent_address_map: PersistentAddressMap,
-            route_abi_digest: Blake3Digest,
-            plasticity_abi_digest: Blake3Digest,
-            budgets: CompiledBudgets,
-            phenotype_hash: PhenotypeHash,
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: w.schema_version,
-            compiler_inputs_digest: w.compiler_inputs_digest,
-            brain_class_id: w.brain_class_id,
-            neuron_count: w.neuron_count,
-            microstep_count: w.microstep_count,
-            sensor_profile: w.sensor_profile,
-            foundation_abi_selection: w.foundation_abi_selection,
-            language_codebook: w.language_codebook,
-            cognitive_architecture: w.cognitive_architecture,
-            lobe_layout: w.lobe_layout,
-            projections: w.projections,
-            synapses: w.synapses,
-            neuron_dynamics: w.neuron_dynamics,
-            sensor_encoder: w.sensor_encoder,
-            decoder: w.decoder,
-            speech_decoder: w.speech_decoder,
-            memory_decoder: w.memory_decoder,
-            cognitive_decoder: w.cognitive_decoder,
-            cognitive_channel_plan: w.cognitive_channel_plan,
-            plasticity_receptors: w.plasticity_receptors,
-            replay_capture_plan: w.replay_capture_plan,
-            sleep_consolidation_plan: w.sleep_consolidation_plan,
-            plasticity_plan_digest: w.plasticity_plan_digest,
-            persistent_address_map: w.persistent_address_map,
-            route_abi_digest: w.route_abi_digest,
-            plasticity_abi_digest: w.plasticity_abi_digest,
-            budgets: w.budgets,
-            phenotype_hash: w.phenotype_hash,
-        };
-        let capacity = BrainCapacityClass::supported_for_id(value.brain_class_id).map_err(D::Error::custom)?;
-        value.validate_against(&capacity).map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

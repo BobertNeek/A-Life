@@ -21,6 +21,20 @@ impl Blake3Digest {
     }
 }
 
+impl std::fmt::Display for Blake3Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&blake3::Hash::from_bytes(self.0), f)
+    }
+}
+
+impl std::str::FromStr for Blake3Digest {
+    type Err = blake3::HexError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        blake3::Hash::from_hex(value).map(|hash| Self(*hash.as_bytes()))
+    }
+}
+
 pub(crate) fn domain_hasher(domain: &[u8]) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(domain.len() as u64).to_le_bytes());

@@ -273,17 +273,11 @@ impl ChannelTerminalObservationV1 {
     pub fn query(&self) -> &CandidateMemoryQueryV2 {
         self.key.query()
     }
-    pub const fn sequence_id(&self) -> ExperienceSequenceId {
-        self.sequence_id
-    }
-    pub const fn channel(&self) -> MotorChannel {
-        self.channel
-    }
-    pub const fn target_entity(&self) -> WorldEntityId {
-        self.target_entity
-    }
-    pub const fn outcome_tick(&self) -> Tick {
-        self.outcome_tick
+    copy_getters! {
+        sequence_id: ExperienceSequenceId,
+        channel: MotorChannel,
+        target_entity: WorldEntityId,
+        outcome_tick: Tick,
     }
     pub fn channel_observation(&self) -> Option<&MeasuredChannelObservation> {
         self.channel_observation.as_ref()
@@ -291,23 +285,13 @@ impl ChannelTerminalObservationV1 {
     pub const fn physical(&self) -> &PhysicalActionOutcome {
         &self.physical
     }
-    pub const fn measured_hunger_delta(&self) -> f32 {
-        self.measured_hunger_delta
-    }
-    pub const fn danger(&self) -> f32 {
-        self.danger
-    }
-    pub const fn confidence(&self) -> f32 {
-        self.confidence
-    }
-    pub const fn bundle_digest(&self) -> [u64; 4] {
-        self.bundle_digest
-    }
-    pub const fn patch_digest(&self) -> [u64; 4] {
-        self.patch_digest
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        measured_hunger_delta: f32,
+        danger: f32,
+        confidence: f32,
+        bundle_digest: [u64; 4],
+        patch_digest: [u64; 4],
+        canonical_digest: [u64; 4],
     }
 }
 

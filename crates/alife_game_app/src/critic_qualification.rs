@@ -7,6 +7,7 @@ use crate::{
 use alife_core::{BrainCapacityClass, BrainScaleTier, FoundationWeightAsset, PhenotypeCompiler, Tick};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
+use alife_training::native_receipt::sha256 as hash;
 use alife_training::{
     AdamWConfig, CriticResidualRow, FoundationTrainer, FoundationTrainerCheckpoint, FrozenCriticResidualExperiment,
     PpoTrainingState, PpoValueHeadCheckpoint,
@@ -30,10 +31,6 @@ struct Manifest {
     corpus: Vec<Corpus>,
     steps: u32,
     learning_rate: f32,
-}
-fn hash(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)

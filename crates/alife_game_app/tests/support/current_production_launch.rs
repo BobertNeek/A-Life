@@ -1,7 +1,10 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -45,15 +48,24 @@ impl CurrentProductionLaunchFixture {
             serde_json::from_slice(&fs::read(default_environment_manifest_path()).unwrap()).unwrap();
         let entry = manifest.scenarios.iter_mut().find(|entry| entry.id == "production-voxel").unwrap();
         entry.fixture_root = PathBuf::from("current_scene");
-        let mut config = RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512);
-        config.features.gpu_backend_enabled = true;
-        // Both profiles load an existing population of 30 fresh founders.
-        let save = untrained_population_save::untrained_population_save(config, 30);
-        save.validate_with_asset_root(&scene_root).unwrap();
-        save.to_json_file(scene_root.join(&entry.save_file)).unwrap();
-        fs::write(scene_root.join(&entry.config_file), serde_json::to_vec_pretty(&save.config).unwrap()).unwrap();
-        fs::write(scene_root.join(&entry.asset_manifest_file), serde_json::to_vec_pretty(&save.assets).unwrap())
-            .unwrap();
+        // Share only the immutable input bytes. Each test owns its files, runtime and mutations.
+        static POPULATION: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
+        let population = POPULATION.get_or_init(|| {
+            let mut config = RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512);
+            config.features.gpu_backend_enabled = true;
+            let save = untrained_population_save::untrained_population_save(config, 30);
+            save.validate_with_asset_root(&scene_root).unwrap();
+            [
+                serde_json::to_vec(&save).unwrap(),
+                serde_json::to_vec(&save.config).unwrap(),
+                serde_json::to_vec(&save.assets).unwrap(),
+            ]
+        });
+        for (file, bytes) in
+            [&entry.save_file, &entry.config_file, &entry.asset_manifest_file].into_iter().zip(population)
+        {
+            fs::write(scene_root.join(file), bytes).unwrap();
+        }
         let manifest_path = manifest_dir.join("environment_manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
         let launch = ProductionVoxelLaunchConfig::default_from_manifest(&manifest_path).unwrap();

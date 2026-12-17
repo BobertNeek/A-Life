@@ -1061,10 +1061,10 @@ fn read_pod_prefix<T: bytemuck::Pod + Copy>(
     let words_per_record = std::mem::size_of::<T>() / 4;
     let active_words = count.checked_mul(words_per_record).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
     let words = validate_active_range(heap, heap_base, range, active_words)?;
-    words
+    Ok(words
         .chunks_exact(words_per_record)
-        .map(|chunk| Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(chunk))))
-        .collect()
+        .map(|chunk| bytemuck::pod_read_unaligned(bytemuck::cast_slice(chunk)))
+        .collect())
 }
 
 const fn join_u64(lo: u32, hi: u32) -> u64 {
@@ -2990,11 +2990,7 @@ impl GpuFixedClassArenaBuffers {
         })
     }
 
-    pub(crate) fn write_slot_upload(
-        &self,
-        queue: &wgpu::Queue,
-        upload: &GpuFixedSlotUpload,
-    ) -> Result<(), GpuClosedLoopError> {
+    fn validate_slot_upload(&self, upload: &GpuFixedSlotUpload) -> Result<(), GpuClosedLoopError> {
         if upload.arena_ownership_token != self.arena_ownership_token
             || upload.ranges.arena_ownership_token != self.arena_ownership_token
             || upload.ranges.slot >= self.slot_capacity
@@ -3004,6 +3000,20 @@ impl GpuFixedClassArenaBuffers {
         {
             return Err(GpuClosedLoopError::StaleOrForeignHandle);
         }
+        Ok(())
+    }
+
+    pub(crate) fn write_slot_upload(
+        &self,
+        queue: &wgpu::Queue,
+        upload: &GpuFixedSlotUpload,
+    ) -> Result<(), GpuClosedLoopError> {
+        self.validate_slot_upload(upload)?;
+        self.write_immutable_slot(queue, upload);
+        Ok(())
+    }
+
+    fn write_immutable_slot(&self, queue: &wgpu::Queue, upload: &GpuFixedSlotUpload) {
         queue.write_buffer(
             &self.brain_slots,
             upload.ranges.brain_slot_bytes.start,
@@ -3024,7 +3034,6 @@ impl GpuFixedClassArenaBuffers {
             u64::from(upload.ranges.immutable_weight_words.start) * 4,
             bytemuck::cast_slice(&upload.immutable_weight_words),
         );
-        Ok(())
     }
 
     /// One queue transaction updates only the immutable learned base and its
@@ -3168,16 +3177,7 @@ impl GpuFixedClassArenaBuffers {
         staging: &mut Vec<wgpu::Buffer>,
     ) -> Result<(), GpuClosedLoopError> {
         use wgpu::util::DeviceExt;
-
-        if upload.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.slot >= self.slot_capacity
-            || upload.immutable_plan_words.len() as u64 * 4 != upload.ranges.immutable_plan_words.len() as u64 * 4
-            || upload.immutable_weight_words.len() as u64 * 4 != upload.ranges.immutable_weight_words.len() as u64 * 4
-            || upload.mutable_state_words.len() as u64 * 4 != upload.ranges.mutable_state_words.len() as u64 * 4
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
+        self.validate_slot_upload(upload)?;
 
         let mut record_copy = |label: &'static str, target: &wgpu::Buffer, target_offset: u64, contents: &[u8]| {
             if contents.is_empty() {
@@ -3239,12 +3239,16 @@ impl GpuFixedClassArenaBuffers {
         {
             return Err(GpuClosedLoopError::StaleOrForeignHandle);
         }
+        self.write_mutable_slot(queue, upload);
+        Ok(())
+    }
+
+    fn write_mutable_slot(&self, queue: &wgpu::Queue, upload: &GpuFixedSlotUpload) {
         queue.write_buffer(
             &self.mutable_state_words,
             u64::from(upload.ranges.mutable_state_words.start) * 4,
             bytemuck::cast_slice(&upload.mutable_state_words),
         );
-        Ok(())
     }
 
     pub(crate) fn write_v11_topology_upload(
@@ -3252,42 +3256,10 @@ impl GpuFixedClassArenaBuffers {
         queue: &wgpu::Queue,
         upload: &GpuFixedSlotUpload,
     ) -> Result<(), GpuClosedLoopError> {
-        if upload.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.slot >= self.slot_capacity
-            || upload.immutable_plan_words.len() as u64 * 4 != upload.ranges.immutable_plan_words.len() as u64 * 4
-            || upload.immutable_weight_words.len() as u64 * 4 != upload.ranges.immutable_weight_words.len() as u64 * 4
-            || upload.mutable_state_words.len() as u64 * 4 != upload.ranges.mutable_state_words.len() as u64 * 4
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
+        self.validate_slot_upload(upload)?;
         self.validate_ranges(&upload.ranges)?;
-
-        queue.write_buffer(
-            &self.brain_slots,
-            upload.ranges.brain_slot_bytes.start,
-            bytemuck::bytes_of(upload.record()),
-        );
-        queue.write_buffer(
-            &self.phenotype_identities,
-            upload.ranges.identity_bytes.start,
-            bytemuck::bytes_of(upload.identity()),
-        );
-        queue.write_buffer(
-            &self.immutable_plan_words,
-            u64::from(upload.ranges.immutable_plan_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_plan_words),
-        );
-        queue.write_buffer(
-            &self.immutable_weight_words,
-            u64::from(upload.ranges.immutable_weight_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_weight_words),
-        );
-        queue.write_buffer(
-            &self.mutable_state_words,
-            u64::from(upload.ranges.mutable_state_words.start) * 4,
-            bytemuck::cast_slice(&upload.mutable_state_words),
-        );
+        self.write_immutable_slot(queue, upload);
+        self.write_mutable_slot(queue, upload);
         Ok(())
     }
 

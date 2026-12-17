@@ -123,7 +123,6 @@ name = "alife_core"
 version = "0.1.0"
 dependencies = [
  "bincode",
- "bitflags 2.13.0",
  "blake3",
  "bytemuck",
  "serde",

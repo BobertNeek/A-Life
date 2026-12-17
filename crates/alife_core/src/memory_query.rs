@@ -261,35 +261,17 @@ impl CandidateMemoryQueryV2 {
     pub const fn version(&self) -> MemoryQueryVersion {
         MemoryQueryVersion::StateActionTargetV2
     }
-    pub const fn organism_id(&self) -> OrganismId {
-        self.organism_id
-    }
-    pub const fn tick(&self) -> Tick {
-        self.tick
-    }
-    pub const fn profile(&self) -> SensorProfileIdentity {
-        self.profile
-    }
-    pub const fn candidate_index(&self) -> u16 {
-        self.candidate_index
-    }
-    pub const fn action_id(&self) -> ActionId {
-        self.action_id
-    }
-    pub const fn action_kind(&self) -> ActionKind {
-        self.action_kind
-    }
-    pub const fn action_family(&self) -> CandidateActionFamily {
-        self.action_family
-    }
-    pub const fn base_frame_digest(&self) -> PerceptionBaseDigest {
-        self.base_frame_digest
-    }
-    pub const fn candidate_feature_digest(&self) -> CandidateFeatureDigest {
-        self.candidate_feature_digest
-    }
-    pub const fn tracked_object_id(&self) -> Option<TrackedObjectId> {
-        self.tracked_object_id
+    copy_getters! {
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfileIdentity,
+        candidate_index: u16,
+        action_id: ActionId,
+        action_kind: ActionKind,
+        action_family: CandidateActionFamily,
+        base_frame_digest: PerceptionBaseDigest,
+        candidate_feature_digest: CandidateFeatureDigest,
+        tracked_object_id: Option<TrackedObjectId>,
     }
     pub fn features(&self) -> &[f32; MEMORY_QUERY_V2_FEATURE_COUNT] {
         &self.features
@@ -397,14 +379,10 @@ impl EpisodicDecisionKeyV2 {
     pub fn query(&self) -> &CandidateMemoryQueryV2 {
         &self.query
     }
-    pub const fn retrieval_context_digest(&self) -> PerceptionContextDigest {
-        self.retrieval_context_digest
-    }
-    pub const fn final_frame_digest(&self) -> PerceptionFrameDigest {
-        self.final_frame_digest
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
+    copy_getters! {
+        retrieval_context_digest: PerceptionContextDigest,
+        final_frame_digest: PerceptionFrameDigest,
+        canonical_digest: [u64; 4],
     }
 }
 

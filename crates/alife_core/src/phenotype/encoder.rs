@@ -53,20 +53,12 @@ pub struct SensorEncoderAssignment {
 }
 
 impl SensorEncoderAssignment {
-    pub const fn source_group(&self) -> SensorEncoderSourceGroup {
-        self.source_group
-    }
-    pub const fn source_index(&self) -> u16 {
-        self.source_index
-    }
-    pub const fn target_neuron(&self) -> u32 {
-        self.target_neuron
-    }
-    pub const fn scale(&self) -> f32 {
-        self.scale
-    }
-    pub const fn bias(&self) -> f32 {
-        self.bias
+    copy_getters! {
+        source_group: SensorEncoderSourceGroup,
+        source_index: u16,
+        target_neuron: u32,
+        scale: f32,
+        bias: f32,
     }
     pub const fn clamp_range(&self) -> (f32, f32) {
         (self.clamp_min, self.clamp_max)
@@ -113,20 +105,12 @@ pub struct SensorEncoderPlan {
 }
 
 impl SensorEncoderPlan {
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.sensor_profile
-    }
-    pub const fn sensory_lane_count(&self) -> u16 {
-        self.sensory_lane_count
-    }
-    pub const fn body_lane_count(&self) -> u16 {
-        self.body_lane_count
-    }
-    pub const fn homeostasis_lane_count(&self) -> u16 {
-        self.homeostasis_lane_count
+    copy_getters! {
+        schema_version: u16,
+        sensor_profile: SensorProfile,
+        sensory_lane_count: u16,
+        body_lane_count: u16,
+        homeostasis_lane_count: u16,
     }
     pub fn assignments(&self) -> &[SensorEncoderAssignment] {
         &self.assignments

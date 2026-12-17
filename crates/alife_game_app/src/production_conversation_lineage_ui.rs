@@ -1779,9 +1779,12 @@ fn refresh_creature_speech_receipt(
         }
     };
     if !state.slm_off {
-        let Ok(runtime_identity) = SpeechRuntimeIdentity::capture(&runtime.runtime) else {
-            state.status = "Creature speech authority unavailable".into();
-            return;
+        let runtime_identity = match SpeechRuntimeIdentity::capture(&runtime.runtime) {
+            Ok(identity) => identity,
+            Err(error) => {
+                state.status = format!("Creature speech authority unavailable: {error}");
+                return;
+            }
         };
         let ctx = SpeechTranslationJobContext::Creature {
             utterance_id: u.utterance_id,

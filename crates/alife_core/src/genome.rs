@@ -287,59 +287,25 @@ impl CognitiveArchitectureGenomeParameters {
             structural_learning_rate: 0.01,
         }
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn attention_capacity(&self) -> u8 {
-        self.attention_capacity
-    }
-    pub const fn active_concept_limit(&self) -> u16 {
-        self.active_concept_limit
-    }
-    pub const fn active_gap_limit(&self) -> u8 {
-        self.active_gap_limit
-    }
-    pub const fn predictor_capacity(&self) -> u16 {
-        self.predictor_capacity
-    }
-    pub const fn predictor_learning_rate(&self) -> f32 {
-        self.predictor_learning_rate
-    }
-    pub const fn motor_head_count(&self) -> u8 {
-        self.motor_head_count
-    }
-    pub const fn motor_head_width(&self) -> u16 {
-        self.motor_head_width
-    }
-    pub const fn dendritic_branch_capacity(&self) -> u16 {
-        self.dendritic_branch_capacity
-    }
-    pub const fn structural_candidate_budget(&self) -> u16 {
-        self.structural_candidate_budget
-    }
-    pub const fn structural_edit_budget(&self) -> u8 {
-        self.structural_edit_budget
-    }
-    pub const fn sleep_trigger_threshold(&self) -> f32 {
-        self.sleep_trigger_threshold
-    }
-    pub const fn sleep_replay_rate(&self) -> f32 {
-        self.sleep_replay_rate
-    }
-    pub const fn sleep_consolidation_rate(&self) -> f32 {
-        self.sleep_consolidation_rate
-    }
-    pub const fn attention_learning_rate(&self) -> f32 {
-        self.attention_learning_rate
-    }
-    pub const fn concept_learning_rate(&self) -> f32 {
-        self.concept_learning_rate
-    }
-    pub const fn motor_learning_rate(&self) -> f32 {
-        self.motor_learning_rate
-    }
-    pub const fn structural_learning_rate(&self) -> f32 {
-        self.structural_learning_rate
+    copy_getters! {
+        schema_version: u16,
+        attention_capacity: u8,
+        active_concept_limit: u16,
+        active_gap_limit: u8,
+        predictor_capacity: u16,
+        predictor_learning_rate: f32,
+        motor_head_count: u8,
+        motor_head_width: u16,
+        dendritic_branch_capacity: u16,
+        structural_candidate_budget: u16,
+        structural_edit_budget: u8,
+        sleep_trigger_threshold: f32,
+        sleep_replay_rate: f32,
+        sleep_consolidation_rate: f32,
+        attention_learning_rate: f32,
+        concept_learning_rate: f32,
+        motor_learning_rate: f32,
+        structural_learning_rate: f32,
     }
     pub(crate) fn map_inherited_parameters(
         &self,
@@ -1155,18 +1121,20 @@ impl ActionCandidateCreditProfileV1 {
     }
 }
 
-/// Opt-in inherited scales for semantic decoder heads. An action-family override
-/// replaces the ActionCandidate head scale for that family only. This controls
-/// lifetime delta rates, not genetic/acquired mixing or motor competence.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct DecoderLifetimeRatePolicyV1 {
-    action_candidate_scale: f32,
-    memory_context_scale: f32,
-    speech_payload_scale: f32,
-    cognitive_context_scale: f32,
-    // CandidateActionFamily::raw order: Idle, Rest, Inspect, Approach, Avoid,
-    // Contact, Ingest, Other. None uses the ActionCandidate head scale.
-    action_candidate_family_scales: [Option<f32>; 8],
+validated_record! {
+    /// Opt-in inherited scales for semantic decoder heads. An action-family override
+    /// replaces the ActionCandidate head scale for that family only. This controls
+    /// lifetime delta rates, not genetic/acquired mixing or motor competence.
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct DecoderLifetimeRatePolicyV1 {
+        action_candidate_scale: f32,
+        memory_context_scale: f32,
+        speech_payload_scale: f32,
+        cognitive_context_scale: f32,
+        // CandidateActionFamily::raw order: Idle, Rest, Inspect, Approach, Avoid,
+        // Contact, Ingest, Other. None uses the ActionCandidate head scale.
+        action_candidate_family_scales: [Option<f32>; 8],
+    } => validate_contract
 }
 
 impl Default for DecoderLifetimeRatePolicyV1 {
@@ -1257,52 +1225,28 @@ impl Validate for DecoderLifetimeRatePolicyV1 {
     }
 }
 
-impl<'de> Deserialize<'de> for DecoderLifetimeRatePolicyV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            action_candidate_scale: f32,
-            memory_context_scale: f32,
-            speech_payload_scale: f32,
-            cognitive_context_scale: f32,
-            action_candidate_family_scales: [Option<f32>; 8],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            action_candidate_scale: wire.action_candidate_scale,
-            memory_context_scale: wire.memory_context_scale,
-            speech_payload_scale: wire.speech_payload_scale,
-            cognitive_context_scale: wire.cognitive_context_scale,
-            action_candidate_family_scales: wire.action_candidate_family_scales,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
-/// Versioned heritable parameters from which phenotype receptor and sleep
-/// plans are compiled. Fields are private so invalid learning lanes cannot be
-/// introduced through struct literals or unchecked deserialization.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct PlasticityGenomeParameters {
-    schema_version: u16,
-    eligibility_decay: f32,
-    base_learning_rate: f32,
-    normalization_rate: f32,
-    sleep_replay_rate: f32,
-    receptor_profile: crate::PlasticityReceptorProfile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    action_candidate_credit_profile: Option<ActionCandidateCreditProfileV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
-    fast_min: f32,
-    fast_max: f32,
-    sleep_staging_rate: f32,
-    sleep_weight_limit: f32,
-    sleep_fast_decay_rate: f32,
+validated_record! {
+    /// Versioned heritable parameters from which phenotype receptor and sleep
+    /// plans are compiled. Fields are private so invalid learning lanes cannot be
+    /// introduced through struct literals or unchecked deserialization.
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct PlasticityGenomeParameters {
+        schema_version: u16,
+        eligibility_decay: f32,
+        base_learning_rate: f32,
+        normalization_rate: f32,
+        sleep_replay_rate: f32,
+        receptor_profile: crate::PlasticityReceptorProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_candidate_credit_profile: Option<ActionCandidateCreditProfileV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
+        fast_min: f32,
+        fast_max: f32,
+        sleep_staging_rate: f32,
+        sleep_weight_limit: f32,
+        sleep_fast_decay_rate: f32,
+    } => validate_contract
 }
 
 impl PlasticityGenomeParameters {
@@ -1423,26 +1367,14 @@ impl PlasticityGenomeParameters {
             sleep_fast_decay_rate: 0.5,
         }
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn eligibility_decay(&self) -> f32 {
-        self.eligibility_decay
-    }
-    pub const fn base_learning_rate(&self) -> f32 {
-        self.base_learning_rate
-    }
-    pub const fn normalization_rate(&self) -> f32 {
-        self.normalization_rate
-    }
-    pub const fn sleep_replay_rate(&self) -> f32 {
-        self.sleep_replay_rate
-    }
-    pub const fn receptor_profile(&self) -> crate::PlasticityReceptorProfile {
-        self.receptor_profile
-    }
-    pub const fn action_candidate_credit_profile(&self) -> Option<ActionCandidateCreditProfileV1> {
-        self.action_candidate_credit_profile
+    copy_getters! {
+        schema_version: u16,
+        eligibility_decay: f32,
+        base_learning_rate: f32,
+        normalization_rate: f32,
+        sleep_replay_rate: f32,
+        receptor_profile: crate::PlasticityReceptorProfile,
+        action_candidate_credit_profile: Option<ActionCandidateCreditProfileV1>,
     }
     pub(crate) fn with_inherited_decoder_policies_from(mut self, source: &Self) -> Self {
         self.action_candidate_credit_profile = source.action_candidate_credit_profile;
@@ -1472,14 +1404,10 @@ impl PlasticityGenomeParameters {
     pub const fn fast_bounds(&self) -> (f32, f32) {
         (self.fast_min, self.fast_max)
     }
-    pub const fn sleep_staging_rate(&self) -> f32 {
-        self.sleep_staging_rate
-    }
-    pub const fn sleep_weight_limit(&self) -> f32 {
-        self.sleep_weight_limit
-    }
-    pub const fn sleep_fast_decay_rate(&self) -> f32 {
-        self.sleep_fast_decay_rate
+    copy_getters! {
+        sleep_staging_rate: f32,
+        sleep_weight_limit: f32,
+        sleep_fast_decay_rate: f32,
     }
 }
 
@@ -1520,50 +1448,6 @@ impl Validate for PlasticityGenomeParameters {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         Ok(())
-    }
-}
-
-impl<'de> Deserialize<'de> for PlasticityGenomeParameters {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            eligibility_decay: f32,
-            base_learning_rate: f32,
-            normalization_rate: f32,
-            sleep_replay_rate: f32,
-            receptor_profile: crate::PlasticityReceptorProfile,
-            #[serde(default)]
-            action_candidate_credit_profile: Option<ActionCandidateCreditProfileV1>,
-            #[serde(default)]
-            decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
-            fast_min: f32,
-            fast_max: f32,
-            sleep_staging_rate: f32,
-            sleep_weight_limit: f32,
-            sleep_fast_decay_rate: f32,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            eligibility_decay: wire.eligibility_decay,
-            base_learning_rate: wire.base_learning_rate,
-            normalization_rate: wire.normalization_rate,
-            sleep_replay_rate: wire.sleep_replay_rate,
-            receptor_profile: wire.receptor_profile,
-            action_candidate_credit_profile: wire.action_candidate_credit_profile,
-            decoder_lifetime_rate_policy: wire.decoder_lifetime_rate_policy,
-            fast_min: wire.fast_min,
-            fast_max: wire.fast_max,
-            sleep_staging_rate: wire.sleep_staging_rate,
-            sleep_weight_limit: wire.sleep_weight_limit,
-            sleep_fast_decay_rate: wire.sleep_fast_decay_rate,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

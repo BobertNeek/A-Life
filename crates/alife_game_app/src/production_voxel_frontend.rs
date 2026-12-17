@@ -912,6 +912,14 @@ pub(crate) fn resolve_saved_world_scale_profile(launch: &ProductionVoxelLaunchCo
 pub fn run_production_voxel_frontend_preflight(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
+    preflight_with_save(launch).map(|(summary, _)| summary)
+}
+
+/// Keep the validated population with its launch metadata. The shell publishes
+/// this exact snapshot instead of rereading and migrating the same world.
+pub(crate) fn preflight_with_save(
+    launch: &ProductionVoxelLaunchConfig,
+) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
     let launch_storage = resolve_saved_world_scale_profile(launch);
     let launch = &launch_storage;
     if launch.record_performance && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed) {
@@ -962,7 +970,7 @@ pub fn run_production_voxel_frontend_preflight(
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
         ProductionWorldSource::LoadExisting => {
             let ps = production_voxel_save_with_population(
-                &save,
+                save,
                 &launch.app_launch.asset_root,
                 launch.profile_id,
                 population,
@@ -1022,11 +1030,11 @@ pub fn run_production_voxel_frontend_preflight(
         failure_stops_learned_actions: runtime.failure_stops_learned_actions,
     };
     let save_metadata = ProductionSaveMetadata {
-        save_id: production_save.save_id,
+        save_id: production_save.save_id.clone(),
         deterministic_seed: production_save.deterministic_seed,
         selected_profile: launch.profile_id.label().to_string(),
         profile_budget_version: FVR01_PROFILE_BUDGET_SCHEMA_VERSION,
-        save_schema: production_save.schema,
+        save_schema: production_save.schema.clone(),
         save_schema_version: production_save.schema_version,
         config_schema: config.schema,
         config_schema_version: config.schema_version,
@@ -1099,7 +1107,7 @@ pub fn run_production_voxel_frontend_preflight(
     }));
     ui_settings.simulation_speed = 1.0;
 
-    Ok(ProductionVoxelLaunchSummary {
+    let summary = ProductionVoxelLaunchSummary {
         schema: FVR01_PRODUCTION_FRONTEND_SCHEMA,
         schema_version: FVR01_PRODUCTION_FRONTEND_SCHEMA_VERSION,
         window_title: PRODUCTION_VOXEL_WINDOW_TITLE.to_string(),
@@ -1131,7 +1139,8 @@ pub fn run_production_voxel_frontend_preflight(
         player_settings,
         player_settings_recovery_notice,
         gpu_runtime_state,
-    })
+    };
+    Ok((summary, production_save))
 }
 
 pub fn validate_production_voxel_save(
@@ -1181,13 +1190,13 @@ fn validate_exact_canonical_new_game_save(
 }
 
 pub(crate) fn production_voxel_save_with_population(
-    save: &PortableSaveFile,
+    mut save: PortableSaveFile,
     asset_root: &Path,
     profile_id: ProductionFrontendProfileId,
     target_population: u16,
 ) -> Result<PortableSaveFile, GameAppShellError> {
     save.validate_with_asset_root(asset_root)?;
-    let agent_count = saved_residents(save);
+    let agent_count = saved_residents(&save);
     if usize::from(target_population) != agent_count {
         return Err(invalid(format!(
             "production profile requests {target_population} organisms but the canonical save owns {agent_count}; population creation/removal belongs to organism lifecycle authority"
@@ -1196,9 +1205,8 @@ pub(crate) fn production_voxel_save_with_population(
     if save.world.organism_records.is_none() {
         return Err(invalid("production save is missing canonical organism records; frontend synthesis is prohibited"));
     }
-    let mut ps = save.clone();
-    ps.world.voxel_backend = None;
-    let ps = ps.with_migrated_voxel_backend(persistent_profile_id(profile_id))?;
+    save.world.voxel_backend = None;
+    let ps = save.with_migrated_voxel_backend(persistent_profile_id(profile_id))?;
     ps.validate_with_asset_root(asset_root)?;
     Ok(ps)
 }
@@ -1253,10 +1261,6 @@ pub(crate) fn saved_terrain_view(
 mod tests {
     use super::*;
 
-    mod untrained_population_fixture {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/untrained_population_save.rs"));
-    }
-
     fn production_fixture_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel")
     }
@@ -1278,34 +1282,15 @@ mod tests {
         )));
         let root = fixture.0.join("crates/alife_game_app");
         fs::create_dir_all(&root).unwrap();
-        let app_launch = AppShellLaunchConfig::from_p34_fixture_root(&root);
-        let config = RuntimeConfig::from_json_file(production_fixture_root().join("tiny_config.json")).unwrap();
-        let save = untrained_population_fixture::untrained_population_save(config, 30);
-        save.validate_with_asset_root(&root).unwrap();
-        save.to_json_file(&app_launch.save_path).unwrap();
-        fs::write(&app_launch.config_path, serde_json::to_vec_pretty(&save.config).unwrap()).unwrap();
-        fs::write(&app_launch.asset_manifest_path, serde_json::to_vec_pretty(&save.assets).unwrap()).unwrap();
-        let launch = ProductionVoxelLaunchConfig {
-            manifest_path: root.join("environment_manifest.json"),
-            scenario_id: Some(PRODUCTION_VOXEL_SCENARIO_ID.to_string()),
-            app_launch,
-            profile_id: ProductionFrontendProfileId::MinSpecComfort1080p,
-            world_source: ProductionWorldSource::LoadExisting,
-            new_game_founder: crate::NewGameFounderSelection::default(),
-            disable_age_death: None,
-            population: Some(30),
-            resolution: (1920, 1080),
-            gpu_mode: GraphicalBrainPolicyMode::GpuRequired,
-            require_gpu: false,
-            graphics_backend: "existing".to_string(),
-            smoke_seconds: None,
-            run_mode: None,
-            dry_run: true,
-            record_performance: false,
-            developer_overlay: false,
-            ui_settings_path: None,
-            use_saved_profile_preference: false,
-        };
+        let mut launch = ProductionVoxelLaunchConfig::from_manifest(
+            crate::default_environment_manifest_path(),
+            None,
+            ProductionFrontendProfileId::MinSpecComfort1080p,
+        )
+        .unwrap();
+        launch.manifest_path = root.join("environment_manifest.json");
+        launch.app_launch = AppShellLaunchConfig::from_p34_fixture_root(&root);
+        launch.dry_run = true;
         (fixture, launch)
     }
 
@@ -1416,14 +1401,12 @@ mod tests {
         });
         let occupied = crate::tests::fixtures::current_scene_save(&root, 1);
         let profile = ProductionFrontendProfileId::MinimumSettings30x30;
-        let restored = production_voxel_save_with_population(&empty, &root, profile, 0).unwrap();
+        let restored = production_voxel_save_with_population(empty.clone(), &root, profile, 0).unwrap();
         assert_eq!(restored.world.objects, empty.world.objects);
         assert!(restored.creatures.is_empty());
         let view = saved_terrain_view(&restored).unwrap();
         assert!(view.lookup_tile(tile).is_some() && view.creatures.is_empty());
         assert!(restored.require_voxel_backend().unwrap().creature_anchors.is_empty());
-        assert!(production_voxel_save_with_population(&occupied, &root, profile, 0).is_err());
-        assert!(production_voxel_save_with_population(&empty, &root, profile, 1).is_err());
         let (fixture, mut launch) = fvr05_test_launch();
         let chosen = fixture.0.join("isolated-profile");
         launch.ui_settings_path = Some(chosen.join("settings.json"));
@@ -1439,5 +1422,7 @@ mod tests {
         assert_eq!(launch_population(&launch, &occupied).unwrap(), 1);
         launch.world_source = ProductionWorldSource::NewGame { seed: 1 };
         assert_ne!(launch_population(&launch, &empty).unwrap(), 0);
+        assert!(production_voxel_save_with_population(occupied, &root, profile, 0).is_err());
+        assert!(production_voxel_save_with_population(empty, &root, profile, 1).is_err());
     }
 }

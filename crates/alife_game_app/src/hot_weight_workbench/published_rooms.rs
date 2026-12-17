@@ -2,6 +2,7 @@
 //! New matched mixed-room public stimulus. It never calls apply_command, steps time, or changes a body/brain.
 //! Only scenario setup uses object IDs. No ID, label, desired response or hidden consequence enters a neural input.
 use alife_core::{LanguageTokenId, OrganismId, SensorySnapshot, Vec3f, WorldEntityId};
+use alife_training::native_receipt::sha256;
 use alife_world::{HeadlessSensoryReport, HeadlessWorld, WorldEditorSpawnSpec, WorldObject, WorldObjectKind as K};
 use serde_json::{json, Value};
 
@@ -14,9 +15,6 @@ fn dist3(a: Vec3f, b: Vec3f) -> f32 {
 }
 fn at_rel(p: Vec3f, (s, c): (f32, f32), f: f32, l: f32) -> Vec3f {
     Vec3f::new(p.x + f * c - l * s, p.y, p.z + f * s + l * c)
-}
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
 }
 fn relevant(k: K) -> bool {
     matches!(k, K::Food | K::ActivityToy | K::Ball | K::Obstacle)

@@ -17,8 +17,7 @@ use alife_game_app::{
 use alife_world::{persistence::PortableSaveFile, FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA};
 use bevy::prelude::{Transform, Vec3, Visibility};
 
-#[path = "support/current_production_launch.rs"]
-mod current_production_launch;
+use super::current_production_launch::CurrentProductionLaunchFixture;
 
 fn production_ground_position(world_position: Vec3f) -> (f32, f32) {
     (world_position.x, world_position.z)
@@ -47,8 +46,8 @@ fn publish_position_fixture(
 
 fn production_launch(
     profile_id: ProductionFrontendProfileId,
-) -> (current_production_launch::CurrentProductionLaunchFixture, ProductionVoxelLaunchConfig) {
-    let fixture = current_production_launch::CurrentProductionLaunchFixture::new();
+) -> (CurrentProductionLaunchFixture, ProductionVoxelLaunchConfig) {
+    let fixture = CurrentProductionLaunchFixture::new();
     let mut launch = fixture.launch.clone();
     launch.profile_id = profile_id;
     launch.population = Some(profile_id.budget().default_population);
@@ -204,7 +203,7 @@ fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
 }
 
 fn assert_groom_channels() {
-    let details = image::load_from_memory(include_bytes!("../assets/creatures/hearthling/groom/ear-sss.png"))
+    let details = image::load_from_memory(include_bytes!("../../assets/creatures/hearthling/groom/ear-sss.png"))
         .unwrap()
         .into_rgb8();
     assert_eq!(details.dimensions(), (2048, 2048));
@@ -233,10 +232,8 @@ fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
         let result = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch);
         assert!(matches!(
             result,
-            Err(alife_game_app::GameAppShellError::GpuRuntime(
-                alife_game_app::GpuRuntimeError::Persistence(
-                    alife_world::persistence::PersistenceError::Schema { expected, actual }
-                )
+            Err(alife_game_app::GameAppShellError::Persistence(
+                alife_world::persistence::PersistenceError::Schema { expected, actual }
             )) if expected == alife_world::persistence::P34_SAVE_FILE_SCHEMA
                 && actual == "stale-derived-runtime"
         ));
@@ -513,10 +510,15 @@ fn curated_first_gpu_action_consumes_receipt_updates_registered_world_and_publis
 #[test]
 fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
+    // The settings system refreshes the UX preferences from the player's live settings each frame.
+    let mut settings = alife_game_app::PlayerSettings::with_hardware(None, None, None, launch.profile_id);
+    settings.display.resolution = launch.resolution;
+    settings.accessibility.reduced_motion = true;
+    settings.save_atomic(&alife_game_app::default_player_settings_path_for_launch(&launch)).unwrap();
     let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion = true;
     app.update();
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion);
     let stable_id =
         app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
     {

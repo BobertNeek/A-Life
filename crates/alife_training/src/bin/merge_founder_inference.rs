@@ -4,7 +4,8 @@ use alife_core::{
     TrainingStageManifest,
 };
 use alife_training::{
-    merge_founder_branches, merge_founder_branches_with_policy, native_receipt::sha256,
+    merge_founder_branches, merge_founder_branches_with_policy,
+    native_receipt::{sha256, sha256_file},
     resolve_isolated_training_output, FoundationTrainerCheckpoint, FounderMergeBranch, FounderMergeConflictPolicy,
 };
 use serde::Deserialize;
@@ -279,7 +280,7 @@ fn run(request_path: &Path, output: &Path, conflict_policy: FounderMergeConflict
     }
     // Recheck the exact read-only inputs before publishing any candidate bytes.
     for (path, expected) in &pins {
-        if sha256(&fs::read(path)?) != *expected {
+        if sha256_file(path)? != *expected {
             return Err("input changed during admission".into());
         }
     }

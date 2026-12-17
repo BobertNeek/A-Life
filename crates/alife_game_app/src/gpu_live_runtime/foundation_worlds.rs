@@ -156,8 +156,8 @@ impl FoundationTrainingSharedDevice {
             self.failed = true;
             for rt in &mut self.runtimes {
                 rt.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-                rt.last_foundation_training_steps.clear();
-                rt.recent_foundation_activity.clear();
+                rt.training.steps.clear();
+                rt.training.recent_activity.clear();
             }
         }
         result

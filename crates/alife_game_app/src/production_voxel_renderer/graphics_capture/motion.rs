@@ -159,7 +159,7 @@ impl Frame {
         header[26] = 1;
         header[28] = 32;
         if self.rgba {
-            for pixel in self.pixels.chunks_exact_mut(4) {
+            for pixel in self.pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }

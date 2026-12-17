@@ -2005,7 +2005,7 @@ impl ExperiencePatch {
             cognitive_work: Some(work),
             cached_pre_action_context_digest,
         }));
-        patch.validate_cross_part_contract()?;
+        patch.validate_cross_part_contract(false)?;
         Ok(patch)
     }
     pub fn header(&self) -> &ExperiencePatchHeader {
@@ -2085,17 +2085,24 @@ impl ExperiencePatch {
         }
         Ok(builder.finish256())
     }
-    fn validate_cross_part_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_cross_part_contract(&self, validate_parts: bool) -> Result<(), ScaffoldContractError> {
         let inner = self.0.as_ref();
         inner.header.validate_contract()?;
         if inner.header.phase != ExperiencePatchPhase::Sealed {
             return Err(ScaffoldContractError::UnorderedExperiencePhase);
         }
+        // The header selects validation and digest semantics. Even a legacy
+        // header must match every sealed part instead of relabeling its data.
         if inner.pre_action.abi_version != inner.header.abi_version
             || inner.decision.abi_version != inner.header.abi_version
             || inner.outcome.abi_version != inner.header.abi_version
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        if validate_parts {
+            inner.pre_action.validate_contract()?;
+            inner.decision.validate_contract()?;
+            inner.outcome.validate_contract()?;
         }
         validate_same_sequence(inner.header.sequence_id, inner.pre_action.sequence_id)?;
         validate_same_sequence(inner.header.sequence_id, inner.decision.sequence_id)?;
@@ -2155,67 +2162,7 @@ impl ExperiencePatch {
 
 impl Validate for ExperiencePatch {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        let inner = self.0.as_ref();
-        inner.header.validate_contract()?;
-        if inner.header.phase != ExperiencePatchPhase::Sealed {
-            return Err(ScaffoldContractError::UnorderedExperiencePhase);
-        }
-        // The header selects validation and digest semantics. Even a legacy
-        // header must match every sealed part instead of relabeling its data.
-        if inner.pre_action.abi_version != inner.header.abi_version
-            || inner.decision.abi_version != inner.header.abi_version
-            || inner.outcome.abi_version != inner.header.abi_version
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        inner.pre_action.validate_contract()?;
-        inner.decision.validate_contract()?;
-        inner.outcome.validate_contract()?;
-        validate_same_sequence(inner.header.sequence_id, inner.pre_action.sequence_id)?;
-        validate_same_sequence(inner.header.sequence_id, inner.decision.sequence_id)?;
-        validate_same_sequence(inner.header.sequence_id, inner.outcome.sequence_id)?;
-        validate_same_creature(inner.header.organism_id, inner.pre_action.organism_id)?;
-        validate_same_creature(inner.header.organism_id, inner.decision.organism_id)?;
-        validate_same_creature(inner.header.organism_id, inner.outcome.organism_id)?;
-        if inner.header.world_tick != inner.pre_action.tick {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        if inner.header.sensor_profile != inner.pre_action.perception().profile_provenance() {
-            return Err(ScaffoldContractError::SensorProfileMismatch);
-        }
-        Tick::validate_monotonic(inner.pre_action.tick, inner.decision.decision_tick)?;
-        Tick::validate_monotonic(inner.decision.decision_tick, inner.outcome.outcome_tick)?;
-        validate_decision_binding(&inner.pre_action, &inner.decision)?;
-        if is_v11_or_v12_abi(inner.header.abi_version) {
-            let prediction = inner.prediction_target.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
-            let work = inner.cognitive_work.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
-            if inner.decision.prediction_target.as_ref() != Some(prediction)
-                || inner.decision.cognitive_work.as_ref() != Some(work)
-                || inner.pre_action.prediction_target.as_ref() != Some(prediction)
-                || inner.outcome.cognitive_work.as_ref() != Some(work)
-                || inner.decision.selected_bundle.is_none()
-                || prediction.organism_id != inner.header.organism_id
-                || prediction.experience_sequence != inner.header.sequence_id
-                || prediction.world_tick != inner.header.world_tick
-                || inner.outcome.joint.is_none()
-            {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-            let bundle = inner.decision.selected_bundle.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
-            if bundle.organism_id != inner.header.organism_id
-                || bundle.sequence_id != inner.header.sequence_id
-                || bundle.tick != inner.header.world_tick
-            {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-            validate_joint_channel_outcomes_against_bundle(
-                inner.outcome.joint.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?,
-                bundle,
-            )?;
-        } else if inner.prediction_target.is_some() || inner.cognitive_work.is_some() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Ok(())
+        self.validate_cross_part_contract(true)
     }
 }
 

@@ -12,6 +12,8 @@ use alife_core::{
     ExperienceSequenceId, OrganismId, PerceptionFrameDraft, ScaffoldContractError, SensorProfile, Validate, Vec3f,
     WorldEntityId,
 };
+use alife_training::native_receipt::sha256 as sha;
+use alife_training::native_receipt::sha256_file;
 use alife_training::{cpu::*, PpoConfig};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
@@ -63,9 +65,6 @@ fn j_obj<'a>(v: &'a Value, k: &str) -> Result<&'a Map<String, Value>> {
 fn j_as<T: DeserializeOwned>(v: &Value) -> Result<T> {
     Ok(serde_json::from_value(v.clone())?)
 }
-fn sha(b: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(b))
-}
 fn sha_json(domain: &[u8], v: &impl Serialize) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
     h.update(domain);
@@ -104,7 +103,7 @@ fn json_at<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(dir.join(name))?)?)
 }
 fn sha_at(dir: &Path, name: &str) -> Result<String> {
-    Ok(sha(&fs::read(dir.join(name))?))
+    Ok(sha256_file(dir.join(name))?)
 }
 fn ppo_cfg(temperature: f32) -> PpoConfig {
     PpoConfig { temperature, ..Default::default() }

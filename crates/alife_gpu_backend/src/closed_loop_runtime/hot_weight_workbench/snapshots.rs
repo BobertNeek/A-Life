@@ -177,7 +177,7 @@ impl GpuClosedLoopBackend {
                 .min(cap);
             let total = &workbench.cached_vram_bytes;
             total
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(total_bytes).filter(|&next| next <= available)
                 })
                 .map_err(|_| {

@@ -1412,9 +1412,8 @@ impl Fvr05ProductionUxStateResource {
         });
         let result = (|| -> Result<PathBuf, GameAppShellError> {
             let save = PortableSaveFile::from_json_file(&self.source_save_path)?;
-            let prod =
-                production_voxel_save_with_population(&save, &self.asset_root, self.profile_id, self.population)?
-                    .with_gpu_runtime_state(self.gpu_runtime_state.clone())?;
+            let prod = production_voxel_save_with_population(save, &self.asset_root, self.profile_id, self.population)?
+                .with_gpu_runtime_state(self.gpu_runtime_state.clone())?;
             if let Some(p) = target_path.parent() {
                 fs::create_dir_all(p)?;
             }
@@ -2066,7 +2065,7 @@ fn load_fvr04_runtime_state_from_save(
     profile_id: ProductionFrontendProfileId,
     population: u16,
 ) -> Result<Fvr04RuntimeSceneState, GameAppShellError> {
-    let prod = production_voxel_save_with_population(save, asset_root, profile_id, population)?;
+    let prod = production_voxel_save_with_population(save.clone(), asset_root, profile_id, population)?;
     let snapshot = crate::saved_terrain_view(&prod)?;
     if snapshot.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA {
         return Err(GameAppShellError::InvalidProductionFrontend {

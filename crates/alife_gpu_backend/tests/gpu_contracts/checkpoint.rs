@@ -54,7 +54,7 @@ fn assert_pending_checkpoint_roundtrip() {
         true,
         2,
     );
-    let mut source = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut source = GpuClosedLoopBackend::new_test_session().unwrap();
     let physiology = support::test_physiology(71_001, &phenotype).unwrap();
     let source_handle = source.insert_brain(organism, phenotype.clone()).unwrap();
     support::tick_with_receptors(&mut source, source_handle, &phenotype, &physiology, &frame).unwrap();
@@ -74,8 +74,7 @@ fn assert_pending_checkpoint_roundtrip() {
     };
     assert_eq!(capture.rows()[0].compact_checkpoint_authority().unwrap(), compact);
 
-    let mut restored =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut restored = GpuClosedLoopBackend::new_test_session().unwrap();
     let receipt = restored
         .restore_brain(organism, phenotype.clone(), GpuBrainRestoreRequest::try_new(snapshot).unwrap())
         .unwrap();
@@ -103,7 +102,7 @@ fn assert_pending_checkpoint_roundtrip() {
 fn assert_learned_checkpoint_roundtrip() {
     let organism = alife_core::OrganismId(71_002);
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
-    let mut source = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut source = GpuClosedLoopBackend::new_test_session().unwrap();
     let physiology = support::test_physiology(71_002, &phenotype).unwrap();
     let source_handle = source.insert_brain(organism, phenotype.clone()).unwrap();
     let learning_frame = support::perception_frame_for_profile_at_tick(
@@ -128,8 +127,7 @@ fn assert_learned_checkpoint_roundtrip() {
 
     let snapshot = source.snapshot_brain(source_handle, Tick::new(5_001)).unwrap();
     let digest = snapshot.canonical_digest();
-    let mut restored =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut restored = GpuClosedLoopBackend::new_test_session().unwrap();
     let restore = restored
         .restore_brain(organism, phenotype.clone(), GpuBrainRestoreRequest::try_new(snapshot).unwrap())
         .unwrap();
@@ -178,7 +176,7 @@ fn assert_learned_checkpoint_roundtrip() {
 fn assert_completed_sleep_staging_restore() {
     let organism = alife_core::OrganismId(71_003);
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
-    let mut source = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut source = GpuClosedLoopBackend::new_test_session().unwrap();
     let physiology = support::test_physiology(71_003, &phenotype).unwrap();
     let handle = source.insert_brain(organism, phenotype.clone()).unwrap();
     let frame = support::perception_frame_for_profile_at_tick(
@@ -206,8 +204,7 @@ fn assert_completed_sleep_staging_restore() {
     let completed_parts = source.snapshot_completed_sleep_staging(handle, &request, &staged.staged).unwrap();
     let snapshot = source.snapshot_brain(handle, Tick::new(6_001)).unwrap();
 
-    let mut restored =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut restored = GpuClosedLoopBackend::new_test_session().unwrap();
     let restore = restored
         .restore_brain(organism, phenotype.clone(), GpuBrainRestoreRequest::try_new(snapshot).unwrap())
         .unwrap();
@@ -234,8 +231,7 @@ fn checkpoint_roundtrips_preserve_pending_learned_and_completed_sleep_state() {
 fn exact_population_capture_is_one_nonblocking_identity_bound_gpu_transaction() {
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
     let organisms = [alife_core::OrganismId(5_105), alife_core::OrganismId(5_106)];
-    let mut backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
     println!(
         "PHASE31_GPU_ADAPTER={} BACKEND={:?}",
         backend.hardware_receipt().adapter_name,
@@ -243,8 +239,7 @@ fn exact_population_capture_is_one_nonblocking_identity_bound_gpu_transaction() 
     );
     let handles = organisms.map(|organism| backend.insert_brain(organism, phenotype.clone()).unwrap());
     let submissions_before_rejection = backend.exact_population_capture_metrics().gpu_copy_submissions;
-    let mut foreign_backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1()).unwrap();
+    let mut foreign_backend = GpuClosedLoopBackend::new_test_session().unwrap();
     let foreign = foreign_backend.insert_brain(alife_core::OrganismId(71_103), phenotype.clone()).unwrap();
     assert!(backend.submit_exact_population_capture(Tick::new(100), 1, &[foreign]).is_err());
     let stale = backend.insert_brain(alife_core::OrganismId(71_104), phenotype).unwrap();

@@ -1,20 +1,17 @@
 //! Device-free export after the existing serial/correction continuity verifier.
 use super::*;
+use alife_training::native_receipt::sha256 as sha;
 use alife_training::{
     resolve_isolated_training_output, FoundationSerialHandoffBindingV1, FoundationTrainerCheckpoint,
     FoundationTrainingBackendV1, FoundationTrainingHandoffV1, PpoValueHeadCheckpoint, SERIAL_HANDOFF_BINDING_FILE,
     SERIAL_HANDOFF_FILE, SERIAL_HANDOFF_SOURCE_FILES,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
 };
 
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 fn verify_unchanged(dir: &Path, map: &BTreeMap<&'static str, Vec<u8>>, msg: &str) -> Result<()> {
     for (name, bytes) in map {
         if fs::read(dir.join(name))? != *bytes {

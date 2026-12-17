@@ -19,7 +19,6 @@ use alife_training::{
 use alife_world::{
     create_canonical_new_game_with_n2048_candidate, CanonicalNewGameConfig as NewGameCfg, HeadlessActionIds as Id,
 };
-use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Entry = ArchivedSuccessEntry;
@@ -36,9 +35,6 @@ fn chk(ok: bool, msg: &'static str) -> Result<()> {
     } else {
         Err(msg.into())
     }
-}
-fn hex(d: Blake3Digest) -> String {
-    d.bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 fn read_json<T: serde::de::DeserializeOwned>(p: PathBuf) -> Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(p)?)?)
@@ -145,7 +141,7 @@ fn validate_source(
     let ab = read_ckpt(dir, "trained.alife-foundation")?;
     let asset = FoundationWeightAsset::decode_canonical(&ab)?;
     let ad = asset.digest();
-    chk(hex(ad) == cyc.new_asset_digest, "checkpoint export digest disagrees with its cycle")?;
+    chk(ad.to_string() == cyc.new_asset_digest, "checkpoint export digest disagrees with its cycle")?;
     let acb = read_ckpt(dir, "actor-checkpoint.json")?;
     let act: FoundationTrainerCheckpoint = serde_json::from_slice(&acb)?;
     let vb = read_ckpt(dir, "value-checkpoint.json")?;
@@ -174,7 +170,7 @@ fn validate_source(
             file_name,
             encoded_bytes: b.len(),
             digest: Blake3Digest::from_bytes(*blake3::hash(&b).as_bytes()),
-            sha256: format!("{:x}", Sha256::digest(&b)),
+            sha256: alife_training::native_receipt::sha256(&b),
         })
         .collect()
     } else {

@@ -30,19 +30,6 @@ fn unique_asset_root(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("alife-gpu-sleep-restore-{label}-{}-{nonce}", std::process::id()))
 }
 
-fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 #[test]
 fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     let asset_root = unique_asset_root("awake");
@@ -72,8 +59,7 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     let language_grounding = alife_core::LanguageGroundingLedger::default();
     let life_statistics = alife_core::PassiveLifeStatistics::new(organism_id, Tick::ZERO).unwrap();
     let mut source = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     let handle = source.insert_brain(organism_id, phenotype.clone()).unwrap();
@@ -128,8 +114,7 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     missing_exact_v5.live_structural_topology = None;
     missing_exact_v5.exact_cognitive_state = None;
     let mut missing_exact_target = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     assert!(
@@ -141,8 +126,7 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     explicit_canonical_v5.schema_version = GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION;
     explicit_canonical_v5.live_structural_topology = None;
     let mut canonical_v5_target = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     store
@@ -198,8 +182,7 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     manifest.validate_with_root(&asset_root).unwrap();
 
     let mut target = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     let mut forged_legacy = write.save_state.clone();
@@ -241,8 +224,7 @@ fn canonical_runtime(root: &std::path::Path, seed: u64, sensor_profile: SensorPr
     )
     .unwrap();
     let mut runtime = GpuLiveBrainRuntime::new_profiled(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         game.world,
         seed,
         BrainScaleTier::Nano512,
@@ -250,6 +232,21 @@ fn canonical_runtime(root: &std::path::Path, seed: u64, sensor_profile: SensorPr
     )
     .unwrap();
     runtime.attach_durable_checkpoint_boundary(root.join("live.json"), root, save).unwrap();
+    runtime
+}
+
+fn checkpointed_runtime(root: &std::path::Path, seed: u64) -> GpuLiveBrainRuntime {
+    let mut runtime = canonical_runtime(root, seed, SensorProfile::GroundedObjectSlotsV1);
+    runtime.tick().unwrap();
+    // The initial world save has no GPU brains. The first sleep journal edge
+    // must refer to a published, exact awake checkpoint for this population.
+    runtime.request_exact_checkpoint_for_test().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !runtime.persistence_idle_for_shutdown_for_test() {
+        assert!(std::time::Instant::now() < deadline, "awake checkpoint publication timed out");
+        runtime.poll_persistence_for_shutdown_for_test().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     runtime
 }
 
@@ -280,8 +277,7 @@ fn grounded_awake_runtime_restores_exact_profile_sidecars_and_next_decision() {
         AppShellLaunchConfig::from_p34_fixture_root(&root).with_brain_policy(PolicyBackend::NeuralClosedLoopGpu);
     launch.save_path = path;
     let mut restored = GpuLiveBrainRuntime::from_p34_launch(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         &launch,
     )
     .unwrap();
@@ -312,8 +308,7 @@ fn durable_mind_clone_keeps_consolidated_learning_and_clears_transient_world_sta
     let store = GpuCheckpointAssetStore::new(&asset_root).unwrap();
     let organism_id = OrganismId(1);
     let target_organism_id = OrganismId(91);
-    let mut source = canonical_runtime(&asset_root, 7_701, SensorProfile::GroundedObjectSlotsV1);
-    source.tick().unwrap();
+    let mut source = checkpointed_runtime(&asset_root, 7_701);
     source.request_recovery_sleep(organism_id).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
@@ -328,13 +323,13 @@ fn durable_mind_clone_keeps_consolidated_learning_and_clears_transient_world_sta
     assert!(source.active_lifetime_weights_for_test(organism_id).unwrap().iter().any(|weight| *weight != 0.0));
     let source_write = source.checkpoint_brain(organism_id, &store).unwrap();
     let source_memory_count = source_write.save_state.memory.summary.record_count;
+    assert!(source_memory_count > 0);
     let source_topology_counts = source_write.save_state.topology.counts;
     let mut manifest = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut manifest, source_write.manifest_entries).unwrap();
 
     let mut clone_session = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     let cloned = store
@@ -360,8 +355,7 @@ fn durable_mind_clone_keeps_consolidated_learning_and_clears_transient_world_sta
 
     merge_gpu_checkpoint_manifest_entries(&mut manifest, cloned.checkpoint.manifest_entries.clone()).unwrap();
     let mut restored_session = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required Vulkan adapter"),
+        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
     );
     let restored = store.restore_brain(&mut restored_session, &manifest, &cloned.checkpoint.save_state).unwrap();
@@ -381,15 +375,19 @@ fn durable_mind_clone_keeps_consolidated_learning_and_clears_transient_world_sta
         .chain(&parts.decoder_eligibility_bank_1_bits)
         .all(|bits| *bits == 0));
 
+    drop(source);
     fs::remove_dir_all(asset_root).unwrap();
 }
 
 #[test]
 fn device_loss_fail_stops_live_actions_and_retains_the_last_durable_reference() {
     let root = unique_asset_root("device-loss-fail-stop");
-    copy_tree(std::path::Path::new("../alife_world/tests/fixtures/p34"), &root);
-    let launch =
+    fs::create_dir_all(&root).unwrap();
+    drop(checkpointed_runtime(&root, 7_703));
+    let mut launch =
         AppShellLaunchConfig::from_p34_fixture_root(&root).with_brain_policy(PolicyBackend::NeuralClosedLoopGpu);
+    launch.save_path = root.join("live.json");
+    // The injected loss must never poison the other tests' cached device.
     let mut runtime = GpuLiveBrainRuntime::from_p34_launch(
         GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
             .expect("required Vulkan adapter"),
@@ -403,7 +401,12 @@ fn device_loss_fail_stops_live_actions_and_retains_the_last_durable_reference() 
         .expect("production launch has a durable checkpoint reference");
 
     runtime.force_device_lost_after_next_submit_for_test();
-    assert!(matches!(runtime.tick(), Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable))));
+    let loss = runtime.tick().unwrap_err();
+    assert!(
+        matches!(&loss, GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable))
+            || matches!(&loss, GameAppShellError::InvalidProductionFrontend {message} if message == &format!("neural execution failed: {}", ScaffoldContractError::NeuralBackendUnavailable)),
+        "{loss:?}"
+    );
     assert_eq!(runtime.session_authority().latest_durable_checkpoint(), Some(&durable_before));
     assert!(matches!(runtime.tick(), Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable))));
 

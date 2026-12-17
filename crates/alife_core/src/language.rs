@@ -696,14 +696,16 @@ impl SpeechDecoderLayoutV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LanguageCodebookV1 {
-    schema_version: u16,
-    id: LanguageCodebookId,
-    code_count: u16,
-    max_heard_tokens: u8,
-    max_generated_tokens: u8,
-    canonical_digest: Blake3Digest,
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct LanguageCodebookV1 {
+        schema_version: u16,
+        id: LanguageCodebookId,
+        code_count: u16,
+        max_heard_tokens: u8,
+        max_generated_tokens: u8,
+        canonical_digest: Blake3Digest,
+    } => validate_contract
 }
 
 impl LanguageCodebookV1 {
@@ -722,20 +724,12 @@ impl LanguageCodebookV1 {
         value.canonical_digest = value.recompute_digest();
         value
     }
-    pub const fn id(&self) -> LanguageCodebookId {
-        self.id
-    }
-    pub const fn code_count(&self) -> u16 {
-        self.code_count
-    }
-    pub const fn max_heard_tokens(&self) -> u8 {
-        self.max_heard_tokens
-    }
-    pub const fn max_generated_tokens(&self) -> u8 {
-        self.max_generated_tokens
-    }
-    pub const fn canonical_digest(&self) -> Blake3Digest {
-        self.canonical_digest
+    copy_getters! {
+        id: LanguageCodebookId,
+        code_count: u16,
+        max_heard_tokens: u8,
+        max_generated_tokens: u8,
+        canonical_digest: Blake3Digest,
     }
     pub const fn classify(&self, token: LanguageTokenId) -> LanguageTokenClass {
         match token.raw() {
@@ -811,33 +805,5 @@ impl LanguageCodebookV1 {
             h.update(symbol.as_bytes());
         }
         Blake3Digest::from_hasher(h)
-    }
-}
-
-impl<'de> Deserialize<'de> for LanguageCodebookV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            id: LanguageCodebookId,
-            code_count: u16,
-            max_heard_tokens: u8,
-            max_generated_tokens: u8,
-            canonical_digest: Blake3Digest,
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: w.schema_version,
-            id: w.id,
-            code_count: w.code_count,
-            max_heard_tokens: w.max_heard_tokens,
-            max_generated_tokens: w.max_generated_tokens,
-            canonical_digest: w.canonical_digest,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }

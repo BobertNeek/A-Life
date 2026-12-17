@@ -82,7 +82,7 @@ fn chk(ok: bool, msg: &'static str) -> Result<()> {
     }
 }
 fn asset_digest(a: &FoundationWeightAsset) -> String {
-    a.digest().bytes().iter().map(|b| format!("{b:02x}")).collect()
+    a.digest().to_string()
 }
 fn read_json<T: serde::de::DeserializeOwned>(p: PathBuf) -> Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(p)?)?)

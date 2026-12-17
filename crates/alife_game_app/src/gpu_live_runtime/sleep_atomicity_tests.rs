@@ -99,20 +99,11 @@ fn production_progress(
     .progress(organism_id, state, intent)
 }
 
-type SleepFaultProgress<'a> = dyn FnMut(
-        &mut GpuClosedLoopBackend,
-        GpuBrainHandle,
-        OrganismId,
-        SleepState,
-        Option<ConsolidationIntent>,
-    ) -> SleepProgressResult
-    + 'a;
-
-fn tick_with_fault(
+fn tick_with_fault<'a>(
     runtime: &mut GpuLiveBrainRuntime,
-    progress: &mut SleepFaultProgress<'_>,
+    progress: &'a mut SleepFaultProgress<'a>,
 ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
-    runtime.tick_with_sleep_progress_outcome(progress)
+    runtime.tick_with_sleep_progress_outcome(SleepProgress::Fault(progress))
 }
 
 fn at_completed_sleep_boundary(label: &str) -> GpuLiveBrainRuntime {

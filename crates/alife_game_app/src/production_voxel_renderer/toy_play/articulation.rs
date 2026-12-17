@@ -27,7 +27,7 @@ fn split_timber(mesh: &Mesh) -> Option<(Mesh, Mesh)> {
     let indices: Vec<_> = mesh.try_indices().ok()?.iter().collect();
     let mut braces = Vec::new();
     let mut hanging = Vec::new();
-    for face in indices.chunks_exact(3) {
+    for face in indices.as_chunks::<3>().0 {
         // The lower brace caps sit outboard, the upper caps meet the crossbar.
         // All hanging timber lies within |x| <= 0.606 and below y = 1.89 m.
         let fixed = face.iter().any(|&i| points[i][0].abs() > 0.75 || points[i][1] > 2.);

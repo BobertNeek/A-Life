@@ -2080,57 +2080,21 @@ impl GpuLiveRuntimeConstructionOptions {
 
     const fn benchmark(homeostatic_parameters: HomeostaticParameters) -> Self {
         Self {
-            #[cfg(feature = "hot-weight-workbench")]
-            force_dormant_prior: false,
-            preserve_disabled_prior_resume: false,
-            audited_cognition: false,
-            #[cfg(feature = "foundation-training")]
-            training_sampling: None,
             homeostatic_parameters,
             schedule_sleep: false,
             observe_sidecars: false,
-            retain_sealed_patch_history: false,
             cognitive_work_cost_policy: CognitiveWorkCostPolicy::disabled(),
+            ..Self::production()
         }
     }
 
     const fn causal_acceptance() -> Self {
-        Self {
-            #[cfg(feature = "hot-weight-workbench")]
-            force_dormant_prior: false,
-            preserve_disabled_prior_resume: false,
-            audited_cognition: true,
-            #[cfg(feature = "foundation-training")]
-            training_sampling: None,
-            homeostatic_parameters: HomeostaticParameters::reference(),
-            schedule_sleep: false,
-            observe_sidecars: true,
-            retain_sealed_patch_history: true,
-            cognitive_work_cost_policy: CognitiveWorkCostPolicy {
-                enabled: true,
-                energy_per_work_unit: LIVE_COGNITIVE_ENERGY_PER_WORK_UNIT,
-            },
-        }
+        Self { audited_cognition: true, schedule_sleep: false, retain_sealed_patch_history: true, ..Self::production() }
     }
 
     #[cfg(feature = "gpu-tests")]
     const fn soak() -> Self {
-        Self {
-            #[cfg(feature = "hot-weight-workbench")]
-            force_dormant_prior: false,
-            preserve_disabled_prior_resume: false,
-            audited_cognition: true,
-            #[cfg(feature = "foundation-training")]
-            training_sampling: None,
-            homeostatic_parameters: HomeostaticParameters::reference(),
-            schedule_sleep: true,
-            observe_sidecars: true,
-            retain_sealed_patch_history: false,
-            cognitive_work_cost_policy: CognitiveWorkCostPolicy {
-                enabled: true,
-                energy_per_work_unit: LIVE_COGNITIVE_ENERGY_PER_WORK_UNIT,
-            },
-        }
+        Self { audited_cognition: true, ..Self::production() }
     }
 }
 
@@ -2523,23 +2487,31 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
 
 type SleepProgressResult = Result<Option<ConsolidationDriverEvent>, ScaffoldContractError>;
 
-struct RoutedGpuSleepDriver<'a, F> {
-    authoritative: AuthoritativeGpuSleepDriver<'a>,
-    progress: &'a mut F,
-    timing: &'a mut SleepPreparationTiming,
-    measure: bool,
-}
-
-impl<F> GpuSleepConsolidationDriver for RoutedGpuSleepDriver<'_, F>
-where
-    F: FnMut(
+#[cfg(all(test, feature = "gpu-tests"))]
+type SleepFaultProgress<'a> = dyn FnMut(
         &mut GpuClosedLoopBackend,
         GpuBrainHandle,
         OrganismId,
         SleepState,
         Option<ConsolidationIntent>,
-    ) -> SleepProgressResult,
-{
+    ) -> SleepProgressResult
+    + 'a;
+
+enum SleepProgress<'a> {
+    Device,
+    External(&'a mut dyn GpuSleepConsolidationDriver),
+    #[cfg(all(test, feature = "gpu-tests"))]
+    Fault(&'a mut SleepFaultProgress<'a>),
+}
+
+struct RoutedGpuSleepDriver<'a, 'driver> {
+    authoritative: AuthoritativeGpuSleepDriver<'a>,
+    progress: &'a mut SleepProgress<'driver>,
+    timing: &'a mut SleepPreparationTiming,
+    measure: bool,
+}
+
+impl GpuSleepConsolidationDriver for RoutedGpuSleepDriver<'_, '_> {
     fn progress(
         &mut self,
         organism_id: OrganismId,
@@ -2560,8 +2532,7 @@ where
                 context.last_sealed_patches,
             )?);
         }
-        // The operation can fail after mutating device state. Arm before calling
-        // it, including Submitted recovery, which may submit a replacement job.
+        // A driver can fail after submitting a replacement job during recovery.
         if matches!(
             state.consolidation,
             ConsolidationState::Prepared { .. }
@@ -2572,7 +2543,14 @@ where
                 *armed = true;
             }
         }
-        let result = (self.progress)(self.authoritative.backend, self.authoritative.handle, organism_id, state, intent);
+        let result = match self.progress {
+            SleepProgress::Device => self.authoritative.progress(organism_id, state, intent),
+            SleepProgress::External(driver) => driver.progress(organism_id, state, intent),
+            #[cfg(all(test, feature = "gpu-tests"))]
+            SleepProgress::Fault(progress) => {
+                progress(self.authoritative.backend, self.authoritative.handle, organism_id, state, intent)
+            }
+        };
         self.timing.replay_progress_wall_ns =
             self.timing.replay_progress_wall_ns.saturating_add(started.map_or(0, elapsed_ns));
         result
@@ -2665,12 +2643,15 @@ fn ordered_sidecars<'a, T>(records: &'a mut BTreeMap<u64, T>) -> impl FnMut(Orga
     }
 }
 
+// The upload is consumed by inference. Only the frame continues into action
+// selection, so training can retain the original upload without cloning it.
+type InferenceRow = (PreparedGpuBrainFrame, GpuMemoryContextUpload);
+
 struct PreparedGpuBrainFrame {
     handle: GpuBrainHandle,
     world_entity_id: WorldEntityId,
     frame: PerceptionFrame,
     memory_recall: FinalizedMemoryRecall,
-    memory_upload: GpuMemoryContextUpload,
     neural_receptors: NeuralReceptorFrame,
     receptor_effects: NeuralReceptorEffects,
 }
@@ -3436,21 +3417,28 @@ type FoundationTrainingDemonstrator = Box<
         + Send,
 >;
 
+/// Optional per-run training state. Saved sampler bytes stay on the runtime
+/// so ordinary gameplay can round-trip a training checkpoint without sampling.
+#[cfg(feature = "foundation-training")]
+#[derive(Default)]
+struct LiveTraining {
+    sampling: Option<alife_gpu_backend::GpuTrainingSamplingConfig>,
+    demonstrator: Option<FoundationTrainingDemonstrator>,
+    steps: Vec<FoundationTrainingStep>,
+    capture_recall_sources: bool,
+    recent_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
+    terminal_biology: BTreeMap<u64, BiochemistryState>,
+}
+
 pub struct GpuLiveBrainRuntime {
     audited_cognition: bool,
     #[cfg(feature = "hot-reload")]
     next_shader_poll: Option<Instant>,
     semantic_prior: Option<semantic_prior::RuntimeSemanticPrior>,
     #[cfg(feature = "foundation-training")]
-    training_sampling: Option<alife_gpu_backend::GpuTrainingSamplingConfig>,
+    training: LiveTraining,
     // Retained in ordinary gameplay saves without enabling the training sampler.
     training_sampling_resume: BTreeMap<u64, Vec<u8>>,
-    #[cfg(feature = "foundation-training")]
-    training_demonstrator: Option<FoundationTrainingDemonstrator>,
-    #[cfg(feature = "foundation-training")]
-    last_foundation_training_steps: Vec<FoundationTrainingStep>,
-    #[cfg(feature = "foundation-training")]
-    capture_foundation_recall_sources: bool,
     sleep_structural_edits_enabled: bool,
     reserve_structural_edits: bool,
     candidate_forecasts_enabled: bool,
@@ -3459,10 +3447,6 @@ pub struct GpuLiveBrainRuntime {
     qualia_candidate_uploads: Option<
         Vec<(OrganismId, alife_core::PerceptionFrameDigest, Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>)>,
     >,
-    #[cfg(feature = "foundation-training")]
-    recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
-    #[cfg(feature = "foundation-training")]
-    last_foundation_terminal_biology: BTreeMap<u64, BiochemistryState>,
     backend: GpuAuthoritativeSession,
     handles: BTreeMap<u64, GpuBrainHandle>,
     residents: BTreeMap<u64, ResidentCognition>,
@@ -3845,7 +3829,7 @@ fn lineage_source_run_id_for_fields(
         ))
         .as_bytes(),
     );
-    let digest_hex = digest.bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let digest_hex = digest.to_string();
     format!("runtime-save-v1-{digest_hex}")
 }
 
@@ -4467,7 +4451,7 @@ impl GpuLiveBrainRuntime {
     fn uses_audited_cognition(&self) -> bool {
         #[cfg(feature = "foundation-training")]
         {
-            self.audited_cognition || self.training_sampling.is_some()
+            self.audited_cognition || self.training.sampling.is_some()
         }
         #[cfg(not(feature = "foundation-training"))]
         {
@@ -5201,6 +5185,20 @@ impl GpuLiveBrainRuntime {
         })
         .map_err(|error| invalid(&error.to_string()))?;
         let bundle = materialize_curated_founder_bundle(&founder_plan).map_err(|error| invalid(&error.to_string()))?;
+        // Mirror durable staging. The CPU biology and the new GPU slots must
+        // describe the very same founders when the first tick reconciles them.
+        for entry in &bundle.entries {
+            runtime.world.replace_organism_record_exact(
+                WorldOrganismRecord::newborn(
+                    entry.plan_entry.organism_id,
+                    entry.plan_entry.world_entity_id,
+                    entry.genome.clone(),
+                    entry.phenotype.clone(),
+                    founder_plan.restored_tick,
+                )
+                .map_err(|error| invalid(&error.to_string()))?,
+            )?;
+        }
         let mut plan = CuratedFounderGpuResidencyPlan {
             state: CuratedFounderGpuResidencyState::Pending,
             final_save_digest: format!("test-save-digest:{}", save.save_id),
@@ -5366,14 +5364,15 @@ impl GpuLiveBrainRuntime {
     /// Only complete successful staged world ticks are exposed. Drain between ticks.
     #[cfg(feature = "foundation-training")]
     pub fn take_foundation_training_steps(&mut self) -> Vec<FoundationTrainingStep> {
-        std::mem::take(&mut self.last_foundation_training_steps)
+        std::mem::take(&mut self.training.steps)
     }
 
     /// At most two captured manipulation receipts per live organism, retained
     /// for current-action praise and the preceding action's speech label.
     #[cfg(feature = "foundation-training")]
     pub(crate) fn foundation_activity_evidence(&self, patch: &ExperiencePatch) -> Option<&FoundationActivityEvidence> {
-        self.recent_foundation_activity
+        self.training
+            .recent_activity
             .get(&patch.header().organism_id.raw())?
             .iter()
             .find(|evidence| evidence.matches_patch(patch))
@@ -5428,7 +5427,7 @@ impl GpuLiveBrainRuntime {
 
     #[cfg(feature = "foundation-training")]
     pub(crate) fn capture_foundation_recall_sources(&mut self, enabled: bool) {
-        self.capture_foundation_recall_sources = enabled;
+        self.training.capture_recall_sources = enabled;
     }
 
     #[cfg(feature = "foundation-training")]
@@ -5454,13 +5453,13 @@ impl GpuLiveBrainRuntime {
     /// Read final world-owned biology without consuming the retirement evidence.
     #[cfg(feature = "foundation-training")]
     pub fn foundation_terminal_biology(&self, organism_id: OrganismId) -> Option<BiochemistryState> {
-        self.last_foundation_terminal_biology.get(&organism_id.raw()).copied()
+        self.training.terminal_biology.get(&organism_id.raw()).copied()
     }
 
     /// Final world-owned biology captured by the existing retirement transaction.
     #[cfg(feature = "foundation-training")]
     pub fn take_foundation_terminal_biology(&mut self, organism_id: OrganismId) -> Option<BiochemistryState> {
-        self.last_foundation_terminal_biology.remove(&organism_id.raw())
+        self.training.terminal_biology.remove(&organism_id.raw())
     }
 
     /// An offline teacher sees ordinary perceptions only. Production sessions reject it.
@@ -5474,16 +5473,16 @@ impl GpuLiveBrainRuntime {
             + Send
             + 'static,
     {
-        if self.training_sampling.is_none() {
+        if self.training.sampling.is_none() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        self.training_demonstrator = Some(Box::new(teacher));
+        self.training.demonstrator = Some(Box::new(teacher));
         Ok(())
     }
 
     #[cfg(feature = "foundation-training")]
     pub fn clear_foundation_demonstrator(&mut self) {
-        self.training_demonstrator = None;
+        self.training.demonstrator = None;
     }
 
     pub(crate) fn new_benchmark_profiled(
@@ -5644,24 +5643,14 @@ impl GpuLiveBrainRuntime {
             next_shader_poll: (consumer == GpuSessionConsumerKind::Gameplay).then(Instant::now),
             semantic_prior,
             #[cfg(feature = "foundation-training")]
-            training_sampling: options.training_sampling,
+            training: LiveTraining { sampling: options.training_sampling, ..Default::default() },
             training_sampling_resume: BTreeMap::new(),
-            #[cfg(feature = "foundation-training")]
-            training_demonstrator: None,
-            #[cfg(feature = "foundation-training")]
-            last_foundation_training_steps: Vec::new(),
-            #[cfg(feature = "foundation-training")]
-            capture_foundation_recall_sources: false,
             sleep_structural_edits_enabled: true,
             reserve_structural_edits: false,
             candidate_forecasts_enabled: true,
             candidate_lookahead_enabled: false,
             #[cfg(feature = "hot-weight-workbench")]
             qualia_candidate_uploads: None,
-            #[cfg(feature = "foundation-training")]
-            recent_foundation_activity: BTreeMap::new(),
-            #[cfg(feature = "foundation-training")]
-            last_foundation_terminal_biology: BTreeMap::new(),
             backend: GpuAuthoritativeSession::new(backend, consumer),
             handles: BTreeMap::new(),
             residents: BTreeMap::new(),
@@ -6735,7 +6724,7 @@ impl GpuLiveBrainRuntime {
         self.pending_recovery_sleep_edges.remove(&raw);
         let (final_record, _) = self.world.retire_dead_organism(organism_id)?;
         #[cfg(feature = "foundation-training")]
-        self.last_foundation_terminal_biology.insert(raw, *final_record.biochemistry());
+        self.training.terminal_biology.insert(raw, *final_record.biochemistry());
         // Archive completion supersedes unpublished live sleep transitions.
         // Workers already publishing an older checkpoint retain their inputs.
         self.pending_sleep_journal_entries.retain(|entry| entry.organism_id != organism_id);
@@ -6802,10 +6791,9 @@ impl GpuLiveBrainRuntime {
             self.lineage_run_id.as_deref().ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
                 message: "lineage archive source run id is missing".to_string(),
             })?;
-        let source_run_id = source_run_id.to_string();
         let digest = archive_birth_into_library(
             self.lineage_library.as_mut().expect("lineage library presence checked above"),
-            &source_run_id,
+            source_run_id,
             organism_id,
             self.world.tick(),
             self.sensor_profile,
@@ -7003,18 +6991,7 @@ impl GpuLiveBrainRuntime {
 
     pub fn tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         let started = Instant::now();
-        let result = self.tick_with_sleep_progress_outcome(|backend, handle, organism_id, state, intent| {
-            let mut driver = AuthoritativeGpuSleepDriver {
-                backend,
-                handle,
-                sleep_config: None,
-                context: None,
-                replay_evidence_before_commit: None,
-                last_sleep_work: None,
-                fail_stop_armed: None,
-            };
-            driver.progress(organism_id, state, intent)
-        });
+        let result = self.tick_with_sleep_progress_outcome(SleepProgress::Device);
         self.performance_metrics.tick_calls = self.performance_metrics.tick_calls.saturating_add(1);
         self.performance_metrics.tick_wall_ns = self
             .performance_metrics
@@ -7109,35 +7086,16 @@ impl GpuLiveBrainRuntime {
         &mut self,
         driver: &mut D,
     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        self.tick_with_sleep_progress(|_, _, organism_id, state, intent| driver.progress(organism_id, state, intent))
-    }
-
-    fn tick_with_sleep_progress<F>(&mut self, progress: F) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError>
-    where
-        F: FnMut(
-            &mut GpuClosedLoopBackend,
-            GpuBrainHandle,
-            OrganismId,
-            SleepState,
-            Option<ConsolidationIntent>,
-        ) -> SleepProgressResult,
-    {
-        Ok(match self.tick_with_sleep_progress_outcome(progress)? {
+        Ok(match self.tick_with_sleep_progress_outcome(SleepProgress::External(driver))? {
             GpuLiveTickOutcome::Progressed(summaries) => summaries,
             GpuLiveTickOutcome::NoProgress(_) => Vec::new(),
         })
     }
 
-    fn tick_with_sleep_progress_outcome<F>(&mut self, mut progress: F) -> Result<GpuLiveTickOutcome, GameAppShellError>
-    where
-        F: FnMut(
-            &mut GpuClosedLoopBackend,
-            GpuBrainHandle,
-            OrganismId,
-            SleepState,
-            Option<ConsolidationIntent>,
-        ) -> SleepProgressResult,
-    {
+    fn tick_with_sleep_progress_outcome(
+        &mut self,
+        mut progress: SleepProgress<'_>,
+    ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         self.backend.ensure_neural_actions_available()?;
         self.post_irreversible_gpu_commit_fail_stop_armed = false;
         self.poll_sleep_journal_publication()?;
@@ -7200,11 +7158,11 @@ impl GpuLiveBrainRuntime {
         });
         if result.is_err() {
             #[cfg(feature = "foundation-training")]
-            self.last_foundation_training_steps.clear();
-            #[cfg(feature = "foundation-training")]
-            self.recent_foundation_activity.clear();
-            #[cfg(feature = "foundation-training")]
-            self.last_foundation_terminal_biology.clear();
+            {
+                self.training.steps.clear();
+                self.training.recent_activity.clear();
+                self.training.terminal_biology.clear();
+            }
             staged_sleep.restore(self);
         } else {
             self.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Inactive;
@@ -8288,36 +8246,21 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    fn process_selection_batch_in_staged_tick(
-        &mut self,
-        rows: Vec<(PreparedGpuBrainFrame, GpuClosedLoopTick)>,
-    ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        self.process_selection_batch_with_rollback(rows, WorldMutationRollback::EnclosingStagedTick)
-    }
-
-    #[cfg(all(test, feature = "gpu-tests"))]
-    fn process_selection_batch(
-        &mut self,
-        rows: Vec<(PreparedGpuBrainFrame, GpuClosedLoopTick)>,
-    ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        self.process_selection_batch_with_rollback(rows, WorldMutationRollback::Local)
-    }
-
     fn process_selection_batch_with_rollback(
         &mut self,
-        rows: Vec<(PreparedGpuBrainFrame, GpuClosedLoopTick)>,
+        mut rows: impl ExactSizeIterator<Item = (PreparedGpuBrainFrame, GpuClosedLoopTick)>,
         rollback: WorldMutationRollback,
     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        let pending = rows
-            .iter()
-            .map(|(prepared, gpu_tick)| (prepared.handle, *gpu_tick.pending_eligibility.identity()))
-            .collect::<Vec<_>>();
         let selection_prepare_started = Instant::now();
+        let mut pending = Vec::with_capacity(rows.len());
         let mut prepared = Vec::with_capacity(rows.len());
-        for (frame, gpu_tick) in rows {
+        while let Some((frame, gpu_tick)) = rows.next() {
+            pending.push((frame.handle, *gpu_tick.pending_eligibility.identity()));
             match self.prepare_selection(frame, gpu_tick) {
                 Ok(selection) => prepared.push(selection),
                 Err(error) => {
+                    // All submitted rows have pending eligibility, even the unvisited tail.
+                    pending.extend(rows.map(|(p, t)| (p.handle, *t.pending_eligibility.identity())));
                     self.discard_pending_transactions(&pending);
                     return Err(error);
                 }
@@ -8732,15 +8675,8 @@ impl GpuLiveBrainRuntime {
         prepared: PreparedGpuBrainFrame,
         gpu_tick: GpuClosedLoopTick,
     ) -> Result<PreparedLiveSelection, GameAppShellError> {
-        let PreparedGpuBrainFrame {
-            handle,
-            world_entity_id,
-            frame,
-            memory_recall,
-            memory_upload: _,
-            neural_receptors,
-            receptor_effects,
-        } = prepared;
+        let PreparedGpuBrainFrame { handle, world_entity_id, frame, memory_recall, neural_receptors, receptor_effects } =
+            prepared;
         let memory_binding = gpu_tick.memory_context_binding.ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         if gpu_tick.handle != handle
             || gpu_tick.base_digest != frame.base_digest()
@@ -9359,8 +9295,11 @@ impl GpuLiveBrainRuntime {
         if homeostasis.tick != self.world.tick() {
             return Err(ScaffoldContractError::NonMonotonicTick);
         }
-        self.residents.get_mut(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?.homeostasis =
-            homeostasis;
+        let resident =
+            self.residents.get_mut(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        // The next tick refreshes the resident from the authoritative world record.
+        self.world.apply_homeostasis_for_evidence(organism_id, homeostasis)?;
+        resident.homeostasis = homeostasis;
         Ok(())
     }
 
@@ -10662,27 +10601,16 @@ mod tests {
 
     #[cfg(any(feature = "gpu-tests", feature = "production-voxel-frontend"))]
     fn make_test_organism_sleepy(runtime: &mut GpuLiveBrainRuntime, organism_id: OrganismId) {
-        let record = runtime.world.organism_registry().get(organism_id).unwrap();
-        let mut biology = *record.biochemistry();
-        biology.homeostasis.drives.fatigue = 0.99;
-        biology.homeostasis.hormones.sleep_pressure = 0.99;
-        let replacement = WorldOrganismRecord::new(
-            organism_id,
-            record.world_entity_id(),
-            record.genome().clone(),
-            record.phenotype().clone(),
-            biology,
-            record.birth_tick(),
-        )
-        .unwrap();
-        runtime.world.replace_organism_record_exact(replacement).unwrap();
+        let mut snapshot = runtime.world.organism_registry().get(organism_id).unwrap().biochemistry().homeostasis;
+        snapshot.drives.fatigue = 0.99;
+        snapshot.hormones.sleep_pressure = 0.99;
+        runtime.evidence_set_homeostasis(organism_id, snapshot).unwrap();
     }
 
     #[test]
     #[cfg(feature = "gpu-tests")]
     fn failed_sealing_discards_the_exact_pending_eligibility_and_next_tick_recovers() {
-        let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required GPU");
+        let backend = GpuClosedLoopBackend::new_test_session().expect("required GPU");
         let world = HeadlessScenarioBuilder::new(93)
             .agent("agent", OrganismId(1), Vec3f::ZERO)
             .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
@@ -10690,7 +10618,9 @@ mod tests {
             .unwrap();
         let mut runtime = registered_test_runtime(backend, world, 93);
         let handle = runtime.handle_for(OrganismId(1)).unwrap();
-        runtime.residents.get_mut(&1).unwrap().next_sequence = 0;
+        // Zero fails memory preparation before dispatch. A valid final sequence
+        // forces the checked advance to fail after the GPU issued its eligibility.
+        runtime.residents.get_mut(&1).unwrap().next_sequence = u64::MAX;
 
         assert!(runtime.tick().is_err());
         assert_eq!(runtime.backend.pending_eligibility(handle).unwrap(), None);
@@ -10707,9 +10637,8 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gpu-tests")]
-    fn world_illegality_is_sealed_as_negative_credit_and_learned() {
-        let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required GPU");
+    fn illegal_target_seals_frustration_and_measured_biological_credit() {
+        let backend = GpuClosedLoopBackend::new_test_session().expect("required GPU");
         let world = HeadlessScenarioBuilder::new(95)
             .agent("agent", OrganismId(1), Vec3f::ZERO)
             .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
@@ -10774,18 +10703,20 @@ mod tests {
         let batch = GpuClosedLoopMemoryBatchInput::try_new(vec![input]).unwrap();
         let gpu_tick = runtime.backend.tick_memory_batch(&batch).unwrap().remove(0);
         let summary = runtime
-            .process_selection_batch(vec![(
-                PreparedGpuBrainFrame {
-                    handle,
-                    world_entity_id,
-                    frame,
-                    memory_recall,
-                    memory_upload,
-                    neural_receptors,
-                    receptor_effects,
-                },
-                gpu_tick,
-            )])
+            .process_selection_batch_with_rollback(
+                std::iter::once((
+                    PreparedGpuBrainFrame {
+                        handle,
+                        world_entity_id,
+                        frame,
+                        memory_recall,
+                        neural_receptors,
+                        receptor_effects,
+                    },
+                    gpu_tick,
+                )),
+                WorldMutationRollback::Local,
+            )
             .unwrap()
             .remove(0);
         let patch = runtime.sealed_patches().last().unwrap();
@@ -10794,7 +10725,13 @@ mod tests {
         assert_eq!(summary.patch_success, Some(false));
         assert_eq!(summary.learning_updates, 1);
         assert!(!patch.outcome().success);
-        assert!(credit.modulator().homeostatic_improvement() < 0.0);
+        // Target rejection is frustrating. Chemistry also changes independently
+        // during a tick and must be measured rather than assigned a failure sign.
+        let transition = patch.outcome().measured_physiology.as_ref().unwrap();
+        let frustration = patch.outcome().frustration_delta.raw() * transition.before.value_profile().disappointment;
+        assert!(frustration > 0.0);
+        assert_eq!(credit.modulator().frustration(), frustration.clamp(0.0, 1.0));
+        assert_eq!(credit.modulator().homeostatic_improvement(), transition.homeostatic_improvement());
         assert_eq!(runtime.backend.pending_eligibility(handle).unwrap(), None);
         assert_eq!(runtime.last_learning_receipts().len(), 1);
         assert!(runtime.last_eligibility_discard_receipts().is_empty());
@@ -10811,8 +10748,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let config = LineageLibraryConfig::profile_default(&root);
-        let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required GPU");
+        let backend = GpuClosedLoopBackend::new_test_session().expect("required GPU");
         let world = HeadlessScenarioBuilder::new(96)
             .agent("archived", organism_id, Vec3f::ZERO)
             .hazard("terminal", Vec3f::new(0.1, 0.0, 0.0), 1_000.0)
