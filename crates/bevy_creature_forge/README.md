@@ -1,6 +1,8 @@
 # bevy_creature_forge
 
-Attach editable, skinned creatures to entities in a **Bevy 0.18** game. The plugin re-exports `creature_forge_core`. To embed it, keep both crates together, then adapt the local path in your game's Cargo.toml.
+A 3D creature creator with a desktop editor and a runtime for **Bevy 0.18**. Run `cargo run --release --bin creature-forge` to sculpt, paint, animate or import a model from Blender.
+
+Attach editable, skinned creatures to entities in your own game. The plugin re-exports `creature_forge_core`. To embed it, keep both crates together, then adapt the local path in your game's Cargo.toml.
 
 ```toml
 [dependencies]
@@ -47,7 +49,7 @@ Extend `CreaturePartRegistry.catalog` with a `PartDescriptor`. Use a stable uniq
 | `window` | Native desktop window and application features for the host and herd examples. |
 | `editor` (default) | Window features, the Studio interface, file dialogs, card I/O, thumbnails, and optional Blender conversion. |
 
-[Studio](examples/studio.rs) adds `CreatureForgeEditorPlugin` after the runtime. It creates its own camera, lighting, stage, input systems and icon UI for one primary window. Use it in a dedicated editing app or scene. A game that only displays authored skins needs the runtime alone.
+[Studio](src/desktop.rs) adds `CreatureForgeEditorPlugin` after the runtime. It creates its own camera, lighting, stage, input systems and icon UI for one primary window. Use it in a dedicated editing app or scene. A game that only displays authored skins needs the runtime alone.
 
 To save through your own UI, clone `StudioFormBank`, call `store_current(&component.blueprint)` with the active `StudioCreatureRoot` and then `pack_for_save()` on that clone. Serialize as JSON or use `editor::encode_card`. `open_blueprint` handles JSON, PNG and trusted model files. Converting models or exporting native Blender files launches a local Blender process. Run that work outside the frame loop.
 

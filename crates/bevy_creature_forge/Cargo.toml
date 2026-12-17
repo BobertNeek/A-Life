@@ -3,7 +3,9 @@ name = "bevy_creature_forge"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Procedural creature rendering and an optional visual editor for Bevy"
+description = "3D creature creator for Bevy with procedural animation, coat painting and Blender import and export"
+keywords = ["bevy", "creature", "editor", "animation", "blender"]
+categories = ["game-development", "graphics"]
 
 [features]
 default = ["editor"]

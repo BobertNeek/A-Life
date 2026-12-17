@@ -4,6 +4,8 @@ A free, open-source 3D creature creator and procedural character renderer for Be
 
 The workspace includes all the original procedural parts, shaders and icons. There is no game installation, asset pack, network service or Blender dependency for ordinary editing.
 
+![The fox starter in the desktop creature editor, with an ear palette, viewport tools and five life stages.](studio.png)
+
 ## Run Studio
 
 Use stable Rust with Cargo, the native build tools for your platform and a graphics driver supported by Bevy. The desktop application is tested on Windows x64. Other desktop targets need the corresponding Bevy windowing dependencies and a native file dialog backend.
@@ -47,7 +49,7 @@ A JSON blueprint or **original PNG card** preserves all five forms and embedded 
 
 **In** — Drop a trusted `.blend`, `.glb`, `.gltf`, `.obj` or `.fbx` onto Studio. Forge runs a local Blender process in the background with automatic script execution disabled. Blender must be installed for this conversion and for native `.blend` export. Point `BLENDER_BIN` at the executable if discovery fails. For example, in PowerShell run `$env:BLENDER_BIN = 'C:\path\to\blender.exe'`. Only open models you trust.
 
-For best results, use one character in the active scene, face Blender −Y with Z up, hide unrelated geometry and name the main mesh **Body** or **Torso**. Keep ears, horns, eyes and other pieces as separate objects if you want to select them independently. Save the model in the pose you want to start with.
+For best results, use one character in the active scene, face Blender −Y with Z up, hide unrelated geometry and name the main mesh **Body** or **Torso**. Keep ears, horns, eyes and other pieces as separate objects if you want to select them independently. Save a native Blender model in the pose you want to start with. Animated glTF armatures use their rest pose so a walk cycle cannot raise a foot on import.
 
 The importer evaluates visible geometry, fits an editable seven-node spine and places separate meshes on the cage. It keeps vertex colors, simple material colors and samples simple image textures. It simplifies large models to fit a 120,000-vertex budget. Extra meshes beyond 32 attachment slots share the body cage. A single welded sculpture remains one editable surface. The importer cannot infer its hidden joints, semantic parts or animation controls. Hide or split pieces in Blender first if necessary.
 

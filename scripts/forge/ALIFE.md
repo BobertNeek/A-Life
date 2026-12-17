@@ -38,6 +38,6 @@ Remove-Item Env:ALIFE_FORGE_SKIN -ErrorAction SilentlyContinue
 
 Run `python scripts/forge/package.py` with Python 3.11+ and Cargo. Add `--offline` if the pinned dependencies are cached. Use `--output path/to/new/folder` for another copy. The command creates a standalone Cargo workspace and a source ZIP under `dist/` and refuses to replace existing outputs.
 
-The export includes only the two Forge crates, their resources, licenses, examples, formatting settings and a separate Cargo manifest, lockfile and guide. The standalone project has no dependency on the simulation. Its MIT or Apache-2.0 license applies to the exported Forge sources. The A-Life adapter, other game code, user files, captures, models, trained weights and saves are excluded.
+The export includes only the two Forge crates, their resources, licenses, examples, formatting settings and a separate Cargo manifest, lockfile, guide and one screenshot of the built-in starter. The standalone project has no dependency on the simulation. Its MIT or Apache-2.0 license applies to the exported Forge sources. The A-Life adapter, other game code, user files, game captures, models, trained weights and saves are excluded.
 
 Test the extracted directory using the commands in its README before publishing your own copy. Local packaging never creates a public repository or publishes crates.

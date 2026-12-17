@@ -29,6 +29,7 @@ def copy(src, dst):
 def standalone(dst, offline):
     copy(HERE / "Cargo.toml.in", dst / "Cargo.toml")
     copy(HERE / "README.md", dst / "README.md")
+    copy(HERE / "studio.png", dst / "studio.png")
     copy(HERE / "gitignore.in", dst / ".gitignore")
     copy(ROOT / "rustfmt.toml", dst / "rustfmt.toml")
     for name in CRATES:
