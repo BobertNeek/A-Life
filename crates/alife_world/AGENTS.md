@@ -1,10 +1,1 @@
-# alife_world
-
-Own engine-independent ecology, organisms, resources, physiology, perception, and
-action outcomes. Keep Bevy, GPU resources, renderer state, and teacher-private
-state outside this crate.
-
-Enumerate unscored opportunities from the authoritative world; validate neural
-commands before execution. Player, creature, and teacher speech share spatial
-perception. Preserve organism/private state on save/load and complete death
-archiving before GPU retirement or despawn.
+Own ecology, physiology, perception and outcomes. Exclude Bevy, GPU resources, renderer and teacher-private state. Enumerate unscored opportunities and validate neural commands before execution. All speech shares spatial perception. Save organism and private state. Finish death archiving before GPU retirement or despawn.

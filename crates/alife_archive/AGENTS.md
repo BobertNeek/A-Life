@@ -1,9 +1,3 @@
-# alife_archive
+Own immutable profile archives, content-addressed assets, lineage, learned checkpoints and the rebuildable SQLite index. Exclude GPU, UI and simulation.
 
-Own profile-local immutable creature archives, content-addressed assets, lineage
-records, learned checkpoints, and the rebuildable SQLite index. Keep GPU runtime
-execution, Bevy/UI, and world simulation outside this crate.
-
-Preserve immutable birth-archive-before-admission and final-life-archive-before-
-retirement ordering. Keep import/export bundles bounded, traversal-safe, and
-digest-verified, and never evict pinned learned checkpoints automatically.
+Archive birth before admission and final life before retirement. Bound imports and exports, reject traversal and verify digests. Never auto-evict pinned learning.

@@ -1,9 +1,1 @@
-# alife_storage
-
-Own optional process-local logical-byte output quotas for exclusively owned
-temporary output trees. Keep simulation, neural, and archive logic outside this
-crate.
-
-Preserve atomic staged-file replacement and immutability of existing files. With
-no active quota registered, wrappers must fall straight through to ordinary
-filesystem operations.
+Limit quotas to process-local logical bytes in exclusively owned temporary output trees. Without a registered quota, forward directly to the filesystem. Preserve atomic staging and existing file immutability. Exclude simulation, neural and archive policy.

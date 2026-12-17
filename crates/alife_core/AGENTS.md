@@ -1,15 +1,3 @@
-# alife_core
+Own engine-independent organism, genome, phenotype, chemistry, learning, language and persistence. Exclude Bevy, wgpu, UI and providers. Standard2048 is one brain size. Persist logical IDs, never packed GPU offsets.
 
-Own engine-independent organism, genome, phenotype, chemistry, learning, language,
-and persistence formats. Keep Bevy, wgpu, UI, and provider integration outside
-this crate. Brain classes scale; `Standard2048` is a reference class.
-
-Preserve stable logical identity across storage/compiler changes. Packed GPU
-offsets are runtime lookups, not durable identity. Genetic birth does not inherit
-lifetime weights, memories, learned language, eligibility, or transient state.
-Loading chemical state must not reinitialize stored concentrations.
-
-Use the existing foundation and checkpoint codecs. Keep genetic assets separate
-from acquired state, and preserve native founder reconstruction and save/load.
-World actions remain subject to world validation; diagnostic memory/topology
-sidecars do not select actions.
+Separate genetic assets from acquired state. Birth excludes lifetime weights, memories, learned language, eligibility and transient state. Restore chemical concentrations exactly. Preserve founder reconstruction with existing foundation and checkpoint codecs. Diagnostic sidecars cannot choose actions.
