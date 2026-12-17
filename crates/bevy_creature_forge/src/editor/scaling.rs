@@ -137,21 +137,24 @@ pub(super) fn grips(
     camera: &Camera,
     view: &GlobalTransform,
 ) -> Vec<Grip> {
-    if state.placing_part_id.is_some() {
+    if state.placing_part_id.is_some() || !matches!(state.tools.edit, Tool::Move | Tool::Size) {
         return Vec::new();
     }
     let mut result = Vec::new();
     let project = |p| camera.world_to_viewport(view, visual.transform_point(Vec3::from_array(p))).ok();
     let Some(size) = camera.logical_viewport_size() else { return result };
+    let s = ui::scale(size);
+    let x_range = 308. * s..=size.x - if state.tools.extras { 177. * s } else { 108. * s };
+    let y_range = 90. * s..=size.y - 98. * s;
     let mut add = |p, target, axes: bool| {
         let Some(center) = project(p) else { return };
         let side = if center.x < size.x * 0.5 { -1.0 } else { 1.0 };
         let mut insert = |delta: Vec2, axis| {
             let mut end = center + delta;
-            if end.x < 279.0 || end.x > size.x - 271.0 {
+            if !x_range.contains(&end.x) {
                 end.x = center.x - delta.x;
             }
-            if end.y < 97.0 || end.y > size.y - 13.0 {
+            if !y_range.contains(&end.y) {
                 end.y = center.y - delta.y;
             }
             // A reflected handle near the toolbar can land on another axis.
@@ -160,10 +163,7 @@ pub(super) fn grips(
             if overlaps(end) {
                 for turn in 1..12 {
                     let candidate = center + Vec2::from_angle(turn as f32 * std::f32::consts::FRAC_PI_6).rotate(delta);
-                    if (279.0..=size.x - 271.0).contains(&candidate.x)
-                        && (97.0..=size.y - 13.0).contains(&candidate.y)
-                        && !overlaps(candidate)
-                    {
+                    if x_range.contains(&candidate.x) && y_range.contains(&candidate.y) && !overlaps(candidate) {
                         end = candidate;
                         break;
                     }
@@ -282,10 +282,10 @@ pub(super) fn draw(
             }
         }
         gizmos.line(a, b, col);
-        for r in [2., 4., 6., 8.] {
-            gizmos.circle(iso, r * px, Color::srgb(0.055, 0.075, 0.10));
+        for r in [8., 10.] {
+            gizmos.circle(iso, r * px, col);
         }
-        gizmos.circle(iso, 10. * px, col);
+        gizmos.circle(iso, 12. * px, Color::srgb(0.055, 0.075, 0.10));
         let v = view.rotation() * Vec3::new(d.x, -d.y, 0.) * px;
         let w = view.forward().cross(v);
         gizmos.line(b - v * 6., b + v * 6., col);

@@ -2,7 +2,12 @@
 name = "creature_forge_core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Portable procedural creature blueprints, mesh generation and animation"
+
+[features]
+default = []
+metrics = []
 
 [dependencies]
 blake3 = "1.8"

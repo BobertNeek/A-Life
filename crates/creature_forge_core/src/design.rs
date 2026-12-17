@@ -55,6 +55,10 @@ pub struct SourceMesh {
     pub colors: Vec<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rest: Vec<SpineNode>,
+    /// Surface landmarks used to seat a posed model on the floor. Derived
+    /// once on import so playback never has to traverse the triangle mesh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -69,6 +73,8 @@ pub struct BodyDesign {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PartDesign {
+    /// Reflect local geometry without turning a part upside down.
+    pub flipped: bool,
     /// A bend, a flare and a twist in the attachment's local frame.
     pub morph: [f32; 3],
     pub pigment: Option<[u8; 3]>,
@@ -156,7 +162,20 @@ impl PartDesign {
         coat
     }
 
+    pub(crate) fn contact(&self, [x, y, z]: [f32; 3], lo: f32, hi: f32) -> [f32; 3] {
+        let [bend, flare, twist] = self.morph;
+        let x = if self.flipped { -x } else { x };
+        let len = (hi - lo).max(0.005);
+        let t = (z - lo) / len;
+        let (s, c) = (twist * t * 1.6).sin_cos();
+        let k = 1. + flare * t * 0.7;
+        [k * (c * x - s * y), k * (s * x + c * y) + bend * len * t * t * 0.7, z]
+    }
+
     pub fn deform(&self, mesh: &mut BakedMesh) {
+        if self.flipped {
+            *mesh = crate::mirror_baked_mesh_x(mesh);
+        }
         if self.morph == [0.; 3] || mesh.is_empty() {
             return;
         }
@@ -183,6 +202,70 @@ impl PartDesign {
 }
 
 impl SourceMesh {
+    /// Refresh after changing bind vertices. Also useful for hand-built models.
+    pub fn fit_contacts(&mut self) {
+        self.contacts.clear();
+        if self.vertices.len() <= 48 {
+            self.contacts.extend(0..self.vertices.len() as u32);
+            return;
+        }
+        for i in -1..=1 {
+            for j in -1..=1 {
+                for k in -1..=1 {
+                    if (i, j, k) == (0, 0, 0) {
+                        continue;
+                    }
+                    let direction = [i as f32, j as f32, k as f32];
+                    if let Some((index, _)) = self
+                        .vertices
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
+                    {
+                        self.contacts.push(index as u32);
+                    }
+                }
+            }
+        }
+        self.contacts.sort_unstable();
+        self.contacts.dedup();
+    }
+
+    pub(crate) fn contact_points(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        self.contacts.iter().filter_map(|&index| self.vertices.get(index as usize).copied())
+    }
+
+    pub(crate) fn bind_point(&self, p: [f32; 3], nodes: &[SpineNode]) -> ([f32; 3], f32, usize, f32) {
+        let (mut q, mut u, mut joint, mut blend) = (p, 0.5, 0, 0.);
+        if nodes.len() >= 2 && self.rest.len() >= 2 {
+            let mut best = f32::INFINITY;
+            let mut bind = self.rest[0];
+            for (i, pair) in self.rest.windows(2).enumerate() {
+                let axis = sub(pair[1].position, pair[0].position);
+                let t = (dot(sub(p, pair[0].position), axis) / dot(axis, axis).max(1e-9)).clamp(0., 1.);
+                let r = interpolate(pair[0], pair[1], t);
+                let d = distance(p, r.position);
+                if d < best {
+                    best = d;
+                    bind = r;
+                    u = (i as f32 + t) / (self.rest.len() - 1) as f32;
+                }
+            }
+            let floated = u * (nodes.len() - 1) as f32;
+            joint = (floated as usize).min(nodes.len() - 2);
+            blend = floated - joint as f32;
+            let target = interpolate(nodes[joint], nodes[joint + 1], blend);
+            let mut delta = sub(p, bind.position);
+            for (i, item) in delta.iter_mut().enumerate() {
+                *item *= target.stretch[i] * target.radius / (bind.stretch[i] * bind.radius).max(0.001);
+            }
+            let (sin, cos) = (target.roll_rad - bind.roll_rad).sin_cos();
+            q = add(target.position, [delta[0] * cos + delta[2] * sin, delta[1], delta[2] * cos - delta[0] * sin]);
+        }
+
+        (q, u, joint, blend)
+    }
+
     /// Preserve the original surface between edits. Evaluate each vertex in
     /// its rest segment, then bind it to the corresponding edited segment.
     /// Normalized segment coordinates also work after inserting a vertebra.
@@ -192,32 +275,7 @@ impl SourceMesh {
             return m;
         }
         for &p in &self.vertices {
-            let (mut q, mut u, mut joint, mut blend) = (p, 0.5, 0, 0.);
-            if nodes.len() >= 2 && self.rest.len() >= 2 {
-                let mut best = f32::INFINITY;
-                let mut bind = self.rest[0];
-                for (i, pair) in self.rest.windows(2).enumerate() {
-                    let axis = sub(pair[1].position, pair[0].position);
-                    let t = (dot(sub(p, pair[0].position), axis) / dot(axis, axis).max(1e-9)).clamp(0., 1.);
-                    let r = interpolate(pair[0], pair[1], t);
-                    let d = distance(p, r.position);
-                    if d < best {
-                        best = d;
-                        bind = r;
-                        u = (i as f32 + t) / (self.rest.len() - 1) as f32;
-                    }
-                }
-                let floated = u * (nodes.len() - 1) as f32;
-                joint = (floated as usize).min(nodes.len() - 2);
-                blend = floated - joint as f32;
-                let target = interpolate(nodes[joint], nodes[joint + 1], blend);
-                let mut delta = sub(p, bind.position);
-                for (i, item) in delta.iter_mut().enumerate() {
-                    *item *= target.stretch[i] * target.radius / (bind.stretch[i] * bind.radius).max(0.001);
-                }
-                let (sin, cos) = (target.roll_rad - bind.roll_rad).sin_cos();
-                q = add(target.position, [delta[0] * cos + delta[2] * sin, delta[1], delta[2] * cos - delta[0] * sin]);
-            }
+            let (q, u, joint, blend) = self.bind_point(p, nodes);
             m.positions.push(q);
             m.uvs.push([0., u]);
             m.joint_indices.push([joint as u16, if nodes.len() >= 2 { (joint + 1) as u16 } else { 0 }, 0, 0]);
@@ -263,6 +321,8 @@ impl SourceMesh {
             || self.triangles.len() > n * 5
             || (!self.colors.is_empty() && self.colors.len() != n)
             || self.vertices.iter().any(|p| !all_finite(*p) || p.iter().any(|c| c.abs() > 8.))
+            || self.contacts.len() > 48
+            || self.contacts.iter().any(|i| (*i as usize) >= n)
             || self.triangles.iter().flatten().any(|i| (*i as usize) >= n)
             || if body {
                 !(2..=crate::blueprint::MAX_SPINE_NODES).contains(&self.rest.len())
@@ -289,6 +349,10 @@ impl SourceMesh {
         h.update(&(self.triangles.len() as u32).to_le_bytes());
         for v in self.triangles.iter().flatten() {
             h.update(&v.to_le_bytes());
+        }
+        h.update(&(self.contacts.len() as u32).to_le_bytes());
+        for index in &self.contacts {
+            h.update(&index.to_le_bytes());
         }
         for color in &self.colors {
             h.update(color);

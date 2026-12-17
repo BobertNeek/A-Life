@@ -1,18 +1,21 @@
 //! Engine-agnostic procedural creature creator core.
 //!
-//! Provides versioned creature blueprints supporting both Spore-style smooth-min SDF
+//! Provides versioned creature blueprints supporting both smooth-min SDF
 //! spines and rigged character bases, pure-Rust Surface Nets meshing, raycast surface
-//! snapping, bilateral symmetry, procedural IK/gait animation, physical morphology
-//! metrics, and genetic crossover/mutation.
+//! snapping, bilateral symmetry, procedural IK/gait animation and visual inheritance.
+#![doc = include_str!("../README.md")]
 
 pub mod blueprint;
 pub mod catalog;
 pub mod design;
 pub use design::{BodyDesign, BrushKind, FinishMask, PartDesign, SourceMesh, Stamp, MAX_SOURCE_VERTICES, MAX_STAMPS};
 pub mod genetics;
+pub mod glb;
+pub use glb::export_glb;
 pub mod ik;
 pub mod math;
 pub mod mesher;
+#[cfg(any(feature = "metrics", test))]
 pub mod metrics;
 pub mod sdf;
 
@@ -31,6 +34,7 @@ pub use mesher::{
     bake_body_mesh, bake_limb_chain_mesh, bake_procedural_part_mesh, bake_sdf_surface_nets, evaluate_coat_color,
     mirror_baked_mesh_x, BakedMesh, MeshConfig,
 };
+#[cfg(any(feature = "metrics", test))]
 pub use metrics::{analyze_morphology, DietKind, MorphologyMetrics};
 pub use sdf::{canonical_socket_position, ResolvedAttachmentPoint, SdfHit, SdfSample, SpineSdf};
 
@@ -42,6 +46,8 @@ mod tests {
     #[test]
     fn all_presets_validate_and_round_trip_json_and_digest() {
         let presets = [
+            CreatureBlueprint::preset_blank(),
+            CreatureBlueprint::preset_glider(),
             CreatureBlueprint::preset_biped(),
             CreatureBlueprint::preset_quadruped(),
             CreatureBlueprint::preset_serpent(),

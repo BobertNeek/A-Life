@@ -110,11 +110,11 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
         let mut fur = bake_ellipsoid([0.; 3], [1.; 3], [1.; 3], 20, 8);
         for i in 0..fur.positions.len() {
             let [x, y, z] = fur.positions[i];
-            let ny = 1.02 - 0.24 * x * x - 0.05 * x;
-            let depth = 0.026 - 0.014 * x * x;
-            fur.positions[i] = [w * 0.93 * x, h * (ny + 0.148 * y), depth + z * 0.008];
+            let ny = 1.03 - 0.25 * x * x - 0.065 * x;
+            let depth = 0.030 - 0.012 * x * x;
+            fur.positions[i] = [w * 0.87 * x, h * (ny + 0.126 * y), depth + z * 0.007];
             fur.normals[i] = normalize_or([x * 0.16 + 0.15 * y * x + 0.52 * z * x, y, z], [0., 0., 1.]);
-            let [r, g, b] = lerp3(primary, rgb_u8_to_srgb_f32(coat.accent_rgb), 0.68 - 0.48 * x * x);
+            let [r, g, b] = lerp3(primary, secondary, 0.37 - 0.27 * x * x);
             fur.colors[i] = [r, g, b, 1.];
         }
         fur.recompute_bounds();
@@ -183,6 +183,29 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
 // The ear's local +X faces the viewer on the positive side. Shape the
 // concavity in the shell itself so the rim, bowl and back share a silhouette.
 pub(super) fn ear(id: &str, primary: V3, secondary: V3) -> BakedMesh {
+    if id == "ear-floppy" {
+        // Sweep a folded leaf over the root, falling down the side of the
+        // head. Rotate its section with the tangent so the tip stays round.
+        let mut m = rings(32, 25, |angle, row| {
+            let t = row as f32 / 24.;
+            let (s, c) = angle.sin_cos();
+            let span = (1. - (1.55 * t - 0.55).powi(2)).max(0.0004).sqrt();
+            let (arc, rise) = (2.12 * t).sin_cos();
+            let y = 0.038 * (t * PI).sin() - 0.235 * t * t;
+            let z = 0.155 * arc + 0.029 * t;
+            let dy = 0.038 * PI * (t * PI).cos() - 0.47 * t;
+            let dz = 0.155 * 2.12 * rise + 0.029;
+            let r = (0.025 + 0.006 * (PI * t).sin()) * span * c / dy.hypot(dz).max(0.001);
+            // Ease out the fold before closing the tip so the final ring is planar.
+            let fold = c.max(0.) * smooth(0.2, 0.8, t) * (1. - smooth(0.80, 1., t)) * span;
+            let width = 0.073 * span;
+            let p = [-width * s + 0.022 * t, y + r * dz - 0.012 * fold, z - r * dy - 0.018 * fold];
+            let edge = smooth(0.61, 0.98, s.abs()) * 0.25;
+            (p, lerp3(primary, secondary, 0.2 + 0.47 * t + edge))
+        });
+        close_tip(&mut m, 32);
+        return m;
+    }
     let (height, width) = match id {
         "ear-fennec" => (0.306, 0.109),
         "ear-round" => (0.151, 0.079),
@@ -347,7 +370,7 @@ pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> 
     let inward = normalize_or(sub(thumb_hint, scale(forward, dot(thumb_hint, forward))), right);
     let palm = scale(cross(inward, forward), side);
     let point = |[x, y, z]: V3| add(add(scale(inward, x), scale(palm, y)), scale(forward, z));
-    let coat = lerp3(primary, secondary, 0.82);
+    let coat = lerp3(primary, secondary, 0.76);
     let pad = lerp3(coat, [0.81, 0.40, 0.29], 0.79);
     let mut m = BakedMesh::empty();
     // Orient the palm, digits and pads in the same wrist frame. Fingers
@@ -372,10 +395,11 @@ pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> 
         part.recompute_bounds();
         m.append(&part);
     };
-    oval([0., 0., 0.45], [1.16, 0.81, 1.32], 0., 0., coat);
+    oval([0., 0., 0.52], [1.21, 0.80, 1.34], 0., 0., coat);
     oval([0., 0.64, 0.59], [0.68, 0.18, 0.54], 0., 0., pad);
     for (x, reach) in [(-0.87, 1.64), (-0.32, 1.87), (0.29, 1.98), (0.87, 1.78)] {
-        oval([x, 0.11, reach], [0.344, 0.39, 0.93], 0.28, 0.12 * x, coat);
+        oval([x, 0.11, reach], [0.365, 0.406, 0.91], 0.28, 0.12 * x, coat);
+        oval([x * 1.07, -0.117, reach + 0.531], [0.191, 0.096, 0.241], 0.39, 0.11 * x, lerp3(coat, primary, 0.32));
         oval([x * 1.05, 0.49, reach + 0.29], [0.225, 0.126, 0.341], 0.08, 0.18 * x, pad);
     }
     oval([1.20, 0.23, 0.74], [0.42, 0.42, 0.74], 0.39, 0.83, coat);

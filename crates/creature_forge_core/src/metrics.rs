@@ -1,8 +1,7 @@
-//! Game-agnostic physical morphology metrics derived directly from blueprint geometry.
+//! Optional, illustrative estimates for experiments with procedural shapes.
 //!
-//! Any game (including A-Life) can map these objective physical measurements into its own
-//! biology, movement, perception, or RPG trade-off formulas without coupling the core
-//! creature creator to any single game's rules.
+//! The default library, editor and renderer never request this feature.
+//! These heuristics do not measure survival or predict gameplay capabilities.
 
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +71,7 @@ pub struct MorphologyMetrics {
     pub lift_score: f32,
     /// Normalized `[0.0, 1.0]` overall metabolic cost index derived from mass + organ upkeep.
     pub metabolic_cost_index: f32,
-    /// Spore-style complexity points used by spine nodes, parts, and limb segments.
+    /// Example complexity points for spine nodes, parts and limb segments.
     pub complexity_points: u16,
     /// Complexity meter budget (default `100`).
     pub complexity_budget: u16,
@@ -232,7 +231,7 @@ pub fn analyze_morphology(blueprint: &CreatureBlueprint, catalog: &PartCatalog) 
     // Guard center_of_mass to remain finite.
     let com_safe = if sub(com, [0.0; 3]).iter().all(|v| v.is_finite()) { com } else { [0.0, height_m * 0.5, 0.0] };
 
-    // Compute Spore-style complexity points (budget = 100).
+    // Example complexity points (budget = 100).
     let spine_cost: u32 = match &blueprint.core {
         BodyCore::SdfSpine { nodes, .. } => nodes.len() as u32 * 3,
         BodyCore::RiggedBase { .. } => 14,

@@ -477,6 +477,44 @@ impl SpineSdf {
     }
 
     /// Resolve a blueprint anchor (plus symmetry) into 1 or 2 concrete surface points.
+    pub fn cage_anchor(&self, p: [f32; 3], normal: [f32; 3]) -> AttachmentAnchor {
+        let mut best = f32::INFINITY;
+        let mut u = 0.;
+        for (i, pair) in self.nodes.windows(2).enumerate() {
+            let axis = sub(pair[1].position, pair[0].position);
+            let v = sub(p, pair[0].position);
+            let t = (dot(axis, v) / dot(axis, axis).max(1e-9)).clamp(0., 1.);
+            let d = len(sub(v, scale(axis, t)));
+            if d < best {
+                best = d;
+                u = (i as f32 + t) / (self.nodes.len() - 1) as f32;
+            }
+        }
+        let (center, r, roll, _) = self.cage_frame(u);
+        let unroll = |[x, y, z]: [f32; 3]| {
+            let (s, c) = roll.sin_cos();
+            [c * x - s * z, y, s * x + c * z]
+        };
+        let d = unroll(sub(p, center));
+        AttachmentAnchor::Cage { u, offset: std::array::from_fn(|i| d[i] / r[i].max(0.001)), normal: unroll(normal) }
+    }
+
+    fn cage_frame(&self, u: f32) -> ([f32; 3], [f32; 3], f32, u8) {
+        if self.nodes.len() < 2 {
+            return ([0.; 3], [1.; 3], 0., 0);
+        }
+        let a = u.clamp(0., 1.) * (self.nodes.len() - 1) as f32;
+        let j = (a as usize).min(self.nodes.len() - 2);
+        let t = a - j as f32;
+        let (p, q) = (&self.nodes[j], &self.nodes[j + 1]);
+        (
+            lerp3(p.position, q.position, t),
+            scale(lerp3(p.stretch, q.stretch, t), lerp(p.radius, q.radius, t)),
+            lerp(p.roll_rad, q.roll_rad, t),
+            j as u8,
+        )
+    }
+
     pub fn resolve_anchor(&self, anchor: &AttachmentAnchor, symmetry: SymmetryMode) -> Vec<ResolvedAttachmentPoint> {
         self.resolve_anchor_scaled(anchor, symmetry, [1.0, 1.0, 1.0])
     }
@@ -524,6 +562,23 @@ impl SpineSdf {
                     pos[0] = 0.0;
                 }
                 ResolvedAttachmentPoint { position: pos, normal, spine_segment: seg_idx as u8, mirrored: false }
+            }
+            AttachmentAnchor::Cage { u, offset, normal } => {
+                let (center, r, roll, spine_segment) = self.cage_frame(*u);
+                let rotate = |[x, y, z]: [f32; 3]| {
+                    let (s, c) = roll.sin_cos();
+                    [c * x + s * z, y, -s * x + c * z]
+                };
+                let mut position = add(center, rotate(std::array::from_fn(|i| r[i] * offset[i])));
+                if symmetry == SymmetryMode::Centerline {
+                    position[0] = 0.;
+                }
+                ResolvedAttachmentPoint {
+                    position,
+                    normal: normalize_or(rotate(*normal), [0., 0., 1.]),
+                    spine_segment,
+                    mirrored: false,
+                }
             }
             AttachmentAnchor::BoneSocket { socket, local_offset } => {
                 let mut pos = add(canonical_socket_position(socket), *local_offset);
@@ -650,7 +705,7 @@ fn ray_aabb_intersect(origin: [f32; 3], dir: [f32; 3], bmin: [f32; 3], bmax: [f3
     }
 }
 
-/// Canonical fallback socket offsets in A-Life's RHS Y-up `-Z` forward space.
+/// Canonical fallback socket offsets in right-handed Y-up `-Z` forward space.
 pub fn canonical_socket_position(socket: &str) -> [f32; 3] {
     match socket {
         "import" => [0.; 3],

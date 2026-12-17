@@ -2,20 +2,32 @@
 name = "bevy_creature_forge"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Procedural creature rendering and an optional visual editor for Bevy"
 
 [features]
 default = ["editor"]
-editor = ["dep:tiny-skia", "dep:png", "dep:rfd", "dep:serde_json", "bevy/default_app", "bevy/default_platform", "bevy/bevy_gizmos", "bevy/bevy_gizmos_render", "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_text", "bevy/bevy_sprite", "bevy/bevy_sprite_render", "bevy/bevy_picking", "bevy/ui_picking", "bevy/mesh_picking", "bevy/default_font", "bevy/png", "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/zstd_c"]
+window = [
+    "bevy/default_app", "bevy/default_platform", "bevy/png",
+    "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/zstd_c",
+]
+editor = [
+    "window", "dep:tiny-skia", "dep:png", "dep:rfd", "dep:serde_json",
+    "bevy/bevy_gizmos", "bevy/bevy_gizmos_render",
+    "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_text",
+    "bevy/bevy_sprite", "bevy/bevy_sprite_render", "bevy/bevy_picking",
+    "bevy/ui_picking", "bevy/mesh_picking", "bevy/default_font",
+]
 
 [dependencies]
 blake3 = "1.8"
 creature_forge_core = { version = "0.1.0", path = "../creature_forge_core" }
-tiny-skia = {version = "0.11", default-features = false, features = ["std","simd"], optional = true}
-png = {version = "0.18", optional = true}
-rfd = {version = "0.15.4", optional = true}
-serde_json = {version = "1", optional = true}
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+png = { version = "0.18", optional = true }
+rfd = { version = "0.15.4", optional = true }
+serde_json = { version = "1", optional = true }
 bevy = { version = "0.18", default-features = false, features = [
+    "bevy_log",
     "bevy_core_pipeline",
     "bevy_render",
     "bevy_pbr",
@@ -28,4 +40,8 @@ required-features = ["editor"]
 
 [[example]]
 name = "herd"
-required-features = ["editor"]
+required-features = ["window"]
+
+[[example]]
+name = "host"
+required-features = ["window"]

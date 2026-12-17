@@ -1,4 +1,4 @@
-//! Standalone Spore-style 3D Creature Studio example.
+//! Standalone 3D Creature Studio example.
 //!
 //! Run interactively:
 //!   cargo run -p bevy_creature_forge --example studio
@@ -41,6 +41,49 @@ fn main() {
     let smoke = args.iter().any(|a| a == "--smoke");
     let showcase_dir = args.windows(2).find(|w| w[0] == "--capture-showcase").map(|w| PathBuf::from(&w[1]));
 
+    let input = args.windows(2).find(|w| w[0] == "--open").map(|w| PathBuf::from(&w[1]));
+    let capture = args.windows(2).find(|w| w[0] == "--capture").map(|w| PathBuf::from(&w[1]));
+    let window_size = args
+        .windows(2)
+        .find(|w| w[0] == "--size")
+        .and_then(|w| {
+            let (x, y) = w[1].split_once('x')?;
+            Some((x.parse::<u32>().ok()?.clamp(480, 4096), y.parse::<u32>().ok()?.clamp(320, 4096)))
+        })
+        .unwrap_or((1280, 760));
+    let mut initial_blueprint = if let Some(path) = &input {
+        bevy_creature_forge::open_blueprint(path).unwrap_or_else(|e| {
+            eprintln!("Could not open {} • {e}", path.display());
+            std::process::exit(2)
+        })
+    } else {
+        match args.windows(2).find(|w| w[0] == "--starter").map(|w| w[1].as_str()) {
+            None | Some("biped") => CreatureBlueprint::preset_biped(),
+            Some("quadruped") => CreatureBlueprint::preset_quadruped(),
+            Some("serpent") => CreatureBlueprint::preset_serpent(),
+            Some("glider") => CreatureBlueprint::preset_glider(),
+            Some("blank") => CreatureBlueprint::preset_blank(),
+            _ => {
+                eprintln!("Choose biped, quadruped, serpent, glider or blank");
+                std::process::exit(2)
+            }
+        }
+    };
+    if let Some(path) = args.windows(2).find(|w| w[0] == "--export").map(|w| PathBuf::from(&w[1])) {
+        if path.exists() {
+            eprintln!("Choose an unused destination. {} already exists", path.display());
+            std::process::exit(2)
+        }
+        if initial_blueprint.variants.is_none() {
+            initial_blueprint.auto_generate_variants();
+        }
+        if let Err(e) = bevy_creature_forge::save_blueprint(&initial_blueprint, &path) {
+            eprintln!("Could not write {} • {e}", path.display());
+            std::process::exit(2)
+        }
+        return;
+    }
+    let smoke = smoke || capture.is_some();
     let mut app = App::new();
     // Automated runs can reach the first screenshot (or exit) before async
     // mesh pipelines are ready, especially with a cold driver cache.
@@ -51,19 +94,39 @@ fn main() {
     app.add_plugins(plugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "Creature Forge Studio".into(),
-            resolution: (1280, 760).into(),
+            resolution: window_size.into(),
             visible: !smoke && showcase_dir.is_none(),
             ..default()
         }),
         ..default()
     }))
     .add_plugins(CreatureForgeRuntimePlugin::default())
-    .add_plugins(CreatureForgeEditorPlugin {
-        initial_blueprint: CreatureBlueprint::preset_biped(),
-        save_path: PathBuf::from("creature_blueprint.json"),
-    });
+    .add_plugins(CreatureForgeEditorPlugin { initial_blueprint, save_path: PathBuf::from("creature_blueprint.json") });
 
-    if let Some(dir) = showcase_dir {
+    {
+        let mut state = app.world_mut().resource_mut::<StudioState>();
+        if input.is_some() {
+            state.frame_subject();
+        }
+        if args.iter().any(|a| a == "--clean") {
+            state.show_controls(false);
+        }
+    }
+    if let Some(path) = capture {
+        app.insert_resource(SmokeGuard { frames_remaining: 48 }).add_systems(
+            Update,
+            move |mut commands: Commands, mut guard: ResMut<SmokeGuard>, mut exit: MessageWriter<AppExit>| {
+                if guard.frames_remaining == 24 {
+                    commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path.clone()));
+                }
+                if guard.frames_remaining == 0 {
+                    exit.write(AppExit::Success);
+                } else {
+                    guard.frames_remaining -= 1;
+                }
+            },
+        );
+    } else if let Some(dir) = showcase_dir {
         let _ = std::fs::create_dir_all(&dir);
         app.insert_resource(ShowcaseRunner { out_dir: dir, step: 0, wait_frames: 8 })
             .add_systems(Update, run_showcase_capture);
@@ -140,9 +203,9 @@ fn run_showcase_capture(
             driver.time_sec = 0.0;
             driver.paused = true;
             orbit.yaw = std::f32::consts::PI - 0.52;
-            orbit.pitch = 0.14;
-            orbit.distance = 2.95;
-            orbit.target = Vec3::new(0.0, 0.64, 0.0);
+            orbit.pitch = 0.055;
+            orbit.distance = 2.94;
+            orbit.target = Vec3::new(0.04, 0.64, 0.07);
             runner.wait_frames = 10;
             runner.step = 1;
         }
@@ -166,8 +229,8 @@ fn run_showcase_capture(
             driver.time_sec = 0.4;
             driver.paused = true;
             orbit.yaw = std::f32::consts::PI - 0.38;
-            orbit.pitch = 0.12;
-            orbit.distance = 2.85;
+            orbit.pitch = 0.055;
+            orbit.distance = 2.98;
             orbit.target = Vec3::new(0.0, 0.65, 0.0);
             runner.wait_frames = 10;
             runner.step = 3;
@@ -353,6 +416,34 @@ fn run_showcase_capture(
         13 | 15 | 17 | 19 => {
             let names = ["07_wave_detail.png", "08_half_blink.png", "09_closed_lids.png", "10_portrait.png"];
             let path = runner.out_dir.join(names[(runner.step - 13) / 2]);
+            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+            runner.wait_frames = 9;
+            runner.step += 1;
+        }
+        20 | 22 | 24 | 26 | 28 => {
+            use bevy_creature_forge::StudioTool;
+            if runner.step == 20 {
+                *orbit = StudioOrbitCamera::default();
+                state.selected_attachment = Some(2);
+                state.select_tool(StudioTool::Rotate);
+                driver.time_sec = 0.25;
+            } else if runner.step == 22 {
+                state.select_tool(StudioTool::Morph);
+            } else if runner.step == 24 {
+                state.select_tool(StudioTool::Body);
+            } else if runner.step == 26 {
+                state.open_gallery(true);
+            } else {
+                state.test_drive(true, true);
+                orbit.yaw = std::f32::consts::PI - 0.25;
+                driver.activity = AnimationActivity::Signaling;
+            }
+            runner.wait_frames = 12;
+            runner.step += 1;
+        }
+        21 | 23 | 25 | 27 | 29 => {
+            let names = ["11_rotate.png", "12_morph.png", "13_spine.png", "14_gallery.png", "15_drive.png"];
+            let path = runner.out_dir.join(names[(runner.step - 21) / 2]);
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
             runner.wait_frames = 9;
             runner.step += 1;

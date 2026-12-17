@@ -93,14 +93,14 @@ impl SpineNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BodyCore {
-    /// Spore-style smooth-blended metaball/capsule spine meshed via Surface Nets.
+    /// Smooth-blended capsule spine meshed via Surface Nets.
     SdfSpine {
         nodes: Vec<SpineNode>,
         #[serde(default = "default_smooth_k")]
         smooth_k: f32,
     },
-    /// Game-provided rigged character base (e.g. A-Life Hearthling / GeneForge)
-    /// supporting modular slot swapping, bone proportion sculpting, and snap-on attachments.
+    /// Slot and bone metadata for hosts with a custom rig. The built-in
+    /// renderer uses a simple fallback body for these blueprints.
     RiggedBase {
         base_id: String,
         #[serde(default)]
@@ -149,6 +149,9 @@ pub enum AttachmentAnchor {
         #[serde(default = "default_embed_depth")]
         embed_depth: f32,
     },
+    /// Position relative to a section of the editable spine. Used for a
+    /// precise surface hit on a converted mesh, even off the fitted SDF.
+    Cage { u: f32, offset: [f32; 3], normal: [f32; 3] },
     /// Anchored to a named socket/bone on a `RiggedBase` (or canonical socket name).
     BoneSocket {
         socket: String,
@@ -180,6 +183,9 @@ pub enum EndEffectorKind {
     Club,
     Flipper,
     Tip,
+    Talon,
+    Webbed,
+    Pad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -253,6 +259,23 @@ pub struct ModularAttachment {
 }
 
 impl ModularAttachment {
+    /// Resolve region overrides after the coat pattern. Masked coats carry
+    /// the secondary pigment onto ears, eyelids, hands and walking limbs.
+    pub fn coat(&self, base: &CoatAppearance) -> CoatAppearance {
+        let mut coat = self.design.coat(base);
+        if coat.pattern == CoatPattern::Mask
+            && self.design.pigment.is_none()
+            && matches!(
+                self.role,
+                PartRole::VisionOrgan | PartRole::HearingOrgan | PartRole::ManipulatorLimb | PartRole::LocomotionLimb
+            )
+        {
+            coat.primary_rgb = base.secondary_rgb;
+            coat.secondary_rgb = base.secondary_rgb.map(|v| (v as f32 * 0.65).round() as u8);
+        }
+        coat
+    }
+
     pub fn instance_count(&self) -> usize {
         match self.symmetry {
             SymmetryMode::BilateralX => 2,
@@ -534,6 +557,16 @@ impl CreatureBlueprint {
                         return Err(BlueprintError::InvalidAttachment { id: att.id, field: "anchor.embed_depth" });
                     }
                 }
+                AttachmentAnchor::Cage { u, offset, normal } => {
+                    if !(0.0..=1.).contains(u)
+                        || !all_finite(*offset)
+                        || offset.iter().any(|v| v.abs() > 256.)
+                        || !all_finite(*normal)
+                        || len(*normal) < 1.0e-5
+                    {
+                        return Err(BlueprintError::InvalidAttachment { id: att.id, field: "anchor.cage" });
+                    }
+                }
                 AttachmentAnchor::BoneSocket { socket, local_offset } => {
                     if !is_valid_identifier(socket) {
                         return Err(BlueprintError::InvalidAttachment { id: att.id, field: "anchor.socket" });
@@ -662,6 +695,9 @@ impl CreatureBlueprint {
         hasher.update(&(sorted_attachments.len() as u32).to_le_bytes());
         for att in sorted_attachments {
             if !att.design.is_empty() {
+                if att.design.flipped {
+                    hasher.update(b"reflect-x");
+                }
                 hasher.update(b"part_design");
                 hasher.update(&[att.design.surface.map_or(255, |s| s as u8), att.design.pigment.is_some() as u8]);
                 if let Some(rgb) = att.design.pigment {
@@ -692,6 +728,13 @@ impl CreatureBlueprint {
                         hash_f32(&mut hasher, c);
                     }
                     hash_f32(&mut hasher, *embed_depth);
+                }
+                AttachmentAnchor::Cage { u, offset, normal } => {
+                    hasher.update(&[3]);
+                    hash_f32(&mut hasher, *u);
+                    for f in offset.iter().chain(normal) {
+                        hash_f32(&mut hasher, *f);
+                    }
                 }
                 AttachmentAnchor::BoneSocket { socket, local_offset } => {
                     hasher.update(&[1u8]);
@@ -764,7 +807,9 @@ impl CreatureBlueprint {
     }
 
     pub fn next_attachment_id(&self) -> u32 {
-        self.attachments.iter().map(|a| a.id).max().unwrap_or(0).saturating_add(1)
+        self.attachments.iter().map(|a| a.id).max().unwrap_or(0).checked_add(1).unwrap_or_else(|| {
+            (1..=MAX_ATTACHMENTS as u32 + 1).find(|id| self.attachments.iter().all(|a| a.id != *id)).unwrap_or(1)
+        })
     }
 
     /// Exact runtime instance count spawned for `att`, accounting for parent limb multiplicity
@@ -1010,7 +1055,7 @@ impl CreatureBlueprint {
         });
     }
 
-    /// Upright Spore-style bipedal creature inspired by A-Life's Hearthlings.
+    /// Upright biped with a fox-like face and a plume tail.
     pub fn preset_biped() -> Self {
         Self {
             design: Default::default(),
@@ -1146,7 +1191,7 @@ impl CreatureBlueprint {
         }
     }
 
-    /// Four-legged grazing/stalking Spore-style quadruped preset.
+    /// Four-legged quadruped with a long tail.
     pub fn preset_quadruped() -> Self {
         Self {
             design: Default::default(),
@@ -1296,32 +1341,33 @@ impl CreatureBlueprint {
         Self {
             design: Default::default(),
             schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
-            name: "Moss Glider".into(),
+            name: "Moss Adder".into(),
             core: BodyCore::SdfSpine {
                 nodes: vec![
-                    SpineNode::new([0.0, 0.14, 0.72], 0.07),
-                    SpineNode::new([0.0, 0.16, 0.36], 0.12),
-                    SpineNode::new([0.0, 0.18, 0.00], 0.15),
+                    SpineNode::new([0.0, 0.105, 1.02], 0.046).with_stretch([1.0, 1.0, 1.6]),
+                    SpineNode::new([0.0, 0.11, 0.68], 0.075),
+                    SpineNode::new([0.0, 0.13, 0.36], 0.12),
+                    SpineNode::new([0.0, 0.155, 0.00], 0.15),
                     SpineNode::new([0.0, 0.24, -0.34], 0.14),
                     SpineNode::new([0.0, 0.40, -0.60], 0.12),
                     SpineNode::new([0.0, 0.46, -0.82], 0.15).with_stretch([1.1, 0.85, 1.25]),
                 ],
-                smooth_k: 0.12,
+                smooth_k: 0.083,
             },
             attachments: vec![
                 ModularAttachment {
                     design: Default::default(),
                     id: 1,
-                    part_id: "eye-wide".into(),
+                    part_id: "eye-slit".into(),
                     role: PartRole::VisionOrgan,
                     anchor: AttachmentAnchor::SdfSurface {
-                        spine_segment: 4,
+                        spine_segment: 5,
                         t: 0.90,
-                        radial_dir: [0.62, 0.36, -0.69],
+                        radial_dir: [0.75, 0.44, -0.50],
                         embed_depth: 0.02,
                     },
                     symmetry: SymmetryMode::BilateralX,
-                    scale: [0.95, 0.95, 0.95],
+                    scale: [0.82, 0.83, 0.81],
                     rotation_xyz: [0.0, 0.0, 0.0],
                     limb_chain: None,
                 },
@@ -1331,7 +1377,7 @@ impl CreatureBlueprint {
                     part_id: "crest-dorsal".into(),
                     role: PartRole::ArmorOrOrnament,
                     anchor: AttachmentAnchor::SdfSurface {
-                        spine_segment: 2,
+                        spine_segment: 3,
                         t: 0.50,
                         radial_dir: [0.0, 1.0, 0.0],
                         embed_depth: 0.03,
@@ -1339,6 +1385,22 @@ impl CreatureBlueprint {
                     symmetry: SymmetryMode::Centerline,
                     scale: [0.9, 1.1, 1.4],
                     rotation_xyz: [0.0, 0.0, 0.0],
+                    limb_chain: None,
+                },
+                ModularAttachment {
+                    design: Default::default(),
+                    id: 3,
+                    part_id: "mouth-fangs".into(),
+                    role: PartRole::Mouth,
+                    anchor: AttachmentAnchor::SdfSurface {
+                        spine_segment: 5,
+                        t: 0.96,
+                        radial_dir: [0., -0.19, -0.98],
+                        embed_depth: 0.066,
+                    },
+                    symmetry: SymmetryMode::Centerline,
+                    scale: [1.02, 0.73, 0.91],
+                    rotation_xyz: [-0.09, 0., 0.],
                     limb_chain: None,
                 },
             ],
@@ -1357,7 +1419,93 @@ impl CreatureBlueprint {
         }
     }
 
-    /// Hearthling / GeneForge hybrid preset combining a rigged base with modular attachments.
+    /// An empty, fully editable body for building a new silhouette.
+    pub fn preset_blank() -> Self {
+        Self {
+            name: "Clay".into(),
+            core: BodyCore::SdfSpine {
+                nodes: vec![
+                    SpineNode::new([0., 0.28, 0.30], 0.198),
+                    SpineNode::new([0., 0.29, 0.045], 0.234),
+                    SpineNode::new([0., 0.315, -0.185], 0.186),
+                    SpineNode::new([0., 0.38, -0.33], 0.152),
+                ],
+                smooth_k: 0.09,
+            },
+            attachments: Vec::new(),
+            coat: CoatAppearance {
+                primary_rgb: [118, 188, 189],
+                secondary_rgb: [58, 105, 141],
+                accent_rgb: [244, 230, 175],
+                pattern: CoatPattern::BellyFade,
+                surface: SurfaceTexture::SmoothSkin,
+                ..Default::default()
+            },
+            ..Self::preset_biped()
+        }
+    }
+
+    /// A scaled glider with paired wings, ornamental horns and talons.
+    pub fn preset_glider() -> Self {
+        let mut bp = Self::preset_quadruped();
+        bp.name = "Reef Glider".into();
+        bp.coat = CoatAppearance {
+            primary_rgb: [40, 154, 162],
+            secondary_rgb: [33, 61, 112],
+            accent_rgb: [255, 205, 99],
+            iris_rgb: [247, 170, 59],
+            pattern: CoatPattern::Dappled,
+            surface: SurfaceTexture::Scales,
+            belly_patch: 0.86,
+            marking_density: 0.82,
+            fur_fluff: 0.,
+        };
+        if let BodyCore::SdfSpine { nodes, .. } = &mut bp.core {
+            nodes[4].position[1] += 0.095;
+            nodes[3].position[1] += 0.035;
+            nodes[4].stretch = [1.13, 1.06, 1.13];
+        }
+        for a in &mut bp.attachments {
+            match a.role {
+                PartRole::VisionOrgan => a.part_id = "eye-slit".into(),
+                PartRole::Mouth => a.part_id = "mouth-beak".into(),
+                PartRole::HearingOrgan => {
+                    a.part_id = "ear-frill".into();
+                    a.scale = [1.05, 1.3, 0.73];
+                }
+                PartRole::LocomotionLimb => {
+                    if let Some(chain) = &mut a.limb_chain {
+                        chain.end_effector = EndEffectorKind::Talon;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, role, segment, t, normal, size) in [
+            ("wing-bat", PartRole::WingOrFin, 1, 0.83, [0.84, 0.52, 0.19], [1.87, 1.41, 2.23]),
+            ("horn-curved", PartRole::ArmorOrOrnament, 3, 0.83, [0.31, 0.92, 0.20], [0.65, 0.70, 0.68]),
+        ] {
+            bp.attachments.push(ModularAttachment {
+                design: Default::default(),
+                id: bp.next_attachment_id(),
+                part_id: id.into(),
+                role,
+                anchor: AttachmentAnchor::SdfSurface {
+                    spine_segment: segment,
+                    t,
+                    radial_dir: normal,
+                    embed_depth: 0.032,
+                },
+                symmetry: SymmetryMode::BilateralX,
+                scale: size,
+                rotation_xyz: [0.; 3],
+                limb_chain: None,
+            });
+        }
+        bp
+    }
+
+    /// A legacy socket-based foundation for hosts with their own rig.
     pub fn preset_hearthling_hybrid() -> Self {
         let mut slots = BTreeMap::new();
         slots.insert("head".into(), "family-0".into());

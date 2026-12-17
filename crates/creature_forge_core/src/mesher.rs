@@ -122,8 +122,62 @@ pub fn bake_body_mesh(blueprint: &CreatureBlueprint, config: MeshConfig) -> Bake
     } else {
         bake_sdf_surface_nets(&sdf, &blueprint.coat, config)
     };
+    let patches = mask_patches(blueprint, &sdf);
+    apply_mask(&patches, &blueprint.coat, &mut baked);
     blueprint.design.apply_paint(&mut baked);
     baked
+}
+
+/// Surface markings are local to the eyes and limb roots. Their resolved
+/// positions affect pigmentation only, leaving the underlying field reusable.
+pub fn mask_patches(bp: &CreatureBlueprint, sdf: &SpineSdf) -> Vec<([f32; 3], [f32; 3])> {
+    let mut out = Vec::new();
+    if bp.coat.pattern != CoatPattern::Mask {
+        return out;
+    }
+    let bare = SpineSdf::from_blueprint_spine_only(bp);
+    for a in &bp.attachments {
+        let eye = a.role == PartRole::VisionOrgan;
+        if !eye && !matches!(a.role, PartRole::ManipulatorLimb | PartRole::LocomotionLimb) {
+            continue;
+        }
+        let field = if eye { sdf } else { &bare };
+        for p in field.resolve_anchor_scaled(&a.anchor, a.symmetry, a.scale) {
+            let mut origin = p.position;
+            let r = if eye {
+                origin = add(origin, scale(p.normal, 0.025 * a.scale[2]));
+                origin[0] += p.normal[0] * 0.032;
+                origin[1] -= 0.012;
+                [0.087 * a.scale[0], 0.099 * a.scale[1], 0.097 * a.scale[2]]
+            } else {
+                let r = a.limb_chain.as_ref().and_then(|l| l.segments.first()).map_or(0.06, |s| s.start_radius);
+                let r = r * a.scale.iter().sum::<f32>() / 3.;
+                [r * 1.98, r * 1.89, r * 2.14]
+            };
+            out.push((origin, r));
+        }
+    }
+    out
+}
+
+pub fn apply_mask(patches: &[([f32; 3], [f32; 3])], coat: &CoatAppearance, mesh: &mut BakedMesh) {
+    if patches.is_empty() {
+        return;
+    }
+    let ink = rgb_u8_to_srgb_f32(coat.secondary_rgb);
+    let falloff = 0.78 + 0.36 * coat.marking_density;
+    for (&p, color) in mesh.positions.iter().zip(&mut mesh.colors) {
+        let mut amount = 0_f32;
+        for &(center, radii) in patches {
+            let d = sub(p, center);
+            let radius = len(std::array::from_fn(|i| d[i] / radii[i].max(0.01)));
+            let t = ((falloff + 0.23 - radius) / 0.47).clamp(0., 1.);
+            amount = amount.max(t * t * (3. - 2. * t));
+        }
+        for i in 0..3 {
+            color[i] += amount * (ink[i] - color[i]);
+        }
+    }
 }
 
 /// Core pure-Rust Surface Nets algorithm over a `SpineSdf`.
@@ -379,12 +433,9 @@ pub fn evaluate_coat_color(coat: &CoatAppearance, pos: [f32; 3], normal: [f32; 3
             ((a - thresh) / (1.0 - thresh).max(0.08)).clamp(0.0, 1.0) * dorsal
         }
         CoatPattern::Mask => {
-            // Panda / raccoon style face mask + shoulder/tail dark points.
-            let head_band = (1.0 - ((spine_u - 0.88).abs() * 7.5)).clamp(0.0, 1.0);
-            let shoulder_band = (1.0 - ((spine_u - 0.45).abs() * 6.5)).clamp(0.0, 1.0);
-            let base_band = (1.0 - (spine_u * 6.0)).clamp(0.0, 1.0);
-            let combined = head_band.max(shoulder_band * 0.92).max(base_band * 0.85);
-            combined * (0.5 + 0.5 * density)
+            // Dorsal cape. Face and limb markings follow the actual anchors.
+            let shoulder = 1. - smoothstep(0.065, 0.175, (spine_u - 0.51).abs());
+            shoulder * smoothstep(-0.62, 0.22, normal[2] + normal[0].abs() * 0.36) * (0.7 + 0.3 * density)
         }
     };
 
@@ -450,20 +501,8 @@ pub fn bake_fixed_part(part_id: &str, role: PartRole, coat: &CoatAppearance) -> 
         }
 
         // --- EARS (6) ---
-        "ear-pointed" | "ear-fennec" | "ear-round" | "ear-tuft" => anatomy::ear(part_id, primary, secondary),
-        "ear-floppy" => {
-            let mut m = bake_tapered_tube(
-                [0.0, 0.0, 0.0],
-                [0.0, -0.08, 0.16],
-                [0.035, 0.06],
-                [0.022, 0.075],
-                primary,
-                secondary,
-                10,
-            );
-            let tip = bake_ellipsoid([0.0, -0.09, 0.17], [0.028, 0.068, 0.055], secondary, 10, 6);
-            m.append(&tip);
-            m
+        "ear-pointed" | "ear-fennec" | "ear-round" | "ear-tuft" | "ear-floppy" => {
+            anatomy::ear(part_id, primary, secondary)
         }
         "ear-frill" => {
             let mut m = BakedMesh::empty();
@@ -1211,6 +1250,24 @@ pub fn bake_profiled_limb(
         };
         let (t_right, t_up, t_fwd) = basis_from_forward(tip_dir);
         let mut end_mesh = match chain.end_effector {
+            EndEffectorKind::Talon | EndEffectorKind::Webbed | EndEffectorKind::Pad => {
+                let id = match chain.end_effector {
+                    EndEffectorKind::Talon => "foot-talon",
+                    EndEffectorKind::Webbed => "foot-webbed",
+                    _ => "foot-pad",
+                };
+                let mut m = bake_fixed_part(id, PartRole::LocomotionLimb, coat);
+                // Turn the catalog's outward-facing +Z into model-forward.
+                // Seat the lowest pad at the same plane as the original paw.
+                let floor = m.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+                for p in &mut m.positions {
+                    *p = add(tip, scale([-p[0], p[1] - floor - 0.052, -p[2]], r / 0.052));
+                }
+                for n in &mut m.normals {
+                    *n = [-n[0], n[1], -n[2]];
+                }
+                m
+            }
             EndEffectorKind::Paw => {
                 let foot = lerp3(primary, secondary, 0.74);
                 let toes = lerp3(foot, accent, 0.16);
@@ -1357,6 +1414,29 @@ pub fn bake_profiled_limb(
     }
 
     mesh
+}
+
+/// Two shared knuckle pivots close the digits during a grip. Returns the
+/// bind positions of the extra joints appended after the wrist.
+pub fn bind_grip(mesh: &mut BakedMesh, joints: &[[f32; 3]], chain: &LimbChain, size: f32) -> Option<[[f32; 3]; 2]> {
+    let n = joints.len();
+    if n < 2 || chain.end_effector != EndEffectorKind::Hand {
+        return None;
+    }
+    let wrist = joints[n - 1];
+    let dir = normalize_or(sub(wrist, joints[n - 2]), [0., -1., 0.]);
+    let r = (chain.segments.last()?.end_radius * size).max(1e-5);
+    for ((p, i), w) in mesh.positions.iter().zip(&mut mesh.joint_indices).zip(&mut mesh.joint_weights) {
+        if i[0] as usize != n - 1 {
+            continue;
+        }
+        let t = crate::math::dot(sub(*p, wrist), dir) / r;
+        let a = ((t - 0.83) / 0.48).clamp(0., 1.);
+        let b = ((t - 1.56) / 0.48).clamp(0., 1.);
+        *i = [(n - 1) as u16, n as u16, (n + 1) as u16, 0];
+        *w = [1. - a, a - b, b, 0.];
+    }
+    Some([add(wrist, scale(dir, r * 1.04)), add(wrist, scale(dir, r * 1.82))])
 }
 
 /// Tag vertices with `uv.y = -1.0` so volumetric fur shells suppress cleanly on bare anatomy

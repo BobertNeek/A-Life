@@ -1,6 +1,6 @@
 //! Minimal zero-dependency 3D vector, quaternion, and smooth-SDF math helpers.
 //!
-//! Coordinate convention matches A-Life canonical creature space:
+//! Creature-space coordinate convention
 //! right-handed, `+Y` up, `-Z` forward, `+X` right.
 
 #[inline]

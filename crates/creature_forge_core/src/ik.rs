@@ -11,7 +11,7 @@ use crate::blueprint::{AttachmentAnchor, CreatureBlueprint, LimbChain, PartRole,
 use crate::math::{add, cross, distance, dot, len, lerp, lerp3, mirror_x, normalize_or, scale, sub};
 use crate::sdf::SpineSdf;
 
-/// High-level behavioral animation state (maps 1:1 to A-Life's `CreatureAnimationState`).
+/// High-level activity supplied by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationActivity {
@@ -285,14 +285,59 @@ pub fn solve_creature_pose(
     // 2. Solve limb chains (locomotion legs, manipulator arms, and flexible tails).
     let mut limbs = Vec::new();
     let mut leg_ordinal = 0usize;
-    let mut lowest_point_y = spine_positions
-        .iter()
-        .zip(nodes.iter())
-        .map(|(p, n)| p[1] - n.radius * n.stretch[1])
-        .fold(f32::INFINITY, f32::min);
+    // Measure support in the tilted pose. A rolled sleeping animal rests
+    // on its side. Imported cages can end well above the visible feet.
+    let [x, y, z, w] = crate::math::quat_from_euler_xyz(root_rotation_xyz);
+    let up = crate::math::quat_rotate([-x, -y, -z, w], [0., 1., 0.]);
+    let mut lowest_point_y = f32::INFINITY;
+    if let Some(body) = blueprint.design.source.as_ref().filter(|s| !s.contacts.is_empty() && nodes.len() >= 2) {
+        for p in body.contact_points() {
+            let (bind, _, index, t) = body.bind_point(p, nodes);
+            let delta = |i: usize| sub(spine_positions[i], nodes[i].position);
+            let posed = add(bind, lerp3(delta(index), delta(index + 1), t));
+            lowest_point_y = lowest_point_y.min(dot(posed, up));
+        }
+    } else {
+        for (p, n) in spine_positions.iter().zip(nodes) {
+            let (s, c) = n.roll_rad.sin_cos();
+            let local = [up[0] * c - up[2] * s, up[1], up[0] * s + up[2] * c];
+            let extent = n.radius * len(crate::math::mul_elem(local, n.stretch));
+            lowest_point_y = lowest_point_y.min(dot(*p, up) - extent);
+        }
+    }
 
     for att in &blueprint.attachments {
         let Some(chain) = &att.limb_chain else {
+            if let Some(source) = att.design.source.as_ref().filter(|s| !s.contacts.is_empty()) {
+                use crate::math::{attachment_frame_quat, mul_elem, quat_from_euler_xyz, quat_mul, quat_rotate};
+                let (lo, hi) = source
+                    .contact_points()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| (a.min(v[2]), b.max(v[2])));
+                for point in sdf.resolve_anchor_scaled(&att.anchor, att.symmetry, att.scale) {
+                    let mut euler = att.rotation_xyz;
+                    if point.mirrored {
+                        euler[1] *= -1.;
+                        euler[2] *= -1.;
+                    }
+                    let q = quat_mul(attachment_frame_quat(point.normal), quat_from_euler_xyz(euler));
+                    let sample = sdf.sample(point.position);
+                    let mut root = point.position;
+                    for (i, weight) in sample.joint_indices.into_iter().zip(sample.joint_weights) {
+                        let i = i as usize;
+                        if let Some(node) = nodes.get(i) {
+                            root = add(root, scale(sub(spine_positions[i], node.position), weight));
+                        }
+                    }
+                    for p in source.contact_points() {
+                        let mut p = att.design.contact(p, lo, hi);
+                        if point.mirrored {
+                            p = mirror_x(p);
+                        }
+                        let world = add(root, quat_rotate(q, mul_elem(p, att.scale)));
+                        lowest_point_y = lowest_point_y.min(dot(world, up));
+                    }
+                }
+            }
             continue;
         };
         let resolved = sdf.resolve_anchor_scaled(&att.anchor, att.symmetry, att.scale);
@@ -344,7 +389,8 @@ pub fn solve_creature_pose(
                     solve_fabrik(root, &seg_lengths, target, pole, 6)
                 }
                 PartRole::ManipulatorLimb => {
-                    let side_sign = if pt.mirrored { -1.0 } else { 1.0 };
+                    let side_sign =
+                        if root[0] < -1.0e-4 || root[0].abs() <= 1.0e-4 && pt.mirrored { -1.0 } else { 1.0 };
                     // Bend the waving elbow out and down, keeping the palm upright.
                     if activity == AnimationActivity::Signaling && !pt.mirrored {
                         pole = [0.8, -0.85, -0.28];
@@ -403,7 +449,7 @@ pub fn solve_creature_pose(
             if att.role == PartRole::LocomotionLimb {
                 if let Some(&tip) = joints.last() {
                     let tip_r = chain.segments.last().map_or(0.03, |s| s.end_radius * mean_scale);
-                    lowest_point_y = lowest_point_y.min(tip[1] - tip_r);
+                    lowest_point_y = lowest_point_y.min(dot(tip, up) - tip_r);
                 }
             }
 
@@ -411,16 +457,7 @@ pub fn solve_creature_pose(
         }
     }
 
-    let root_y_offset = if lowest_point_y.is_finite() {
-        let base_lift = ground_y - lowest_point_y;
-        match activity {
-            AnimationActivity::Sleeping => base_lift - 0.18,
-            AnimationActivity::Resting => base_lift - 0.08,
-            _ => base_lift,
-        }
-    } else {
-        0.0
-    };
+    let root_y_offset = if lowest_point_y.is_finite() { ground_y - lowest_point_y } else { 0.0 };
 
     SolvedCreaturePose { root_y_offset, root_rotation_xyz, spine_positions, limbs }
 }

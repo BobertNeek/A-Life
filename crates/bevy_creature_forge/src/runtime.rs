@@ -14,7 +14,7 @@ mod tests;
 use bevy::{gltf::GltfAssetLabel, light::NotShadowCaster, mesh::MeshTag, prelude::*};
 use creature_forge_core::{
     math, resolve_limb_joint_points, solve_creature_pose, AnimationActivity, AttachmentAnchor, CreatureBlueprint,
-    MeshConfig, MorphologyMetrics, PartCatalog, PartRole, SolvedCreaturePose, SpineSdf,
+    MeshConfig, PartCatalog, PartRole, SolvedCreaturePose, SpineSdf,
 };
 
 use crate::{
@@ -25,7 +25,12 @@ use crate::{
     },
 };
 
-/// Drop-in runtime plugin: bake, cache, spawn, and animate `CreatureBlueprint` entities.
+/// Order frame projection systems before this set in `PostUpdate` to drive
+/// creature animation on the same frame, before transform propagation.
+#[derive(SystemSet, Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub struct ForgePresentation;
+
+/// Bake, cache, spawn, and animate `CreatureBlueprint` entities.
 #[derive(Debug, Clone, Default)]
 pub struct CreatureForgeRuntimePlugin {
     pub mesh_config: MeshConfig,
@@ -37,8 +42,7 @@ impl Plugin for CreatureForgeRuntimePlugin {
         shells::install(app);
         app.insert_resource(CreatureRuntimeConfig { mesh_config: self.mesh_config })
             .init_resource::<CreatureMeshCache>()
-            .insert_resource(CreaturePartRegistry::starter())
-            .init_resource::<CreatureStatsFormatter>()
+            .init_resource::<CreaturePartRegistry>()
             .init_resource::<skin::Bindings>()
             .init_resource::<rebuild::Materials>()
             .add_observer(release_visual)
@@ -46,6 +50,7 @@ impl Plugin for CreatureForgeRuntimePlugin {
                 PostUpdate,
                 (rebuild::sync_creature_blueprints, animation::animate_creatures, animate_eyes)
                     .chain()
+                    .in_set(ForgePresentation)
                     .before(bevy::transform::TransformSystems::Propagate),
             );
     }
@@ -68,34 +73,16 @@ impl CreaturePartRegistry {
     }
 }
 
-type StatsCallback = dyn Fn(&CreatureBlueprint, &MorphologyMetrics) -> Vec<(String, String)> + Send + Sync;
-
-/// Optional game hook to append custom derived stats (e.g. A-Life biology or RPG stats)
-/// into the studio HUD without coupling `bevy_creature_forge` to any game crate.
-#[derive(Resource, Clone, Default)]
-pub struct CreatureStatsFormatter {
-    formatter: Option<Arc<StatsCallback>>,
-}
-
-impl CreatureStatsFormatter {
-    pub(crate) fn has_callback(&self) -> bool {
-        self.formatter.is_some()
-    }
-
-    pub fn with_formatter<F>(f: F) -> Self
-    where
-        F: Fn(&CreatureBlueprint, &MorphologyMetrics) -> Vec<(String, String)> + Send + Sync + 'static,
-    {
-        Self { formatter: Some(Arc::new(f)) }
-    }
-
-    pub fn format(&self, bp: &CreatureBlueprint, metrics: &MorphologyMetrics) -> Vec<(String, String)> {
-        match &self.formatter {
-            Some(f) => f(bp, metrics),
-            None => Vec::new(),
-        }
+impl Default for CreaturePartRegistry {
+    fn default() -> Self {
+        Self::starter()
     }
 }
+
+/// A host supplied an invalid blueprint. Forge holds the last valid pose and
+/// removes this component automatically when the document has been repaired.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct CreatureBuildError(pub creature_forge_core::BlueprintError);
 
 /// Attach this component to an entity with a `Transform` to instantiate a creature.
 #[derive(Component, Debug, Clone)]
@@ -198,7 +185,10 @@ fn lid_step(activity: AnimationActivity, time: f32) -> u8 {
 }
 
 fn animate_eyes(
-    roots: Query<(&CreatureBlueprintComponent, &CreatureAnimationDriver, &CreatureVisualRig)>,
+    roots: Query<
+        (&CreatureBlueprintComponent, &CreatureAnimationDriver, &CreatureVisualRig),
+        Without<CreatureBuildError>,
+    >,
     mut cache: ResMut<CreatureMeshCache>,
     mut eyes: Query<(&CreatureAttachmentMesh, &mut Eyelids, &mut Mesh3d)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -343,7 +333,7 @@ pub(crate) fn visual_transform(
     }
 }
 
-fn attachment_transform(
+pub(crate) fn attachment_transform(
     pos: [f32; 3],
     normal: [f32; 3],
     mirrored: bool,
@@ -369,6 +359,7 @@ fn release_visual(
     rigs: Query<&CreatureVisualRig>,
     mut commands: Commands,
 ) {
+    commands.entity(event.entity).try_remove::<CreatureBuildError>();
     if let Ok(rig) = rigs.get(event.entity) {
         commands.entity(rig.root).try_despawn();
         commands.entity(event.entity).try_remove::<CreatureVisualRig>();

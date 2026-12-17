@@ -57,15 +57,17 @@ fn reach(bp: &CreatureBlueprint, pose: &mut SolvedCreaturePose, driver: &Creatur
     limb.joints = creature_forge_core::solve_fabrik(limb.joints[0], &lengths, target.to_array(), pole, 6);
 }
 
+type AnimatedRoot<'a> = (
+    &'a CreatureBlueprintComponent,
+    &'a mut CreatureAnimationDriver,
+    &'a mut CreatureVisualRig,
+    Ref<'a, GlobalTransform>,
+    Option<Ref<'a, CreatureGround>>,
+);
+
 pub(super) fn animate_creatures(
     time: Res<Time>,
-    mut roots: Query<(
-        &CreatureBlueprintComponent,
-        &mut CreatureAnimationDriver,
-        &mut CreatureVisualRig,
-        Ref<GlobalTransform>,
-        Option<Ref<CreatureGround>>,
-    )>,
+    mut roots: Query<AnimatedRoot, Without<CreatureBuildError>>,
     mut transforms: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs().min(0.08);

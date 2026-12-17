@@ -13,10 +13,12 @@ pub(super) enum Finish {
     Hard(Handle<StandardMaterial>),
 }
 
+type ShellKey = (SurfaceTexture, u32, bool, [u32; 32]);
+
 #[derive(Resource, Default)]
 pub(super) struct Materials {
     surface: HashMap<(SurfaceTexture, u32), Handle<CreatureSurfaceMaterial>>,
-    shell: HashMap<(SurfaceTexture, u32, bool, [u32; 32]), Option<Handle<CreatureFurShellMaterial>>>,
+    shell: HashMap<ShellKey, Option<Handle<CreatureFurShellMaterial>>>,
 }
 
 #[derive(SystemParam)]
@@ -252,22 +254,26 @@ type RigInput<'a> = (
     &'a GlobalTransform,
     Option<&'a RenderTier>,
     Option<&'a mut CreatureVisualRig>,
+    Has<CreatureBuildError>,
 );
 
 pub(super) fn sync_creature_blueprints(
     mut bake: Baker,
     config: Res<CreatureRuntimeConfig>,
-    cameras: Query<(&GlobalTransform, Has<NoIndirectDrawing>), With<Camera3d>>,
+    cameras: Query<(&Camera, &GlobalTransform, Has<NoIndirectDrawing>), With<Camera3d>>,
     mut query: Query<RigInput>,
 ) {
     bake.cache.finish_jobs();
-    let instanced = !cameras.is_empty() && cameras.iter().all(|(_, direct)| direct);
-    for (owner, mut component, world, quality, mut previous) in &mut query {
+    let active = || cameras.iter().filter(|(camera, _, _)| camera.is_active);
+    let instanced = active().next().is_some() && active().all(|(_, _, direct)| direct);
+    for (owner, mut component, world, quality, mut previous, rejected) in &mut query {
+        if rejected && !component.is_changed() && !component.dirty {
+            continue;
+        }
         let mut tier = quality.copied().unwrap_or_default();
         if tier == RenderTier::Auto {
-            let distance = cameras
-                .iter()
-                .map(|(view, _)| view.translation().distance(world.translation()))
+            let distance = active()
+                .map(|(_, view, _)| view.translation().distance(world.translation()))
                 .reduce(f32::min)
                 .unwrap_or(1.);
             tier = RenderTier::choose(distance, previous.as_ref().map(|r| r.tier));
@@ -279,13 +285,18 @@ pub(super) fn sync_creature_blueprints(
             continue;
         }
         let bp = &component.blueprint;
+        if let Err(error) = bp.validate() {
+            error!("Ignored invalid creature {owner}: {error}");
+            component.bypass_change_detection().dirty = false;
+            bake.commands.entity(owner).insert(CreatureBuildError(error));
+            continue;
+        }
+        if rejected {
+            bake.commands.entity(owner).remove::<CreatureBuildError>();
+        }
         let digest = bp.visual_digest();
         if same && previous.as_ref().is_some_and(|r| r.last_digest == digest) && !bake.registry.is_changed() {
             component.bypass_change_detection().dirty = false;
-            continue;
-        }
-        if let Err(error) = bp.validate() {
-            error!("Ignored invalid creature: {error}");
             continue;
         }
         let sdf = SpineSdf::from_blueprint(bp);
@@ -323,7 +334,7 @@ pub(super) fn sync_creature_blueprints(
 
         for att in &bp.attachments {
             let id = &att.part_id;
-            let coat = att.design.coat(&bp.coat);
+            let coat = att.coat(&bp.coat);
             let (finish, grows) = bake.finish(att, &coat);
             let fur =
                 if grows && tier.layers() > 0 { bake.shell_material(&coat, [Vec4::ZERO; 8], instanced) } else { None };

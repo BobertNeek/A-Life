@@ -1,6 +1,6 @@
 //! Extensible modular part catalog (pure data, engine-agnostic).
 //!
-//! Ships with a 66-part starter procedural library organized into 11 Spore-style categories
+//! Ships with a 66-part procedural library organized into 11 categories
 //! (~6 parts per category): Mouths, Noses, Eyes, Ears, Hands, Legs, Feet, Horns, Shells,
 //! Tails/Wings, and Slime/Organic. Games can register additional `.glb` or custom parts.
 
@@ -71,7 +71,7 @@ impl PartCatalog {
         self.parts.is_empty()
     }
 
-    /// Built-in 66-part Spore-inspired starter library (~6 parts in every anatomical category).
+    /// Built-in 66-part starter library.
     pub fn starter_library() -> Self {
         let mut catalog = Self::empty();
         let mut add = |id: &str,

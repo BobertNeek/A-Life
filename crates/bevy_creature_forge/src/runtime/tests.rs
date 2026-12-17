@@ -59,6 +59,33 @@ fn shared_limb_handles_survive_motion_and_pause_without_owning_host_children() {
 }
 
 #[test]
+fn invalid_updates_hold_the_last_good_pose_and_recover_on_repair() {
+    let mut app = app();
+    let good = CreatureBlueprint::preset_biped();
+    let mut bad = good.clone();
+    bad.attachments.iter_mut().find_map(|a| a.limb_chain.as_mut()).unwrap().segments.clear();
+    let actor = app.world_mut().spawn(CreatureBlueprintComponent::new(bad.clone())).id();
+    app.update();
+    assert!(app.world().get::<CreatureBuildError>(actor).is_some());
+    assert!(app.world().get::<CreatureVisualRig>(actor).is_none());
+
+    app.world_mut().get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = good.clone();
+    app.update();
+    assert!(app.world().get::<CreatureBuildError>(actor).is_none());
+    let root = app.world().get::<CreatureVisualRig>(actor).unwrap().root;
+    let clock = app.world().get::<CreatureAnimationDriver>(actor).unwrap().time_sec;
+    app.world_mut().get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = bad;
+    app.update();
+    app.update();
+    assert!(app.world().get::<CreatureBuildError>(actor).is_some());
+    assert_eq!(app.world().get::<CreatureAnimationDriver>(actor).unwrap().time_sec, clock);
+    app.world_mut().get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = good;
+    app.update();
+    assert!(app.world().get::<CreatureBuildError>(actor).is_none());
+    assert_eq!(app.world().get::<CreatureVisualRig>(actor).unwrap().root, root);
+}
+
+#[test]
 fn tier_changes_preserve_host_and_rig_and_remove_distant_fur() {
     let mut app = app();
     let actor = app
@@ -66,6 +93,8 @@ fn tier_changes_preserve_host_and_rig_and_remove_distant_fur() {
         .spawn((CreatureBlueprintComponent::new(CreatureBlueprint::preset_biped()), RenderTier::Near))
         .id();
     app.world_mut().spawn((Camera3d::default(), bevy::render::view::NoIndirectDrawing));
+    // A disabled secondary view should not force ordinary shell entities.
+    app.world_mut().spawn((Camera3d::default(), Camera { is_active: false, ..default() }));
     app.update();
     let rig = app.world().get::<CreatureVisualRig>(actor).unwrap();
     let root = rig.root;

@@ -46,15 +46,28 @@ pub fn crossover_and_mutate(
         BodyCore::RiggedBase { .. } => None,
     };
 
-    let attachments =
+    let mut attachments =
         breed_attachments(&parent_a.attachments, &parent_b.attachments, max_segment, &mut rng, mut_rate, delta);
 
     let coat = breed_coat(parent_a.coat, parent_b.coat, &mut rng, mut_rate, delta, disc_rate);
 
     let name = breed_name(&parent_a.name, &parent_b.name, &mut rng);
 
+    // Keep one coherent imported cage and its markings. Avoid duplicating
+    // two entire scanned models in a child with a much smaller budget.
+    let design = if rng.chance(0.5) { parent_a.design.clone() } else { parent_b.design.clone() };
+    let mut remaining =
+        crate::MAX_SOURCE_VERTICES.saturating_sub(design.source.as_ref().map_or(0, |src| src.vertices.len()));
+    attachments.retain(|p| {
+        let n = p.design.source.as_ref().map_or(0, |src| src.vertices.len());
+        if n > remaining {
+            return false;
+        }
+        remaining -= n;
+        true
+    });
     let offspring = CreatureBlueprint {
-        design: parent_a.design.clone(),
+        design,
         schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
         name,
         core,
@@ -235,6 +248,8 @@ fn breed_attachments(
 
     let mut result = Vec::new();
     let mut next_id = 1u32;
+    let mut old_ids = BTreeMap::new();
+    let mut origins = Vec::new();
 
     for key in keys {
         let list_a = buckets_a.get(&key).map_or(&[][..], |v| v.as_slice());
@@ -245,8 +260,15 @@ fn breed_attachments(
             if result.len() >= MAX_ATTACHMENTS {
                 break;
             }
-            let chosen = match (list_a.get(idx), list_b.get(idx)) {
-                (Some(pa), Some(pb)) => Some(blend_attachment(pa, pb, max_segment, rng, mut_rate, delta)),
+            let pa = list_a.get(idx);
+            let pb = list_b.get(idx);
+            let side = match (pa, pb) {
+                (Some(_), Some(_)) => u8::from(!rng.chance(0.5)),
+                (None, _) => 1,
+                _ => 0,
+            };
+            let chosen = match (pa, pb) {
+                (Some(pa), Some(pb)) => Some(blend_attachment(pa, pb, max_segment, rng, mut_rate, delta, side == 0)),
                 (Some(p), None) | (None, Some(p)) => {
                     if rng.chance(0.55) {
                         Some(mutate_attachment(p, max_segment, rng, mut_rate, delta))
@@ -257,6 +279,14 @@ fn breed_attachments(
                 (None, None) => None,
             };
             if let Some(mut att) = chosen {
+                // The source side matters when both parents use the same IDs.
+                if let Some(a) = pa {
+                    old_ids.insert((0, a.id), next_id);
+                }
+                if let Some(b) = pb {
+                    old_ids.insert((1, b.id), next_id);
+                }
+                origins.push(side);
                 att.id = next_id;
                 next_id += 1;
                 result.push(att);
@@ -264,6 +294,28 @@ fn breed_attachments(
         }
     }
 
+    let inherited_chains = result
+        .iter()
+        .filter_map(|a| a.limb_chain.as_ref().map(|c| (a.id, c.segments.len())))
+        .collect::<BTreeMap<_, _>>();
+    for (part, side) in result.iter_mut().zip(origins) {
+        if let AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, radial_dir, .. } = &mut part.anchor {
+            if let Some((id, len)) =
+                old_ids.get(&(side, *parent_attachment_id)).and_then(|id| inherited_chains.get(id).map(|n| (*id, *n)))
+            {
+                *parent_attachment_id = id;
+                *segment_index = (*segment_index).min((len - 1) as u8);
+            } else {
+                // This parent limb was not inherited. Keep the ornament on the torso.
+                part.anchor = AttachmentAnchor::SdfSurface {
+                    spine_segment: max_segment.unwrap_or(0) / 2,
+                    t: 0.5,
+                    radial_dir: normalize_or(*radial_dir, [1., 0., 0.]),
+                    embed_depth: 0.03,
+                };
+            }
+        }
+    }
     result
 }
 
@@ -274,8 +326,8 @@ fn blend_attachment(
     rng: &mut SplitMix64,
     mut_rate: f32,
     delta: f32,
+    pick_a: bool,
 ) -> ModularAttachment {
-    let pick_a = rng.chance(0.5);
     let mut out = if pick_a { a.clone() } else { b.clone() };
     let w = rng.next_f32();
     out.scale = lerp3(a.scale, b.scale, w);
@@ -324,6 +376,7 @@ fn mutate_attachment(
             *radial_dir = normalize_or(*radial_dir, [0.0, 1.0, 0.0]);
             *embed_depth = embed_depth.clamp(-0.2, 0.2);
         }
+        AttachmentAnchor::Cage { .. } => {}
         AttachmentAnchor::BoneSocket { local_offset, .. } => {
             if rng.chance(mut_rate) {
                 for c in local_offset.iter_mut() {
@@ -331,17 +384,7 @@ fn mutate_attachment(
                 }
             }
         }
-        AttachmentAnchor::LimbJoint { radial_dir, .. } => {
-            // Convert limb-mounted attachments to a clean torso SdfSurface anchor during breeding
-            // since parent attachment IDs are reassigned; keeps 100% of bred blueprints valid.
-            let dir = normalize_or(*radial_dir, [1.0, 0.0, 0.0]);
-            att.anchor = AttachmentAnchor::SdfSurface {
-                spine_segment: max_segment.unwrap_or(0) / 2,
-                t: 0.5,
-                radial_dir: dir,
-                embed_depth: 0.03,
-            };
-        }
+        AttachmentAnchor::LimbJoint { .. } => {} // Reassigned after all limbs have been selected.
     }
 
     if let Some(chain) = &mut att.limb_chain {
@@ -462,5 +505,31 @@ fn breed_name(a: &str, b: &str, rng: &mut SplitMix64) -> String {
         let second_a = a.split_whitespace().last().unwrap_or("Child");
         format!("{first_b} {second_a}")
     };
-    combined.chars().take(60).collect()
+    let mut name = combined;
+    while name.len() > 64 {
+        name.pop();
+    }
+    name.trim_end().to_owned()
+}
+
+#[test]
+fn breeding_keeps_mounted_ornaments_and_valid_utf8_names() {
+    let mut p = CreatureBlueprint::preset_biped();
+    p.name = "🐺".repeat(16);
+    let mut a = p.attachments[0].clone();
+    a.id = p.next_attachment_id();
+    a.anchor = AttachmentAnchor::LimbJoint {
+        parent_attachment_id: 4,
+        segment_index: 1,
+        t: 0.6,
+        radial_dir: [1., 0., 0.],
+        parent_mirrored: false,
+    };
+    p.attachments.push(a);
+    p.validate().unwrap();
+    for seed in 0..40 {
+        let result = crossover_and_mutate(&p, &p, seed, BreedingConfig::default());
+        result.validate().unwrap();
+        assert!(result.attachments.iter().any(|a| matches!(a.anchor, AttachmentAnchor::LimbJoint { .. })));
+    }
 }

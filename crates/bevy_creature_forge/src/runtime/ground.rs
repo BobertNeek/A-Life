@@ -89,7 +89,7 @@ pub(super) fn plant(
             pole[0] *= -1.;
         }
         limb.joints = creature_forge_core::solve_fabrik(limb.joints[0], &lengths, target.to_array(), pole, 8);
-        let local = Vec3::from(model.matrix3.transpose() * hit.normal).normalize_or(Vec3::Y);
+        let local = (model.matrix3.transpose() * hit.normal).normalize_or(Vec3::Y);
         feet.insert(
             PartKey::Part(att.id, limb.mirrored),
             Quat::from_rotation_arc(Vec3::Y, local) * driver.foot_rotation,

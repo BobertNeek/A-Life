@@ -70,7 +70,7 @@ fn colors(h: &mut blake3::Hasher, c: &CoatAppearance) {
 fn part_key(id: &str, coat: &CoatAppearance, mirrored: bool, design: &PartDesign) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
     h.update(id.as_bytes());
-    h.update(&[mirrored as u8]);
+    h.update(&[mirrored as u8, design.flipped as u8]);
     colors(&mut h, coat);
     if id.starts_with("eye-") {
         h.update(&coat.iris_rgb);
@@ -148,6 +148,13 @@ impl CreatureMeshCache {
         }
         let geo = *digest.finalize().as_bytes();
         body_pigment(&mut digest, &bp.coat);
+        let patches = creature_forge_core::mesher::mask_patches(bp, sdf);
+        digest.update(&(patches.len() as u32).to_le_bytes());
+        for &(p, r) in &patches {
+            for n in p.into_iter().chain(r) {
+                digest.update(&n.to_le_bytes());
+            }
+        }
         for brush in &bp.design.paint {
             digest.update(&brush.rgb);
             digest.update(&[brush.bilateral as u8, brush.kind as u8]);
@@ -188,6 +195,7 @@ impl CreatureMeshCache {
                 *c = evaluate_coat_color(&bp.coat, field.positions[i], field.normals[i], field.uvs[i][1]);
             }
         }
+        creature_forge_core::mesher::apply_mask(&patches, &bp.coat, field);
         let masks = bp.design.apply_paint(field);
         let mut mesh = baked_skin_to_mesh(field);
         if !bp.design.paint.is_empty() {
@@ -270,7 +278,7 @@ impl CreatureMeshCache {
         step: u8,
         meshes: &mut Assets<Mesh>,
     ) -> Option<Handle<Mesh>> {
-        let coat = att.design.coat(coat);
+        let coat = att.coat(coat);
         let mut h = part_key(&att.part_id, &coat, mirrored, &att.design);
         h.update(&[step]);
         let key = *h.finalize().as_bytes();
@@ -312,24 +320,7 @@ impl CreatureMeshCache {
             return m.clone();
         }
         let mut baked = bake_profiled_limb(id, joints, chain, scale, coat);
-        // A pair of shared knuckle pivots closes all digits on the same grip
-        // channel. The wrist and forearm keep their original weights.
-        if chain.end_effector == creature_forge_core::EndEffectorKind::Hand && joints.len() >= 2 {
-            let n = joints.len();
-            let wrist = Vec3::from_array(joints[n - 1]);
-            let dir = (wrist - Vec3::from_array(joints[n - 2])).normalize_or(Vec3::NEG_Y);
-            let radius = chain.segments.last().unwrap().end_radius * scale;
-            for ((p, i), w) in baked.positions.iter().zip(&mut baked.joint_indices).zip(&mut baked.joint_weights) {
-                if i[0] as usize != n - 1 {
-                    continue;
-                }
-                let t = (Vec3::from_array(*p) - wrist).dot(dir) / radius.max(1.0e-5);
-                let a = ((t - 0.83) / 0.48).clamp(0., 1.);
-                let b = ((t - 1.56) / 0.48).clamp(0., 1.);
-                *i = [(n - 1) as u16, n as u16, (n + 1) as u16, 0];
-                *w = [1. - a, a - b, b, 0.];
-            }
-        }
+        creature_forge_core::mesher::bind_grip(&mut baked, joints, chain, scale);
         self.limb_bakes += 1;
         let handle = meshes.add(baked_skin_to_mesh(&baked));
         remember(&mut self.limbs, key, handle.clone(), 384);
