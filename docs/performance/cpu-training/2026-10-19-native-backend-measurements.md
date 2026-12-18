@@ -1,7 +1,7 @@
 # Native CPU foundation training backend
 
 The October26 single-current retention decision supersedes this report's older
-retain-history/rollback recommendations. See [the current native serial workflow](../training/current-checkpoint.md).
+retain-history/rollback recommendations. See [the current native serial workflow](../../training/current-checkpoint.md).
 Historical byte measurements below retain their original scope.
 
 Dated implementation/evidence report, updated 2026-10-26. This report covers
@@ -595,5 +595,5 @@ access and their respective qualification. Integer-age fixtures are numerical
 regressions, not substitutes for the unavailable package. PR113 founder corrections
 are included: CPU Adam applies inherited sign restrictions only to recurrent
 synapses, preserving signed action/speech readouts. At this report revision, PR #112's credit-weighted Oja change had not yet
-merged. It subsequently merged; see the [Oja analysis](../reports/oja-plasticity-credit-2026-10-20.md)
+merged. It subsequently merged; see the [Oja analysis](../../experiments/learning/2026-10-20-oja-zero-credit-drift-fix.md)
 for that change. The measurements above retain their original source scope.

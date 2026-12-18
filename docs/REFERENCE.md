@@ -7,14 +7,14 @@
 - **Gameplay neural policy:** GPU-authoritative WGSL (`Unavailable` on missing GPU; never silent CPU substitution).
 - **World truth:** `alife_world` owns perception, unscored candidates, legality, targets, execution, and sealed outcomes.
 - **Scheduling & UI:** `alife_game_app` schedules ticks and projects read-only state into Bevy.
-- **CPU neural paths:** Reference/test helpers only in gameplay; opt-in offline CPU training (`alife_training/cpu-backend`) emits distinct CPU evidence and native optimizer handoffs ([backend report](performance/20261019-native-cpu-training-backend.md)).
+- **CPU neural paths:** Reference/test helpers only in gameplay; opt-in offline CPU training (`alife_training/cpu-backend`) emits distinct CPU evidence and native optimizer handoffs ([backend report](performance/cpu-training/2026-10-19-native-backend-measurements.md)).
 
 ## Grounded sensing, preparation & local movement
 
 ### Grounded terrain sight (`GroundedTerrainVisionV1`)
 - Uses bounded vision range, horizontal gaze cone, and physical line-of-sight occlusion. Zero horizontal offset (`ΔX = ΔZ = 0`) skips azimuth rejection only; vertical distance, range, occlusion, and legality still apply (`AOA-WORLD-001/002`, `AOA-SENSE-001/002`).
 - Object chemistry and temperature are contact observations; bilateral smell is separate. Under danger urgency, inherited `Avoid` uses observed bearing before contact without revealing object kind; hunger primes non-contact investigation and reach-gated tasting.
-- Fresh procedural candidate distance coefficients are negative; trained foundations keep their stored signed decoder coefficients. `Play` maps to `Other` and `Grab` to `Contact` (preserving all physical feature lanes including angular speed in lane 20; see [founder regression report](performance/20261020-founder-brain-corrections.md)).
+- Fresh procedural candidate distance coefficients are negative; trained foundations keep their stored signed decoder coefficients. `Play` maps to `Other` and `Grab` to `Contact` (preserving all physical feature lanes including angular speed in lane 20; see [founder regression report](experiments/development/2026-10-20-founder-sensing-and-newborn-pain-fixes.md)).
 
 ### Hands-on Eat & Play preparation
 - **No visibility-to-ingestion shortcut:** Selecting `Eat` on reachable unheld food executes a real pickup (`Preparation` / `Touch`, zero nutrition, target stays held); only a subsequent `Eat` while holding that food consumes it (`Consumed` + nutrition/taste). Out-of-reach `Eat` fails without implicit navigation.

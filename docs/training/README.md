@@ -24,4 +24,4 @@ Use the [N2048 survival benchmark](../benchmarks/n2048-survival.md) to evaluate 
 - [terminal-attempt.md](terminal-attempt.md) — Terminal-attempt accounting rules
 - [compressed-checkpoint-evidence-v1.md](compressed-checkpoint-evidence-v1.md) — Opt-in `.cp.zst` evidence envelope API (`LocalEvidence`)
 - [explicit-new-life.md](explicit-new-life.md) — Explicit new-life cohort semantics
-- [group50-2026-10-19.md](group50-2026-10-19.md) — Historical October 19 group-50 training record
+- [Group-50 shared habitat test protocol](../experiments/training/2026-10-19-group50-shared-habitat-test-protocol.md) — October 19, 2026

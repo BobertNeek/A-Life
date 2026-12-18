@@ -22,7 +22,7 @@ The first build compiles Bevy. For a quicker development build omit `--release`.
 
 ## Make it yours
 
-The kiln theme and Kilnivore icons are independent. Try `ferracotta --theme neutral` for an unbranded studio, or `ferracotta --theme neutral --icons kilnivore` to keep the mascot. You can supply as few as one custom icon. Use `ferracotta --print-theme` for the editable colors and `ferracotta --list-icons` for the slots. See [theme files and icon packs](CLI.md#change-the-studio-design) or [live customization from Bevy](crates/bevy_ferracotta/README.md#customize-the-studio).
+The kiln theme and Kilnivore icons are independent. Try `ferracotta --theme neutral` for an unbranded studio, or `ferracotta --theme neutral --icons kilnivore` to keep the mascot. You can supply as few as one custom icon. Use `ferracotta --print-theme` for the editable colors and `ferracotta --list-icons` for the slots. See [theme files and icon packs](CLI.md#change-the-studio-design) or [live customization from Bevy](../../crates/bevy_ferracotta/README.md#customize-the-studio).
 
 ## Build, paint and try a creature
 
@@ -70,7 +70,7 @@ The converter reads evaluated geometry, vertex colors, simple material colors an
 
 ### Keep and exchange meshes
 
-My Parts keeps each new shape as a self-contained `.fpart` recipe. Removing or undoing a placement leaves the library intact. Identical recipes share one shelf entry. An explicit classification on reimport updates the matching entry. Use **Ctrl + P** to keep a reshaped version. A game can also [send indexed triangles directly to review](crates/bevy_ferracotta/README.md#review-meshes-from-a-host).
+My Parts keeps each new shape as a self-contained `.fpart` recipe. Removing or undoing a placement leaves the library intact. Identical recipes share one shelf entry. An explicit classification on reimport updates the matching entry. Use **Ctrl + P** to keep a reshaped version. A game can also [send indexed triangles directly to review](../../crates/bevy_ferracotta/README.md#review-meshes-from-a-host).
 
 The active form exports as a new skeleton with weighted meshes, vertex colors and sampled Walk and Greet clips. Blender opens the project in bind pose. To play a clip, select the armature and choose the action in Blender's Action Editor. GLB export also works from the engine-independent crate.
 
@@ -93,9 +93,9 @@ ferracotta Cinders/card.png
 
 ## Add Ferracotta to a game
 
-* [Core](crates/ferracotta_core/README.md) covers JSON, surface generation, IK, inheritance and GLB export without an engine.
-* [Bevy plugin](crates/bevy_ferracotta/README.md) covers the runtime, ground probes, rendering tiers and the optional editor.
-* [Host example](crates/bevy_ferracotta/examples/host.rs) runs a small Bevy app with a creature and no Studio interface.
+* [Core](../../crates/ferracotta_core/README.md) covers JSON, surface generation, IK, inheritance and GLB export without an engine.
+* [Bevy plugin](../../crates/bevy_ferracotta/README.md) covers the runtime, ground probes, rendering tiers and the optional editor.
+* [Host example](../../crates/bevy_ferracotta/examples/host.rs) runs a small Bevy app with a creature and no Studio interface.
 
 ```sh
 cargo run --locked --release -p bevy_ferracotta --no-default-features --features window --example host
@@ -120,4 +120,4 @@ The herd example measures 1, 10, 25 and 50 distinct moving and paused creatures.
 
 ## License
 
-Use either the [MIT license](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE). Each crate includes both texts. Fira Sans is distributed under the [SIL Open Font License 1.1](crates/bevy_ferracotta/src/editor/fonts/FiraSans-License.txt). Imported assets and other third-party dependencies retain their own licenses.
+Use either the [MIT license](../../crates/bevy_ferracotta/LICENSE-MIT) or the [Apache License, Version 2.0](../../crates/bevy_ferracotta/LICENSE-APACHE). Each crate includes both texts. Fira Sans is distributed under the [SIL Open Font License 1.1](../../crates/bevy_ferracotta/src/editor/fonts/FiraSans-License.txt). Imported assets and other third-party dependencies retain their own licenses.

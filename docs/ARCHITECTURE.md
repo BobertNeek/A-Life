@@ -19,7 +19,7 @@ world perception + unscored legal candidates  (alife_world)
 
 - `alife_world` owns perception facts, legality, candidates, execution, outcomes, ecology, speech events, persistence, and world identity.
 - `alife_gpu_backend` owns gameplay WGSL execution and GPU neural state. Unavailable hardware returns typed `Unavailable`; CPU helpers never take over production gameplay.
-- `alife_training` (`cpu-backend` feature) runs opt-in offline CPU training with identical compiled neural/learning semantics, preserving weights, moments, and integer optimizer ages (reported separately; see [CPU backend report](performance/20261019-native-cpu-training-backend.md)).
+- `alife_training` (`cpu-backend` feature) runs opt-in offline CPU training with identical compiled neural/learning semantics, preserving weights, moments, and integer optimizer ages (reported separately; see [CPU backend report](performance/cpu-training/2026-10-19-native-backend-measurements.md)).
 - `alife_game_app` schedules the live loop and projects authoritative state into Bevy UI/rendering; renderers never mutate world truth.
 
 ## Workspace map
@@ -62,7 +62,7 @@ Fresh-genome opt-in (`CognitiveArchitectureGenomeParameters::with_independent_or
 - **Progressive organ aging:** New Game enables gradual organ wear across an inherited 10–60 min reference lifespan (`--disable-age-death` opts into an age-protected world; loads preserve saved setting). Wear starts at 25% of lifespan, scales with workload/energy/damage/thermal stress, reduces digestive meal yield, and retires the organism on health/energy exhaustion.
 - **Rest & realized translation:** Biology advances once per motor bundle. `Rest` grants zero `sleep_recovery` if any path segment translates the organism (even opposite segments with zero net displacement). Blocked moves and in-place body turns (zero translation) can still coexist with stationary rest. Regressions: `cargo test -p alife_world --lib rest_motion_ -- --test-threads=1`.
 - **Sleeping contact withdrawal:** Scheduled sleeping/no-decision bodies with fresh damaging contact suppress recovery and withdraw outward (or bounded backward if unlocalized) without waking cognition, creating voluntary episodes, or granting learning credit.
-- **Separate research mechanisms:** [Awake-rest V1](experiments/awake-rest-recovery/RESULTS.md) (fatigue-only relief outside neural enumeration) and [recovery-timescale V1](experiments/recovery-timescale-v1/RESULTS.md) (separated fatigue/sleep-pressure buildup rates) remain opt-in research baselines.
+- **Separate research mechanisms:** [Awake-rest V1](experiments/recovery/awake-rest-v1-fatigue-relief.md) (fatigue-only relief outside neural enumeration) and [recovery-timescale V1](experiments/recovery/waking-timers-v1-body-calibration.md) (separated fatigue/sleep-pressure buildup rates) remain opt-in research baselines.
 
 ## Entity locomotion clearance
 
