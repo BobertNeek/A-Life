@@ -94,6 +94,20 @@ jobs:
           foreach ($argument in '--new-game', '--seed 2345', '--population 1', "--founder $founder", '--dry-run') {
             if (-not $preview.Contains($argument)) { throw "Missing $argument in $preview" }
           }
+      - name: Verify Windows package assets for startup, rendering and cognition
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw 'Package preflight failed' }
+          foreach ($file in @(
+            'crates/alife_game_app/assets/landscape/island-v2/first-light.png',
+            'crates/alife_game_app/assets/creatures/hearthling/hearthling.glb',
+            'crates/alife_game_app/assets/shaders/hearthling_fur.wesl',
+            'crates/alife_gpu_backend/shaders/closed_loop_abi.wgsl'
+          )) {
+            if ($files -cnotcontains "Would copy file: $file") { throw "Package omits $file" }
+          }
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets

@@ -92,9 +92,6 @@ function Copy-PackageFile {
         [string]$DestinationRoot
     )
     $Source = Join-Path $Root $RelativePath
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
-        throw "Required package file is missing: $RelativePath"
-    }
     $Destination = Join-Path $DestinationRoot $RelativePath
     $Parent = Split-Path -Parent $Destination
     New-Item -ItemType Directory -Force -Path $Parent | Out-Null
@@ -129,10 +126,11 @@ $ProductionManifest = Get-Content -Raw -LiteralPath (Join-Path $Root $Production
 $BundleManifestPath = "crates/alife_game_app/app_bundle_manifest.json"
 $BundleManifest = Get-Content -Raw -LiteralPath (Join-Path $Root $BundleManifestPath) | ConvertFrom-Json
 
-# Copy the files the runtime uses, including registered assets and license notices.
-# Editable sources and old map exports stay in the repository, outside the game package.
+# Include the full registered art inventory, its notices and the startup UI.
+# Copy individual paths so user saves and learned brains stay out of the package.
 $CopyFiles = @(
     "crates/alife_game_app/environment_manifest.json"
+    "crates/alife_game_app/assets/landscape/island-v2/first-light.png"
     $BundleManifestPath
     $ProductionManifestPath
     "crates/alife_game_app/assets/production_voxel_v1/models/ATTRIBUTION.md"
@@ -157,6 +155,13 @@ $CopyFiles = @(
         if ($Shader.required) { $Shader.relative_path }
     }
 ) | Sort-Object -Unique
+
+# Check the inputs even on a dry run, before building or replacing an existing package.
+foreach ($File in @("scripts/run_windows_production_voxel_package.ps1") + $CopyFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root $File) -PathType Leaf)) {
+        throw "Required package file is missing: $File"
+    }
+}
 
 Write-Host "A-Life FVR08 Windows production voxel package builder"
 Write-Host "Package root: $PackageRoot"
