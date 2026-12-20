@@ -21,6 +21,11 @@ const PATH: &str = "ALIFE_RENDER_BENCHMARK_PATH";
 const WARMUP: Duration = Duration::from_secs(20);
 const SAMPLE: Duration = Duration::from_secs(25);
 
+// Set when the loading cover comes off. Island resources never appear in
+// the demo, and even on the island the meshes can precede ready pipelines.
+#[derive(Resource)]
+pub(super) struct WorldVisible;
+
 fn sample_duration(seconds: Option<&str>) -> Duration {
     seconds
         .and_then(|s| s.parse::<u64>().ok())
@@ -56,7 +61,7 @@ pub(super) fn install(app: &mut App) {
                 bypass_limits: false,
                 duration: sample_duration(std::env::var("ALIFE_RENDER_BENCHMARK_SECONDS").ok().as_deref()),
                 follow: None,
-                terrain_ready_at: None,
+                world_ready_at: None,
                 start_tick: 0,
                 tick: 0,
                 residents: 0,
@@ -133,7 +138,7 @@ struct Recording {
     bypass_limits: bool,
     duration: Duration,
     follow: Option<FollowSample>,
-    terrain_ready_at: Option<Instant>,
+    world_ready_at: Option<Instant>,
     start_tick: u64,
     tick: u64,
     residents: usize,
@@ -205,7 +210,7 @@ fn extract_tick(
     frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
     terrain: Extract<Option<Res<island::IslandAssets>>>,
     cameras: Extract<bevy::prelude::Query<&Transform, With<Fvr03ProductionVoxelCamera>>>,
-    water: Extract<Option<Res<island::water_surface::BakedWater>>>,
+    visible: Extract<Option<Res<WorldVisible>>>,
     #[cfg(feature = "gpu-runtime")] authority: Extract<Option<Res<ProductionGpuBrainAuthorityResource>>>,
     #[cfg(feature = "gpu-runtime")] profile: Extract<Option<Res<crate::bevy_shell::ProductionTickProfile>>>,
     mut recording: ResMut<Recording>,
@@ -253,8 +258,8 @@ fn extract_tick(
             recording.authority_error = Some(reason.clone());
         }
     }
-    if recording.terrain_ready_at.is_none() && terrain.as_ref().is_some_and(|t| t.spawned) && water.is_some() {
-        recording.terrain_ready_at = Some(Instant::now());
+    if recording.world_ready_at.is_none() && visible.is_some() {
+        recording.world_ready_at = Some(Instant::now());
     }
 }
 
@@ -269,7 +274,7 @@ fn sample(
     buffers: Option<Res<MeshBuffers>>,
     blended: Res<ViewSortedRenderPhases<Transparent3d>>,
 ) {
-    let Some(ready_at) = recording.terrain_ready_at.filter(|t| !recording.finished && t.elapsed() >= WARMUP) else {
+    let Some(ready_at) = recording.world_ready_at.filter(|t| !recording.finished && t.elapsed() >= WARMUP) else {
         return;
     };
     let Ok(window) = windows.single() else { return };

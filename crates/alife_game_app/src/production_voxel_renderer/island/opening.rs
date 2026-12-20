@@ -273,6 +273,7 @@ fn reveal(
             commands.entity(e).despawn();
         }
         if renderer_benchmark::enabled() {
+            commands.insert_resource(renderer_benchmark::WorldVisible);
             eprintln!("island_opening seconds={elapsed:.3} ready={ready} skip={skip}");
         }
         state.stage.store(FINISHED, Ordering::Release);
