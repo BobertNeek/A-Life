@@ -88,6 +88,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install workspace Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Training shader composition across line endings
@@ -113,6 +115,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install workspace Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Foundation founder refresh and continuation CPU tests
@@ -148,6 +152,8 @@ jobs:
           }
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install workspace Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Canonical world identity CPU regressions

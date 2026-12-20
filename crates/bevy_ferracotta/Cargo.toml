@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "bevy_ferracotta"
 default-run = "ferracotta"
 version = "0.1.0"

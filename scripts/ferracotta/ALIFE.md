@@ -1,5 +1,10 @@
 # Using Ferracotta with A-Life
 
+The two bundled crates and the generated source ZIP are for local use. Both
+manifests set `publish = false` so the export stays independent of the parent
+workspace. Use the [standalone Ferracotta repository](https://github.com/BobertNeek/Ferracotta)
+for registry releases. Audit both the root and export lockfiles when changing dependencies.
+
 Ferracotta is optional. The world still chooses what a creature sees, learns and does. A different skin changes none of its senses, abilities, needs, hit detection or saved brain state.
 
 ## Try the editor

@@ -70,6 +70,8 @@ def standalone(dst, offline):
     if sorted(p["name"] for p in metadata["packages"]) != sorted(CRATES):
         raise ValueError("Unexpected workspace members")
     for package in metadata["packages"]:
+        if package.get("publish") != []:
+            raise ValueError(f"Source export must disable registry publication for {package['name']}")
         for dep in package["dependencies"]:
             if dep.get("path") and not Path(dep["path"]).resolve().is_relative_to(dst.resolve()):
                 raise ValueError(f"Dependency outside workspace: {dep['name']}")
