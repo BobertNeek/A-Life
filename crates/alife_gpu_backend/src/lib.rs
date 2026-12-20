@@ -13,6 +13,10 @@ pub mod closed_loop_pipeline;
 pub mod closed_loop_runtime;
 pub mod closed_loop_sleep;
 pub mod closed_loop_v11;
+#[cfg(windows)]
+mod dx12;
+#[cfg(windows)]
+pub use dx12::installed_dx12_compiler;
 pub mod runtime;
 mod startup_diagnostics;
 #[cfg(feature = "training-rollout")]

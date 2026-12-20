@@ -125,6 +125,27 @@ fn backend_provenance() -> GpuBackendProvenanceSave {
     provenance
 }
 
+#[test]
+fn checkpoint_provenance_keeps_vulkan_and_dx12_distinct() {
+    for (slug, raw) in [("vulkan", 1), ("dx12", 2)] {
+        let api = NeuralGpuBackendApi::try_from_slug(slug).unwrap();
+        assert_eq!((api.slug(), api.raw()), (slug, raw));
+        assert_eq!(NeuralGpuBackendApi::try_from_raw(raw).unwrap(), api);
+        let json = serde_json::to_string(&api).unwrap();
+        assert_eq!(json, raw.to_string());
+        assert_eq!(serde_json::from_str::<NeuralGpuBackendApi>(&json).unwrap(), api);
+    }
+
+    let vulkan = backend_provenance();
+    let mut dx12 = vulkan.clone();
+    dx12.backend_api_raw = NeuralGpuBackendApi::Dx12.raw();
+    assert_ne!(dx12.portable_compatibility_digest().unwrap(), vulkan.portable_compatibility_digest().unwrap());
+    assert_ne!(dx12.same_adapter_digest().unwrap(), vulkan.same_adapter_digest().unwrap());
+    dx12.backend_api_raw = u16::MAX;
+    assert!(dx12.validate().is_err());
+    assert!(NeuralGpuBackendApi::try_from_slug("unknown").is_err());
+}
+
 fn request() -> GpuConsolidationRequest {
     let mut request = GpuConsolidationRequest {
         schema_version: GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,

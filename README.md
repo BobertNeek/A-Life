@@ -4,7 +4,7 @@ A-Life is an artificial-life game and research workspace built with Rust and Bev
 
 ## Quick start (Windows)
 
-Install Rust through rustup and Git for Windows. The workspace selects Rust 1.100.1 automatically. The PowerShell wrappers use Git Bash. Playing requires a Vulkan-capable GPU.
+Install Rust through rustup and Git for Windows. The workspace selects Rust 1.100.1 automatically. The PowerShell wrappers use Git Bash. Playing requires a hardware GPU. Windows uses Vulkan by default. See [graphics and neural backends](docs/DEVELOPMENT.md#graphics-and-neural-backends) for DirectX 12.
 
 ```powershell
 # Fresh game with 1 creature (fresh seed, existing saves preserved)

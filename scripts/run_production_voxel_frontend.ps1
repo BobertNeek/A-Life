@@ -108,7 +108,7 @@ if ($RecordPerformance) {
 }
 
 $CargoArgs = @(
-    "run",
+    "run", "--locked",
     "-p", "alife_game_app",
     "--profile", $BuildProfile,
     "--features", $FeatureList,

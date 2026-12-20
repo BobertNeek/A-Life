@@ -4,7 +4,7 @@
 
 Install rustup and Git for Windows. [The workspace toolchain](../rust-toolchain.toml) selects Rust 1.100.1 with Clippy and rustfmt. Use the PowerShell wrappers in `scripts/` to run shell scripts through Git Bash.
 
-The Vulkan frontend uses Bevy `0.20.1`, its built-in anti-aliasing plugins and `bevy_hanabi 0.20.0`. Rendering, cognition and training share wgpu and Naga `30.0.2`. Bevy materials use WESL, while the compute kernels use WGSL.
+The production frontend uses Bevy `0.20.1`, its built-in anti-aliasing plugins and `bevy_hanabi 0.20.0`. Rendering, cognition and training share wgpu and Naga `30.0.2`. Bevy materials use WESL, while the compute kernels use WGSL.
 
 Run the environment check from the workspace root.
 
@@ -27,6 +27,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 - `-DryRun`: runs real preflight on an existing save without opening a window.
 - `-PreviewCommand`: prints the Cargo invocation without running it.
 - Default profile: `MinSpecComfort1080p`; graphics floor: `MinimumSettings30x30` (GPU cognition still required). Use `-BuildProfile dev` for unoptimized iteration.
+
+## Graphics and neural backends
+
+Windows uses Vulkan by default. Pass `-GraphicsBackend dx12` to render through DirectX 12. This option controls Bevy graphics independently of neural compute.
+
+For a DirectX 12 neural run, set `$env:ALIFE_GPU_BACKEND = "dx12"` in the launching PowerShell session. The neural shaders require DXC. The game looks for `dxcompiler.dll` beside the executable and in the installed Windows 10 or 11 SDK, then uses the Windows DLL search path. The legacy FXC compiler is disabled for neural dispatch because it can cause device loss. Remove the override with `Remove-Item Env:ALIFE_GPU_BACKEND` to restore automatic selection.
+
+Keep the neural backend consistent when reopening a checkpoint. Vulkan and DirectX 12 have distinct compatibility digests. Changing only the renderer leaves the neural backend selection intact.
 
 ## Controls & UI
 

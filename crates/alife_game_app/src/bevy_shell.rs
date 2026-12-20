@@ -983,6 +983,17 @@ fn build_production_voxel_frontend_app_shell_inner(
         if launch.record_performance {
             wgpu_settings.instance_flags = bevy::render::settings::InstanceFlags::empty();
         }
+        #[cfg(windows)]
+        if wgpu_settings.backends.is_some_and(|apis| apis.contains(bevy::render::settings::Backends::DX12)) {
+            use bevy::render::settings::InstanceFlags;
+            // DXC treats Hanabi labels such as "hanabi:shader:utils" as input
+            // file names. Keep validation and omit only the native debug labels.
+            wgpu_settings.instance_flags |= InstanceFlags::DISCARD_HAL_LABELS | InstanceFlags::VALIDATION_INDIRECT_CALL;
+            #[cfg(feature = "gpu-runtime")]
+            if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
+                wgpu_settings.dx12_shader_compiler = alife_gpu_backend::installed_dx12_compiler().unwrap_or_default();
+            }
+        }
         let plugins = DefaultPlugins
             .set(AssetPlugin {
                 file_path: crate::game_app_root().join("assets").to_string_lossy().into_owned(),

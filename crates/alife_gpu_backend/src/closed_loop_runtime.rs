@@ -1345,14 +1345,19 @@ fn requested_dx12_compiler(
     backends: wgpu::Backends,
     value: Option<std::ffi::OsString>,
 ) -> Result<wgpu::Dx12Compiler, ScaffoldContractError> {
-    match value.as_deref() {
-        None => Ok(wgpu::Dx12Compiler::default()),
-        Some(value) if value == "dxc" && backends == wgpu::Backends::DX12 => {
-            Ok(wgpu::Dx12Compiler::DynamicDxc { dxc_path: "dxcompiler.dll".into() })
-        }
-        Some(value) if value == "fxc" && backends == wgpu::Backends::DX12 => Ok(wgpu::Dx12Compiler::Fxc),
-        Some(_) => Err(ScaffoldContractError::NeuralBackendUnavailable),
+    if value.is_some_and(|v| v != "dxc" || backends != wgpu::Backends::DX12) {
+        return Err(ScaffoldContractError::NeuralBackendUnavailable);
     }
+    // Auto falls back to FXC, which can reset the device during a neural
+    // dispatch. Missing DXC must only make the DX12 adapter unavailable.
+    if !backends.contains(wgpu::Backends::DX12) {
+        return Ok(wgpu::Dx12Compiler::default());
+    }
+    #[cfg(windows)]
+    if let Some(compiler) = crate::installed_dx12_compiler() {
+        return Ok(compiler);
+    }
+    Ok(wgpu::Dx12Compiler::default_dynamic_dxc())
 }
 
 /// Apply the same explicit compiler request as the production device factory.
@@ -5814,6 +5819,14 @@ mod task7_private_tests {
         assert_eq!(requested_backends(None).unwrap(), wgpu::Backends::PRIMARY | wgpu::Backends::SECONDARY);
         assert_eq!(requested_backends(Some("vulkan".into())).unwrap(), wgpu::Backends::VULKAN);
         assert_eq!(requested_backends(Some("dx12".into())).unwrap(), wgpu::Backends::DX12);
+        for selection in [None, Some("dxc".into())] {
+            assert!(matches!(
+                requested_dx12_compiler(wgpu::Backends::DX12, selection),
+                Ok(wgpu::Dx12Compiler::DynamicDxc { .. })
+            ));
+        }
+        assert!(requested_dx12_compiler(wgpu::Backends::DX12, Some("fxc".into())).is_err());
+        assert!(requested_dx12_compiler(wgpu::Backends::VULKAN, Some("dxc".into())).is_err());
         for invalid in ["", "auto", "cpu", "VULKAN", "dx12,vulkan", " dx12"] {
             assert!(requested_backends(Some(invalid.into())).is_err());
         }
