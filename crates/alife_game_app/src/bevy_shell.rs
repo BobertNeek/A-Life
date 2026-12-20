@@ -845,45 +845,8 @@ fn prepare_production_runtime(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<(ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime), GameAppShellError>
 {
-    if let crate::ProductionWorldSource::NewGame { seed } = launch.world_source {
-        let population = launch.effective_population();
-        crate::production_voxel_frontend::validate_production_population_budget(launch.profile_id, population)?;
-        let save_path = launch.canonical_new_game_save_path()?;
-        let save_dir = save_path.parent().ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-            message: "canonical New Game save path requires a parent directory".into(),
-        })?;
-        std::fs::create_dir_all(save_dir)?;
-        let assets = alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
-        assets.validate_with_root(&launch.app_launch.asset_root)?;
-        let create = if launch.record_performance
-            && launch.run_mode != Some(crate::ProductionRunMode::HeadlessMaxSpeed)
-            && population > alife_world::PHASE3_MAX_POPULATION
-        {
-            crate::new_game_lifecycle::create_rendered_performance_cohort_runtime
-        } else {
-            crate::create_canonical_new_game_runtime_with_founder
-        };
-        let created = create(
-            crate::CanonicalNewGameLaunchRequest {
-                world_seed: seed,
-                population,
-                disable_age_death: launch.organ_aging_disabled_for_new_game(),
-                save_path,
-                asset_root: launch.app_launch.asset_root.clone(),
-                config: crate::new_game_lifecycle::gpu_new_game_config(seed),
-                assets,
-            },
-            launch.new_game_founder.clone(),
-        )?;
-        let mut admitted = launch.clone();
-        admitted.app_launch.save_path = created.save_path;
-        let summary = crate::run_production_voxel_frontend_preflight(&admitted)?;
-        if PortableSaveFile::from_json_file(&summary.save_path)? != created.exact_save {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "production New Game preflight changed the exact canonical save".into(),
-            });
-        }
-        return Ok((admitted, summary, created.runtime));
+    if matches!(launch.world_source, crate::ProductionWorldSource::NewGame { .. }) {
+        return crate::production_voxel_frontend::admit_production_new_game(launch, None);
     }
 
     let (summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;

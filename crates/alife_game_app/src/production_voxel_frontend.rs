@@ -629,7 +629,7 @@ impl ProductionVoxelLaunchConfig {
             .unwrap_or_else(|| fvr08_launch_artifact_dir(self, FVR05_PRODUCTION_UX_SETTINGS_DIR))
     }
 
-    #[cfg(feature = "bevy-app")]
+    #[cfg(feature = "gpu-runtime")]
     pub(crate) fn canonical_new_game_save_path(&self) -> Result<PathBuf, GameAppShellError> {
         let ProductionWorldSource::NewGame { seed } = self.world_source else {
             return Err(invalid("canonical New Game save path requires the NewGame world source"));
@@ -876,9 +876,77 @@ fn fvr06_gpu_runtime_save_state(
 pub fn run_production_voxel_frontend_dry_run(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
-    let mut launch = launch.clone();
-    launch.dry_run = true;
-    run_production_voxel_frontend_preflight(&launch)
+    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) {
+        return validate_production_voxel_save(launch);
+    }
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let mut launch = resolve_saved_world_scale_profile(launch);
+        launch.dry_run = true;
+        let scratch = alife_storage::TemporaryDirectory::new()?;
+        let (_, summary, _) = admit_production_new_game(&launch, Some(scratch.path()))?;
+        Ok(summary)
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    Err(invalid("New Game dry runs require the gpu-runtime feature"))
+}
+
+/// Exercise the same founder, residency and exact-save checks for preview and play.
+/// A preview reports the intended paths but keeps the world, assets and lineage in scratch.
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn admit_production_new_game(
+    launch: &ProductionVoxelLaunchConfig,
+    scratch: Option<&Path>,
+) -> Result<(ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, GpuLiveBrainRuntime), GameAppShellError> {
+    let ProductionWorldSource::NewGame { seed } = launch.world_source else {
+        return Err(invalid("New Game requires a seed"));
+    };
+    let population = launch.effective_population();
+    validate_production_population_budget(launch.profile_id, population)?;
+    let mut admitted = launch.clone();
+    admitted.app_launch.save_path = launch.canonical_new_game_save_path()?;
+    let assets = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
+    assets.validate_with_root(&launch.app_launch.asset_root)?;
+    let mut request = CanonicalNewGameLaunchRequest {
+        world_seed: seed,
+        population,
+        disable_age_death: launch.organ_aging_disabled_for_new_game(),
+        save_path: admitted.app_launch.save_path.clone(),
+        asset_root: launch.app_launch.asset_root.clone(),
+        config: crate::new_game_lifecycle::gpu_new_game_config(seed),
+        assets,
+    };
+    if let Some(root) = scratch {
+        crate::new_game_lifecycle::validate_new_game_destination(&request.save_path)?;
+        request.save_path = root.join("preview.json");
+        request.asset_root = root.join("world-assets");
+        fs::create_dir(&request.asset_root)?;
+        // Only manifest-validated relative inputs belong in a fresh world.
+        for entry in &request.assets.entries {
+            let source = launch.app_launch.asset_root.join(&entry.relative_path);
+            let target = request.asset_root.join(&entry.relative_path);
+            if source.try_exists()? && !target.try_exists()? {
+                fs::create_dir_all(target.parent().ok_or_else(|| invalid("missing asset directory"))?)?;
+                std::io::copy(&mut fs::File::open(source)?, &mut fs::File::create_new(target)?)?;
+            }
+        }
+    } else {
+        fs::create_dir_all(request.save_path.parent().ok_or_else(|| invalid("missing New Game save directory"))?)?;
+    }
+    let create = if launch.record_performance
+        && launch.run_mode != Some(ProductionRunMode::HeadlessMaxSpeed)
+        && population > alife_world::PHASE3_MAX_POPULATION
+    {
+        crate::new_game_lifecycle::create_rendered_performance_cohort_runtime
+    } else {
+        create_canonical_new_game_runtime_with_founder
+    };
+    let created = create(request, launch.new_game_founder.clone())?;
+    let (summary, checked) = preflight_at(&admitted, &created.save_path, &created.asset_root)?;
+    if checked != created.exact_save {
+        return Err(invalid("production New Game preflight changed the exact canonical save"));
+    }
+    Ok((admitted, summary, created.runtime))
 }
 
 pub(crate) fn resolve_saved_world_scale_profile(launch: &ProductionVoxelLaunchConfig) -> ProductionVoxelLaunchConfig {
@@ -920,6 +988,14 @@ pub fn run_production_voxel_frontend_preflight(
 pub(crate) fn preflight_with_save(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
+    preflight_at(launch, &launch.app_launch.save_path, &launch.app_launch.asset_root)
+}
+
+fn preflight_at(
+    launch: &ProductionVoxelLaunchConfig,
+    save_path: &Path,
+    asset_root: &Path,
+) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
     let launch_storage = resolve_saved_world_scale_profile(launch);
     let launch = &launch_storage;
     if launch.record_performance && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed) {
@@ -934,7 +1010,7 @@ pub(crate) fn preflight_with_save(
         }
     }
     let budget = launch.profile_id.budget();
-    let save = PortableSaveFile::from_json_file(&launch.app_launch.save_path)?;
+    let save = PortableSaveFile::from_json_file(save_path)?;
     let population = launch_population(launch, &save)?;
     if population == 0 && matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
         return Err(invalid("production population must be nonzero"));
@@ -962,19 +1038,14 @@ pub(crate) fn preflight_with_save(
 
     RuntimeConfig::from_json_file(&launch.app_launch.config_path)?.validate()?;
     let manifest = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
-    manifest.validate_with_root(&launch.app_launch.asset_root)?;
+    manifest.validate_with_root(asset_root)?;
     let production_asset_manifest_path = production_asset_manifest_path_for_environment_manifest(&launch.manifest_path);
     let production_assets = validate_production_assets(&production_asset_manifest_path)?;
     trace.transition(ProductionAppState::LoadAssets)?;
 
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
         ProductionWorldSource::LoadExisting => {
-            let ps = production_voxel_save_with_population(
-                save,
-                &launch.app_launch.asset_root,
-                launch.profile_id,
-                population,
-            )?;
+            let ps = production_voxel_save_with_population(save, asset_root, launch.profile_id, population)?;
             let cfg = ps.config.clone();
             let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &ps)?;
             let ps = ps.with_gpu_runtime_state(gs.clone())?;
@@ -999,7 +1070,7 @@ pub(crate) fn preflight_with_save(
             (cfg, save, gs)
         }
     };
-    production_save.validate_with_asset_root(&launch.app_launch.asset_root)?;
+    production_save.validate_with_asset_root(asset_root)?;
     let backend_state = production_save.require_voxel_backend()?;
     let voxel_backend_schema = Some(backend_state.schema.clone());
     let voxel_materialized_chunks = backend_state.materialized_chunk_count;
@@ -1146,7 +1217,9 @@ pub(crate) fn preflight_with_save(
 pub fn validate_production_voxel_save(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
-    run_production_voxel_frontend_dry_run(launch)
+    let mut launch = launch.clone();
+    launch.dry_run = true;
+    run_production_voxel_frontend_preflight(&launch)
 }
 
 pub(crate) fn validate_production_population_budget(

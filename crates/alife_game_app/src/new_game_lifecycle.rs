@@ -31,12 +31,12 @@ pub struct CanonicalNewGameLaunchRequest {
     pub assets: AssetManifest,
 }
 
-#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+#[cfg(feature = "gpu-runtime")]
 pub(crate) fn gpu_new_game_config(seed: u64) -> RuntimeConfig {
     gpu_new_game_config_for_tier(seed, BrainScaleTier::Nano512)
 }
 
-#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+#[cfg(feature = "gpu-runtime")]
 pub(crate) fn gpu_new_game_config_for_tier(seed: u64, tier: BrainScaleTier) -> RuntimeConfig {
     let mut config = RuntimeConfig::deterministic_default(seed, tier);
     config.features.gpu_backend_enabled = true;
@@ -353,7 +353,7 @@ pub fn create_canonical_new_game_runtime_with_founder(
     create_canonical_new_game_runtime_inner(request, founder, false, false)
 }
 
-#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+#[cfg(feature = "gpu-runtime")]
 pub(crate) fn create_rendered_performance_cohort_runtime(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
@@ -417,9 +417,7 @@ fn create_canonical_new_game_runtime_using_backend(
         .map_or(SensorProfile::GroundedObjectSlotsV1, |a| a.manifest().sensor_profile());
     let staging_path = staging_save_path(&staged.save_path)?;
     let archive_root = lineage_archive_root(&staged.save_path)?;
-    if staging_path.exists() || archive_root.exists() {
-        return Err(invalid_launch("canonical New Game staging or lineage target already exists"));
-    }
+    validate_new_game_destination(&staged.save_path)?;
 
     let population = usize::from(staged.receipt.requested_population);
     let final_save_path = staged.save_path.clone();
@@ -547,7 +545,7 @@ fn validate_stage_request(
     if request.save_path.as_os_str().is_empty() || request.asset_root.as_os_str().is_empty() {
         return Err(invalid_launch("save path and asset root are required"));
     }
-    if request.save_path.exists() {
+    if request.save_path.try_exists()? {
         return Err(invalid_launch("canonical New Game refuses to replace an existing save"));
     }
     if request.config.deterministic_seed != request.world_seed
@@ -566,6 +564,17 @@ fn validate_stage_request(
 
 fn invalid_launch(message: &str) -> GameAppShellError {
     GameAppShellError::InvalidProductionFrontend { message: message.to_string() }
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn validate_new_game_destination(save_path: &Path) -> Result<(), GameAppShellError> {
+    if save_path.try_exists()? {
+        return Err(invalid_launch("canonical New Game refuses to replace an existing save"));
+    }
+    if staging_save_path(save_path)?.try_exists()? || lineage_archive_root(save_path)?.try_exists()? {
+        return Err(invalid_launch("canonical New Game staging or lineage target already exists"));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gpu-runtime")]

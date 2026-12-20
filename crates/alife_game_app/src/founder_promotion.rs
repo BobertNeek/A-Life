@@ -323,7 +323,8 @@ pub(crate) fn restore(
     let mut checkpoints = Vec::with_capacity(save.creatures.len());
     for creature in &save.creatures {
         let mut cloned = source_store
-            .clone_durable_founder(
+            .clone_durable_founder_into(
+                &store,
                 &mut session,
                 &breed.assets,
                 &breed.checkpoint,
@@ -332,9 +333,6 @@ pub(crate) fn restore(
                 world.tick(),
             )?
             .checkpoint;
-        for entry in &cloned.manifest_entries {
-            copy_asset(breed_root, asset_root, &entry.relative_path)?;
-        }
         let fresh = newborn
             .creatures
             .iter()
@@ -360,30 +358,25 @@ pub(crate) fn restore(
     )
 }
 
-fn copy_asset(from: &Path, to: &Path, relative: &str) -> Result<(), GameAppShellError> {
-    let to = to.join(relative);
-    if to.is_file() {
-        return Ok(());
-    }
-    fs::create_dir_all(to.parent().ok_or_else(|| invalid("Missing checkpoint directory"))?)?;
-    let mut input = fs::File::open(from.join(relative))?;
-    match fs::OpenOptions::new().create_new(true).write(true).open(to) {
-        Ok(mut out) => {
-            std::io::copy(&mut input, &mut out)?;
-            out.sync_all()?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
-}
-
 #[cfg(all(test, feature = "gpu-tests", feature = "bevy-app", debug_assertions))]
 mod tests {
     use super::*;
     use crate::{CanonicalNewGameLaunchRequest, NewGameFounderSelection};
     use alife_core::{ArchiveLearnedCapturePolicy, SensorProfile};
     use alife_gpu_backend::GpuRuntimeProfile;
+
+    fn catalog_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, blake3::Hash> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(catalog_snapshot(&path));
+            } else {
+                files.insert(path.clone(), blake3::hash(&fs::read(path).unwrap()));
+            }
+        }
+        files
+    }
 
     fn assert_promoted_adult_founds_world(
         label: &str,
@@ -394,18 +387,14 @@ mod tests {
         expected_badge: &str,
         tick_after_restore: bool,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "alife-breed-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        fs::create_dir(&root).unwrap();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
         let request = |s, pop, file| CanonicalNewGameLaunchRequest {
             world_seed: s,
             population: pop,
             disable_age_death: false,
             save_path: root.join(file),
-            asset_root: root.clone(),
+            asset_root: root.to_path_buf(),
             config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(s, tier),
             assets: AssetManifest::empty(),
         };
@@ -447,6 +436,7 @@ mod tests {
         assert_eq!(catalog_choices[0].badge, expected_badge);
         drop(app);
 
+        let original = catalog_snapshot(&catalog);
         let mut target = crate::create_canonical_new_game_runtime_with_founder(
             request(seed + 1, 1, "target.json"),
             NewGameFounderSelection::DurableLearnedFounder { manifest_path },
@@ -467,7 +457,7 @@ mod tests {
             assert_eq!(target.runtime.world().tick(), Tick::new(1));
         }
         drop(target);
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(catalog_snapshot(&catalog), original);
     }
 
     #[test]

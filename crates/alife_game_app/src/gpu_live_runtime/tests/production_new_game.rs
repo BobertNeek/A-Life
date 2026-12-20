@@ -8,19 +8,68 @@ use crate::{
 };
 use alife_world::PortableSaveFile;
 use bevy::time::TimeUpdateStrategy;
-use std::time::Duration;
+use std::{fs, path::Path, time::Duration};
 
-#[test]
-fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
-    let root = std::env::temp_dir().join(format!("alife-phase3-production-new-game-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+fn isolated_launch(root: &Path) -> ProductionVoxelLaunchConfig {
     let mut launch = ProductionVoxelLaunchConfig::from_manifest(
         default_environment_manifest_path(),
         None,
         ProductionFrontendProfileId::MinimumSettings30x30,
     )
     .unwrap();
+    let asset_root = root.join("inputs");
+    fs::create_dir_all(asset_root.join("assets")).unwrap();
+    let reference = "assets/tiny_generated_weights_ref.json";
+    fs::copy(launch.app_launch.asset_root.join(reference), asset_root.join(reference)).unwrap();
+    launch.app_launch.asset_root = asset_root;
+    launch
+}
+
+#[test]
+fn new_game_dry_run_checks_the_requested_founder_without_publishing_a_world() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let mut launch = isolated_launch(root);
+    let asset_root = launch.app_launch.asset_root.clone();
+    launch.app_launch.save_path = root.join("absent-demo.json");
+    launch.ui_settings_path = Some(root.join("profile/ui.json"));
+    launch.world_source = ProductionWorldSource::NewGame { seed: 240_826 };
+    launch.new_game_founder = crate::NewGameFounderSelection::BuiltinStandard2048;
+    launch.population = Some(1);
+    launch.require_gpu = true;
+    let target = launch.canonical_new_game_save_path().unwrap();
+    let preview = crate::run_production_voxel_frontend_dry_run(&launch).unwrap();
+    assert!(preview.dry_run && preview.real_save_loaded);
+    assert_eq!(preview.save_metadata.deterministic_seed, 240_826);
+    assert_eq!(preview.effective_population, 1);
+    assert_eq!(
+        preview.gpu_runtime_state.class_bucket_allocations[0].brain_class,
+        alife_core::BrainScaleTier::Standard2048
+    );
+    assert_eq!(preview.save_path, target);
+    assert_eq!(preview.asset_root, asset_root);
+    assert!(!root.join("profile").exists());
+    assert!(!asset_root.join("gpu-brain").exists());
+
+    launch.new_game_founder =
+        crate::NewGameFounderSelection::N2048Candidate { asset_path: root.join("missing.alife-foundation") };
+    assert!(crate::run_production_voxel_frontend_dry_run(&launch).is_err());
+    assert!(!root.join("profile").exists());
+    launch.new_game_founder = crate::NewGameFounderSelection::BuiltinNano512;
+    fs::create_dir(root.join("profile")).unwrap();
+    fs::write(&target, b"existing world").unwrap();
+    let error = crate::run_production_voxel_frontend_dry_run(&launch).unwrap_err();
+    assert!(error.to_string().contains("refuses to replace"));
+    assert_eq!(fs::read(&target).unwrap(), b"existing world");
+    assert_eq!(fs::read_dir(root.join("profile")).unwrap().count(), 1);
+    assert!(!asset_root.join("gpu-brain").exists());
+}
+
+#[test]
+fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let mut launch = isolated_launch(root);
     let fixture_save_path = launch.app_launch.save_path.clone();
     launch.world_source = ProductionWorldSource::NewGame { seed: 240_825 };
     launch.population = Some(4);
@@ -33,7 +82,7 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
 
     assert_ne!(summary.save_path, fixture_save_path);
     assert_eq!(summary.effective_population, 4);
-    assert!(summary.save_path.starts_with(&root));
+    assert!(summary.save_path.starts_with(root));
     let exact_before_preflight = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
     assert!(exact_before_preflight.world.disable_age_death);
     let bytes_before_preflight = std::fs::read(&summary.save_path).unwrap();
@@ -156,5 +205,4 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
             })
     }));
     drop(app);
-    std::fs::remove_dir_all(root).unwrap();
 }

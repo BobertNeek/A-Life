@@ -612,6 +612,30 @@ impl GpuCheckpointAssetStore {
         target_world_seed: u64,
         target_tick: Tick,
     ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
+        self.clone_durable_founder_into(
+            self,
+            backend,
+            manifest,
+            source_state,
+            target_organism_id,
+            target_world_seed,
+            target_tick,
+        )
+    }
+
+    /// Read the learned parent from this store and write all newborn assets
+    /// directly into the destination. The source catalog may be read-only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_durable_founder_into(
+        &self,
+        destination: &Self,
+        backend: &mut GpuAuthoritativeSession,
+        manifest: &AssetManifest,
+        source_state: &GpuBrainSaveState,
+        target_organism_id: OrganismId,
+        target_world_seed: u64,
+        target_tick: Tick,
+    ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
         target_organism_id.validate()?;
         fail_if!(
             target_world_seed == 0 || source_state.organism_id == target_organism_id,
@@ -667,7 +691,7 @@ impl GpuCheckpointAssetStore {
             )?
             .handle;
 
-        let checkpoint = self.capture_brain(
+        let checkpoint = destination.capture_brain(
             backend,
             target_handle,
             &phenotype,
@@ -689,7 +713,7 @@ impl GpuCheckpointAssetStore {
         let removal = backend.remove_brain(target_handle);
         let mut checkpoint = checkpoint?;
         let durable_cognitive_state =
-            durable_state.as_ref().map(|s| checkpoint.attach_durable_founder_state(self, s)).transpose()?;
+            durable_state.as_ref().map(|s| checkpoint.attach_durable_founder_state(destination, s)).transpose()?;
         removal?;
         Ok(GpuDurableFounderWrite {
             checkpoint,
