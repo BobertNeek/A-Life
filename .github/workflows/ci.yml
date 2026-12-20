@@ -94,6 +94,18 @@ jobs:
           foreach ($argument in '--new-game', '--seed 2345', '--population 1', "--founder $founder", '--dry-run') {
             if (-not $preview.Contains($argument)) { throw "Missing $argument in $preview" }
           }
+      - name: Verify Windows shader reload uses static Bevy linking
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $preview = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/dev_hot.ps1 -PreviewCommand -NewGame | Out-String
+          if ($LASTEXITCODE -ne 0 -or $preview -notmatch 'production-voxel-frontend,dev-fast' -or $preview -match 'dynamic_linking') {
+            throw "Unexpected Windows hot-reload command $preview"
+          }
+          $tree = cargo tree --locked -p alife_game_app --features production-voxel-frontend,dev-fast --prefix none
+          if ($LASTEXITCODE -ne 0 -or $tree -match '^bevy_dylib ' -or -not ($tree -match '^notify ')) {
+            throw 'Windows shader reload requires the file watcher and static Bevy linking'
+          }
       - name: Verify Windows package assets for startup, rendering and cognition
         if: runner.os == 'Windows'
         shell: pwsh

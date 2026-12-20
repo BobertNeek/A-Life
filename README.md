@@ -27,11 +27,12 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 ## Live shader editing on Windows
 
-Run `./scripts/dev_hot.ps1 -NewGame` from PowerShell for a separate development game. Use
-`-PreviewCommand` to print the launch command or `-DynamicLinking:$false` to skip Bevy's
-shared library. The normal launcher and release package keep their existing settings.
+Run `./scripts/dev_hot.ps1 -NewGame` from PowerShell for a separate development game.
+Use `-PreviewCommand` to inspect the command. Windows links Bevy statically because
+the full renderer exceeds the DLL export limit. On other desktop systems the script
+adds `bevy/dynamic_linking` unless you pass `-DynamicLinking:$false`.
 
-The `dev-fast` feature combines Bevy dynamic linking with `hot-reload`. Bevy watches
+The `dev-fast` feature is an alias for `hot-reload`. Bevy watches
 the visual assets under `crates/alife_game_app/assets`. During gameplay, `hot-shaders`
 checks the cognition WGSL in `crates/alife_gpu_backend/shaders` between ticks. Edits to the shared ABI file require a
 rebuild so resident buffers keep their layout. A failed validation leaves the previous kernels active.

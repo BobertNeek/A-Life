@@ -3,16 +3,19 @@ param(
     [int]$Population = 1,
     [string]$Resolution = "1920x1080",
     [string]$Profile = "MinSpecComfort1080p",
-    [switch]$DynamicLinking = $true,
+    [switch]$DynamicLinking = ($env:OS -ne 'Windows_NT'),
     [switch]$PreviewCommand
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
-$Features = if ($DynamicLinking) {
-    "production-voxel-frontend,dev-fast"
-} else {
-    "production-voxel-frontend,hot-reload"
+$Features = "production-voxel-frontend,dev-fast"
+if ($DynamicLinking) {
+    if ($env:OS -eq 'Windows_NT') {
+        Write-Warning "Bevy exceeds the Windows DLL export limit. Shader reload will use static linking."
+    } else {
+        $Features += ",bevy/dynamic_linking"
+    }
 }
 
 $AppArgs = @(

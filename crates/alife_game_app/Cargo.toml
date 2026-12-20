@@ -178,4 +178,6 @@ production-voxel-frontend = [
     "vfx-hanabi",
 ]
 hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
-dev-fast = ["bevy/dynamic_linking", "hot-reload"]
+# Keep existing development commands working. Bevy's combined DLL exceeds
+# the Windows export limit, so the launcher opts into it only on other hosts.
+dev-fast = ["hot-reload"]
