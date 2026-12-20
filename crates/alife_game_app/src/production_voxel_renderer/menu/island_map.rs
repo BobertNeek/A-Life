@@ -1,9 +1,8 @@
 //! The atlas projects live world geography and navigates the existing camera.
 use super::*;
 use crate::player_settings::ControllerSettings;
-use bevy::tasks::Task;
 #[cfg(feature = "gpu-runtime")]
-use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool};
+use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use bevy::ui::UiGlobalTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +13,7 @@ pub(in crate::production_voxel_renderer) enum Filter {
     Places,
 }
 
+#[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only the live world populates map pins."))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::production_voxel_renderer) enum Pin {
     Creature(WorldEntityId),
@@ -31,6 +31,7 @@ pub(super) struct Atlas {
     refresh: Option<(Option<alife_world::TerrainBinding>, alife_core::Tick, [bool; 4])>,
     pins: Vec<Marker>,
     portrait: Handle<Image>,
+    #[cfg(feature = "gpu-runtime")]
     chart_task: Option<Task<Image>>,
     island_chart: Option<Handle<Image>>,
     pub(super) cursor_uv: Option<Vec2>,
@@ -44,6 +45,7 @@ impl Default for Atlas {
             refresh: None,
             pins: Vec::new(),
             portrait: Handle::default(),
+            #[cfg(feature = "gpu-runtime")]
             chart_task: None,
             island_chart: None,
             cursor_uv: None,
@@ -191,10 +193,12 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
         });
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 fn project(surface: &alife_world::TerrainSurface, pt: Vec2) -> Vec2 {
     let size = Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing;
     (pt - Vec2::new(surface.origin_x, surface.origin_z)) / size
 }
+#[cfg(any(feature = "gpu-runtime", test))]
 fn unproject(surface: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
     Vec2::new(surface.origin_x, surface.origin_z)
         + uv * Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing
@@ -221,6 +225,7 @@ fn prepare_island_chart(world: &mut World) {
     }
 }
 
+#[cfg(feature = "gpu-runtime")]
 fn chart_image(inland: &[f32]) -> Image {
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     use image::{imageops::FilterType, GenericImageView};

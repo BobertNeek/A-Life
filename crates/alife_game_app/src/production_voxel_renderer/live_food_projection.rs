@@ -12,10 +12,19 @@ pub(super) struct LiveCareObject(pub(super) WorldEntityId);
 pub(super) struct CareArt {
     asset: &'static str,
 }
+#[cfg_attr(
+    not(feature = "gpu-runtime"),
+    expect(
+        dead_code,
+        reason = "Lighting always identifies lanterns by this component. Only live animation reads the phase."
+    )
+)]
 #[derive(Component)]
 pub(super) struct LanternLight(f32);
+#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct EggLight(WorldEntityId);
+#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct LanternPearLight(f32);
 
@@ -242,6 +251,7 @@ pub(super) fn sync_care_objects(
                 } else if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Egg) {
                     parent.commands().spawn((
                         ChildOf(art),
+                        #[cfg(feature = "gpu-runtime")]
                         EggLight(WorldEntityId(id)),
                         care_point_light(0., 3.4, Color::srgb(1.0, 0.80, 0.44), 0.12),
                         Transform::from_xyz(0., 0.32, 0.),
@@ -249,6 +259,7 @@ pub(super) fn sync_care_objects(
                 } else if a == "lantern_pear" {
                     parent.commands().spawn((
                         ChildOf(art),
+                        #[cfg(feature = "gpu-runtime")]
                         LanternPearLight((id % 1024) as f32 * std::f32::consts::GOLDEN_RATIO),
                         care_point_light(if evening { 280. } else { 0. }, 2.2, Color::srgb(1.0, 0.74, 0.34), 0.08),
                         Transform::from_xyz(0., 0.18, 0.),

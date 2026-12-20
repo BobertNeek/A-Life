@@ -210,6 +210,7 @@ impl LiveBrainPresentationFrameResource {
         Ok(())
     }
 
+    #[cfg(feature = "gpu-runtime")]
     pub(crate) fn refresh_world_objects(&mut self, world: &HeadlessWorld) {
         self.current.world_objects_by_id.clone_from(world.object_snapshot_map());
     }

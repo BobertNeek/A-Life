@@ -144,6 +144,7 @@ enum LoadPhase {
     #[default]
     Idle,
     Confirming,
+    #[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only a live runtime queues loads."))]
     Queued,
     Applying,
 }
@@ -151,6 +152,7 @@ enum LoadPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadAvailability {
     Ready,
+    #[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only a live runtime publishes checkpoints."))]
     Busy,
     Unavailable,
 }
@@ -263,6 +265,7 @@ impl MenuState {
         self.pointer_confirm_armed = false;
         self.release_gate = true;
     }
+    #[cfg(any(feature = "gpu-runtime", test))]
     fn quit_failed(&mut self, message: &str) {
         eprintln!("Save on quit failed: {message}");
         #[cfg(feature = "gpu-runtime")]

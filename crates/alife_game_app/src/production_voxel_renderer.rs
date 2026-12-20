@@ -770,13 +770,21 @@ impl Fvr03ProductionVoxelScreenshotResource {
     }
 }
 
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_PERFORMANCE_SCHEMA: &str = "alife.phase31.performance-baseline.v4";
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_PERFORMANCE_SCHEMA_VERSION: u16 = 4;
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_WARMUP_DURATION: Duration = Duration::from_secs(5);
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_MEASUREMENT_DURATION: Duration = Duration::from_secs(60);
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_BENCHMARK_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_BENCHMARK_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(feature = "gpu-runtime")]
 const PHASE31_PERFORMANCE_ARTIFACT_DIR: &str = "target/artifacts/phase31-performance";
 #[cfg(feature = "gpu-runtime")]
 const QUALIA_RENDER_PAID_DECISIONS_PER_STAGE: u64 = 4_096;
@@ -3408,6 +3416,7 @@ fn fvr04_live_creature_visual_record(
     })
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 fn append_fvr04_creature_scene_resource(
     scene: &mut Fvr04ProductionCreatureSceneResource,
     added: Fvr04ProductionCreatureSceneResource,

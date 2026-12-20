@@ -56,6 +56,10 @@ impl Action {
     }
 }
 
+#[cfg_attr(
+    not(feature = "gpu-runtime"),
+    expect(dead_code, reason = "The dock displays all outcomes, but only a live runtime can submit interactions.")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Evidence {
     #[default]
@@ -164,6 +168,7 @@ impl State {
         }
         self.evidence[action.index()] = evidence;
     }
+    #[cfg(feature = "gpu-runtime")]
     pub(super) fn reset(&mut self) {
         let (captured, release_gate, pressed, speech_opened) =
             (self.captured, self.release_gate, self.pressed, self.speech_opened);
@@ -652,6 +657,7 @@ pub(super) fn world_input_allowed(state: Option<Res<State>>) -> bool {
 pub(super) fn camera_keys_allowed(state: Option<Res<State>>) -> bool {
     state.is_none_or(|s| s.camera_keys_allowed())
 }
+#[cfg(any(feature = "gpu-runtime", test))]
 pub(super) fn food_tile(selected: Option<StableVoxelObjectRef>) -> Option<VoxelTileCoord> {
     selected.and_then(|s| s.is_stable().then_some(s.tile).flatten())
 }
@@ -670,7 +676,7 @@ fn care_target(
     (rec.lifecycle().is_alive() && rec.world_entity_id() == obj.id).then_some((org, obj.position))
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 pub(super) fn contextual_target(
     action: Action,
     selected: Option<StableVoxelObjectRef>,
@@ -727,7 +733,7 @@ pub(super) fn contextual_target(
     })
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn tile_accepts_offering(world: &alife_world::HeadlessWorld, tile: VoxelTileCoord) -> bool {
     let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
     if world.terrain().is_some_and(|t| !t.walkable(x, z)) {
@@ -858,23 +864,15 @@ pub(super) fn requested_with_settings(
                 && (action == Action::Food || !debug)))
 }
 
+#[cfg(feature = "gpu-runtime")]
 pub(super) fn dispatch(
     action: Action,
     selected: Option<StableVoxelObjectRef>,
     ux: &mut Fvr05ProductionUxStateResource,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<&mut crate::GpuLiveBrainRuntime>,
-    #[cfg(feature = "gpu-runtime")] frame: &mut LiveBrainPresentationFrameResource,
+    runtime: Option<&mut crate::GpuLiveBrainRuntime>,
+    frame: &mut LiveBrainPresentationFrameResource,
 ) -> Evidence {
-    dispatch_with_feed(
-        action,
-        selected,
-        None,
-        ux,
-        #[cfg(feature = "gpu-runtime")]
-        runtime,
-        #[cfg(feature = "gpu-runtime")]
-        frame,
-    )
+    dispatch_with_feed(action, selected, None, ux, runtime, frame)
 }
 
 pub(super) fn dispatch_with_feed(

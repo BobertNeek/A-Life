@@ -417,6 +417,7 @@ impl HearthlingVisual {
     pub(super) fn contact_radius(&self, root: &Transform) -> f32 {
         0.20 * root.scale.x.abs() * self.stage_scale()
     }
+    #[cfg(feature = "gpu-runtime")]
     pub(super) fn wet_shake_started(&self) -> bool {
         self.body_language.wet_shake_just_started
     }

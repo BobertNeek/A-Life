@@ -11,10 +11,12 @@ const POSE_CONTACTS: [Vec3; 5] = [
     Vec3::new(0.320020, 1.459_97, 0.589970),
     Vec3::new(0.439802, 2.342351, 0.279382),
 ];
+#[cfg(any(feature = "gpu-runtime", test))]
 const RUB_REVERSAL_PX: f32 = 24.0;
+#[cfg(any(feature = "gpu-runtime", test))]
 const RUB_PET_COOLDOWN_SECS: f64 = 0.85;
 const STROKE_SECONDS: f64 = 0.42;
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 const REOPENED_CHIME_COMMIT_REVIEW: bool = super::QUALIA_VILLAGE_REVIEW;
 #[cfg(any(feature = "gpu-runtime", test))]
 const HOLD_SLIDE_RADII: [f32; 4] = [0.45, 0.9, 1.5, 2.2];
@@ -90,16 +92,23 @@ fn clear_ground(pose: &mut Transform, state: usize, ground: Vec3, height: impl F
 
 #[derive(Clone, Copy)]
 struct FurRub {
+    #[cfg(any(feature = "gpu-runtime", test))]
     target: StableVoxelObjectRef,
     id: WorldEntityId,
+    #[cfg(any(feature = "gpu-runtime", test))]
     anchor_x: f32,
+    #[cfg(any(feature = "gpu-runtime", test))]
     last_x: f32,
+    #[cfg(any(feature = "gpu-runtime", test))]
     direction: i8,
+    #[cfg(any(feature = "gpu-runtime", test))]
     travel: f32,
     visual_offset: f32,
+    #[cfg(any(feature = "gpu-runtime", test))]
     last_pet_at: f64,
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 impl FurRub {
     fn start(target: StableVoxelObjectRef, id: WorldEntityId, cursor_x: f32, now: f64) -> Self {
         Self {
@@ -162,11 +171,12 @@ pub(super) struct HandInteraction {
     release_until: f64,
     stroke: Option<(WorldEntityId, f64)>,
     rub: Option<FurRub>,
+    #[cfg(feature = "gpu-runtime")]
     purr_cue: Option<Vec3>,
     pub position: Option<Vec3>,
     last_tile_click: Option<(VoxelTileCoord, f64)>,
     resume_follow_after_drop: bool,
-    #[cfg(any(feature = "gpu-runtime", test))]
+    #[cfg(feature = "gpu-runtime")]
     reopened_chime: Option<ReopenedChimeGrip>,
 }
 
@@ -174,6 +184,7 @@ impl HandInteraction {
     pub(super) fn is_stroking(&self, id: WorldEntityId) -> bool {
         self.stroke.is_some_and(|(t, _)| t == id) || self.rub.is_some_and(|r| r.id == id)
     }
+    #[cfg(feature = "gpu-runtime")]
     pub(super) fn take_purr_cue(&mut self) -> Option<Vec3> {
         self.purr_cue.take()
     }
@@ -194,6 +205,7 @@ pub(super) struct GodHand;
 #[derive(Component)]
 struct HandSource(Handle<Gltf>);
 
+#[cfg(feature = "gpu-runtime")]
 fn hold_activation_delay_secs(kind: StableVoxelRefKind) -> f64 {
     if kind == StableVoxelRefKind::Resource {
         0.08
@@ -220,6 +232,7 @@ fn should_recenter_camera_on_click(
     }
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 fn grab_intent_target(
     hovered: Option<StableVoxelObjectRef>,
     world: Option<&alife_world::HeadlessWorld>,
@@ -231,6 +244,7 @@ fn grab_intent_target(
     .then_some(target)
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 fn ripe_garden_tile(
     hovered: Option<StableVoxelObjectRef>,
     world: Option<&alife_world::HeadlessWorld>,
@@ -243,20 +257,20 @@ fn ripe_garden_tile(
     (world.orchard_gesture(tile) == Some(alife_world::orchard::OrchardGesture::Pick)).then_some(tile)
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 struct ReopenedChimeGrip {
     press: Vec2,
     moved: bool,
     direct: Option<ChimeDirectSeat>,
 }
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Copy)]
 struct ChimeDirectSeat {
     id: WorldEntityId,
     aim: Vec3f,
     raised: Vec3f,
 }
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 struct ChimePointerEnd {
     focused: bool,
     escaped: bool,
@@ -264,14 +278,14 @@ struct ChimePointerEnd {
     cursor: Option<Vec2>,
     ground: Option<Vec3f>,
 }
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 enum ReopenedChimeEnd<R> {
     Stock,
     Retained,
     Native(R),
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn live_reopened_chime_pose(world: &alife_world::HeadlessWorld) -> Option<(WorldEntityId, Vec3f)> {
     if world.terrain().is_none() || !world.player_holds_original_chime() {
         return None;
@@ -280,7 +294,7 @@ fn live_reopened_chime_pose(world: &alife_world::HeadlessWorld) -> Option<(World
     Some((id, world.entity(id)?.position))
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn submit_chime_direct_aim<E>(
     hand: &mut HandInteraction,
     aim: Vec3f,
@@ -294,7 +308,7 @@ fn submit_chime_direct_aim<E>(
     }
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn end_reopened_chime_pointer<R>(
     hand: &mut HandInteraction,
     live: Option<(WorldEntityId, Vec3f)>,
@@ -333,7 +347,7 @@ fn keep_reopened_chime_on_menu(hand: &mut HandInteraction) -> bool {
     true
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn focused_left_press(focused: bool, mouse: &ButtonInput<MouseButton>, keyboard: &ButtonInput<KeyCode>) -> bool {
     focused
         && mouse.just_pressed(MouseButton::Left)
@@ -341,7 +355,7 @@ fn focused_left_press(focused: bool, mouse: &ButtonInput<MouseButton>, keyboard:
         && !keyboard.just_pressed(KeyCode::Escape)
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(any(feature = "gpu-runtime", all(test, not(feature = "qualia-village-review"))))]
 pub(super) fn chime_body_pick_id(world: &alife_world::HeadlessWorld) -> Option<WorldEntityId> {
     if world.player_holds_original_chime() {
         return world.player_held_object();
@@ -351,7 +365,7 @@ pub(super) fn chime_body_pick_id(world: &alife_world::HeadlessWorld) -> Option<W
     })
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn adopt_reopened_chime(
     hand: &mut HandInteraction,
     world: &alife_world::HeadlessWorld,
@@ -376,7 +390,7 @@ fn adopt_reopened_chime(
     true
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn allows_held_motion(hand: &mut HandInteraction, cursor: Option<Vec2>) -> bool {
     let Some(grip) = hand.reopened_chime.as_mut() else {
         return true;
@@ -388,13 +402,13 @@ fn allows_held_motion(hand: &mut HandInteraction, cursor: Option<Vec2>) -> bool 
     grip.moved
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn may_release_hand(local_id: Option<WorldEntityId>, world: &alife_world::HeadlessWorld) -> bool {
     let held = world.player_held_object();
     held.is_some() && (!world.player_holds_original_chime() || local_id == held)
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn reset_chime_hand(hand: &mut HandInteraction) {
     hand.reopened_chime = None;
     hand.held = None;
@@ -402,7 +416,7 @@ fn reset_chime_hand(hand: &mut HandInteraction) {
     hand.resume_follow_after_drop = false;
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn detach_denied_reopened_chime(hand: &mut HandInteraction) {
     if hand.reopened_chime.is_some() {
         reset_chime_hand(hand);
@@ -547,7 +561,7 @@ fn ready(
     }
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn object_contact_position(
     object: &alife_world::WorldObject,
     terrain_bound: bool,
@@ -567,7 +581,7 @@ fn object_contact_position(
     }
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn contact_id(hand: &HandInteraction) -> Option<WorldEntityId> {
     hand.held.or_else(|| hand.pressed.and_then(|(target, _, _)| target.stable_id))
 }
@@ -604,7 +618,7 @@ fn slide_player_hold(
     None
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(any(feature = "gpu-runtime", all(test, not(feature = "qualia-village-review"))))]
 #[derive(Clone, Copy)]
 struct DirectPreyAim {
     id: WorldEntityId,
@@ -612,14 +626,14 @@ struct DirectPreyAim {
     held_pose: Vec3f,
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 impl DirectPreyAim {
     fn observe(id: WorldEntityId, aim: Vec3f, offered: Option<Vec3f>, held_pose: Vec3f) -> Option<Self> {
         (offered == Some(aim)).then_some(Self { id, aim, held_pose })
     }
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(any(feature = "gpu-runtime", all(test, not(feature = "qualia-village-review"))))]
 fn terrain_prey_hold(
     local: Option<WorldEntityId>,
     world: &alife_world::HeadlessWorld,
@@ -640,7 +654,7 @@ fn terrain_prey_hold(
     .then_some((id, body.position))
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(any(feature = "gpu-runtime", all(test, not(feature = "qualia-village-review"))))]
 fn allows_prey_pointer_setdown(
     held: Option<(WorldEntityId, Vec3f)>,
     prior_direct: Option<DirectPreyAim>,
@@ -653,7 +667,7 @@ fn allows_prey_pointer_setdown(
     pointer_up && prior_direct.is_some_and(|d| d.id == id && d.held_pose == pose && Some(d.aim) == pointer_ground)
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
+#[cfg(feature = "gpu-runtime")]
 fn dropped_creature_selection(id: WorldEntityId, ground: Vec3f, terrain_bound: bool) -> StableVoxelObjectRef {
     let tile =
         VoxelTileCoord::new(ground.x.floor() as i32, if terrain_bound { ground.z } else { ground.y }.floor() as i32);
@@ -1344,6 +1358,7 @@ mod tests {
         assert!(!rub.advance(236.0, 1.4));
         assert!(!rub.advance(204.0, 1.6));
         assert!(rub.advance(245.0, 1.95));
+        assert_eq!(rub.target.stable_id, Some(rub.id));
         assert!(!rub.advance(210.0, 2.1));
 
         // Empty hand menu cancel

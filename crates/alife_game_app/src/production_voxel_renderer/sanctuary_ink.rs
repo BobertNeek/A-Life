@@ -13,8 +13,10 @@ pub(crate) fn bevel(raised: bool) -> BorderColor {
     BorderColor { top, left: top, bottom, right: bottom }
 }
 
+#[cfg(feature = "gpu-runtime")]
 /// A repeatable identity mark, independent of the creature's name, age or position.
 pub(crate) struct Crest(u64);
+#[cfg(feature = "gpu-runtime")]
 impl Crest {
     pub(crate) fn new(id: u64) -> Self {
         Self(id.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(19))
