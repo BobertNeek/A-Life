@@ -195,6 +195,14 @@ try {
     }
 
     if (Test-Path -LiteralPath $PackageRoot) {
+        # A played package stores the checkpoint and its tensors in separate trees.
+        $State = Get-ChildItem -LiteralPath $PackageRoot -Force -Recurse |
+            Where-Object { $_.Name -like "*.alife-foundation" -or $_.Name -eq "gpu-brain" -or
+                $_.Name -like "phase3-new-game-*.json" -or $_.Name -like "*_runtime_save.json" } |
+            Select-Object -First 1
+        if ($State) {
+            throw "A-Life saved data found at $($State.FullName). Choose a different -OutputRoot to keep it intact."
+        }
         Remove-Item -LiteralPath $PackageRoot -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $PackageRoot | Out-Null
@@ -258,35 +266,37 @@ try {
     }
     $Metadata | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $PackageRoot "package_metadata.json")
 
-    @"
+    @'
 # A-Life Production Voxel Windows Package
 
-Run from this directory:
+To start a fresh Island with one creature, run this in the extracted directory.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -NewGame -Population 1
 ```
 
-Minimum fallback run:
+To load the bundled demo, omit `-NewGame` and `-Population`. This example uses
+the minimum graphics profile.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -Profile MinimumSettings30x30 -Population 30 -RecordPerformance
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -Profile MinimumSettings30x30
 ```
 
-Default profile: `MinSpecComfort1080p`.
-Minimum fallback profile: `MinimumSettings30x30`.
-GPU authority diagnostics: `gpu-required` with learned actions stopped on
-preflight output and crash summary at `diagnostics/fvr08_acceptance/crash_summary.md`.
-Save directory policy: clean package fixture saves ship with the package;
-runtime diagnostics and generated receipts stay package-local or under
-`target/artifacts/` and must not be committed.
+The default profile is `MinSpecComfort1080p`. The game requires a hardware GPU
+and uses Vulkan by default. DirectX 12 neural compute requires DXC from the
+Windows SDK or a compatible `dxcompiler.dll` beside the executable.
+On launch failure, check `diagnostics/fvr08_acceptance/crash_summary.md`.
+
+Keep the entire played folder together. Worlds under `target/artifacts/fvr05`
+reference learned state in `crates/alife_world/tests/fixtures/production_voxel/gpu-brain`.
+Extract future builds into a fresh directory to preserve both.
 
 The package includes the production voxel asset pack, production asset manifest,
 required GPU shader sources, production environment manifest, fixture data, and
 third-party license notices. No project license has been selected for A-Life.
 Editable Blender sources, exporters, and unused map exports remain in the
 repository. It creates no release tag.
-"@ | Set-Content -Encoding UTF8 (Join-Path $PackageRoot "README_PACKAGE.md")
+'@ | Set-Content -Encoding UTF8 (Join-Path $PackageRoot "README_PACKAGE.md")
 
     if (-not $NoZip) {
         if (Test-Path -LiteralPath $ZipPath) {

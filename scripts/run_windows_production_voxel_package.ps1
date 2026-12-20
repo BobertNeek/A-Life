@@ -12,7 +12,11 @@ param(
     [ValidateSet("auto", "dx12", "vulkan", "existing")]
     [string]$GraphicsBackend = "auto",
     [switch]$RequireGpu,
-    [switch]$RecordPerformance
+    [switch]$RecordPerformance,
+    [switch]$NewGame,
+    [UInt64]$Seed = 0,
+    [string]$Founder = "",
+    [string]$UiSettings = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,6 +90,20 @@ $Args = @(
     $EffectiveGraphicsBackend
 )
 
+if ($NewGame) {
+    if ($Seed -eq 0) {
+        $Seed = [UInt64][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    }
+    $Args += @("--new-game", "--seed", "$Seed")
+} elseif ($Seed -ne 0 -or $Founder) {
+    throw "-Seed and -Founder require -NewGame."
+}
+if ($Founder) {
+    $Args += @("--founder", $Founder)
+}
+if ($UiSettings) {
+    $Args += @("--ui-settings", $UiSettings)
+}
 if ($Population -gt 0) {
     $Args += @("--population", "$Population")
 }
