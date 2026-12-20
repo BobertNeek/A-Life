@@ -12,7 +12,7 @@ install_deps() {
 
 case "$1" in
 build)
-    install_deps build-essential pkg-config lld libudev-dev libasound2-dev libwayland-dev libxkbcommon-dev
+    install_deps build-essential pkg-config lld libudev-dev libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
         sh -s -- -y --default-toolchain none --profile minimal
     source "$HOME/.cargo/env"
@@ -24,7 +24,7 @@ setup)
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
     install_deps libvulkan1 vulkan-tools mesa-vulkan-drivers libprimus-vk1 xvfb xauth openbox python3-xlib ffmpeg \
-        libxi6 libxcursor1 libxrandr2 libxinerama1 libxkbcommon-x11-0 libudev1 libegl-mesa0 libglx-mesa0 \
+        libxi6 libxcursor1 libxrandr2 libxinerama1 libxkbcommon-x11-0 libfontconfig1 libudev1 libegl-mesa0 libglx-mesa0 \
         pulseaudio pulseaudio-utils libasound2-plugins
     if [[ ! -e /usr/lib64-nvidia/libGLX_nvidia.so.0 ]] && ! ldconfig -p | grep -F libGLX_nvidia.so.0 >/dev/null; then
         apt-get install -y -qq --no-install-recommends "libnvidia-gl-${driver%%.*}" >/content/gl.log

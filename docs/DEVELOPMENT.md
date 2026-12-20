@@ -6,7 +6,14 @@ Install rustup and Git for Windows. [The workspace toolchain](../rust-toolchain.
 
 The production frontend uses Bevy `0.20.1`, its built-in anti-aliasing plugins and `bevy_hanabi 0.20.0`. Rendering, cognition and training share wgpu and Naga `30.0.2`. Bevy materials use WESL, while the compute kernels use WGSL.
 
-Run the environment check from the workspace root.
+On Ubuntu, install the native build dependencies for windowing, gamepads, audio and system font discovery.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libudev-dev libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev
+```
+
+On Windows, run the environment check from the workspace root.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-git-bash.ps1 scripts/setup.sh
