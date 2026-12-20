@@ -23,7 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1
 ```
 
-- `-NewGame`: starts a fresh creature with newborn nociception and gradual organ aging enabled (pass `--disable-age-death` on the raw CLI for an age-protected world). Add `-Founder 'n2048:assets/founders/terrain-care-n2048-v2/trained.alife-foundation'` (or `terrain-care-n2048-v1`) to test the experimental N2048 terrain founder.
+- `-NewGame`: starts a fresh creature with newborn nociception and gradual organ aging enabled (pass `--disable-age-death` on the raw CLI for an age-protected world). Add `-Founder 'n2048:assets/founders/terrain-care-n2048-v3/trained.alife-foundation'` to try the [experimental N2048 terrain founder](../assets/founders/terrain-care-n2048-v3/README.md).
 - `-DryRun`: runs real preflight on an existing save without opening a window.
 - `-PreviewCommand`: prints the Cargo invocation without running it.
 - Default profile: `MinSpecComfort1080p`; graphics floor: `MinimumSettings30x30` (GPU cognition still required). Use `-BuildProfile dev` for unoptimized iteration.

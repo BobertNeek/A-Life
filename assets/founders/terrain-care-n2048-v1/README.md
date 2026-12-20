@@ -9,6 +9,6 @@ This changes the sensing profile to GroundedTerrainVisionV1. Fresh births use
 current inherited founder biology. Previous actor optimizer moments and value
 estimates are reset on training resume. It does not rewrite saved creatures.
 
-Use this directory as an explicit training source, or select
-`--founder n2048:assets/founders/terrain-care-n2048-v1/trained.alife-foundation`
-for an explicit New Game. Adaptation is not learned navigation acceptance.
+Keep this revision for provenance. Its decoder predates the current founder
+contract. Use [v3](../terrain-care-n2048-v3/) for an experimental New Game
+with the same trained weights.

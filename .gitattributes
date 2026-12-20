@@ -3,6 +3,7 @@
 *.rs text eol=lf
 *.wgsl text eol=lf
 *.wesl text eol=lf
+*.alife-foundation binary
 *.toml text eol=lf
 *.sh text eol=lf
 Makefile text eol=lf

@@ -1,0 +1,10 @@
+{
+  "source_directory": "assets/founders/terrain-care-n2048-v2",
+  "source_asset_digest": "b83c0a689fd6c672c4826dd06f9ea4463587c840139579b2b3c063c91028dab4",
+  "adapted_asset_digest": "35e39bbc4a4867183280249a0387d3f31156da2dd6f96ad2fbbc2fd5fdcd2f84",
+  "founder_seed_base": 539363617,
+  "policy_version": 531,
+  "preserved_weight_count": 32768,
+  "optimizer_reset": true,
+  "founder_biology_calibration": 2
+}

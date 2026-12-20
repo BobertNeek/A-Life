@@ -2671,5 +2671,16 @@ mod founder_refresh_tests {
         assert!(weights_equal(src.weights(), rev.weights()));
         assert_eq!(FoundationWeightAsset::decode_canonical(&rev.encode_canonical().unwrap()).unwrap(), rev);
         assert!(prepare_terrain_founder_refresh(&dir, &ad, &rev).is_err());
+
+        // New Game loads the shipped file. Check it and its receipts against a
+        // fresh, strictly admitted revision of the sealed source on every platform.
+        let shipped = dir.with_file_name("terrain-care-n2048-v3");
+        assert_eq!(std::fs::read(shipped.join("trained.alife-foundation")).unwrap(), rev.encode_canonical().unwrap());
+        let receipt: serde_json::Value = read_json(&shipped.join("founder-refresh.json")).unwrap();
+        assert_eq!(receipt, serde_json::to_value(rf).unwrap());
+        let adaptation: serde_json::Value = read_json(&shipped.join("adaptation.json")).unwrap();
+        let mut expected = ad;
+        expected.source_directory = "assets/founders/terrain-care-n2048-v2".into();
+        assert_eq!(adaptation, serde_json::to_value(expected).unwrap());
     }
 }

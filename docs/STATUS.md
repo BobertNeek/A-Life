@@ -26,7 +26,7 @@ Source integration snapshot as of **4 December 2026**. Source integration is not
 
 - **Needs live hardware verification:** Full autonomous family lifecycle (birth → learning → reproduction → ageing/death → archive → fresh-process reload), rendered controls, and human first-time playability on current `HEAD`.
 - **Presentation limits:** Dynamic overlays and some VFX triggers still derive from launch snapshots (live sleep feedback follows authoritative sleep phase/pose). Creature LOD selects by graphics profile rather than camera distance.
-- **Brain admission:** Production admits `N512`, `N1024`, and `N2048`. Default New Game uses the built-in `Nano512` founder; `N2048` care founders remain experimental (`terrain-care-n2048-v1`/`v2`). `Large4096` and upper tiers (`Cognitive32768`–`Ascended5M`) are research-only.
+- **Brain admission:** Production admits `N512`, `N1024`, and `N2048`. Default New Game uses the built-in `Nano512` founder; the [N2048 terrain founder v3](../assets/founders/terrain-care-n2048-v3/README.md) remains experimental. `Large4096` and upper tiers (`Cognitive32768`–`Ascended5M`) are research-only.
 - **Release status:** Research alpha. Public release requires a packaged game, observed care/learning, retained individual state across restart, measured performance, and the user's release decision.
 
 ## Historical experiments
