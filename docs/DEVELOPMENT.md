@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 ```
 
 - `-NewGame`: starts a fresh creature with newborn nociception and gradual organ aging enabled (pass `--disable-age-death` on the raw CLI for an age-protected world). Add `-Founder 'n2048:assets/founders/terrain-care-n2048-v3/trained.alife-foundation'` to try the [experimental N2048 terrain founder](../assets/founders/terrain-care-n2048-v3/README.md).
-- `-DryRun`: runs real preflight on an existing save without opening a window.
+- Use `-DryRun` with the source launcher to check an existing save without opening a window. Add `-NewGame` to admit the selected founder on the GPU and verify a temporary world without saving it. The packaged launcher uses `-DryRun` for a command preview only.
 - `-PreviewCommand`: prints the Cargo invocation without running it.
 - Default profile: `MinSpecComfort1080p`; graphics floor: `MinimumSettings30x30` (GPU cognition still required). Use `-BuildProfile dev` for unoptimized iteration.
 

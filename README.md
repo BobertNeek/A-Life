@@ -10,8 +10,11 @@ Install Rust through rustup and Git for Windows. The workspace selects Rust 1.10
 # Fresh game with 1 creature (fresh seed, existing saves preserved)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -NewGame -Population 1
 
-# Preflight existing save, assets, and GPU without opening a window (-DryRun does not run New Game)
+# Check the existing save, assets, and GPU without opening a window
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -DryRun
+
+# Check a new founder in a temporary world without creating a player save
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -NewGame -Population 1 -DryRun
 
 # Print the Cargo command without running it
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -PreviewCommand

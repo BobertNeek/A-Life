@@ -84,6 +84,16 @@ jobs:
       - name: Install Linux input, audio, font and windowing dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev
+      - name: Check the Windows launcher forwards the selected founder for preflight
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $founder = 'n2048:assets/founders/terrain-care-n2048-v3/trained.alife-foundation'
+          $preview = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -PreviewCommand -DryRun -NewGame -Population 1 -Seed 2345 -Founder $founder | Out-String
+          if ($LASTEXITCODE -ne 0) { throw $preview }
+          foreach ($argument in '--new-game', '--seed 2345', '--population 1', "--founder $founder", '--dry-run') {
+            if (-not $preview.Contains($argument)) { throw "Missing $argument in $preview" }
+          }
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets
