@@ -157,6 +157,8 @@ mod terrain_lighting;
 pub use terrain_lighting::{Fvr11ProductionContactShadow, Fvr11ProductionTerrainLightingMarker};
 
 #[cfg(feature = "bevy-app")]
+mod action_trace;
+#[cfg(feature = "bevy-app")]
 mod production_voxel_renderer;
 #[cfg(feature = "bevy-app")]
 pub use production_voxel_renderer::*;

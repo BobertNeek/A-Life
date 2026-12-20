@@ -1,13 +1,13 @@
 //! Optional host-side observation of ordinary production ticks. Never replay input.
 use super::*;
-use std::io::Write;
+use crate::action_trace::ActionTraceWriter;
 
 #[cfg(feature = "bevy-app")]
 const DEFAULT_MAX_TICKS: u32 = 10_000;
 
 pub(crate) struct HeadlessActionTrace {
     path: PathBuf,
-    file: Option<std::fs::File>,
+    file: Option<ActionTraceWriter>,
     max_ticks: u32,
     written_ticks: u32,
     first_world_tick: Option<u64>,
@@ -37,7 +37,7 @@ impl HeadlessActionTrace {
         match limit {
             Ok(l) if (1..=1_000_000).contains(&l) => {
                 trace.max_ticks = l;
-                match std::fs::OpenOptions::new().write(true).create_new(true).open(&trace.path) {
+                match ActionTraceWriter::create(&trace.path) {
                     Ok(f) => trace.file = Some(f),
                     Err(e) => trace.fail(e.to_string()),
                 }
@@ -58,7 +58,7 @@ impl HeadlessActionTrace {
             return;
         }
         let row = row();
-        if let Err(e) = writeln!(self.file.as_mut().expect("open trace"), "{row}") {
+        if let Err(e) = self.file.as_mut().expect("open trace").write_row(&row) {
             self.fail(e.to_string());
             return;
         }

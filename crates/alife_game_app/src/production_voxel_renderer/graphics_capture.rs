@@ -1,8 +1,8 @@
 //! In-engine screenshots, also usable when Windows desktop capture is unavailable.
 use super::*;
+use crate::action_trace::ActionTraceWriter;
 use bevy::ecs::system::{EntityCommands, SystemParam};
 use bevy::prelude::{First, PostUpdate, Query, ViewVisibility};
-use std::io::Write;
 mod motion;
 
 pub(super) fn frame_review_camera(world: &mut World) {
@@ -177,7 +177,7 @@ pub(super) struct CaptureSession {
     directory: Option<PathBuf>,
     next_at: f64,
     count: u32,
-    action_trace: Option<fs::File>,
+    action_trace: Option<ActionTraceWriter>,
     traced_tick: Option<u64>,
     traced_frames: u32,
     interval: f64,
@@ -235,7 +235,7 @@ pub(super) fn capture_player_view(
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
         if let Some(path) = std::env::var_os("ALIFE_ACTION_TRACE_PATH") {
-            match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            match ActionTraceWriter::create(path) {
                 Ok(file) => session.action_trace = Some(file),
                 Err(error) => eprintln!("Action trace could not open: {error}"),
             }
@@ -326,7 +326,7 @@ pub(super) fn capture_player_view(
                         "carried_by": o.carried_by.map(OrganismId::raw),
                     })).collect::<Vec<_>>(),
                 });
-                if let Err(err) = writeln!(session.action_trace.as_mut().unwrap(), "{receipt}") {
+                if let Err(err) = session.action_trace.as_mut().unwrap().write_row(&receipt) {
                     eprintln!("Action trace stopped: {err}");
                     session.action_trace = None;
                 }
