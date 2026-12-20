@@ -12,11 +12,8 @@ use alife_game_app::{
     GameAppShellError, CA10_ENVIRONMENT_MANIFEST_SCHEMA, CA10_ENVIRONMENT_MANIFEST_SCHEMA_VERSION,
     CA12_MAX_BUNDLE_FILE_BYTES,
 };
-use alife_world::WorldObjectKind;
+use alife_world::{PortableSaveFile, WorldObjectKind};
 use serde_json::Value;
-
-#[path = "../../src/test_fixtures.rs"]
-mod fixtures;
 
 struct CurrentBundleFixture {
     root: PathBuf,
@@ -39,7 +36,10 @@ impl CurrentBundleFixture {
         for file in ["tiny_config.json", "tiny_asset_manifest.json", "assets/tiny_generated_weights_ref.json"] {
             fs::copy(source.join(file), destination.join(file)).unwrap();
         }
-        let save = fixtures::current_scene_save(&source, 3);
+        // Exercise the save shipped by the package builder. Regenerating it
+        // here would hide schema drift from the loader used at startup.
+        let save = PortableSaveFile::from_json_file(source.join("tiny_save.json")).unwrap();
+        save.validate_with_asset_root(&source).unwrap();
         save.to_json_file(destination.join("tiny_save.json")).unwrap();
         let mut environment: Value =
             serde_json::from_slice(&fs::read(default_environment_manifest_path()).unwrap()).unwrap();
@@ -77,6 +77,25 @@ impl Drop for CurrentBundleFixture {
 
 fn workspace_relative(path: &Path) -> String {
     path.strip_prefix(ca12_workspace_root()).unwrap().to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn shipped_demo_uses_current_untrained_founders() {
+    let selection = select_environment_scenario(default_environment_manifest_path(), None).unwrap();
+    let save = PortableSaveFile::from_json_file(selection.launch.save_path).unwrap();
+    assert_eq!(save.world.tick, alife_core::Tick::ZERO);
+    assert!(save.creatures.iter().all(|c| c.gpu_brain.is_none()));
+    let config = alife_world::CanonicalNewGameConfig::phase3(save.deterministic_seed, 3).unwrap();
+    let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+    let founders = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
+    assert_eq!(save.creatures, founders.creatures);
+    let world = save.restore_headless_world().unwrap();
+    for creature in &save.creatures {
+        let stored = world.organism_registry().get(creature.organism_id).unwrap();
+        let newborn = founders.world.organism_registry().get(creature.organism_id).unwrap();
+        assert_eq!(stored.genome(), newborn.genome());
+        assert_eq!(stored.biochemistry(), newborn.biochemistry());
+    }
 }
 
 #[test]
