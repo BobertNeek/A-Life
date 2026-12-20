@@ -87,6 +87,13 @@ opt-level = 2
 [profile.dev.package.png]
 opt-level = 2
 
+# Bevy composes WESL for both island cameras before revealing the scene.
+[profile.dev.package.wesl]
+opt-level = 2
+
+[profile.dev.package.wgsl-parse]
+opt-level = 2
+
 [profile.dev.package.naga]
 opt-level = 2
 

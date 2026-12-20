@@ -4,10 +4,14 @@ use crate::production_voxel_renderer::ui_kit::UiPointer;
 use bevy::{
     camera::visibility::NoFrustumCulling,
     core_pipeline::core_3d::Opaque3d,
-    render::{render_phase::ViewBinnedRenderPhases, render_resource::PipelineCache, Render, RenderApp, RenderSystems},
+    render::{
+        render_phase::ViewBinnedRenderPhases,
+        render_resource::{CachedPipelineState, PipelineCache},
+        Render, RenderApp, RenderSystems,
+    },
 };
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -19,10 +23,18 @@ const WARM_OTHER: u8 = 4;
 const WARM_OTHER_HIGH: u8 = 5;
 const CHECK_FINAL: u8 = 6;
 const FADE: f32 = 0.45;
-const TIMEOUT: f32 = 45.;
+const STALL_TIMEOUT: f32 = 45.;
 
-#[derive(Clone, Default, Resource)]
-struct Opening(Arc<AtomicU8>);
+#[derive(Clone, Resource, Deref)]
+struct Opening(Arc<OpeningState>);
+
+struct OpeningState {
+    stage: AtomicU8,
+    compiled: AtomicUsize,
+    illustration: Handle<Image>,
+    _blit: Handle<bevy::shader::Shader>,
+}
+
 #[derive(Component)]
 struct Illustration;
 #[derive(Component)]
@@ -30,7 +42,15 @@ struct Caption;
 
 pub(super) fn install(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
-    let state = Opening::default();
+    // Bevy requests its final blit shader during RenderStartup. Load it with
+    // the illustration before the island meshes can fill the compiler queue.
+    let server = render.world().resource::<AssetServer>();
+    let state = Opening(Arc::new(OpeningState {
+        stage: AtomicU8::new(STREAMING),
+        compiled: AtomicUsize::new(0),
+        illustration: server.load("landscape/island-v2/first-light.png"),
+        _blit: server.load("embedded://bevy_core_pipeline/blit/blit.wesl"),
+    }));
     render.insert_resource(state.clone()).add_systems(
         Render,
         (
@@ -50,7 +70,7 @@ fn warm_alternate_projection(
     mut changed: ResMut<bevy::render::camera::DirtySpecializations>,
 ) {
     use bevy::pbr::MeshPipelineKey as Key;
-    let stage = state.0.load(Ordering::Acquire);
+    let stage = state.stage.load(Ordering::Acquire);
     if !matches!(stage, WARM_OTHER | WARM_OTHER_HIGH) {
         return;
     }
@@ -68,7 +88,7 @@ fn warm_alternate_projection(
             changed.views.insert(*view);
         }
     }
-    let _ = state.0.compare_exchange(stage, CHECK_FINAL, Ordering::AcqRel, Ordering::Acquire);
+    let _ = state.stage.compare_exchange(stage, CHECK_FINAL, Ordering::AcqRel, Ordering::Acquire);
 }
 
 #[derive(Default)]
@@ -87,7 +107,9 @@ fn check_draws(
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
     cache: Res<PipelineCache>,
 ) {
-    match state.0.load(Ordering::Acquire) {
+    let compiled = cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Ok(_))).count();
+    state.compiled.store(compiled, Ordering::Relaxed);
+    match state.stage.load(Ordering::Acquire) {
         STREAMING | WARM_OTHER | WARM_OTHER_HIGH => return,
         stage @ (CHECK_DRAWS | CHECK_HIGH_SHADOWS | CHECK_FINAL) => {
             let queued = opaque.values().any(|p| {
@@ -98,7 +120,7 @@ fn check_draws(
             }
             if stage != CHECK_FINAL {
                 quiet.0 = 0;
-                let _ = state.0.compare_exchange(
+                let _ = state.stage.compare_exchange(
                     stage,
                     if stage == CHECK_HIGH_SHADOWS { WARM_OTHER_HIGH } else { WARM_OTHER },
                     Ordering::AcqRel,
@@ -106,7 +128,7 @@ fn check_draws(
                 );
                 return;
             }
-            state.0.store(FINISHED, Ordering::Release);
+            state.stage.store(FINISHED, Ordering::Release);
         }
         _ => {}
     }
@@ -122,7 +144,21 @@ fn cover(view: Vec2) -> Rect {
 struct Transition {
     start: Option<f32>,
     fade: Option<f32>,
+    last_progress: f32,
+    compiled: usize,
     warm_chunks: [Option<Entity>; 3],
+}
+
+impl Transition {
+    // A fixed deadline can expose a blank sky while the other camera is
+    // still compiling. Keep the escape hatch for genuinely stalled loads.
+    fn stalled(&mut self, elapsed: f32, compiled: usize) -> bool {
+        if compiled > self.compiled {
+            self.compiled = compiled;
+            self.last_progress = elapsed;
+        }
+        elapsed - self.last_progress >= STALL_TIMEOUT
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,7 +171,6 @@ fn reveal(
     dressing: Option<Res<sanctuary_render::Dressing>>,
     time: Res<Time<Real>>,
     keys: Res<ButtonInput<KeyCode>>,
-    server: Res<AssetServer>,
     window: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut picture: Query<(Entity, &mut ImageNode, &mut BackgroundColor), With<Illustration>>,
     mut caption: Query<&mut TextColor, With<Caption>>,
@@ -160,7 +195,7 @@ fn reveal(
                 UiPointer::default(),
                 BackgroundColor(Color::srgb(0.056, 0.086, 0.073)),
                 ImageNode {
-                    image: server.load("landscape/island-v2/first-light.png"),
+                    image: state.illustration.clone(),
                     image_mode: bevy::ui::widget::NodeImageMode::Stretch,
                     rect,
                     ..default()
@@ -186,19 +221,20 @@ fn reveal(
             }
         }
     }
-    if state.0.load(Ordering::Acquire) == STREAMING
+    if state.stage.load(Ordering::Acquire) == STREAMING
         && island.is_some_and(|i| i.spawned)
         && water.is_some()
         && dressing.is_none_or(|d| d.initial_scenes_attached())
     {
         let high =
             settings.is_some_and(|s| s.applied.graphics.shadow_quality == crate::player_settings::ShadowQuality::High);
-        state.0.store(if high { CHECK_HIGH_SHADOWS } else { CHECK_DRAWS }, Ordering::Release);
+        state.stage.store(if high { CHECK_HIGH_SHADOWS } else { CHECK_DRAWS }, Ordering::Release);
     }
-    let ready = state.0.load(Ordering::Acquire) == FINISHED;
+    let ready = state.stage.load(Ordering::Acquire) == FINISHED;
     let alpha = if skip {
         0.
-    } else if ready || elapsed >= TIMEOUT {
+    } else if ready || transition.fade.is_some() || transition.stalled(elapsed, state.compiled.load(Ordering::Relaxed))
+    {
         let t = ((now - *transition.fade.get_or_insert(now)) / FADE).clamp(0., 1.);
         1. - t * t * (3. - 2. * t)
     } else {
@@ -216,7 +252,7 @@ fn reveal(
         if active && renderer_benchmark::enabled() {
             eprintln!("island_opening seconds={elapsed:.3} ready={ready} skip={skip}");
         }
-        state.0.store(FINISHED, Ordering::Release);
+        state.stage.store(FINISHED, Ordering::Release);
         commands.remove_resource::<Opening>();
     } else if let Ok((_, mut image, mut bg)) = picture.single_mut() {
         if image.rect != rect {
@@ -228,6 +264,36 @@ fn reveal(
             if let Ok(mut c) = caption.single_mut() {
                 c.0.set_alpha(alpha);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_compile_keeps_the_cover_until_progress_stops() {
+        let mut transition = Transition::default();
+        assert!(!transition.stalled(40., 5));
+        assert!(!transition.stalled(70., 6));
+        assert!(!transition.stalled(114., 6));
+        assert!(transition.stalled(115., 6));
+        assert!(Transition::default().stalled(STALL_TIMEOUT, 0));
+    }
+
+    #[test]
+    fn both_draws_and_an_idle_pipeline_queue_are_required_for_four_frames() {
+        for (queued, compiling) in [(false, false), (true, true)] {
+            let mut quiet = QuietFrames::default();
+            for _ in 0..3 {
+                assert!(!quiet.ready(true, false));
+            }
+            assert!(!quiet.ready(queued, compiling));
+            for _ in 0..3 {
+                assert!(!quiet.ready(true, false));
+            }
+            assert!(quiet.ready(true, false));
         }
     }
 }
