@@ -11,6 +11,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1
 ```
 
+Use `-NewGame -Seed 2345 -Population 1 -DryRun` with the source launcher to check a founder without opening a window. It admits the requested brain on the GPU and validates a temporary world. The reported save path is the intended destination. No player save, lineage, or founder catalog is written.
+
 Production requires GPU-authoritative neural execution (`Unavailable` on missing/failed GPU; never CPU fallback). The shell restores and ticks a live `GpuLiveBrainRuntime`, projects authoritative positions/births/retirements into Bevy read-only, and completes death archives before GPU/visual retirement.
 
 With `foundation-training`, mutable GPU state before and after each tick is captured across active creatures in two batched submissions (`capture_training_state_batch`).
@@ -35,6 +37,8 @@ cargo run -p alife_game_app --features gpu-tests --bin alife_game_app -- gpu-clo
 The Slice A acceptance test compares two continuous-wake GPU runs. Fixture v2 registers a founder, restores its starting body energy between ticks and supplies baseline drives. Each tick still incurs the usual neural work cost. This measures replay consistency.
 
 The Slice D soak exercises sleep with real checkpoint journals. It rotates hazards in visual range beyond the distance the creature can walk between refreshes. Both this soak and the timestamp benchmark replenish body energy to 0.75 when it falls below 0.25 because the synthetic worlds have no sustained food supply. Use normal gameplay to assess survival.
+
+The Slice D memory check samples the process working set every 64 ticks after warmup. Version 2 counts the largest increase above an earlier low, including rebounds after memory is released. It keeps the original growth limit of 16 MiB or 5% of the warmup sample, whichever is larger, and the separate 512 MiB headroom limit. Version 1 receipts retain the original peak-to-low range check.
 
 Offline training runners (`train_cpu_care`, `train_cpu_care_round`, `train_n2048_care`, `rehearse_n2048_care`, `inspect_archived_success`) and diagnostic receipt schemas are documented in [docs/training/](../../docs/training/README.md) (especially [cpu-care-rounds.md](../../docs/training/cpu-care-rounds.md)).
 

@@ -7,11 +7,7 @@ use std::{
 };
 
 #[cfg(feature = "gpu-tests")]
-use std::{
-    fs::OpenOptions,
-    io::Write as _,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs::OpenOptions, io::Write as _};
 
 use alife_core::{
     BrainCapacityClass, BrainWorkCounters, BrainWorkReceipt, CanonicalDigestBuilder, GlobalPhenotypeBudgetReceipt,
@@ -66,9 +62,8 @@ const SOAK_ARTIFACT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const SOAK_ORGANISM: OrganismId = OrganismId(1);
 const SOAK_ARTIFACT_DOMAIN: &[u8] = b"alife.gpu.evidence.slice-d-artifact.v1";
 const SOAK_JSON_DIGEST_DOMAIN: &[u8] = b"alife.gpu.evidence.slice-d-json.v1";
-#[cfg(feature = "gpu-tests")]
+const SOAK_PROCESS_MEMORY_SCHEMA_VERSION: u16 = 2;
 const SOAK_RSS_MIN_GROWTH_ENVELOPE: u64 = 16 * 1024 * 1024;
-#[cfg(feature = "gpu-tests")]
 const SOAK_RSS_BUDGET_HEADROOM: u64 = 512 * 1024 * 1024;
 #[cfg(feature = "gpu-tests")]
 const REPLAY_DISPATCH_LIMIT: usize = 32;
@@ -501,36 +496,6 @@ struct ReplayTrace {
     work: BrainWorkReceipt,
 }
 
-#[derive(Debug)]
-#[cfg(feature = "gpu-tests")]
-struct TemporarySoakCheckpointRoot {
-    path: PathBuf,
-}
-
-#[cfg(feature = "gpu-tests")]
-impl TemporarySoakCheckpointRoot {
-    fn new(label: &str) -> Result<Self, GpuEvidenceError> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| GpuEvidenceError::Contract("system clock predates the Unix epoch"))?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("alife-gpu-soak-{label}-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-#[cfg(feature = "gpu-tests")]
-impl Drop for TemporarySoakCheckpointRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 #[cfg(feature = "gpu-tests")]
 pub fn run_gpu_closed_loop_soak(
     options: GpuClosedLoopSoakOptions,
@@ -615,8 +580,7 @@ fn run_soak(
         tier,
         options.sensor_profile,
     )?;
-    let checkpoint_root =
-        TemporarySoakCheckpointRoot::new(&format!("{}-{}", options.artifact_slug()?, options.deterministic_seed))?;
+    let checkpoint_root = alife_storage::TemporaryDirectory::new()?;
     let store = GpuCheckpointAssetStore::new(checkpoint_root.path())?;
     runtime.attach_soak_checkpoint(&store, "initial")?;
 
@@ -935,7 +899,7 @@ fn run_soak(
     let replay = run_same_adapter_replay(&mut runtime, &store, options, tier, &adapter)?;
 
     let admission = build_admission_receipt(runtime.admission_receipt(), allocation_events, allocation_samples)?;
-    let process_memory = build_process_memory_receipt(rss_samples)?;
+    let process_memory = build_process_memory_receipt(&rss_samples, SOAK_PROCESS_MEMORY_SCHEMA_VERSION)?;
     let activity = build_activity_receipt(runtime.activity_policy_digest(), learning_commits, activity_samples)?;
     let mut memory = MemorySoakReceipt {
         schema_version: SOAK_SCHEMA_VERSION,
@@ -1692,26 +1656,40 @@ fn build_admission_receipt(
     })
 }
 
-#[cfg(feature = "gpu-tests")]
 fn build_process_memory_receipt(
-    raw_samples: Vec<ProcessRssSample>,
+    samples: &[ProcessRssSample],
+    schema_version: u16,
 ) -> Result<ProcessMemorySoakReceipt, GpuEvidenceError> {
-    let low = raw_samples.iter().map(|sample| sample.rss_bytes).min().unwrap_or(0);
-    let high = raw_samples.iter().map(|sample| sample.rss_bytes).max().unwrap_or(0);
-    let warmup = raw_samples.first().map_or(0, |sample| sample.rss_bytes);
-    let growth_envelope = SOAK_RSS_MIN_GROWTH_ENVELOPE.max(warmup / 20);
-    let first = mean_rss(&raw_samples[..39])?;
-    let last = mean_rss(&raw_samples[raw_samples.len() - 39..])?;
+    validate_sample_ticks(samples.iter().map(|sample| sample.tick))?;
+    let warmup = samples[0].rss_bytes;
+    let (mut low, mut high, mut growth) = (warmup, warmup, 0);
+    for sample in samples {
+        low = low.min(sample.rss_bytes);
+        high = high.max(sample.rss_bytes);
+        // A later working-set trim cannot turn an earlier peak into growth.
+        // Count every subsequent rise, including a rebound below the initial peak.
+        growth = growth.max(sample.rss_bytes - low);
+    }
+    let samples_digest = match schema_version {
+        1 => {
+            // Historical receipts measured the full range, regardless of direction.
+            growth = high - low;
+            digest_json(&samples)?
+        }
+        SOAK_PROCESS_MEMORY_SCHEMA_VERSION => digest_json(&(schema_version, samples))?,
+        _ => return Err(GpuEvidenceError::Contract("unsupported Slice D process-memory schema")),
+    };
+    let quartile = samples.len() / 4;
     Ok(ProcessMemorySoakReceipt {
-        schema_version: SOAK_SCHEMA_VERSION,
+        schema_version,
         rss_budget_bytes: warmup.saturating_add(SOAK_RSS_BUDGET_HEADROOM),
         rss_high_water_bytes: high,
-        growth_envelope_bytes: growth_envelope,
-        post_warmup_growth_bytes: high.saturating_sub(low).max(last.saturating_sub(first)),
-        first_quartile_mean_bytes: first,
-        last_quartile_mean_bytes: last,
-        samples_digest: digest_json(&raw_samples)?,
-        raw_samples,
+        growth_envelope_bytes: SOAK_RSS_MIN_GROWTH_ENVELOPE.max(warmup / 20),
+        post_warmup_growth_bytes: growth,
+        first_quartile_mean_bytes: mean_rss(&samples[..quartile])?,
+        last_quartile_mean_bytes: mean_rss(&samples[samples.len() - quartile..])?,
+        samples_digest,
+        raw_samples: samples.to_vec(),
     })
 }
 
@@ -1846,31 +1824,19 @@ fn validate_admission(value: &AdmissionSoakReceipt) -> Result<(), GpuEvidenceErr
 }
 
 fn validate_process_memory(value: &ProcessMemorySoakReceipt) -> Result<(), GpuEvidenceError> {
-    validate_sample_ticks(value.raw_samples.iter().map(|sample| sample.tick))?;
-    let expected_samples_digest = digest_json(&value.raw_samples)?;
-    let expected_first_quartile_mean = mean_rss(&value.raw_samples[..39])?;
-    let expected_last_quartile_mean = mean_rss(&value.raw_samples[value.raw_samples.len() - 39..])?;
-    if value.schema_version != SOAK_SCHEMA_VERSION
-        || value.raw_samples.len() != GPU_SLICE_D_SAMPLE_COUNT
-        || value.samples_digest != expected_samples_digest
-        || value.rss_high_water_bytes > value.rss_budget_bytes
+    let expected = build_process_memory_receipt(&value.raw_samples, value.schema_version)?;
+    if *value != expected {
+        return Err(GpuEvidenceError::Contract("Slice D process-memory summary differs from the sampled RSS"));
+    }
+    if value.rss_high_water_bytes > value.rss_budget_bytes
         || value.post_warmup_growth_bytes > value.growth_envelope_bytes
-        || value.first_quartile_mean_bytes != expected_first_quartile_mean
-        || value.last_quartile_mean_bytes != expected_last_quartile_mean
     {
         return Err(GpuEvidenceError::ContractDetail(format!(
-            "Slice D process-memory bound is inconsistent: schema={}/{SOAK_SCHEMA_VERSION}, samples={}/{GPU_SLICE_D_SAMPLE_COUNT}, digest_matches={}, high_water={} budget={}, growth={} envelope={}, first_mean={} expected_first_mean={}, last_mean={} expected_last_mean={}",
-            value.schema_version,
-            value.raw_samples.len(),
-            value.samples_digest == expected_samples_digest,
+            "Slice D process-memory limit exceeded: high_water={} budget={} growth={} envelope={}",
             value.rss_high_water_bytes,
             value.rss_budget_bytes,
             value.post_warmup_growth_bytes,
             value.growth_envelope_bytes,
-            value.first_quartile_mean_bytes,
-            expected_first_quartile_mean,
-            value.last_quartile_mean_bytes,
-            expected_last_quartile_mean,
         )));
     }
     Ok(())
@@ -2209,6 +2175,36 @@ fn process_rss_bytes() -> Result<u64, GpuEvidenceError> {
 #[cfg(all(test, feature = "gpu-tests"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rss_trims_are_not_growth_but_rebounds_count_even_below_the_first_peak() {
+        let mut samples: Vec<_> = (GPU_SLICE_D_WARMUP_TICKS..=GPU_SLICE_D_TICKS)
+            .step_by(GPU_SLICE_D_SAMPLE_INTERVAL as usize)
+            .map(|tick| ProcessRssSample { tick, rss_bytes: if tick < 4096 { 120 << 20 } else { 60 << 20 } })
+            .collect();
+        let current = build_process_memory_receipt(&samples, SOAK_PROCESS_MEMORY_SCHEMA_VERSION).unwrap();
+        assert_eq!(current.post_warmup_growth_bytes, 0);
+        validate_process_memory(&current).unwrap();
+        let old = build_process_memory_receipt(&samples, 1).unwrap();
+        assert_eq!(old.post_warmup_growth_bytes, 60 << 20);
+        assert_ne!(current.samples_digest, old.samples_digest);
+        assert!(validate_process_memory(&old).is_err());
+
+        samples[100].rss_bytes += SOAK_RSS_MIN_GROWTH_ENVELOPE;
+        let at_limit = build_process_memory_receipt(&samples, SOAK_PROCESS_MEMORY_SCHEMA_VERSION).unwrap();
+        validate_process_memory(&at_limit).unwrap();
+        samples[100].rss_bytes += 1;
+        let mut over = build_process_memory_receipt(&samples, SOAK_PROCESS_MEMORY_SCHEMA_VERSION).unwrap();
+        assert_eq!(over.post_warmup_growth_bytes, SOAK_RSS_MIN_GROWTH_ENVELOPE + 1);
+        assert!(validate_process_memory(&over).is_err());
+        over.growth_envelope_bytes += 1;
+        assert!(validate_process_memory(&over).is_err());
+        assert!(build_process_memory_receipt(&samples[1..], SOAK_PROCESS_MEMORY_SCHEMA_VERSION).is_err());
+        for sample in &mut samples {
+            sample.rss_bytes = 120 << 20;
+        }
+        validate_process_memory(&build_process_memory_receipt(&samples, 1).unwrap()).unwrap();
+    }
 
     #[test]
     fn rotating_hazards_stay_in_sight_and_out_of_contact_after_movement() {
