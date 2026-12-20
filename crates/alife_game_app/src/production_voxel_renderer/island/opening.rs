@@ -161,6 +161,31 @@ impl Transition {
     }
 }
 
+// The demo and older worlds have no v2 water or sanctuary. They still need
+// the render thread to confirm opaque draws and a quiet pipeline queue.
+fn initial_draw_check(
+    island: Option<&IslandAssets>,
+    water: Option<&water_surface::BakedWater>,
+    dressing: Option<&sanctuary_render::Dressing>,
+    settings: Option<&crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
+) -> u8 {
+    let Some(island) = island else { return CHECK_FINAL };
+    if !island.spawned {
+        return STREAMING;
+    }
+    if !island.v2 {
+        return CHECK_FINAL;
+    }
+    if water.is_none() || dressing.is_some_and(|d| !d.initial_scenes_attached()) {
+        return STREAMING;
+    }
+    if settings.is_some_and(|s| s.applied.graphics.shadow_quality == crate::player_settings::ShadowQuality::High) {
+        CHECK_HIGH_SHADOWS
+    } else {
+        CHECK_DRAWS
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reveal(
     mut commands: Commands,
@@ -178,8 +203,7 @@ fn reveal(
     mut transition: Local<Transition>,
 ) {
     let now = time.elapsed_secs();
-    let active = island.as_ref().is_some_and(|i| i.v2);
-    let skip = !active || keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let skip = keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let rect = window.single().ok().map(|w| cover(w.size()));
     if transition.start.is_none() && !skip {
         transition.start = Some(now);
@@ -204,7 +228,11 @@ fn reveal(
             .with_child((
                 Caption,
                 Node { position_type: PositionType::Absolute, bottom: percent(5), width: percent(100), ..default() },
-                Text::new("Loading the island    •    Shift to skip"),
+                Text::new(if island.is_some() {
+                    "Loading the island    •    Shift to skip"
+                } else {
+                    "Loading the world    •    Shift to skip"
+                }),
                 TextLayout::justify(Justify::Center),
                 TextFont::from_font_size(18.),
                 TextColor(Color::srgb(1., 0.93, 0.79)),
@@ -213,7 +241,7 @@ fn reveal(
         return;
     }
     let elapsed = now - transition.start.unwrap_or(now);
-    if !skip && island.as_ref().is_some_and(|i| i.spawned) && transition.fade.is_none() {
+    if !skip && island.as_ref().is_some_and(|i| i.v2 && i.spawned) && transition.fade.is_none() {
         for (entity, lod) in &chunks {
             if transition.warm_chunks[lod.current].is_none() {
                 commands.entity(entity).insert(NoFrustumCulling);
@@ -221,14 +249,9 @@ fn reveal(
             }
         }
     }
-    if state.stage.load(Ordering::Acquire) == STREAMING
-        && island.is_some_and(|i| i.spawned)
-        && water.is_some()
-        && dressing.is_none_or(|d| d.initial_scenes_attached())
-    {
-        let high =
-            settings.is_some_and(|s| s.applied.graphics.shadow_quality == crate::player_settings::ShadowQuality::High);
-        state.stage.store(if high { CHECK_HIGH_SHADOWS } else { CHECK_DRAWS }, Ordering::Release);
+    if state.stage.load(Ordering::Acquire) == STREAMING {
+        let check = initial_draw_check(island.as_deref(), water.as_deref(), dressing.as_deref(), settings.as_deref());
+        state.stage.store(check, Ordering::Release);
     }
     let ready = state.stage.load(Ordering::Acquire) == FINISHED;
     let alpha = if skip {
@@ -249,7 +272,7 @@ fn reveal(
         if let Ok((e, ..)) = picture.single() {
             commands.entity(e).despawn();
         }
-        if active && renderer_benchmark::enabled() {
+        if renderer_benchmark::enabled() {
             eprintln!("island_opening seconds={elapsed:.3} ready={ready} skip={skip}");
         }
         state.stage.store(FINISHED, Ordering::Release);
@@ -271,6 +294,11 @@ fn reveal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_waits_for_draws_without_requiring_island_assets() {
+        assert_eq!(initial_draw_check(None, None, None, None), CHECK_FINAL);
+    }
 
     #[test]
     fn a_slow_compile_keeps_the_cover_until_progress_stops() {

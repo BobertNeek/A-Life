@@ -296,11 +296,9 @@ Keep the entire played folder together. Worlds under `target/artifacts/fvr05`
 reference learned state in `crates/alife_world/tests/fixtures/production_voxel/gpu-brain`.
 Extract future builds into a fresh directory to preserve both.
 
-The package includes the production voxel asset pack, production asset manifest,
-required GPU shader sources, production environment manifest, fixture data, and
-third-party license notices. No project license has been selected for A-Life.
-Editable Blender sources, exporters, and unused map exports remain in the
-repository. It creates no release tag.
+The game checks the registered artwork at startup. Keep the full asset pack,
+including the editable Hearthling model, alongside the manifests, shaders,
+demo data and license notices. No project license has been selected for A-Life.
 '@ | Set-Content -Encoding UTF8 (Join-Path $PackageRoot "README_PACKAGE.md")
 
     if (-not $NoZip) {
