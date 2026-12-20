@@ -104,7 +104,7 @@ fn classify_request(error: &impl Error) -> RequestDetail {
     if write!(&mut message, "{error}").is_err() || message.incomplete {
         return RequestDetail::Other;
     }
-    // Exact wgpu-core 29 messages, not a claim to recover a HAL/driver cause.
+    // Classify only exact wgpu-core 30 messages. A HAL or driver cause may be unknown.
     match message.text.as_str() {
         "Not enough memory left." => RequestDetail::OutOfMemory,
         "Parent device is lost" => RequestDetail::DeviceLost,

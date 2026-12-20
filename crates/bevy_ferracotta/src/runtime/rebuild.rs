@@ -220,7 +220,7 @@ impl Baker<'_, '_> {
                 piece.shells.push(layer.id());
                 layer
             };
-            layer.insert((MeshTag(tag), Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone())));
+            layer.insert((MeshTag::new(tag), Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone())));
             if let Some(skin) = &piece.skin {
                 // The shell is a child of the visible surface. It uses the same joint palette.
                 layer.insert((skin.bones.clone(), NoAutoAabb, skin.bounds));
@@ -418,7 +418,7 @@ pub(super) fn sync_creature_blueprints(
                 if let Some(path) = &external {
                     bake.commands
                         .entity(piece.entity)
-                        .insert(SceneRoot(bake.server.load(GltfAssetLabel::Scene(0).from_asset(path.clone()))));
+                        .insert(WorldAssetRoot(bake.server.load(GltfAssetLabel::Scene(0).from_asset(path.clone()))));
                 } else {
                     let mesh = bake.cache.accessory(id, att.role, mirrored, &coat, &att.design, &mut bake.meshes);
                     let changed = piece.mesh.as_ref() != Some(&mesh);

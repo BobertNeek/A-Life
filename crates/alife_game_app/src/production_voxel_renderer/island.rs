@@ -4,6 +4,7 @@ mod falls;
 mod foliage;
 mod garden_ground;
 mod illumination;
+#[cfg(feature = "gpu-runtime")]
 pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;
@@ -182,7 +183,7 @@ pub(super) fn stop(world: &mut World) {
         if island.wet {
             let mut mats = world.resource_mut::<Assets<StandardMaterial>>();
             for (h, dry) in island.terrain_roughness {
-                if let Some(m) = mats.get_mut(&h) {
+                if let Some(mut m) = mats.get_mut(&h) {
                     m.perceptual_roughness = dry;
                 }
             }
@@ -203,7 +204,7 @@ pub(super) fn start(world: &mut World) {
     stop(world);
     world.insert_resource(IslandActive);
     let suns: Vec<_> = world.query_filtered::<(Entity, &DirectionalLight, Option<&bevy::light::CascadeShadowConfig>), With<Fvr04ProductionRuntimeSceneRoot>>()
-        .iter(world).map(|(e, l, c)| (e, TerrainSun { enabled: l.shadows_enabled, cascades: c.map_or(1, |c| c.bounds.len()) })).collect();
+        .iter(world).map(|(e, l, c)| (e, TerrainSun { enabled: l.shadow_maps_enabled, cascades: c.map_or(1, |c| c.bounds.len()) })).collect();
     for (e, sun) in suns {
         world.entity_mut(e).insert(sun);
     }
@@ -216,7 +217,7 @@ pub(super) fn start(world: &mut World) {
     }
     let terrain =
         server.load(if v2 { "landscape/island-v2/terrain-chunks.glb" } else { "landscape/island/terrain-chunks.glb" });
-    let details: Vec<(String, Handle<Scene>)> = if v2 {
+    let details: Vec<(String, Handle<WorldAsset>)> = if v2 {
         ["inland-water", "surface-detail"]
             .into_iter()
             .map(|n| {
@@ -274,7 +275,7 @@ pub(super) fn start(world: &mut World) {
             let is_water = name == "inland-water";
             let mut root = world.spawn((
                 Name::new(name),
-                SceneRoot(scene),
+                WorldAssetRoot(scene),
                 Fvr04ProductionRuntimeSceneRoot,
                 bevy::picking::Pickable::IGNORE,
             ));
@@ -306,7 +307,7 @@ pub(super) fn start(world: &mut World) {
 
 #[allow(clippy::too_many_arguments)]
 fn register_water(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     children: Query<&Children>,
     geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     parents: Query<&ChildOf>,
@@ -330,14 +331,14 @@ fn register_water(
             || parents.get(e).is_ok_and(|p| names.get(p.parent()).is_ok_and(|n| n.contains("Mist_Falls")));
         let mat_h = materials.freshwater(wf);
         if wf {
-            if let Some(m) = meshes.get_mut(&handle.0) {
-                water_surface::smooth_chute_normals(m);
+            if let Some(mut m) = meshes.get_mut(&handle.0) {
+                water_surface::smooth_chute_normals(&mut m);
             }
         }
         commands.entity(e).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(mat_h.clone()));
         if let Some(m) = meshes.get(&handle.0) {
             water.mesh(m, &pose);
-            if let Some(mat) = waters.get_mut(&mat_h) {
+            if let Some(mut mat) = waters.get_mut(&mat_h) {
                 mat.bind_surface_detail(
                     wf.then(|| water_surface::feathered_waterfall_edges(m)).flatten().map(|i| images.add(i)),
                     art_materials.get(art_mat).and_then(|a| a.normal_map_texture.clone()),
@@ -358,7 +359,7 @@ fn register_water(
 }
 
 fn light_ground_cover(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     children: Query<&Children>,
     geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -371,12 +372,13 @@ fn light_ground_cover(
         let Ok((h, mat)) = geometry.get(e) else { continue };
         commands.entity(e).insert(foliage::WindSurface::AuthoredGroundCover);
         if sm.insert(h.id()) {
-            if let Some(m) = meshes.get_mut(&h.0) {
-                m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; m.count_vertices()]);
+            if let Some(mut m) = meshes.get_mut(&h.0) {
+                let vertices = m.count_vertices();
+                m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; vertices]);
             }
         }
         if smat.insert(mat.id()) {
-            if let Some(m) = materials.get_mut(&mat.0) {
+            if let Some(mut m) = materials.get_mut(&mat.0) {
                 (m.cull_mode, m.double_sided, m.perceptual_roughness) = (None, false, 1.);
             }
         }
@@ -467,6 +469,7 @@ pub(super) fn update(
     gltfs: Option<Res<Assets<Gltf>>>,
     gltf_meshes: Option<Res<Assets<GltfMesh>>>,
     standard_materials: Option<Res<Assets<StandardMaterial>>>,
+    mut pbr: GltfMaterials,
     mut images: Option<ResMut<Assets<Image>>>,
     mut chunks: Query<
         (&mut Mesh3d, Option<&mut MeshMaterial3d<StandardMaterial>>, &mut TerrainLod, Entity, Has<NotShadowCaster>),
@@ -498,8 +501,9 @@ pub(super) fn update(
                         .expect("approved chunk")
                 };
                 let levels = std::array::from_fn(|l| mf(l).primitives[0].mesh.clone());
-                let materials =
-                    std::array::from_fn(|l| mf(l).primitives[0].material.clone().expect("approved terrain material"));
+                let materials = std::array::from_fn(|l| {
+                    pbr.standard(mf(l).primitives[0].material.as_ref().expect("approved terrain material")).clone()
+                });
                 for h in &materials {
                     mat_handles.entry(h.id()).or_insert_with(|| h.clone());
                 }
@@ -543,7 +547,7 @@ pub(super) fn update(
                     .mesh
                     .clone()
             });
-            let mat = shared_mat.get_or_insert_with(|| prim0.material.clone().unwrap()).clone();
+            let mat = shared_mat.get_or_insert_with(|| pbr.standard(prim0.material.as_ref().unwrap()).clone()).clone();
             let mut e = commands.spawn((
                 Name::new(format!("Island {}", p.kind)),
                 Mesh3d(levels[0].clone()),
@@ -592,8 +596,8 @@ pub(super) fn update(
         let aniso = gfx.as_deref().map_or(8, |g| g.anisotropy_clamp);
         if let Some(i) = assets.terrain_textures.iter().position(|h| images.contains(h)) {
             let h = assets.terrain_textures.swap_remove(i);
-            if let Some(img) = images.get_mut(&h) {
-                materials::filter_terrain_texture_with_anisotropy(img, aniso);
+            if let Some(mut img) = images.get_mut(&h) {
+                materials::filter_terrain_texture_with_anisotropy(&mut img, aniso);
             }
         }
     }
@@ -616,8 +620,8 @@ pub(super) fn update(
     let (focus, height) = (assets.detail_focus(camera, projection), view_height(projection));
     for (mut light, mut cascades, sun) in &mut suns {
         let on = sun.enabled && height < 240.0;
-        if !assets.v2 && light.shadows_enabled != on {
-            light.shadows_enabled = on;
+        if !assets.v2 && light.shadow_maps_enabled != on {
+            light.shadow_maps_enabled = on;
         }
         if on {
             let dist = camera.translation.distance(focus);

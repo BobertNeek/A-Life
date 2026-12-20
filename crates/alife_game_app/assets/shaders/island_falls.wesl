@@ -1,18 +1,18 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::Vertex,
     mesh_functions,
-    mesh_view_bindings::{globals, view, fog},
+    mesh_view_bindings::{globals, view},
     view_transformations::position_world_to_clip,
-}
-#ifdef DISTANCE_FOG
-#import bevy_pbr::pbr_functions::apply_fog
-#endif
-#import alife::island_sky_light::{SkyLight, sky_gradient, sky_noise}
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var waves: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(2) var wave_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> quality: u32;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::{mesh_view_bindings::fog, pbr_functions::apply_fog};
+import package::shaders::island_sky_light::{SkyLight, sky_gradient, sky_noise};
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> light: SkyLight;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var waves: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var wave_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> quality: u32;
 
 struct Flow {
     @builtin(position) position: vec4<f32>,
@@ -25,7 +25,8 @@ struct Flow {
 }
 
 @vertex
-fn vertex(in: Vertex) -> Flow {
+fn vertex(raw: Vertex) -> Flow {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
     var out: Flow;
     let model = mesh_functions::get_world_from_local(in.instance_index);
     var p = mesh_functions::mesh_position_local_to_world(model,vec4(in.position,1.0)).xyz;
@@ -256,8 +257,8 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
         alpha *= (1.0-smoothstep(0.17,1.0,dot(uv,uv))) * 0.88;
         color = white*(0.88+0.92*sun*in.data.z);
     }
-#ifdef DISTANCE_FOG
-    color = apply_fog(fog,vec4(color,1.0),in.world,view.world_position).rgb;
-#endif
+@if(DISTANCE_FOG) {
+    color = apply_fog(fog,vec4(color,1.0),in.world,view.world_position, in.position.xy).rgb;
+}
     return vec4(color,clamp(alpha,0.0,1.0));
 }

@@ -76,7 +76,7 @@ pub(super) fn button(
 ) -> Entity {
     let id = world
         .spawn((
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             action,
             Node {

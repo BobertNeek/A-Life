@@ -158,8 +158,11 @@ fn full_current_bundle_rejects_missing_save_and_incomplete_runtime_shader_invent
     fixture.manifest["entries"][save_index]["relative_path"] = original_path;
 
     let shaders = fixture.manifest["shader_assets"].clone();
-    fixture.manifest["shader_assets"].as_array_mut().unwrap().retain(|shader| shader["id"] != "closed-loop-recurrent");
-    assert!(validate_app_bundle_manifest(fixture.write_manifest()).is_err());
+    for id in ["closed-loop-recurrent", "hearthling-fur", "island-terrain"] {
+        fixture.manifest["shader_assets"] = shaders.clone();
+        fixture.manifest["shader_assets"].as_array_mut().unwrap().retain(|shader| shader["id"] != id);
+        assert!(validate_app_bundle_manifest(fixture.write_manifest()).is_err(), "missing {id}");
+    }
     fixture.manifest["shader_assets"] = shaders.clone();
     fixture.manifest["shader_assets"].as_array_mut().unwrap().push(serde_json::json!({
         "id": "offline-training-rollout",

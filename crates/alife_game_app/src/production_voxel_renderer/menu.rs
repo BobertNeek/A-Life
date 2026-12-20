@@ -10,6 +10,7 @@ use super::{
     ui_kit::set_display_if_changed,
     *,
 };
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
 use bevy::a11y::{AccessibilityNode, ActionRequest};
 use bevy::ecs::message::MessageCursor;
@@ -890,7 +891,7 @@ fn spawn_ui(world: &mut World) {
                             panel.spawn((
                                 paper::text("Sanctuary", 20.0),
                                 Node { width: Val::Percent(100.0), margin: UiRect::bottom(Val::Px(3.0)), ..default() },
-                                TextLayout::new_with_justify(Justify::Center),
+                                TextLayout::justify(Justify::Center),
                             ));
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
@@ -899,7 +900,7 @@ fn spawn_ui(world: &mut World) {
                             panel.spawn((
                                 paper::text(QUIT_WARNING, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
-                                TextLayout::new_with_justify(Justify::Center),
+                                TextLayout::justify(Justify::Center),
                             ));
                         }
                         Screen::ConfirmLoad => {
@@ -916,10 +917,7 @@ fn spawn_ui(world: &mut World) {
                                     ..default()
                                 },
                             ));
-                            panel.spawn((
-                                paper::text("Unsaved Changes", 16.0),
-                                TextLayout::new_with_justify(Justify::Center),
-                            ));
+                            panel.spawn((paper::text("Unsaved Changes", 16.0), TextLayout::justify(Justify::Center)));
                         }
                         _ => {}
                     }
@@ -929,7 +927,7 @@ fn spawn_ui(world: &mut World) {
                         panel
                             .spawn((
                                 Name::new(a11y_lbl),
-                                Interaction::None,
+                                UiPointer::None,
                                 FocusPolicy::Block,
                                 accessible(Role::Button, a11y_lbl),
                                 MenuButton { screen, action, index },
@@ -1005,7 +1003,7 @@ fn load_availability(
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_variables))] world: &World,
 ) -> LoadAvailability {
     #[cfg(feature = "gpu-runtime")]
-    if let Some(rt) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
+    if let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
         return runtime_load_availability(Some(&rt.runtime));
     }
     LoadAvailability::Unavailable
@@ -1063,9 +1061,9 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
 
     let mut clicks = if left_pressed {
         world
-            .query::<(&MenuButton, Ref<Interaction>)>()
+            .query::<(&MenuButton, Ref<UiPointer>)>()
             .iter(world)
-            .filter(|(_, i)| i.is_changed() && **i == Interaction::Pressed)
+            .filter(|(_, i)| i.is_changed() && **i == UiPointer::Pressed)
             .map(|(b, _)| (b.screen, b.action))
             .collect::<Vec<_>>()
     } else {
@@ -1100,7 +1098,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                 if !focused || conversation_open {
                     continue;
                 }
-                let Some(btn) = Entity::try_from_bits(req.0.target.0)
+                let Some(btn) = Entity::try_from_bits(req.0.target_node.0)
                     .and_then(|id| world.get::<MenuButton>(id))
                     .filter(|b| b.screen == screen_before)
                 else {
@@ -1441,7 +1439,7 @@ fn poll_quit(world: &mut World) {
         (quit.destination.clone(), quit.tick, quit.started.elapsed() >= std::time::Duration::from_secs(60));
     let res = (|| -> Result<bool, String> {
         let mut rt = world
-            .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
+            .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()
             .ok_or("GPU runtime unavailable during quit")?;
         rt.runtime.poll_persistence_for_shutdown().map_err(|e| e.to_string())?;
         if rt.runtime.persistence_failed_for_shutdown() {
@@ -1493,10 +1491,10 @@ fn quit_checkpoint_complete(
 const FOCUSED_FILL: Color = Color::srgb_u8(244, 206, 147);
 const HOVER_FILL: Color = Color::srgb_u8(237, 226, 204);
 const RESTING_FILL: Color = Color::srgb_u8(243, 233, 215);
-fn button_color(int: Interaction, selected: bool) -> Color {
+fn button_color(int: UiPointer, selected: bool) -> Color {
     if selected {
         FOCUSED_FILL
-    } else if matches!(int, Interaction::Hovered | Interaction::Pressed) {
+    } else if matches!(int, UiPointer::Hovered | UiPointer::Pressed) {
         HOVER_FILL
     } else {
         RESTING_FILL
@@ -1512,7 +1510,7 @@ fn sync_ui(
     mut roots: Query<(&MenuRoot, &mut Node)>,
     mut buttons: Query<(
         &MenuButton,
-        &Interaction,
+        &UiPointer,
         &mut BackgroundColor,
         &mut BorderColor,
         Option<&sanctuary::SettingSelected>,
@@ -1629,7 +1627,7 @@ fn sync_ui(
 }
 
 #[derive(Component)]
-struct MenuBaseFont(f32);
+struct MenuBaseFont(bevy::text::FontSize);
 #[derive(PartialEq)]
 struct MenuLayout {
     size: Vec2,
@@ -1671,9 +1669,7 @@ fn sync_menu_focus(world: &mut World) {
                 .find_map(|(e, b)| (b.screen == screen && b.index == selected).then_some(e));
             world.init_resource::<bevy::input_focus::InputFocus>();
             let mut f = world.resource_mut::<bevy::input_focus::InputFocus>();
-            if f.0 != focus {
-                f.0 = focus;
-            }
+            crate::production_voxel_renderer::set_input_focus(&mut f, focus);
         }
     }
 }
@@ -1721,7 +1717,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
         };
         let scaled = base * text_scale;
         if let Some(mut f) = world.get_mut::<TextFont>(e) {
-            if (f.font_size - scaled).abs() > 1e-3 {
+            if f.font_size != scaled {
                 f.font_size = scaled;
             }
         }

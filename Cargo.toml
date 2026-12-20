@@ -11,18 +11,20 @@ repository = "https://github.com/BobertNeek/A-Life"
 [workspace.dependencies]
 alife_storage = { path = "crates/alife_storage" }
 alife_core = { path = "crates/alife_core" }
-ferracotta_core = { path = "crates/ferracotta_core" }
-bevy_ferracotta = { path = "crates/bevy_ferracotta" }
-bevy = { version = "=0.18.0", default-features = false }
-bincode = { version = "2.0.1", features = ["serde"] }
+bevy_ferracotta = { path = "crates/bevy_ferracotta", default-features = false }
+bevy = { version = "=0.20.1", default-features = false }
+bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }
-pollster = "0.4.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+pollster = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+sha2 = "=0.10.9"
 smallvec = "1.15.1"
 thiserror = "2.0.18"
-wgpu = "29.0.3"
+wgpu = "30"
+naga = { version = "30", features = ["wgsl-in"] }
 rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint"] }
 zstd = "0.13.5"
 
@@ -83,7 +85,7 @@ opt-level = 2
 [profile.dev.package.png]
 opt-level = 2
 
-[profile.dev.package."naga:29.0.3"]
+[profile.dev.package.naga]
 opt-level = 2
 
 [profile.dev.package.sha2]

@@ -1,4 +1,4 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{Vertex, FragmentOutput},
     mesh_functions,
     skinning,
@@ -6,22 +6,22 @@
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND},
     view_transformations::position_world_to_clip,
-}
+};
 
 // Seamless directional combed fur-lock / feather-plume map:
 //   R = tapered lock + guard-hair height [0..1]
 //   G = per-lock tonal variation [0..1]
 //   B = cross-lock normal slope [-1..1] mapped to [0..1]
 //   A = macro clump envelope [0..1]
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var strand_tex: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var strand_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var strand_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var strand_sampler: sampler;
 // x = max fur length (m), y = tiling frequency, z = comb sweep droop, w = total shell layers
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var<uniform> fur_params: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> fur_params: vec4<f32>;
 // x = feather_mode (0 = fur, 1 = feathers), y = tip_lightness, z = velvet_rim, w = density
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var<uniform> fur_style: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<uniform> fur_style: vec4<f32>;
 // Up to 8 face-feature clearance spheres in local mesh space: xyz = center, w = radius (0 = unused).
 // Smoothly parts fur around eyes, noses & snouts so facial features stay crisp and unobstructed.
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var<uniform> face_clearance: array<vec4<f32>, 8>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> face_clearance: array<vec4<f32>, 8>;
 
 struct FurVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -62,38 +62,39 @@ fn anatomical_comb_dir(local_p: vec3<f32>, local_n: vec3<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vertex(in: Vertex) -> FurVertexOutput {
+fn vertex(raw: Vertex) -> FurVertexOutput {
     var out: FurVertexOutput;
     let instanced = fur_params.w < 0.0;
-    let index = select(in.instance_index, in.instance_index >> 5u, instanced);
-#ifdef SKINNED
+    let index = select(raw.instance_index, raw.instance_index >> 5u, instanced);
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, index);
+@if(SKINNED) {
     let model = skinning::skin_model(in.joint_indices, in.joint_weights, index);
     let n = unit(skinning::skin_normals(model, in.normal));
-#else
+} @else {
     let model = mesh_functions::get_world_from_local(index);
     let n = unit(mesh_functions::mesh_normal_local_to_world(in.normal, index));
-#endif
+}
     let world_p = mesh_functions::mesh_position_local_to_world(model, vec4<f32>(in.position, 1.0));
 
     let tag = mesh_functions::get_tag(index);
     let depth = select(f32(tag) / max(fur_params.w, 1.0),
-        f32((in.instance_index & 31u) + 1u) / max(f32(tag), 1.0), instanced);
+        f32((raw.instance_index & 31u) + 1u) / max(f32(tag), 1.0), instanced);
     let layer = clamp(depth, 0.04, 1.0);
 
     var mesh_fur_mask = 1.0;
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     // Negative v reserves a continuous grooming mask. Positive UVs are unmodified.
     mesh_fur_mask = clamp(1.0 + in.uv.y, 0.0, 1.0);
-#endif
+}
     let clear = clearance_factor(in.position) * mesh_fur_mask;
     let max_len = fur_params.x * clear;
     let droop = fur_params.z;
 
     let local_n = unit(in.normal);
     var local_comb = anatomical_comb_dir(in.position, local_n);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     local_comb = local_comb * cos(in.uv_b.y) + cross(local_n,local_comb) * sin(in.uv_b.y);
-#endif
+}
     out.local_flow = local_comb;
     let world_comb = unit((model * vec4<f32>(local_comb, 0.0)).xyz);
     let world_comb_t = unit(world_comb - n * dot(world_comb, n) + vec3<f32>(0.0, -0.001, 0.0));
@@ -111,11 +112,11 @@ fn vertex(in: Vertex) -> FurVertexOutput {
     out.position = position_world_to_clip(out.world_position.xyz);
     // Pack layer in uv.x and face-clearance mask in uv.y so cleared areas discard cleanly!
     out.uv = vec2<f32>(layer, clear);
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     out.color = in.color;
-#else
+} @else {
     out.color = vec4<f32>(0.80, 0.55, 0.36, 1.0);
-#endif
+}
     return out;
 }
 

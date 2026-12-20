@@ -239,7 +239,7 @@ impl Controls<'_> {
             .spawn((
                 MenuButton { screen: self.screen, action, index },
                 SettingSelected(selected),
-                Interaction::None,
+                UiPointer::None,
                 FocusPolicy::Block,
                 accessible(Role::Button, label),
                 node,
@@ -358,7 +358,7 @@ pub(super) fn prepare(world: &mut World) {
                         BorderColor::all(paper::WALNUT),
                     ))
                     .with_children(|panel| {
-                        panel.spawn((paper::text(title, 28.0), TextLayout::new_with_justify(Justify::Center)));
+                        panel.spawn((paper::text(title, 28.0), TextLayout::justify(Justify::Center)));
                         let mut controls = Controls { screen, rows: &mut rows };
                         match screen {
                             Screen::NewWorld => {

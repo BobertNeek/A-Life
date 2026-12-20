@@ -89,8 +89,8 @@ pub(crate) fn layout_app(size: Vec2) -> App {
     app.init_resource::<UiScale>()
         .init_resource::<UiSurface>()
         .init_resource::<bevy::text::TextPipeline>()
-        .init_resource::<bevy::text::CosmicFontSystem>()
-        .init_resource::<bevy::text::SwashCache>();
+        .init_resource::<bevy::text::FontCx>()
+        .init_resource::<bevy::text::RemSize>();
     app.add_systems(PostUpdate, (ApplyDeferred, propagate_ui_target_cameras, ui_layout_system).chain());
     app.configure_sets(
         PostUpdate,
@@ -235,8 +235,9 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     let mut app = input_app();
     app.update();
     let entity = action_entity(app.world_mut(), Action::Pet);
-    app.world_mut().entity_mut(entity).insert(Interaction::Hovered);
+    app.world_mut().entity_mut(entity).insert(UiPointer::Hovered);
     app.world_mut().resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
+        phase: bevy::input::touch::TouchPhase::Moved,
         unit: MouseScrollUnit::Line,
         x: 0.0,
         y: 1.0,
@@ -248,7 +249,7 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
 
     app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
-    app.world_mut().entity_mut(entity).insert(Interaction::Pressed);
+    app.world_mut().entity_mut(entity).insert(UiPointer::Pressed);
     app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
     app.update();
     assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), Some(Action::Pet));
@@ -256,12 +257,12 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
 
     // Dragging across buttons while held does not fire another action
     let toy = action_entity(app.world_mut(), Action::Toy);
-    app.world_mut().entity_mut(entity).insert(Interaction::None);
-    app.world_mut().entity_mut(toy).insert(Interaction::Pressed);
+    app.world_mut().entity_mut(entity).insert(UiPointer::None);
+    app.world_mut().entity_mut(toy).insert(UiPointer::Pressed);
     app.update();
     assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
 
-    app.world_mut().entity_mut(toy).insert(Interaction::None);
+    app.world_mut().entity_mut(toy).insert(UiPointer::None);
     app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
     app.update();
     assert!(!app.world().resource::<State>().captured);

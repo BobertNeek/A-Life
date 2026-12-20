@@ -101,6 +101,13 @@ impl AppBundleIngestionSummary {
 }
 
 pub fn ca12_workspace_root() -> PathBuf {
+    // A packaged game owns the tree beside its executable, even when the
+    // original checkout still exists or a shortcut sets another working directory.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().filter(|p| p.join("package_metadata.json").is_file()) {
+            return root.to_path_buf();
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -108,8 +115,12 @@ pub fn ca12_workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+pub(crate) fn game_app_root() -> PathBuf {
+    ca12_workspace_root().join("crates/alife_game_app")
+}
+
 pub fn default_app_bundle_manifest_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CA12_APP_BUNDLE_MANIFEST_FILE)
+    game_app_root().join(CA12_APP_BUNDLE_MANIFEST_FILE)
 }
 
 pub fn validate_app_bundle_manifest(
@@ -186,9 +197,6 @@ fn validate_app_bundle_manifest_inner(
                 return Err(GameAppShellError::VisibleWorldMismatch { message: "required shader asset is missing" });
             }
             continue;
-        }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("wgsl") {
-            return Err(ScaffoldContractError::MissingPhaseData.into());
         }
         largest_file_bytes = largest_file_bytes.max(tiny_file_size(&path)?);
     }
@@ -272,7 +280,7 @@ fn validate_shader_entry(
 ) -> Result<(), GameAppShellError> {
     require_id(&entry.id)?;
     validate_relative_path(&entry.relative_path)?;
-    if !entry.relative_path.ends_with(".wgsl")
+    if !matches!(Path::new(&entry.relative_path).extension().and_then(|s| s.to_str()), Some("wgsl" | "wesl"))
         || !ids.insert(entry.id.clone())
         || !paths.insert(entry.relative_path.replace('\\', "/"))
     {
@@ -282,17 +290,18 @@ fn validate_shader_entry(
 }
 
 fn discover_workspace_shaders(root: &Path) -> Result<Vec<PathBuf>, GameAppShellError> {
-    let shader_root = root.join("crates/alife_gpu_backend/shaders");
     let mut shaders = Vec::new();
-    for entry in std::fs::read_dir(shader_root)? {
-        let path = entry?.path();
-        // This source is owned solely by the backend's `training-rollout`
-        // feature-gated module and is appended by its offline shader_source
-        // transformation. It is not part of the normal game shader bundle.
-        if path.extension().and_then(|ext| ext.to_str()) == Some("wgsl")
-            && path.file_name().and_then(|name| name.to_str()) != Some("training_rollout.wgsl")
-        {
-            shaders.push(path);
+    for (dir, extension) in
+        [("crates/alife_gpu_backend/shaders", "wgsl"), ("crates/alife_game_app/assets/shaders", "wesl")]
+    {
+        for entry in std::fs::read_dir(root.join(dir))? {
+            let path = entry?.path();
+            // Training appends its own private rollout module offline.
+            if path.extension().is_some_and(|ext| ext == extension)
+                && path.file_name().is_some_and(|name| name != "training_rollout.wgsl")
+            {
+                shaders.push(path);
+            }
         }
     }
     shaders.sort();

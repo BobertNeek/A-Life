@@ -67,7 +67,7 @@ pub(super) fn sync(
     mut commands: Commands,
     server: Option<Res<AssetServer>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    mut actors: Query<(Entity, &mut WildlifeActor, &mut SceneRoot, &mut Visibility)>,
+    mut actors: Query<(Entity, &mut WildlifeActor, &mut WorldAssetRoot, &mut Visibility)>,
     cameras: Query<(&Transform, &Projection), (With<Fvr03ProductionVoxelCamera>, Without<WildlifeActor>)>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     water: Option<Res<island::water_surface::BakedWater>>,
@@ -198,7 +198,7 @@ pub(super) fn sync(
             commands.spawn((
                 Name::new(model),
                 WildlifeActor { id, model, joints: Vec::new(), target, track: gait::Track::new(target) },
-                SceneRoot(scene(model)),
+                WorldAssetRoot(scene(model)),
                 target.pose,
                 Fvr04ProductionRuntimeSceneRoot,
             ));

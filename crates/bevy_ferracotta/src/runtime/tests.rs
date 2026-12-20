@@ -113,7 +113,7 @@ fn fitted_sections_share_one_spine_and_do_not_take_the_bones_on_removal() {
     let field = bake_body_mesh(&CreatureBlueprint::preset_blank(), MeshConfig::INTERACTIVE);
     let source = SourceMesh {
         vertices: field.positions,
-        triangles: field.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+        triangles: field.indices.as_chunks::<3>().0.to_vec(),
         colors: vec![],
         rest: vec![],
         contacts: vec![],

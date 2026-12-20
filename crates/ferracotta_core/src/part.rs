@@ -161,7 +161,7 @@ impl PartBlueprint {
             &format!("{} body", bp.name),
             SourceMesh {
                 vertices: body.positions,
-                triangles: body.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+                triangles: body.indices.as_chunks::<3>().0.to_vec(),
                 colors: body.colors.iter().map(|p| std::array::from_fn(|i| (255. * p[i]).round() as u8)).collect(),
                 rest: vec![],
                 contacts: vec![],

@@ -43,7 +43,7 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
         return;
     };
     let mut meshes = roof.into_world_mut().resource_mut::<Assets<Mesh>>();
-    let Some(mesh) = meshes.get_mut(id) else { return };
+    let Some(mut mesh) = meshes.get_mut(id) else { return };
     let Ok(Indices::U32(indices)) = mesh.try_indices() else { return };
     let reeds = indices
         .as_chunks::<24>()

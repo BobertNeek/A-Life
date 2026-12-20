@@ -1,6 +1,6 @@
 # Ferracotta
 
-Ferracotta is a free, open-source 3D creature editor and animation toolkit for Bevy 0.18. Sculpt a spine, attach parts, paint the surface, then take your creation for a walk. A Rust library, a desktop app and a [command-line interface](CLI.md) share the same editable files.
+Ferracotta is a free, open-source 3D creature editor and animation toolkit for Bevy 0.20.1. Sculpt a spine, attach parts, paint the surface, then take your creation for a walk. A Rust library, a desktop app and a [command-line interface](CLI.md) share the same editable files.
 
 ![Kilnivore in Ferracotta Studio with the parts palette, manipulation tools and five forms.](studio.png)
 
@@ -8,7 +8,7 @@ Meet **Kilnivore**, a clay-eating gremlin with a kiln for a belly. His ears, eye
 
 ## Run Studio
 
-Use stable Rust with Cargo, the native build tools for your platform and a graphics driver supported by Bevy. The desktop application is tested on Windows x64. Other desktop targets need the corresponding Bevy windowing dependencies and a native file dialog backend.
+Install Rust via rustup (the workspace selects 1.100.1), the native build tools for your platform and a graphics driver supported by Bevy. The desktop application is tested on Windows x64. Other desktop targets need the corresponding Bevy windowing dependencies and a native file dialog backend.
 
 ```sh
 cargo run --locked --release --bin ferracotta

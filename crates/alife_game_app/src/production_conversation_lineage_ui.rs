@@ -811,7 +811,7 @@ enum LineageLabTextRole {
 pub fn install_production_conversation_lineage_ui(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let layout = LineageLabLayout::for_resolution(summary.resolution.0, summary.resolution.1);
     app.insert_resource(ProductionConversationLineageUiState::new(summary))
-        .insert_non_send_resource(ProductionSpeechTranslationWorker::default())
+        .insert_non_send(ProductionSpeechTranslationWorker::default())
         .insert_resource(layout);
     spawn_ui(app.world_mut(), layout);
     bubbles::install(app);

@@ -117,6 +117,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(
             PostUpdate,
             capture_player_view
+                .run_if(crate::bevy_shell::accepting_screenshots)
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(bevy::camera::visibility::VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
         );

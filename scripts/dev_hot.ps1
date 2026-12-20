@@ -41,7 +41,7 @@ $CargoArgs = @(
 ) + $AppArgs
 
 Write-Host "A-Life Dev Hot-Reload Launcher (features: $Features)"
-Write-Host "Visual WGSL shaders (assets/shaders/*.wgsl) and compute WGSL shaders reload live."
+Write-Host "Visual WESL shaders (assets/shaders/*.wesl) and compute WGSL shaders reload live."
 Write-Host "Command: cargo $($CargoArgs -join ' ')"
 if ($PreviewCommand) { exit 0 }
 

@@ -4,7 +4,7 @@ use bevy::{
     camera::primitives::Aabb,
     gltf::Gltf,
     prelude::*,
-    scene::{SceneInstance, SceneInstanceReady},
+    world_serialization::{WorldInstance, WorldInstanceReady},
 };
 
 mod details;
@@ -22,10 +22,7 @@ pub(super) fn install_fur(app: &mut App) {
     fur::install(app);
     spring_fur::install(app);
     pregnancy::install(app);
-    app.add_systems(
-        PostUpdate,
-        relax_eyelids.after(bevy::app::AnimationSystems).before(bevy::mesh::InheritWeightSystems),
-    );
+    app.add_systems(PostUpdate, relax_eyelids.after(bevy::app::AnimationSystems));
     app.init_resource::<SharedHearthlingAssets>();
     let world = app.world_mut();
     let roughness = world.resource_mut::<Assets<Image>>().add(details::roughness_map());
@@ -527,20 +524,21 @@ fn model_lod(distance: f32, current: usize, [mid, far]: [f32; 2]) -> usize {
 pub(super) fn update_models(
     mut commands: Commands,
     server: Option<Res<AssetServer>>,
-    spawner: Option<Res<bevy::scene::SceneSpawner>>,
+    spawner: Option<Res<bevy::world_serialization::WorldInstanceSpawner>>,
     mut handles: Local<Option<[Handle<Gltf>; 4]>>,
     mut warmup: Local<Option<(Entity, u8)>>,
     gltfs: Option<Res<Assets<Gltf>>>,
-    scenes: Option<Res<Assets<Scene>>>,
+    scenes: Option<Res<Assets<WorldAsset>>>,
+    mut pbr: GltfMaterials,
     materials: Option<Res<Assets<StandardMaterial>>>,
     cameras: Query<(&Transform, &Projection, &Camera), (With<Fvr03ProductionVoxelCamera>, Without<HearthlingModel>)>,
     roots: Query<(&Transform, &HearthlingVisual, &Fvr04ProductionCreatureVisualMarker), Without<HearthlingModel>>,
     mut models: Query<(
         Entity,
         &ChildOf,
-        Option<&SceneInstance>,
+        Option<&WorldInstance>,
         &mut HearthlingModel,
-        Option<&mut SceneRoot>,
+        Option<&mut WorldAssetRoot>,
         &mut Transform,
     )>,
 ) {
@@ -557,7 +555,7 @@ pub(super) fn update_models(
     let ready = handles.each_ref().map(|h| {
         let g = gltfs.get(h)?;
         let s = g.scenes.first()?;
-        (scenes.contains(s) && g.materials.iter().all(|m| materials.contains(m))).then_some(s)
+        (scenes.contains(s) && g.materials.iter().all(|m| materials.contains(pbr.standard(m)))).then_some(s)
     });
     let viewport_height = camera.2.physical_viewport_size().map_or(1080, |s| s.y);
     if viewport_height == 0 {
@@ -624,7 +622,7 @@ pub(super) fn update_models(
                 }
                 scene.0 = next.clone();
             } else {
-                commands.entity(entity).insert(SceneRoot(next.clone()));
+                commands.entity(entity).insert(WorldAssetRoot(next.clone()));
             }
             model.gltf = handles[target].clone();
             model.model = target;
@@ -855,13 +853,13 @@ pub(super) fn hand_scale(a: CreatureAppearanceGenome) -> Vec3 {
 
 #[allow(clippy::too_many_arguments)]
 fn ready(
-    event: On<SceneInstanceReady>,
+    event: On<WorldInstanceReady>,
     mut commands: Commands,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
     roots: Query<(&HearthlingVisual, &Fvr04ProductionCreatureVisualMarker, &fur::CoatWetness)>,
-    models: Query<(&HearthlingModel, &SceneInstance)>,
-    gltfs: Res<Assets<Gltf>>,
+    models: Query<(&HearthlingModel, &WorldInstance)>,
+    (gltfs, mut pbr): (Res<Assets<Gltf>>, GltfMaterials),
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut shared: ResMut<SharedHearthlingAssets>,
     mut players: Query<&mut AnimationPlayer>,
@@ -893,8 +891,8 @@ fn ready(
     let (state, seek) =
         visual.clip_phase.filter(|(i, _)| *i < clips.len()).unwrap_or((default_clip, marker.phase % 3.0));
     let hero = model.lod() == 0;
-    let mesh_for = |name| {
-        let h = gltf.named_materials.get(name).filter(|_| hero)?;
+    let mut mesh_for = |name| {
+        let h = pbr.standard(gltf.named_materials.get(name).filter(|_| hero)?);
         children.iter_descendants(event.entity).find_map(|e| {
             let (m, mesh) = mesh_materials.get(e).ok()?;
             (&m.0 == h).then(|| mesh.0.clone())
@@ -968,16 +966,18 @@ fn ready(
                 Vec3::splat(-SKINNED_BOUND_HALF_EXTENT),
                 Vec3::splat(SKINNED_BOUND_HALF_EXTENT),
             ));
-            let elder_var = (visual.stage == "Elder"
-                && !hero
-                && gltf.materials.len() >= 2
-                && gltf.materials.len() % 2 == 0)
-                .then(|| {
-                    let half = gltf.materials.len() / 2;
-                    gltf.materials[..half].iter().position(|s| s == &handle.0).map(|i| gltf.materials[i + half].clone())
-                })
-                .flatten();
-            let name = gltf.named_materials.iter().find_map(|(n, m)| (m == &handle.0).then_some(n.as_ref()));
+            let elder_var =
+                (visual.stage == "Elder" && !hero && gltf.materials.len() >= 2 && gltf.materials.len() % 2 == 0)
+                    .then(|| {
+                        let half = gltf.materials.len() / 2;
+                        gltf.materials[..half]
+                            .iter()
+                            .position(|s| pbr.standard(s) == &handle.0)
+                            .map(|i| pbr.standard(&gltf.materials[i + half]).clone())
+                    })
+                    .flatten();
+            let name =
+                gltf.named_materials.iter().find_map(|(n, m)| (pbr.standard(m) == &handle.0).then_some(n.as_ref()));
             if name.is_some_and(pregnancy::accepts) {
                 commands.entity(entity).insert(pregnancy::Body::new(root));
             }

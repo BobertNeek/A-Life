@@ -3,8 +3,8 @@ use super::*;
 use bevy::{
     gltf::GltfMaterialName,
     mesh::{Indices, VertexAttributeValues},
-    scene::SceneInstanceReady,
     transform::TransformSystems,
+    world_serialization::WorldInstanceReady,
 };
 use live_food_projection::CareArt;
 
@@ -44,8 +44,8 @@ fn split_timber(mesh: &Mesh) -> Option<(Mesh, Mesh)> {
 }
 
 fn articulate(
-    ready: On<SceneInstanceReady>,
-    art: Query<&SceneRoot, With<CareArt>>,
+    ready: On<WorldInstanceReady>,
+    art: Query<&WorldAssetRoot, With<CareArt>>,
     children: Query<&Children>,
     parts: Query<(&GltfMaterialName, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     mut meshes: ResMut<Assets<Mesh>>,

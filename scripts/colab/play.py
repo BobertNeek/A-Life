@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "A-Life" / "Colab"
 CACHE = ROOT / "target" / "colab"
-SOURCES = ["Cargo.toml", "Cargo.lock", ".cargo", "crates", "assets"]
+SOURCES = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "crates", "assets"]
 
 
 def git(*args):
@@ -32,7 +32,7 @@ def git(*args):
 
 def build_key(revision):
     trees = git("ls-tree", revision, "--", *SOURCES)
-    return hashlib.sha256(b"rust-1.96.0-release-O1-v1\n" + trees).hexdigest()[:20]
+    return hashlib.sha256(b"rust-release-O1-v2\n" + trees).hexdigest()[:20]
 
 
 @contextmanager

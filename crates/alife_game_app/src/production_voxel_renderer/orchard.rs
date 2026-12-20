@@ -1,5 +1,6 @@
 //! A ground-specific Hand tool and the world-owned stages that it reveals.
 use super::*;
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 #[cfg(feature = "gpu-runtime")]
 mod court;
 #[cfg(feature = "gpu-runtime")]
@@ -119,7 +120,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
     let armed = world.resource::<care_dock::State>().garden_armed;
     #[cfg(feature = "gpu-runtime")]
     let art = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .filter(|_| {
             !debug
                 && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
@@ -153,7 +154,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
         }
     }
     use super::parchment as paper;
-    for (mut a, interaction, mut border, mut bg) in world.query_filtered::<(&mut AccessibilityNode, &Interaction, &mut BorderColor, &mut BackgroundColor), With<GardenTool>>().iter_mut(world) {
+    for (mut a, interaction, mut border, mut bg) in world.query_filtered::<(&mut AccessibilityNode, &UiPointer, &mut BorderColor, &mut BackgroundColor), With<GardenTool>>().iter_mut(world) {
         if debug { a.set_hidden(); } else { a.clear_hidden(); }
         if let Some((_, label)) = art { a.set_label(label); a.clear_disabled(); } else { a.set_label("Plant."); a.set_disabled(); }
         border.set_if_neq(BorderColor::all(if armed { paper::AMBER } else { paper::STONE }));
@@ -480,7 +481,7 @@ mod plants {
                 .spawn((
                     GardenScene(tile, stage),
                     super::super::island::RaisedBed,
-                    SceneRoot(scene("garden_bed_wood")),
+                    WorldAssetRoot(scene("garden_bed_wood")),
                     bed,
                     Fvr04ProductionRuntimeSceneRoot,
                 ))
@@ -496,7 +497,7 @@ mod plants {
                             .with_scale(Vec3::new(sp, h, sp));
                         for (kind, handle) in &stages {
                             let c = CropScene(*kind);
-                            parent.spawn((c.visibility(stage), c, SceneRoot(handle.clone()), pose));
+                            parent.spawn((c.visibility(stage), c, WorldAssetRoot(handle.clone()), pose));
                         }
                     }
                 });

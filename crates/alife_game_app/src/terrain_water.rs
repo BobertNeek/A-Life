@@ -31,7 +31,7 @@ fn animate_water_material(
     water.phase = (water.phase + time.delta_secs().max(0.0) * speed * 0.32) % std::f32::consts::TAU;
     let p = water.phase;
     let tint = 1.0 + (p + 1.3).sin() * 0.02;
-    if let Some(mat) = materials.get_mut(&water.handle) {
+    if let Some(mut mat) = materials.get_mut(&water.handle) {
         mat.uv_transform = Affine2::from_translation(Vec2::new(p.sin() * 0.002, (p * 2.0 + 0.7).sin() * 0.002));
         mat.base_color =
             Color::srgba((0.94 * tint).clamp(0.0, 1.0), (0.99 * tint).clamp(0.0, 1.0), tint.clamp(0.0, 1.0), 0.78);

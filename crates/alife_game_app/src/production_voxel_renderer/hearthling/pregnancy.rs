@@ -1,9 +1,9 @@
 //! Rest-space shape key for the mother's existing skinned coat.
 use super::*;
 use bevy::{
-    asset::{AssetId, RenderAssetUsages},
+    asset::AssetId,
     mesh::{
-        morph::{MeshMorphWeights, MorphAttributes, MorphTargetImage},
+        morph::{MeshMorphWeights, MorphAttributes},
         skinning::SkinnedMesh,
         VertexAttributeValues,
     },
@@ -90,7 +90,6 @@ fn apply(
     names: Query<&Name>,
     mut bodies: Query<(Entity, &mut Body, &mut Mesh3d, &SkinnedMesh, Option<&mut MeshMorphWeights>)>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
     mut targets: Local<BTreeMap<AssetId<Mesh>, Handle<Mesh>>>,
 ) {
     for (entity, mut body, mut mesh, skin, weights) in &mut bodies {
@@ -101,8 +100,10 @@ fn apply(
                 mesh.0 = body.original.take().unwrap();
                 commands.entity(entity).remove::<MeshMorphWeights>();
             } else if let Some(mut w) = weights {
-                if w.weights()[0] != amount {
-                    w.weights_mut()[0] = amount;
+                if matches!(&*w, MeshMorphWeights::Value { weights } if weights[0] != amount) {
+                    if let MeshMorphWeights::Value { weights } = &mut *w {
+                        weights[0] = amount;
+                    }
                 }
             }
             continue;
@@ -123,13 +124,13 @@ fn apply(
                     })
                 })
                 .collect();
-            let Some(built) = build(source, &torso, &mut images) else { continue };
+            let Some(built) = build(source, &torso) else { continue };
             let handle = meshes.add(built);
             targets.insert(mesh.id(), handle.clone());
             handle
         };
         body.original = Some(std::mem::replace(&mut mesh.0, target));
-        commands.entity(entity).insert(MeshMorphWeights::new(vec![amount]).expect("one pregnancy shape key"));
+        commands.entity(entity).insert(MeshMorphWeights::Value { weights: vec![amount] });
     }
 }
 
@@ -157,7 +158,7 @@ fn morph(p: Vec3, normal: Vec3, tangent: Vec3, influence: f32) -> MorphAttribute
     )
 }
 
-fn build(source: &Mesh, torso: &[bool], images: &mut Assets<Image>) -> Option<Mesh> {
+fn build(source: &Mesh, torso: &[bool]) -> Option<Mesh> {
     if source.try_has_morph_targets().ok()? {
         return None;
     }
@@ -180,16 +181,14 @@ fn build(source: &Mesh, torso: &[bool], images: &mut Assets<Image>) -> Option<Me
             influence,
         )
     });
-    let image =
-        MorphTargetImage::new(std::iter::once(offsets), positions.len(), RenderAssetUsages::RENDER_WORLD).ok()?;
-    Some(source.clone().with_morph_targets(images.add(image.0)))
+    Some(source.clone().with_morph_targets(offsets.collect()))
 }
 
 #[cfg(test)]
 #[test]
 fn pregnancy_morph_shares_shape_restores_original_and_clears_paws() {
     let mut app = App::new();
-    app.init_resource::<Assets<Mesh>>().init_resource::<Assets<Image>>();
+    app.init_resource::<Assets<Mesh>>();
     install(&mut app);
     let world = app.world_mut();
     let belly = world.spawn(Name::new("Pelvis")).id();
@@ -233,15 +232,24 @@ fn pregnancy_morph_shares_shape_restores_original_and_clears_paws() {
     let world = app.world_mut();
     let handle = |e| world.get::<Mesh3d>(e).unwrap().0.clone();
     assert!(handle(early) == handle(late) && handle(early) != original && handle(other) == original);
-    assert_eq!(world.get::<MeshMorphWeights>(early).unwrap().weights(), &[0.25]);
-    assert_eq!(world.get::<MeshMorphWeights>(late).unwrap().weights(), &[1.0]);
+    let weight = |world: &World, entity| {
+        let MeshMorphWeights::Value { weights } = world.get::<MeshMorphWeights>(entity).unwrap() else {
+            panic!("the pregnancy morph belongs to the individual mesh");
+        };
+        assert_eq!(weights.len(), 1);
+        weights[0]
+    };
+    assert_eq!(weight(world, early), 0.25);
+    assert_eq!(weight(world, late), 1.0);
     let target = world.resource::<Assets<Mesh>>().get(&handle(early)).unwrap().morph_targets().unwrap();
-    let bytes = world.resource::<Assets<Image>>().get(target).unwrap().data.as_ref().unwrap();
-    assert!(f32::from_ne_bytes(bytes[8..12].try_into().unwrap()) > 0.09 && bytes[36..72].iter().all(|&b| b == 0));
+    assert!(target[0].position.z > 0.09);
+    assert_eq!(target[1].position, Vec3::ZERO);
+    assert_eq!(target[1].normal, Vec3::ZERO);
+    assert_eq!(target[1].tangent, Vec3::ZERO);
     world.get_mut::<HearthlingVisual>(mother).unwrap().gestation = 0.0;
     app.update();
     assert!(
         app.world().get::<Mesh3d>(early).unwrap().0 == original && app.world().get::<MeshMorphWeights>(early).is_none()
     );
-    assert_eq!(app.world().get::<MeshMorphWeights>(late).unwrap().weights(), &[1.0]);
+    assert_eq!(weight(app.world(), late), 1.0);
 }

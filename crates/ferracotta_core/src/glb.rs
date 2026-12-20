@@ -167,7 +167,7 @@ impl Scene {
         if m.emission.is_empty() {
             groups[0] = m.indices;
         } else {
-            for tri in m.indices.chunks_exact(3) {
+            for tri in m.indices.as_chunks::<3>().0 {
                 let heat = tri.iter().map(|&i| m.emission[i as usize]).sum::<f32>() / 3.;
                 let band = [0.11, 1.54, 3.06].partition_point(|&k| heat >= k);
                 groups[band].extend_from_slice(tri);
@@ -550,11 +550,11 @@ mod tests {
                     let start = payload + v["byteOffset"].as_u64().unwrap() as usize;
                     &data[start..start + v["byteLength"].as_u64().unwrap() as usize]
                 };
-                for j in bytes("JOINTS_0").chunks_exact(2) {
-                    assert!((u16::from_le_bytes(j.try_into().unwrap()) as usize) < joints);
+                for j in bytes("JOINTS_0").as_chunks::<2>().0 {
+                    assert!((u16::from_le_bytes(*j) as usize) < joints);
                 }
-                for weights in bytes("WEIGHTS_0").chunks_exact(16) {
-                    let total: f32 = weights.chunks_exact(4).map(|w| f32::from_le_bytes(w.try_into().unwrap())).sum();
+                for weights in bytes("WEIGHTS_0").as_chunks::<16>().0 {
+                    let total: f32 = weights.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).sum();
                     assert!((total - 1.).abs() < 1e-4);
                 }
                 assert_eq!(bytes("COLOR_0").len(), bytes("WEIGHTS_0").len());

@@ -1,12 +1,12 @@
 # bevy_ferracotta
 
-A 3D creature creator with a desktop editor and a runtime for **Bevy 0.18**. Run `cargo run --release --bin ferracotta` to sculpt, paint, animate or import a model from Blender.
+A 3D creature creator with a desktop editor and a runtime for **Bevy 0.20.1**. Run `cargo run --release --bin ferracotta` to sculpt, paint, animate or import a model from Blender.
 
 Attach editable, skinned creatures to entities in your own game. The plugin re-exports `ferracotta_core`. To embed it, keep both crates together, then adapt the local path in your game's Cargo.toml.
 
 ```toml
 [dependencies]
-bevy = "0.18"
+bevy = "0.20.1"
 bevy_ferracotta = { path = "../ferracotta/crates/bevy_ferracotta", default-features = false }
 ```
 

@@ -105,7 +105,7 @@ fn switching_windows_preserves_name_and_discards_background_requests() {
     let field = world.spawn(Control::BreedName).id();
     let cancel = world.spawn(Control::CancelBreed).id();
     world.init_resource::<InputFocus>();
-    world.resource_mut::<InputFocus>().set(field);
+    world.resource_mut::<InputFocus>().set(field, bevy::input_focus::FocusCause::Navigated);
     world.init_resource::<ButtonInput<KeyCode>>();
     world.init_resource::<ButtonInput<MouseButton>>();
     world.init_resource::<Messages<KeyboardInput>>();
@@ -126,7 +126,8 @@ fn switching_windows_preserves_name_and_discards_background_requests() {
     type_y(&mut world, primary);
     world.write_message(ActionRequest(accesskit::ActionRequest {
         action: A11yAction::Click,
-        target: accesskit::NodeId(cancel.to_bits()),
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(cancel.to_bits()),
         data: None,
     }));
     input(&mut world);

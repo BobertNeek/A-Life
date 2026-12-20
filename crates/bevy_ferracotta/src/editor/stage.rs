@@ -71,7 +71,7 @@ pub(super) fn setup(
         DirectionalLight {
             illuminance: 4820.,
             color: Color::srgb(1., 0.883, 0.738),
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(3.2, 4.8, -3.9).looking_at(Vec3::Y * 0.58, Vec3::Y),
@@ -89,7 +89,7 @@ pub(super) fn setup(
         DirectionalLight {
             illuminance: 6550.,
             color: Color::srgb(0.74, 0.79, 1.),
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             shadow_normal_bias: 0.65,
             ..default()
         },

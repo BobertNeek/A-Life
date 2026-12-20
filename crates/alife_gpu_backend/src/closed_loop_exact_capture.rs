@@ -546,7 +546,10 @@ impl GpuClosedLoopBackend {
             Ok(Ok(())) => {}
         }
         let staging = ticket.staging.take().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let mapped = staging.slice(..ticket.staging_bytes).get_mapped_range();
+        let Ok(mapped) = staging.slice(..ticket.staging_bytes).get_mapped_range() else {
+            ticket.staging = Some(staging);
+            return Ok(self.fail_exact_population_capture(ticket, GpuExactPopulationCaptureFailureStageV1::MapCallback));
+        };
         let decoded = ticket.rows.iter().map(|layout| decode_row(&mapped, layout)).collect::<Result<Vec<_>, _>>();
         drop(mapped);
         staging.unmap();

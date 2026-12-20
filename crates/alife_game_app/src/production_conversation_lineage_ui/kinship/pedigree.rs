@@ -55,7 +55,7 @@ impl ColonyChronicle {
             }
             if r.lifecycle().is_alive() {
                 living += 1;
-                match crate::founder_promotion::tier_badge(g.foundation.brain_class_id) {
+                match crate::production_voxel_renderer::ui_kit::tier_badge(g.foundation.brain_class_id) {
                     "N2048" => n2048_living += 1,
                     "N512" => n512_living += 1,
                     _ => {}
@@ -167,7 +167,7 @@ impl Album {
                     born: r.birth_tick().raw(),
                     alive: r.lifecycle().is_alive(),
                     name: world.entity(id).map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
-                    brain_tier: crate::founder_promotion::tier_badge(cid),
+                    brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(cid),
                     promotion,
                 }
             })

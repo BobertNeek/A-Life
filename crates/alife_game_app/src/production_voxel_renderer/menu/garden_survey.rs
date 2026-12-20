@@ -139,9 +139,8 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
 
 #[cfg(feature = "gpu-runtime")]
 fn arrive(world: &mut World, destination: Destination) {
-    let Some(tile) = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-        .and_then(|r| destination.resolve(r.runtime.world()))
+    let Some(tile) =
+        world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| destination.resolve(r.runtime.world()))
     else {
         return;
     };
@@ -238,7 +237,7 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
     }
     world.resource_scope(|world, mut s: Mut<Survey>| {
         #[cfg(feature = "gpu-runtime")]
-        let live = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
+        let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
         #[cfg(not(feature = "gpu-runtime"))]
         let live = None::<&alife_world::HeadlessWorld>;
         #[cfg(feature = "gpu-runtime")]

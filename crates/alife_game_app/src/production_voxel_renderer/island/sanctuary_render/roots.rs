@@ -7,7 +7,7 @@ use bevy::{
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fit(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     island: Option<Res<IslandAssets>>,
     poses: Query<&Transform>,
     children: Query<&Children>,
@@ -27,7 +27,7 @@ pub(super) fn fit(
             continue;
         }
         let Some(mesh) = meshes.get(&part.0).and_then(|s| conform(s, pose, &island.surface)) else { continue };
-        if let Some(bounds) = mesh.compute_aabb() {
+        if let Some(bounds) = mesh.get_aabb() {
             commands.entity(child).insert((Mesh3d(meshes.add(mesh)), bounds));
         }
     }

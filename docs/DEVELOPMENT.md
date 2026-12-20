@@ -2,9 +2,11 @@
 
 ## Environment
 
-Targets Windows with Rust, Bevy `0.18.0` (`bevy_anti_alias 0.18.1`), wgpu `29.0.3` (`alife_game_app` pins `27.0.1` for Bevy), Vulkan, and WGSL. Install a current Rust toolchain and Git for Windows. Always use the PowerShell wrappers in `scripts/`—they invoke Git Bash and avoid accidental WSL calls.
+Install rustup and Git for Windows. [The workspace toolchain](../rust-toolchain.toml) selects Rust 1.100.1 with Clippy and rustfmt. Use the PowerShell wrappers in `scripts/` to run shell scripts through Git Bash.
 
-Check prerequisites:
+The Vulkan frontend uses Bevy `0.20.1`, its built-in anti-aliasing plugins and `bevy_hanabi 0.20.0`. Rendering, cognition and training share wgpu and Naga `30.0.2`. Bevy materials use WESL, while the compute kernels use WGSL.
+
+Run the environment check from the workspace root.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-git-bash.ps1 scripts/setup.sh

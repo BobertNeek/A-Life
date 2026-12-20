@@ -46,12 +46,7 @@ fn spawn_pool(world: &mut World) {
                 Pickable::IGNORE,
             ))
             .id();
-        world.spawn((
-            BubblePrimary(i),
-            ui_kit::label("", 14.0, paper::INK),
-            TextLayout::new_with_no_wrap(),
-            ChildOf(pill),
-        ));
+        world.spawn((BubblePrimary(i), ui_kit::label("", 14.0, paper::INK), TextLayout::no_wrap(), ChildOf(pill)));
         world.spawn((
             BubbleGloss(i),
             ui_kit::label("", 11.0, paper::WALNUT),

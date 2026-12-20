@@ -21,7 +21,7 @@ pub(super) fn spawn(
         "Berry_shrub.glb",
         "Grass_clump.glb",
     ];
-    let scenes: Vec<Handle<Scene>> = paths
+    let scenes: Vec<Handle<WorldAsset>> = paths
         .iter()
         .map(|path| server.load(GltfAssetLabel::Scene(0).from_asset(format!("landscape/{path}"))))
         .collect();
@@ -147,7 +147,7 @@ fn tile_hash(tile: VoxelTileCoord) -> u32 {
 fn place(
     world: &mut World,
     (samples, stride): (&ProductionTerrainSampleMap, f32),
-    scene: &Handle<Scene>,
+    scene: &Handle<WorldAsset>,
     name: &str,
     mut position: Vec3,
     scale: f32,
@@ -166,7 +166,7 @@ fn place(
             - 0.015;
     let mut entity = world.spawn((
         Name::new(format!("Approved landscape {name}")),
-        SceneRoot(scene.clone()),
+        WorldAssetRoot(scene.clone()),
         Transform::from_translation(position)
             .with_scale(Vec3::splat(scale))
             .with_rotation(Quat::from_rotation_y((hash % 628) as f32 * 0.01)),

@@ -1,27 +1,27 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::VertexOutput,
-    mesh_view_bindings::{globals, view, lights, fog},
+    mesh_view_bindings::{globals, view, lights},
     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     shadows::fetch_directional_shadow,
-}
-#ifdef DISTANCE_FOG
-#import bevy_pbr::pbr_functions::apply_fog
-#endif
-#import alife::island_sky_light::{SkyLight, sky_gradient, sky_noise, sky_stars}
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var<uniform> bounds: vec4<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> kind: u32;
-@group(#{MATERIAL_BIND_GROUP}) @binding(3) var heights: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(4) var heights_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(5) var edge_envelope: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(6) var edge_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(7) var surface_detail: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(8) var detail_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(9) var<uniform> has_detail: u32;
-@group(#{MATERIAL_BIND_GROUP}) @binding(10) var<uniform> quality: u32;
-@group(#{MATERIAL_BIND_GROUP}) @binding(11) var waves: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(12) var wave_sampler: sampler;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::{mesh_view_bindings::fog, pbr_functions::apply_fog};
+import package::shaders::island_sky_light::{SkyLight, sky_gradient, sky_noise, sky_stars};
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> light: SkyLight;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> bounds: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> kind: u32;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var heights: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var heights_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var edge_envelope: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(6) var edge_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var surface_detail: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(8) var detail_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(9) var<uniform> has_detail: u32;
+@group(constants::MATERIAL_BIND_GROUP) @binding(10) var<uniform> quality: u32;
+@group(constants::MATERIAL_BIND_GROUP) @binding(11) var waves: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(12) var wave_sampler: sampler;
 
 const CROSS_WIND: mat2x2<f32> = mat2x2<f32>(
     vec2(0.8,0.6), vec2(-0.6,0.8),
@@ -40,7 +40,10 @@ fn sea_horizon(dir: vec3<f32>) -> vec3<f32> {
     let color = sky_gradient(light, dir) + light.key_color.rgb * glow
         * (1.0 - rain) * (1.0 - mist * 0.76);
     let murk = 0.21 + 0.57 * mist + 0.27 * rain;
+    @if(DISTANCE_FOG)
     return mix(color, fog.base_color.rgb, murk * fog.base_color.a);
+    @else
+    return color;
 }
 
 // Each footprint returns premultiplied radiance and partial coverage.
@@ -135,13 +138,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let offshore = max(abs(uv - 0.5) - 0.5, vec2(0.0)) * bounds.zw;
     // River vertices carry exact depth over the triangulated bed. Bilinear
     // heights alone can leave a visible hard edge along a clipped bank.
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     let has_bank_depth = kind == 1u && in.color.a < -0.5;
     let bed_depth = select(at.y - floor_y, max(0.0, -1.0 - in.color.a), has_bank_depth);
-#else
+} @else {
     let has_bank_depth = false;
     let bed_depth = at.y - floor_y;
-#endif
+}
     let depth = mix(max(0.03,bed_depth), 26.0, smoothstep(0.0,44.0,length(offshore)));
     let depth_pixel = min(0.045, fwidth(bed_depth));
     var detail_distance: f32;
@@ -187,7 +190,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         impacts *= impact_gain * (1.0 - smoothstep(28.0,46.0,detail_distance));
     }
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     if kind == 3u {
         let radial = 2.0 * length(in.uv - 0.5);
         let edge = 0.76 + 0.45 * (sky_noise(at.xz*3.9)-0.5) + 0.14 * (sky_noise(at.xz*11.0)-0.5);
@@ -196,12 +199,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let mirror = sky_gradient(light, reflect(-eye,n));
         let shine = 0.17 + 0.71 * pow(1.0 - clamp(dot(eye,n),0.0,1.0),3.0);
         var color = mix(vec3(0.031,0.044,0.039),mirror,shine)+0.054 * length(impacts);
-#ifdef DISTANCE_FOG
-        color = apply_fog(fog,vec4(color,1.0),at,view.world_position).rgb;
-#endif
+@if(DISTANCE_FOG) {
+        color = apply_fog(fog,vec4(color,1.0),at,view.world_position, in.position.xy).rgb;
+}
         return vec4(color,mask * min(0.92,0.39+shine+0.3*length(impacts)));
     }
-#endif
+}
     // Advection speeds are constant across each sheet. Vary amplitude
     // instead of multiplying time by a spatial gradient, which stretches
     // the pattern as a session ages. Down the falls, follow the drop.
@@ -227,7 +230,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let ripples = slope * wind * ripple_range + impacts * 0.16;
     let broken_front = swell.a - 0.5;
     var coverage = 1.0;
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     if waterfall {
         let bounds_uv = textureSample(edge_envelope, edge_sampler, vec2(0.5, in.uv.y)) * 255.0;
         let lower = dot(bounds_uv.rg, vec2(256.0, 1.0)) / 65535.0;
@@ -235,13 +238,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let clearance = min(in.uv.x - lower, upper - in.uv.x);
         coverage = smoothstep(0.001, 0.026, clearance);
     }
-#endif
+}
     var normal = normalize(vec3(incline.x * 0.45, 1.0, incline.y * 0.45));
-#ifdef VERTEX_NORMALS
+@if(VERTEX_NORMALS) {
     if waterfall {
         normal = normalize(in.world_normal) * select(-1.0, 1.0, in.world_normal.y > 0.0);
     }
-#endif
+}
     let cascade = select(0.0, smoothstep(0.025, 0.38, 1.0 - normal.y), waterfall);
     var churn = 0.0;
     if waterfall {
@@ -342,7 +345,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         if lights.n_directional_lights > 0u {
             if (lights.directional_lights[0].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 let view_z = (view.view_from_world * in.world_position).z;
-                shadow = mix(1.0, fetch_directional_shadow(0u, in.world_position, normal, view_z), near);
+                shadow = mix(1.0, fetch_directional_shadow(0u, in.world_position, normal, view_z, in.position.xy), near);
             }
         }
     }
@@ -398,9 +401,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     color += whitewater * (0.068 * length(impacts));
     color *= mix(vec3(0.34,0.46,0.56), vec3(1.0), shadow);
     // Same camera density, altitude scaling and quality toggle as the banks.
-#ifdef DISTANCE_FOG
-    color = apply_fog(fog,vec4(color,1.0),at,view.world_position).rgb;
-#endif
+@if(DISTANCE_FOG) {
+    color = apply_fog(fog,vec4(color,1.0),at,view.world_position, in.position.xy).rgb;
+}
     // Fade in reciprocal radius for a gradual transition on screen.
     // Finish inside all four sides of the 10 km sea, after distance fog.
     if ocean && view.clip_from_view[3][3] != 1.0 {

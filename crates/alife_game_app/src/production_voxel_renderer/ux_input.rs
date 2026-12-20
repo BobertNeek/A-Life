@@ -77,11 +77,7 @@ fn hud_input_during_tick(
     mut events: MessageReader<KeyboardInput>,
     pads: bevy::prelude::Query<&bevy::input::gamepad::Gamepad>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
-    controls: bevy::prelude::Query<(
-        &status_hud::Control,
-        &bevy::prelude::Interaction,
-        &bevy::prelude::InheritedVisibility,
-    )>,
+    controls: bevy::prelude::Query<(&status_hud::Control, &UiPointer, &bevy::prelude::InheritedVisibility)>,
     mut hud: ResMut<status_hud::HudInput>,
     mut menu_state: ResMut<menu::MenuState>,
     dock: Option<Res<care_dock::State>>,
@@ -197,8 +193,7 @@ fn hud_input_during_tick(
         if hud.held || hud.deferred_panel.is_some() || menu_state.deferred_shortcut.is_some() {
             return false;
         }
-        clicked =
-            controls.iter().find_map(|(a, i, v)| (v.get() && *i == bevy::prelude::Interaction::Pressed).then_some(*a));
+        clicked = controls.iter().find_map(|(a, i, v)| (v.get() && *i == UiPointer::Pressed).then_some(*a));
         if matches!(clicked, Some(Control::Map | Control::Photos | Control::Garden | Control::Menu)) {
             if key_edge {
                 return false;
@@ -254,7 +249,8 @@ pub(super) fn handle_fvr05_production_ux_input(
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<crate::ProductionConversationLineageUiState>>,
     #[cfg(feature = "gpu-runtime")] mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     #[cfg(not(feature = "gpu-runtime"))] selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    #[cfg(feature = "gpu-runtime")] mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    #[cfg(not(feature = "gpu-runtime"))] follow: Res<Fvr04ProductionCreatureFollowResource>,
     #[cfg(feature = "gpu-runtime")] mut frame: ResMut<LiveBrainPresentationFrameResource>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     mut menu_state: ResMut<menu::MenuState>,

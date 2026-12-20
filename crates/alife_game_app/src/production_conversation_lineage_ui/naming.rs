@@ -1,5 +1,6 @@
 //! Selected-individual name entry reuses the captured, wordless text composer.
 use super::*;
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{menu, status_hud::RenameButton};
 use accesskit::Action as AccessibleAction;
 use bevy::{
@@ -54,11 +55,8 @@ fn shown(world: &World, mut entity: Entity) -> bool {
 }
 
 fn collect_opening(world: &mut World) -> Option<bool> {
-    let buttons: Vec<_> = world
-        .query_filtered::<(Entity, &Interaction), With<RenameButton>>()
-        .iter(world)
-        .map(|(e, i)| (e, *i))
-        .collect();
+    let buttons: Vec<_> =
+        world.query_filtered::<(Entity, &UiPointer), With<RenameButton>>().iter(world).map(|(e, i)| (e, *i)).collect();
     let down = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left);
     let prev = world.resource::<OpenInput>().pressed;
     let actions = world.resource_scope(|world, mut input: Mut<OpenInput>| {
@@ -70,7 +68,7 @@ fn collect_opening(world: &mut World) -> Option<bool> {
     world.resource_mut::<OpenInput>().pressed = down;
     let focused = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
     let blocked = menu_blocked(world) || world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
-    let hover = !blocked && focused && buttons.iter().any(|(e, i)| *i != Interaction::None && shown(world, *e));
+    let hover = !blocked && focused && buttons.iter().any(|(e, i)| *i != UiPointer::None && shown(world, *e));
     if world.resource::<ProductionConversationLineageUiState>().name_pointer_capture != hover {
         world.resource_mut::<ProductionConversationLineageUiState>().name_pointer_capture = hover;
     }
@@ -83,10 +81,10 @@ fn collect_opening(world: &mut World) -> Option<bool> {
         return None;
     }
     let kb = world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::F2);
-    let ptr = (down && !prev && buttons.iter().any(|(e, i)| *i == Interaction::Pressed && shown(world, *e)))
+    let ptr = (down && !prev && buttons.iter().any(|(e, i)| *i == UiPointer::Pressed && shown(world, *e)))
         || actions.iter().any(|r| {
             r.action == AccessibleAction::Click
-                && buttons.iter().any(|(e, _)| e.to_bits() == r.target.0 && shown(world, *e))
+                && buttons.iter().any(|(e, _)| e.to_bits() == r.target_node.0 && shown(world, *e))
         });
     (kb || ptr).then_some(kb)
 }
@@ -104,7 +102,7 @@ fn open_selected(world: &mut World, kb: bool) {
         world.resource::<Fvr03ProductionVoxelSelectionResource>(),
         world.resource::<Fvr04ProductionCreatureSceneResource>(),
     );
-    let Some(rt) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() else { return };
+    let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
     let Some(stable_id) = sel.selected.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id)
     else {
         return;

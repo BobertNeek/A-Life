@@ -73,7 +73,7 @@ pub(in crate::editor) fn update(
                 visibility.set_if_neq(Visibility::Inherited);
                 pos.set_if_neq(tf);
                 if materials.get(&handle.0).is_some_and(|m| m.base_color != color) {
-                    if let Some(mat) = materials.get_mut(&handle.0) {
+                    if let Some(mut mat) = materials.get_mut(&handle.0) {
                         mat.base_color = color;
                     }
                 }

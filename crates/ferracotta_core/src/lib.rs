@@ -107,7 +107,7 @@ mod tests {
             // Verify majority (>95%) of triangles are wound strictly outward relative to analytic SDF normal.
             let mut outward = 0usize;
             let mut total = 0usize;
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let a = mesh.positions[tri[0] as usize];
                 let b = mesh.positions[tri[1] as usize];
                 let c = mesh.positions[tri[2] as usize];
@@ -266,7 +266,7 @@ mod tests {
             };
             assert!(!mesh.is_empty(), "part {} baked empty", desc.id);
             for baked in [&mesh, &mirror_baked_mesh_x(&mesh)] {
-                for tri in baked.indices.chunks_exact(3) {
+                for tri in baked.indices.as_chunks::<3>().0 {
                     let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| i as usize);
                     let p = &baked.positions;
                     let n = &baked.normals;

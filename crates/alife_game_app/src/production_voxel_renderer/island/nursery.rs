@@ -248,13 +248,15 @@ pub(super) fn plant(world: &mut World, surface: &alife_world::TerrainSurface) {
         world
             .spawn((
                 Name::new("Grounded nursery understory"),
-                SceneRoot(understory),
+                WorldAssetRoot(understory),
                 Transform::from_xyz(81.25, h, 250.),
                 Fvr04ProductionRuntimeSceneRoot,
                 bevy::picking::Pickable::IGNORE,
             ))
             .observe(
-                |ready: On<bevy::scene::SceneInstanceReady>, children: Query<&Children>, mut commands: Commands| {
+                |ready: On<bevy::world_serialization::WorldInstanceReady>,
+                 children: Query<&Children>,
+                 mut commands: Commands| {
                     for e in children.iter_descendants(ready.entity) {
                         commands.entity(e).insert((bevy::picking::Pickable::IGNORE, NotShadowCaster));
                     }

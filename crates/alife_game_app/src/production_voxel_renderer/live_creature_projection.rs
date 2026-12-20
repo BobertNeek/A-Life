@@ -107,7 +107,7 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
         return;
     }
     let Some(entity_map) = world.get_resource::<BevyEntityMap>() else { return };
-    let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() else { return };
+    let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
     let tile_summaries = &scene.tile_summaries_by_tile;
     let mut newborns = Vec::new();
     for row in frame.organisms() {

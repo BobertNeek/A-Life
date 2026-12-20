@@ -215,7 +215,8 @@ fn accessible_cancel_wins_over_confirm_and_f5_exposes_without_locking() {
     for t in [confirm, u64::MAX, cancel] {
         app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(accesskit::ActionRequest {
             action: accesskit::Action::Click,
-            target: accesskit::NodeId(t),
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(t),
             data: None,
         }));
     }

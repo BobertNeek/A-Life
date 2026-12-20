@@ -30,10 +30,10 @@ struct Shower {
 
 impl Material for Shower {
     fn vertex_shader() -> ShaderRef {
-        "shaders/island_rain.wgsl".into()
+        "shaders/island_rain.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_rain.wgsl".into()
+        "shaders/island_rain.wesl".into()
     }
     fn alpha_mode(&self) -> AlphaMode {
         AlphaMode::Blend

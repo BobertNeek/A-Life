@@ -45,8 +45,8 @@ impl HarvestAssets<'_, '_> {
             let AssetEvent::Added { id } = *event else { continue };
             let Some(part) = server.get_path(id).as_ref().and_then(part) else { continue };
             commands.queue(move |world: &mut World| {
-                if let Some(mesh) = world.resource_mut::<Assets<Mesh>>().get_mut(id) {
-                    finish(mesh, part);
+                if let Some(mut mesh) = world.resource_mut::<Assets<Mesh>>().get_mut(id) {
+                    finish(&mut mesh, part);
                 }
             });
         }
@@ -65,8 +65,8 @@ impl HarvestAssets<'_, '_> {
                 _ => continue,
             };
             commands.queue(move |world: &mut World| {
-                if let Some(image) = world.resource_mut::<Assets<Image>>().get_mut(id) {
-                    finish_image(image);
+                if let Some(mut image) = world.resource_mut::<Assets<Image>>().get_mut(id) {
+                    finish_image(&mut image);
                 }
             });
         }

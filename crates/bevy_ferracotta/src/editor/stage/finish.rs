@@ -98,13 +98,13 @@ pub(in crate::editor) fn apply(
     clear.0 = theme::rgb(style.backdrop);
     for bg in &backgrounds {
         for (i, handle) in bg.0.iter().enumerate() {
-            if let Some(material) = materials.get_mut(handle) {
+            if let Some(mut material) = materials.get_mut(handle) {
                 material.base_color_texture = Some(images.add(backdrop(&style, i)));
             }
         }
     }
     for (tint, handle, seam) in &surfaces {
-        if let Some(mat) = materials.get_mut(&handle.0) {
+        if let Some(mut mat) = materials.get_mut(&handle.0) {
             mat.base_color = theme::rgb((tint.0)(&style)).with_alpha(mat.base_color.alpha());
             if seam {
                 // Color the emissive seam in linear space for bloom.

@@ -9,7 +9,7 @@ use alife_world::island_dressing::island_dressing;
 use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
 use bevy::gltf::GltfAssetLabel;
-use bevy::math::bounding::{Aabb3d, RayCast3d};
+use bevy::shape::{Aabb3d, RayCast3d};
 use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     render::render_resource::AsBindGroup,
@@ -23,7 +23,7 @@ struct Flame {
 }
 impl MaterialExtension for Flame {
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_flame.wgsl".into()
+        "shaders/island_flame.wesl".into()
     }
     fn enable_prepass() -> bool {
         false
@@ -60,7 +60,7 @@ const CLIFF_BOULDERS: [(&str, f32, f32, f32, f32, f32); 7] = [
 
 #[derive(Component)]
 struct SanctuaryLod {
-    scenes: [Handle<Scene>; 3],
+    scenes: [Handle<WorldAsset>; 3],
     active: usize,
 }
 #[derive(Component)]
@@ -93,7 +93,7 @@ fn outside_shadow_range(p: Vec3, focus: Vec2) -> bool {
 #[derive(Resource)]
 pub(super) struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
-    models: BTreeMap<String, [Handle<Scene>; 3]>,
+    models: BTreeMap<String, [Handle<WorldAsset>; 3]>,
     next_update: f32,
     focus: Vec2,
     pending: Vec<DressingRequest>,
@@ -110,7 +110,7 @@ struct DressingRequest {
     distance: f32,
     small: bool,
     tree: bool,
-    scene: Handle<Scene>,
+    scene: Handle<WorldAsset>,
 }
 
 pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
@@ -143,7 +143,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
     }
     #[cfg(feature = "gpu-runtime")]
     let dressed = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .is_some_and(|r| r.runtime.world().island_dressing_state().is_some());
     #[cfg(not(feature = "gpu-runtime"))]
     let dressed = false;
@@ -162,7 +162,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
     }
     for p in sanctuary_placements(terrain) {
         let (model, path) = (p.model, format!("landscape/island-v2/sanctuary/{}.glb", p.model.asset()));
-        let load = |lod| server.load::<Scene>(GltfAssetLabel::Scene(lod).from_asset(path.clone()));
+        let load = |lod| server.load::<WorldAsset>(GltfAssetLabel::Scene(lod).from_asset(path.clone()));
         let mut pose = Transform::from_xyz(p.position.x, p.position.y, p.position.z)
             .with_rotation(Quat::from_rotation_y(p.yaw))
             .with_scale(Vec3::splat(p.scale));
@@ -170,7 +170,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             align_landmark(&mut pose, model.asset(), terrain.surface());
             let mut root = world.spawn((
                 Name::new(model.asset()),
-                SceneRoot(load(0)),
+                WorldAssetRoot(load(0)),
                 pose,
                 Fvr04ProductionRuntimeSceneRoot,
                 bevy::picking::Pickable::IGNORE,
@@ -193,7 +193,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                     color: Color::srgb(1., 0.54, 0.18),
                     range: if emb { 5.8 } else { 6.0 },
                     radius: if emb { 0.24 } else { 0.20 },
-                    shadows_enabled: !emb,
+                    shadow_maps_enabled: !emb,
                     ..default()
                 },
                 Fvr04ProductionRuntimeSceneRoot,
@@ -211,7 +211,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                         radius: 0.65,
                         inner_angle: 0.78,
                         outer_angle: 1.22,
-                        shadows_enabled: false,
+                        shadow_maps_enabled: false,
                         ..default()
                     },
                     Visibility::Hidden,
@@ -240,7 +240,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         world
             .spawn((
                 Name::new(format!("Mist Falls cliff {asset}")),
-                SceneRoot(
+                WorldAssetRoot(
                     server.load(
                         GltfAssetLabel::Scene(0).from_asset(format!("landscape/island-v2/sanctuary/{asset}.glb")),
                     ),
@@ -272,7 +272,7 @@ fn align_landmark(pose: &mut Transform, kind: &str, surface: &alife_world::Terra
 
 #[allow(clippy::too_many_arguments)]
 fn configure_scene(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     children: Query<&Children>,
     names: Query<&Name>,
     parents: Query<&ChildOf>,
@@ -399,7 +399,9 @@ pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining:
             d.attach_ready(world);
         });
     }
-    for (pose, mut scene, mut lod) in world.query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>().iter_mut(world) {
+    for (pose, mut scene, mut lod) in
+        world.query::<(&Transform, &mut WorldAssetRoot, &mut SanctuaryLod)>().iter_mut(world)
+    {
         let d = pose.translation.xz().distance(focus.xz());
         let lvl = if d < 50. {
             0
@@ -611,11 +613,11 @@ impl Dressing {
     fn attach_ready(&mut self, world: &mut World) {
         let mut remaining = SCENES_PER_FRAME;
         self.pending.retain(|req| {
-            if remaining == 0 || !world.resource::<Assets<Scene>>().contains(&req.scene) {
+            if remaining == 0 || !world.resource::<Assets<WorldAsset>>().contains(&req.scene) {
                 return true;
             }
             remaining -= 1;
-            let scene = SceneRoot(req.scene.clone());
+            let scene = WorldAssetRoot(req.scene.clone());
             let entity = if let Some(&(e, _)) = self.active.get(&req.index) {
                 world.entity_mut(e).insert(scene);
                 e
@@ -678,9 +680,9 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
     }
 
     let mut world = World::new();
-    let mut assets = Assets::<Scene>::default();
+    let mut assets = Assets::<WorldAsset>::default();
     let (orig, delayed, ready) =
-        (assets.add(Scene::new(World::new())), assets.reserve_handle(), assets.add(Scene::new(World::new())));
+        (assets.add(WorldAsset::new(World::new())), assets.reserve_handle(), assets.add(WorldAsset::new(World::new())));
     world.insert_resource(assets);
     let mut d = Dressing {
         active: BTreeMap::new(),
@@ -692,7 +694,7 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
     };
     for i in 0..SCENES_PER_FRAME + 2 {
         if i % 2 == 0 {
-            d.active.insert(i, (world.spawn(SceneRoot(orig.clone())).id(), 2));
+            d.active.insert(i, (world.spawn(WorldAssetRoot(orig.clone())).id(), 2));
         }
         d.pending.push(DressingRequest {
             index: i,
@@ -718,19 +720,22 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
             && d.pending.len() == 2
             && d.pending[0].index == 0
             && d.pending[1].index == SCENES_PER_FRAME + 1
-            && world.get::<SceneRoot>(first).unwrap().0 == orig
+            && world.get::<WorldAssetRoot>(first).unwrap().0 == orig
     );
     for i in 1..=SCENES_PER_FRAME {
-        assert_eq!((d.active[&i].1, world.get::<SceneRoot>(d.active[&i].0).unwrap().0.clone()), (0, ready.clone()));
+        assert_eq!(
+            (d.active[&i].1, world.get::<WorldAssetRoot>(d.active[&i].0).unwrap().0.clone()),
+            (0, ready.clone())
+        );
     }
-    world.resource_mut::<Assets<Scene>>().insert(delayed.id(), Scene::new(World::new())).unwrap();
+    world.resource_mut::<Assets<WorldAsset>>().insert(delayed.id(), WorldAsset::new(World::new())).unwrap();
     update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
     let d = world.resource::<Dressing>();
     assert!(
         d.initial_scenes_attached()
             && d.pending.is_empty()
             && d.active[&0] == (first, 0)
-            && world.get::<SceneRoot>(first).unwrap().0 == delayed
-            && world.query::<&SceneRoot>().iter(&world).count() == SCENES_PER_FRAME + 2
+            && world.get::<WorldAssetRoot>(first).unwrap().0 == delayed
+            && world.query::<&WorldAssetRoot>().iter(&world).count() == SCENES_PER_FRAME + 2
     );
 }

@@ -15,7 +15,7 @@ pub fn enable_authoritative_worker_for_test(app: &mut bevy::prelude::App) {
 #[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
 #[doc(hidden)]
 pub fn authoritative_worker_idle_for_test(app: &bevy::prelude::App) -> bool {
-    app.world().get_non_send_resource::<ProductionGpuBrainRuntimeResource>().is_some()
+    app.world().get_non_send::<ProductionGpuBrainRuntimeResource>().is_some()
 }
 
 #[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
@@ -24,7 +24,7 @@ pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) 
     let world = app.world();
     let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
     let diag = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .map(|o| o.runtime.persistence_shutdown_diagnostics())
         .unwrap_or_else(|| "runtime in authoritative worker".into());
     format!("paused={}, failed={}, {diag}", schedule.is_paused(), schedule.failed)
@@ -47,16 +47,17 @@ use alife_world::presentation::{WorldOrganismPresentationRow, WorldPresentationS
 #[cfg(feature = "gpu-runtime")]
 use alife_world::WorldObjectKind;
 use alife_world::{HeadlessWorld, WorldObject};
-#[cfg(feature = "gpu-runtime")]
 use bevy::ecs::schedule::IntoScheduleConfigs;
+#[cfg(any(feature = "gpu-runtime", test))]
+use bevy::prelude::Update;
 #[cfg(feature = "gpu-runtime")]
-use bevy::prelude::{DetectChanges, Entity, Message, NonSendMut, Query, ResMut, Time};
+use bevy::prelude::{Commands, DetectChanges, Entity, Message, NonSendMut, Query, ResMut, Time};
 use bevy::{
     app::AppExit,
     asset::{AssetPlugin, Assets},
     prelude::{
-        default, App, ButtonInput, ClearColor, Color, Commands, DefaultPlugins, KeyCode, Mesh, MessageWriter,
-        MinimalPlugins, MouseButton, PluginGroup, Res, Resource, StandardMaterial, Update,
+        default, App, ButtonInput, ClearColor, Color, DefaultPlugins, KeyCode, Mesh, MessageWriter, MinimalPlugins,
+        MouseButton, PluginGroup, Res, Resource, StandardMaterial,
     },
     render::{
         settings::{RenderCreation, WgpuSettings},
@@ -980,18 +981,15 @@ fn build_production_voxel_frontend_app_shell_inner(
         };
         let mut wgpu_settings = WgpuSettings::default();
         if launch.record_performance {
-            wgpu_settings.instance_flags = wgpu::InstanceFlags::empty();
+            wgpu_settings.instance_flags = bevy::render::settings::InstanceFlags::empty();
         }
         let plugins = DefaultPlugins
             .set(AssetPlugin {
-                file_path: crate::ca12_workspace_root()
-                    .join("crates/alife_game_app/assets")
-                    .to_string_lossy()
-                    .into_owned(),
+                file_path: crate::game_app_root().join("assets").to_string_lossy().into_owned(),
                 ..default()
             })
             .set(RenderPlugin {
-                render_creation: RenderCreation::Automatic(wgpu_settings),
+                render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
                 synchronous_pipeline_compilation: false,
                 debug_flags: default(),
             })
@@ -1024,13 +1022,14 @@ fn build_production_voxel_frontend_app_shell_inner(
             }
         };
         app.add_plugins(plugins).add_plugins((
-            bevy_anti_alias::fxaa::FxaaPlugin,
-            bevy_anti_alias::smaa::SmaaPlugin,
-            bevy_anti_alias::contrast_adaptive_sharpening::CasPlugin,
             bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
             #[cfg(not(windows))]
             bevy::diagnostic::SystemInformationDiagnosticsPlugin,
         ));
+        app.add_systems(
+            bevy::prelude::PreUpdate,
+            crate::production_voxel_renderer::ui_kit::update_pointer.after(bevy::picking::PickingSystems::Last),
+        );
         let shadow_size = match summary.player_settings.graphics.shadow_quality {
             crate::ShadowQuality::Off | crate::ShadowQuality::Low => 1024,
             crate::ShadowQuality::Medium => 1536,
@@ -1077,7 +1076,7 @@ fn build_production_voxel_frontend_app_shell_inner(
                 initial_runtime_settings.0,
                 initial_runtime_settings.1,
             ))
-            .insert_non_send_resource(ProductionGpuBrainRuntimeResource { runtime })
+            .insert_non_send(ProductionGpuBrainRuntimeResource { runtime })
             .add_systems(
                 Update,
                 tick_production_gpu_brain
@@ -1100,7 +1099,7 @@ fn build_production_voxel_frontend_app_shell_inner(
             started: Instant::now(),
             duration: Duration::from_secs(u64::from(seconds)),
         })
-        .add_systems(Update, close_after_production_smoke_timeout);
+        .add_systems(bevy::prelude::Last, close_after_production_smoke_timeout);
     }
     Ok((app, summary))
 }
@@ -1252,8 +1251,8 @@ fn handoff_production_to_headless(world: &mut bevy::prelude::World) {
         world.resource_mut::<ProductionGpuBrainTickScheduleResource>().set_run_mode(crate::ProductionRunMode::OneX);
         return;
     }
-    if let Some(runtime) = world.remove_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
-        *world.non_send_resource::<ProductionHeadlessHandoff>().0.borrow_mut() = Some((runtime.runtime, summary));
+    if let Some(runtime) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() {
+        *world.non_send::<ProductionHeadlessHandoff>().0.borrow_mut() = Some((runtime.runtime, summary));
         world.write_message(AppExit::Success);
     }
 }
@@ -1281,7 +1280,7 @@ pub fn run_production_voxel_frontend_window(
     #[cfg(feature = "gpu-runtime")]
     let handoff = std::rc::Rc::new(std::cell::RefCell::new(None));
     #[cfg(feature = "gpu-runtime")]
-    app.insert_non_send_resource(ProductionHeadlessHandoff(handoff.clone()))
+    app.insert_non_send(ProductionHeadlessHandoff(handoff.clone()))
         .add_systems(bevy::prelude::Last, handoff_production_to_headless);
     if let AppExit::Error(code) = app.run() {
         return Err(GameAppShellError::InvalidProductionFrontend {
@@ -1303,15 +1302,47 @@ pub fn run_production_voxel_frontend_window(
 }
 
 #[derive(Debug, Resource)]
-struct ProductionVoxelSmokeTimer {
+pub(crate) struct ProductionVoxelSmokeTimer {
     started: Instant,
     duration: Duration,
 }
 
-fn close_after_production_smoke_timeout(timer: Res<ProductionVoxelSmokeTimer>, mut exit: MessageWriter<AppExit>) {
-    if timer.started.elapsed() >= timer.duration {
-        exit.write(AppExit::Success);
+pub(crate) fn accepting_screenshots(timer: Option<Res<ProductionVoxelSmokeTimer>>) -> bool {
+    timer.is_none_or(|t| t.started.elapsed() < t.duration)
+}
+
+fn close_after_production_smoke_timeout(
+    timer: Res<ProductionVoxelSmokeTimer>,
+    screenshots: bevy::prelude::Query<&bevy::render::view::screenshot::Screenshot>,
+    mut draining: bevy::prelude::Local<Option<Instant>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if timer.started.elapsed() < timer.duration {
+        return;
     }
+    // GPU readbacks can span several frames. Bevy clears each screenshot after its observers ran.
+    if screenshots.is_empty() {
+        exit.write(AppExit::Success);
+    } else if draining.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15) {
+        eprintln!("Timed out waiting for {} screenshot readbacks", screenshots.iter().len());
+        exit.write(AppExit::error());
+    }
+}
+
+#[test]
+fn timed_capture_stops_requesting_frames_and_waits_for_gpu_readback() {
+    use bevy::{prelude::Last, render::view::screenshot::Screenshot};
+
+    let mut app = App::new();
+    app.insert_resource(ProductionVoxelSmokeTimer { started: Instant::now(), duration: Duration::ZERO })
+        .add_systems(Update, (|| panic!("capture after timeout")).run_if(accepting_screenshots))
+        .add_systems(Last, close_after_production_smoke_timeout);
+    let pending = app.world_mut().spawn(Screenshot::primary_window()).id();
+    app.update();
+    assert_eq!(app.should_exit(), None);
+    app.world_mut().despawn(pending);
+    app.update();
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
 }
 
 #[cfg(all(test, feature = "gpu-runtime"))]

@@ -27,9 +27,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Bounded central round, optimizer continuity and publication recovery
         run: cargo test --locked -p alife_training --features cpu-backend --test cpu_suite cpu_cooperative_round -- --nocapture
   native-cpu:
@@ -46,10 +45,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run CPU kernels, replay packing and native continuation contracts without an ICD

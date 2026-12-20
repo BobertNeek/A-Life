@@ -1,4 +1,5 @@
 //! Parchment HUD surfaces and shared interaction styling.
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action, Role};
 use bevy::{
     a11y::AccessibilityNode,
@@ -59,12 +60,12 @@ pub(super) fn icon(image: Handle<Image>, size: f32) -> impl Bundle {
     )
 }
 
-pub(super) fn button_color(interaction: Interaction, active: bool) -> Color {
+pub(super) fn button_color(interaction: UiPointer, active: bool) -> Color {
     match interaction {
-        Interaction::Pressed => AMBER,
-        Interaction::Hovered => HOVER,
-        Interaction::None if active => HOVER,
-        Interaction::None => WELL,
+        UiPointer::Pressed => AMBER,
+        UiPointer::Hovered => HOVER,
+        UiPointer::None if active => HOVER,
+        UiPointer::None => WELL,
     }
 }
 
@@ -93,17 +94,17 @@ pub(super) fn tooltip(world: &mut World, parent: Entity, label: &str, below: boo
             ChildOf(parent),
         ))
         .id();
-    world.spawn((text(label, 13.), TextLayout::new_with_no_wrap(), ChildOf(tip))).id()
+    world.spawn((text(label, 13.), TextLayout::no_wrap(), ChildOf(tip))).id()
 }
 
 pub(super) fn sync_tooltips(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
-    parents: Query<&Interaction>,
+    parents: Query<&UiPointer>,
     mut tips: Query<(&ChildOf, &mut Visibility), With<Tooltip>>,
 ) {
     let show_hints = settings.is_none_or(|s| s.live_preview().gameplay.contextual_hints);
     for (parent, mut visible) in &mut tips {
-        let next = if show_hints && parents.get(parent.parent()) == Ok(&Interaction::Hovered) {
+        let next = if show_hints && parents.get(parent.parent()) == Ok(&UiPointer::Hovered) {
             Visibility::Inherited
         } else {
             Visibility::Hidden

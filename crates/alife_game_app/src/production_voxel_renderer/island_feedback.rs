@@ -156,10 +156,16 @@ pub(super) fn sync(
             commands.entity(entity).despawn();
             continue;
         }
-        if let Some(geom) = meshes.get_mut(&mesh.0) {
-            update_ring_mesh(geom, pulse.origin, 0.14 + (pulse.radius - 0.14) * t.sqrt(), 0.105 - 0.045 * t, &terrain);
+        if let Some(mut geom) = meshes.get_mut(&mesh.0) {
+            update_ring_mesh(
+                &mut geom,
+                pulse.origin,
+                0.14 + (pulse.radius - 0.14) * t.sqrt(),
+                0.105 - 0.045 * t,
+                &terrain,
+            );
         }
-        if let Some(mat) = materials.get_mut(&ink.0) {
+        if let Some(mut mat) = materials.get_mut(&ink.0) {
             mat.base_color = mat.base_color.with_alpha(0.62 * (1. - t).sqrt());
         }
     }
@@ -167,10 +173,10 @@ pub(super) fn sync(
     let color = |v| if v { Color::srgba(0.52, 0.89, 0.43, 0.90) } else { Color::srgba(0.96, 0.36, 0.26, 0.90) };
     match (aim, rings.iter_mut().next()) {
         (Some((at, valid, r)), Some((_, mesh, ink))) => {
-            if let Some(geom) = meshes.get_mut(&mesh.0) {
-                update_ring_mesh(geom, at, r.max(0.45) + 0.16, 0.073, &terrain);
+            if let Some(mut geom) = meshes.get_mut(&mesh.0) {
+                update_ring_mesh(&mut geom, at, r.max(0.45) + 0.16, 0.073, &terrain);
             }
-            if let Some(mat) = materials.get_mut(&ink.0) {
+            if let Some(mut mat) = materials.get_mut(&ink.0) {
                 mat.base_color = color(valid);
             }
         }

@@ -1,4 +1,4 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{Vertex, FragmentOutput},
     mesh_functions, skinning,
     mesh_view_bindings::{view, lights},
@@ -7,9 +7,9 @@
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT},
     view_transformations::position_world_to_clip,
-}
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> pigment: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> pigment: vec4<f32>;
 
 struct Filament {
     @builtin(position) position: vec4<f32>,
@@ -22,15 +22,19 @@ struct Filament {
 // longitudinal strip into a camera-facing ribbon, preserving every original
 // bend and skin weight. The remaining faces lie along the positive edge.
 @vertex
-fn vertex(in: Vertex) -> Filament {
-#ifdef SKINNED
+fn vertex(raw: Vertex) -> Filament {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
+@if(SKINNED) {
     let model = skinning::skin_model(in.joint_indices, in.joint_weights, in.instance_index);
-#else
+} @else {
     let model = mesh_functions::get_world_from_local(in.instance_index);
-#endif
+}
     let p = mesh_functions::mesh_position_local_to_world(model,vec4(in.position,1.0));
     let clip = position_world_to_clip(p.xyz);
+    @if(VERTEX_TANGENTS)
     let tangent = normalize((model * vec4(in.tangent.xyz,0.0)).xyz);
+    @else
+    let tangent = normalize(model[0].xyz);
     let camera = normalize(view.world_position - p.xyz);
     let side = cross(tangent, camera);
     let width = max(0.00001, 2.0 * abs(clip.w) / (view.main_pass_viewport.w * abs(view.clip_from_view[1].y)));
@@ -61,7 +65,7 @@ fn fragment(in: Filament) -> FragmentOutput {
         var shadow = 1.0;
         if (key.flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
             let z = (view.view_from_world * in.world).z;
-            shadow = fetch_directional_shadow(0u,in.world + vec4(l*0.004,0.0),v,z);
+            shadow = fetch_directional_shadow(0u,in.world + vec4(l*0.004,0.0),v,z, in.position.xy);
         }
         let along = dot(in.axis,normalize(l+v));
         energy += key.color.rgb * view.exposure * shadow *

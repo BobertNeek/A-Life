@@ -1,4 +1,4 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{Vertex, VertexOutput, FragmentOutput},
     mesh_functions,
     pbr_bindings,
@@ -6,8 +6,8 @@
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     view_transformations::position_world_to_clip,
-}
-#import alife::island_sky_light::sky_noise
+};
+import package::shaders::island_sky_light::sky_noise;
 
 struct WindUniform {
     bounds: vec4<f32>,
@@ -17,13 +17,13 @@ struct WindUniform {
     garden: vec4<f32>,
 }
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> wind: WindUniform;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var height_field: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var height_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var pigment: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var pigment_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var garden_cover: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var garden_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> wind: WindUniform;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var height_field: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var height_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var pigment: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var pigment_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var garden_cover: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var garden_sampler: sampler;
 
 // Both representations use the planted root, even for an overhanging crown.
 // Finish before the 158 m scene cut so the two culling clocks can differ.
@@ -38,7 +38,8 @@ fn pavilion_verge(p: vec2<f32>) -> f32 {
 }
 
 @vertex
-fn vertex(in: Vertex) -> VertexOutput {
+fn vertex(raw: Vertex) -> VertexOutput {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
     var out: VertexOutput;
     let model = mesh_functions::get_world_from_local(in.instance_index);
     var position = mesh_functions::mesh_position_local_to_world(model, vec4(in.position, 1.0));
@@ -46,18 +47,16 @@ fn vertex(in: Vertex) -> VertexOutput {
     var fill = 0.0;
     if !distant && wind.focus.w > 0.0 {
         fill = canopy_blend(model[3].xz);
-#ifdef VERTEX_COLORS
-#ifdef VERTEX_UVS_A
+@if(VERTEX_COLORS && VERTEX_UVS_A) {
         // All the vertices of this paired crown use the same planted root.
         // Once fully handed off, every fragment would fail the dither test.
         if fill >= 1.0 {
             out.position = vec4(0.0,0.0,-1.0,1.0);
             return out;
         }
-#endif
-#endif
+}
     }
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     if distant {
         fill = canopy_blend(in.uv_b);
         if fill <= 0.0 {
@@ -65,7 +64,7 @@ fn vertex(in: Vertex) -> VertexOutput {
             return out;
         }
     }
-#endif
+}
     let instanced_grass = wind.settings.x > 1.5;
     let grass = wind.settings.x > 0.5;
     var anchor = clamp(abs(in.position.y) * 0.19 + 0.15, 0.10, 1.0);
@@ -78,16 +77,16 @@ fn vertex(in: Vertex) -> VertexOutput {
     var shade = 0.0;
     var blade_flare = 0.0;
     if instanced_grass {
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
         // The entire plant samples one position, even when the petals extend
         // over a bank or the edge of a bed. UV1 is local to the rotated patch.
         root = mesh_functions::mesh_position_local_to_world(model,
             vec4(in.uv_b.x, 0.0, in.uv_b.y, 1.0)).xz;
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
         tier = floor((in.uv.x + 2.0) * 0.25);
         organ = in.uv.y;
-#endif
-#endif
+}
+}
         let reach = max(0.01, wind.settings.w - 5.0);
         let range = distance(root, wind.focus.xz);
         let detail_end = min(reach, select(select(reach, 13.0, tier > 0.5), 7.0, tier > 1.5));
@@ -149,19 +148,19 @@ fn vertex(in: Vertex) -> VertexOutput {
                 // Tier zero contains only blades and complete flower clusters.
                 // Widen stem, petals and pollen about the same planted base.
                 span *= 1.02 + 0.12*shade + 0.36*coarse;
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
                 if organ > -4.5 {
                     let tip = organ + 4.0;
                     lift += tip*tip*(0.014*shade - 0.006) + 0.003*in.uv.x*in.uv.x;
                 }
-#endif
+}
             }
         }
         let horizontal = mix(root, position.xz, span);
         position = vec4(horizontal.x, bed_y - 0.026 + lift*height, horizontal.y, 1.0);
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
         anchor = in.color.a * height * mix(0.63,0.88,shade);
-#endif
+}
     } else if grass {
         anchor = 0.13 + 0.08 * sin(dot(position.xz, vec2(1.3, 0.6)));
     }
@@ -172,12 +171,12 @@ fn vertex(in: Vertex) -> VertexOutput {
         let sway = (gust * 0.75 + flutter * 0.25) * anchor * wind.settings.y * 0.32;
         position += vec4(sway, 0.0, sway * 0.54, 0.0);
     } else if wind.settings.z > 0.0 {
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
         if distant {
             // Bark has zero weight. Keep the silhouette stable at subpixel sizes.
             anchor = in.color.a * 0.42;
         }
-#endif
+}
         // A slow travelling front, a delayed crosswind and a small vertical
         // lift. Use spatial phases so neighbouring branches move together.
         let curl = sin(time * 1.68 + dot(root, vec2(-0.29, 0.37)) - position.y * 0.58);
@@ -185,33 +184,33 @@ fn vertex(in: Vertex) -> VertexOutput {
         let bend = vec3(front, 0.16 * flutter + 0.09 * curl, 0.49 * front + 0.21 * curl);
         position += vec4(bend * (anchor * wind.settings.y * 0.32), 0.0);
     }
-#ifdef VERTEX_NORMALS
+@if(VERTEX_NORMALS) {
     let normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
     if instanced_grass {
         // The opposing edge normals open the blade without extra triangles.
         position += vec4(normal.x, 0.0, normal.z, 0.0) * blade_flare;
     }
     out.world_normal = normalize(select(normal, mix(normal, vec3(0.0, 1.0, 0.0), select(0.78,0.22,instanced_grass)), grass));
-#endif
+}
     out.world_position = position;
     out.position = position_world_to_clip(position.xyz);
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     out.uv = vec2(in.uv.x - 4.0*tier, in.uv.y);
-#endif
-#ifdef VERTEX_UVS_B
+}
+@if(VERTEX_UVS_B) {
     out.uv_b = select(in.uv_b, vec2(fill, 0.0), distant);
-#ifdef VERTEX_NORMALS
+@if(VERTEX_NORMALS) {
     if instanced_grass && organ < -5.5 {
         // The centre of the pollen dome has a vertical normal. Its ring
         // tilts at 45 degrees, giving a stable unit disk as the flower sways.
         out.uv_b = in.normal.xz * 1.414214;
     }
-#endif
-#endif
-#ifdef VERTEX_TANGENTS
+}
+}
+@if(VERTEX_TANGENTS) {
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(model, in.tangent, in.instance_index);
-#endif
-#ifdef VERTEX_COLORS
+}
+@if(VERTEX_COLORS) {
     out.color = vec4(in.color.rgb, select(1.0,in.color.a,distant));
     if !distant && wind.focus.w > 0.0 {
         // Gentle per-tree pigmentation stays fixed through all three glTF
@@ -246,13 +245,13 @@ fn vertex(in: Vertex) -> VertexOutput {
         }
         out.color = vec4(dye,1.0);
     }
-#endif
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+}
+@if(VERTEX_OUTPUT_INSTANCE_INDEX) {
     out.instance_index = in.instance_index;
-#endif
-#ifdef VISIBILITY_RANGE_DITHER
+}
+@if(VISIBILITY_RANGE_DITHER) {
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, model[3]);
-#endif
+}
     return out;
 }
 
@@ -292,11 +291,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
     var painted = in;
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     if paired && !distant {
         painted.color.a = 1.0;
     }
-#endif
+}
     // Authored cover comes in a single mesh without plant roots. Clip it
     // at the paving after wind displacement. Keep leaves and trees intact.
     if wind.settings.x == 1.0 && pavilion_verge(in.world_position.xz) < 0.16 {
@@ -304,8 +303,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     var transmission = wind.settings.z;
     var cutoff = 0.40;
-#ifdef VERTEX_UVS_A
-#ifdef VERTEX_COLORS
+@if(VERTEX_UVS_A) {
+@if(VERTEX_COLORS) {
     if paired {
         // At the coarsest mip a willow spray averages only 21% coverage.
         // Keep the central foliage and taper its perimeter as the leaf mask
@@ -330,18 +329,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 discard;
             }
         } else {
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
             if dither >= in.uv_b.x {
                 discard;
             }
-#endif
+}
         }
     }
-#endif
+}
     // Reject holes in the painted branch before fetching its normal, AO
     // and roughness. Use the same UV transform and mip bias as StandardMaterial.
-#ifdef MAY_DISCARD
-#ifndef BINDLESS
+@if(MAY_DISCARD) {
+@if(!BINDLESS) {
     if leaves {
         let mat = pbr_bindings::material;
         let uv = (mat.uv_transform * vec3(in.uv, 1.0)).xy;
@@ -351,17 +350,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             discard;
         }
     }
-#endif
-#endif
-#endif
+}
+}
+}
     var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
-#ifdef VERTEX_UVS_A
-#ifdef VERTEX_COLORS
+@if(VERTEX_UVS_A) {
+@if(VERTEX_COLORS) {
     if paired {
         if !distant {
             surface.material.alpha_cutoff = cutoff;
         } else {
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
             let crown = in.color.a > 0.5;
             if crown && surface.material.base_color.a < cutoff {
                 discard;
@@ -369,20 +368,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let dye = select(in.color.rgb, surface.material.base_color.rgb, crown);
             surface.material.base_color = vec4(dye, 1.0);
             transmission = select(0.0, wind.settings.z, crown);
-#endif
+}
         }
     }
-#endif
-#endif
+}
+}
     // Bevy forces opaque materials to alpha one here. Resolve the distant
     // branch mask first so that its transparent margins remain open.
-    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
-#ifdef VERTEX_UVS_A
+    surface.material.base_color = alpha_discard(surface.material.flags, surface.material.alpha_cutoff, surface.material.base_color);
+@if(VERTEX_UVS_A) {
     if wind.settings.x > 1.5 {
         let width = fwidth(in.uv.x);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
         let disk_width = length(fwidth(in.uv_b));
-#endif
+}
         let axis = abs(in.uv.x);
         let organ = in.uv.y;
         // Filter the midrib and translucent margins as the blade turns edge-on.
@@ -415,19 +414,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             finish = vec3(0.42+0.19*fleck+0.21*rim+0.26*spine+0.14*veins+0.23*y)
                 * mix(vec3(0.71,0.34,0.25),vec3(1.0),throat) + vec3(0.68,0.40,0.07)*guide;
             surface.material.perceptual_roughness = 0.71;
-#ifdef VERTEX_UVS_B
-        } else if organ < -5.5 {
+        }
+@if(VERTEX_UVS_B) {
+        if organ < -5.5 {
             let seed = sky_noise(in.uv_b*7.7);
             let ring = 1.0 - smoothstep(0.08,0.27,abs(length(in.uv_b)-0.68));
             let pollen = vec3(0.24,0.065,0.035) + vec3(0.88,0.49,0.23)*seed
                 + vec3(0.76,0.72,0.46)*ring;
             finish = mix(vec3(0.91,0.63,0.48),pollen,1.0 - smoothstep(0.12,0.55,disk_width));
-#endif
         }
+}
         surface.material.base_color = vec4(surface.material.base_color.rgb *
             mix(vec3(1.0),finish,visible),1.0);
     }
-#endif
+}
     let light = wind.sunlight.xyz;
     let through = max(0.0, -dot(surface.N, light));
     let ray = normalize(view.world_position - in.world_position.xyz);

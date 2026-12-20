@@ -35,7 +35,7 @@ pub(super) fn install(app: &mut App) {
 fn attach(
     mut commands: Commands,
     areas: Query<(Entity, Option<&Children>), Added<ContactArea>>,
-    art: Query<&SceneRoot, With<live_food_projection::CareArt>>,
+    art: Query<&WorldAssetRoot, With<live_food_projection::CareArt>>,
     models: Query<(Entity, &ChildOf), Added<hearthling::HearthlingModel>>,
     island: Option<Res<island::IslandActive>>,
     fallback: Query<(), With<crate::Fvr11ProductionContactShadow>>,
@@ -179,7 +179,10 @@ fn seat(
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     art: Query<Ref<Transform>, (With<live_food_projection::CareArt>, Without<Pool>)>,
-    models: Query<&Transform, (With<hearthling::HearthlingModel>, With<bevy::scene::SceneInstance>, Without<Pool>)>,
+    models: Query<
+        &Transform,
+        (With<hearthling::HearthlingModel>, With<bevy::world_serialization::WorldInstance>, Without<Pool>),
+    >,
     sources: Query<
         (
             Option<&ContactArea>,

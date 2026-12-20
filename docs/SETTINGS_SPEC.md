@@ -1,6 +1,6 @@
 # A-Life Settings Specification (`SETTINGS_SPEC.md`)
 
-> **Document role:** Controlling reference for A-Life's PC settings architecture, audited against `crates/alife_game_app` (Bevy 0.18, custom WGSL shaders, `alife_world`, `alife_gpu_backend`, `alife_runtime`).
+> **Document role:** Controlling reference for A-Life's PC settings architecture, audited against `crates/alife_game_app` (Bevy 0.20.1, custom WESL shaders, `alife_world`, `alife_gpu_backend`, `alife_runtime`).
 >
 > **Core authority invariant:** Settings affect presentation, windowing, audio, input, and UX preferences only. They never mutate creature neural execution, GPU learning semantics, or authoritative world physics.
 
@@ -181,9 +181,9 @@ Every omitted control from the generic PC settings template is excluded delibera
 1. **Tab 9 — Network, Account & Privacy (Entire Tab Omitted):**
    A-Life is an offline, local, single-player sanctuary simulation with zero online matchmaking, cross-play, voice chat lobbies, cloud saves, telemetry servers, or user accounts.
 2. **Display — HDR & HDR Calibration:**
-   Bevy 0.18's `Hdr` camera component configures an intermediate floating-point render buffer for tonemapping/bloom, not OS HDR10/scRGB display output or EDID peak-luminance negotiation.
+   Bevy 0.20.1's `Hdr` camera component configures an intermediate floating-point render buffer for tonemapping/bloom, not OS HDR10/scRGB display output or EDID peak-luminance negotiation.
 3. **Graphics — Upscalers (DLSS/FSR/XeSS/TSR), Frame Generation, Reflex/Anti-Lag 2, Render Scale / Dynamic Resolution, Ray Tracing / Path Tracing:**
-   `wgpu` / Bevy 0.18 forward rendering in this repository does not expose vendor upscalers, frame generation, or ray tracing pipelines, and scaling the scene target independently breaks orthographic ray-to-ground picking coordinates.
+   `wgpu` / Bevy 0.20.1 forward rendering in this repository does not expose vendor upscalers, frame generation, or ray tracing pipelines, and scaling the scene target independently breaks orthographic ray-to-ground picking coordinates.
 4. **Graphics — Motion Blur, Depth of Field, Film Grain, Chromatic Aberration, Lens Flare, Bloom:**
    `bevy_post_process` is not included in the locked `Cargo.lock` dependency graph for `alife_game_app`; furthermore, orthographic diorama readability avoids lens flare, motion blur, and chromatic fringes. (Tactile `Vignette` is provided cleanly as a subtle edge-framing overlay.)
 5. **Audio — Output Device Picker, Speaker Configuration, Voice Chat / Mic Input, Streamer Licensed Music Mode:**

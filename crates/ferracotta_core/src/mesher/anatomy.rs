@@ -428,7 +428,7 @@ pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> 
             *n = point(rotate(*n));
         }
         if side > 0.0 {
-            for tri in part.indices.chunks_exact_mut(3) {
+            for tri in part.indices.as_chunks_mut::<3>().0 {
                 tri.swap(1, 2);
             }
         }
@@ -457,7 +457,7 @@ mod tests {
             let mut exposed = f32::INFINITY;
             for step in 0..=10 {
                 let m = bake_lidded_eye(id, &CoatAppearance::default(), step as f32 / 10.).unwrap();
-                for tri in m.indices.chunks_exact(3) {
+                for tri in m.indices.as_chunks::<3>().0 {
                     let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| i as usize);
                     let p = &m.positions;
                     let n = &m.normals;
@@ -468,7 +468,7 @@ mod tests {
                 // sealing strip connects them across the pupil.
                 let top = (LID_SECTIONS * (LID_ROWS - 1) + LID_SECTIONS / 4) as u32;
                 let bottom = top + (LID_SECTIONS / 2) as u32;
-                let sealed = m.indices.chunks_exact(3).any(|t| t.contains(&top) && t.contains(&bottom));
+                let sealed = m.indices.as_chunks::<3>().0.iter().any(|t| t.contains(&top) && t.contains(&bottom));
                 let gap = if sealed { 0.0 } else { m.positions[top as usize][1] - m.positions[bottom as usize][1] };
                 assert!(gap < exposed && gap >= -1.0e-6);
                 if step == 0 {

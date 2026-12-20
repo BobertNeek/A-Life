@@ -1,6 +1,7 @@
 //! Compact family album. Genome links are evidence, not a license
 //! to invent the individual behind an ambiguous or absent genome.
 use super::*;
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{
     menu, parchment as paper, sanctuary_ink as ink, spatial_audio,
     status_hud::{Control as HudControl, HudInput},
@@ -89,7 +90,7 @@ fn input(world: &mut World) {
     #[cfg(debug_assertions)]
     if world.resource::<State>().review_scene {
         if world.resource::<State>().album.is_none() {
-            let adult = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>().and_then(|rt| {
+            let adult = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|rt| {
                 rt.runtime
                     .world()
                     .organism_registry()
@@ -126,7 +127,7 @@ fn input(world: &mut World) {
         (s.album.is_some(), s.promotion_name.is_some())
     };
     let editing_name = naming
-        && world.get_resource::<InputFocus>().and_then(|f| f.0).and_then(|e| world.get::<Control>(e))
+        && world.get_resource::<InputFocus>().and_then(|f| f.get()).and_then(|e| world.get::<Control>(e))
             == Some(&Control::BreedName);
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let (enter, space) = (
@@ -195,14 +196,14 @@ fn input(world: &mut World) {
     let any_key = keys.get_pressed().next().is_some();
     if was_open {
         let state = world.resource::<State>();
-        let focused = world.get_resource::<InputFocus>().and_then(|f| f.0);
+        let focused = world.get_resource::<InputFocus>().and_then(|f| f.get());
         if tab && !state.controls.is_empty() {
             let n = state.controls.len();
             let next = state.controls[(state.controls.iter().position(|&e| Some(e) == focused).unwrap_or(0)
                 + if rev { n - 1 } else { 1 })
                 % n];
             if let Some(mut f) = world.get_resource_mut::<InputFocus>() {
-                f.set(next);
+                f.set(next, bevy::input_focus::FocusCause::Navigated);
             }
         } else if activate && key.is_none() {
             key = focused.and_then(|e| world.get::<Control>(e)).copied().filter(|c| *c != Control::Open);
@@ -226,16 +227,16 @@ fn input(world: &mut World) {
     let pointer = pressed
         .then(|| {
             world
-                .query::<(&Control, &Interaction)>()
+                .query::<(&Control, &UiPointer)>()
                 .iter(world)
-                .find_map(|(c, i)| (*i == Interaction::Pressed && (was_open != (*c == Control::Open))).then_some(*c))
+                .find_map(|(c, i)| (*i == UiPointer::Pressed && (was_open != (*c == Control::Open))).then_some(*c))
         })
         .flatten();
     let requested = world.resource_scope(|w, mut s: Mut<State>| {
         let mut choice = None;
         if let Some(msgs) = w.get_resource::<Messages<ActionRequest>>() {
             for req in s.reader.read(msgs).filter(|r| r.0.action == A11yAction::Click) {
-                if let Some(&c) = Entity::try_from_bits(req.0.target.0).and_then(|id| w.get::<Control>(id)) {
+                if let Some(&c) = Entity::try_from_bits(req.0.target_node.0).and_then(|id| w.get::<Control>(id)) {
                     if was_open != (c == Control::Open) && choice != Some(Control::CancelBreed) {
                         choice = Some(c);
                     }
@@ -297,7 +298,7 @@ fn input(world: &mut World) {
                     .find_map(|(e, &c)| (c == Control::BreedName).then_some(e))
                 {
                     if let Some(mut f) = world.get_resource_mut::<InputFocus>() {
-                        f.set(e);
+                        f.set(e, bevy::input_focus::FocusCause::Navigated);
                     }
                 }
             }
@@ -351,7 +352,7 @@ fn input(world: &mut World) {
 }
 
 fn open_album(world: &mut World, selected: Option<u64>) -> bool {
-    let snapshot = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
+    let snapshot = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
         let (mut members, mut archived, mut key) =
             (Album::living_members(&r.runtime), std::collections::BTreeMap::new(), u64::MAX);
         for m in crate::founder_promotion::archived(&r.runtime) {
@@ -367,7 +368,7 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
                 born: m.born.raw(),
                 alive: false,
                 name: format!("Archived {}", m.organism.raw()),
-                brain_tier: crate::founder_promotion::tier_badge(m.genome.foundation.brain_class_id),
+                brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(m.genome.foundation.brain_class_id),
                 promotion: pedigree::PromotionEligibility::Eligible,
             });
             key -= 1;
@@ -401,15 +402,15 @@ fn rustle(world: &mut World) {
 fn focus_appearance(
     state: Res<State>,
     focus: Option<Res<InputFocus>>,
-    mut buttons: Query<(Entity, &Control, &Interaction, &mut BackgroundColor)>,
+    mut buttons: Query<(Entity, &Control, &UiPointer, &mut BackgroundColor)>,
 ) {
-    let focused = focus.as_deref().and_then(|f| f.0);
+    let focused = focus.as_deref().and_then(|f| f.get());
     for (entity, control, interaction, mut color) in &mut buttons {
         if *control == Control::Open && state.album.is_some() {
             continue;
         }
         let active = (state.album.is_some() && focused == Some(entity))
-            || *interaction != Interaction::None
+            || *interaction != UiPointer::None
             || matches!(*control, Control::Tab(t) if t == state.tab);
         color.set_if_neq(BackgroundColor(if active { paper::HOVER } else { paper::WELL }));
     }

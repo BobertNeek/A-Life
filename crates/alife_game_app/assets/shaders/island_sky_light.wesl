@@ -1,5 +1,3 @@
-#define_import_path alife::island_sky_light
-
 struct SkyLight {
     horizon: vec4<f32>,
     zenith: vec4<f32>,

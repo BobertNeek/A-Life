@@ -102,7 +102,7 @@ fn spawn_prop(app: &mut App, position: Vec3, tree: bool, distance: f32) -> Entit
 fn spawn_sun(app: &mut App, enabled: bool, cascades: usize) -> Entity {
     app.world_mut()
         .spawn((
-            DirectionalLight { shadows_enabled: enabled, ..default() },
+            DirectionalLight { shadow_maps_enabled: enabled, ..default() },
             bevy::light::CascadeShadowConfig::default(),
             TerrainSun { enabled, cascades },
         ))
@@ -282,7 +282,7 @@ fn deferred_population_zoom_thresholds_and_throttle_stay_quiet() {
         ),
         (Visibility::Hidden, Visibility::Inherited, 1)
     );
-    assert!(!app.world().get::<DirectionalLight>(sun).unwrap().shadows_enabled);
+    assert!(!app.world().get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled);
     let tick = changed_tick::<bevy::light::CascadeShadowConfig>(&app, sun);
     advance(&mut app, 201);
     assert_quiet(&app);
@@ -296,7 +296,7 @@ fn deferred_population_zoom_thresholds_and_throttle_stay_quiet() {
         (*app.world().get::<Visibility>(small).unwrap(), app.world().get::<PropRange>(tree).unwrap().current),
         (Visibility::Inherited, 0)
     );
-    assert!(app.world().get::<DirectionalLight>(sun).unwrap().shadows_enabled);
+    assert!(app.world().get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled);
     advance(&mut app, 201);
     assert_quiet(&app);
 
@@ -344,9 +344,9 @@ fn deferred_population_zoom_thresholds_and_throttle_stay_quiet() {
     assets.spawned = false;
     app.update();
     assert!(app.world().resource::<IslandAssets>().spawned);
-    let mut q = app.world_mut().query::<(&PropRange, &Visibility)>();
+    let mut q = app.world_mut().query_filtered::<(&Visibility, &MeshMaterial3d<StandardMaterial>), With<PropRange>>();
     assert_eq!(q.iter(app.world()).count(), 3716);
-    assert!(q.iter(app.world()).all(|(_, v)| *v == Visibility::Hidden));
+    assert!(q.iter(app.world()).all(|(v, m)| *v == Visibility::Hidden && m.0 == Handle::default()));
     advance(&mut app, 201);
     let focus =
         focus_on_surface(app.world().get::<Transform>(cam).unwrap(), &app.world().resource::<IslandAssets>().surface);

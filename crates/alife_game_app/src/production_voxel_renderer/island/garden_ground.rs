@@ -59,9 +59,9 @@ pub(super) fn start(world: &mut World) -> Handle<Image> {
 
 #[allow(clippy::too_many_arguments)]
 fn dress_garden(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     beds: Query<&Transform, With<RaisedBed>>,
-    crops: Query<(&ChildOf, &Transform, &Visibility), With<SceneRoot>>,
+    crops: Query<(&ChildOf, &Transform, &Visibility), With<WorldAssetRoot>>,
     children: Query<&Children>,
     parts: Query<(&GltfMaterialName, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     island: Option<Res<IslandAssets>>,

@@ -7,7 +7,7 @@ use bevy::{
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dress(
-    ready: On<bevy::scene::SceneInstanceReady>,
+    ready: On<bevy::world_serialization::WorldInstanceReady>,
     roots: Query<(&Name, &Transform)>,
     children: Query<&Children>,
     parts: Query<(&Mesh3d, &GltfMaterialName)>,

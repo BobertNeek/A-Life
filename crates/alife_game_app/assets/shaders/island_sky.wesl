@@ -1,7 +1,9 @@
-#import bevy_pbr::{forward_io::Vertex, mesh_view_bindings::{globals, view, fog}}
-#import alife::island_sky_light::{SkyLight, sky_gradient, sky_hash, sky_noise, sky_stars}
+import bevy_pbr::render::{forward_io::Vertex, mesh_view_bindings::{globals, view}};
+@if(DISTANCE_FOG)
+import bevy_pbr::render::mesh_view_bindings::fog;
+import package::shaders::island_sky_light::{SkyLight, sky_gradient, sky_hash, sky_noise, sky_stars};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> light: SkyLight;
 
 struct Dome {
     @builtin(position) position: vec4<f32>,
@@ -9,7 +11,8 @@ struct Dome {
 }
 
 @vertex
-fn vertex(in: Vertex) -> Dome {
+fn vertex(raw: Vertex) -> Dome {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
     let xy = in.position.xy;
     let far_point = view.world_from_clip * vec4(xy, 0.002, 1.0);
     let near_point = view.world_from_clip * vec4(xy, 1.0, 1.0);
@@ -142,5 +145,8 @@ fn fragment(in: Dome) -> @location(0) vec4<f32> {
         * (1.0 - rain) * (1.0 - mist * 0.76);
     let murk = (0.21 + 0.57*mist + 0.27*rain)
         * (1.0 - smoothstep(0.0,0.19 + mist*0.32,dir.y));
+    @if(DISTANCE_FOG)
     return vec4(mix(color,fog.base_color.rgb,murk*fog.base_color.a),1.0);
+    @else
+    return vec4(color,1.0);
 }

@@ -75,7 +75,7 @@ pub(super) fn grounded_object_origin(
 }
 
 fn care_point_light(intensity: f32, range: f32, color: Color, radius: f32) -> PointLight {
-    PointLight { intensity, range, color, radius, shadows_enabled: false, ..default() }
+    PointLight { intensity, range, color, radius, shadow_maps_enabled: false, ..default() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -88,7 +88,7 @@ pub(super) fn sync_care_objects(
     harvest: Option<botany::HarvestAssets>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
-    mut art_entities: Query<(&mut CareArt, &mut SceneRoot, &mut Transform), Without<LiveCareObject>>,
+    mut art_entities: Query<(&mut CareArt, &mut WorldAssetRoot, &mut Transform), Without<LiveCareObject>>,
 ) {
     if let (Some(server), Some(mut harvest)) = (server.as_deref(), harvest) {
         harvest.finish_loaded(server, &mut commands);
@@ -230,7 +230,8 @@ pub(super) fn sync_care_objects(
             ))
             .with_children(|parent| {
                 let Some(server) = server.as_ref() else { return };
-                let art = parent.spawn((CareArt { asset: a }, SceneRoot(load(server, a)), art_pose(o, a, scale))).id();
+                let art =
+                    parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), art_pose(o, a, scale))).id();
                 if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Lantern) {
                     parent.commands().spawn((
                         ChildOf(art),
@@ -361,13 +362,13 @@ mod tests {
                 let hz = Vec3::new(dir.x, 0.0, dir.z).normalize();
                 let g = center - hz * 0.1 + Vec3::new(-hz.z, 0.0, hz.x) * 0.4;
                 (
-                    bevy::math::Ray3d::new(-*dir * cam.translation.length(), dir),
+                    bevy::shape::Ray3d::new(-*dir * cam.translation.length(), dir),
                     Vec3f::new(g.x, g.z, 0.0),
                     Vec3f::new(center.x, center.z, 0.0),
                 )
             } else {
                 (
-                    bevy::math::Ray3d::new(
+                    bevy::shape::Ray3d::new(
                         Vec3::new(0., 2., -2.),
                         bevy::math::Dir3::new(Vec3::new(0., -1., 1.)).unwrap(),
                     ),
@@ -453,7 +454,7 @@ mod tests {
                 );
                 assert_eq!(center, care_object_center(frame.object(fid).unwrap(), terrain_bound, surface));
                 let (ray, ghit) =
-                    (bevy::math::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X), Vec3::new(4.0, 0.0, 0.5));
+                    (bevy::shape::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X), Vec3::new(4.0, 0.0, 0.5));
                 assert!(
                     pick_live_object_body_with_chime(frame, terrain_bound, surface, &ray, ghit, None).unwrap().1 == fid
                         && pick_live_food(frame, terrain_bound, surface, &ray, ghit).unwrap().1 == fid
@@ -463,7 +464,7 @@ mod tests {
                     objs[0].carried_by = carried_by;
                     objs[0].consumed = consumed;
                     let f = LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objs).unwrap();
-                    let r = bevy::math::Ray3d::new(
+                    let r = bevy::shape::Ray3d::new(
                         care_object_center(&orig[0], terrain_bound, surface) - Vec3::X * 2.0,
                         bevy::math::Dir3::X,
                     );

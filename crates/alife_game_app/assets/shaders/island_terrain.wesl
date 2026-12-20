@@ -1,35 +1,35 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_view_bindings::{view, lights},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-}
+};
 
-#import alife::island_sky_light::{sky_noise, sky_hash}
+import package::shaders::island_sky_light::{sky_noise, sky_hash};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var pigment: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var relief: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var relief_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var root_map: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var root_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var contact_normal: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(107) var contact_normal_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(108) var contact_roughness: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(109) var contact_roughness_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(110) var<uniform> terrain_tuning: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var pigment: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var pigment_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var relief: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var relief_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var root_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var root_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var contact_normal: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var contact_normal_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var contact_roughness: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109) var contact_roughness_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> terrain_tuning: vec4<f32>;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(111) var ground: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(112) var ground_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(113) var<uniform> bounds: vec4<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(114) var garden_cover: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(115) var garden_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(111) var ground: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(112) var ground_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(113) var<uniform> bounds: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(114) var garden_cover: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(115) var garden_sampler: sampler;
 
 struct MeadowCover {
     focus: vec4<f32>,
     rows: array<vec4<u32>,11>,
 }
-@group(#{MATERIAL_BIND_GROUP}) @binding(116) var<uniform> meadow: MeadowCover;
+@group(constants::MATERIAL_BIND_GROUP) @binding(116) var<uniform> meadow: MeadowCover;
 
 // Undo the exact quarter turn of the live cell. The two extra grass tiers
 // disappear inside their mesh cutoffs, so their contact must fade there too.
@@ -81,7 +81,7 @@ struct Contact {
 
 // Pass unwrapped gradients so a cell boundary cannot select a different mip.
 fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, with_orm: bool) -> Contact {
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     let fold = fract(p * 0.5) * 2.0 - 1.0;
     let sign = select(vec2(1.0), vec2(-1.0), fold > vec2(0.0));
     let scale = 0.216;
@@ -90,7 +90,7 @@ fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, wi
     let gy = dy * sign * scale;
     let orient = sign * smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
         * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
-#else
+} @else {
     // On exposed stone a reflected fracture looks like a paired ink blot.
     // The tile carrier in build_island_pbr_terrain.atlas repeats from texel
     // centre 4 to 251. Wrap there, preserving the direction of the relief.
@@ -109,7 +109,7 @@ fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, wi
     let uv = tile * 0.25 + 0.125 + (fract(p) - 0.5) * orient * scale;
     let gx = dx * orient * scale;
     let gy = dy * orient * scale;
-#endif
+}
     let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy);
     // Distant banks need only the normal and its packed luminance. Even the
     // grass/gravel crossfade uses at most two atlas reads for the bank.
@@ -185,7 +185,7 @@ fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32>
     return normalize(mix(normal,plane,same_side * steep));
 }
 
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
 struct Paving {
     color: vec3<f32>,
     slope: vec2<f32>,
@@ -222,13 +222,13 @@ fn pavilion_stone(local: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pixel: f32) ->
     let stone = mix(vec3(0.23,0.171,0.119),vec3(0.47,0.348,0.207),hue);
     return Paving(stone * contrast,slope,gap,wear);
 }
-#endif
+}
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
     var bounce = vec3(0.0);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     let world_pos = in.world_position.xyz;
     // Height texels represent grid points. Geography spans the centres of
     // the two outer samples, regardless of which LOD has the geographic UVs.
@@ -550,8 +550,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let light = (1.0-contact*ao) * (1.0-0.49*flag.mortar*ao);
         surface.diffuse_occlusion = mix(surface.diffuse_occlusion,vec3(light),floor_weight);
     }
-#else
-#ifdef VERTEX_COLORS
+} @else {
+@if(VERTEX_COLORS) {
     // Loose glTF stones carry baked cavity shade and a cylindrical UV.
     // Fractured cliff blocks instead carry linear reflectance and spray
     // proximity. Both use the same geological atlas in metres.
@@ -562,19 +562,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pos.z - 0.16*pos.y);
     let weather = sky_noise(p.xz * 0.54 + p.y*vec2(-0.54,0.37));
     let warp = sky_noise(p.xz*1.78 + p.y*vec2(0.48,1.11));
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     let spray = 0.0;
     let seam_scale = 0.81;
     let chip_scale = 3.72;
     let matrix = mix(vec3(0.055,0.065,0.086),vec3(0.145,0.124,0.102),
         smoothstep(0.16,0.83,weather*0.77 + warp*0.23));
     let tint = in.color.rgb * matrix;
-#else
+} @else {
     let spray = in.color.a;
     let seam_scale = 0.214;
     let chip_scale = 1.36;
     let tint = in.color.rgb;
-#endif
+}
     // Let bedding drift across adjacent columns without shearing the grain.
     let cut = p * seam_scale + vec3(0.135*weather,0.042*warp,0.108*weather);
     let dx = dpdx(cut);
@@ -635,7 +635,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let pool_y = select(19.16,select(29.75,47.35,pos.z < -166.0),pos.z < -128.0);
     let splash = spray * (1.0 - smoothstep(0.18,1.65,
         pos.y-pool_y+0.49*(warp-0.5)+0.38*grit));
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     // Broken cushions on upward faces, with pale lichen at the dry edge.
     let close = top * (1.0 - smoothstep(0.003,0.016,pixel));
     var tuft = 0.0;
@@ -652,11 +652,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let moss = mix(vec3(0.012,0.026,0.009),vec3(0.098,0.136,0.029),
         smoothstep(0.31,0.91,growth + 0.34*grit + 0.5*tuft)) * in.color.rgb * (1.0 - 0.27*wet);
     let glaze = mix(vec3(1.0),vec3(1.59,1.74,1.03),lichen);
-#else
+} @else {
     let mat = cap * smoothstep(0.41,0.68,growth) * (1.0-0.95*splash);
     let moss = mix(vec3(0.031,0.061,0.017),vec3(0.162,0.189,0.056),stain) * (1.0 - 0.29*wet);
     let glaze = mix(vec3(1.0),vec3(0.46,0.66,0.74),splash);
-#endif
+}
     let relief = clamp(1.0 + 1.14*(stone.contrast-1.0) + 0.76*grit,0.34,1.92);
     let granite = mix(rock*glaze*(1.0-0.49*wet),moss,0.89*mat);
     surface.material.base_color = vec4(granite*relief*(1.0-0.41*joint),1.0);
@@ -666,7 +666,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let gain = (0.94+0.66*visible) * (1.0-smoothstep(0.12,0.57,pixel));
     let grain = stone.slope*(1.0-0.28*visible) + pits*(0.53 + 0.20*splash);
     surface.N = normalize(n + gain*(grain.x*east + grain.y*south));
-#ifndef VERTEX_UVS_A
+@if(!VERTEX_UVS_A) {
     // Light reflected off the scree reaches the front of exposed rock.
     // Use the real sun colour and exposure so the shaded faces lose their
     // warmth in storms and at night. Retain deep joints and wet recesses.
@@ -678,9 +678,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         bounce = surface.material.base_color.rgb * reflected * sun.color.rgb * view.exposure
             * (0.045 * shade * exposed * (0.68 + 0.56*weather));
     }
-#endif
-#endif
-#endif
+}
+}
+}
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface) + vec4(bounce,0.0));
     return out;

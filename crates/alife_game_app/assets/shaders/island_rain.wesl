@@ -1,8 +1,8 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::Vertex, mesh_functions,
     mesh_view_bindings::{globals,view},
     view_transformations::position_world_to_clip,
-}
+};
 
 struct RainCover {
     pavilion: vec4<f32>,
@@ -11,10 +11,10 @@ struct RainCover {
     tree_den: vec4<f32>,
 }
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> bounds: vec4<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var heights: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(2) var height_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> cover: RainCover;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> bounds: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var heights: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var height_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> cover: RainCover;
 
 struct Drop {
     @builtin(position) position: vec4<f32>,
@@ -119,7 +119,8 @@ fn ground_spray(uv: vec2<f32>, contact: vec3<f32>, phase: f32, angle: f32,
 }
 
 @vertex
-fn vertex(in: Vertex) -> Drop {
+fn vertex(raw: Vertex) -> Drop {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
     var out: Drop;
     out.position = vec4(0.0,0.0,-1.0,1.0);
     let model = mesh_functions::get_world_from_local(in.instance_index);

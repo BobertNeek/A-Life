@@ -53,7 +53,7 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
     // Newborns normally start awake. Trigger automatic sleep through the
     // world-owned physiology only after checking the untouched save.
     {
-        let mut host = app.world_mut().non_send_resource_mut::<ProductionGpuBrainRuntimeResource>();
+        let mut host = app.world_mut().non_send_mut::<ProductionGpuBrainRuntimeResource>();
         for (id, _) in host.runtime.world.organism_entity_ids() {
             super::make_test_organism_sleepy(&mut host.runtime, id);
         }

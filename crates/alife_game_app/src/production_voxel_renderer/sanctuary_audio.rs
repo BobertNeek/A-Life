@@ -139,7 +139,6 @@ pub(crate) struct ProceduralSound {
 }
 
 impl Decodable for ProceduralSound {
-    type DecoderItem = f32;
     type Decoder = ProceduralSource;
     fn decoder(&self) -> Self::Decoder {
         ProceduralSource {
@@ -194,15 +193,15 @@ impl Iterator for ProceduralSource {
 }
 
 impl Source for ProceduralSource {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         (!self.looping)
             .then(|| self.samples.len().saturating_sub(self.index) + usize::from(self.pending_right.is_some()))
     }
-    fn channels(&self) -> u16 {
-        self.channels
+    fn channels(&self) -> std::num::NonZeroU16 {
+        std::num::NonZeroU16::new(self.channels).expect("nonzero channel count")
     }
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(self.sample_rate).expect("nonzero sample rate")
     }
     fn total_duration(&self) -> Option<Duration> {
         (!self.looping && self.sample_rate > 0 && self.channels > 0).then(|| {

@@ -76,32 +76,34 @@ required-features = ["gpu-tests"]
 [dependencies]
 alife_storage.workspace = true
 rayon = { version = "1.11", optional = true }
-accesskit = { version = "=0.21.1", optional = true }
+accesskit = { version = "0.24", optional = true }
 alife_core = { path = "../alife_core" }
 alife_archive = { path = "../alife_archive", optional = true }
 alife_gpu_backend = { path = "../alife_gpu_backend", optional = true }
 alife_runtime = { path = "../alife_runtime", optional = true }
-alife_semantic = { path = "../alife_semantic", features = ["local-llamacpp"] }
+alife_semantic = { path = "../alife_semantic", features = ["local-llamacpp"], optional = true }
 alife_training = { path = "../alife_training", optional = true }
 alife_world = { path = "../alife_world" }
 blake3.workspace = true
-bincode.workspace = true
+bincode = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
-bevy_ferracotta = { path = "../bevy_ferracotta", default-features = false, optional = true }
-bevy_anti_alias = { version = "=0.18.1", default-features = false, optional = true }
-bevy_hanabi = { version = "=0.18.0", default-features = false, optional = true }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+bevy_ferracotta = { workspace = true, optional = true }
+bevy_hanabi = { version = "=0.20.0", default-features = false, optional = true }
+image = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { version = "=0.10.9", optional = true }
+sha2 = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 thiserror.workspace = true
-zstd.workspace = true
-wgpu = { version = "=27.0.1", optional = true }
+zstd = { workspace = true, optional = true }
+
+# The Windows overlay samples the process directly via windows-sys.
+[target.'cfg(not(windows))'.dependencies]
+bevy = { workspace = true, optional = true, features = ["sysinfo_plugin"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -117,19 +119,32 @@ qualia-village-review = ["alife_world/qualia-village-review"]
 bevy-app = [
     "dep:accesskit",
     "dep:bevy",
-    "bevy/bevy_scene",
-    "bevy/default_app",
-    "bevy/default_platform",
+    "dep:image",
+    "dep:windows-sys",
+    "bevy/bevy_world_serialization",
+    "bevy/async_executor",
+    "bevy/bevy_asset",
+    "bevy/bevy_log",
+    "bevy/reflect_auto_register",
+    "bevy/std",
+    "bevy/bevy_gilrs",
+    "bevy/bevy_winit",
+    "bevy/default_font",
+    "bevy/system_font_discovery",
+    "bevy/multi_threaded",
+    "bevy/x11",
+    "bevy/wayland",
     "bevy/bevy_audio",
     "bevy/bevy_core_pipeline",
-    "dep:bevy_anti_alias",
+    "bevy/bevy_anti_alias",
     "bevy/smaa_luts",
-    "bevy_anti_alias/smaa_luts",
     "bevy/bevy_render",
     "bevy/bevy_pbr",
     "bevy/bevy_post_process",
     "bevy/bevy_gltf",
     "bevy/gltf_animation",
+    "bevy/morph_animation",
+    "bevy/bevy_mikktspace",
     "bevy/bevy_picking",
     "bevy/bevy_sprite",
     "bevy/bevy_sprite_render",
@@ -139,15 +154,14 @@ bevy-app = [
     "bevy/bevy_ui_render",
     "bevy/mesh_picking",
     "bevy/png",
-    "bevy/sprite_picking",
     "bevy/tonemapping_luts",
     "bevy/ui_picking",
     # Keep zstd-compressed KTX2/tonemapping support on the existing C backend.
     "bevy/zstd_c",
-    "dep:wgpu",
+    "dep:zstd", # Builds compressed fixtures for the KTX2 decoder test.
 ]
-gpu-runtime = ["dep:rayon", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime"]
-foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bytemuck", "dep:tempfile"]
+gpu-runtime = ["dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
+foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bincode", "dep:zstd", "dep:bytemuck", "dep:tempfile"]
 cpu-training = ["foundation-training", "alife_training/cpu-backend"]
 gpu-tests = [
     "gpu-runtime",
@@ -161,7 +175,6 @@ forge-creatures = ["ferracotta-creatures"] # Existing local launch configuration
 production-voxel-frontend = [
     "bevy-app",
     "bevy/jpeg",
-    "bevy/bevy_audio",
     "gpu-runtime",
     "vfx-hanabi",
 ]

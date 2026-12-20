@@ -203,9 +203,11 @@ fn list(base: &Path) -> Result<(Vec<Preview>, usize), String> {
             let mut image = vec![0; RES * RES * 4];
             reader.next_frame(&mut image).map_err(err)?;
             let rgba = image
-                .chunks_exact(RES * 4)
+                .as_chunks::<{ RES * 4 }>()
+                .0
+                .iter()
                 .step_by(3)
-                .flat_map(|row| row.chunks_exact(4).step_by(3).flatten().copied())
+                .flat_map(|row| row.as_chunks::<4>().0.iter().step_by(3).flatten().copied())
                 .collect();
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let title = stem

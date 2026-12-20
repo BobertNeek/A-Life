@@ -79,6 +79,71 @@
       "id": "closed-loop-plasticity",
       "relative_path": "crates/alife_gpu_backend/shaders/closed_loop_plasticity.wgsl",
       "required": true
+    },
+    {
+      "id": "hearthling-fur",
+      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_fur.wesl",
+      "required": true
+    },
+    {
+      "id": "hearthling-shell",
+      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_shell.wesl",
+      "required": true
+    },
+    {
+      "id": "hearthling-whisker",
+      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_whisker.wesl",
+      "required": true
+    },
+    {
+      "id": "island-falls",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_falls.wesl",
+      "required": true
+    },
+    {
+      "id": "island-flame",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_flame.wesl",
+      "required": true
+    },
+    {
+      "id": "island-foliage",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_foliage.wesl",
+      "required": true
+    },
+    {
+      "id": "island-light",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_light.wesl",
+      "required": true
+    },
+    {
+      "id": "island-rain",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_rain.wesl",
+      "required": true
+    },
+    {
+      "id": "island-shingle",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_shingle.wesl",
+      "required": true
+    },
+    {
+      "id": "island-sky",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_sky.wesl",
+      "required": true
+    },
+    {
+      "id": "island-sky-light",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_sky_light.wesl",
+      "required": true
+    },
+    {
+      "id": "island-terrain",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_terrain.wesl",
+      "required": true
+    },
+    {
+      "id": "island-water",
+      "relative_path": "crates/alife_game_app/assets/shaders/island_water.wesl",
+      "required": true
     }
   ]
 }

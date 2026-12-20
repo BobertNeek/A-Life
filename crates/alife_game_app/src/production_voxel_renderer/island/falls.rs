@@ -69,7 +69,7 @@ pub(super) struct Torrent {
 
 impl Material for Torrent {
     fn vertex_shader() -> ShaderRef {
-        "shaders/island_falls.wgsl".into()
+        "shaders/island_falls.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
         Self::vertex_shader()

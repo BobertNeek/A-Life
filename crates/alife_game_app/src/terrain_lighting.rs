@@ -105,8 +105,8 @@ pub(crate) fn spawn_production_terrain_camera(app: &mut App, settings: &Fvr03Pro
             ColorGrading::default(),
             ShadowFilteringMethod::Gaussian,
             Msaa::Off,
-            bevy_anti_alias::fxaa::Fxaa { enabled: !settings.minimum_floor, ..default() },
-            bevy_anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening {
+            bevy::anti_alias::fxaa::Fxaa { enabled: !settings.minimum_floor, ..default() },
+            bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening {
                 enabled: false,
                 sharpening_strength: 0.25,
                 denoise: false,

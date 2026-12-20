@@ -14,11 +14,11 @@ case "$1" in
 build)
     install_deps build-essential pkg-config lld libudev-dev libasound2-dev libwayland-dev libxkbcommon-dev
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+        sh -s -- -y --default-toolchain none --profile minimal
     source "$HOME/.cargo/env"
     export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64
     export CARGO_PROFILE_RELEASE_STRIP=debuginfo RUSTFLAGS="-C link-arg=-fuse-ld=lld"
-    cargo +1.96.0 build --locked --release -p alife_game_app --features production-voxel-frontend --bin alife_game_app
+    cargo build --locked --release -p alife_game_app --features production-voxel-frontend --bin alife_game_app
     ;;
 setup)
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)

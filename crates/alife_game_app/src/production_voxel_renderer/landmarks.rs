@@ -49,17 +49,17 @@ impl Model {
             Form::PressurePlate => (server.add(pressure_plate()), "brass"),
         };
         let map = |suffix, srgb| {
-            server.load_with_settings(
-                format!("landscape/island-v2/materials/{surface}-{suffix}"),
-                move |s: &mut ImageLoaderSettings| {
+            server
+                .load_builder()
+                .with_settings(move |s: &mut ImageLoaderSettings| {
                     s.is_srgb = srgb;
                     s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                         address_mode_u: ImageAddressMode::Repeat,
                         address_mode_v: ImageAddressMode::Repeat,
                         ..ImageSamplerDescriptor::linear()
                     });
-                },
-            )
+                })
+                .load(format!("landscape/island-v2/materials/{surface}-{suffix}"))
         };
         let orm = map("orm.png", false);
         let mut material = StandardMaterial {
@@ -237,8 +237,8 @@ fn project(
         }
         let b = entry.remove();
         if mark.finish != b.finish {
-            if let Some(m) = materials.get_mut(&mat.0) {
-                b.finish.apply(m);
+            if let Some(mut m) = materials.get_mut(&mat.0) {
+                b.finish.apply(&mut m);
             }
             mark.finish = b.finish;
         }

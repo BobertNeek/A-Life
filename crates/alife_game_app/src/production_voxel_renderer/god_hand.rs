@@ -1,7 +1,7 @@
 //! God hand presentation and pointer translation. Physical carrying stays in world.
 use super::*;
 use crate::production_voxel_renderer::ui_kit::set_vis_if_changed;
-use bevy::{gltf::Gltf, prelude::*, scene::SceneInstanceReady, window::CursorOptions};
+use bevy::{gltf::Gltf, prelude::*, window::CursorOptions, world_serialization::WorldInstanceReady};
 
 const PATH: &str = "hand/wizard-god-hand.glb";
 const POSE_CONTACTS: [Vec3; 5] = [
@@ -415,7 +415,7 @@ pub(super) fn clear_chime_hand_on_load(world: &mut World) {
         return;
     }
     let restored = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .is_some_and(|r| r.runtime.world().player_holds_original_chime());
     if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
         hand.direct_prey_aim = None;
@@ -452,7 +452,7 @@ pub(super) fn spawn(world: &mut World) {
             Name::new("Disembodied wizard god hand"),
             GodHand,
             HandSource(gltf),
-            SceneRoot(scene),
+            WorldAssetRoot(scene),
             Transform::default(),
             Visibility::Hidden,
             Fvr04ProductionRuntimeSceneRoot,
@@ -462,7 +462,7 @@ pub(super) fn spawn(world: &mut World) {
 }
 
 fn shade_hand(
-    event: On<SceneInstanceReady>,
+    event: On<WorldInstanceReady>,
     mut commands: Commands,
     children: Query<&Children>,
     parts: Query<(&Mesh3d, &bevy::gltf::GltfMaterialName)>,
@@ -523,7 +523,7 @@ fn hand_colors(mesh: &Mesh, material: &str) -> Option<Vec<[f32; 4]>> {
 }
 
 fn ready(
-    event: On<SceneInstanceReady>,
+    event: On<WorldInstanceReady>,
     mut commands: Commands,
     sources: Query<&HandSource>,
     children: Query<&Children>,
@@ -1193,7 +1193,7 @@ pub(super) fn cancel_for_menu(world: &mut World) {
     #[cfg(feature = "gpu-runtime")]
     let local_hold = world.get_resource::<HandInteraction>().and_then(|h| h.held);
     #[cfg(feature = "gpu-runtime")]
-    let released = if let Some(mut runtime) = world.get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>() {
+    let released = if let Some(mut runtime) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
         if may_release_hand(local_hold, runtime.runtime.world()) {
             match runtime.runtime.release_player_hold() {
                 Ok(id) => id.is_some(),
@@ -1217,7 +1217,7 @@ pub(super) fn cancel_for_menu(world: &mut World) {
     #[cfg(feature = "gpu-runtime")]
     if released {
         world.resource_scope(|world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
-            if let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
+            if let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
                 frame.refresh_world_objects(runtime.runtime.world());
             }
         });

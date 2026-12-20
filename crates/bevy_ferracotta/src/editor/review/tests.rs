@@ -8,7 +8,7 @@ pub(crate) fn draft(mode: ImportMode) -> ImportDraft {
         colors: vec![],
         contacts: vec![],
         rest: vec![],
-        triangles: surface.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+        triangles: surface.indices.as_chunks::<3>().0.to_vec(),
     };
     ImportDraft::from_mesh("Study", mesh, mode).unwrap()
 }

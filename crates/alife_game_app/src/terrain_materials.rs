@@ -105,19 +105,27 @@ pub(crate) fn production_terrain_material_spec(kind: M) -> ProductionTerrainMate
 
 pub(crate) fn create_production_terrain_material_library(app: &mut App) -> TerrainMaterialLibrary {
     let textures = app.world().get_resource::<AssetServer>().map(|server| TerrainTextureHandles {
-        detail: server.load_with_settings::<Image, ImageLoaderSettings>("landscape/ground-detail.png", |s| {
-            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
-                mag_filter: ImageFilterMode::Linear,
-                min_filter: ImageFilterMode::Linear,
-                ..Default::default()
-            });
-        }),
+        detail: server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| {
+                s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    mag_filter: ImageFilterMode::Linear,
+                    min_filter: ImageFilterMode::Linear,
+                    ..Default::default()
+                });
+            })
+            .load("landscape/ground-detail.png"),
         albedo: server.load(TERRAIN_ALBEDO_ATLAS_PATH),
         normal: server
-            .load_with_settings::<Image, ImageLoaderSettings>(TERRAIN_NORMAL_ATLAS_PATH, |s| s.is_srgb = false),
-        orm: server.load_with_settings::<Image, ImageLoaderSettings>(TERRAIN_ORM_ATLAS_PATH, |s| s.is_srgb = false),
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
+            .load(TERRAIN_NORMAL_ATLAS_PATH),
+        orm: server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
+            .load(TERRAIN_ORM_ATLAS_PATH),
     });
     let real_assets_requested = textures.is_some();
     let specs = production_terrain_material_specs();

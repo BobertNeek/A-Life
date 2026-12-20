@@ -9,6 +9,7 @@ on:
       - ".github/workflows/windows-training-artifact.yml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "crates/alife_gpu_backend/**"
       - "crates/alife_runtime/**"
       - "crates/alife_game_app/src/foundation*.rs"
@@ -38,6 +39,7 @@ on:
       - ".github/workflows/windows-training-artifact.yml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "crates/alife_gpu_backend/**"
       - "crates/alife_runtime/**"
       - "crates/alife_game_app/src/foundation*.rs"
@@ -86,10 +88,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Training shader composition across line endings
         run: cargo test --locked -p alife_gpu_backend --features training-rollout --lib training_rollout::tests
       - name: Cooperative round central learner CPU contracts
@@ -113,10 +113,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Foundation founder refresh and continuation CPU tests
         run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests:: -- --test-threads=1'
       - name: Exact cached replay compiler private-state and RAM admission CPU contracts
@@ -150,10 +148,8 @@ jobs:
           }
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Canonical world identity CPU regressions
         run: 'cargo test --locked -p alife_world --test integration headless_world_signature:: -- --test-threads=1'
       - name: Build matching training and checkpoint inspection executables

@@ -2,14 +2,14 @@
 //! HUD or menu. It neither pauses the world nor borrows the primary camera.
 use super::*;
 use bevy::{
-    camera::RenderTarget,
+    camera::{Hdr, RenderTarget},
     core_pipeline::{core_3d::Opaque3d, tonemapping::Tonemapping},
     light::ShadowFilteringMethod,
     render::{
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         render_phase::ViewBinnedRenderPhases,
         render_resource::{PipelineCache, TextureFormat, TextureUsages},
-        view::{screenshot::ScreenshotCaptured, ColorGrading, ExtractedView, Hdr},
+        view::{screenshot::ScreenshotCaptured, ColorGrading, ExtractedView},
         Render, RenderApp, RenderSystems,
     },
     tasks::{block_on, poll_once, IoTaskPool, Task},
@@ -55,6 +55,7 @@ struct Flight {
 // Count complete render frames for this specific camera. Simulation updates can
 // run ahead of pipeline compilation, especially on the first exposure.
 #[derive(Clone, Component, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
 struct PlateReadiness(Arc<AtomicU8>);
 
 impl PlateReadiness {
@@ -109,7 +110,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
             &AmbientLight,
             &DistanceFog,
             &Tonemapping,
-            &bevy_anti_alias::fxaa::Fxaa,
+            &bevy::anti_alias::fxaa::Fxaa,
             &Msaa,
             &ShadowFilteringMethod,
             &ColorGrading,

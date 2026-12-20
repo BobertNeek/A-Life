@@ -4,7 +4,7 @@ use bevy::{
     asset::{AssetPath, RenderAssetUsages},
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    scene::SceneInstanceReady,
+    world_serialization::WorldInstanceReady,
 };
 use std::f32::consts::TAU;
 
@@ -26,7 +26,7 @@ fn part(path: &AssetPath<'_>) -> Option<Part> {
 }
 
 pub(super) fn dress(
-    ready: On<SceneInstanceReady>,
+    ready: On<WorldInstanceReady>,
     water: Option<Res<BakedWater>>,
     mut roots: Query<(Has<CareArt>, Option<&Name>, &mut Transform)>,
     children: Query<&Children>,

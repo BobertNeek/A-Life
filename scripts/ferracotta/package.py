@@ -30,8 +30,14 @@ def standalone(dst, offline):
     copy(HERE / "Cargo.toml.in", dst / "Cargo.toml")
     for name in ("README.md", "CLI.md", "studio.png", "import.png", "kilnivore.png", "cinders.fedit"):
         copy(HERE / name, dst / name)
+    # Studio docs move from scripts/ferracotta to the root of the export.
+    for name in ("README.md", "CLI.md"):
+        doc = dst / name
+        doc.write_text(doc.read_text(encoding="utf-8").replace("](../../crates/", "](crates/"),
+                       encoding="utf-8", newline="\n")
     copy(HERE / "gitignore.in", dst / ".gitignore")
-    copy(ROOT / "rustfmt.toml", dst / "rustfmt.toml")
+    for name in ("rustfmt.toml", "rust-toolchain.toml"):
+        copy(ROOT / name, dst / name)
     for name in CRATES:
         folder = Path("crates") / name
         crate = ROOT / folder
@@ -48,7 +54,7 @@ def standalone(dst, offline):
             for f in ("FiraSans-Bold.ttf", "FiraSans-Regular.ttf", "FiraSans-License.txt"):
                 fonts = Path("src/editor/fonts")
                 copy(crate / fonts / f, dst / folder / fonts / f)
-        for location, extensions in (("src", {".rs", ".wgsl", ".py"}), ("examples", {".rs"})):
+        for location, extensions in (("src", {".rs", ".wesl", ".py"}), ("examples", {".rs"})):
             for src in sorted((crate / location).rglob("*")):
                 if src.suffix in extensions and not any(p.startswith(".") for p in src.relative_to(crate).parts):
                     copy(src, dst / src.relative_to(ROOT))

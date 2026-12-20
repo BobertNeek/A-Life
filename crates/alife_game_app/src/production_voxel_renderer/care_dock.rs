@@ -5,6 +5,7 @@ use super::{
     ui_kit::{set_display_if_changed, set_text_if_changed},
     *,
 };
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
 use bevy::a11y::{AccessibilityNode, ActionRequest};
 use bevy::ecs::message::MessageCursor;
@@ -258,7 +259,7 @@ pub(super) fn spawn_accessory(
             accessory,
             Name::new(label),
             paper::button(46.0, 40.0),
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             paper::label(Role::Button, label),
             BackgroundColor(paper::WELL),
@@ -297,7 +298,7 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
         .spawn((
             FeedPicker,
             Name::new("Feed basket"),
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             paper::label(Role::Group, "Feed basket"),
             Node {
@@ -319,7 +320,7 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
         let btn = world
             .spawn((
                 FeedChoice(idx),
-                Button,
+                UiPointer::None,
                 FocusPolicy::Block,
                 paper::label(Role::Button, label),
                 paper::button(52.0, 31.0),
@@ -354,7 +355,7 @@ pub(super) fn spawn(world: &mut World) {
         .spawn((
             Name::new("Player care dock"),
             DockRoot,
-            Interaction::None,
+            UiPointer::None,
             accessible(Role::Toolbar, "Player care"),
             Node {
                 position_type: PositionType::Absolute,
@@ -377,7 +378,7 @@ pub(super) fn spawn(world: &mut World) {
         let button = world
             .spawn((
                 Name::new(format!("Player {label}")),
-                Interaction::None,
+                UiPointer::None,
                 FocusPolicy::Block,
                 paper::label(Role::Button, action.accessible_label()),
                 action,
@@ -447,15 +448,15 @@ pub(crate) fn collect_input(world: &mut World) {
         (m.pressed(MouseButton::Left), m.just_pressed(MouseButton::Left))
     };
     let pointer_base = world
-        .query_filtered::<&Interaction, Or<(With<Action>, With<DockRoot>)>>()
+        .query_filtered::<&UiPointer, Or<(With<Action>, With<DockRoot>)>>()
         .iter(world)
-        .any(|i| *i != Interaction::None);
+        .any(|i| *i != UiPointer::None);
     let mut pressed = [false; 7];
-    for (a, i) in world.query::<(&Action, &Interaction)>().iter(world) {
-        pressed[a.index()] = *i == Interaction::Pressed;
+    for (a, i) in world.query::<(&Action, &UiPointer)>().iter(world) {
+        pressed[a.index()] = *i == UiPointer::Pressed;
     }
     let visible_tools: Vec<_> = world
-        .query::<(Entity, &Accessory, &Interaction, &Visibility)>()
+        .query::<(Entity, &Accessory, &UiPointer, &Visibility)>()
         .iter(world)
         .filter(|(_, _, _, v)| **v != Visibility::Hidden)
         .map(|(e, a, i, _)| (e.to_bits(), *a, *i))
@@ -463,7 +464,7 @@ pub(crate) fn collect_input(world: &mut World) {
     let release_gate = world.resource::<State>().release_gate;
     let prev_pressed = world.resource::<State>().pressed;
     let pointer_tool = (left_just && !release_gate)
-        .then(|| visible_tools.iter().find_map(|(_, a, i)| (*i == Interaction::Pressed).then_some(*a)))
+        .then(|| visible_tools.iter().find_map(|(_, a, i)| (*i == UiPointer::Pressed).then_some(*a)))
         .flatten();
     let click_ptr =
         ACTIONS.into_iter().find(|a| left_just && !release_gate && pressed[a.index()] && !prev_pressed[a.index()]);
@@ -475,11 +476,7 @@ pub(crate) fn collect_input(world: &mut World) {
     let controls: Vec<_> = world.query::<(Entity, &Action)>().iter(world).map(|(e, a)| (e.to_bits(), *a)).collect();
     let feed_was_open = world.resource::<State>().feed_open;
     let choices: Vec<_> = if feed_was_open {
-        world
-            .query::<(Entity, &FeedChoice, &Interaction)>()
-            .iter(world)
-            .map(|(e, c, i)| (e.to_bits(), c.0, *i))
-            .collect()
+        world.query::<(Entity, &FeedChoice, &UiPointer)>().iter(world).map(|(e, c, i)| (e.to_bits(), c.0, *i)).collect()
     } else {
         Vec::new()
     };
@@ -488,7 +485,7 @@ pub(crate) fn collect_input(world: &mut World) {
         if let Some(messages) = world.get_resource::<Messages<ActionRequest>>() {
             for req in state.accessible_reader.read(messages) {
                 if !blocked && req.0.action == AccessibleAction::Click {
-                    let t = req.0.target.0;
+                    let t = req.0.target_node.0;
                     tool = visible_tools.iter().find_map(|(e, a, _)| (*e == t).then_some(*a)).or(tool);
                     act = controls.iter().find_map(|(e, a)| (*e == t).then_some(*a)).or(act);
                     food = choices.iter().find_map(|(e, c, _)| (*e == t).then_some(*c)).or(food);
@@ -522,15 +519,15 @@ pub(crate) fn collect_input(world: &mut World) {
             )
         });
     let mut feed_click = (left_just && !release_gate)
-        .then(|| choices.iter().find(|(_, _, i)| *i == Interaction::Pressed).map(|(_, c, _)| *c))
+        .then(|| choices.iter().find(|(_, _, i)| *i == UiPointer::Pressed).map(|(_, c, _)| *c))
         .flatten()
         .or(accessible_food);
     let pointer = pointer_base
-        || visible_tools.iter().any(|(_, _, i)| *i != Interaction::None)
+        || visible_tools.iter().any(|(_, _, i)| *i != UiPointer::None)
         || hud_pointer
-        || choices.iter().any(|(_, _, i)| *i != Interaction::None)
+        || choices.iter().any(|(_, _, i)| *i != UiPointer::None)
         || (feed_was_open
-            && world.query_filtered::<&Interaction, With<FeedPicker>>().iter(world).any(|i| *i != Interaction::None));
+            && world.query_filtered::<&UiPointer, With<FeedPicker>>().iter(world).any(|i| *i != UiPointer::None));
     let click = click_ptr.or(accessible_click).or(hud_talk.then_some(Action::Speech));
     let toggle_feed = feed_enabled && !blocked && (feed_key || click == Some(Action::Food));
     let feed_aim = (toggle_feed && feed_key)
@@ -948,10 +945,10 @@ pub(super) fn occupied_top(world: &mut World, size: Vec2) -> f32 {
         };
         let pad: f32 =
             [node.padding.left, node.padding.right].iter().map(|v| if let Val::Px(p) = v { *p } else { 0.0 }).sum();
-        let cols = ((max_w - pad).max(font.font_size) / font.font_size).floor().max(1.0) as usize;
+        let px = font.font_size.eval(size, default());
+        let cols = ((max_w - pad).max(px) / px).floor().max(1.0) as usize;
         let lines: usize = text.0.split('\n').map(|l| l.chars().count().max(1).div_ceil(cols)).sum();
-        let h = (lines as f32 * font.font_size * 1.3 + 20.0)
-            .max(computed.map_or(0.0, |n| n.size().y * n.inverse_scale_factor()));
+        let h = (lines as f32 * px * 1.3 + 20.0).max(computed.map_or(0.0, |n| n.size().y * n.inverse_scale_factor()));
         let bottom = match node.bottom {
             Val::Px(p) => p,
             _ => 92.0,
@@ -991,9 +988,9 @@ pub(super) fn sync(world: &mut World) {
         set_display_if_changed(&mut n, if feed_open { Display::Flex } else { Display::None });
     }
     for (c, i, mut fill, mut border) in
-        world.query::<(&FeedChoice, &Interaction, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+        world.query::<(&FeedChoice, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
-        fill.set_if_neq(BackgroundColor(if *i == Interaction::Hovered { paper::HOVER } else { paper::WELL }));
+        fill.set_if_neq(BackgroundColor(if *i == UiPointer::Hovered { paper::HOVER } else { paper::WELL }));
         border.set_if_neq(BorderColor::all(if c.0 == feed_focus { paper::WALNUT } else { paper::STONE }));
     }
     for (mut node, mut vis, mut acc, mut bg, mut border) in world.query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode, &mut BackgroundColor, &mut BorderColor), With<DockRoot>>().iter_mut(world) {
@@ -1016,7 +1013,7 @@ pub(super) fn sync(world: &mut World) {
     }
 
     #[cfg(feature = "gpu-runtime")]
-    let selected_ball = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
+    let selected_ball = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
         let live = r.runtime.world();
         selected
             .and_then(|s| s.stable_id)
@@ -1027,7 +1024,7 @@ pub(super) fn sync(world: &mut World) {
     let selected_ball = None::<bool>;
     #[cfg(feature = "gpu-runtime")]
     let availability = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .map(|r| {
             let live = r.runtime.world();
             let followed = world
@@ -1092,7 +1089,7 @@ pub(super) fn sync(world: &mut World) {
                 let k = settings.first_key_label(hk.0);
                 let lbl = if k == "Unbound" { "" } else { k };
                 if set_text_if_changed(&mut txt, lbl) {
-                    font.font_size = if lbl.len() > 6 { 7.0 } else { 10.0 };
+                    font.font_size = bevy::text::FontSize::Px(if lbl.len() > 6 { 7.0 } else { 10.0 });
                 }
             }
             for (act, mut node) in world.query::<(&Action, &mut AccessibilityNode)>().iter_mut(world) {
@@ -1158,7 +1155,7 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
         }
     }
     for (act, int, mut bg, mut node) in
-        world.query::<(&Action, &Interaction, &mut BackgroundColor, &mut AccessibilityNode)>().iter_mut(world)
+        world.query::<(&Action, &UiPointer, &mut BackgroundColor, &mut AccessibilityNode)>().iter_mut(world)
     {
         let status = ev_labels[act.index()];
         if node.value() != status {

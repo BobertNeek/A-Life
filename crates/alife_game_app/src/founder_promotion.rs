@@ -2,7 +2,7 @@
 //! transform. The catalog owns its assets independently of world save slots.
 use crate::{GameAppShellError, GpuLiveBrainRuntime, StagedCanonicalNewGame};
 #[cfg(feature = "bevy-app")]
-use alife_core::{ArchiveCheckpointDisposition, Blake3Digest, BrainCapacityClass, OrganismId};
+use alife_core::{ArchiveCheckpointDisposition, Blake3Digest, OrganismId};
 use alife_core::{BrainCheckpointMode, BrainClassId, BrainScaleTier, CreatureGenome, Tick, Validate};
 use alife_gpu_backend::GpuClosedLoopBackend;
 use alife_runtime::{
@@ -44,21 +44,6 @@ pub(crate) fn brain_scale_tier_for_class_id(class_id: BrainClassId) -> Option<Br
         Some(BrainScaleTier::Standard2048)
     } else {
         None
-    }
-}
-
-#[cfg(feature = "bevy-app")]
-pub(crate) fn tier_badge(class_id: BrainClassId) -> &'static str {
-    if class_id == BrainCapacityClass::N512_ID {
-        "N512"
-    } else if class_id == BrainCapacityClass::N1024_ID {
-        "N1024"
-    } else if class_id == BrainCapacityClass::N2048_ID {
-        "N2048"
-    } else if class_id == BrainScaleTier::Large4096.default_class_id() {
-        "N4096"
-    } else {
-        "Unknown"
     }
 }
 
@@ -115,7 +100,7 @@ pub(crate) fn choices(root: &Path) -> Vec<BreedChoice> {
             let breed = read(&path).ok()?;
             Some(BreedChoice {
                 tier: breed.brain_scale_tier().ok()?,
-                badge: tier_badge(breed.checkpoint.capacity_class_id),
+                badge: crate::production_voxel_renderer::ui_kit::tier_badge(breed.checkpoint.capacity_class_id),
                 name: breed.name,
                 path,
             })
@@ -445,7 +430,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let manifest_path = directory.join("breed.json");
         let mut app = bevy::prelude::App::new();
-        app.insert_non_send_resource(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
+        app.insert_non_send(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
         crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
         let name_owned = breed_name.to_string();
         crate::bevy_shell::run_authoritative_command(app.world_mut(), move |rt| {

@@ -1,6 +1,7 @@
 //! A rattle can be pointed and rolled like a marble. Pearls show intention;
 //! a ripple at the instrument means its physical body was actually struck.
 use super::*;
+#[cfg(feature = "gpu-runtime")]
 use bevy::prelude::*;
 
 pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world::WorldObject) -> Vec2 {
@@ -48,7 +49,7 @@ mod live {
 
     fn register_rolls(
         mut commands: Commands,
-        art: Query<(Entity, &SceneRoot, &Transform), Added<live_food_projection::CareArt>>,
+        art: Query<(Entity, &WorldAssetRoot, &Transform), Added<live_food_projection::CareArt>>,
     ) {
         for (entity, scene, pose) in &art {
             let Some(path) = scene.0.path() else { continue };

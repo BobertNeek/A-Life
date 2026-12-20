@@ -182,7 +182,7 @@ impl EnvironmentScenarioEntry {
 }
 
 pub fn default_environment_manifest_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CA10_DEFAULT_ENVIRONMENT_MANIFEST)
+    game_app_root().join(CA10_DEFAULT_ENVIRONMENT_MANIFEST)
 }
 
 pub fn load_default_environment_manifest() -> Result<EnvironmentManifest, GameAppShellError> {

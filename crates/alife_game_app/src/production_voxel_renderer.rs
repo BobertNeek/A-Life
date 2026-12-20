@@ -25,7 +25,6 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::{OrthographicProjection, ScalingMode},
     ecs::schedule::{IntoScheduleConfigs, SystemSet},
-    math::primitives::InfinitePlane3d,
     mesh::Indices,
     prelude::{
         default, AlphaMode, App, Assets, BackgroundColor, ButtonInput, Camera, ChildOf, Children, Color, Commands,
@@ -35,6 +34,7 @@ use bevy::{
         TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Visibility, Window, With, Without, World,
     },
     render::{render_resource::PrimitiveTopology, view::screenshot::Screenshot},
+    shape::InfinitePlane3d,
     window::{PrimaryWindow, WindowFocused},
 };
 
@@ -133,8 +133,40 @@ use performance_receipt::write_phase31_performance_receipt;
 use phase31_performance_health::validate_phase31_performance_authority;
 #[cfg(feature = "gpu-runtime")]
 use phase31_slow_frame_ranking::{retain_ranked_slow_frame, RankedSlowFrame, PHASE31_SLOW_FRAME_THRESHOLD_NS};
-use ui_kit::{set_text_if_changed, set_vis_if_changed};
+use ui_kit::{set_text_if_changed, set_vis_if_changed, UiPointer};
 use ux_input::handle_fvr05_production_ux_input;
+
+pub(crate) fn set_input_focus(focus: &mut bevy::input_focus::InputFocus, target: Option<Entity>) {
+    if focus.get() != target {
+        match target {
+            Some(entity) => focus.set(entity, bevy::input_focus::FocusCause::Navigated),
+            None => focus.clear(),
+        }
+    }
+}
+
+/// Bevy creates a StandardMaterial under the /std sublabel of each glTF material.
+/// Keep the handles alive for variants that are not attached to the default scene.
+#[derive(bevy::ecs::system::SystemParam)]
+struct GltfMaterials<'w, 's> {
+    server: Option<Res<'w, bevy::asset::AssetServer>>,
+    handles:
+        Local<'s, std::collections::HashMap<bevy::asset::AssetId<bevy::gltf::GltfMaterial>, Handle<StandardMaterial>>>,
+}
+
+impl GltfMaterials<'_, '_> {
+    fn standard(&mut self, material: &Handle<bevy::gltf::GltfMaterial>) -> &Handle<StandardMaterial> {
+        self.handles.entry(material.id()).or_insert_with(|| {
+            // A default handle is a placeholder with no file or sublabel to load.
+            if *material == Handle::default() {
+                return Handle::default();
+            }
+            let path = material.path().expect("loaded glTF material");
+            let label = path.label().expect("glTF material label");
+            self.server.as_ref().expect("glTF asset server").load(path.clone().with_label(format!("{label}/std")))
+        })
+    }
+}
 
 pub const FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA: &str = "alife.fvr03.production_voxel_renderer.v3";
 pub const FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA_VERSION: u16 = 3;
@@ -1498,7 +1530,7 @@ pub fn production_archive_birth_manifest_for_test(
     organism_id: OrganismId,
 ) -> Option<alife_core::Blake3Digest> {
     app.world_mut()
-        .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()
         .and_then(|r| r.runtime.archive_birth_manifest(organism_id))
 }
 
@@ -2049,7 +2081,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             developer_overlay: summary.developer_overlay,
             failure_started: None,
         })
-        .add_systems(Update, request_fvr03_recorded_screenshot);
+        .add_systems(Update, request_fvr03_recorded_screenshot.run_if(crate::bevy_shell::accepting_screenshots));
     }
     settings_runtime::install(app, summary);
     menu::install(app, summary);
@@ -2407,7 +2439,7 @@ fn spawn_fvr04_prepared_lighting(world: &mut World, lighting: Fvr04PreparedLight
     let light = DirectionalLight {
         color: Color::srgb(1.0, 0.96, 0.88),
         illuminance: 8500.0,
-        shadows_enabled: lighting.directional_shadows,
+        shadow_maps_enabled: lighting.directional_shadows,
         ..default()
     };
     let transform = Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -1.05, 0.62, -0.42));
@@ -3592,7 +3624,7 @@ fn fvr04_live_learning_explanation(
 
 fn spawn_creature_focus_lantern(app: &mut App) {
     let world = app.world_mut();
-    let ring = world.resource_mut::<Assets<Mesh>>().add(bevy::math::primitives::Annulus::new(0.43, 0.48));
+    let ring = world.resource_mut::<Assets<Mesh>>().add(bevy::shape::Annulus::new(0.43, 0.48));
     let mat = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
         base_color: Color::srgba(0.97, 0.82, 0.44, 0.48),
         unlit: true,
@@ -3976,11 +4008,11 @@ fn handle_fvr03_mouse_selection(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut hand: ResMut<god_hand::HandInteraction>,
-    interactions: bevy::prelude::Query<&bevy::prelude::Interaction>,
+    interactions: bevy::prelude::Query<&UiPointer>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
 ) {
-    let blocked = interactions.iter().any(|i| *i != bevy::prelude::Interaction::None);
+    let blocked = interactions.iter().any(|i| *i != UiPointer::None);
     #[cfg(feature = "gpu-runtime")]
     let blocked = blocked || conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts());
     let sample = (|| {
@@ -4092,7 +4124,7 @@ fn sample_fvr03_world_pointer(
     Some((position, target))
 }
 
-fn admitted_pick_sphere_entry(ray: &bevy::math::Ray3d, center: Vec3, radius: f32) -> f64 {
+fn admitted_pick_sphere_entry(ray: &bevy::shape::Ray3d, center: Vec3, radius: f32) -> f64 {
     let dir = (*ray.direction).as_dvec3();
     let off = center.as_dvec3() - ray.origin.as_dvec3();
     let len2 = dir.length_squared();
@@ -4106,7 +4138,7 @@ fn pick_live_object_body_with_chime(
     frame: &LiveBrainPresentationFrame,
     terrain_bound: bool,
     surface: &creature_grounding::RenderedTerrainSurface,
-    ray: &bevy::math::Ray3d,
+    ray: &bevy::shape::Ray3d,
     ground_hit: Vec3,
     chime: Option<WorldEntityId>,
 ) -> Option<(f64, WorldEntityId, WorldObjectKind, Vec3)> {
@@ -4154,7 +4186,7 @@ fn pick_live_food(
     frame: &LiveBrainPresentationFrame,
     terrain_bound: bool,
     surface: &creature_grounding::RenderedTerrainSurface,
-    ray: &bevy::math::Ray3d,
+    ray: &bevy::shape::Ray3d,
     ground_hit: Vec3,
 ) -> Option<(f64, WorldEntityId, Vec3)> {
     let max_dist = (ground_hit - ray.origin).length() + 0.42;

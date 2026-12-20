@@ -372,9 +372,9 @@ fn draw(
             };
             e.with_child((
                 Text::new(text.clone()),
-                TextFont { font: font.clone(), font_size: *size, ..default() },
+                TextFont::from(font.clone()).with_font_size(*size),
                 TextColor(rgb(item.color)),
-                TextLayout::new_with_no_wrap(),
+                TextLayout::no_wrap(),
                 Pickable::IGNORE,
             ));
         }

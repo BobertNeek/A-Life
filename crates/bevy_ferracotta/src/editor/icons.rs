@@ -61,7 +61,7 @@ impl Pen {
     }
     fn mirrored(&mut self) {
         let pixels = self.0.data_mut();
-        for row in pixels.chunks_exact_mut(128 * 4) {
+        for row in pixels.as_chunks_mut::<{ 128 * 4 }>().0 {
             for i in 0..64 {
                 for c in 0..4 {
                     row.swap(i * 4 + c, (127 - i) * 4 + c);
@@ -73,7 +73,7 @@ impl Pen {
         let mut pixels = self.0.take();
         // Bevy filters straight-alpha masks. Keep the transparent texels
         // white too so downsampling never adds a dark rim to a glyph.
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p[..3].fill(255);
         }
         pixels

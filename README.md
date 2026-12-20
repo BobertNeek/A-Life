@@ -1,10 +1,10 @@
 # A-Life
 
-Rust, Bevy 0.18, wgpu, and WGSL artificial-life game and research workspace building persistent embodied organisms whose neural policy runs on the GPU under an authoritative world.
+A-Life is an artificial-life game and research workspace built with Rust and Bevy 0.20.1. Creatures learn and act through neural policies that run on the GPU. The world validates their actions.
 
 ## Quick start (Windows)
 
-Prerequisites: current Rust toolchain, Git for Windows (PowerShell wrappers route shell scripts through Git Bash, never WSL), and a Vulkan-capable GPU.
+Install Rust through rustup and Git for Windows. The workspace selects Rust 1.100.1 automatically. The PowerShell wrappers use Git Bash. Playing requires a Vulkan-capable GPU.
 
 ```powershell
 # Fresh game with 1 creature (fresh seed, existing saves preserved)

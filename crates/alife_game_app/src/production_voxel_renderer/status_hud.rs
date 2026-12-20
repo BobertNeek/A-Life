@@ -4,6 +4,7 @@ use super::{
     ui_kit::{set_display_if_changed, set_text_if_changed, set_width_pct_if_changed},
     *,
 };
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
 use alife_world::{HeadlessWorld, PlayerCareKind, PlayerCareReceipt, PlayerFamiliarity, PresentationEvidence};
 use bevy::{
@@ -365,7 +366,7 @@ fn root(world: &mut World, marker: impl Component, node: Node, role: Role, label
         .spawn((
             marker,
             node,
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             paper::label(role, label),
             BorderColor::all(paper::WALNUT),
@@ -389,7 +390,7 @@ fn control(
             action,
             paper::button(width, 26.0),
             ChildOf(parent),
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             paper::label(Role::Button, accessible),
             BackgroundColor(paper::WELL),
@@ -457,15 +458,15 @@ pub(super) fn spawn(world: &mut World) {
         "Sanctuary",
     );
     world.entity_mut(strip).insert(ChildOf(top_row));
-    world.spawn((Day, paper::text("Day 1", 14.0), TextLayout::new_with_no_wrap(), ChildOf(strip)));
+    world.spawn((Day, paper::text("Day 1", 14.0), TextLayout::no_wrap(), ChildOf(strip)));
 
     for (image, hint) in [("Sun", "Time"), ("Weather", "Weather")] {
         let lbl = if image == "Weather" { "Weather unknown" } else { hint };
         let badge = world
             .spawn((
                 paper::button(25.0, 26.0),
-                Interaction::None,
-                FocusPolicy::Pass,
+                UiPointer::None,
+                bevy::picking::Pickable { should_block_lower: false, ..default() },
                 paper::label(Role::Image, lbl),
                 ChildOf(strip),
             ))
@@ -544,7 +545,7 @@ pub(super) fn spawn(world: &mut World) {
         .spawn((
             RenameButton,
             paper::label(Role::Button, "Rename selected creature. F2."),
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             Node {
                 flex_grow: 1.0,
@@ -560,7 +561,7 @@ pub(super) fn spawn(world: &mut World) {
     world.spawn((
         NameText,
         paper::text("", 15.0),
-        TextLayout::new_with_no_wrap(),
+        TextLayout::no_wrap(),
         Node { max_width: Val::Percent(100.0), overflow: Overflow::clip_x(), ..default() },
         ChildOf(rename),
     ));
@@ -573,8 +574,8 @@ pub(super) fn spawn(world: &mut World) {
             ChildOf(header),
         ))
         .id();
-    world.spawn((Stage, paper::text("—", 12.0), TextLayout::new_with_no_wrap(), ChildOf(stage)));
-    world.spawn((Age, paper::text("—", 12.0), TextLayout::new_with_no_wrap(), ChildOf(header)));
+    world.spawn((Stage, paper::text("—", 12.0), TextLayout::no_wrap(), ChildOf(stage)));
+    world.spawn((Age, paper::text("—", 12.0), TextLayout::no_wrap(), ChildOf(header)));
 
     for pair in QUANTITIES.chunks(2) {
         let row = world
@@ -589,8 +590,8 @@ pub(super) fn spawn(world: &mut World) {
                 .spawn((
                     Meter(q),
                     paper::label(Role::Meter, q.label()),
-                    Interaction::None,
-                    FocusPolicy::Pass,
+                    UiPointer::None,
+                    bevy::picking::Pickable { should_block_lower: false, ..default() },
                     Node {
                         width: Val::Px(110.0),
                         column_gap: Val::Px(4.0),
@@ -601,7 +602,7 @@ pub(super) fn spawn(world: &mut World) {
                 ))
                 .id();
             world.spawn((paper::icon(icons.0[q.label()].clone(), 13.0), ChildOf(meter)));
-            world.spawn((paper::text(q.label(), 12.0), TextLayout::new_with_no_wrap(), ChildOf(meter)));
+            world.spawn((paper::text(q.label(), 12.0), TextLayout::no_wrap(), ChildOf(meter)));
             let track = world
                 .spawn((
                     Node {
@@ -678,13 +679,8 @@ pub(super) fn spawn(world: &mut World) {
         "Bio-Lens neurochemical bus",
     );
     world.entity_mut(bio_drawer).insert(Visibility::Hidden);
-    world.spawn((
-        BioLensHeader,
-        paper::text("Bio-Lens · N2048", 13.0),
-        TextLayout::new_with_no_wrap(),
-        ChildOf(bio_drawer),
-    ));
-    world.spawn((BioLensPlasticity, paper::text("—", 11.0), TextLayout::new_with_no_wrap(), ChildOf(bio_drawer)));
+    world.spawn((BioLensHeader, paper::text("Bio-Lens · N2048", 13.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
+    world.spawn((BioLensPlasticity, paper::text("—", 11.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
     for pair in BIO_CHANNELS.chunks(2) {
         let row = world
             .spawn((
@@ -704,7 +700,7 @@ pub(super) fn spawn(world: &mut World) {
                     ChildOf(row),
                 ))
                 .id();
-            world.spawn((paper::text(ch.label(), 10.0), TextLayout::new_with_no_wrap(), ChildOf(cell)));
+            world.spawn((paper::text(ch.label(), 10.0), TextLayout::no_wrap(), ChildOf(cell)));
             let track = world
                 .spawn((
                     Node {
@@ -731,7 +727,7 @@ pub(super) fn spawn(world: &mut World) {
                 paper::decoration(),
                 ChildOf(track),
             ));
-            world.spawn((BioLensValue(ch), paper::text("—", 10.0), TextLayout::new_with_no_wrap(), ChildOf(cell)));
+            world.spawn((BioLensValue(ch), paper::text("—", 10.0), TextLayout::no_wrap(), ChildOf(cell)));
         }
     }
 
@@ -760,7 +756,7 @@ pub(super) fn spawn(world: &mut World) {
     world.spawn((
         AlertName,
         paper::text("", 14.0),
-        TextLayout::new_with_no_wrap(),
+        TextLayout::no_wrap(),
         Node { max_width: Val::Px(103.0), overflow: Overflow::clip_x(), ..default() },
         ChildOf(alert),
     ));
@@ -783,11 +779,11 @@ pub(crate) fn collect_input(world: &mut World) {
         (m.pressed(MouseButton::Left), m.just_pressed(MouseButton::Left))
     };
     let pointer = world
-        .query_filtered::<(&Interaction, &InheritedVisibility), Or<(With<Card>, With<BioLensDrawer>, With<Strip>, With<Alert>, With<Control>, With<RenameButton>)>>()
+        .query_filtered::<(&UiPointer, &InheritedVisibility), Or<(With<Card>, With<BioLensDrawer>, With<Strip>, With<Alert>, With<Control>, With<RenameButton>)>>()
         .iter(world)
-        .any(|(i, v)| v.get() && *i != Interaction::None);
+        .any(|(i, v)| v.get() && *i != UiPointer::None);
     let controls: Vec<_> = world
-        .query::<(Entity, &Control, &Interaction, &InheritedVisibility)>()
+        .query::<(Entity, &Control, &UiPointer, &InheritedVisibility)>()
         .iter(world)
         .filter(|(_, _, _, v)| v.get())
         .map(|(e, a, i, _)| (e, *a, *i))
@@ -795,12 +791,12 @@ pub(crate) fn collect_input(world: &mut World) {
     world.resource_scope(|world, mut input: Mut<HudInput>| {
         let mut action = input.deferred_panel.take().filter(|_| !blocked);
         if action.is_none() && !blocked && fresh && !input.held {
-            action = controls.iter().find_map(|(_, a, i)| (*i == Interaction::Pressed).then_some(*a));
+            action = controls.iter().find_map(|(_, a, i)| (*i == UiPointer::Pressed).then_some(*a));
         }
         if let Some(messages) = world.get_resource::<Messages<ActionRequest>>() {
             for req in input.reader.read(messages) {
                 if !blocked && action.is_none() && req.0.action == AccessibleAction::Click {
-                    action = controls.iter().find_map(|(e, a, _)| (e.to_bits() == req.0.target.0).then_some(*a));
+                    action = controls.iter().find_map(|(e, a, _)| (e.to_bits() == req.0.target_node.0).then_some(*a));
                 }
             }
         }
@@ -909,7 +905,7 @@ fn sync_panels(
             &mut Node,
             &mut Visibility,
             &mut AccessibilityNode,
-            &mut Interaction,
+            &mut UiPointer,
             &mut BackgroundColor,
             &mut BorderColor,
         ), Or<(With<Card>, With<Strip>, With<Alert>)>>()
@@ -947,7 +943,7 @@ fn sync_panels(
             }
         }
         if !active {
-            int.set_if_neq(Interaction::None);
+            int.set_if_neq(UiPointer::None);
         }
     }
     sync_strip(world, size, inset.unwrap_or_default())
@@ -967,7 +963,7 @@ pub(super) fn sync(world: &mut World) {
         .is_some_and(|f| f.enabled && f.target_stable_id == selected);
     let frame = world.get_resource::<LiveBrainPresentationFrameResource>().map(|f| &f.current);
     #[cfg(feature = "gpu-runtime")]
-    let canonical = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
+    let canonical = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
     #[cfg(not(feature = "gpu-runtime"))]
     let canonical = None;
     let tick = frame.map_or(alife_core::Tick::new(0), |f| f.authoritative_world_tick);
@@ -980,7 +976,7 @@ pub(super) fn sync(world: &mut World) {
             (
                 format!(
                     "Bio-Lens · {} (n256–n271)",
-                    crate::founder_promotion::tier_badge(r.genome.foundation.brain_class_id)
+                    crate::production_voxel_renderer::ui_kit::tier_badge(r.genome.foundation.brain_class_id)
                 ),
                 bio_lens_plasticity_summary(r),
                 BIO_CHANNELS.map(|c| c.value(r)),
@@ -1203,7 +1199,7 @@ pub(super) fn sync(world: &mut World) {
     }
 
     for (ctrl, i, mut color, mut acc, mut border, parent) in world
-        .query::<(&Control, &Interaction, &mut BackgroundColor, &mut AccessibilityNode, &mut BorderColor, Option<&ChildOf>)>()
+        .query::<(&Control, &UiPointer, &mut BackgroundColor, &mut AccessibilityNode, &mut BorderColor, Option<&ChildOf>)>()
         .iter_mut(world)
     {
         if shortcuts_changed {
@@ -1242,7 +1238,7 @@ pub(super) fn sync(world: &mut World) {
         if matches!(ctrl, Control::Pause | Control::Speed(_) | Control::Follow | Control::BioLens) {
             acc.set_toggled(if active { accesskit::Toggled::True } else { accesskit::Toggled::False });
         }
-        let bg = if *ctrl == Control::Urgent && *i == Interaction::None { paper::PAPER } else { paper::button_color(*i, active) };
+        let bg = if *ctrl == Control::Urgent && *i == UiPointer::None { paper::PAPER } else { paper::button_color(*i, active) };
         color.set_if_neq(BackgroundColor(bg));
         let rim = match ctrl {
             Control::Urgent => paper::CORAL,

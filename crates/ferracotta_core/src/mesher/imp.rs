@@ -139,7 +139,7 @@ fn lip(clay: V, slip: V, lower: bool) -> BakedMesh {
                 });
                 close_tip(&mut petal, 20);
                 if side > 0. {
-                    for tri in petal.indices.chunks_exact_mut(3) {
+                    for tri in petal.indices.as_chunks_mut::<3>().0 {
                         tri.swap(1, 2);
                     }
                     for n in &mut petal.normals {
@@ -275,7 +275,7 @@ pub(super) fn claws(tip: V, dir: V, r: f32, clay: V, shade: V) -> BakedMesh {
             *n = local(n[0], n[1], n[2]);
         }
         if side > 0. {
-            for tri in blob.indices.chunks_exact_mut(3) {
+            for tri in blob.indices.as_chunks_mut::<3>().0 {
                 tri.swap(1, 2);
             }
         }

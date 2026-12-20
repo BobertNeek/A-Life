@@ -1,20 +1,20 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_functions,
     mesh_view_bindings::{view, lights, globals},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
-}
+};
 
 // Procedural tileable micro-detail map:
 //   R = height / AO micro-shade [0..1]
 //   G = roughness modulation [0..1]
 //   B = normal tangent X [0..1] -> [-1..1]
 //   A = normal tangent Y [0..1] -> [-1..1]
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var detail_tex: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var detail_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var detail_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var detail_sampler: sampler;
 // x = triplanar tiling scale, y = bump strength, z = velvet rim strength, w = iridescence/sheen
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var<uniform> params: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> params: vec4<f32>;
 
 fn unit(v: vec3<f32>) -> vec3<f32> {
     return v * inverseSqrt(max(dot(v, v), 1e-8));
@@ -42,7 +42,7 @@ fn triplanar_normal(pos: vec3<f32>, n: vec3<f32>, blend: vec3<f32>, tiling: f32,
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
-    pbr.material.base_color = alpha_discard(pbr.material, pbr.material.base_color);
+    pbr.material.base_color = alpha_discard(pbr.material.flags, pbr.material.alpha_cutoff, pbr.material.base_color);
 
     // Recover mesh-local coordinates and normal so textures stay rock-solid locked to the
     // creature during breathing, movement, and turntable rotation (zero texture swimming!).
@@ -79,9 +79,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let clay = max(0., -velvet);
     let pigment = pbr.material.base_color.rgb;
     var enamel = 0.0;
-#ifdef VERTEX_UVS_A
+@if(VERTEX_UVS_A) {
     enamel = select(0., 1., in.uv.x < -0.5);
-#endif
+}
     let speckle = smoothstep(0.04, 0.56, detail.r);
     let ao_mod = mix(mix(0.76, 1.14, detail.r), 0.26 + 0.42 * speckle + 0.70 * detail.r, clay);
     pbr.material.base_color = vec4<f32>(pigment * mix(ao_mod, 1.07, enamel), pbr.material.base_color.a);
@@ -102,7 +102,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // The second UV channel carries a local wetness mask. Rain-like streaks
     // flow along the downhill tangent and disappear from level surfaces.
     var wet = select(0.0, 1.0, params.w > 0.40 && params.w < 0.50);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     wet = max(wet, in.uv_b.x);
     // Emission is intrinsic to the insert. Pigment changes and surface
     // overrides can never light the surrounding shell or its grate.
@@ -112,7 +112,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let glow = heat * pigment * vec3<f32>(1.56, 1.02, 0.20);
     pbr.material.emissive = vec4<f32>(pbr.material.emissive.rgb + glow, pbr.material.emissive.a);
     pbr.material.base_color = vec4<f32>(pbr.material.base_color.rgb * (1.0 - smoothstep(0.48, 1.2, heat)), pbr.material.base_color.a);
-#endif
+}
     if wet > 0.001 {
         let descent = vec3<f32>(0.0, -1.0, 0.0) + world_n * world_n.y;
         let ribs = cos(sample_pos.x * 91.0 + sample_pos.z * 68.0 + detail.b * 2.0);

@@ -1,23 +1,20 @@
-// Keep soft penumbrae on fur where a single shadow texel can cover a
-// visible strip of an ear or cheek in a close portrait.
-#define SHADOW_FILTER_METHOD_GAUSSIAN
-#import bevy_pbr::{
+import bevy_pbr::render::{
     clustered_forward as clustering,
     forward_io::{VertexOutput, FragmentOutput},
     mesh_functions::get_tag,
-    mesh_view_bindings::{view, lights, clusterable_objects},
+    mesh_view_bindings::{view, lights, clustered_lights},
     mesh_view_types::{DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT, POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     shadows::{fetch_directional_shadow, fetch_point_shadow},
-}
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var flow_map: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var flow_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var ear_map: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var ear_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var<uniform> coat: vec4<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var<uniform> families: array<vec4<f32>, 32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var flow_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var flow_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var ear_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var ear_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> coat: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var<uniform> families: array<vec4<f32>, 32>;
 
 fn square(x: f32) -> f32 {
     return x * x;
@@ -96,11 +93,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // over. Flipping them on back faces leaves black shards in pale fur.
     var surface = pbr_input_from_standard_material(in, front || guard_hair);
     let card_alpha = surface.material.base_color.a;
-    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
+    surface.material.base_color = alpha_discard(surface.material.flags, surface.material.alpha_cutoff, surface.material.base_color);
     var zones = vec2(0.0);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     zones = in.uv_b;
-#endif
+}
     // The two reduced meshes keep their eye islands in the same opaque
     // primitive as the face. Recover local iris coordinates on those
     // triangles only, so changing distance doesn't turn the eyes into fur.
@@ -116,7 +113,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         var iris_light = vec3(0.0);
         var canopy = vec3(0.0);
         var window_light = smoothstep(0.96, 0.998, dot(vr, normalize(vec3(-0.39, 0.53, 0.75))));
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
         // Coordinates are centred on each cornea, +Y toward the upper lid.
         // Carry a soft lid shadow over the sclera and let the lower iris
         // catch light. Subpixel radial fibres average out in wider shots.
@@ -184,7 +181,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let arc = 1.0 - smoothstep(0.025,0.35+aa,abs(sky_band-0.39));
         canopy = vec3(0.017,0.033,0.061)*arc*(1.0-corner)
             + vec3(0.17,0.124,0.08)*(1.0-smoothstep(0.07,0.235,spot))*resolved;
-#endif
+}
         let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
         let reflected = fill * (vec3(0.008,0.017,0.032)*sky + vec3(1.87,1.8,1.67)*window_light
             + canopy + iris_light);
@@ -222,7 +219,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let edge = 1.0-smoothstep(0.23,0.49,abs(tile.x-0.5));
         let grazing = 1.0-smoothstep(0.085,0.48,abs(dot(n,v)));
         opacity = card_alpha * end_fade * edge * grazing * mix(0.83,0.58,wet);
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
         if in.uv_b.y < -2.5 {
             // Unequal lengths and tapered ends keep the tail silhouette
             // soft when a few broad wisps overlap against bright sky.
@@ -237,20 +234,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         } else if in.uv_b.x < -1.5 {
             opacity *= 0.42;
         }
-#endif
+}
         if opacity < 0.018 { discard; }
     }
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
     let pigment = surface.material.base_color.rgb;
     var value = dot(pigment,vec3(0.2126,0.7152,0.0722));
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     if guard_hair {
         // Card RGB is a grey strand atlas. The root pigment lives in the
         // vertex color and should survive mip filtering of the alpha mask.
         let root = dot(in.color.rgb,vec3(0.2126,0.7152,0.0722));
         value = mix(root * 0.89, value, 0.27);
     }
-#endif
+}
     let hero_coat = coat.x > 0.5 && !guard_hair;
     var thin = 0.0;
     // All three skins share this UV layout. Preserve the ear pigment
@@ -466,17 +463,17 @@ fn detailed_scatter(
             if (light.flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 // Bias toward the incident side so a thin ear does not shadow itself.
                 let receiver = in.world_position + vec4(light.direction_to_light * (0.012 + thin * 0.04), 0.0);
-                shadow = fetch_directional_shadow(i, receiver, n, view_z);
+                shadow = fetch_directional_shadow(i, receiver, n, view_z, in.position.xy);
             }
             scatter += groom_light(n, v, t, light.direction_to_light, dye,
                 light.color.rgb * (view.exposure * shadow), rim, wet, thin);
         }
-        let cluster = clustering::fragment_cluster_index(frag_coord, view_z, orthographic);
+        let cluster = clustering::view_fragment_cluster_index(frag_coord, view_z, orthographic);
         let range = clustering::unpack_clusterable_object_index_ranges(cluster);
         let end = min(range.first_point_light_index_offset + 6u, range.first_spot_light_index_offset);
         for (var j = range.first_point_light_index_offset; j < end; j += 1u) {
             let id = clustering::get_clusterable_object_id(j);
-            let light = clusterable_objects.data[id];
+            let light = clustered_lights.data[id];
             let towards = light.position_radius.xyz - in.world_position.xyz;
             let d2 = max(dot(towards, towards), 0.12);
             let l = unit(towards);
@@ -484,7 +481,7 @@ fn detailed_scatter(
             let attenuation = square(max(0.0, 1.0 - square(cutoff))) / d2;
             var shadow = 1.0;
             if (light.flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-                shadow = fetch_point_shadow(id, in.world_position + vec4(l * (0.012 + thin * 0.04), 0.0), n);
+                shadow = fetch_point_shadow(id, in.world_position + vec4(l * (0.012 + thin * 0.04), 0.0), n, in.position.xy);
             }
             scatter += groom_light(n, v, t, l, dye,
                 light.color_inverse_square_range.rgb * (view.exposure * attenuation * shadow),

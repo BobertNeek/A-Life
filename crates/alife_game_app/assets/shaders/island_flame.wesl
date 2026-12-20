@@ -1,12 +1,12 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_view_bindings::{globals, view},
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT},
-}
-#import alife::island_sky_light::sky_noise
+};
+import package::shaders::island_sky_light::sky_noise;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> radiance: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> radiance: vec4<f32>;
 
 // Each tongue narrows, curls and breaks as it rises. Vary its fuel at
 // the base before advecting the disturbance up through the flame.

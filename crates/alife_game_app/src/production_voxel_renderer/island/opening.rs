@@ -1,5 +1,6 @@
 //! Let Bevy compile pipelines in the background while showing the opening artwork.
 use super::*;
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use bevy::{
     camera::visibility::NoFrustumCulling,
     core_pipeline::core_3d::Opaque3d,
@@ -46,8 +47,7 @@ pub(super) fn install(app: &mut App) {
 fn warm_alternate_projection(
     state: Res<Opening>,
     mut keys: ResMut<bevy::pbr::ViewKeyCache>,
-    mut changed: ResMut<bevy::pbr::ViewSpecializationTicks>,
-    tick: bevy::ecs::system::SystemChangeTick,
+    mut changed: ResMut<bevy::render::camera::DirtySpecializations>,
 ) {
     use bevy::pbr::MeshPipelineKey as Key;
     let stage = state.0.load(Ordering::Acquire);
@@ -65,7 +65,7 @@ fn warm_alternate_projection(
                     key.insert(Key::SHADOW_FILTER_METHOD_GAUSSIAN);
                 }
             }
-            changed.insert(*view, tick.this_run());
+            changed.views.insert(*view);
         }
     }
     let _ = state.0.compare_exchange(stage, CHECK_FINAL, Ordering::AcqRel, Ordering::Acquire);
@@ -157,7 +157,7 @@ fn reveal(
                 Illustration,
                 Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() },
                 GlobalZIndex(99),
-                Interaction::default(),
+                UiPointer::default(),
                 BackgroundColor(Color::srgb(0.056, 0.086, 0.073)),
                 ImageNode {
                     image: server.load("landscape/island-v2/first-light.png"),
@@ -170,8 +170,8 @@ fn reveal(
                 Caption,
                 Node { position_type: PositionType::Absolute, bottom: percent(5), width: percent(100), ..default() },
                 Text::new("Loading the island    •    Shift to skip"),
-                TextLayout::new_with_justify(Justify::Center),
-                TextFont { font_size: 18., ..default() },
+                TextLayout::justify(Justify::Center),
+                TextFont::from_font_size(18.),
                 TextColor(Color::srgb(1., 0.93, 0.79)),
                 bevy::picking::Pickable::IGNORE,
             ));

@@ -8,6 +8,11 @@ use std::time::Duration;
 mod frame_limiter;
 mod performance_overlay;
 
+use bevy::anti_alias::{
+    contrast_adaptive_sharpening::ContrastAdaptiveSharpening,
+    fxaa::Fxaa,
+    smaa::{Smaa, SmaaPreset},
+};
 use bevy::{
     camera::Viewport,
     core_pipeline::tonemapping::Tonemapping,
@@ -29,11 +34,6 @@ use bevy::{
         Monitor, MonitorSelection, PresentMode, PrimaryMonitor, PrimaryWindow, VideoMode, VideoModeSelection, Window,
         WindowMode, WindowPosition,
     },
-};
-use bevy_anti_alias::{
-    contrast_adaptive_sharpening::ContrastAdaptiveSharpening,
-    fxaa::Fxaa,
-    smaa::{Smaa, SmaaPreset},
 };
 
 #[cfg(feature = "gpu-runtime")]
@@ -1073,7 +1073,7 @@ fn apply_graphics_settings(
     };
     if let Some(ref mut imgs) = images {
         for (id, sampler) in sampler_updates(imgs, target_clamp) {
-            if let Some(image) = imgs.get_mut(id) {
+            if let Some(mut image) = imgs.get_mut(id) {
                 image.sampler = ImageSampler::Descriptor(sampler);
             }
         }
@@ -1592,8 +1592,8 @@ fn sync_interface_and_accessibility_overlays(
     if let Some(msg) = subtitle_payload {
         for (mut text, mut font, mut color) in &mut subtitle_text {
             set_text_if_changed(&mut text, &msg);
-            if font.font_size != sub_font_size {
-                font.font_size = sub_font_size;
+            if font.font_size != bevy::text::FontSize::Px(sub_font_size) {
+                font.font_size = bevy::text::FontSize::Px(sub_font_size);
             }
             color.set_if_neq(TextColor(sub_color));
         }
@@ -1921,7 +1921,13 @@ pub(super) mod tests {
         assert!(app.world().resource::<GamepadWorldInput>().pan.x > 0.0);
         assert_eq!(app.world().resource::<PlayerSettingsState>().active_input, ActiveInputKind::Gamepad);
 
-        app.world_mut().write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: 1.0, window: win });
+        app.world_mut().write_message(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: win,
+        });
         app.update();
         assert_eq!(app.world().resource::<PlayerSettingsState>().active_input, ActiveInputKind::KeyboardMouse);
 

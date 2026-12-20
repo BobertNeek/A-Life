@@ -10,8 +10,7 @@ alife_core.workspace = true
 alife_game_app = { path = "../alife_game_app", default-features = false, features = ["gpu-runtime"] }
 alife_gpu_backend = { path = "../alife_gpu_backend" }
 alife_world = { path = "../alife_world" }
-blake3.workspace = true
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

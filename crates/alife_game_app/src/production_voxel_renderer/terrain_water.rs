@@ -4,7 +4,7 @@
 use super::*;
 use bevy::{
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    pbr::UvChannel,
+    mesh::UvChannel,
     prelude::Meshable,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };

@@ -158,7 +158,6 @@ mod runtime_core {
         }
     }
 
-    #[cfg(feature = "training-rollout")]
     fn assert_tick_identity(
         tick: &GpuClosedLoopTick,
         handle: GpuBrainHandle,

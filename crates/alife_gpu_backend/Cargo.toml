@@ -9,14 +9,10 @@ repository.workspace = true
 thiserror = { workspace = true, optional = true }
 alife_core.workspace = true
 bytemuck.workspace = true
-naga = { version = "29.0.3", features = ["wgsl-in"] }
+naga.workspace = true
 pollster.workspace = true
 serde.workspace = true
 wgpu.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
-sha2 = "0.10.9"
 
 [features]
 default = []

@@ -4,7 +4,7 @@ use bevy::{
     gltf::GltfMaterialName,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    scene::SceneInstanceReady,
+    world_serialization::WorldInstanceReady,
 };
 
 pub(super) fn seat(center: Vec3, height: impl Fn(Vec3) -> Option<f32>) -> Transform {
@@ -26,7 +26,7 @@ impl FromWorld for Frame {
 }
 
 pub(super) fn fit_rails(
-    ready: On<SceneInstanceReady>,
+    ready: On<WorldInstanceReady>,
     children: Query<&Children>,
     mut parts: Query<(&GltfMaterialName, &mut Mesh3d)>,
     frame: Res<Frame>,

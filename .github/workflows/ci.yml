@@ -27,9 +27,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
@@ -55,9 +54,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Preserve prior saves through write and publication failures
         run: 'cargo test --locked -p alife_world --test integration atomic_portable_save::'
       - name: Keep births supported without stalling world ticks
@@ -81,13 +79,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: clippy
-      - name: Install Linux controller and audio build dependencies
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install Linux input, audio and windowing dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev libwayland-dev libxkbcommon-dev
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets
@@ -110,11 +106,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: clippy
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
       - name: Strict foundation-training Clippy
@@ -141,10 +134,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
 
@@ -165,14 +156,11 @@ jobs:
           # Source-bound evidence tests read their exact historical producer revision.
           fetch-depth: 0
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
 
       - name: Install platform dependencies for Ferracotta
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev libwayland-dev libxkbcommon-dev
 
       - name: Format
         run: cargo fmt --all -- --check

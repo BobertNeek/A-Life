@@ -2,11 +2,8 @@
 use super::super::live_food_projection::LanternLight;
 use super::water_surface::BakedWater;
 use bevy::{
-    core_pipeline::{
-        core_3d::graph::{Core3d, Node3d},
-        FullscreenShader,
-    },
-    ecs::query::{QueryItem, QueryState},
+    core_pipeline::{schedule::Core3d, Core3dSystems, FullscreenShader},
+    ecs::query::QueryState,
     prelude::*,
     render::{
         extract_component::{
@@ -14,7 +11,6 @@ use bevy::{
         },
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         render_asset::RenderAssets,
-        render_graph::{NodeRunError, RenderGraphContext, RenderGraphExt, RenderLabel, ViewNode, ViewNodeRunner},
         render_resource::{
             binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer},
             BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
@@ -22,14 +18,15 @@ use bevy::{
             RenderPassDescriptor, RenderPipelineDescriptor, SamplerBindingType, ShaderStages, ShaderType,
             TextureSampleType, TextureUsages,
         },
-        renderer::RenderContext,
+        renderer::{RenderContext, ViewQuery},
         texture::{FallbackImageZero, GpuImage},
-        view::{ViewDepthTexture, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
+        view::{ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
         RenderApp, RenderStartup,
     },
 };
 
 #[derive(Component, Copy, Clone, Default, PartialEq, ExtractComponent, ShaderType)]
+#[extract_app(RenderApp)]
 pub(super) struct IslandLight {
     tuning: Vec4,
     water_uv: Vec4,
@@ -38,7 +35,7 @@ pub(super) struct IslandLight {
 #[derive(Resource)]
 struct WaterMask(AssetId<Image>);
 
-impl ExtractResource for WaterMask {
+impl ExtractResource<RenderApp> for WaterMask {
     type Source = BakedWater;
     fn extract_resource(water: &Self::Source) -> Self {
         Self(water.contact_image.id())
@@ -84,9 +81,6 @@ pub(super) fn disable(camera: &mut EntityWorldMut) {
     camera.remove::<IslandLight>();
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct IslandPass;
-
 pub(super) fn install(app: &mut App) {
     app.add_systems(
         PostUpdate,
@@ -100,8 +94,7 @@ pub(super) fn install(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
     render
         .add_systems(RenderStartup, prepare)
-        .add_render_graph_node::<ViewNodeRunner<LightNode>>(Core3d, IslandPass)
-        .add_render_graph_edges(Core3d, (Node3d::EndMainPass, IslandPass, Node3d::StartMainPassPostProcessing));
+        .add_systems(Core3d, island_light_pass.after(Core3dSystems::MainPass).before(Core3dSystems::EarlyPostProcess));
 }
 
 fn night_weight(tick: u32) -> f32 {
@@ -172,7 +165,7 @@ fn prepare(
     fullscreen: Res<FullscreenShader>,
     cache: Res<PipelineCache>,
 ) {
-    let shader = assets.load("shaders/island_light.wgsl");
+    let shader = assets.load("shaders/island_light.wesl");
     let variants = [false, true].map(|msaa| {
         let layout = BindGroupLayoutDescriptor::new(
             "Island light",
@@ -196,7 +189,7 @@ fn prepare(
                 shader: shader.clone(),
                 shader_defs: if msaa { vec!["ISLAND_MSAA".into()] } else { Vec::new() },
                 targets: vec![Some(ColorTargetState {
-                    format: ViewTarget::TEXTURE_FORMAT_HDR,
+                    format: bevy::render::render_resource::TextureFormat::Rgba16Float,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -209,66 +202,57 @@ fn prepare(
     commands.insert_resource(Pipelines(variants));
 }
 
-#[derive(Default)]
-struct LightNode;
-impl ViewNode for LightNode {
-    type ViewQuery = (
-        &'static ViewTarget,
-        &'static ViewDepthTexture,
-        &'static ViewUniformOffset,
-        &'static DynamicUniformIndex<IslandLight>,
-    );
-    fn run(
-        &self,
-        _: &mut RenderGraphContext,
-        ctx: &mut RenderContext,
-        (view, depth, offset, index): QueryItem<Self::ViewQuery>,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
-        if !view.is_hdr() || !depth.texture.usage().contains(TextureUsages::TEXTURE_BINDING) {
-            return Ok(());
-        }
-        let variant = &world.resource::<Pipelines>().0[usize::from(depth.texture.sample_count() > 1)];
-        let cache = world.resource::<PipelineCache>();
-        let (Some(pipeline), Some(view_data), Some(settings)) = (
-            cache.get_render_pipeline(variant.pipeline),
-            world.resource::<ViewUniforms>().uniforms.binding(),
-            world.resource::<ComponentUniforms<IslandLight>>().uniforms().binding(),
-        ) else {
-            return Ok(());
-        };
-        let mask = world
-            .get_resource::<WaterMask>()
-            .and_then(|id| world.resource::<RenderAssets<GpuImage>>().get(id.0))
-            .unwrap_or_else(|| world.resource::<FallbackImageZero>());
-        let post = view.post_process_write();
-        let bindings = ctx.render_device().create_bind_group(
-            "Island light",
-            &cache.get_bind_group_layout(&variant.layout),
-            &BindGroupEntries::sequential((
-                post.source,
-                depth.view(),
-                view_data,
-                settings,
-                &mask.texture_view,
-                &mask.sampler,
-            )),
-        );
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("Island light"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: post.destination,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations::default(),
-            })],
-            ..default()
-        });
-        pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[offset.offset, index.index()]);
-        pass.draw(0..3, 0..1);
-        Ok(())
+fn island_light_pass(
+    view: ViewQuery<(&ViewTarget, &ViewDepthStencilTexture, &ViewUniformOffset, &DynamicUniformIndex<IslandLight>)>,
+    mut ctx: RenderContext,
+    pipelines: Res<Pipelines>,
+    cache: Res<PipelineCache>,
+    view_uniforms: Res<ViewUniforms>,
+    light_uniforms: Res<ComponentUniforms<IslandLight>>,
+    (water, images, fallback): (Option<Res<WaterMask>>, Res<RenderAssets<GpuImage>>, Res<FallbackImageZero>),
+) {
+    let (view, depth, offset, index) = view.into_inner();
+    if view.main_texture_format() != bevy::render::render_resource::TextureFormat::Rgba16Float
+        || !depth.texture().usage().contains(TextureUsages::TEXTURE_BINDING)
+    {
+        return;
     }
+    let variant = &pipelines.0[usize::from(depth.texture().sample_count() > 1)];
+    let (Some(pipeline), Some(view_data), Some(settings)) = (
+        cache.get_render_pipeline(variant.pipeline),
+        view_uniforms.uniforms.binding(),
+        light_uniforms.uniforms().binding(),
+    ) else {
+        return;
+    };
+    let mask = water.and_then(|id| images.get(id.0)).unwrap_or(&fallback);
+    let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else { return };
+    let post = view.post_process_write();
+    let bindings = ctx.render_device().create_bind_group(
+        "Island light",
+        &cache.get_bind_group_layout(&variant.layout),
+        &BindGroupEntries::sequential((
+            post.source,
+            depth_view,
+            view_data,
+            settings,
+            &mask.texture_view,
+            &mask.sampler,
+        )),
+    );
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("Island light"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: post.destination,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations::default(),
+        })],
+        ..default()
+    });
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &bindings, &[offset.offset, index.index()]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]

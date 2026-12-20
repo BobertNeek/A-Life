@@ -21,7 +21,7 @@ pub(super) struct StudioFonts {
 }
 
 pub(super) fn install_fonts(mut library: ResMut<Assets<Font>>, mut fonts: ResMut<StudioFonts>) {
-    let mut load = |data: &[u8]| library.add(Font::try_from_bytes(data.to_vec()).expect("bundled Fira Sans"));
+    let mut load = |data: &[u8]| library.add(Font::from_bytes(data.to_vec()));
     fonts.regular = load(include_bytes!("fonts/FiraSans-Regular.ttf"));
     fonts.bold = load(include_bytes!("fonts/FiraSans-Bold.ttf"));
 }
@@ -479,7 +479,7 @@ pub(super) fn render(
                     ))
                     .with_child((
                         Text::new(text.clone()),
-                        TextFont { font: fonts.regular.clone(), font_size: f, ..default() },
+                        TextFont::from(fonts.regular.clone()).with_font_size(f),
                         TextColor(rgb(theme.text)),
                         Pickable::IGNORE,
                     ))

@@ -213,7 +213,7 @@ fn decode(bytes: &[u8], mask: bool) -> Result<Image, String> {
         };
         rgba.extend(if mask { [255, 255, 255, a] } else { [r, g, b, a] });
     }
-    if mask && rgba.chunks_exact(4).all(|px| px[3] == 255) {
+    if mask && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
         return Err("A mask needs a transparent background".into());
     }
     Ok(ui::image(w, h, rgba))
@@ -262,9 +262,9 @@ mod tests {
         for name in ICON_NAMES {
             for set in [IconSet::Kilnivore, IconSet::Neutral] {
                 let rgba = super::super::glyph(name, set);
-                assert!(rgba.chunks_exact(4).any(|p| p[3] > 0), "{name}");
+                assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "{name}");
                 assert_eq!(rgba.len(), 128 * 128 * 4);
-                assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
+                assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
                 let png = StudioIcons::png(set, name).unwrap();
                 let loaded = decode(&png, true).unwrap();
                 assert!(loaded.data.as_deref() == Some(rgba.as_slice()), "{set:?} {name} changed after reload");

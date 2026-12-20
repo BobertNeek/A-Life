@@ -46,9 +46,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Install only the CPU Vulkan loader and Mesa driver
         timeout-minutes: 5
         run: |

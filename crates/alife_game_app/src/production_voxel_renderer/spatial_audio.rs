@@ -31,21 +31,20 @@ impl Iterator for Decoder {
     }
 }
 impl Source for Decoder {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         Some(self.samples.len() - self.offset)
     }
-    fn channels(&self) -> u16 {
-        1
+    fn channels(&self) -> std::num::NonZeroU16 {
+        std::num::NonZeroU16::MIN
     }
-    fn sample_rate(&self) -> u32 {
-        SAMPLE_RATE
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(SAMPLE_RATE).unwrap()
     }
     fn total_duration(&self) -> Option<Duration> {
         Some(Duration::from_secs_f64(self.samples.len() as f64 / f64::from(SAMPLE_RATE)))
     }
 }
 impl Decodable for Samples {
-    type DecoderItem = f32;
     type Decoder = Decoder;
     fn decoder(&self) -> Decoder {
         Decoder { samples: self.0.clone(), offset: 0 }
@@ -538,7 +537,7 @@ fn mix(world: &mut World) {
     const WOODS: [Vec2; 4] =
         [Vec2::new(-210., 180.), Vec2::new(-140., 90.), Vec2::new(95., 185.), Vec2::new(110., 80.)];
     let mut hearth = path_volume(pos, &[Vec2::new(94., 184.), Vec2::new(99., 189.)], 42.);
-    if let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
+    if let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
         let w = runtime.runtime.world();
         if let Some(state) = w.island_dressing_state() {
             for (&id, care) in &state.care {
@@ -612,7 +611,7 @@ mod tests {
         for sound in AMBIENCE.into_iter().chain(FOLEY) {
             let audio = synthesize(sound, AMBIENCE.contains(&sound));
             assert!(
-                audio.decoder().channels() == 1
+                audio.decoder().channels().get() == 1
                     && audio.0.iter().all(|x| x.is_finite() && x.abs() <= 0.95)
                     && audio.0.iter().any(|x| x.abs() > 0.01)
             );

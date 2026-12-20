@@ -47,10 +47,10 @@ pub(super) struct Wind {
 
 impl MaterialExtension for Wind {
     fn vertex_shader() -> ShaderRef {
-        "shaders/island_foliage.wgsl".into()
+        "shaders/island_foliage.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_foliage.wgsl".into()
+        "shaders/island_foliage.wesl".into()
     }
 }
 
@@ -232,7 +232,7 @@ fn apply_wind(
     originals: Option<Res<Assets<StandardMaterial>>>,
     leaves: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WindSurface)>,
     parents: Query<&ChildOf>,
-    scenes: Query<&Name, With<SceneRoot>>,
+    scenes: Query<&Name, With<WorldAssetRoot>>,
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     creatures: Query<(&Transform, &hearthling::HearthlingVisual), With<ProductionCreatureAssemblyRoot>>,
     island: Option<Res<IslandAssets>>,
@@ -250,7 +250,7 @@ fn apply_wind(
         if matches!(kind, WindSurface::Brush { .. })
             && materials.get(handle).is_some_and(|m| m.extension.tuning.focus.distance_squared(subject) > 0.0001)
         {
-            if let Some(m) = materials.get_mut(handle) {
+            if let Some(mut m) = materials.get_mut(handle) {
                 m.extension.tuning.focus = subject;
             }
         }
@@ -313,8 +313,8 @@ pub(super) fn sync(
             let mut images = world.resource_mut::<Assets<Image>>();
             if let Some(i) = cache.branch_textures.iter().position(|h| images.contains(h)) {
                 let h = cache.branch_textures.swap_remove(i);
-                if let Some(img) = images.get_mut(&h) {
-                    materials::filter_terrain_texture_with_anisotropy(img, 2);
+                if let Some(mut img) = images.get_mut(&h) {
+                    materials::filter_terrain_texture_with_anisotropy(&mut img, 2);
                 }
             }
         }
@@ -392,7 +392,7 @@ pub(super) fn sync(
                 || (old.settings.y - new.settings.y).abs() > 0.015
                 || old.sunlight.distance_squared(new.sunlight) > 0.0008
             {
-                if let Some(a) = mats.get_mut(handle) {
+                if let Some(mut a) = mats.get_mut(handle) {
                     a.extension.tuning = new;
                     if upd_cover {
                         a.extension.garden_cover = gcover.clone();

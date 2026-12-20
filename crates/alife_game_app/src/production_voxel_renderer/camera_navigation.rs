@@ -68,7 +68,7 @@ fn scroll_lines(event: &MouseWheel, scale_factor: f32) -> Option<f32> {
             if !scale_factor.is_finite() || scale_factor <= 0.0 {
                 return None;
             }
-            event.y / scale_factor / MouseScrollUnit::SCROLL_UNIT_CONVERSION_FACTOR
+            event.y / scale_factor / 100.0
         }
     };
     lines.is_finite().then_some(lines)
@@ -86,7 +86,7 @@ pub(super) fn zoom_camera(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
-    use bevy::prelude::{Interaction, Query};
+    use bevy::prelude::Query;
     #[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
     fn camera_only(
         menu_state: Option<Res<menu::MenuState>>,
@@ -95,7 +95,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
         conversation: Option<Res<ProductionConversationLineageUiState>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
         hud: Option<Res<status_hud::HudInput>>,
-        interactions: Query<&Interaction>,
+        interactions: Query<&UiPointer>,
         windows: Query<&Window, With<PrimaryWindow>>,
     ) -> bool {
         windows.iter().all(|w| w.focused)
@@ -109,7 +109,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
             && !ux.as_ref().is_some_and(|s| s.debug_mode)
             && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
             && !pad.is_some_and(|s| s.just_pressed.iter().any(|&a| !camera_button_action(a)))
-            && interactions.iter().all(|i| *i == Interaction::None)
+            && interactions.iter().all(|i| *i == UiPointer::None)
     }
     world.run_system_cached(camera_only).unwrap_or(false)
 }
@@ -524,7 +524,13 @@ mod tests {
 
     fn scroll(app: &mut App, window: Entity, events: &[(MouseScrollUnit, f32)]) {
         for &(unit, y) in events {
-            app.world_mut().write_message(MouseWheel { unit, x: 0.0, y, window });
+            app.world_mut().write_message(MouseWheel {
+                phase: bevy::input::touch::TouchPhase::Moved,
+                unit,
+                x: 0.0,
+                y,
+                window,
+            });
         }
         app.update();
     }
@@ -602,14 +608,19 @@ mod tests {
     #[cfg(feature = "gpu-runtime")]
     #[test]
     fn between_ticks_scroll_stick_focus_and_ui_capture() {
-        use bevy::prelude::Interaction;
         let (mut app, window, camera) = zoom_app(1.0);
         app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
         assert!(!camera_navigation_only_between_ticks(app.world_mut()));
         app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
         assert!(camera_navigation_only_between_ticks(app.world_mut()));
 
-        app.world_mut().write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: 1.0, window });
+        app.world_mut().write_message(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window,
+        });
         zoom_camera(app.world_mut());
         let zoomed = zoom_scale(1.0, 1.0, None);
         assert_eq!(camera_scale(&app, camera), zoomed);
@@ -619,7 +630,7 @@ mod tests {
         app.insert_resource(settings_runtime::GamepadWorldInput { zoom_delta: 1.0, ..default() });
         drive_camera_between_ticks(app.world_mut());
         assert!(camera_scale(&app, camera) < zoomed);
-        app.world_mut().spawn(Interaction::Hovered);
+        app.world_mut().spawn(UiPointer::Hovered);
         assert!(!camera_navigation_only_between_ticks(app.world_mut()));
     }
 

@@ -40,7 +40,7 @@ struct Geography {
 
 impl MaterialExtension for Geography {
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_terrain.wgsl".into()
+        "shaders/island_terrain.wesl".into()
     }
 }
 
@@ -61,6 +61,7 @@ fn bind_layers(
     gfx: Option<Res<super::super::settings_runtime::GraphicsQualityRuntime>>,
     gltfs: Res<Assets<Gltf>>,
     base_materials: Res<Assets<StandardMaterial>>,
+    mut pbr: GltfMaterials,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cached: Local<Option<(AssetId<Image>, Handle<TerrainMaterial>)>>,
@@ -73,11 +74,15 @@ fn bind_layers(
     };
     let (Some(maps), Some(garden), Some(wind)) = (maps, garden, wind) else { return };
     let Some(gltf) = gltfs.get(&island.terrain) else { return };
-    let Some(contact) = gltf.named_materials.get("Contact geology").and_then(|h| base_materials.get(h)) else { return };
+    let Some(contact) = gltf.named_materials.get("Contact geology").and_then(|h| base_materials.get(pbr.standard(h)))
+    else {
+        return;
+    };
     let tuning =
         Vec4::new(gfx.as_deref().map_or(1.0, |g| g.ao_strength), garden.mapping.x, garden.mapping.y, garden.mapping.z);
     if cached.as_ref().is_none_or(|(id, _)| *id != maps.heights.id()) {
-        let Some(geo) = gltf.named_materials.get("Catchment geology").and_then(|h| base_materials.get(h)) else {
+        let Some(geo) = gltf.named_materials.get("Catchment geology").and_then(|h| base_materials.get(pbr.standard(h)))
+        else {
             return;
         };
         let (Some(pigment), Some(relief)) = (&geo.base_color_texture, &geo.normal_map_texture) else { return };
@@ -114,7 +119,7 @@ fn bind_layers(
             || m.extension.garden_cover != garden.image
             || m.extension.meadow != wind.cover
     }) {
-        let m = materials.get_mut(handle).expect("cached terrain material");
+        let mut m = materials.get_mut(handle).expect("cached terrain material");
         m.base.perceptual_roughness = contact.perceptual_roughness;
         m.extension.tuning = tuning;
         m.extension.garden_cover = garden.image.clone();

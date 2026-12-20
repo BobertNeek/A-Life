@@ -3294,7 +3294,10 @@ impl GpuFixedClassArenaBuffers {
             .recv()
             .map_err(|_| GpuClosedLoopError::SubmissionFailed)?
             .map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
-        let mapped = readback.slice(..byte_count).get_mapped_range();
+        let mapped = readback.slice(..byte_count).get_mapped_range().map_err(|_| {
+            readback.unmap();
+            GpuClosedLoopError::SubmissionFailed
+        })?;
         let words = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         readback.unmap();
@@ -3350,7 +3353,10 @@ impl GpuFixedClassArenaBuffers {
             .map_err(|_| GpuClosedLoopError::SubmissionFailed)?
             .map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
         let receive_wait_ns = u64::try_from(receive_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mapped = readback.slice(..byte_count).get_mapped_range();
+        let mapped = readback.slice(..byte_count).get_mapped_range().map_err(|_| {
+            readback.unmap();
+            GpuClosedLoopError::SubmissionFailed
+        })?;
         let words = bytemuck::cast_slice::<u8, u32>(&mapped);
         let plan_word_count =
             usize::try_from(plan_byte_count / 4).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;

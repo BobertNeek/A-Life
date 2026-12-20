@@ -4,10 +4,7 @@ use bevy::{
     asset::RenderAssetUsages,
     color::LinearRgba,
     light::NotShadowCaster,
-    render::{
-        alpha::AlphaMode,
-        render_resource::{Extent3d, TextureDimension, TextureFormat},
-    },
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
 pub(super) const NOSE: &str = "Norn Panda | Nasal leather";

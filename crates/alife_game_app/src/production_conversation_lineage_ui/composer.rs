@@ -1,6 +1,7 @@
 //! Wordless speech chrome. Owns presentation and draft controls only;
 //! spatial routing and asynchronous emission remain in the conversation owner.
 use super::*;
+use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{
     menu,
     sanctuary_ink::{self as ink, bevel},
@@ -62,8 +63,6 @@ struct Help;
 struct GestureGuide;
 #[derive(Resource)]
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
-#[derive(Resource)]
-pub(super) struct SystemFontsLoaded;
 
 const CONTROLS: [Control; 4] = [Control::Address, Control::Send, Control::Cancel, Control::Help];
 const HELP: &str = "Enter send  Esc cancel\nTab address  F1 help";
@@ -121,11 +120,6 @@ fn spawn_icon(world: &mut World, parent: Entity, img: Handle<Image>, size: f32) 
 }
 
 pub(crate) fn spawn(world: &mut World) {
-    if !world.contains_resource::<SystemFontsLoaded>() {
-        world.init_resource::<bevy::text::CosmicFontSystem>();
-        world.resource_mut::<bevy::text::CosmicFontSystem>().db_mut().load_system_fonts();
-        world.insert_resource(SystemFontsLoaded);
-    }
     world.init_resource::<InputState>();
     world.init_resource::<naming::OpenInput>();
     world.init_resource::<InputFocus>();
@@ -158,7 +152,7 @@ pub(crate) fn spawn(world: &mut World) {
             Name::new("Player speech composer"),
             ProductionSpeechComposerBounds,
             root_node,
-            Interaction::None,
+            UiPointer::None,
             root_fp,
             root_border,
             root_bg,
@@ -185,7 +179,7 @@ pub(crate) fn spawn(world: &mut World) {
             .spawn((
                 Name::new(label),
                 control,
-                Interaction::None,
+                UiPointer::None,
                 FocusPolicy::Block,
                 Node {
                     width: Val::Px(48.0),
@@ -254,7 +248,7 @@ pub(crate) fn spawn(world: &mut World) {
         let btn = world
             .spawn((
                 Control::Word(w),
-                Interaction::None,
+                UiPointer::None,
                 FocusPolicy::Block,
                 BackgroundColor(Color::srgb(0.16, 0.26, 0.25)),
                 bevel(true),
@@ -288,7 +282,7 @@ pub(crate) fn spawn(world: &mut World) {
         Name::new("A-Life player Hand speech entry"),
         ProductionSpeechEntryPanel,
         ui_kit::live_label("|", 18.0, ink::PORCELAIN),
-        TextLayout::new_with_linebreak(bevy::text::LineBreak::WordOrCharacter),
+        TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
         Node { width: Val::Percent(100.0), flex_shrink: 0.0, ..default() },
         ea,
         Pickable::IGNORE,
@@ -342,7 +336,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
         .is_none_or(|w| w.focused);
     let down = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left);
     let controls: Vec<_> =
-        world.query::<(Entity, &Control, &Interaction)>().iter(world).map(|(e, c, i)| (e, *c, *i)).collect();
+        world.query::<(Entity, &Control, &UiPointer)>().iter(world).map(|(e, c, i)| (e, *c, *i)).collect();
     let entry = world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().iter(world).next();
     let actions = world.resource_scope(|world, mut input: Mut<InputState>| {
         world
@@ -352,7 +346,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
     });
     let prev_down = world.resource::<InputState>().pressed;
     let mut pending = (down && !prev_down)
-        .then(|| controls.iter().find_map(|(_, c, i)| (*i == Interaction::Pressed).then_some(*c)))
+        .then(|| controls.iter().find_map(|(_, c, i)| (*i == UiPointer::Pressed).then_some(*c)))
         .flatten();
     let speech = world.resource::<ProductionConversationLineageUiState>().naming.is_none();
     for req in actions {
@@ -360,7 +354,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
             continue;
         }
         if req.action == AccessibleAction::Click {
-            let clicked = controls.iter().find_map(|(e, c, _)| (e.to_bits() == req.target.0).then_some(*c));
+            let clicked = controls.iter().find_map(|(e, c, _)| (e.to_bits() == req.target_node.0).then_some(*c));
             if clicked == Some(Control::Cancel)
                 || (pending != Some(Control::Cancel) && !(speech && pending == Some(Control::Send)))
             {
@@ -368,7 +362,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
             }
         } else if speech && matches!(pending, Some(Control::Send | Control::Cancel)) {
             continue;
-        } else if entry.is_some_and(|e| e.to_bits() == req.target.0) {
+        } else if entry.is_some_and(|e| e.to_bits() == req.target_node.0) {
             if req.action == AccessibleAction::Focus {
                 world.resource_mut::<ProductionConversationLineageUiState>().input_help_open = false;
             } else if req.action == AccessibleAction::SetValue {
@@ -484,7 +478,7 @@ pub(crate) fn adapt(world: &mut World) {
         if cue == SpeechInputCue::None
             && !naming
             && world
-                .get_non_send_resource::<ProductionSpeechTranslationWorker>()
+                .get_non_send::<ProductionSpeechTranslationWorker>()
                 .is_some_and(|w| w.active_key() == Some(SpeechTranslationJobKey::Player))
         {
             cue = SpeechInputCue::Pending;
@@ -505,9 +499,9 @@ pub(crate) fn adapt(world: &mut World) {
             .then(|| (entry_text(state), height(state, size, bottom), state.input.clone(), preedit.to_owned()));
         (help, selected, naming, tech, cue, err, unchanged, data)
     };
-    for (ctrl, interaction, mut border) in world.query::<(&Control, &Interaction, &mut BorderColor)>().iter_mut(world) {
+    for (ctrl, interaction, mut border) in world.query::<(&Control, &UiPointer, &mut BorderColor)>().iter_mut(world) {
         border.set_if_neq(bevel(
-            *interaction != Interaction::Pressed
+            *interaction != UiPointer::Pressed
                 && !(*ctrl == Control::Address && selected)
                 && !(*ctrl == Control::Help && help),
         ));
@@ -664,9 +658,7 @@ fn sync_focus(world: &mut World, open: bool, help: bool) {
         if owns {
             let prev = world.resource::<InputState>().previous_focus.filter(|e| world.get_entity(*e).is_ok());
             let mut f = world.resource_mut::<InputFocus>();
-            if f.0 != prev {
-                f.0 = prev;
-            }
+            crate::production_voxel_renderer::set_input_focus(&mut f, prev);
             world.resource_mut::<InputState>().owns_focus = false;
         }
         return;
@@ -677,15 +669,13 @@ fn sync_focus(world: &mut World, open: bool, help: bool) {
         world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().iter(world).next()
     };
     if !owns {
-        let cur = world.resource::<InputFocus>().0;
+        let cur = world.resource::<InputFocus>().get();
         let mut st = world.resource_mut::<InputState>();
         st.previous_focus = cur;
         st.owns_focus = true;
     }
     let mut f = world.resource_mut::<InputFocus>();
-    if f.0 != target {
-        f.0 = target;
-    }
+    crate::production_voxel_renderer::set_input_focus(&mut f, target);
 }
 
 #[cfg(test)]

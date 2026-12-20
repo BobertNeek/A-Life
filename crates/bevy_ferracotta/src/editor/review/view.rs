@@ -92,7 +92,7 @@ impl View {
             })
             .collect();
         self.rgba.resize(w * h * 4, 0);
-        for (i, pixel) in self.rgba.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in self.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let uv = Vec2::new((i % w) as f32, (i / w) as f32) / wh;
             let diffuse = (1. - uv.distance_squared(Vec2::new(0.50, 0.46)) * 2.6).max(0.).powi(3);
             let shadow = (1. - ((uv - Vec2::new(0.5, 0.91)) * Vec2::new(3.7, 19.)).length_squared()).max(0.).powi(3);
@@ -156,7 +156,7 @@ impl View {
             if plan.mode == ImportMode::Creature {
                 let w = self.size.x as usize;
                 let group = |i: usize| plan.assignments.get(self.ids[i] as usize).copied().unwrap_or(255) as usize;
-                for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+                for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let g = group(i);
                     if g == 255 {
                         continue;

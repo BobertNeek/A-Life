@@ -2,8 +2,8 @@
 use bevy::{
     app::AnimationSystems,
     prelude::*,
-    scene::SceneInstanceReady,
     transform::{helper::TransformHelper, TransformSystems},
+    world_serialization::WorldInstanceReady,
 };
 use std::collections::BTreeMap;
 
@@ -50,7 +50,7 @@ struct Locks {
 }
 
 fn bind_locks(
-    event: On<SceneInstanceReady>,
+    event: On<WorldInstanceReady>,
     mut commands: Commands,
     roots: Query<(), With<NornFur>>,
     children: Query<&Children>,

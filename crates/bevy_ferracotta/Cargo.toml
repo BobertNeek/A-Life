@@ -11,7 +11,9 @@ categories = ["game-development", "graphics"]
 [features]
 default = ["editor"]
 window = [
-    "bevy/default_app", "bevy/default_platform", "bevy/png",
+    "bevy/async_executor", "bevy/bevy_asset", "bevy/reflect_auto_register",
+    "bevy/std", "bevy/bevy_winit", "bevy/multi_threaded",
+    "bevy/x11", "bevy/wayland", "bevy/png",
     "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/zstd_c",
 ]
 editor = [
@@ -27,15 +29,16 @@ blake3 = "1.8"
 ferracotta_core = { version = "0.1.0", path = "../ferracotta_core" }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
 png = { version = "0.18", optional = true }
-rfd = { version = "0.15.4", optional = true }
+rfd = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-bevy = { version = "0.18", default-features = false, features = [
+bevy = { version = "=0.20.1", default-features = false, features = [
     "bevy_log",
     "bevy_core_pipeline",
     "bevy_render",
     "bevy_pbr",
     "bevy_gltf",
+    "bevy_mikktspace",
 ] }
 
 [[bin]]

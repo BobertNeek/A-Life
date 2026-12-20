@@ -1,15 +1,15 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_view_bindings::globals,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-}
-#ifdef VISIBILITY_RANGE_DITHER
-#import bevy_pbr::pbr_functions::visibility_range_dither
-#endif
-#import alife::island_sky_light::sky_noise
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> quartz: vec4<f32>;
+@if(VISIBILITY_RANGE_DITHER)
+import bevy_pbr::render::pbr_functions::visibility_range_dither;
+import package::shaders::island_sky_light::sky_noise;
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> quartz: vec4<f32>;
 
 // Two oblique cuts through the same mineral field keep the markings
 // continuous across the sides, without seams in the low-poly stone.
@@ -21,11 +21,11 @@ fn grains(p: vec3<f32>) -> f32 {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
+@if(VISIBILITY_RANGE_DITHER) {
     visibility_range_dither(in.position, in.visibility_range_dither);
-#endif
+}
     var material = pbr_input_from_standard_material(in,front);
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     let pos = in.world_position.xyz;
     let dx = dpdx(pos);
     let dy = dpdy(pos);
@@ -64,7 +64,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         material.material.perceptual_roughness = mix(rough,0.31,film);
         material.N = normalize(n - mix(0.009,0.003,film) * visibility * grad);
     }
-#endif
+}
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(material,apply_pbr_lighting(material));
     return out;

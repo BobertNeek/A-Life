@@ -21,7 +21,7 @@ struct ShingleDetail {
 
 impl MaterialExtension for ShingleDetail {
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_shingle.wgsl".into()
+        "shaders/island_shingle.wesl".into()
     }
 }
 

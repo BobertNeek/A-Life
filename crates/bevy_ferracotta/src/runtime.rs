@@ -356,7 +356,7 @@ pub(crate) fn attachment_transform(
 }
 
 fn release_visual(
-    event: On<Remove, CreatureBlueprintComponent>,
+    event: On<Remove<CreatureBlueprintComponent>>,
     rigs: Query<&CreatureVisualRig>,
     mut commands: Commands,
 ) {

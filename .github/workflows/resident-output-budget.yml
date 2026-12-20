@@ -9,6 +9,7 @@ on:
       - 'crates/alife_game_app/src/foundation_training*/**'
       - '.github/workflows/resident-output-budget.yml'
       - 'Cargo.*'
+      - 'rust-toolchain.toml'
 permissions:
   contents: read
 
@@ -24,10 +25,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: clippy
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p alife_storage
       - run: cargo clippy --locked -p alife_storage --all-targets -- -D warnings
   quota-native:
@@ -43,10 +42,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-          components: clippy
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: native-output-budget

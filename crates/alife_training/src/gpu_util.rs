@@ -207,7 +207,10 @@ pub(crate) fn submit_and_map_read<R>(
     {
         return Err(TrainingError::GpuSubmission);
     }
-    let mapped = staging.slice(..bytes).get_mapped_range();
+    let mapped = staging.slice(..bytes).get_mapped_range().map_err(|_| {
+        staging.unmap();
+        TrainingError::GpuSubmission
+    })?;
     let result = decode(&mapped);
     drop(mapped);
     staging.unmap();

@@ -3,12 +3,10 @@ use super::*;
 use bevy::{
     camera::primitives::MeshAabb,
     light::NotShadowCaster,
+    material::OpaqueRendererMethod,
     mesh::{skinning::SkinnedMesh, MeshTag},
-    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, OpaqueRendererMethod},
-    render::{
-        alpha::AlphaMode,
-        render_resource::{AsBindGroup, ShaderType, TextureFormat},
-    },
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
+    render::render_resource::{AsBindGroup, ShaderType, TextureFormat},
     shader::ShaderRef,
 };
 
@@ -40,12 +38,12 @@ pub(super) struct FaceMeshes {
 }
 impl FaceMeshes {
     fn clearance(&self, meshes: &Assets<Mesh>) -> [FurClearance; 3] {
-        let nose = self.nose.as_ref().and_then(|m| meshes.get(m)).and_then(MeshAabb::compute_aabb);
+        let nose = self.nose.as_ref().and_then(|m| meshes.get(m)).and_then(MeshAabb::get_aabb);
         let pad = Vec3::new(0.030, 0.028, 0.053);
         let mut eyes = [None; 2];
         if let Some((bounds, pos)) = self.corneas.as_ref().and_then(|h| {
             let m = meshes.get(h)?;
-            Some((m.compute_aabb()?, m.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?))
+            Some((m.get_aabb()?, m.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?))
         }) {
             let (mut min, mut max) = ([Vec3::splat(f32::INFINITY); 2], [Vec3::splat(f32::NEG_INFINITY); 2]);
             for &p in pos {
@@ -84,10 +82,10 @@ struct ShellExtension {
 }
 impl MaterialExtension for ShellExtension {
     fn vertex_shader() -> ShaderRef {
-        "shaders/hearthling_shell.wgsl".into()
+        "shaders/hearthling_shell.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
-        "shaders/hearthling_shell.wgsl".into()
+        "shaders/hearthling_shell.wesl".into()
     }
     fn enable_prepass() -> bool {
         false
@@ -131,7 +129,7 @@ pub(super) fn install(app: &mut App, flow: Handle<Image>, thinness_and_length: H
 }
 
 fn layer_tag(wet: u32, layer: usize, fade: f32) -> MeshTag {
-    MeshTag(wet | (((layer + 1) as u32) << 8) | (((fade * 255.).round() as u32) << 12))
+    MeshTag::new(wet | (((layer + 1) as u32) << 8) | (((fade * 255.).round() as u32) << 12))
 }
 fn fade_at(d: f32) -> f32 {
     1. - island::atmosphere::smooth(FULL_DISTANCE, END_DISTANCE, d)
@@ -199,7 +197,7 @@ fn update(
                 }
                 continue;
             }
-            let tag = layer_tag(wetness.0, layer, fade);
+            let tag = layer_tag(wetness.value, layer, fade);
             if let Some(mut cur) = slot.and_then(|id| layers.get_mut(id).ok()) {
                 cur.set_if_neq(tag);
                 continue;
@@ -250,7 +248,7 @@ fn update(
 #[cfg(test)]
 #[test]
 fn shell_tags_shadow_policy_and_distance_budget_work() {
-    let tag = layer_tag(113, 7, 0.5).0;
+    let tag = layer_tag(113, 7, 0.5).value;
     assert_eq!(
         (tag & 255, (tag >> 8) & 15, (tag >> 12) & 255, fade_at(FULL_DISTANCE), fade_at(END_DISTANCE)),
         (113, 8, 128, 1., 0.)

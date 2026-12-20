@@ -19,7 +19,7 @@ use bevy::{
     window::{PrimaryWindow, Window},
 };
 
-use super::{MenuState, Screen};
+use super::{MenuState, Screen, UiPointer};
 use crate::{
     player_settings::{
         transform_color_rgb, AnisotropicLevel, AntiAliasingMode, AspectRatioMode, AutoSaveFrequency,
@@ -755,7 +755,7 @@ fn spawn_labeled_btn(
         .spawn((
             extra,
             SettingsAccessNode,
-            Interaction::None,
+            UiPointer::None,
             FocusPolicy::Block,
             accessibility,
             btn_node(height),
@@ -1065,7 +1065,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 SettingsModalOverlay,
                 SettingsModalNode,
                 SettingsAccessNode,
-                Interaction::None,
+                UiPointer::None,
                 FocusPolicy::Block,
                 acc_node(Role::GenericContainer, "Confirmation Dialog Overlay"),
                 Node {
@@ -1152,8 +1152,8 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
         SettingsRow(idx),
         SettingsRowMember(idx),
         SettingsAccessNode,
-        Interaction::None,
-        FocusPolicy::Pass,
+        UiPointer::None,
+        bevy::picking::Pickable { should_block_lower: false, ..default() },
         acc_node(Role::GenericContainer, ""),
         Node {
             width: Val::Percent(100.0),
@@ -1247,7 +1247,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         SettingsRowValueText(idx),
                         SettingsRowMember(idx),
                         Node { width: Val::Px(64.0), flex_shrink: 0.0, ..default() },
-                        TextLayout::new_with_no_wrap().with_justify(Justify::Right),
+                        TextLayout::no_wrap().with_justify(Justify::Right),
                         Text::new(""),
                         TextFont::from_font_size(12.0),
                         TextColor(ink::PORCELAIN),
@@ -1257,7 +1257,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         SettingsSliderTrack(idx),
                         SettingsRowMember(idx),
                         SettingsAccessNode,
-                        Interaction::None,
+                        UiPointer::None,
                         FocusPolicy::Block,
                         acc_node(Role::Slider, "Slider"),
                         Node {
@@ -1286,7 +1286,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         SettingsRowMuteBtn(idx),
                         SettingsRowMember(idx),
                         SettingsAccessNode,
-                        Interaction::None,
+                        UiPointer::None,
                         FocusPolicy::Block,
                         acc_node(Role::Switch, "Mute Bus"),
                         Node { width: Val::Px(66.0), ..btn_node(24.0) },
@@ -1679,9 +1679,9 @@ fn pressed_control<T: Component>(world: &mut World, left_pressed: bool) -> Optio
         return None;
     }
     world
-        .query::<(&T, Ref<Interaction>)>()
+        .query::<(&T, Ref<UiPointer>)>()
         .iter(world)
-        .find_map(|(c, i)| (i.is_changed() && *i == Interaction::Pressed).then_some(c))
+        .find_map(|(c, i)| (i.is_changed() && *i == UiPointer::Pressed).then_some(c))
 }
 
 fn requested_control<T: Component>(world: &World, target: u64) -> Option<&T> {
@@ -1750,7 +1750,7 @@ pub(super) fn handle_input(world: &mut World) {
                         cursors
                             .accessible_reader
                             .read(m)
-                            .map(|r| (r.0.target.0, r.0.action, r.0.data.clone()))
+                            .map(|r| (r.0.target_node.0, r.0.action, r.0.data.clone()))
                             .collect()
                     })
                     .unwrap_or_default()
@@ -1794,9 +1794,9 @@ pub(super) fn handle_input(world: &mut World) {
     let bind_click = pressed_control::<SettingsRowBindBtn>(world, left_pressed).map(|b| (b.index, b.slot));
     let slider_pressed_row = pressed_control::<SettingsSliderTrack>(world, left_pressed).map(|s| s.0);
     let row_hovered = world
-        .query::<(&SettingsRow, &Interaction)>()
+        .query::<(&SettingsRow, &UiPointer)>()
         .iter(world)
-        .find_map(|(r, i)| (*i != Interaction::None).then_some(r.0));
+        .find_map(|(r, i)| (*i != UiPointer::None).then_some(r.0));
 
     let mut ui = world.remove_resource::<SettingsUiState>().unwrap_or_default();
     let mut audio = world.remove_resource::<AudioEventQueue>();
@@ -2775,9 +2775,9 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
 
     world.remove_resource::<SettingsHidden>();
     let hovered_button = world
-        .query_filtered::<(Entity, &Interaction), Or<(With<SettingsTabBtn>, With<SettingsFooterBtn>)>>()
+        .query_filtered::<(Entity, &UiPointer), Or<(With<SettingsTabBtn>, With<SettingsFooterBtn>)>>()
         .iter(world)
-        .find_map(|(e, i)| (*i == Interaction::Hovered).then_some(e));
+        .find_map(|(e, i)| (*i == UiPointer::Hovered).then_some(e));
 
     if let (Some(ui), Some(ps)) = (world.get_resource::<SettingsUiState>(), world.get_resource::<PlayerSettingsState>())
     {
@@ -3015,7 +3015,7 @@ fn sync_open_settings(
     // 3. Tabs & Banner
     let focus_border = if high_contrast { Color::WHITE } else { ink::JADE };
     for (btn, int, mut node, mut bg, mut border) in world
-        .query::<(&SettingsTabBtn, &Interaction, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
+        .query::<(&SettingsTabBtn, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
         .iter_mut(world)
     {
         node.height = Val::Px(if tiny { 20.0 } else { 28.0 });
@@ -3023,7 +3023,7 @@ fn sync_open_settings(
         let active_tab = btn.0 == ui.tab;
         bg.set_if_neq(BackgroundColor(if active_tab {
             Color::srgb(0.10, 0.34, 0.31)
-        } else if *int == Interaction::Hovered {
+        } else if *int == UiPointer::Hovered {
             Color::srgb(0.16, 0.28, 0.30)
         } else {
             ink::WELL
@@ -3031,7 +3031,7 @@ fn sync_open_settings(
         border.set_if_neq(if active_tab { BorderColor::all(focus_border) } else { ink::bevel(true) });
     }
     for mut font in world.query_filtered::<&mut TextFont, With<SettingsTabBtnLabel>>().iter_mut(world) {
-        font.font_size = if tiny { 9.5 } else { 11.5 * text_scale };
+        font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
     }
 
     let save_err = settings_opt.and_then(|s| s.save_error_notice.as_deref());
@@ -3063,7 +3063,7 @@ fn sync_open_settings(
 
     // 4. Visible Rows
     for (row, int, mut node, mut bg, mut border) in
-        world.query::<(&SettingsRow, &Interaction, &mut Node, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+        world.query::<(&SettingsRow, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
         let show = row.0 < rows.len();
         set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
@@ -3073,7 +3073,7 @@ fn sync_open_settings(
         let focused = ui.focus_zone == FocusZone::Rows && ui.selected_row == row.0;
         bg.set_if_neq(BackgroundColor(if focused {
             Color::srgb(0.14, 0.24, 0.28)
-        } else if *int != Interaction::None {
+        } else if *int != UiPointer::None {
             Color::srgb(0.11, 0.19, 0.22)
         } else {
             ink::WELL
@@ -3085,7 +3085,7 @@ fn sync_open_settings(
     {
         if let Some(&sid) = rows.get(lbl.0) {
             set_text_if_changed(&mut text, meta(sid).title);
-            font.font_size = if tiny { 10.5 } else { 12.5 * text_scale };
+            font.font_size = bevy::text::FontSize::Px(if tiny { 10.5 } else { 12.5 * text_scale });
             color.set_if_neq(TextColor(if high_contrast { Color::WHITE } else { ink::PORCELAIN }));
         }
     }
@@ -3222,7 +3222,7 @@ fn sync_open_settings(
         world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorTitle>>().iter_mut(world)
     {
         set_text_if_changed(&mut t, &format!("{}  [{}]", im.title, im.apply_mode.label()));
-        f.font_size = if tiny { 11.0 } else { 13.5 * text_scale };
+        f.font_size = bevy::text::FontSize::Px(if tiny { 11.0 } else { 13.5 * text_scale });
     }
     for (mut t, mut c) in
         world.query_filtered::<(&mut Text, &mut TextColor), With<SettingsInspectorImpact>>().iter_mut(world)
@@ -3237,7 +3237,7 @@ fn sync_open_settings(
         world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorDesc>>().iter_mut(world)
     {
         set_text_if_changed(&mut t, im.description);
-        f.font_size = if tiny { 9.5 } else { 11.5 * text_scale };
+        f.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
     }
     let bright_offset = ((f32::from(active.display.brightness_percent) - 50.0) / 50.0) * 0.14;
     for (sw, mut bg) in world.query::<(&SettingsCalibSwatch, &mut BackgroundColor)>().iter_mut(world) {
@@ -3271,7 +3271,8 @@ fn sync_open_settings(
             SubtitlesMode::FullWithTranslation => format!("{prefix}\"chirp-warm\" — \"Looking for berries.\""),
         };
         set_text_if_changed(&mut text, &next);
-        font.font_size = (active.interface.subtitle_text_size.font_px() * 0.68).clamp(10.0, 18.0);
+        font.font_size =
+            bevy::text::FontSize::Px((active.interface.subtitle_text_size.font_px() * 0.68).clamp(10.0, 18.0));
         color.set_if_neq(TextColor(if high_contrast {
             Color::WHITE
         } else {
@@ -3302,7 +3303,7 @@ fn sync_open_settings(
         set_text_if_changed(&mut leg, &next);
     }
     for (fbtn, int, mut node, mut bg, mut border) in world
-        .query::<(&SettingsFooterBtn, &Interaction, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
+        .query::<(&SettingsFooterBtn, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
         .iter_mut(world)
     {
         node.height = Val::Px(if tiny { 22.0 } else { 32.0 });
@@ -3310,7 +3311,7 @@ fn sync_open_settings(
         let focused = ui.focus_zone == FocusZone::Footer && ui.selected_footer == fbtn.1;
         bg.set_if_neq(BackgroundColor(if fbtn.0 == FooterAction::Apply && dirty {
             Color::srgb(0.18, 0.42, 0.36)
-        } else if *int == Interaction::Hovered || focused {
+        } else if *int == UiPointer::Hovered || focused {
             Color::srgb(0.16, 0.27, 0.30)
         } else {
             ink::WELL
@@ -3335,7 +3336,7 @@ fn sync_open_settings(
                 FooterAction::Back => "Back",
             },
         );
-        font.font_size = if tiny { 10.0 } else { 12.5 * text_scale };
+        font.font_size = bevy::text::FontSize::Px(if tiny { 10.0 } else { 12.5 * text_scale });
     }
     for mut node in world.query_filtered::<&mut Node, With<SettingsModalOverlay>>().iter_mut(world) {
         set_display_if_changed(&mut node, if ui.active_modal.is_some() { Display::Flex } else { Display::None });
@@ -3406,9 +3407,7 @@ fn sync_open_settings(
     };
     world.init_resource::<InputFocus>();
     let mut input_focus = world.resource_mut::<InputFocus>();
-    if input_focus.0 != focus_target {
-        input_focus.0 = focus_target;
-    }
+    crate::production_voxel_renderer::set_input_focus(&mut input_focus, focus_target);
 }
 
 #[cfg(test)]
@@ -3513,7 +3512,7 @@ mod tests {
         let panel = w.query::<(Entity, &MenuPanel)>().iter(w).find(|(_, p)| p.0 == Screen::Settings).unwrap().0;
         let mut controls = w.query_filtered::<&AccessibilityNode, With<SettingsAccessNode>>();
         w.run_system_cached(adapt_layout).unwrap();
-        let first_focus = w.resource::<InputFocus>().0.unwrap();
+        let first_focus = w.resource::<InputFocus>().get().unwrap();
         assert!(controls.iter(w).any(|a| !a.is_hidden()));
 
         // Input-only state mutations must not dirty layout nodes
@@ -3529,7 +3528,7 @@ mod tests {
         // Focus moves on selection change
         w.resource_mut::<SettingsUiState>().selected_row = 1;
         w.run_system_cached(adapt_layout).unwrap();
-        assert_ne!(w.resource::<InputFocus>().0.unwrap(), first_focus);
+        assert_ne!(w.resource::<InputFocus>().get().unwrap(), first_focus);
 
         // Closed menu stays hidden & idle until resize/reopen
         w.resource_mut::<MenuState>().screen = Screen::Closed;
@@ -3773,7 +3772,8 @@ mod tests {
             .0;
         app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(accesskit::ActionRequest {
             action: AccessibleAction::Click,
-            target: accesskit::NodeId(audio_tab.to_bits()),
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(audio_tab.to_bits()),
             data: None,
         }));
         step(&mut app);
@@ -3789,7 +3789,8 @@ mod tests {
             .0;
         app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(accesskit::ActionRequest {
             action: AccessibleAction::SetValue,
-            target: accesskit::NodeId(slider.to_bits()),
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(slider.to_bits()),
             data: Some(accesskit::ActionData::NumericValue(37.0)),
         }));
         step(&mut app);

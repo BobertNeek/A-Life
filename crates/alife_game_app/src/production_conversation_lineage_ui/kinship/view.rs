@@ -70,7 +70,7 @@ fn person(world: &mut World, parent: Entity, m: &Member, portrait_h: Option<f32>
         ChildOf(parent),
     ));
     if !focal {
-        entity.insert((Interaction::None, FocusPolicy::Block, Control::Visit(m.id)));
+        entity.insert((UiPointer::None, FocusPolicy::Block, Control::Visit(m.id)));
     }
     let medal = entity.id();
     let id = if focal {
@@ -133,7 +133,7 @@ pub(super) fn draw(world: &mut World) {
         let back =
             world.query::<(Entity, &Control)>().iter(world).find_map(|(e, c)| (*c == Control::Open).then_some(e));
         if let Some(mut focus) = world.get_resource_mut::<InputFocus>() {
-            focus.0 = back;
+            crate::production_voxel_renderer::set_input_focus(&mut focus, back);
         }
         return;
     }
@@ -142,7 +142,7 @@ pub(super) fn draw(world: &mut World) {
     let can_promote = st.album.as_ref().is_some_and(|a| {
         st.archived.contains_key(&a.focus)
             || world
-                .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+                .get_non_send::<ProductionGpuBrainRuntimeResource>()
                 .is_some_and(|rt| menu::breed_eligible(&rt.runtime, a.focus).is_some())
     });
     let root = world
@@ -157,7 +157,7 @@ pub(super) fn draw(world: &mut World) {
                 justify_content: JustifyContent::Center,
                 ..default()
             },
-            Interaction::None,
+            UiPointer::None,
             RelativeCursorPosition::default(),
             FocusPolicy::Block,
             GlobalZIndex(95),
@@ -199,7 +199,7 @@ pub(super) fn draw(world: &mut World) {
                 Control::Tab(tab),
                 a,
                 FocusPolicy::Block,
-                Interaction::None,
+                UiPointer::None,
                 ChildOf(tabs),
                 Node {
                     padding: UiRect::axes(Val::Px(12.), Val::Px(4.)),
@@ -217,7 +217,7 @@ pub(super) fn draw(world: &mut World) {
             state.controls.clear();
             tab_order(w, panel, &mut state.controls);
             if let Some(mut focus) = w.get_resource_mut::<InputFocus>() {
-                focus.set(close);
+                focus.set(close, bevy::input_focus::FocusCause::Navigated);
             }
             state.root = Some(root);
             return;
@@ -297,7 +297,7 @@ pub(super) fn draw(world: &mut World) {
             .and_then(|c| state.controls.iter().copied().find(|e| w.get::<Control>(*e) == Some(&c)))
             .unwrap_or(close);
         if let Some(mut focus) = w.get_resource_mut::<InputFocus>() {
-            focus.set(desired);
+            focus.set(desired, bevy::input_focus::FocusCause::Navigated);
         }
         state.root = Some(root);
     });
@@ -317,7 +317,7 @@ fn promotion_control(world: &mut World, parent: Entity, action: Control, text: &
             action,
             access,
             FocusPolicy::Block,
-            Interaction::None,
+            UiPointer::None,
             ChildOf(parent),
             Node {
                 padding: UiRect::axes(Val::Px(12.), Val::Px(6.)),
@@ -360,8 +360,8 @@ fn draw_chronicle(world: &mut World, panel: Entity, c: &ColonyChronicle) {
         let mut en = ui_kit::row(8., AlignItems::Center, JustifyContent::SpaceBetween);
         en.width = Val::Percent(100.);
         let entry = world.spawn((en, ChildOf(container))).id();
-        world.spawn((paper::text(title, 12.), TextLayout::new_with_no_wrap(), ChildOf(entry)));
-        world.spawn((paper::text(value, 12.), TextLayout::new_with_no_wrap(), ChildOf(entry)));
+        world.spawn((paper::text(title, 12.), TextLayout::no_wrap(), ChildOf(entry)));
+        world.spawn((paper::text(value, 12.), TextLayout::no_wrap(), ChildOf(entry)));
     }
 }
 

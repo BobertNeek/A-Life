@@ -122,7 +122,7 @@ pub(in crate::production_voxel_renderer) fn smooth(low: f32, high: f32, value: f
 pub(in crate::production_voxel_renderer) fn world_climate(world: &World) -> Option<IslandClimate> {
     #[cfg(feature = "gpu-runtime")]
     {
-        match world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
+        match world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
             Some(rt) => rt.runtime.world().island_climate(),
             None => world.get_resource::<crate::bevy_shell::LastCommittedIslandClimate>().and_then(|c| c.0),
         }
@@ -276,8 +276,8 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     for (mut dl, mut pose, sun) in world.query::<(&mut DirectionalLight, &mut Transform, &TerrainSun)>().iter_mut(world)
     {
         let shadows = sun.enabled && near_shadows && weather.rain() < 0.96;
-        if dl.color != light.sun || dl.illuminance != light.lux || dl.shadows_enabled != shadows {
-            (dl.color, dl.illuminance, dl.shadows_enabled) = (light.sun, light.lux, shadows);
+        if dl.color != light.sun || dl.illuminance != light.lux || dl.shadow_maps_enabled != shadows {
+            (dl.color, dl.illuminance, dl.shadow_maps_enabled) = (light.sun, light.lux, shadows);
         }
         let rot = Transform::from_translation(light.position).looking_at(Vec3::ZERO, Vec3::Y).rotation;
         if pose.rotation != rot {
@@ -294,7 +294,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         if !island.terrain_roughness.is_empty() && island.wet != raining {
             let mut mats = world.resource_mut::<Assets<StandardMaterial>>();
             for (h, dry) in &island.terrain_roughness {
-                if let Some(m) = mats.get_mut(h) {
+                if let Some(mut m) = mats.get_mut(h) {
                     m.perceptual_roughness = if raining { (dry * 0.65).max(0.34) } else { *dry };
                 }
             }

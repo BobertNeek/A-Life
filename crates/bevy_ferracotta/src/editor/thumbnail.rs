@@ -31,7 +31,7 @@ impl Preview {
                 .clamp(Vec3::ZERO, Vec3::ONE),
             );
         }
-        self.triangles.extend(m.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| start + i as usize)));
+        self.triangles.extend(m.indices.as_chunks::<3>().0.iter().map(|tri| tri.map(|i| start + i as usize)));
     }
 
     fn render(mut self, size: usize, backdrop: Option<&StudioTheme>) -> Vec<u8> {
@@ -51,7 +51,7 @@ impl Preview {
             let dark = theme::v(style.backdrop);
             let halo = theme::v(style.halo);
             let floor = theme::v(style.floor);
-            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let uv = Vec2::new((i % size) as f32, (i / size) as f32) / size as f32;
                 let light = (1. - uv.distance_squared(Vec2::new(0.51, 0.446)) * 2.68).max(0.).powi(3);
                 let ground = ((uv.y - 0.75) * 8.).clamp(0., 1.) * (1. - (uv.x - 0.5).abs() * 1.6);
@@ -265,9 +265,9 @@ fn catalog_and_cards_have_visible_content() {
     let registry = CreaturePartRegistry::starter();
     for d in registry.catalog.iter() {
         let rgba = part(d, 64);
-        let pixels = rgba.chunks_exact(4).filter(|p| p[3] != 0).count();
+        let pixels = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count();
         assert!(pixels > 30, "empty thumbnail for {}", d.id);
     }
     let rgba = portrait(&CreatureBlueprint::preset_biped(), 96, None);
-    assert!(rgba.chunks_exact(4).filter(|p| p[3] != 0).count() > 500);
+    assert!(rgba.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count() > 500);
 }

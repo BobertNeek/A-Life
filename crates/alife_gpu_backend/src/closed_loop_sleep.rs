@@ -1516,7 +1516,10 @@ pub(crate) fn read_gpu_word_ranges(
         readback.unmap();
         return Err(ScaffoldContractError::NeuralBackendUnavailable);
     }
-    let mapped = readback.slice(..size).get_mapped_range();
+    let mapped = readback.slice(..size).get_mapped_range().map_err(|_| {
+        readback.unmap();
+        ScaffoldContractError::NeuralBackendUnavailable
+    })?;
     let result = destinations
         .iter()
         .map(|range| bytemuck::cast_slice::<u8, u32>(&mapped[range.start as usize..range.end as usize]).to_vec())

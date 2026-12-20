@@ -1,7 +1,7 @@
 //! Procedural seamless 192x192 PBR textures + embedded triplanar surface & volumetric fur-shell shaders.
 //!
 //! Zero external image or shader files are required on disk, making `bevy_ferracotta`
-//! cleanly drop-in for any Bevy 0.18 project.
+//! cleanly drop-in for any Bevy 0.20.1 project.
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -11,10 +11,7 @@ use bevy::{
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
-    render::{
-        alpha::AlphaMode,
-        render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
-    },
+    render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
     shader::{Shader, ShaderRef},
 };
 use ferracotta_core::{CoatAppearance, SurfaceTexture};
@@ -91,8 +88,8 @@ pub struct CreatureTextureLibrary {
 }
 
 pub fn install_surface_materials(app: &mut App) {
-    load_internal_asset!(app, SURFACE_SHADER_HANDLE, "shaders/creature_surface.wgsl", Shader::from_wgsl);
-    load_internal_asset!(app, FUR_SHELL_SHADER_HANDLE, "shaders/creature_fur_shell.wgsl", Shader::from_wgsl);
+    load_internal_asset!(app, SURFACE_SHADER_HANDLE, "shaders/creature_surface.wesl", Shader::from_wesl);
+    load_internal_asset!(app, FUR_SHELL_SHADER_HANDLE, "shaders/creature_fur_shell.wesl", Shader::from_wesl);
 
     app.add_plugins((
         MaterialPlugin::<CreatureSurfaceMaterial>::default(),

@@ -185,8 +185,8 @@ impl Wakes<'_, '_> {
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
         };
         if let Ok((handle, mut visible, mut aabb)) = self.wake.single_mut() {
-            if let Some(mesh) = meshes.get_mut(&handle.0) {
-                write(mesh);
+            if let Some(mut mesh) = meshes.get_mut(&handle.0) {
+                write(&mut mesh);
                 *aabb = bounds;
                 visible.set_if_neq(Visibility::Inherited);
             }

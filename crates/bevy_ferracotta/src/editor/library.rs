@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(reopened.last, 1);
         let (_, saved, pixels) = reopened.tiles.iter().find(|tile| tile.0 == first).unwrap();
         assert_eq!(saved, &item);
-        assert!(pixels.chunks_exact(4).any(|c| c[3] > 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|c| c[3] > 0));
         let mine = folder(&base).join(format!("{first}.fpart"));
         fs::write(&mine, b"keep").unwrap();
         assert!(store(&base, &item).is_err());

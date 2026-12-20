@@ -41,7 +41,10 @@ fn decode_readback<T>(
     decode: impl FnOnce(&[u32]) -> Result<T, GpuClosedLoopError>,
 ) -> Result<T, GpuClosedLoopError> {
     let result = {
-        let view = buffer.slice(..bytes).get_mapped_range();
+        let view = buffer.slice(..bytes).get_mapped_range().map_err(|_| {
+            buffer.unmap();
+            GpuClosedLoopError::SubmissionFailed
+        })?;
         decode(bytemuck::cast_slice(&view))
     };
     buffer.unmap();

@@ -107,9 +107,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, debug: bool)
         || world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
     let seen = (!blocked)
         .then(|| {
-            world
-                .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-                .and_then(|r| sighting(r.runtime.world(), last))
+            world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| sighting(r.runtime.world(), last))
         })
         .flatten();
     sync_mark(world, seen.as_ref());

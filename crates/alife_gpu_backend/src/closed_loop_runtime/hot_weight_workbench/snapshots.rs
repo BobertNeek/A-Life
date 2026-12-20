@@ -448,7 +448,11 @@ impl GpuClosedLoopBackend {
             self.mark_device_lost();
             return Err(WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable));
         }
-        let mapped = buffer.slice(..).get_mapped_range();
+        let mapped = buffer.slice(..).get_mapped_range().map_err(|_| {
+            buffer.unmap();
+            self.mark_device_lost();
+            WorkbenchGpuError::BackendLost(ScaffoldContractError::NeuralBackendUnavailable)
+        })?;
         let words = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         buffer.unmap();

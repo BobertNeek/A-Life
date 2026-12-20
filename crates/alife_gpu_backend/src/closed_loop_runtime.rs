@@ -198,7 +198,10 @@ impl GpuTimestampResources {
     }
 
     fn read_range(&self) -> Result<(u64, u64), ScaffoldContractError> {
-        let mapped = self.readback_buffer.slice(..GPU_TIMESTAMP_READBACK_BYTES).get_mapped_range();
+        let mapped = self.readback_buffer.slice(..GPU_TIMESTAMP_READBACK_BYTES).get_mapped_range().map_err(|_| {
+            self.readback_buffer.unmap();
+            ScaffoldContractError::GpuTimestampQueryUnavailable
+        })?;
         let bytes: &[u8] = &mapped;
         let begin = u64::from_le_bytes(
             bytes[0..8].try_into().map_err(|_| ScaffoldContractError::GpuTimestampQueryUnavailable)?,
@@ -1169,13 +1172,14 @@ fn canonical_feature_digest(requested: wgpu::Features, enabled: wgpu::Features) 
     digest.finish256()
 }
 
-fn canonical_limit_words_for_test(limits: &wgpu::Limits) -> [u64; 51] {
+fn canonical_limit_words(limits: &wgpu::Limits) -> [u64; 57] {
     [
         u64::from(limits.max_texture_dimension_1d),
         u64::from(limits.max_texture_dimension_2d),
         u64::from(limits.max_texture_dimension_3d),
         u64::from(limits.max_texture_array_layers),
         u64::from(limits.max_bind_groups),
+        u64::from(limits.max_bind_groups_plus_vertex_buffers),
         u64::from(limits.max_bindings_per_bind_group),
         u64::from(limits.max_dynamic_uniform_buffers_per_pipeline_layout),
         u64::from(limits.max_dynamic_storage_buffers_per_pipeline_layout),
@@ -1206,8 +1210,10 @@ fn canonical_limit_words_for_test(limits: &wgpu::Limits) -> [u64; 51] {
         u64::from(limits.max_compute_workgroups_per_dimension),
         u64::from(limits.max_immediate_size),
         u64::from(limits.max_non_sampler_bindings),
-        u64::from(limits.max_task_mesh_workgroup_total_count),
-        u64::from(limits.max_task_mesh_workgroups_per_dimension),
+        u64::from(limits.max_task_workgroup_total_count),
+        u64::from(limits.max_task_workgroups_per_dimension),
+        u64::from(limits.max_mesh_workgroup_total_count),
+        u64::from(limits.max_mesh_workgroups_per_dimension),
         u64::from(limits.max_task_invocations_per_workgroup),
         u64::from(limits.max_task_invocations_per_dimension),
         u64::from(limits.max_mesh_invocations_per_workgroup),
@@ -1221,12 +1227,15 @@ fn canonical_limit_words_for_test(limits: &wgpu::Limits) -> [u64; 51] {
         u64::from(limits.max_blas_geometry_count),
         u64::from(limits.max_tlas_instance_count),
         u64::from(limits.max_acceleration_structures_per_shader_stage),
+        u64::from(limits.max_buffers_and_acceleration_structures_per_shader_stage),
         u64::from(limits.max_multiview_view_count),
+        u64::from(limits.max_ray_dispatch_count),
+        u64::from(limits.max_ray_recursion_depth),
     ]
 }
 
 fn canonical_limits_digest(limits: &wgpu::Limits) -> [u64; 4] {
-    let words = canonical_limit_words_for_test(limits);
+    let words = canonical_limit_words(limits);
     let mut digest = CanonicalDigestBuilder::new(GPU_LIMITS_DIGEST_DOMAIN);
     digest.write_sequence_len(words.len());
     for word in words {
@@ -5758,6 +5767,27 @@ impl GpuDeviceFactory for SoftwareAdapterGpuFactory {
 #[cfg(test)]
 mod task7_private_tests {
     use super::*;
+
+    #[test]
+    fn hardware_identity_distinguishes_independent_gpu_limits() {
+        let base = wgpu::Limits::default();
+        let mut digests = BTreeSet::from([canonical_limits_digest(&base)]);
+        // A changed adapter capability must not look like a different change, or go unnoticed.
+        for change in [
+            |l: &mut wgpu::Limits| l.max_bind_groups_plus_vertex_buffers ^= 1,
+            |l: &mut wgpu::Limits| l.max_task_workgroup_total_count ^= 1,
+            |l: &mut wgpu::Limits| l.max_task_workgroups_per_dimension ^= 1,
+            |l: &mut wgpu::Limits| l.max_mesh_workgroup_total_count ^= 1,
+            |l: &mut wgpu::Limits| l.max_mesh_workgroups_per_dimension ^= 1,
+            |l: &mut wgpu::Limits| l.max_buffers_and_acceleration_structures_per_shader_stage ^= 1,
+            |l: &mut wgpu::Limits| l.max_ray_dispatch_count ^= 1,
+            |l: &mut wgpu::Limits| l.max_ray_recursion_depth ^= 1,
+        ] {
+            let mut limits = base.clone();
+            change(&mut limits);
+            assert!(digests.insert(canonical_limits_digest(&limits)));
+        }
+    }
 
     #[test]
     fn required_gpu_preflight_rejects_invalid_devices_masks_and_stale_layout() {

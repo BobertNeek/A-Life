@@ -66,7 +66,8 @@ fn cancel_or_escape_wins_send_and_edits_without_replay_into_a_reopened_draft() {
     let request = |app: &mut App, action: AccessibleAction, target: Entity, val: Option<&str>| {
         app.world_mut().write_message(ActionRequest(accesskit::ActionRequest {
             action,
-            target: accesskit::NodeId(target.to_bits()),
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(target.to_bits()),
             data: val.map(|v| ActionData::Value(v.into())),
         }));
     };
@@ -89,7 +90,7 @@ fn cancel_or_escape_wins_send_and_edits_without_replay_into_a_reopened_draft() {
                 .init_resource::<ButtonInput<MouseButton>>()
                 .add_message::<ActionRequest>();
             for c in CONTROLS {
-                app.world_mut().spawn((c, Interaction::None));
+                app.world_mut().spawn((c, UiPointer::None));
             }
             let entry = app.world_mut().spawn(ProductionSpeechEntryPanel).id();
             let find = |w: &mut World, c: Control| {

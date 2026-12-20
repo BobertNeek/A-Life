@@ -1,30 +1,30 @@
-#import bevy_pbr::{
+import bevy_pbr::render::{
     clustered_forward as clustering,
     forward_io::{Vertex, VertexOutput, FragmentOutput},
     mesh_functions,
-    mesh_view_bindings::{view, lights, clusterable_objects},
+    mesh_view_bindings::{view, lights, clustered_lights},
     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT},
     shadows::fetch_directional_shadow,
     skinning,
     view_transformations::position_world_to_clip,
-}
+};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var flow_map: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var flow_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var groom_details: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var detail_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var dye: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var dye_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var<uniform> pigment: vec4<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(107) var<uniform> authored_lengths: u32;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var flow_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var flow_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var groom_details: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var detail_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var dye: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var dye_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var<uniform> pigment: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var<uniform> authored_lengths: u32;
 
 struct FurClearance {
     center: vec4<f32>,
     radii: vec4<f32>,
 }
-@group(#{MATERIAL_BIND_GROUP}) @binding(108) var<uniform> face_clearance: array<FurClearance, 3>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var<uniform> face_clearance: array<FurClearance, 3>;
 
 fn protected_clearance(position: vec3<f32>, shape: FurClearance) -> f32 {
     let distance_from_center = length((position - shape.center.xyz) / shape.radii.xyz);
@@ -48,16 +48,17 @@ fn fur_depth(tag: u32) -> vec3<f32> {
 }
 
 @vertex
-fn vertex(in: Vertex) -> VertexOutput {
+fn vertex(raw: Vertex) -> VertexOutput {
+    let in = bevy_pbr::render::forward_io::decompress_vertex(raw, raw.instance_index);
     var out: VertexOutput;
     let model = mesh_functions::get_world_from_local(in.instance_index);
-#ifdef SKINNED
+@if(SKINNED) {
     let posed_model = skinning::skin_model(in.joint_indices, in.joint_weights, in.instance_index);
     let n = unit(skinning::skin_normals(posed_model, in.normal));
-#else
+} @else {
     let posed_model = model;
     let n = unit(mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index));
-#endif
+}
     let p = mesh_functions::mesh_position_local_to_world(posed_model, vec4(in.position, 1.0));
     let flow = textureSampleLevel(flow_map, flow_sampler, in.uv, 0.0).rgb;
     let details = textureSampleLevel(groom_details, detail_sampler, in.uv, 0.0).rgb;
@@ -75,12 +76,12 @@ fn vertex(in: Vertex) -> VertexOutput {
     let axis = select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(n.y) > 0.98);
     var t = unit(cross(axis, n));
     var sign = 1.0;
-#ifdef VERTEX_TANGENTS
+@if(VERTEX_TANGENTS) {
     let tang = mesh_functions::mesh_tangent_local_to_world(posed_model, in.tangent, in.instance_index);
     t = unit(tang.xyz - n * dot(n, tang.xyz));
     sign = tang.w;
     out.world_tangent = tang;
-#endif
+}
     let b = cross(n, t) * sign;
     let comb = unit(pattern.x * t + pattern.y * b);
     let gravity = vec3(0.0, -1.0, 0.0) + n * n.y;
@@ -89,16 +90,16 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.world_normal = n;
     out.position = position_world_to_clip(out.world_position.xyz);
     out.uv = in.uv;
-#ifdef VERTEX_UVS_B
+@if(VERTEX_UVS_B) {
     out.uv_b = in.uv_b;
-#endif
-#ifdef VERTEX_COLORS
+}
+@if(VERTEX_COLORS) {
     out.color = vec4(in.color.rgb, fur_clearance);
-#endif
+}
     out.instance_index = in.instance_index;
-#ifdef VISIBILITY_RANGE_DITHER
+@if(VISIBILITY_RANGE_DITHER) {
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, model[3]);
-#endif
+}
     return out;
 }
 
@@ -137,10 +138,10 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let grow = smoothstep(0.035, 0.40, min(groom.b, length_mask * 1.35));
     var coverage = strand_mask * uneven_tips * grow * fade;
     var albedo = textureSample(dye, dye_sampler, in.uv).rgb * pigment.rgb;
-#ifdef VERTEX_COLORS
+@if(VERTEX_COLORS) {
     albedo *= in.color.rgb;
     coverage *= in.color.a;
-#endif
+}
     // A longer travel path through the volume closes up the grazing gaps.
     let n = unit(in.world_normal);
     let v = unit(view.world_position - in.world_position.xyz);
@@ -161,17 +162,17 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         let l = key.direction_to_light;
         var shadow = 1.0;
         if (key.flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-            shadow = fetch_directional_shadow(0u, in.world_position + vec4(l * 0.012, 0.0), n, view_z);
+            shadow = fetch_directional_shadow(0u, in.world_position + vec4(l * 0.012, 0.0), n, view_z, in.position.xy);
         }
         let key_color = key.color.rgb * view.exposure * shadow;
         light += key_color * (0.12 + 0.29 * max(dot(n, l), 0.0));
         tip_light += key_color * pow(max(dot(-v, l), 0.0), 1.6);
     }
-    let cluster = clustering::fragment_cluster_index(in.position.xy, view_z, view.clip_from_view[3].w == 1.0);
+    let cluster = clustering::view_fragment_cluster_index(in.position.xy, view_z, view.clip_from_view[3].w == 1.0);
     let range = clustering::unpack_clusterable_object_index_ranges(cluster);
     let end = min(range.first_point_light_index_offset + 4u, range.first_spot_light_index_offset);
     for (var j = range.first_point_light_index_offset; j < end; j += 1u) {
-        let fire = clusterable_objects.data[clustering::get_clusterable_object_id(j)];
+        let fire = clustered_lights.data[clustering::get_clusterable_object_id(j)];
         let towards = fire.position_radius.xyz - in.world_position.xyz;
         let d2 = max(0.16, dot(towards, towards));
         let window = max(0.0, 1.0 - pow(d2 * fire.color_inverse_square_range.w, 2.0));

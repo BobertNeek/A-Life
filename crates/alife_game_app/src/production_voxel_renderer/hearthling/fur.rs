@@ -3,9 +3,10 @@ use super::*;
 use bevy::{
     image::ImageLoaderSettings,
     light::NotShadowCaster,
-    mesh::MeshTag,
-    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, OpaqueRendererMethod},
-    render::render_resource::AsBindGroup,
+    material::OpaqueRendererMethod,
+    mesh::{MeshTag, MeshVertexBufferLayoutRef},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin},
+    render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError},
     shader::ShaderRef,
 };
 
@@ -35,7 +36,20 @@ pub(super) struct HearthlingFurExtension {
 }
 impl MaterialExtension for HearthlingFurExtension {
     fn fragment_shader() -> ShaderRef {
-        "shaders/hearthling_fur.wgsl".into()
+        "shaders/hearthling_fur.wesl".into()
+    }
+
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        // Keep soft penumbrae where a single shadow texel covers a strip of ear or cheek.
+        if let Some(fragment) = &mut descriptor.fragment {
+            fragment.shader_defs.push("SHADOW_FILTER_METHOD_GAUSSIAN".into());
+        }
+        Ok(())
     }
 }
 
@@ -46,7 +60,7 @@ pub(super) struct Whisker {
 }
 impl MaterialExtension for Whisker {
     fn vertex_shader() -> ShaderRef {
-        "shaders/hearthling_whisker.wgsl".into()
+        "shaders/hearthling_whisker.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
         Self::vertex_shader()
@@ -73,7 +87,7 @@ pub(super) fn install(app: &mut App) {
     app.add_plugins((MaterialPlugin::<Coat>::default(), MaterialPlugin::<Vibrissa>::default()));
     let whiskers = app.world_mut().resource_mut::<Assets<Vibrissa>>().add(Vibrissa {
         base: StandardMaterial {
-            alpha_mode: bevy::render::alpha::AlphaMode::Blend,
+            alpha_mode: bevy::material::AlphaMode::Blend,
             double_sided: true,
             cull_mode: None,
             ..default()
@@ -81,7 +95,7 @@ pub(super) fn install(app: &mut App) {
         extension: Whisker { tint: Vec4::new(0.64, 0.52, 0.44, 1.) },
     });
     let server = app.world().resource::<AssetServer>();
-    let load_lin = |p| server.load_with_settings(p, |s: &mut ImageLoaderSettings| s.is_srgb = false);
+    let load_lin = |p| server.load_builder().with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false).load(p);
     let (flow, ear_thinness) =
         (load_lin("creatures/hearthling/groom/fur-flow.png"), load_lin("creatures/hearthling/groom/ear-sss.png"));
     super::shells::install(app, flow.clone(), ear_thinness.clone());
@@ -107,8 +121,8 @@ fn filter_images(
     let aniso = gfx.as_deref().map_or(8, |g| g.anisotropy_clamp);
     let coats = &mut *coats;
     coats.pending_mips.retain(|id, h| {
-        let Some(img) = images.get_mut(h) else { return true };
-        island::materials::filter_terrain_texture_with_anisotropy(img, aniso);
+        let Some(mut img) = images.get_mut(h) else { return true };
+        island::materials::filter_terrain_texture_with_anisotropy(&mut img, aniso);
         coats.filtered.insert(*id);
         false
     });
@@ -159,7 +173,7 @@ impl CoatAssets {
             base.perceptual_roughness = 0.83;
         }
         if guard_hairs {
-            base.alpha_mode = bevy::render::alpha::AlphaMode::Blend;
+            base.alpha_mode = bevy::material::AlphaMode::Blend;
             base.double_sided = true;
             base.cull_mode = None;
         }
@@ -207,7 +221,7 @@ impl CoatWetness {
         Self { pigments: p | (u32::from(a.ear_muzzle_trait.min(15) >> 1) << 29), ..default() }
     }
     pub(super) fn tag(&self) -> MeshTag {
-        MeshTag(self.pigments | (self.displayed * 255.).round() as u32)
+        MeshTag::new(self.pigments | (self.displayed * 255.).round() as u32)
     }
     pub(super) fn take_wet_shake_trigger(&mut self) -> bool {
         std::mem::take(&mut self.shake_pending)
@@ -279,7 +293,7 @@ pub(super) fn update_wetness(world: &mut World) {
             .collect();
         for child in meshes {
             if let Some(mut installed) = world.get_mut::<MeshTag>(child) {
-                installed.set_if_neq(MeshTag(tag.0));
+                installed.set_if_neq(MeshTag::new(tag.value));
             }
         }
     }
@@ -293,7 +307,7 @@ pub(super) fn guard_hair_lighting(commands: &mut Commands, entity: Entity) {
 #[test]
 fn coat_materials_pigment_tags_wetness_and_shake_work() {
     use alife_core::Tick;
-    use bevy::render::alpha::AlphaMode;
+    use bevy::material::AlphaMode;
     let mut assets = CoatAssets {
         whiskers: default(),
         flow: default(),
@@ -318,10 +332,10 @@ fn coat_materials_pigment_tags_wetness_and_shake_work() {
     for g in 0..16 {
         app_g.palette_family = g;
         let mut c = CoatWetness::new(app_g);
-        let p = c.tag().0 >> 8;
-        assert!(unique.insert(p) && c.tag().0 & 255 == 0);
+        let p = c.tag().value >> 8;
+        assert!(unique.insert(p) && c.tag().value & 255 == 0);
         c.sample(Tick::ZERO, 0., true, 0.1, 1.);
-        assert!(c.tag().0 >> 8 == p && c.tag().0 & 255 != 0);
+        assert!(c.tag().value >> 8 == p && c.tag().value & 255 != 0);
     }
     let mut ret = CoatWetness::default();
     ret.sample(Tick::ZERO, 1., true, 0.25, 0.1);
@@ -339,7 +353,7 @@ fn coat_materials_pigment_tags_wetness_and_shake_work() {
     let mut w = CoatWetness::default();
     w.sample(Tick::ZERO, 0., false, 0.25, 0.1);
     w.sample(Tick::new(1), 0.003, false, 0.25, 0.1);
-    assert!(w.wading && w.tag().0 > 0);
+    assert!(w.wading && w.tag().value > 0);
     let prev = w.displayed;
     w.sample(Tick::new(2), 0.002, false, 0.25, 0.1);
     assert!(!w.wading && w.displayed < prev);

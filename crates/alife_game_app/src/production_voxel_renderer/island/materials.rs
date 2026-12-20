@@ -3,15 +3,14 @@ use super::*;
 use alife_world::ISLAND_DAY_TICKS;
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::{NoFrustumCulling, VisibilityRange},
+    camera::{
+        visibility::{NoFrustumCulling, VisibilityRange},
+        Hdr,
+    },
     color::Mix,
     image::ImageSampler,
     pbr::{Material, MaterialPlugin},
-    render::{
-        alpha::AlphaMode,
-        render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
-        view::Hdr,
-    },
+    render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
     shader::{Shader, ShaderRef},
 };
 
@@ -54,7 +53,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     shoreline::install(app);
     hearthling::install_fur(app);
     app.add_systems(Last, refresh_range_indices).add_systems(PostUpdate, update_glow.after(super::atmosphere::sync));
-    let _shader = app.world().resource::<AssetServer>().load("shaders/island_sky_light.wgsl");
+    let _shader = app.world().resource::<AssetServer>().load("shaders/island_sky_light.wesl");
     app.insert_resource(SkyLibrary { _shader });
 }
 
@@ -81,10 +80,10 @@ struct Sky {
 }
 impl Material for Sky {
     fn vertex_shader() -> ShaderRef {
-        "shaders/island_sky.wgsl".into()
+        "shaders/island_sky.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_sky.wgsl".into()
+        "shaders/island_sky.wesl".into()
     }
     fn enable_shadows() -> bool {
         false
@@ -121,7 +120,7 @@ pub(super) struct Water {
 }
 impl Material for Water {
     fn fragment_shader() -> ShaderRef {
-        "shaders/island_water.wgsl".into()
+        "shaders/island_water.wesl".into()
     }
     fn alpha_mode(&self) -> AlphaMode {
         if self.kind == 0 {
@@ -173,7 +172,7 @@ const GLOW_ART: &[(&str, &[GlowMaterial])] = &[
 ];
 
 fn register_bank_depth(
-    added: On<Add, MeshMaterial3d<Water>>,
+    added: On<Add<MeshMaterial3d<Water>>>,
     materials: Option<Res<IslandMaterials>>,
     island: Option<Res<IslandAssets>>,
     mut parts: Query<(&MeshMaterial3d<Water>, &mut Mesh3d)>,
@@ -344,7 +343,8 @@ pub(super) fn mark_banks(
     water: &super::water_surface::BakedWater,
     surface: &alife_world::TerrainSurface,
 ) {
-    let Some(data) = images.get_mut(&mat.heights).and_then(|i| i.data.as_mut()) else { return };
+    let Some(mut image) = images.get_mut(&mat.heights) else { return };
+    let Some(data) = image.data.as_mut() else { return };
     for (cell, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if px[2] == 0 {
             continue;
@@ -410,7 +410,7 @@ pub(super) fn sync(world: &mut World, tick_of_day: u32, rain_mist: Vec2, horizon
     if lc {
         res.light = Some(light);
     }
-    if let Some(f) = world.resource_mut::<Assets<falls::Torrent>>().get_mut(&torrent) {
+    if let Some(mut f) = world.resource_mut::<Assets<falls::Torrent>>().get_mut(&torrent) {
         if qc {
             f.quality = wq;
         }
@@ -419,13 +419,13 @@ pub(super) fn sync(world: &mut World, tick_of_day: u32, rain_mist: Vec2, horizon
         }
     }
     if lc {
-        if let Some(s) = world.resource_mut::<Assets<Sky>>().get_mut(&sky) {
+        if let Some(mut s) = world.resource_mut::<Assets<Sky>>().get_mut(&sky) {
             s.light = light;
         }
     }
     let mut wa = world.resource_mut::<Assets<Water>>();
     for w in waters {
-        if let Some(a) = wa.get_mut(&w) {
+        if let Some(mut a) = wa.get_mut(&w) {
             if qc {
                 a.quality = wq;
             }
@@ -441,6 +441,7 @@ fn update_glow(
     gltfs: Option<Res<Assets<Gltf>>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut authored: Local<BTreeMap<AssetId<StandardMaterial>, LinearRgba>>,
+    mut pbr: GltfMaterials,
 ) {
     let (Some(island), Some(gltfs)) = (island, gltfs) else { return };
     let Some(light) = island.light else { return };
@@ -454,10 +455,11 @@ fn update_glow(
             _ => None,
         } {
             if let Some(id) = gltf.named_materials.get(n) {
+                let id = pbr.standard(id);
                 if materials.get(id).is_some_and(|m| {
                     m.metallic_roughness_texture.is_some() && (m.perceptual_roughness != r || m.metallic != mt)
                 }) {
-                    if let Some(m) = materials.get_mut(id) {
+                    if let Some(mut m) = materials.get_mut(id) {
                         (m.perceptual_roughness, m.metallic) = (r, mt);
                     }
                 }
@@ -465,11 +467,12 @@ fn update_glow(
         }
         for &(mat_name, dl, ev) in *recipes {
             let Some(id) = gltf.named_materials.get(mat_name) else { continue };
+            let id = pbr.standard(id);
             let Some(mat) = materials.get(id) else { continue };
             let (orig, k) = (*authored.entry(id.id()).or_insert(mat.emissive), dl + dark * (ev - dl));
             let glow = LinearRgba::rgb(orig.red * k, orig.green * k, orig.blue * k);
             if mat.emissive != glow {
-                if let Some(m) = materials.get_mut(id) {
+                if let Some(mut m) = materials.get_mut(id) {
                     m.emissive = glow;
                 }
             }

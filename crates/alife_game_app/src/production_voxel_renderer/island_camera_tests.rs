@@ -222,6 +222,7 @@ fn camera_mode_reset_and_wheel_input_precedence() {
                 keys.reset_all();
                 keys.press(KeyCode::KeyR);
                 app.world_mut().write_message(MouseWheel {
+                    phase: bevy::input::touch::TouchPhase::Moved,
                     unit: MouseScrollUnit::Line,
                     x: 0.0,
                     y: wheel,
@@ -233,7 +234,13 @@ fn camera_mode_reset_and_wheel_input_precedence() {
                 app.update();
                 assert_eq!(ortho_scale(app.world(), cam), 1.0);
             }
-            app.world_mut().write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: -1.0, window: win });
+            app.world_mut().write_message(MouseWheel {
+                phase: bevy::input::touch::TouchPhase::Moved,
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: -1.0,
+                window: win,
+            });
             app.update();
             let s = ortho_scale(app.world(), cam);
             assert!(s > 1.0 && s < 1.2);
@@ -242,7 +249,13 @@ fn camera_mode_reset_and_wheel_input_precedence() {
                 let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
                 keys.reset_all();
                 keys.press(key);
-                app.world_mut().write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: -1.0, window: win });
+                app.world_mut().write_message(MouseWheel {
+                    phase: bevy::input::touch::TouchPhase::Moved,
+                    unit: MouseScrollUnit::Line,
+                    x: 0.0,
+                    y: -1.0,
+                    window: win,
+                });
                 app.update();
                 let s = ortho_scale(app.world(), cam);
                 assert!(s > 1.0 && s < 1.2);
@@ -266,7 +279,13 @@ fn camera_mode_reset_and_wheel_input_precedence() {
         );
         let w = app.world_mut();
         let win = w.spawn((Window { focused: true, ..default() }, PrimaryWindow)).id();
-        w.write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0., y: -3., window: win });
+        w.write_message(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.,
+            y: -3.,
+            window: win,
+        });
         w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyR);
         assert!(camera_navigation_only_between_ticks(w));
         drive_camera_between_ticks(w);
@@ -326,7 +345,13 @@ fn map_travel_yields_to_camera_commands_and_never_replays_after_release() {
             Cmd::Stick => w.resource_mut::<GamepadWorldInput>().pan = Vec2::X,
             Cmd::Drag => w.get_mut::<Window>(win).unwrap().set_cursor_position(Some(Vec2::new(350., 200.))),
             Cmd::Wheel => {
-                w.write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0., y: 1., window: win });
+                w.write_message(MouseWheel {
+                    phase: bevy::input::touch::TouchPhase::Moved,
+                    unit: MouseScrollUnit::Line,
+                    x: 0.,
+                    y: 1.,
+                    window: win,
+                });
             }
             Cmd::Reset => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyR),
             Cmd::Orbit => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyO),

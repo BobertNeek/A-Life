@@ -355,7 +355,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.computed.target_info =
             Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(1280, 760), scale_factor: 1.0 });
-        camera.computed.clip_from_view = Mat4::perspective_infinite_reverse_rh(0.8, 1280. / 760., 0.1);
+        camera.computed.clip_from_view = bevy::math::proj::perspective_infinite_reverse(0.8, 1280. / 760., 0.1);
         let view = GlobalTransform::from(Transform::from_xyz(0., 0.7, -3.).looking_at(Vec3::Y * 0.7, Vec3::Y));
         let handles =
             grips(world.resource::<StudioState>(), &bp, &pose, &SpineSdf::from_blueprint(&bp), &visual, &camera, &view);

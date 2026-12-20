@@ -104,7 +104,8 @@ function Copy-PackageFile {
 Assert-PackageName $PackageName
 $PackageRoot = Assert-TargetArtifactPath (Join-Path $OutputRoot $PackageName)
 $ZipPath = Assert-TargetArtifactPath ((Join-Path $OutputRoot "$PackageName.zip"))
-$ReleaseExe = Join-Path $Root "target/release/alife_game_app.exe"
+$CargoTarget = if ($env:CARGO_TARGET_DIR) { Resolve-InWorkspacePath $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+$ReleaseExe = Join-Path $CargoTarget "release/alife_game_app.exe"
 $PackageExe = Join-Path $PackageRoot "alife_game_app.exe"
 $PackageRunScript = Join-Path $PackageRoot "run_windows_production_voxel_package.ps1"
 $PackageManifest = Join-Path $PackageRoot "crates/alife_game_app/environment_manifest.json"
@@ -113,6 +114,7 @@ $PackageCrashSummary = Join-Path $PackageRoot "diagnostics/fvr08_acceptance/cras
 $BuildCommand = @(
     "cargo",
     "build",
+    "--locked",
     "-p",
     "alife_game_app",
     "--bin",

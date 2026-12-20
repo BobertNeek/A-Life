@@ -82,7 +82,7 @@ impl Motion<'_, '_> {
                 return;
             };
             let Some(body) = pelage::build(source, kind) else { return };
-            let Some(mut bounds) = body.compute_aabb() else { return };
+            let Some(mut bounds) = body.get_aabb() else { return };
             let reach = match kind {
                 CoastalGull | RiverOtter => 0.56,
                 ForestSongbird | BristleBoar => 0.23,

@@ -99,7 +99,7 @@ pub(super) fn install(app: &mut App) {
         return;
     };
     *label = DesktopUpdate.intern();
-    app.insert_non_send_resource(LiveTickWorker {
+    app.insert_non_send(LiveTickWorker {
         send,
         receive,
         busy: false,
@@ -161,13 +161,13 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
 
 fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<InputCursors>) {
     let frame = cursors.sample(world);
-    let busy = world.non_send_resource::<LiveTickWorker>().busy;
+    let busy = world.non_send::<LiveTickWorker>().busy;
     let camera_only = busy && crate::production_voxel_renderer::camera_navigation_only_between_ticks(world);
     let wait = busy && input_waiting(world, camera_only, frame);
     let dt = world.resource::<Time>().delta_secs();
     let mut input_wait = Duration::ZERO;
     let completed = {
-        let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
+        let mut worker = world.non_send_mut::<LiveTickWorker>();
         worker.elapsed += dt;
         worker.published = false;
         if worker.busy {
@@ -177,7 +177,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 {
                     return;
                 }
-                worker = world.non_send_resource_mut::<LiveTickWorker>();
+                worker = world.non_send_mut::<LiveTickWorker>();
                 let start = Instant::now();
                 result = worker.receive.recv().map_err(|_| TryRecvError::Disconnected);
                 input_wait = start.elapsed();
@@ -208,10 +208,10 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
             let mut p = world.resource_mut::<ProductionTickProfile>();
             p.input_wait_ns = p.input_wait_ns.saturating_add(input_wait.as_nanos() as u64);
         }
-        world.insert_non_send_resource(job.runtime);
+        world.insert_non_send(job.runtime);
         match job.work {
             PendingWork::Tick(attempt) => {
-                let elapsed = world.non_send_resource::<LiveTickWorker>().elapsed;
+                let elapsed = world.non_send::<LiveTickWorker>().elapsed;
                 world
                     .run_system_cached_with(
                         publish_outcome,
@@ -226,25 +226,25 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
             }
         }
     }
-    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = true;
+    world.non_send_mut::<LiveTickWorker>().dispatch_enabled = true;
     world.run_schedule(Update);
-    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = false;
+    world.non_send_mut::<LiveTickWorker>().dispatch_enabled = false;
 }
 
 fn dispatch_pending_work(world: &mut World) {
-    let Some(work) = world.non_send_resource_mut::<LiveTickWorker>().queued.take() else {
+    let Some(work) = world.non_send_mut::<LiveTickWorker>().queued.take() else {
         return;
     };
     let runtime = world
-        .remove_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .remove_non_send::<ProductionGpuBrainRuntimeResource>()
         .expect("desktop update retains the authoritative runtime");
     world.resource_mut::<LastCommittedIslandClimate>().0 = runtime.runtime.world().island_climate();
-    let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
+    let mut worker = world.non_send_mut::<LiveTickWorker>();
     match worker.send.send(WorkerMessage::Job(WorkerJob { runtime, work })) {
         Ok(()) => worker.busy = true,
         Err(e) => {
             if let WorkerMessage::Job(job) = e.0 {
-                world.insert_non_send_resource(job.runtime);
+                world.insert_non_send(job.runtime);
             }
             fail_disconnected(world);
         }
@@ -269,13 +269,12 @@ pub(crate) fn run_command<T: Send + 'static>(
 ) -> Result<T, GameAppShellError> {
     let unavailable =
         || GameAppShellError::InvalidProductionFrontend { message: "Authoritative worker unavailable".into() };
-    let Some(worker) = world.get_non_send_resource::<LiveTickWorker>() else {
-        let mut owner =
-            world.get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
+    let Some(worker) = world.get_non_send::<LiveTickWorker>() else {
+        let mut owner = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
         return command(&mut owner.runtime);
     };
     let sender = worker.send.clone();
-    let owner = world.remove_non_send_resource::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
+    let owner = world.remove_non_send::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
     let (reply, result) = mpsc::sync_channel(1);
     let work = WorkerMessage::Command(
         owner,
@@ -286,7 +285,7 @@ pub(crate) fn run_command<T: Send + 'static>(
     );
     if let Err(e) = sender.send(work) {
         if let WorkerMessage::Command(owner, _) = e.0 {
-            world.insert_non_send_resource(owner);
+            world.insert_non_send(owner);
         }
         fail_disconnected(world);
         return Err(unavailable());
@@ -295,7 +294,7 @@ pub(crate) fn run_command<T: Send + 'static>(
         fail_disconnected(world);
         unavailable()
     })?;
-    world.insert_non_send_resource(owner);
+    world.insert_non_send(owner);
     outcome.unwrap_or_else(|_| {
         fail_authority(world, "authoritative command panicked".into());
         Err(unavailable())
@@ -362,7 +361,13 @@ mod tests {
     fn replayed_wheel_and_window_messages_do_not_wait_for_a_second_tick() {
         let mut w = test_world();
         let mut cursors = InputCursors::default();
-        w.write_message(MouseWheel { unit: MouseScrollUnit::Line, x: 0., y: 2., window: Entity::PLACEHOLDER });
+        w.write_message(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.,
+            y: 2.,
+            window: Entity::PLACEHOLDER,
+        });
         w.write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: true });
         w.write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
         w.resource_mut::<Messages<MouseWheel>>().update();
@@ -466,6 +471,7 @@ mod tests {
         assert!(!waiting(&w, true) && waiting(&w, false));
         let mut w = test_world();
         w.resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
             unit: MouseScrollUnit::Line,
             x: 0.0,
             y: 1.0,

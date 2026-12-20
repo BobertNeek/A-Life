@@ -37,7 +37,7 @@ impl Readout {
     pub(super) fn process_usage(&mut self, diagnostics: Option<&DiagnosticsStore>) -> String {
         use bevy::diagnostic::SystemInformationDiagnosticsPlugin as Info;
         let value = |path| diagnostics?.get(path)?.smoothed();
-        // Bevy 0.18 reports the process working set in GiB.
+        // Bevy 0.20.1 reports the process working set in GiB.
         usage_label(value(&Info::PROCESS_CPU_USAGE), value(&Info::PROCESS_MEM_USAGE))
     }
 }

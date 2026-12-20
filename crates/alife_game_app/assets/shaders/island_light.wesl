@@ -1,11 +1,11 @@
-#import bevy_render::view::View
+import bevy_render::view::View;
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
-#ifdef ISLAND_MSAA
+@if(ISLAND_MSAA) {
 @group(0) @binding(1) var surface: texture_depth_multisampled_2d;
-#else
+} @else {
 @group(0) @binding(1) var surface: texture_depth_2d;
-#endif
+}
 @group(0) @binding(2) var<uniform> view: View;
 struct IslandLight {
     tuning: vec4<f32>,

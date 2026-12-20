@@ -1,7 +1,9 @@
 //! The atlas projects live world geography and navigates the existing camera.
 use super::*;
 use crate::player_settings::ControllerSettings;
-use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
+use bevy::tasks::Task;
+#[cfg(feature = "gpu-runtime")]
+use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool};
 use bevy::ui::UiGlobalTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +113,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 layout.width = Val::Percent(if action == Action::Back { 15.5 } else { 20.0 });
                 bar.spawn((
                     MenuButton { screen: Screen::Map, action, index },
-                    Button,
+                    UiPointer::None,
                     FocusPolicy::Block,
                     accessible(Role::Button, label),
                     layout,
@@ -133,7 +135,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                             paper::decoration(),
                         ));
                     }
-                    b.spawn((paper::text(label, 13.0), TextLayout::new_with_no_wrap()));
+                    b.spawn((paper::text(label, 13.0), TextLayout::no_wrap()));
                 });
             }
         });
@@ -165,7 +167,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                     bevy::picking::Pickable::IGNORE,
                 ))
                 .with_children(|l| {
-                    l.spawn((paper::text("Silver Run", 13.0), TextLayout::new_with_no_wrap()));
+                    l.spawn((paper::text("Silver Run", 13.0), TextLayout::no_wrap()));
                 });
             chart.spawn((
                 Crosshair,
@@ -413,7 +415,7 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
         .spawn((
             MarkerNode { urgent: m.urgent },
             MenuButton { screen: Screen::Map, action: Action::MapPin(m.pin), index },
-            Button,
+            UiPointer::None,
             ChildOf(chart),
             ZIndex(if place { 1 } else { 2 }),
             accessible(Role::Button, &m.accessible),
@@ -435,7 +437,7 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
                     paper::decoration(),
                 ));
             } else if place {
-                pin.spawn((paper::text(&m.label, 13.0), TextLayout::new_with_no_wrap()));
+                pin.spawn((paper::text(&m.label, 13.0), TextLayout::no_wrap()));
                 pin.spawn((
                     Node {
                         position_type: PositionType::Absolute,
@@ -476,19 +478,19 @@ pub(super) fn sync(world: &mut World) {
     }
     let filters = world.resource::<Atlas>().filters;
     #[cfg(feature = "gpu-runtime")]
-    let (binding, refresh, image, markers) =
-        if let Some(rt) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
-            let live = rt.runtime.world();
-            let b = live.terrain_binding();
-            let r = Some((b, live.tick(), filters));
-            let img = (world.resource::<Atlas>().binding != b)
-                .then(|| live.terrain().filter(|t| !island::is_v2(t)).map(|t| garden_survey::overview(t.surface())))
-                .flatten();
-            let pins = (r != world.resource::<Atlas>().refresh).then(|| markers(live, filters));
-            (b, r, img, pins)
-        } else {
-            (None, None, None, Some(Vec::new()))
-        };
+    let (binding, refresh, image, markers) = if let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>()
+    {
+        let live = rt.runtime.world();
+        let b = live.terrain_binding();
+        let r = Some((b, live.tick(), filters));
+        let img = (world.resource::<Atlas>().binding != b)
+            .then(|| live.terrain().filter(|t| !island::is_v2(t)).map(|t| garden_survey::overview(t.surface())))
+            .flatten();
+        let pins = (r != world.resource::<Atlas>().refresh).then(|| markers(live, filters));
+        (b, r, img, pins)
+    } else {
+        (None, None, None, Some(Vec::new()))
+    };
     #[cfg(not(feature = "gpu-runtime"))]
     let (binding, refresh, image, markers): (_, _, Option<Image>, Option<Vec<Marker>>) =
         (None, None, None, Some(Vec::new()));
@@ -546,7 +548,7 @@ pub(super) fn sync(world: &mut World) {
     }
     let selected = world.resource::<MenuState>().selected;
     for (btn, int, mut bg, mut border) in
-        world.query::<(&MenuButton, &Interaction, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+        world.query::<(&MenuButton, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
         if btn.screen != Screen::Map || btn.index >= MAP.len() {
             continue;
@@ -559,7 +561,7 @@ pub(super) fn sync(world: &mut World) {
         bg.set_if_neq(BackgroundColor(base));
         border.set_if_neq(BorderColor::all(if cursor_uv.is_none() && btn.index == selected {
             paper::WALNUT
-        } else if *int == Interaction::Hovered {
+        } else if *int == UiPointer::Hovered {
             paper::SAGE
         } else {
             paper::STONE
@@ -567,9 +569,9 @@ pub(super) fn sync(world: &mut World) {
     }
     let pulse = (world.resource::<Time>().elapsed_secs() * 2.5).sin() * 0.2 + 0.80;
     for (m, btn, int, mut border) in
-        world.query::<(&MarkerNode, &MenuButton, &Interaction, &mut BorderColor)>().iter_mut(world)
+        world.query::<(&MarkerNode, &MenuButton, &UiPointer, &mut BorderColor)>().iter_mut(world)
     {
-        let ink = if (cursor_uv.is_none() && btn.index == selected) || *int == Interaction::Hovered {
+        let ink = if (cursor_uv.is_none() && btn.index == selected) || *int == UiPointer::Hovered {
             paper::AMBER
         } else if m.urgent {
             paper::CORAL.with_alpha(pulse)
@@ -675,7 +677,7 @@ pub(super) fn handle(
 
     #[cfg(feature = "gpu-runtime")]
     {
-        let Some(rt) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() else { return };
+        let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
         let live = rt.runtime.world();
         let Some(terrain) = live.terrain() else { return };
         let surface = terrain.surface();

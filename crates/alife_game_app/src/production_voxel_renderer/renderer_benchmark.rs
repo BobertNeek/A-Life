@@ -4,11 +4,14 @@ use bevy::{
     app::{First, Last},
     core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
     diagnostic::DiagnosticsStore,
+    pbr::{MeshInputUniform, MeshUniform},
+    prelude::Query,
     render::{
+        batching::gpu_preprocessing::BatchedInstanceBuffers,
         diagnostic::RenderDiagnosticsPlugin,
-        render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases},
+        render_phase::{BinnedPhaseItem, ViewBinnedRenderPhases, ViewSortedRenderPhases},
         renderer::RenderAdapterInfo,
-        view::window::{prepare_windows, ExtractedWindows},
+        view::window::{prepare_windows, ExtractedWindow},
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
@@ -77,10 +80,10 @@ pub(super) fn install(app: &mut App) {
                 (
                     (|mut r: ResMut<Recording>| r.marks.before_surface = Some(Instant::now()))
                         .before(prepare_windows)
-                        .in_set(RenderSystems::ManageViews),
+                        .in_set(RenderSystems::PrepareViews),
                     (|mut r: ResMut<Recording>| r.marks.after_surface = Some(Instant::now()))
                         .after(prepare_windows)
-                        .in_set(RenderSystems::ManageViews),
+                        .in_set(RenderSystems::PrepareViews),
                     (|mut r: ResMut<Recording>| r.marks.before_render = Some(Instant::now()))
                         .after(RenderSystems::Prepare)
                         .before(RenderSystems::Render),
@@ -190,7 +193,7 @@ struct Frame {
     follow: Option<FollowSample>,
     waiting_pipelines: usize,
     draw_groups: usize,
-    instances: usize,
+    instances: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,19 +258,21 @@ fn extract_tick(
     }
 }
 
+type MeshBuffers = BatchedInstanceBuffers<MeshUniform, MeshInputUniform>;
+
 fn sample(
     mut recording: ResMut<Recording>,
     pipelines: Res<bevy::render::render_resource::PipelineCache>,
     adapter: Res<RenderAdapterInfo>,
-    windows: Res<ExtractedWindows>,
-    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
-    masked: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    windows: Query<&ExtractedWindow, With<bevy::window::PrimaryWindow>>,
+    (opaque, masked): (Res<ViewBinnedRenderPhases<Opaque3d>>, Res<ViewBinnedRenderPhases<AlphaMask3d>>),
+    buffers: Option<Res<MeshBuffers>>,
     blended: Res<ViewSortedRenderPhases<Transparent3d>>,
 ) {
     let Some(ready_at) = recording.terrain_ready_at.filter(|t| !recording.finished && t.elapsed() >= WARMUP) else {
         return;
     };
-    let Some(window) = windows.primary.and_then(|e| windows.get(&e)) else { return };
+    let Ok(window) = windows.single() else { return };
     let now = Instant::now();
     let Some(previous) = recording.previous.replace(now) else {
         recording.start_tick = recording.tick;
@@ -277,15 +282,11 @@ fn sample(
         }
         return;
     };
-    let (mut draws, mut instances) = (0, 0);
-    for (g, i) in opaque.values().map(count_binned).chain(masked.values().map(count_binned)) {
-        draws += g;
-        instances += i;
-    }
-    for p in blended.values() {
-        draws += p.items.len();
-        instances += p.items.len();
-    }
+    let (opaque_draws, opaque_instances) = count_binned(&opaque, buffers.as_deref());
+    let (masked_draws, masked_instances) = count_binned(&masked, buffers.as_deref());
+    let transparent = blended.values().map(|p| p.items.len()).sum::<usize>();
+    let draws = opaque_draws + masked_draws + transparent;
+    let instances = opaque_instances.zip(masked_instances).map(|(a, b)| a + b + transparent);
     #[cfg(feature = "gpu-runtime")]
     let input_wait_ms = {
         let w = recording.profile.input_wait_ns;
@@ -343,7 +344,7 @@ fn sample(
         "committed_world_ticks": ticks, "authoritative_residents_at_startup": recording.residents,
         "authority_error": recording.authority_error, "world_ticks_per_second": ticks as f64 / seconds,
         "main_3d_draw_groups_mean": recording.frames.iter().map(|r| r.draw_groups).sum::<usize>() as f64 / count as f64,
-        "main_3d_mesh_instances_mean": recording.frames.iter().map(|r| r.instances).sum::<usize>() as f64 / count as f64,
+        "main_3d_mesh_instances_mean": recording.frames.iter().map(|r| r.instances).sum::<Option<usize>>().map(|n| n as f64 / count as f64),
         "frames": recording.frames,
     });
     if let Some(passes) = &mut recording.passes {
@@ -377,20 +378,31 @@ fn sample(
     recording.finished = true;
 }
 
-fn count_binned<B: BinnedPhaseItem>(phase: &BinnedRenderPhase<B>) -> (usize, usize) {
-    let mut draws = phase.multidrawable_meshes.len() + phase.batchable_meshes.len();
-    let mut instances: usize = phase
-        .multidrawable_meshes
-        .values()
-        .flat_map(|s| s.values())
-        .chain(phase.batchable_meshes.values())
-        .map(|b| b.entities().len())
-        .sum();
-    for bin in phase.unbatchable_meshes.values() {
-        draws += bin.entities.len();
-        instances += bin.entities.len();
+fn count_binned<B: BinnedPhaseItem>(
+    phases: &ViewBinnedRenderPhases<B>,
+    buffers: Option<&MeshBuffers>,
+) -> (usize, Option<usize>) {
+    let mut draws = 0;
+    let mut instances = 0;
+    let mut multidraw = false;
+    for phase in phases.values() {
+        multidraw |= !phase.multidrawable_meshes.is_empty();
+        draws += phase.multidrawable_meshes.len() + phase.batchable_meshes.len();
+        instances += phase.batchable_meshes.values().map(|b| b.entities().len()).sum::<usize>();
+        for bin in phase.unbatchable_meshes.values() {
+            draws += bin.entities.len();
+            instances += bin.entities.len();
+        }
     }
-    (draws, instances)
+    if !multidraw {
+        return (draws, Some(instances));
+    }
+    // GPU preprocessing reserves one mesh uniform per instance across all views
+    // of this phase, including ordinary batches. Read the logical length before
+    // the next extract clears it. Never count those batches twice.
+    let all_instances =
+        buffers.and_then(|b| b.phase_instance_buffers.get(&std::any::TypeId::of::<B>())).map(|b| b.data_buffer.len());
+    (draws, all_instances)
 }
 
 #[test]
