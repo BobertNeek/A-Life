@@ -32,7 +32,7 @@ fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpo
 impl GpuLiveBrainRuntime {
     /// Offline cohorts must not age while a completed sleep cycle waits on disk.
     /// The normal tick still owns the durable permit and commits the cycle.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
     pub(crate) fn survivor_tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         if self.residents.values().any(|resident| {
             matches!(resident.sleep_scheduler.state().consolidation, ConsolidationState::Completed { .. })

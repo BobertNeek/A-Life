@@ -6146,6 +6146,28 @@ impl GpuLiveBrainRuntime {
         Ok(runtime)
     }
 
+    /// Bind the synthetic soak population to a real, private journal and exact
+    /// checkpoint. Sleep may publish a transaction on the very next tick.
+    #[cfg(feature = "gpu-tests")]
+    pub(crate) fn attach_soak_checkpoint(
+        &mut self,
+        store: &GpuCheckpointAssetStore,
+        name: &str,
+    ) -> Result<(), GameAppShellError> {
+        let mut config = RuntimeConfig::deterministic_default(self.deterministic_seed, self.brain_class);
+        config.features.gpu_backend_enabled = true;
+        config.brain_policy.policy = alife_core::PolicyBackend::NeuralClosedLoopGpu;
+        let base = PortableSaveFile::from_headless_world(
+            name.to_owned(),
+            &self.world,
+            config,
+            AssetManifest::empty(),
+            Vec::new(),
+        )?;
+        let (save, _) = self.capture_checkpointed_save(base, store)?;
+        self.attach_durable_checkpoint_boundary(store.root().join(format!("{name}.json")), store.root(), save)
+    }
+
     #[cfg(feature = "gpu-tests")]
     pub(crate) fn restore_soak_with_checkpoints(
         backend: GpuClosedLoopBackend,
@@ -6156,7 +6178,7 @@ impl GpuLiveBrainRuntime {
         manifest: &AssetManifest,
         checkpoints: &[GpuBrainSaveState],
     ) -> Result<Self, GameAppShellError> {
-        let mut runtime = Self::restore_with_checkpoints(
+        Self::restore_with_checkpoint_options(
             backend,
             world,
             deterministic_seed,
@@ -6164,9 +6186,8 @@ impl GpuLiveBrainRuntime {
             store,
             manifest,
             checkpoints,
-        )?;
-        runtime.retain_sealed_patch_history = false;
-        Ok(runtime)
+            GpuLiveRuntimeConstructionOptions::soak(),
+        )
     }
 
     pub fn checkpoint_brain(
@@ -9283,6 +9304,23 @@ impl GpuLiveBrainRuntime {
             .get(&organism_id.raw())
             .map(|resident| resident.sleep_scheduler.state())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)
+    }
+
+    /// The soak and timestamp benchmark rotate test objects without a food
+    /// supply. Refill low reserves outside the measured dispatch. Brain ATP,
+    /// sleep, and each protocol's work accounting stay under runtime control.
+    pub(crate) fn replenish_lab_energy(&mut self) -> Result<(), ScaffoldContractError> {
+        for &raw in self.handles.keys() {
+            let id = OrganismId(raw);
+            let record = self.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            if record.biochemistry().body.energy < 0.25 {
+                self.world.apply_organism_chemical_overrides(
+                    id,
+                    &alife_core::ChemicalOverrides { energy: Some(0.75), ..Default::default() },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Slice A holds the organism awake to compare sealed neural transactions.

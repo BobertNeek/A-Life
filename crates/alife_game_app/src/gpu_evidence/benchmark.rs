@@ -140,6 +140,7 @@ pub fn run_gpu_closed_loop_benchmark_trial(
     let activity_policy_digest = runtime.activity_policy_digest();
 
     for tick in 0..options.warmup_ticks {
+        runtime.replenish_lab_energy()?;
         let summaries = runtime.tick().map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
             phase: "warmup",
             tick,
@@ -164,6 +165,7 @@ pub fn run_gpu_closed_loop_benchmark_trial(
             runtime.enter_isolated_benchmark_phase()?;
         }
         let before_patches = runtime.sealed_patch_count();
+        runtime.replenish_lab_energy()?;
         let summaries = runtime.tick().map_err(|source| GpuClosedLoopBenchmarkTrialError::Tick {
             phase: "measured",
             tick,

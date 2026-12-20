@@ -59,6 +59,8 @@ pub const GPU_SLICE_D_SAMPLE_COUNT: usize = 157;
 pub const GPU_SLICE_D_REPLAY_TOLERANCE_BITS: u32 = 0x3727_c5ac;
 
 const SOAK_SCHEMA_VERSION: u16 = 1;
+// V2 accounts for both the neural selection and its speech payload.
+const SOAK_TRUNCATION_SCHEMA_VERSION: u16 = 2;
 const SOAK_ARTIFACT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(feature = "gpu-tests")]
 const SOAK_ORGANISM: OrganismId = OrganismId(1);
@@ -579,6 +581,21 @@ fn run_gpu_closed_loop_soak_with_provenance(
     options: GpuClosedLoopSoakOptions,
     provenance: GitProvenance,
 ) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
+    // Restoring a consolidating brain can exceed the Windows main thread's
+    // stack in debug builds. Match the other offline evaluation commands.
+    std::thread::Builder::new()
+        .name("gpu-closed-loop-soak".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || run_soak(options, provenance))?
+        .join()
+        .map_err(|_| GpuEvidenceError::Contract("Slice D worker panicked"))?
+}
+
+#[cfg(feature = "gpu-tests")]
+fn run_soak(
+    options: GpuClosedLoopSoakOptions,
+    provenance: GitProvenance,
+) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
     let tier = tier_for_capacity(options.capacity.id())?;
     let world = super::register_founders(soak_world(options.deterministic_seed)?, options.deterministic_seed, tier)?;
     let (phenotype, _, _) = crate::registered_birth_components(&world, SOAK_ORGANISM, tier, options.sensor_profile)?;
@@ -599,6 +616,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
     let checkpoint_root =
         TemporarySoakCheckpointRoot::new(&format!("{}-{}", options.artifact_slug()?, options.deterministic_seed))?;
     let store = GpuCheckpointAssetStore::new(checkpoint_root.path())?;
+    runtime.attach_soak_checkpoint(&store, "initial")?;
 
     let mut allocation_samples = Vec::with_capacity(GPU_SLICE_D_SAMPLE_COUNT);
     let mut rss_samples = Vec::with_capacity(GPU_SLICE_D_SAMPLE_COUNT);
@@ -675,9 +693,12 @@ fn run_gpu_closed_loop_soak_with_provenance(
         let sleep_before = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
         let pre_truncation =
             if sleep_before.phase == SleepPhase::Awake { Some(pre_tick_truncation(&runtime)?) } else { None };
-        let summaries = match runtime.tick() {
+        let sealed_before = runtime.sealed_patch_count();
+        let summaries = match advance_soak_tick(&mut runtime) {
             Ok(value) => value,
-            Err(crate::GameAppShellError::Core(alife_core::ScaffoldContractError::TopologyCapacityExceeded)) => {
+            Err(GpuEvidenceError::App(crate::GameAppShellError::Core(
+                alife_core::ScaffoldContractError::TopologyCapacityExceeded,
+            ))) => {
                 return Err(GpuEvidenceError::Contract("ordinary topology saturation terminated the GPU brain tick"));
             }
             Err(error) => {
@@ -702,6 +723,14 @@ fn run_gpu_closed_loop_soak_with_provenance(
             u32::try_from(metrics.compact_readback_bytes)
                 .map_err(|_| GpuEvidenceError::Contract("compact readback exceeds u32"))?,
         );
+        // The latest patch stays available to the UI while its owner sleeps.
+        // Count new seals and work receipts for this tick only.
+        let expected = usize::from(summaries[0].patch_sealed);
+        if runtime.sealed_patch_count().checked_sub(sealed_before) != Some(expected)
+            || runtime.last_activity_work_receipts().len() != expected
+        {
+            return Err(GpuEvidenceError::Contract("Slice D dispatch or seal count disagrees with the tick summary"));
+        }
         if summaries[0].patch_sealed {
             let patch = runtime
                 .last_sealed_patches()
@@ -735,8 +764,6 @@ fn run_gpu_closed_loop_soak_with_provenance(
                 &mut truncation_events,
                 &mut seen_truncation_kinds,
             )?;
-        } else if !runtime.last_activity_work_receipts().is_empty() || !runtime.last_sealed_patches().is_empty() {
-            return Err(GpuEvidenceError::Contract("non-awake Slice D tick emitted neural dispatch evidence"));
         }
         memory_updates.extend_from_slice(runtime.last_memory_update_receipts());
         memory_compactions.extend_from_slice(runtime.last_memory_compaction_receipts());
@@ -804,6 +831,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
                 &manifest,
                 std::slice::from_ref(&write.save_state),
             )?;
+            restored.attach_soak_checkpoint(&store, "restored")?;
             let post = restored.checkpoint_brain(SOAK_ORGANISM, &store)?;
             let post_digest = digest_json(&post.save_state)?;
             pending_restore = Some(PendingRestoreEvidence {
@@ -945,7 +973,7 @@ fn run_gpu_closed_loop_soak_with_provenance(
         topology.degradations,
     ))?;
     let mut truncation = TruncationSoakReceipt {
-        schema_version: SOAK_SCHEMA_VERSION,
+        schema_version: SOAK_TRUNCATION_SCHEMA_VERSION,
         max_candidates: options.capacity.execution().max_candidates(),
         max_object_slots: options.capacity.execution().max_object_slots(),
         max_memory_context_records: options.capacity.execution().max_memory_context_records(),
@@ -1356,6 +1384,30 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// Count only completed world ticks. A pending durable sleep checkpoint can
+/// require many device polls before the next simulation tick is allowed.
+#[cfg(feature = "gpu-tests")]
+fn advance_soak_tick(runtime: &mut GpuLiveBrainRuntime) -> Result<Vec<crate::LiveBrainTickSummary>, GpuEvidenceError> {
+    use crate::{GpuLiveNoProgressReason, GpuLiveTickOutcome};
+    use std::time::{Duration, Instant};
+    runtime.replenish_lab_energy()?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match runtime.survivor_tick_outcome()? {
+            GpuLiveTickOutcome::Progressed(summaries) => return Ok(summaries),
+            GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointFailed) => {
+                return Err(GpuEvidenceError::Contract("Slice D checkpoint publication failed"));
+            }
+            GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending) => {
+                if Instant::now() >= deadline {
+                    return Err(GpuEvidenceError::Contract("Slice D checkpoint publication timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 #[cfg(feature = "gpu-tests")]
 fn soak_world(seed: u64) -> Result<HeadlessWorld, GpuEvidenceError> {
     let mut builder = HeadlessScenarioBuilder::new(seed).agent("slice-d-agent", SOAK_ORGANISM, Vec3f::ZERO);
@@ -1384,7 +1436,7 @@ fn run_same_adapter_replay(
         if runtime.evidence_sleep_state(SOAK_ORGANISM)?.phase == SleepPhase::Awake {
             break;
         }
-        runtime.tick().map_err(|error| {
+        advance_soak_tick(runtime).map_err(|error| {
             GpuEvidenceError::ContractDetail(format!("Slice D replay-boundary sleep progression failed: {error}"))
         })?;
     }
@@ -1475,13 +1527,14 @@ fn replay_branch(
         manifest,
         std::slice::from_ref(checkpoint),
     )?;
+    runtime.attach_soak_checkpoint(store, if pressures.is_some() { "replay" } else { "source" })?;
     if let Some(pressures) = pressures {
         runtime.install_recorded_pressure_replay(pressures)?;
     }
     let mut trace = Vec::with_capacity(REPLAY_DISPATCH_LIMIT);
     for replay_tick in 0..128 {
         let before = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
-        let summaries = runtime.tick().map_err(|error| {
+        let summaries = advance_soak_tick(&mut runtime).map_err(|error| {
             GpuEvidenceError::ContractDetail(format!(
                 "Slice D replay dispatch {replay_tick} failed from sleep phase {} cycle {}: {error}",
                 before.phase.raw(),
@@ -1854,16 +1907,16 @@ fn validate_topology(value: &TopologySoakReceipt) -> Result<(), GpuEvidenceError
 }
 
 fn validate_truncation(value: &TruncationSoakReceipt, capacity: &BrainCapacityClass) -> Result<(), GpuEvidenceError> {
-    if value.schema_version != SOAK_SCHEMA_VERSION
-        || value.max_candidates > capacity.execution().max_candidates()
+    let expected_readback = match value.schema_version {
+        1 => alife_gpu_backend::GPU_SELECTION_RECORD_BYTES,
+        SOAK_TRUNCATION_SCHEMA_VERSION => alife_gpu_backend::GPU_CLOSED_LOOP_TICK_READBACK_BYTES,
+        _ => return Err(GpuEvidenceError::Contract("unknown Slice D truncation schema")),
+    };
+    if value.max_candidates > capacity.execution().max_candidates()
         || value.max_object_slots > capacity.execution().max_object_slots()
         || value.max_memory_context_records > capacity.execution().max_memory_context_records()
         || value.max_decoder_input_lanes > capacity.execution().max_decoder_input_lanes()
-        || !matches!(
-            value.compact_readback_bytes as usize,
-            alife_gpu_backend::GPU_SELECTION_RECORD_BYTES
-                | alife_gpu_backend::GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES
-        )
+        || value.compact_readback_bytes as usize != expected_readback
         || [
             value.candidate_truncations,
             value.object_slot_truncations,
