@@ -4,11 +4,11 @@ The game rig contains 33,364 body and whisker triangles, 7,500 fur-card triangle
 
 ![Norn Panda running, carrying, eating, climbing, and expressing joy and fear](performance-preview.webp)
 
-## Play in Bevy
+## Use the rig in Bevy 0.20.1
 
-From the repository root, run `cargo run -p alife_game_app --features bevy-app --example norn_panda`. The viewer loads the adjacent game asset from the crate's assets directory. Use `-- --model "path/to/character.glb" --clip "Eat and chew"` to select a different copy or starting clip.
+With the game crate's asset root, load `creatures/norn_panda/norn_panda.glb#Scene0` for the rig. Load the same path without `#Scene0` as a `Gltf` to look up the 80 clips in `named_animations`, including `Eat and chew`. For a visual preview, use the animation above or open the Blender source below.
 
-Left and right arrows change the action. Space pauses playback. F layers spring motion over the baked motion of the ten four-joint fur locks. The reusable `norn_fur` crate exposes `NornFurPlugin` and the `NornFur` scene-root component. The springs preserve segment length and collide against head and torso capsules. H toggles fur shadow casting. The body keeps its shadows. Hair uses a double-sided alpha mask with a 0.5 cutoff.
+The [fur plugin](../../../src/production_voxel_renderer/hearthling/norn_fur.rs) lives in the Hearthling renderer. Its `NornFur` component adds spring motion to the ten four-joint locks. The [distance budget](../../../src/production_voxel_renderer/hearthling/spring_fur.rs) controls which nearby creatures simulate the locks. The GLB uses a double-sided alpha mask for fur with a 0.5 cutoff.
 
 ## Animate in Blender
 
