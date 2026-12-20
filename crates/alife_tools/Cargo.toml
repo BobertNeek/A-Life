@@ -21,7 +21,7 @@ gpu-tests = ["alife_game_app/gpu-tests", "alife_gpu_backend/gpu-tests"]
 
 [dev-dependencies]
 alife_gpu_backend = { path = "../alife_gpu_backend", features = ["test-support"] }
-tempfile = "3.23.0"
+alife_storage.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

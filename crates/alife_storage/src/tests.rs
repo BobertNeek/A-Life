@@ -1,30 +1,28 @@
 use super::*;
-use std::sync::{atomic::AtomicU64, Barrier};
+use std::sync::Barrier;
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(1);
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "alife-output-budget-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+#[test]
+fn scratch_directories_own_only_their_tree_and_release_their_quota() {
+    let parent = TemporaryDirectory::new().unwrap();
+    let budget = OutputBudget::register(parent.path(), 32).unwrap();
+    let sibling = TemporaryDirectory::new_in(parent.path()).unwrap();
+    let staged = TemporaryDirectory::new_in(parent.path()).unwrap();
+    let path = staged.path().join("payload");
+    let mut file = writer(&path, File::create(&path).unwrap()).unwrap();
+    file.write_all(b"1234").unwrap();
+    drop(file);
+    assert_eq!(budget.usage().unwrap().used, 4);
+    drop(staged);
+    assert!(!path.parent().unwrap().exists());
+    assert_eq!(budget.usage().unwrap().used, 0);
+    assert!(sibling.path().is_dir());
 }
 
 #[test]
 fn rejects_growth_before_the_underlying_write_and_releases_failed_staging() {
-    let f = Fixture::new();
-    let b = OutputBudget::register(&f.0, 4).unwrap();
-    let path = f.0.join("payload");
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 4).unwrap();
+    let path = f.path().join("payload");
     let mut w = writer(&path, File::create(&path).unwrap()).unwrap();
     assert_eq!(w.write(b"12345").unwrap_err().kind(), io::ErrorKind::StorageFull);
     assert_eq!((fs::metadata(&path).unwrap().len(), b.usage().unwrap().used), (0, 0));
@@ -39,12 +37,12 @@ fn rejects_growth_before_the_underlying_write_and_releases_failed_staging() {
 
 #[test]
 fn concurrent_writers_share_one_cap() {
-    let f = Fixture::new();
-    let b = OutputBudget::register(&f.0, 8).unwrap();
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 8).unwrap();
     let gate = Arc::new(Barrier::new(3));
     let jobs: Vec<_> = (0..2)
         .map(|i| {
-            let (path, gate) = (f.0.join(format!("worker-{i}")), gate.clone());
+            let (path, gate) = (f.path().join(format!("worker-{i}")), gate.clone());
             std::thread::spawn(move || {
                 let mut w = writer(&path, File::create(&path).unwrap()).unwrap();
                 gate.wait();
@@ -60,9 +58,9 @@ fn concurrent_writers_share_one_cap() {
 
 #[test]
 fn hard_link_staging_is_counted_and_duplicate_publication_does_not_charge_again() {
-    let f = Fixture::new();
-    let b = OutputBudget::register(&f.0, 12).unwrap();
-    let (staged, final_path) = (f.0.join("staged"), f.0.join("final"));
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 12).unwrap();
+    let (staged, final_path) = (f.path().join("staged"), f.path().join("final"));
     write(&staged, b"123456").unwrap();
     hard_link(&staged, &final_path).unwrap();
     assert_eq!(b.usage().unwrap().used, 12);
@@ -76,10 +74,10 @@ fn hard_link_staging_is_counted_and_duplicate_publication_does_not_charge_again(
 
 #[test]
 fn staged_replace_preserves_existing_bytes_on_quota_error() {
-    let f = Fixture::new();
-    let (orig, staged) = (f.0.join("current"), f.0.join("pending"));
+    let f = TemporaryDirectory::new().unwrap();
+    let (orig, staged) = (f.path().join("current"), f.path().join("pending"));
     fs::write(&orig, b"saved").unwrap();
-    let b = OutputBudget::register(&f.0, 9).unwrap();
+    let b = OutputBudget::register(f.path(), 9).unwrap();
     assert!(write(&staged, b"oversize").is_err());
     assert_eq!(fs::read(&orig).unwrap(), b"saved");
     write(&staged, b"next").unwrap();
@@ -90,9 +88,9 @@ fn staged_replace_preserves_existing_bytes_on_quota_error() {
 
 #[test]
 fn rename_cannot_unlink_a_live_destination_writer() {
-    let f = Fixture::new();
-    let b = OutputBudget::register(&f.0, 16).unwrap();
-    let (dest, staged) = (f.0.join("destination"), f.0.join("staged"));
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 16).unwrap();
+    let (dest, staged) = (f.path().join("destination"), f.path().join("staged"));
     let mut active = writer(&dest, File::create(&dest).unwrap()).unwrap();
     active.write_all(b"old").unwrap();
     write(&staged, b"replacement").unwrap();
@@ -110,9 +108,9 @@ fn rename_cannot_unlink_a_live_destination_writer() {
 #[cfg(windows)]
 #[test]
 fn windows_verbatim_and_case_variants_resolve_to_same_scope() {
-    let f = Fixture::new();
-    let b = OutputBudget::register(&f.0, 4).unwrap();
-    let canonical = fs::canonicalize(&f.0).unwrap();
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 4).unwrap();
+    let canonical = fs::canonicalize(f.path()).unwrap();
     let text = canonical.to_str().unwrap();
     let ordinary = text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_lowercase();
     write(PathBuf::from(ordinary).join("payload"), b"1234").unwrap();

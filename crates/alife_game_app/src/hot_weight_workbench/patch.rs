@@ -149,7 +149,7 @@ impl HotWeightWorkbench {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let staged = TemporaryDirectory::new(&parent)?;
+        let staged = TemporaryDirectory::new_in(&parent)?;
         let pressure = session.pressure(args.controlled_gpu_time_ns);
         let (actor, revision) = (session.base_room.actor, session.revision);
         let mut scratch = session.baseline_export_room();
@@ -188,7 +188,7 @@ impl HotWeightWorkbench {
         // The workbench, writer and verifier have disjoint device lifetimes.
         session.drop_backend();
         if let Err(mut error) = session.export_with_cold_verification(
-            &staged.path,
+            staged.path(),
             actor,
             pressure,
             &scratch.room,
@@ -199,7 +199,7 @@ impl HotWeightWorkbench {
             return Err(error);
         }
         session.reopen_backend()?;
-        publish_directory_no_replace(&staged.path, &output)?;
+        publish_directory_no_replace(staged.path(), &output)?;
         Ok(ExportCheckpointResult {
             portable_world_path: output.join(PORTABLE_WORLD),
             calibrated_checkpoint_path: output.join(CHECKPOINT_NAME),
@@ -474,8 +474,8 @@ fn publish_directory_no_replace(_: &Path, _: &Path) -> std::io::Result<()> {
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 #[test]
 fn hot_weight_workbench_publish_refuses_an_existing_directory() {
-    let root = TemporaryDirectory::new(&std::env::temp_dir()).unwrap();
-    let (from, to) = (root.path.join("staging"), root.path.join("published"));
+    let root = TemporaryDirectory::new().unwrap();
+    let (from, to) = (root.path().join("staging"), root.path().join("published"));
     fs::create_dir(&from).unwrap();
     fs::write(from.join("new"), b"new").unwrap();
     fs::create_dir(&to).unwrap();
@@ -483,7 +483,7 @@ fn hot_weight_workbench_publish_refuses_an_existing_directory() {
     assert!(publish_directory_no_replace(&from, &to).is_err());
     assert_eq!(fs::read(to.join("existing")).unwrap(), b"existing");
     assert_eq!(fs::read(from.join("new")).unwrap(), b"new");
-    let absent = root.path.join("unused");
+    let absent = root.path().join("unused");
     publish_directory_no_replace(&from, &absent).unwrap();
     assert_eq!(fs::read(absent.join("new")).unwrap(), b"new");
 }

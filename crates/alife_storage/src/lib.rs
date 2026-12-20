@@ -1,4 +1,4 @@
-//! Optional process-local logical-byte quotas for exclusively owned output trees.
+//! Staging directories and optional process-local logical-byte quotas for exclusively owned output trees.
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -12,6 +12,50 @@ use std::{
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static REGISTRY: OnceLock<Mutex<Vec<Weak<Inner>>>> = OnceLock::new();
+
+/// An exclusively created staging tree. Drop releases any quota charged
+/// for its contents. Never point this guard at an existing directory.
+#[derive(Debug)]
+pub struct TemporaryDirectory(PathBuf);
+
+impl TemporaryDirectory {
+    pub fn new() -> io::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// Create beside the intended output when publication requires an atomic rename.
+    pub fn new_in(parent: &Path) -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let parent = std::path::absolute(parent)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".alife-staging-{}-{now}-{seq}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OutputBudget(Arc<Inner>);

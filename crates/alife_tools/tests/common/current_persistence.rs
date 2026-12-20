@@ -6,9 +6,9 @@ use alife_world::{
     HeadlessScenarioBuilder, WorldOrganismRecord,
 };
 
-pub fn current_fixture_workspace() -> tempfile::TempDir {
+pub fn current_fixture_workspace() -> alife_storage::TemporaryDirectory {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap();
-    let root = tempfile::tempdir().unwrap();
+    let root = alife_storage::TemporaryDirectory::new().unwrap();
     fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     let p34_relative = "crates/alife_world/tests/fixtures/p34";
     let p34 = root.path().join(p34_relative);

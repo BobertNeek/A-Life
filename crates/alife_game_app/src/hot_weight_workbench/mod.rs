@@ -24,6 +24,7 @@ use alife_gpu_backend::{
     WorkbenchGpuError, WorkbenchPlasticity, WorkbenchPressureControl, WorkbenchSubmissionTelemetry,
 };
 use alife_runtime::{GpuCheckpointAssetStore, GpuDurableSaveManifest};
+use alife_storage::TemporaryDirectory;
 use alife_training::CurrentTrainingCheckpointV1;
 pub use patch::{
     ExportCheckpointArgs, ExportCheckpointResult, ExportRecipeResult, HotWeightRecipeV1, PatchWeightsArgs,
@@ -38,10 +39,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::{atomic::Ordering, Arc};
 pub use vnext_ppo::{
     PpoCollectArgs, PpoCollectResult, PpoInitArgs, PpoInitResult, PpoRollbackResult, PpoUpdateArgs, PpoUpdateResult,
 };
@@ -594,9 +592,12 @@ impl HotWeightWorkbench {
             "actor genetic bits differ from the saved compiler",
         )?;
         let addresses = src(phenotype.synapse_address_table())?;
-        let temp = TemporaryDirectory::new(&std::env::temp_dir())?;
-        src(life::materialize(source.life.as_ref().ok_or_else(|| Error::source("private life missing"))?, &temp.path))?;
-        let (save_path, assets) = (temp.path.join("world.json"), temp.path.join("world-assets"));
+        let temp = TemporaryDirectory::new()?;
+        src(life::materialize(
+            source.life.as_ref().ok_or_else(|| Error::source("private life missing"))?,
+            temp.path(),
+        ))?;
+        let (save_path, assets) = (temp.path().join("world.json"), temp.path().join("world-assets"));
         let (durable, loaded) = src(GpuDurableSaveManifest::open_loaded(&save_path, &assets))?;
         src(validate_workbench_save_envelope(&loaded.save, source.seed))?;
         ensure_src(
@@ -633,7 +634,7 @@ impl HotWeightWorkbench {
             let import = lost(GpuClosedLoopBackend::new_production_from_preselected_adapter(selected, prod_profile))?;
             let adapter_digest = same_adapter_digest(&import)?;
             let mut runtime =
-                lost(GpuLiveBrainRuntime::restore_workbench_audited_continuous_wake(import, &temp.path, sampling))?;
+                lost(GpuLiveBrainRuntime::restore_workbench_audited_continuous_wake(import, temp.path(), sampling))?;
             let (mut base_room, base_cut) = lost(runtime.workbench_import_cut(organism))?;
             let pressure = runtime.workbench_pressure(DEFAULT_GPU_TIME_NS);
             drop(runtime);
@@ -1511,34 +1512,6 @@ fn check_same_adapter(b: &GpuClosedLoopBackend, expected: [u64; 4]) -> Result<()
 
 fn hex_words(words: [u64; 4]) -> String {
     words.into_iter().map(|w| format!("{w:016x}")).collect()
-}
-
-struct TemporaryDirectory {
-    path: PathBuf,
-}
-impl TemporaryDirectory {
-    fn new(parent: &Path) -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = parent.join(format!(
-            ".hot-weight-staging-{}-{now}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir(&path)?;
-        Ok(Self { path })
-    }
-}
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = alife_storage::remove_dir_all(&self.path);
-    }
 }
 
 #[cfg(test)]

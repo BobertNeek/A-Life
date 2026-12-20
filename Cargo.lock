@@ -174,7 +174,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror 2.0.18",
  "windows-sys 0.61.2",
  "zstd",
@@ -227,11 +226,11 @@ dependencies = [
  "alife_core",
  "alife_game_app",
  "alife_gpu_backend",
+ "alife_storage",
  "alife_world",
  "image",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.18",
  "windows-sys 0.61.2",
 ]
@@ -5422,19 +5421,6 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom",
- "once_cell",
- "rustix 1.1.6",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "termcolor"

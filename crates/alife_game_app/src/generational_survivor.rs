@@ -1209,7 +1209,7 @@ fn run_gpu_cohort(
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
     let started = Instant::now();
     let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
-    let archive_dir = tempfile::Builder::new().prefix("alife-cohort-").tempdir()?;
+    let archive_dir = alife_storage::TemporaryDirectory::new()?;
     let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
         backend,
         game.world,
@@ -1945,7 +1945,7 @@ mod tests {
 
     #[test]
     fn each_interruption_needs_its_own_supervisor_reply() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
         for (request, can_wait, reply, retry) in
             [(1, true, "wait\n", true), (2, true, "stop\n", false), (3, false, "stop", false)]
         {

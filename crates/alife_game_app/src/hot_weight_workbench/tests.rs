@@ -18,9 +18,9 @@ fn real_round_trip(software: bool) {
         GpuClosedLoopBackend::preselect_required_adapter(profile).unwrap()
     };
     let backend = GpuClosedLoopBackend::new_production_from_preselected_adapter(selected, profile).unwrap();
-    let temp = TemporaryDirectory::new(&std::env::temp_dir()).unwrap();
-    let checkpoint = crate::gpu_live_runtime::workbench::produce_workbench_fixture(backend, &temp.path).unwrap();
-    let output_dir = temp.path.join("export");
+    let temp = TemporaryDirectory::new().unwrap();
+    let checkpoint = crate::gpu_live_runtime::workbench::produce_workbench_fixture(backend, temp.path()).unwrap();
+    let output_dir = temp.path().join("export");
     let source = read_current_training_checkpoint(&checkpoint).unwrap();
     let old = source.handoff.actor.weights[0];
     assert_ne!(old, 0.0);
