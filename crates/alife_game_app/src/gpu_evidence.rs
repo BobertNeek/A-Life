@@ -315,8 +315,7 @@ impl GpuSliceAAcceptanceReceipt {
             || self.gpu_selection_count != u64::from(self.requested_ticks)
             || self.sealed_patch_count != u64::from(self.requested_ticks)
             || self.selection_trace.len() != self.requested_ticks as usize
-            || self.compact_readback_bytes == 0
-            || self.compact_readback_bytes > 64
+            || !valid_selection_bytes(self.fixture_schema_version, self.compact_readback_bytes)
             || self.active_tiles == 0
             || self.active_tiles > max_executed_tiles
             || self.active_synapses == 0
@@ -704,6 +703,15 @@ pub fn capacity_slug(class_id: BrainClassId) -> Result<&'static str, GpuEvidence
     }
 }
 
+fn valid_selection_bytes(fixture: u16, bytes: u32) -> bool {
+    match fixture {
+        // V1 recorded only the selection. The current shader also writes a speech payload.
+        1 => (1..=64).contains(&bytes),
+        GPU_SLICE_A_FIXTURE_SCHEMA => bytes as usize == alife_gpu_backend::GPU_CLOSED_LOOP_TICK_READBACK_BYTES,
+        _ => false,
+    }
+}
+
 fn validate_selection_trace(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), GpuEvidenceError> {
     let (max_executed_tiles, max_executed_synapses) = max_executed_work_counts(&receipt.capacity)?;
     for (index, selection) in receipt.selection_trace.iter().enumerate() {
@@ -711,7 +719,7 @@ fn validate_selection_trace(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), 
             || selection.frame_digest == [0; 4]
             || usize::from(selection.candidate_index) >= usize::from(receipt.capacity.execution().max_candidates())
             || selection.action_id_raw == 0
-            || selection.action_family_raw > 7
+            || alife_core::CandidateActionFamily::try_from_raw(selection.action_family_raw).is_err()
             || selection.candidate_feature_digest == [0; 2]
             || !selection.logit.is_finite()
             || selection.active_activation_side > 1
@@ -719,8 +727,7 @@ fn validate_selection_trace(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), 
             || selection.active_tiles > max_executed_tiles
             || selection.active_synapses == 0
             || selection.active_synapses > max_executed_synapses
-            || selection.compact_readback_bytes == 0
-            || selection.compact_readback_bytes > 64
+            || !valid_selection_bytes(receipt.fixture_schema_version, selection.compact_readback_bytes)
         {
             return Err(GpuEvidenceError::Contract("selection trace contains invalid compact GPU evidence"));
         }

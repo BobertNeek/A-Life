@@ -53,6 +53,20 @@ mod tests {
     use alife_world::HeadlessScenarioBuilder;
 
     #[test]
+    fn selection_size_includes_speech_only_in_the_registered_fixture() {
+        use super::super::{valid_selection_bytes, GPU_SLICE_A_FIXTURE_SCHEMA};
+        use alife_gpu_backend::{GPU_SELECTION_RECORD_BYTES, GPU_SPEECH_PAYLOAD_RECORD_BYTES};
+        let selection = GPU_SELECTION_RECORD_BYTES as u32;
+        let full = selection + GPU_SPEECH_PAYLOAD_RECORD_BYTES as u32;
+        assert!(valid_selection_bytes(1, selection));
+        assert!(!valid_selection_bytes(1, full));
+        assert!(valid_selection_bytes(GPU_SLICE_A_FIXTURE_SCHEMA, full));
+        for invalid in [0, selection, full - 1, full + 1] {
+            assert!(!valid_selection_bytes(GPU_SLICE_A_FIXTURE_SCHEMA, invalid));
+        }
+    }
+
+    #[test]
     fn evidence_birth_matches_the_world_record_for_each_supported_capacity() {
         // Exercise the seed that would otherwise create a zero founder seed.
         let seed = GPU_EVIDENCE_ORGANISM_ID.raw().rotate_left(17);

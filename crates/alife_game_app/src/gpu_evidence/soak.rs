@@ -1859,8 +1859,11 @@ fn validate_truncation(value: &TruncationSoakReceipt, capacity: &BrainCapacityCl
         || value.max_object_slots > capacity.execution().max_object_slots()
         || value.max_memory_context_records > capacity.execution().max_memory_context_records()
         || value.max_decoder_input_lanes > capacity.execution().max_decoder_input_lanes()
-        || value.compact_readback_bytes == 0
-        || value.compact_readback_bytes > 64
+        || !matches!(
+            value.compact_readback_bytes as usize,
+            alife_gpu_backend::GPU_SELECTION_RECORD_BYTES
+                | alife_gpu_backend::GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES
+        )
         || [
             value.candidate_truncations,
             value.object_slot_truncations,
