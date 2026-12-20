@@ -23,7 +23,9 @@ serde_json = "1.0.145"
 sha2 = "=0.10.9"
 smallvec = "1.15.1"
 thiserror = "2.0.18"
-wgpu = "30"
+# Match Bevy's native backends and keep browser WebGPU. The production
+# renderer and neural checkpoints do not use OpenGL ES.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl", "webgpu"] }
 naga = { version = "30", features = ["wgsl-in"] }
 rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint"] }
 zstd = "0.13.5"
