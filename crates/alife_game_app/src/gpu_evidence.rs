@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use alife_core::{
-    BrainCapacityClass, BrainClassId, BrainScaleTier, GpuPressureSample, HomeostaticSnapshot, PhenotypeHash,
-    PolicyBackend, ScaffoldContractError, SensorProfile, Tick, TopologyCounts, Validate, Vec3f,
+    BrainCapacityClass, BrainClassId, BrainScaleTier, GpuPressureSample, PhenotypeHash, PolicyBackend,
+    ScaffoldContractError, SensorProfile, Tick, TopologyCounts, Validate, Vec3f,
 };
 pub use alife_core::{PhenotypeEvidenceManifest, GPU_PHENOTYPE_EVIDENCE_MANIFEST_SCHEMA};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuHardwareReceipt, GPU_HARDWARE_RECEIPT_SCHEMA_VERSION};
@@ -599,6 +599,13 @@ fn run_trial(
     expected_phenotype_hash: PhenotypeHash,
     pressure_replay: Option<&[GpuPressureSample]>,
 ) -> Result<TrialEvidence, GpuEvidenceError> {
+    let birth_energy = world
+        .organism_registry()
+        .get(GPU_EVIDENCE_ORGANISM_ID)
+        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
+        .biochemistry()
+        .body
+        .energy;
     let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())?;
     let mut runtime = GpuLiveBrainRuntime::new_causal_acceptance_profiled(
         backend,
@@ -618,7 +625,7 @@ fn run_trial(
         if world_tick != Tick::new(u64::from(expected_tick)) {
             return Err(GpuEvidenceError::Contract("Slice A evidence world tick diverged from its fixed waking probe"));
         }
-        runtime.evidence_set_homeostasis(GPU_EVIDENCE_ORGANISM_ID, HomeostaticSnapshot::baseline(world_tick))?;
+        runtime.prepare_fixed_waking_probe(GPU_EVIDENCE_ORGANISM_ID, birth_energy)?;
         let patch_count_before = runtime.sealed_patches().len();
         let summaries = runtime.tick()?;
         if summaries.len() != 1

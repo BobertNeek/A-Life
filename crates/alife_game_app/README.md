@@ -32,6 +32,8 @@ cargo run -p alife_game_app --features gpu-runtime --bin alife_game_app -- gpu-c
 cargo run -p alife_game_app --features gpu-tests --bin alife_game_app -- gpu-closed-loop-soak --help
 ```
 
+The Slice A acceptance test compares two continuous-wake GPU runs. Fixture v2 registers a founder, restores its starting body energy between ticks and supplies baseline drives. Each tick still incurs the usual neural work cost. This measures replay consistency. Use normal gameplay to assess survival and the Slice D soak to exercise sleep.
+
 Offline training runners (`train_cpu_care`, `train_cpu_care_round`, `train_n2048_care`, `rehearse_n2048_care`, `inspect_archived_success`) and diagnostic receipt schemas are documented in [docs/training/](../../docs/training/README.md) (especially [cpu-care-rounds.md](../../docs/training/cpu-care-rounds.md)).
 
 ## Ownership

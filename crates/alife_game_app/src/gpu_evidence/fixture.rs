@@ -88,6 +88,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn fixed_waking_probe_keeps_charging_for_each_sealed_tick() {
+        let tier = BrainScaleTier::Standard2048;
+        let seed = 20_261_220;
+        let id = GPU_EVIDENCE_ORGANISM_ID;
+        let world = acceptance_world(seed, tier).unwrap();
+        let energy = world.organism_registry().get(id).unwrap().biochemistry().body.energy;
+        let mut runtime = crate::GpuLiveBrainRuntime::new_causal_acceptance_profiled(
+            alife_gpu_backend::GpuClosedLoopBackend::new_test_session().unwrap(),
+            world,
+            seed,
+            tier,
+            SensorProfile::PrivilegedAffordanceV1,
+        )
+        .unwrap();
+        for _ in 0..32 {
+            runtime.prepare_fixed_waking_probe(id, energy).unwrap();
+            let before = runtime.evidence_world().organism_registry().get(id).unwrap();
+            assert!((before.biochemistry().body.energy - energy).abs() < 1e-6);
+            assert!(runtime.tick().unwrap()[0].patch_sealed);
+            let after = runtime.evidence_world().organism_registry().get(id).unwrap();
+            assert!(after.cognitive_energy_debit() > 0.0);
+        }
+        assert_eq!(runtime.sealed_patches().len(), 32);
+    }
+
+    #[test]
     fn population_fixtures_bind_each_organism_to_its_own_entity() {
         let world = HeadlessScenarioBuilder::new(42)
             .food("food", Vec3f::ZERO, 0.25)

@@ -9285,6 +9285,23 @@ impl GpuLiveBrainRuntime {
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)
     }
 
+    /// Slice A holds the organism awake to compare sealed neural transactions.
+    /// Supply energy between ticks, leaving each tick's work and debit intact.
+    /// Gameplay and the natural sleep protocol never use this intervention.
+    pub(crate) fn prepare_fixed_waking_probe(
+        &mut self,
+        organism_id: OrganismId,
+        birth_energy: f32,
+    ) -> Result<(), ScaffoldContractError> {
+        if self.world.tick() != Tick::ZERO {
+            self.world.apply_organism_chemical_overrides(
+                organism_id,
+                &alife_core::ChemicalOverrides { energy: Some(birth_energy), ..Default::default() },
+            )?;
+        }
+        self.evidence_set_homeostasis(organism_id, HomeostaticSnapshot::baseline(self.world.tick()))
+    }
+
     pub(crate) fn evidence_set_homeostasis(
         &mut self,
         organism_id: OrganismId,
