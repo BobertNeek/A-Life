@@ -86,8 +86,7 @@ use alife_core::{
     PreActionSnapshot, PredictionTargetReceipt, PreparedMemoryRecall, ScaffoldContractError, SensorProfile,
     SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase,
     SleepState, SleepTransition, Tick, TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar,
-    UtteranceSourceKind, Validate, Vec3f, WorldEntityId, LEGACY_NANO512_V1_COORDINATE_SEED, MAX_ACTIVE_CONCEPTS,
-    MAX_ACTIVE_GAPS,
+    UtteranceSourceKind, Validate, Vec3f, WorldEntityId, MAX_ACTIVE_CONCEPTS, MAX_ACTIVE_GAPS,
 };
 #[cfg(test)]
 use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
@@ -9757,6 +9756,27 @@ pub(crate) fn compile_gpu_components_from_genome(
     Ok((phenotype, compiler_inputs))
 }
 
+/// Derive evidence from the same world record and compiler used at admission.
+pub(crate) fn registered_birth_components(
+    world: &HeadlessWorld,
+    organism_id: OrganismId,
+    brain_class: BrainScaleTier,
+    sensor_profile: SensorProfile,
+) -> Result<(alife_core::BrainPhenotype, BrainGenome, DevelopmentState), ScaffoldContractError> {
+    let record = world.organism_registry().get(organism_id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+    let plan = resident_authority_plan_from_record(
+        record,
+        organism_id,
+        record.world_entity_id(),
+        world.tick(),
+        brain_class,
+        sensor_profile,
+    )?;
+    Ok((plan.phenotype, plan.genome, plan.development))
+}
+
+// Only low-level compiler and legacy migration probes use a standalone scaffold.
+#[cfg(any(test, feature = "gpu-tests"))]
 pub(crate) fn compile_gpu_birth_components(
     deterministic_seed: u64,
     brain_class: BrainScaleTier,
@@ -9770,7 +9790,7 @@ pub(crate) fn compile_gpu_birth_components(
     organism_id.validate()?;
     let capacity = BrainCapacityClass::production_for_id(brain_class.default_class_id())?;
     let (birth_seed, maturation) = match capacity.id() {
-        BrainCapacityClass::N512_ID => (LEGACY_NANO512_V1_COORDINATE_SEED, 1.0),
+        BrainCapacityClass::N512_ID => (alife_core::LEGACY_NANO512_V1_COORDINATE_SEED, 1.0),
         BrainCapacityClass::N1024_ID | BrainCapacityClass::N2048_ID => {
             (deterministic_seed ^ organism_id.raw().rotate_left(17), 0.35)
         }

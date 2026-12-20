@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 
 use alife_core::{
     BrainCapacityClass, BrainScaleTier, BrainTickStatus, OrganismId, PhenotypeEvidenceManifest, ScaffoldContractError,
-    SensorProfile, Tick, Vec3f,
+    SensorProfile, Vec3f,
 };
 use alife_gpu_backend::{GpuAdmissionReceipt, GpuClosedLoopBackend};
 use alife_runtime::current_backend_provenance;
 use alife_world::{GpuBackendProvenanceSave, HeadlessScenarioBuilder};
 use thiserror::Error;
 
-use crate::{compile_gpu_birth_components, GameAppShellError, GpuLiveBrainRuntime};
+use crate::{registered_birth_components, GameAppShellError, GpuLiveBrainRuntime};
 
 const BENCHMARK_PHENOTYPE_REFERENCE_POPULATION: u32 = 1;
 
@@ -100,7 +100,9 @@ pub fn run_gpu_closed_loop_benchmark_trial(
 ) -> Result<GpuClosedLoopBenchmarkTrial, GpuClosedLoopBenchmarkTrialError> {
     let options = options.validate()?;
     let tier = tier_for_capacity(options.capacity)?;
-    let world = benchmark_world(options.fixture_seed, options.population)?;
+    let phenotype_seed = benchmark_phenotype_seed(options)?;
+    let world =
+        super::register_founders(benchmark_world(options.fixture_seed, options.population)?, phenotype_seed, tier)?;
     let backend =
         match GpuClosedLoopBackend::new_required(Default::default()) {
             Ok(backend) => backend,
@@ -118,7 +120,6 @@ pub fn run_gpu_closed_loop_benchmark_trial(
         };
     let backend_provenance =
         current_backend_provenance(&backend, &options.capacity).map_err(GameAppShellError::from)?;
-    let phenotype_seed = benchmark_phenotype_seed(options)?;
     let mut runtime =
         match GpuLiveBrainRuntime::new_benchmark_profiled(backend, world, phenotype_seed, tier, options.sensor_profile)
         {
@@ -242,13 +243,9 @@ pub fn compile_gpu_closed_loop_benchmark_phenotype(
 ) -> Result<GpuClosedLoopBenchmarkPhenotypeFixture, GameAppShellError> {
     let options = options.validate()?;
     let tier = tier_for_capacity(options.capacity)?;
-    let (phenotype, _, _) = compile_gpu_birth_components(
-        benchmark_phenotype_seed(options)?,
-        tier,
-        OrganismId(1),
-        Tick::ZERO,
-        options.sensor_profile,
-    )?;
+    let world =
+        super::register_founders(benchmark_world(options.fixture_seed, 1)?, benchmark_phenotype_seed(options)?, tier)?;
+    let (phenotype, _, _) = registered_birth_components(&world, OrganismId(1), tier, options.sensor_profile)?;
     let active_synapses =
         u32::try_from(phenotype.synapses().len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
     Ok(GpuClosedLoopBenchmarkPhenotypeFixture {

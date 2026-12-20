@@ -1,0 +1,92 @@
+//! Register the organisms in synthetic GPU worlds before admitting their brains.
+use alife_core::{
+    BiochemistryState, BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationAbiBinding,
+    FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId, FoundationVersion, ScaffoldContractError,
+    Tick,
+};
+use alife_world::{HeadlessWorld, OrganismRegistryError, WorldOrganismRecord};
+
+pub(super) fn register_founders(
+    mut world: HeadlessWorld,
+    seed: u64,
+    tier: BrainScaleTier,
+) -> Result<HeadlessWorld, ScaffoldContractError> {
+    let capacity = BrainCapacityClass::production_for_id(tier.default_class_id())?;
+    let (id, family) = match capacity.id() {
+        BrainCapacityClass::N512_ID => {
+            (FoundationId::N512_V1.raw(), FoundationCompatibilityFamilyId::N512_FOUNDATION.raw())
+        }
+        BrainCapacityClass::N2048_ID => {
+            (FoundationId::N2048_V1.raw(), FoundationCompatibilityFamilyId::N2048_FOUNDATION.raw())
+        }
+        BrainCapacityClass::N1024_ID => {
+            // The generated N1024 fixture has a canonical layout but no trained asset.
+            let layout = FoundationAbiBinding::canonical_for_capacity(&capacity)?.layout_id().0;
+            (layout, layout)
+        }
+        _ => return Err(ScaffoldContractError::UnsupportedProductionBrainClass),
+    };
+    let foundation = FoundationGeneticIdentity::new(id, FoundationVersion::V1.raw() as u16, family, capacity.id())?;
+    for (organism, entity) in world.organism_entity_ids() {
+        let birth_seed = seed ^ organism.raw().rotate_left(17);
+        let genome = CreatureGenome::early_mammal_founder(if birth_seed == 0 { seed } else { birth_seed }, foundation)?;
+        let phenotype = genome.express()?;
+        let biology = BiochemistryState::new(&phenotype, Tick::ZERO)?;
+        let record =
+            WorldOrganismRecord::new(organism, entity, genome, phenotype, biology, Tick::ZERO).map_err(|error| {
+                match error {
+                    OrganismRegistryError::InvalidRecord(source) => source,
+                    _ => ScaffoldContractError::BrainOwnershipMismatch,
+                }
+            })?;
+        world.register_organism_record(record)?;
+    }
+    world.validate_organism_bindings()?;
+    Ok(world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{acceptance_world, registered_birth_components, tier_for_capacity, GPU_EVIDENCE_ORGANISM_ID};
+    use super::*;
+    use alife_core::{OrganismId, SensorProfile, Vec3f};
+    use alife_world::HeadlessScenarioBuilder;
+
+    #[test]
+    fn evidence_birth_matches_the_world_record_for_each_supported_capacity() {
+        // Exercise the seed that would otherwise create a zero founder seed.
+        let seed = GPU_EVIDENCE_ORGANISM_ID.raw().rotate_left(17);
+        for capacity in [BrainCapacityClass::n512(), BrainCapacityClass::n1024(), BrainCapacityClass::n2048()] {
+            let tier = tier_for_capacity(capacity.id()).unwrap();
+            let world = acceptance_world(seed, tier).unwrap();
+            let record = world.organism_registry().get(GPU_EVIDENCE_ORGANISM_ID).unwrap();
+            let (phenotype, genome, development) = registered_birth_components(
+                &world,
+                GPU_EVIDENCE_ORGANISM_ID,
+                tier,
+                SensorProfile::PrivilegedAffordanceV1,
+            )
+            .unwrap();
+            phenotype.validate_against(&capacity).unwrap();
+            assert_eq!(genome, record.phenotype().brain_genome);
+            assert_eq!(development, record.phenotype().development_state_at(Tick::ZERO).unwrap());
+        }
+    }
+
+    #[test]
+    fn population_fixtures_bind_each_organism_to_its_own_entity() {
+        let world = HeadlessScenarioBuilder::new(42)
+            .food("food", Vec3f::ZERO, 0.25)
+            .agent("first", OrganismId(1), Vec3f::new(1.0, 0.0, 0.0))
+            .agent("second", OrganismId(2), Vec3f::new(2.0, 0.0, 0.0))
+            .build()
+            .unwrap();
+        let world = register_founders(world, 42, BrainScaleTier::Nano512).unwrap();
+        let bindings = world.organism_entity_ids();
+        assert_eq!(bindings.len(), 2);
+        for (organism, entity) in bindings {
+            let record = world.organism_registry().get(organism).unwrap();
+            assert_eq!(record.world_entity_id(), entity);
+        }
+    }
+}

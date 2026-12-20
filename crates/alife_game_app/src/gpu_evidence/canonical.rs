@@ -1,7 +1,7 @@
 //! Typed canonical encoders for Slice A evidence identities.
 
 use alife_core::{
-    BrainGenome, BrainPhenotype, CanonicalDigestBuilder, DevelopmentState, PhenotypeHash, PolicyBackend, Tick,
+    BrainGenome, BrainPhenotype, CanonicalDigestBuilder, DevelopmentState, PolicyBackend, SensorProfile, Tick,
 };
 use alife_gpu_backend::GpuHardwareReceipt;
 
@@ -55,9 +55,30 @@ pub(super) fn initial_state_digest(
 }
 
 pub(super) fn initial_state_digest_from_receipt(
-    phenotype_hash: PhenotypeHash,
     receipt: &GpuSliceAAcceptanceReceipt,
-) -> [u64; 4] {
+) -> Result<[u64; 4], GpuEvidenceError> {
+    let phenotype_hash = receipt.phenotype_manifest.phenotype_hash;
+    if receipt.fixture_schema_version == GPU_SLICE_A_FIXTURE_SCHEMA {
+        let options = GpuClosedLoopAcceptanceOptions {
+            capacity: receipt.capacity,
+            deterministic_seed: receipt.deterministic_seed,
+            sensor_profile: SensorProfile::PrivilegedAffordanceV1,
+            requested_ticks: receipt.requested_ticks,
+        }
+        .validate()?;
+        let tier = super::tier_for_capacity(options.capacity.id())?;
+        let world = super::acceptance_world(options.deterministic_seed, tier)?;
+        let (phenotype, genome, development) =
+            crate::registered_birth_components(&world, GPU_EVIDENCE_ORGANISM_ID, tier, options.sensor_profile)?;
+        if phenotype.phenotype_hash() != phenotype_hash
+            || options.sensor_profile.raw() != receipt.phenotype_manifest.phenotype_sensor_profile_raw
+        {
+            return Err(GpuEvidenceError::Contract("Slice A receipt differs from the registered founder"));
+        }
+        return initial_state_digest(&options, &phenotype, &genome, &development);
+    }
+
+    // Historical v1 receipts used a scaffold without a registered organism.
     let birth_seed = receipt.deterministic_seed ^ GPU_EVIDENCE_ORGANISM_ID.raw().rotate_left(17);
     let genome = BrainGenome::scaffold(birth_seed, receipt.capacity.id());
     let mut digest = CanonicalDigestBuilder::new(INITIAL_STATE_DOMAIN);
@@ -72,7 +93,7 @@ pub(super) fn initial_state_digest_from_receipt(
     digest.write_u16(genome.schema_version);
     digest.write_u64(Tick::ZERO.raw());
     digest.write_f32(0.35).expect("the canonical genetic-birth maturation is finite");
-    digest.finish256()
+    Ok(digest.finish256())
 }
 
 pub(super) fn frame_sequence_digest(trace: &[GpuSelectionEvidence]) -> [u64; 4] {

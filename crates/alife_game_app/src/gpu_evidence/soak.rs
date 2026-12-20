@@ -580,13 +580,8 @@ fn run_gpu_closed_loop_soak_with_provenance(
     provenance: GitProvenance,
 ) -> Result<GpuClosedLoopSoakReceipt, GpuEvidenceError> {
     let tier = tier_for_capacity(options.capacity.id())?;
-    let (phenotype, _, _) = compile_gpu_birth_components(
-        options.deterministic_seed,
-        tier,
-        SOAK_ORGANISM,
-        Tick::ZERO,
-        options.sensor_profile,
-    )?;
+    let world = super::register_founders(soak_world(options.deterministic_seed)?, options.deterministic_seed, tier)?;
+    let (phenotype, _, _) = crate::registered_birth_components(&world, SOAK_ORGANISM, tier, options.sensor_profile)?;
     phenotype.validate_against(&options.capacity)?;
     let phenotype_manifest = PhenotypeEvidenceManifest::from_learning_phenotype(&phenotype, &options.capacity)?;
     let route_budgets = phenotype.budgets().routes.clone();
@@ -594,7 +589,6 @@ fn run_gpu_closed_loop_soak_with_provenance(
     let backend = GpuClosedLoopBackend::new_required(Default::default())?;
     let adapter = current_backend_provenance(&backend, &options.capacity)?;
     let hardware = backend.hardware_receipt().clone();
-    let world = soak_world(options.deterministic_seed)?;
     let mut runtime = GpuLiveBrainRuntime::new_soak_profiled(
         backend,
         world,

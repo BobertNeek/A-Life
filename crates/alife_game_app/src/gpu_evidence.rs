@@ -18,8 +18,10 @@ use alife_world::HeadlessScenarioBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{compile_gpu_birth_components, GameAppShellError, GpuLiveBrainEvidenceMetrics, GpuLiveBrainRuntime};
+use crate::{registered_birth_components, GameAppShellError, GpuLiveBrainEvidenceMetrics, GpuLiveBrainRuntime};
 
+mod fixture;
+use fixture::register_founders;
 mod canonical;
 use canonical::*;
 mod benchmark;
@@ -32,7 +34,7 @@ use persistence::*;
 pub const GPU_SLICE_EVIDENCE_ARTIFACT_SCHEMA: u16 = 1;
 pub const GPU_SLICE_A_RAW: u16 = 1;
 pub const GPU_EVIDENCE_PASSING_STATUS_RAW: u16 = 1;
-pub const GPU_SLICE_A_FIXTURE_SCHEMA: u16 = 1;
+pub const GPU_SLICE_A_FIXTURE_SCHEMA: u16 = 2;
 pub const GPU_SLICE_A_MAX_TICKS: u32 = 4_096;
 pub const GPU_SLICE_A_REPLAY_TOLERANCE: f32 = 1.0e-6;
 
@@ -294,7 +296,7 @@ impl GpuSliceAAcceptanceReceipt {
             || self.capacity_class != expected_slug
             || self.capacity_class_id != self.capacity.id()
             || self.phenotype_manifest.class_id_raw != self.capacity.id().raw()
-            || self.fixture_schema_version != GPU_SLICE_A_FIXTURE_SCHEMA
+            || !matches!(self.fixture_schema_version, 1 | GPU_SLICE_A_FIXTURE_SCHEMA)
             || self.deterministic_seed == 0
             || (require_clean_source && !self.source_tree_clean)
             || self.backend_api != "vulkan"
@@ -458,19 +460,15 @@ fn run_gpu_closed_loop_acceptance_with_provenance(
     provenance: GitProvenance,
 ) -> Result<GpuSliceAAcceptanceReceipt, GpuEvidenceError> {
     let tier = tier_for_capacity(options.capacity.id())?;
-    let (phenotype, genome, development) = compile_gpu_birth_components(
-        options.deterministic_seed,
-        tier,
-        GPU_EVIDENCE_ORGANISM_ID,
-        Tick::ZERO,
-        options.sensor_profile,
-    )?;
+    let world = acceptance_world(options.deterministic_seed, tier)?;
+    let (phenotype, genome, development) =
+        registered_birth_components(&world, GPU_EVIDENCE_ORGANISM_ID, tier, options.sensor_profile)?;
     phenotype.validate_against(&options.capacity)?;
     let phenotype_manifest = PhenotypeEvidenceManifest::from_phenotype(&phenotype, &options.capacity)?;
     let initial_state_digest = initial_state_digest(&options, &phenotype, &genome, &development)?;
 
-    let first = run_trial(&options, tier, phenotype.phenotype_hash(), None)?;
-    let second = run_trial(&options, tier, phenotype.phenotype_hash(), Some(&first.pressure_trace))?;
+    let first = run_trial(&options, world.clone(), tier, phenotype.phenotype_hash(), None)?;
+    let second = run_trial(&options, world, tier, phenotype.phenotype_hash(), Some(&first.pressure_trace))?;
     let first_adapter_digest = adapter_identity_digest(&first.hardware);
     let second_adapter_digest = adapter_identity_digest(&second.hardware);
     if first.hardware.backend_api != "vulkan"
@@ -597,12 +595,12 @@ fn run_gpu_closed_loop_acceptance_with_provenance(
 
 fn run_trial(
     options: &GpuClosedLoopAcceptanceOptions,
+    world: alife_world::HeadlessWorld,
     tier: BrainScaleTier,
     expected_phenotype_hash: PhenotypeHash,
     pressure_replay: Option<&[GpuPressureSample]>,
 ) -> Result<TrialEvidence, GpuEvidenceError> {
     let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())?;
-    let world = acceptance_world(options.deterministic_seed)?;
     let mut runtime = GpuLiveBrainRuntime::new_causal_acceptance_profiled(
         backend,
         world,
@@ -677,14 +675,15 @@ fn run_trial(
     Ok(TrialEvidence { hardware, metrics: runtime.evidence_metrics(), trace, pressure_trace })
 }
 
-fn acceptance_world(seed: u64) -> Result<alife_world::HeadlessWorld, ScaffoldContractError> {
-    HeadlessScenarioBuilder::new(seed)
+fn acceptance_world(seed: u64, tier: BrainScaleTier) -> Result<alife_world::HeadlessWorld, ScaffoldContractError> {
+    let world = HeadlessScenarioBuilder::new(seed)
         .agent("slice-a-agent", GPU_EVIDENCE_ORGANISM_ID, Vec3f::ZERO)
         .food("slice-a-food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
         .hazard("slice-a-hazard", Vec3f::new(-1.5, 0.0, 0.0), 0.7)
         .obstacle("slice-a-obstacle", Vec3f::new(0.0, 0.0, 2.0), 0.6)
         .token("slice-a-token", Vec3f::new(0.0, 0.0, -2.0), 17)
-        .build()
+        .build()?;
+    register_founders(world, seed, tier)
 }
 
 fn tier_for_capacity(class_id: BrainClassId) -> Result<BrainScaleTier, GpuEvidenceError> {
@@ -754,8 +753,7 @@ fn max_executed_work_counts(capacity: &BrainCapacityClass) -> Result<(u32, u32),
 fn validate_replay(receipt: &GpuSliceAAcceptanceReceipt) -> Result<(), GpuEvidenceError> {
     let replay = &receipt.replay;
     if replay.adapter_identity_digest != adapter_identity_digest(&receipt.hardware)
-        || replay.initial_state_digest
-            != initial_state_digest_from_receipt(receipt.phenotype_manifest.phenotype_hash, receipt)
+        || replay.initial_state_digest != initial_state_digest_from_receipt(receipt)?
         || replay.frame_sequence_digest != frame_sequence_digest(&receipt.selection_trace)
         || replay.selected_candidate_digest != candidate_sequence_digest(&receipt.selection_trace)
         || replay.first_logit_digest != logit_sequence_digest(&receipt.selection_trace)?
