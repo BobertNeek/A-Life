@@ -75,6 +75,8 @@ const REPLAY_DISPATCH_LIMIT: usize = 32;
 #[cfg(feature = "gpu-tests")]
 const TOPOLOGY_BINDING_PRESSURE_TICKS: u64 = 2_048;
 #[cfg(feature = "gpu-tests")]
+const STIMULUS_REFRESH_TICKS: u64 = 32;
+#[cfg(feature = "gpu-tests")]
 const TRUNCATION_CANDIDATE: u16 = 1;
 #[cfg(feature = "gpu-tests")]
 const TRUNCATION_OBJECT_SLOT: u16 = 2;
@@ -665,7 +667,7 @@ fn run_soak(
         }
         if completed_tick <= TOPOLOGY_BINDING_PRESSURE_TICKS {
             move_observer_for_topology_binding_pressure(runtime.evidence_world_mut(), completed_tick)?;
-        } else if (completed_tick - TOPOLOGY_BINDING_PRESSURE_TICKS - 1).is_multiple_of(32) {
+        } else if (completed_tick - TOPOLOGY_BINDING_PRESSURE_TICKS - 1).is_multiple_of(STIMULUS_REFRESH_TICKS) {
             rotate_stimuli(runtime.evidence_world_mut(), &mut active_stimuli, completed_tick)?;
         }
         let sleep_before = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
@@ -1229,15 +1231,27 @@ fn rotate_stimuli(
     for id in active.drain(..) {
         world.editor_remove_object(id)?;
     }
+    let observer = world
+        .organism_registry()
+        .get(SOAK_ORGANISM)
+        .ok_or(GpuEvidenceError::Contract("Slice D stimulus observer is missing"))?;
+    let center = world
+        .entity(observer.world_entity_id())
+        .ok_or(GpuEvidenceError::Contract("Slice D stimulus observer has no body"))?
+        .position;
     for index in 0..24_u32 {
         let angle = index as f32 * std::f32::consts::TAU / 24.0;
-        let position = Vec3f::new(angle.cos() * 1.5, 0.0, angle.sin() * 1.5);
         let kind = match index % 4 {
             0 => WorldObjectKind::Food,
             1 => WorldObjectKind::Hazard,
             2 => WorldObjectKind::Obstacle,
             _ => WorldObjectKind::Token,
         };
+        // Refresh around the observer, never on top of it. At 2 units/s it
+        // can travel 3.2 units in 32 ticks. The outer ring is visible within
+        // 8 units and beyond the 0.75 contact radius for this entire interval.
+        let radius = if kind == WorldObjectKind::Hazard { 5.0 } else { 1.5 };
+        let position = Vec3f::new(center.x + angle.cos() * radius, center.y, center.z + angle.sin() * radius);
         let token_id = if kind == WorldObjectKind::Token {
             let max_token_id = u64::from(alife_core::LanguageCodebookV1::CODE_COUNT - 1);
             let raw = 1 + (tick % max_token_id + u64::from(index)) % max_token_id;
@@ -1384,17 +1398,18 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Count only completed world ticks. A pending durable sleep checkpoint can
-/// require many device polls before the next simulation tick is allowed.
+/// Finish a tick and its journal writes before the harness changes any stimuli,
+/// captures a sleep checkpoint, or advances the simulated clock again.
 #[cfg(feature = "gpu-tests")]
 fn advance_soak_tick(runtime: &mut GpuLiveBrainRuntime) -> Result<Vec<crate::LiveBrainTickSummary>, GpuEvidenceError> {
     use crate::{GpuLiveNoProgressReason, GpuLiveTickOutcome};
     use std::time::{Duration, Instant};
+
     runtime.replenish_lab_energy()?;
     let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
+    let summaries = loop {
         match runtime.survivor_tick_outcome()? {
-            GpuLiveTickOutcome::Progressed(summaries) => return Ok(summaries),
+            GpuLiveTickOutcome::Progressed(summaries) => break summaries,
             GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointFailed) => {
                 return Err(GpuEvidenceError::Contract("Slice D checkpoint publication failed"));
             }
@@ -1405,7 +1420,25 @@ fn advance_soak_tick(runtime: &mut GpuLiveBrainRuntime) -> Result<Vec<crate::Liv
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    };
+    // A Completed transaction needs the next tick's promotion. Finalizing
+    // its journal here would consume the permit before that tick sees it.
+    let sleep = runtime.evidence_sleep_state(SOAK_ORGANISM)?;
+    if !matches!(sleep.consolidation, alife_core::ConsolidationState::Completed { .. }) {
+        while !runtime.persistence_idle_for_shutdown() {
+            if runtime.persistence_failed_for_shutdown() || Instant::now() >= deadline {
+                return Err(GpuEvidenceError::ContractDetail(format!(
+                    "Slice D could not settle the checkpoint: {}",
+                    runtime.persistence_shutdown_diagnostics(),
+                )));
+            }
+            runtime.poll_persistence_for_shutdown()?;
+            if !runtime.persistence_idle_for_shutdown() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
+    Ok(summaries)
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -2171,4 +2204,34 @@ fn process_rss_bytes() -> Result<u64, GpuEvidenceError> {
 #[cfg(all(feature = "gpu-tests", not(windows)))]
 fn process_rss_bytes() -> Result<u64, GpuEvidenceError> {
     Err(GpuEvidenceError::Contract("Slice D process RSS evidence currently requires Windows"))
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotating_hazards_stay_in_sight_and_out_of_contact_after_movement() {
+        let initial = HeadlessScenarioBuilder::new(42).agent("observer", SOAK_ORGANISM, Vec3f::ZERO).build().unwrap();
+        let mut world = super::super::register_founders(initial, 42, BrainScaleTier::Nano512).unwrap();
+        let entity = world.organism_registry().get(SOAK_ORGANISM).unwrap().world_entity_id();
+        let mut active = Vec::new();
+        rotate_stimuli(&mut world, &mut active, 1).unwrap();
+        let center = Vec3f::new(1.45, 0.0, 0.4);
+        world.editor_move_object(entity, center).unwrap();
+        rotate_stimuli(&mut world, &mut active, STIMULUS_REFRESH_TICKS + 1).unwrap();
+        assert_eq!(world.object_count(), 25);
+        let travel = 2.0 * STIMULUS_REFRESH_TICKS as f32 / alife_core::WORLD_TICKS_PER_SECOND as f32;
+        let mut hazards = 0;
+        for id in active {
+            let object = world.entity(id).unwrap();
+            if object.kind == WorldObjectKind::Hazard {
+                let distance = (object.position.x - center.x).hypot(object.position.z - center.z);
+                assert!(distance > travel + 0.75 && distance < 8.0);
+                assert_eq!(object.hazard_pain, 0.5);
+                hazards += 1;
+            }
+        }
+        assert_eq!(hazards, 6);
+    }
 }
