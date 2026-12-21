@@ -46,19 +46,25 @@ class BenchmarkTests(unittest.TestCase):
         report = dict(population(1), mutations_disabled=False, requested_hatch_limit=48,
                       effective_hatch_limit=48, ticks_at_hatch_limit=8,
                       ticks_with_ready_eggs_at_limit=4, peak_ready_eggs_at_limit=2)
+        report["survival_and_physiology"]["mating_events"] = 4
+        report["ecology"]["final_edible_foods"] = 400
         for life in report["individuals"].values():
             life.update(starved=False, failed_eat_attempts=1, hungry_ticks=3,
                         hungry_ticks_with_reachable_food=2)
-        pair = summarize(report, 1, FULL_TICKS, 48, "brain")
+        pair = summarize(report, 1, FULL_TICKS, 48, "brain", founders=4, no_mutations=False)
         self.assertEqual(pair["waiting_ticks"], 4)
+        self.assertEqual((pair["mating_events"], pair["eggs_hatched"], pair["final_edible_foods"]), (4, 3, 400))
+        alternative = dict(report, founders_requested=8, mutations_disabled=True,
+                           requested_hatch_limit=0, effective_hatch_limit=0)
+        self.assertEqual(summarize(alternative, 1, FULL_TICKS, 0, "brain", founders=8, no_mutations=True)["limit"], 0)
         self.assertEqual(pair["generations"][1]["failed_eat_attempts"], 2)
         self.assertEqual(pair["generations"][2]["fed"], 1)
         for changed in [dict(seed=2), dict(ticks_executed=4), dict(runtime_errors=["stalled"]),
                         dict(effective_hatch_limit=24), dict(mutations_disabled=True)]:
             with self.assertRaises(ValueError):
-                summarize(dict(report, **changed), 1, FULL_TICKS, 48, "brain")
+                summarize(dict(report, **changed), 1, FULL_TICKS, 48, "brain", founders=4, no_mutations=False)
         extinct = dict(report, extinct_at_tick=4, ticks_executed=4)
-        self.assertEqual(summarize(extinct, 1, FULL_TICKS, 48, "brain")["ticks"], 4)
+        self.assertEqual(summarize(extinct, 1, FULL_TICKS, 48, "brain", founders=4, no_mutations=False)["ticks"], 4)
 
     def test_curiosity_requires_taking_custody_of_a_portable_toy(self):
         world = dict(objects=[], ecology=dict(zones=[]))

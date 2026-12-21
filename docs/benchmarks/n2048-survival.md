@@ -32,13 +32,15 @@ Read `score.json` for the checkpoint, binaries, points earned and available per 
 
 ## Investigating population pressure
 
-For a survival investigation, run the same checkpoint, GPU, seed and observation horizon twice. This example uses four young founders, natural supplies and ordinary mutations. It follows the population past a first third-generation hatch if time permits. Choose a horizon long enough to see those offspring feed, mature and reproduce. Extinction ends a run early.
+For a survival investigation, run the same checkpoint, GPU, seed and observation horizon twice. This example uses eight young founders, natural supplies and ordinary mutations. It follows the population past a first third-generation hatch if time permits. Choose a horizon long enough to see those offspring feed, mature and reproduce. Extinction ends a run early.
 
 ```powershell
-python -B scripts/compare_island_hatching.py --evaluator target/release/generational_survivor_eval.exe --checkpoint "$brain" --output target/island-53047-24-vs-48 --seed 53047 --ticks 18000 --higher-limit 48
+python -B scripts/compare_island_hatching.py --evaluator target/release/generational_survivor_eval.exe --checkpoint "$brain" --output target/island-53047-24-vs-48 --founders 8 --seed 53047 --ticks 40000 --comparison-limit 48
 ```
 
-The control uses the Island default of 24. The evaluator accepts `--hatch-limit` from 0 to 64 on the Island. Zero pauses hatching. Reports retain requested and effective limits. A nonstandard limit excludes graduation and standard scoring. These paired runs are diagnostic only.
+Start with a cohort and horizon likely to reach the lower limit. If neither run has eligible eggs waiting at capacity, the pair does not test hatch pressure. Inspect food access, survival and reproduction before choosing the next comparison.
+
+The control uses the Island default of 24. To explore another condition, set `--control-limit`. Both arms accept the same `--founders` (2–8), `--no-mutations` and `--stall-control` options. The latter uses the supervisor reply protocol above under `stall-control/` and `stall-limit-N/` within the output folder. The evaluator accepts `--hatch-limit` from 0 to 64 on the Island. Zero pauses hatching. Reports retain requested and effective limits. A nonstandard limit excludes graduation and standard scoring. These paired runs are diagnostic only.
 
 Read `comparison.json` with the individual lives in each run. Ticks at the limit count end-of-tick living populations at or above the limit. Waiting ticks require at least one eligible egg at that point. An egg still incubating or being carried does not count. For hungry animals (hunger above 0.15), reachable food means food held by that animal or unclaimed food within five horizontal units on a clear segment at the start of the tick. Multiple animals can see the same opportunity. This measures local access, not actual consumption. Failed eating counts unsuccessful Eat channel attempts, excluding preparation. Check meals after sleep, starvation, maturity and survival by generation before drawing conclusions.
 
