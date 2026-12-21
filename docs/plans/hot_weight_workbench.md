@@ -1,4 +1,6 @@
-# V13 MASTER DESIGN SPEC: Parallel Hot-Weight Surgical Workbench (`hot_weight_workbench`)
+# Historical V1 design for the parallel hot-weight workbench
+
+The file and shader restrictions below applied to the original implementation. For later work, follow the [current project guidance](../../AGENTS.md) and verify gameplay decisions, learning, checkpoint integrity and recovery. Use the [workbench guide](../../.codex/skills/weight-space-workbench/SKILL.md) for current experiments.
 
 ## 1. Objective & Explicit V1 Scope
 Build an opt-in, feature-gated **Parallel Hot-Weight Surgical Workbench** on `origin/main` (`32d8995a45f021e9274ea8b831f902e15647f752`) enabling sub-second hot editing of `N2048` genetic synapse weights across all 5 canonical groups (**`Recurrent`**, **`ActionCandidate`**, **`SpeechPayload`**, **`MemoryContext`**, **`CognitiveContext`**) plus **V11 dendritic branches** in GPU VRAM, coupled with in-memory snapshot/rewind and simultaneous multi-room evaluation across `K` independent benchmark/control worlds inside one shared `GpuClosedLoopBackend`.

@@ -834,9 +834,30 @@ impl HeadlessWorld {
         self.island_care_at(position, IslandCareKind::Incubator, 1.2).is_some()
             || self.island_care_at(position, IslandCareKind::Nest, 0.8).is_some()
     }
+    pub fn island_hatch_limit(&self) -> Option<u8> {
+        let island = self.island_dressing_state()?;
+        Some(island.hatch_limit.unwrap_or(DEFAULT_ISLAND_HATCH_LIMIT).min(MAX_ISLAND_HATCH_LIMIT))
+    }
+
+    fn ready_egg_position(&self, id: WorldEntityId, egg: &IslandEgg) -> Option<Vec3f> {
+        let body = self.entity(id)?;
+        let cozy = self.egg_is_sheltered(body.position);
+        (self.player_held_object() != Some(id)
+            && body.carried_by.is_none()
+            && self.tick.raw().saturating_add(if cozy { 200 } else { 0 }) >= egg.hatch_at.raw())
+        .then_some(body.position)
+    }
+
+    /// Eggs ready to hatch now, excluding eggs being carried or still incubating.
+    pub fn ready_island_egg_count(&self) -> usize {
+        self.island_dressing_state().map_or(0, |island| {
+            island.eggs.iter().filter(|(id, egg)| self.ready_egg_position(WorldEntityId(**id), egg).is_some()).count()
+        })
+    }
+
     fn hatch_island_eggs(&mut self) -> Result<(), ScaffoldContractError> {
         let island = self.island_dressing_state().unwrap();
-        let limit = island.hatch_limit.unwrap_or(DEFAULT_ISLAND_HATCH_LIMIT).min(MAX_ISLAND_HATCH_LIMIT);
+        let limit = self.island_hatch_limit().unwrap();
         if island.eggs.is_empty() {
             return Ok(());
         }
@@ -846,12 +867,7 @@ impl HeadlessWorld {
             .iter()
             .filter_map(|(&id, egg)| {
                 let id = WorldEntityId(id);
-                let body = self.entity(id)?;
-                let cozy = self.egg_is_sheltered(body.position);
-                (self.player_held_object() != Some(id)
-                    && body.carried_by.is_none()
-                    && self.tick.raw().saturating_add(if cozy { 200 } else { 0 }) >= egg.hatch_at.raw())
-                .then(|| (id, body.position, egg.clone()))
+                self.ready_egg_position(id, egg).map(|position| (id, position, egg.clone()))
             })
             .take(usize::from(limit).saturating_sub(living))
             .collect();

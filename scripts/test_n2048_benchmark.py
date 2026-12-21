@@ -2,6 +2,7 @@
 import unittest
 from fractions import Fraction
 
+from compare_island_hatching import summarize
 from n2048_rooms import side_rooms
 from n2048_scoring import (DEV_SEEDS, FULL_TICKS, ISLAND_REVISION, PRIVATE_TRIALS, REFLEX, TRANSFER,
                             SCREEN_TICKS, grade_island, maze, meal, picked, release, score,
@@ -30,6 +31,35 @@ def run(seed, ticks=FULL_TICKS):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_hatch_limit_experiments_are_separate_from_standard_scoring(self):
+        original = population(1)
+        baseline = grade_island(original, "brain", 1, FULL_TICKS)
+        for requested in (None, 24):
+            self.assertEqual(grade_island(dict(original, requested_hatch_limit=requested, effective_hatch_limit=24),
+                                          "brain", 1, FULL_TICKS), baseline)
+        for requested, effective in [(0, 0), (48, 48), (None, 64), (64, 24), (None, None)]:
+            with self.assertRaisesRegex(ValueError, "hatch limit"):
+                grade_island(dict(original, requested_hatch_limit=requested, effective_hatch_limit=effective),
+                             "brain", 1, FULL_TICKS)
+
+    def test_hatch_comparison_tracks_descendants_and_rejects_changed_conditions(self):
+        report = dict(population(1), mutations_disabled=False, requested_hatch_limit=48,
+                      effective_hatch_limit=48, ticks_at_hatch_limit=8,
+                      ticks_with_ready_eggs_at_limit=4, peak_ready_eggs_at_limit=2)
+        for life in report["individuals"].values():
+            life.update(starved=False, failed_eat_attempts=1, hungry_ticks=3,
+                        hungry_ticks_with_reachable_food=2)
+        pair = summarize(report, 1, FULL_TICKS, 48, "brain")
+        self.assertEqual(pair["waiting_ticks"], 4)
+        self.assertEqual(pair["generations"][1]["failed_eat_attempts"], 2)
+        self.assertEqual(pair["generations"][2]["fed"], 1)
+        for changed in [dict(seed=2), dict(ticks_executed=4), dict(runtime_errors=["stalled"]),
+                        dict(effective_hatch_limit=24), dict(mutations_disabled=True)]:
+            with self.assertRaises(ValueError):
+                summarize(dict(report, **changed), 1, FULL_TICKS, 48, "brain")
+        extinct = dict(report, extinct_at_tick=4, ticks_executed=4)
+        self.assertEqual(summarize(extinct, 1, FULL_TICKS, 48, "brain")["ticks"], 4)
+
     def test_curiosity_requires_taking_custody_of_a_portable_toy(self):
         world = dict(objects=[], ecology=dict(zones=[]))
         actor = dict(position=dict(x=0., y=0., z=0.), body_yaw=0.)

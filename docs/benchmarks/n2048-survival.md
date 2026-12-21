@@ -30,6 +30,18 @@ The two public seeds are 21419 and 53047. Qualification adds three fresh random 
 
 Read `score.json` for the checkpoint, binaries, points earned and available per skill, and blockers. The public `rooms-*.json` files separate the two orientations. The public `island-*.json` files show each animal's meals, development and survival. Runtime errors invalidate the run. Extinction is a legitimate outcome.
 
+## Investigating population pressure
+
+For a survival investigation, run the same checkpoint, GPU, seed and observation horizon twice. This example uses four young founders, natural supplies and ordinary mutations. It follows the population past a first third-generation hatch if time permits. Choose a horizon long enough to see those offspring feed, mature and reproduce. Extinction ends a run early.
+
+```powershell
+python -B scripts/compare_island_hatching.py --evaluator target/release/generational_survivor_eval.exe --checkpoint "$brain" --output target/island-53047-24-vs-48 --seed 53047 --ticks 18000 --higher-limit 48
+```
+
+The control uses the Island default of 24. The evaluator accepts `--hatch-limit` from 0 to 64 on the Island. Zero pauses hatching. Reports retain requested and effective limits. A nonstandard limit excludes graduation and standard scoring. These paired runs are diagnostic only.
+
+Read `comparison.json` with the individual lives in each run. Ticks at the limit count end-of-tick living populations at or above the limit. Waiting ticks require at least one eligible egg at that point. An egg still incubating or being carried does not count. For hungry animals (hunger above 0.15), reachable food means food held by that animal or unclaimed food within five horizontal units on a clear segment at the start of the tick. Multiple animals can see the same opportunity. This measures local access, not actual consumption. Failed eating counts unsuccessful Eat channel attempts, excluding preparation. Check meals after sleep, starvation, maturity and survival by generation before drawing conclusions.
+
 ## What earns points
 
 Each seed has the same weight. Each mirrored side and each component within a row has the same weight. Every criterion below is a physical outcome or a comparison of matched responses. Training reward, predicted actions, historical rank and revision name earn zero points.

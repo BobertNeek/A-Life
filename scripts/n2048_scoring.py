@@ -199,6 +199,9 @@ def grade_island(report, digest, seed, ticks):
                     execution_backend="gpu_authoritative")
     if any(report.get(k) != v for k, v in expected.items()) or report["runtime_errors"]:
         raise ValueError("Invalid Island run, backend, provenance or runtime errors")
+    # Pre-override reports always used the original Island limit of 24.
+    if report.get("effective_hatch_limit", 24) != 24 or report.get("requested_hatch_limit") not in (None, 24):
+        raise ValueError("Experimental hatch limit cannot be used for the standard Island score")
     ecology = report["ecology"]
     if ecology.get("initial_edible_foods") != INITIAL_EDIBLE_FOODS:
         raise ValueError(f"Expected {INITIAL_EDIBLE_FOODS} edible foods on {ISLAND_REVISION}. "

@@ -103,6 +103,7 @@ pub struct GenerationalSurvivorConfig {
     pub adult_founders: bool,
     pub natural_supplies: bool,
     pub mutations_disabled: bool,
+    pub hatch_limit: Option<u8>,
     pub founders: u16,
     pub ticks: u64,
     pub seed: u64,
@@ -112,6 +113,21 @@ pub struct GenerationalSurvivorConfig {
 }
 
 impl GenerationalSurvivorConfig {
+    fn validate_hatch_limit(&self) -> Result<(), String> {
+        if let Some(limit) = self.hatch_limit {
+            if self.habitat != GenerationalHabitat::Island {
+                return Err("--hatch-limit requires the Island habitat".into());
+            }
+            if limit > alife_world::MAX_ISLAND_HATCH_LIMIT {
+                return Err(format!(
+                    "--hatch-limit must be in 0..={}, got {limit}",
+                    alife_world::MAX_ISLAND_HATCH_LIMIT
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(checkpoint_path: PathBuf) -> Self {
         Self {
             checkpoint_path,
@@ -119,6 +135,7 @@ impl GenerationalSurvivorConfig {
             adult_founders: false,
             natural_supplies: false,
             mutations_disabled: false,
+            hatch_limit: None,
             founders: 4,
             ticks: 6_000,
             seed: 2_026_120_901,
@@ -264,7 +281,14 @@ pub struct GraduationCriterionResult {
 
 /// Per-animal evidence. A meal, sleep and another meal must belong to the same life.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IndividualSurvival {
+    pub hungry_ticks: u64,
+    pub hungry_ticks_with_reachable_food: u64,
+    pub failed_eat_attempts: u64,
+    pub starved: bool,
+    pub birth_tick: u64,
+    pub death_tick: Option<u64>,
     pub generation: u32,
     pub meals: u64,
     pub first_meal_tick: Option<u64>,
@@ -306,6 +330,14 @@ pub struct GenerationalSurvivorReport {
     pub natural_supplies: bool,
     #[serde(default)]
     pub mutations_disabled: bool,
+    pub requested_hatch_limit: Option<u8>,
+    pub effective_hatch_limit: Option<u8>,
+    #[serde(default)]
+    pub ticks_at_hatch_limit: u64,
+    #[serde(default)]
+    pub ticks_with_ready_eggs_at_limit: u64,
+    #[serde(default)]
+    pub peak_ready_eggs_at_limit: usize,
     #[serde(default)]
     pub individuals: BTreeMap<u64, IndividualSurvival>,
     pub ticks_requested: u64,
@@ -377,6 +409,9 @@ struct CohortTracker {
     initial_edible_foods: usize,
     organisms: BTreeMap<u64, OrganismTelemetry>,
     genome_generations: BTreeMap<u64, u32>,
+    ticks_at_hatch_limit: u64,
+    ticks_with_ready_eggs_at_limit: u64,
+    peak_ready_eggs_at_limit: usize,
     eggs_seen: BTreeSet<u64>,
     prev_eggs: BTreeSet<u64>,
     eggs_laid: u64,
@@ -468,6 +503,9 @@ impl CohortTracker {
             initial_edible_foods: count_edible_foods(world),
             organisms: BTreeMap::new(),
             genome_generations: BTreeMap::new(),
+            ticks_at_hatch_limit: 0,
+            ticks_with_ready_eggs_at_limit: 0,
+            peak_ready_eggs_at_limit: 0,
             eggs_seen: BTreeSet::new(),
             prev_eggs: BTreeSet::new(),
             eggs_laid: 0,
@@ -525,10 +563,26 @@ impl CohortTracker {
             let Some(record) = world.organism_registry().get(id) else {
                 continue;
             };
-            if !record.lifecycle().is_alive() || self.organisms.get(&id.raw()).is_none_or(|o| o.generation != 1) {
+            if !record.lifecycle().is_alive() {
                 continue;
             }
             let hungry = record.biochemistry().homeostasis.drives.hunger > 0.15;
+            // Observe access before assisted placement, without reserving food or steering decisions.
+            let reachable = |world: &HeadlessWorld, o: &WorldObject| {
+                o.carried_by == Some(id)
+                    || (o.carried_by.is_none()
+                        && (o.position.x - actor.position.x).hypot(o.position.z - actor.position.z) <= 5.0
+                        && world.route_segment_is_clear(actor.position, o.position))
+            };
+            if hungry {
+                let life = self.individuals.entry(id.raw()).or_default();
+                life.hungry_ticks += 1;
+                life.hungry_ticks_with_reachable_food +=
+                    u64::from(objects.iter().any(|o| is_edible_food(world, o) && reachable(world, o)));
+            }
+            if self.organisms.get(&id.raw()).is_none_or(|o| o.generation != 1) {
+                continue;
+            }
             let access = supplies.founder_access.entry(id.raw()).or_default();
             access.hungry_ticks += u64::from(hungry);
             for food in [true, false] {
@@ -541,11 +595,7 @@ impl CohortTracker {
                     } else {
                         matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
                     };
-                    useful
-                        && (o.carried_by == Some(id)
-                            || (o.carried_by.is_none()
-                                && ((o.position.x - actor.position.x).hypot(o.position.z - actor.position.z) <= 5.0)
-                                && world.route_segment_is_clear(actor.position, o.position)))
+                    useful && reachable(world, o)
                 });
                 let supplied = if let Some(item) = available {
                     reserved.insert(item.id.raw());
@@ -702,8 +752,13 @@ impl CohortTracker {
             let mut meals = 0;
             if let Some(motor) = &summary.motor_execution {
                 for receipt in &motor.channel_receipts {
-                    if receipt.command.primitive == HeadlessActionIds::EAT
-                        && receipt.phase == ActionPhase::Completed
+                    if receipt.command.primitive != HeadlessActionIds::EAT {
+                        continue;
+                    }
+                    if receipt.phase == ActionPhase::Attempt {
+                        self.individuals.entry(summary.organism_id.raw()).or_default().failed_eat_attempts += 1;
+                    }
+                    if receipt.phase == ActionPhase::Completed
                         && receipt.physical.contact == alife_core::PhysicalContactKind::Consumed
                     {
                         meals += 1;
@@ -787,6 +842,12 @@ impl CohortTracker {
 
         let alive_now = world.organism_registry().iter().filter(|r| r.lifecycle().is_alive()).count();
         let eggs_now = world.island_dressing_state().map_or(0, |d| d.eggs.len());
+        if world.island_hatch_limit().is_some_and(|limit| alive_now >= usize::from(limit)) {
+            self.ticks_at_hatch_limit += 1;
+            let waiting = world.ready_island_egg_count();
+            self.ticks_with_ready_eggs_at_limit += u64::from(waiting > 0);
+            self.peak_ready_eggs_at_limit = self.peak_ready_eggs_at_limit.max(waiting);
+        }
         if alive_now == 0 && eggs_now == 0 && self.extinct_at_tick.is_none() {
             self.extinct_at_tick = Some(world.tick().raw());
         }
@@ -986,6 +1047,9 @@ impl CohortTracker {
         let mut individuals = self.individuals.clone();
         for (id, org) in &self.organisms {
             let life = individuals.entry(*id).or_default();
+            life.birth_tick = org.birth_tick;
+            life.death_tick = org.death_tick;
+            life.starved = org.cause_of_death == Some(DeathCause::Starvation);
             life.generation = org.generation;
             life.matured = org.matured_adult;
             life.alive = org.death_tick.is_none();
@@ -1005,6 +1069,11 @@ impl CohortTracker {
             adult_founders: config.adult_founders,
             natural_supplies: config.natural_supplies,
             mutations_disabled: config.mutations_disabled,
+            requested_hatch_limit: config.hatch_limit,
+            effective_hatch_limit: world.island_hatch_limit(),
+            ticks_at_hatch_limit: self.ticks_at_hatch_limit,
+            ticks_with_ready_eggs_at_limit: self.ticks_with_ready_eggs_at_limit,
+            peak_ready_eggs_at_limit: self.peak_ready_eggs_at_limit,
             individuals,
             ticks_requested: config.ticks,
             ticks_executed,
@@ -1032,7 +1101,9 @@ impl CohortTracker {
             ecology,
             genetic_diversity_by_generation,
             runtime_errors: self.runtime_errors.clone(),
-            graduation_passed: graduation_passed && !config.adult_founders,
+            graduation_passed: graduation_passed
+                && !config.adult_founders
+                && world.island_hatch_limit().is_none_or(|limit| limit == alife_world::DEFAULT_ISLAND_HATCH_LIMIT),
             thresholds: config.thresholds.clone(),
             criteria,
         }
@@ -1171,6 +1242,9 @@ fn build_cohort_world(
     let mut game = create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
+        if let Some(limit) = config.hatch_limit {
+            game.world.set_island_hatch_limit(limit);
+        }
         if config.mutations_disabled {
             game.world.disable_island_offspring_mutations()?;
         }
@@ -1920,6 +1994,7 @@ fn run_cpu_cohort(
 pub fn run_generational_survivor_eval(
     config: &GenerationalSurvivorConfig,
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
+    config.validate_hatch_limit()?;
     let loaded = load_checkpoint_germline(&config.checkpoint_path)?;
     let game = build_cohort_world(config, &loaded)?;
 
@@ -1942,6 +2017,21 @@ pub fn run_generational_survivor_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hatch_limits_are_explicit_and_island_only() {
+        let mut config = GenerationalSurvivorConfig::new(PathBuf::new());
+        assert_eq!(config.hatch_limit, None);
+        for limit in [0, alife_world::DEFAULT_ISLAND_HATCH_LIMIT, alife_world::MAX_ISLAND_HATCH_LIMIT] {
+            config.hatch_limit = Some(limit);
+            config.validate_hatch_limit().unwrap();
+        }
+        config.hatch_limit = Some(alife_world::MAX_ISLAND_HATCH_LIMIT + 1);
+        assert!(config.validate_hatch_limit().is_err());
+        config.hatch_limit = Some(0);
+        config.habitat = GenerationalHabitat::Gardens;
+        assert!(config.validate_hatch_limit().is_err());
+    }
 
     #[test]
     fn each_interruption_needs_its_own_supervisor_reply() {
@@ -2018,6 +2108,14 @@ mod tests {
         }
         let mut tracker = CohortTracker::new(&game.world);
         assert_eq!(tracker.initial_edible_foods, 476);
+        assert_eq!(game.world.island_hatch_limit(), Some(alife_world::DEFAULT_ISLAND_HATCH_LIMIT));
+        game.world.set_island_hatch_limit(0);
+        tracker.observe_tick(&game.world, &[]);
+        assert_eq!(tracker.ticks_at_hatch_limit, 1);
+        assert_eq!(tracker.ticks_with_ready_eggs_at_limit, 0);
+        game.world.set_island_hatch_limit(alife_world::MAX_ISLAND_HATCH_LIMIT);
+        tracker.observe_tick(&game.world, &[]);
+        assert_eq!(tracker.ticks_at_hatch_limit, 1);
         let count = game.world.object_count();
         tracker.provision_island(&mut game.world, true).unwrap();
         assert_eq!(game.world.object_count(), count);
