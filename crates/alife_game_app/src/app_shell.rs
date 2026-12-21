@@ -10,6 +10,17 @@ pub enum GameAppShellError {
     #[cfg(feature = "gpu-runtime")]
     #[error("GPU runtime error: {0}")]
     GpuRuntime(#[from] alife_runtime::GpuRuntimeError),
+    #[cfg(feature = "foundation-training")]
+    #[error("germline v11 {stage} failed for {organism:?} ({neurons} neurons, {branches} branches, capacity {capacity}, {edges} sparse edges): {source}")]
+    GermlineTopology {
+        organism: alife_core::OrganismId,
+        stage: &'static str,
+        neurons: u32,
+        branches: usize,
+        capacity: u16,
+        edges: usize,
+        source: alife_core::ScaffoldContractError,
+    },
     #[error("persistence/config error: {0}")]
     Persistence(#[from] PersistenceError),
     #[error("core contract error: {0}")]

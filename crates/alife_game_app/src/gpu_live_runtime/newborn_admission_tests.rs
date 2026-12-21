@@ -236,6 +236,50 @@ fn newborn_is_archived_linked_and_admitted_before_tick_returns() {
     std::fs::remove_dir_all(archive_root).unwrap();
 }
 
+#[cfg(all(feature = "gpu-tests", feature = "foundation-training"))]
+#[test]
+fn newborn_germline_rejection_identifies_stage_and_inherited_capacity() {
+    use alife_core::{DendriticBranch, DendriticBranchSet, DendriticInputRef};
+    let (mut runtime, archive_root) = archived_newborn_runtime("germline");
+    runtime.tick_with_sleep_driver(&mut PassiveSleepDriver).unwrap();
+    let phenotype = &runtime.residents[&CHILD.raw()].phenotype;
+    let capacity = phenotype.cognitive_architecture().dendritic_branch_capacity();
+    let neurons = phenotype.neuron_count();
+    let input = DendriticInputRef::new(0, 1.0).unwrap();
+    let branches =
+        (0..=u32::from(capacity)).map(|i| DendriticBranch::new(i % neurons, 0.5, 1.0, vec![input]).unwrap()).collect();
+    let error = runtime
+        .apply_germline_v11_topology(CHILD, DendriticBranchSet::new(branches).unwrap(), Default::default(), vec![])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GameAppShellError::GermlineTopology {
+                organism: CHILD,
+                stage: "GPU restore",
+                branches,
+                capacity: inherited,
+                source: ScaffoldContractError::InvalidSparseProjectionSchema,
+                ..
+            } if inherited == capacity && branches == usize::from(capacity) + 1
+        ),
+        "{error}"
+    );
+    let edge = alife_gpu_backend::GpuV11SparseEdge { source: neurons, target: 0, route: 0, weight: 1.0 };
+    let error = runtime
+        .apply_germline_v11_topology(CHILD, DendriticBranchSet::default(), Default::default(), vec![edge])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GameAppShellError::GermlineTopology { organism: CHILD, stage: "sparse edge validation", edges: 1, .. }
+        ),
+        "{error}"
+    );
+    drop(runtime);
+    std::fs::remove_dir_all(archive_root).unwrap();
+}
+
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn failed_newborn_admission_publishes_nothing_and_retry_reuses_manifest() {

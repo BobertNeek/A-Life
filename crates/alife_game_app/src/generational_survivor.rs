@@ -1420,9 +1420,7 @@ fn run_gpu_cohort(
                             v11.vnext_config,
                             v11.vnext_sparse_edges.clone(),
                         ) {
-                            tracker
-                                .runtime_errors
-                                .push(format!("germline v11 install failed for {:?}: {error}", organism_id));
+                            tracker.runtime_errors.push(format!("newborn install at tick {ticks_executed}: {error}"));
                             break;
                         }
                     }
