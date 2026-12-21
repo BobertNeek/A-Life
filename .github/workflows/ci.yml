@@ -29,6 +29,12 @@ jobs:
           echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum --check
           tar -xzf audit.tgz "$tool/cargo-audit"
           echo "$RUNNER_TEMP/$tool" >> "$GITHUB_PATH"
+      # Resolve the locked export first. The second audit reuses the advisory
+      # database offline and needs the index entries unique to the export.
+      - name: Check the non-publishable workspace and standalone source ZIP
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps | jq -e 'all(.packages[]; .publish == [])'
+          python3 scripts/ferracotta/package.py --output "$RUNNER_TEMP/export"
       - name: Audit both lockfiles with the same RustSec database
         shell: bash
         run: |
@@ -39,10 +45,6 @@ jobs:
             --file scripts/ferracotta/Cargo.lock 2>&1 | tee -a "$report"
           # An incomplete registry lookup can leave cargo-audit's exit status at zero.
           if grep -Eq '^[[:space:]]*error:' "$report"; then exit 1; fi
-      - name: Check the non-publishable workspace and standalone source ZIP
-        run: |
-          cargo metadata --locked --format-version 1 --no-deps | jq -e 'all(.packages[]; .publish == [])'
-          python3 scripts/ferracotta/package.py --output "$RUNNER_TEMP/export"
 
   gpu-diagnostic-pipes:
     name: GPU diagnostic pipe contracts (${{ matrix.os }})
