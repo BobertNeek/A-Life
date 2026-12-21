@@ -6,15 +6,16 @@ use bevy::{
 };
 
 #[derive(Component)]
-pub(super) struct Stage;
+pub(super) struct Stage(f32);
 #[derive(Component)]
-pub(super) struct Key;
+pub(super) struct Key(pub usize);
 #[derive(Component)]
 pub(super) struct Hearth;
 
 /// One warm bounce light for the studio subject. It follows the actual
 /// socket, even after a mirror or a drag. Hosts own their lights.
 pub(super) fn firelight(
+    state: Res<StudioState>,
     creature: Query<
         (&CreatureBlueprintComponent, &crate::runtime::CreatureVisualRig, &CreatureAnimationDriver),
         With<StudioCreatureRoot>,
@@ -23,11 +24,16 @@ pub(super) fn firelight(
     mut hearth: Query<(&mut PointLight, &mut Transform), With<Hearth>>,
 ) {
     let Ok((mut light, mut tf)) = hearth.single_mut() else { return };
+    if state.tools.light == 3 {
+        light.intensity = 0.;
+        return;
+    }
     let Some((affine, time)) = creature.single().ok().and_then(|(bp, rig, driver)| {
         let a = bp.blueprint.attachments.iter().find(|a| a.part_id == "shell-kiln")?;
         let (_, _, pose) = pieces
             .iter()
-            .find(|(p, parent, _)| parent.parent() == rig.root && p.attachment_id == a.id && !p.mirrored)?;
+            .find(|(p, parent, _)| parent.parent() == rig.root && p.attachment_id == a.id && !p.mirrored)
+            .or_else(|| pieces.iter().find(|(p, parent, _)| parent.parent() == rig.root && p.attachment_id == a.id))?;
         Some((pose.affine(), driver.time_sec))
     }) else {
         light.intensity = 0.;
@@ -39,10 +45,11 @@ pub(super) fn firelight(
     tf.translation = affine.transform_point3(Vec3::new(0., -0.073, 0.152));
 }
 #[derive(Component)]
-pub(super) struct Backdrop(pub [Handle<StandardMaterial>; 3]);
+pub(super) struct Backdrop(pub [Handle<StandardMaterial>; 4]);
 
 pub(super) mod contact;
 mod finish;
+pub(super) mod floor;
 pub(super) use finish::{apply, Tint};
 
 pub(super) fn setup(
@@ -52,15 +59,17 @@ pub(super) fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     bank: Res<StudioFormBank>,
     orbit: Res<StudioOrbitCamera>,
+    session: Option<Res<StudioSession>>,
 ) {
-    commands.insert_resource(GlobalAmbientLight { color: Color::srgb(0.91, 0.94, 1.0), brightness: 208., ..default() });
     commands.spawn((
+        game::Owned,
         Hearth,
         PointLight { color: Color::srgb(1., 0.486, 0.021), intensity: 0., radius: 0.075, ..default() },
         Transform::default(),
     ));
     commands.spawn((
-        Key,
+        game::Owned,
+        Key(0),
         bevy::light::CascadeShadowConfigBuilder {
             num_cascades: 3,
             first_cascade_far_bound: 3.9,
@@ -77,6 +86,8 @@ pub(super) fn setup(
         Transform::from_xyz(3.2, 4.8, -3.9).looking_at(Vec3::Y * 0.58, Vec3::Y),
     ));
     commands.spawn((
+        game::Owned,
+        Key(1),
         // Limit the rim to the visible silhouette. Without occlusion a
         // back light also reaches the inside of an almost closed mouth.
         bevy::light::CascadeShadowConfigBuilder {
@@ -96,6 +107,8 @@ pub(super) fn setup(
         Transform::from_xyz(-2.8, 2.25, 4.2).looking_at(Vec3::Y * 0.67, Vec3::Y),
     ));
     commands.spawn((
+        game::Owned,
+        Key(2),
         DirectionalLight { illuminance: 1980., color: Color::srgb(0.97, 0.883, 0.774), ..default() },
         Transform::from_xyz(-2.4, 1.65, -3.6).looking_at(Vec3::Y * 0.7, Vec3::Y),
     ));
@@ -108,7 +121,8 @@ pub(super) fn setup(
         (0.71, 0.033, -0.101, Tint(|t| t.ink), false, false),
     ] {
         let mut platform = commands.spawn((
-            Stage,
+            game::Owned,
+            Stage(y),
             tint,
             NotShadowReceiver,
             Mesh3d(meshes.add(Cylinder::new(radius, h).mesh().resolution(128))),
@@ -126,7 +140,8 @@ pub(super) fn setup(
         }
     }
     commands.spawn((
-        Stage,
+        game::Owned,
+        Stage(-0.001),
         Tint(|t| theme::mix(t.plinth, t.rim, 0.48)),
         NotShadowCaster,
         NotShadowReceiver,
@@ -142,6 +157,9 @@ pub(super) fn setup(
     let camera = commands
         .spawn((
             StudioCamera,
+            game::Owned,
+            game::camera(session.as_deref()),
+            bevy::light::AmbientLight { color: Color::srgb(0.91, 0.94, 1.0), brightness: 208., ..default() },
             Camera3d::default(),
             bevy::core_pipeline::tonemapping::Tonemapping::TonyMcMapface,
             // The host owns its own camera and can choose bloom independently.
@@ -151,11 +169,13 @@ pub(super) fn setup(
                 composite_mode: bevy::post_process::bloom::BloomCompositeMode::Additive,
                 ..default()
             },
-            IsDefaultUiCamera,
             bevy::render::view::NoIndirectDrawing,
             Transform::from_translation(orbit_camera_position(&orbit)).looking_at(orbit.target, Vec3::Y),
         ))
         .id();
+    if session.is_none() {
+        commands.entity(camera).insert(IsDefaultUiCamera);
+    }
     let mats = std::array::from_fn(|_| materials.add(StandardMaterial { unlit: true, ..default() }));
     commands.spawn((
         Mesh3d(meshes.add(Rectangle::new(172., 68.))),
@@ -168,6 +188,7 @@ pub(super) fn setup(
         ChildOf(camera),
     ));
     commands.spawn((
+        game::Owned,
         Name::new("StudioCreature"),
         StudioCreatureRoot,
         crate::RenderTier::Studio,

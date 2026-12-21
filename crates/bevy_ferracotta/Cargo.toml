@@ -1,24 +1,30 @@
 [package]
-publish = false
 name = "bevy_ferracotta"
-default-run = "ferracotta"
-version = "0.1.0"
-edition = "2021"
+publish = false
+version = "0.2.0"
+edition.workspace = true
 license = "MIT OR Apache-2.0"
-description = "3D creature creator for Bevy with procedural animation, coat painting and Blender import and export"
-keywords = ["bevy", "creature", "editor", "animation", "blender"]
-categories = ["game-development", "graphics"]
+repository = "https://github.com/BobertNeek/Ferracotta"
+readme = "README.md"
+include = [
+    "Cargo.toml", "LICENSE-*", "README.md", "src/**/*.rs", "examples/*.rs",
+    "src/editor/*_blender.py", "src/editor/fonts/FiraSans-*.ttf",
+    "src/editor/fonts/FiraSans-License.txt", "src/shaders/*.wesl",
+]
+description = "Spore-style 3D creature creator and runtime plugin for Bevy — procedural SDF meshes, fur shells, IK animation, rigged glTF, and embeddable editor"
+keywords = ["bevy", "bevy-plugin", "creature-creator", "gamedev", "procedural-animation"]
+categories = ["game-development", "graphics", "rendering", "gui"]
 
 [features]
-default = ["editor"]
+default = []
 window = [
-    "bevy/async_executor", "bevy/bevy_asset", "bevy/reflect_auto_register",
-    "bevy/std", "bevy/bevy_winit", "bevy/multi_threaded",
-    "bevy/x11", "bevy/wayland", "bevy/png",
-    "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/zstd_c",
+    "bevy/std", "bevy/async_executor", "bevy/multi_threaded",
+    "bevy/bevy_asset", "bevy/reflect_auto_register",
+    "bevy/bevy_winit", "dep:bevy_winit",
+    "bevy/png", "bevy/tonemapping_luts", "bevy/zstd_rust",
 ]
 editor = [
-    "window", "dep:tiny-skia", "dep:png", "dep:rfd", "dep:serde", "dep:serde_json",
+    "window", "dep:tiny-skia", "dep:rfd", "dep:serde", "dep:serde_json",
     "bevy/bevy_post_process", "bevy/bevy_gizmos", "bevy/bevy_gizmos_render",
     "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_text",
     "bevy/bevy_sprite", "bevy/bevy_sprite_render", "bevy/bevy_picking",
@@ -26,14 +32,17 @@ editor = [
 ]
 
 [dependencies]
+# Enable both window backends directly. Bevy's top-level Wayland feature
+# also resolves system clipboard packages that Studio doesn't use.
+bevy_winit = { version = "0.20.1", default-features = false, features = ["x11", "wayland"], optional = true }
 blake3 = "1.8"
-ferracotta_core = { version = "0.1.0", path = "../ferracotta_core" }
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
-png = { version = "0.18", optional = true }
-rfd = { version = "0.18", optional = true }
+ferracotta_core = { version = "0.2.0", path = "../ferracotta_core" }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+png = "0.18"
+rfd = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
-bevy = { version = "=0.20.1", default-features = false, features = [
+serde_json = { version = "1.0.157", optional = true }
+bevy = { workspace = true, features = [
     "bevy_log",
     "bevy_core_pipeline",
     "bevy_render",
@@ -42,20 +51,8 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "bevy_mikktspace",
 ] }
 
-[[bin]]
-name = "ferracotta"
-path = "src/main.rs"
-required-features = ["editor"]
-
-[[bin]]
-name = "ferracotta-studio"
-path = "src/gui.rs"
-required-features = ["editor"]
-test = false
-
-[[example]]
-name = "studio"
-required-features = ["editor"]
+[package.metadata.docs.rs]
+all-features = true
 
 [[example]]
 name = "herd"
@@ -64,3 +61,7 @@ required-features = ["window"]
 [[example]]
 name = "host"
 required-features = ["window"]
+
+[[example]]
+name = "game"
+required-features = ["editor"]

@@ -3,13 +3,22 @@
 //! Animates arbitrary creature morphologies (0-leg slither, biped, quadruped, hexapod,
 //! multi-armed, long-tailed) deterministically from an `AnimationActivity` state and time phase.
 
+mod authored;
+mod sleep;
+pub use sleep::sleep_rotation;
+
 use std::f32::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 
-use crate::blueprint::{AttachmentAnchor, CreatureBlueprint, LimbChain, PartRole, SymmetryMode};
-use crate::math::{add, cross, distance, dot, len, lerp, lerp3, mirror_x, normalize_or, scale, sub};
-use crate::sdf::SpineSdf;
+use crate::blueprint::{
+    AttachmentAnchor, CreatureBlueprint, LimbChain, ModularAttachment, PartRole, SymmetryMode, MAX_ATTACHMENTS,
+};
+use crate::math::{
+    add, all_finite, cross, distance, dot, len, lerp, lerp3, mirror_x, mul_elem, normalize_or, quat_from_euler_xyz,
+    quat_mul, quat_rotate, scale, sub,
+};
+use crate::sdf::{ResolvedAttachmentPoint, SpineSdf};
 
 /// High-level activity supplied by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -53,17 +62,19 @@ pub struct SolvedCreaturePose {
 ///
 /// Returns `[root, mid_joint, end_effector]` guaranteed to be finite and respect bone lengths.
 pub fn solve_two_bone_ik(root: [f32; 3], target: [f32; 3], len1: f32, len2: f32, pole_dir: [f32; 3]) -> [[f32; 3]; 3] {
-    let l1 = len1.max(1.0e-3);
-    let l2 = len2.max(1.0e-3);
+    let root = if all_finite(root) { root } else { [0.0; 3] };
+    let target = if all_finite(target) { target } else { root };
+    let l1 = if len1.is_finite() { len1.clamp(1.0e-3, 1.0e4) } else { 1.0e-3 };
+    let l2 = if len2.is_finite() { len2.clamp(1.0e-3, 1.0e4) } else { 1.0e-3 };
     let to_target = sub(target, root);
     let raw_dist = len(to_target);
     let dir = normalize_or(to_target, [0.0, -1.0, 0.0]);
 
     let min_reach = (l1 - l2).abs() + 1.0e-3;
-    let max_reach = (l1 + l2) - 1.0e-3;
-    let d = raw_dist.clamp(min_reach, max_reach);
+    let max_reach = ((l1 + l2) - 1.0e-3).max(min_reach);
+    let d = if raw_dist.is_finite() { raw_dist.clamp(min_reach, max_reach) } else { max_reach };
 
-    // Law of cosines for angle at root between `dir` and upper bone.
+    // Law of cosines for angle at root between `dir` and upper bone (l1, l2 <= 1e4 avoids f32 overflow).
     let cos_angle = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
     let sin_angle = (1.0 - cos_angle * cos_angle).max(0.0).sqrt();
 
@@ -90,14 +101,18 @@ pub fn solve_fabrik(
     pole_dir: [f32; 3],
     iterations: u8,
 ) -> Vec<[f32; 3]> {
+    let root = if all_finite(root) { root } else { [0.0; 3] };
+    let target = if all_finite(target) { target } else { root };
     if segment_lengths.is_empty() {
         return vec![root];
     }
+    let clean_len = |l: f32| if l.is_finite() { l.clamp(1.0e-3, 1.0e4) } else { 1.0e-3 };
     if segment_lengths.len() == 2 {
-        return solve_two_bone_ik(root, target, segment_lengths[0], segment_lengths[1], pole_dir).to_vec();
+        return solve_two_bone_ik(root, target, clean_len(segment_lengths[0]), clean_len(segment_lengths[1]), pole_dir)
+            .to_vec();
     }
 
-    let total_len: f32 = segment_lengths.iter().copied().sum();
+    let total_len: f32 = segment_lengths.iter().map(|&l| clean_len(l)).sum();
     let to_target = sub(target, root);
     let dist = len(to_target);
     let dir = normalize_or(to_target, [0.0, -1.0, 0.0]);
@@ -109,16 +124,18 @@ pub fn solve_fabrik(
     let mut cur = root;
     for (i, &seg_len) in segment_lengths.iter().enumerate() {
         let bend = if i < segment_lengths.len() / 2 { 0.12 } else { -0.12 };
+        let seg_len = clean_len(seg_len);
         let step_dir = normalize_or(add(dir, scale(pole, bend)), dir);
-        cur = add(cur, scale(step_dir, seg_len.max(1.0e-3)));
+        cur = add(cur, scale(step_dir, seg_len));
         joints.push(cur);
     }
 
-    if dist >= total_len - 1.0e-4 {
+    if !dist.is_finite() || dist >= total_len - 1.0e-4 {
         let mut p = root;
         joints[0] = root;
         for (i, &seg_len) in segment_lengths.iter().enumerate() {
-            p = add(p, scale(dir, seg_len.max(1.0e-3)));
+            let seg_len = clean_len(seg_len);
+            p = add(p, scale(dir, seg_len));
             joints[i + 1] = p;
         }
         return joints;
@@ -129,7 +146,7 @@ pub fn solve_fabrik(
         // Backward pass from target to root.
         joints[n - 1] = target;
         for i in (0..n - 1).rev() {
-            let seg_len = segment_lengths[i].max(1.0e-3);
+            let seg_len = clean_len(segment_lengths[i]);
             let d = normalize_or(sub(joints[i], joints[i + 1]), [0.0, 1.0, 0.0]);
             joints[i] = add(joints[i + 1], scale(d, seg_len));
         }
@@ -137,7 +154,7 @@ pub fn solve_fabrik(
         // Forward pass pinning root back in place.
         joints[0] = root;
         for i in 0..n - 1 {
-            let seg_len = segment_lengths[i].max(1.0e-3);
+            let seg_len = clean_len(segment_lengths[i]);
             let d = normalize_or(sub(joints[i + 1], joints[i]), [0.0, -1.0, 0.0]);
             joints[i + 1] = add(joints[i], scale(d, seg_len));
         }
@@ -148,6 +165,30 @@ pub fn solve_fabrik(
     }
 
     joints
+}
+
+/// Solve a locomotion leg chain (`leg-insect` uses a crisp two-stage arthropod arch;
+/// all other multi-segment legs use FABRIK with consistent minimum segment clamping).
+pub fn solve_leg_chain(
+    part_id: &str,
+    root: [f32; 3],
+    segment_lengths: &[f32],
+    target: [f32; 3],
+    pole_dir: [f32; 3],
+    mirrored: bool,
+    iterations: u8,
+) -> Vec<[f32; 3]> {
+    let clamped: Vec<f32> =
+        segment_lengths.iter().map(|&l| if l.is_finite() { l.clamp(0.03, 1.0e4) } else { 0.03 }).collect();
+    if part_id == "leg-insect" && clamped.len() == 3 {
+        let side = if mirrored { -1.0 } else { 1.0 };
+        let lower_span = (clamped[1] + clamped[2]) * 0.94;
+        let upper = solve_two_bone_ik(root, target, clamped[0], lower_span, pole_dir);
+        let lower_pole = [side * 0.45, 0.15, -0.88];
+        let lower = solve_two_bone_ik(upper[1], target, clamped[1], clamped[2], lower_pole);
+        return vec![upper[0], upper[1], lower[1], lower[2]];
+    }
+    solve_fabrik(root, &clamped, target, pole_dir, iterations)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,10 +217,14 @@ pub fn resolve_limb_joint_points(
     let Some(chain) = &parent.limb_chain else {
         return Vec::new();
     };
-    let seg_idx = usize::from(*segment_index).min(chain.segments.len().saturating_sub(1));
+    if chain.segments.is_empty() {
+        return Vec::new();
+    }
+    let t_clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let seg_idx = usize::from(*segment_index).min(chain.segments.len() - 1);
     let seg = chain.segments[seg_idx];
     let mean_scale = ((parent.scale[0] + parent.scale[1] + parent.scale[2]) / 3.0).max(0.1);
-    let radius = lerp(seg.start_radius, seg.end_radius, t.clamp(0.0, 1.0)) * mean_scale;
+    let radius = lerp(seg.start_radius, seg.end_radius, t_clamped) * mean_scale;
 
     let matching_limbs: Vec<&SolvedLimbPose> =
         pose.limbs.iter().filter(|l| l.attachment_id == *parent_attachment_id).collect();
@@ -195,12 +240,17 @@ pub fn resolve_limb_joint_points(
         }
         let a = solved.joints[seg_idx];
         let b = solved.joints[seg_idx + 1];
-        let center = lerp3(a, b, t.clamp(0.0, 1.0));
+        let center = lerp3(a, b, t_clamped);
         let bone_axis = normalize_or(sub(b, a), [0.0, -1.0, 0.0]);
 
         let push_point = |dir_in: [f32; 3], is_mirrored: bool, dst: &mut Vec<SolvedLimbAttachmentPoint>| {
             let perp = sub(dir_in, scale(bone_axis, dot(dir_in, bone_axis)));
-            let normal = normalize_or(perp, dir_in);
+            let fallback = if bone_axis[0].abs() < 0.9 {
+                normalize_or(cross(bone_axis, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0])
+            } else {
+                normalize_or(cross(bone_axis, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0])
+            };
+            let normal = normalize_or(perp, fallback);
             let pos = add(center, scale(normal, radius * 0.86));
             dst.push(SolvedLimbAttachmentPoint { position: pos, normal, mirrored: is_mirrored });
         };
@@ -218,6 +268,148 @@ pub fn resolve_limb_joint_points(
     out
 }
 
+/// Resolve any non-limb attachment (`SdfSurface`, `Cage`, `BoneSocket`, `LimbJoint`, or
+/// nested `PartSurface` chain) into concrete creature-local surface positions and normals.
+pub fn resolve_attachment_points(
+    blueprint: &CreatureBlueprint,
+    sdf: &SpineSdf,
+    pose: &SolvedCreaturePose,
+    att: &ModularAttachment,
+) -> Vec<ResolvedAttachmentPoint> {
+    resolve_attachment_points_inner(blueprint, Some(sdf), pose, att, 0)
+}
+
+/// Resolve mounted attachments (`LimbJoint` or `PartSurface` chains rooted in a `LimbJoint`)
+/// against the live posed limb bones without constructing a `SpineSdf`.
+pub fn resolve_mounted_points(
+    blueprint: &CreatureBlueprint,
+    pose: &SolvedCreaturePose,
+    att: &ModularAttachment,
+) -> Vec<ResolvedAttachmentPoint> {
+    resolve_attachment_points_inner(blueprint, None, pose, att, 0)
+}
+
+/// Walk `PartSurface` ancestors up to the spine-anchored root attachment and return its rest
+/// position so a parent head and every child attached to it share the same spine-breathing sample.
+pub fn resolve_attachment_root_position(
+    blueprint: &CreatureBlueprint,
+    sdf: &SpineSdf,
+    pose: &SolvedCreaturePose,
+    att: &ModularAttachment,
+    mirrored: bool,
+) -> Option<[f32; 3]> {
+    let mut cur = att;
+    for _ in 0..=MAX_ATTACHMENTS {
+        match cur.anchor {
+            AttachmentAnchor::PartSurface { parent_attachment_id, .. } => {
+                cur = blueprint.attachments.iter().find(|p| p.id == parent_attachment_id)?;
+            }
+            _ => {
+                let pts = resolve_attachment_points(blueprint, sdf, pose, cur);
+                return pts.iter().find(|p| p.mirrored == mirrored).or_else(|| pts.first()).map(|p| p.position);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_attachment_points_inner(
+    blueprint: &CreatureBlueprint,
+    sdf: Option<&SpineSdf>,
+    pose: &SolvedCreaturePose,
+    att: &ModularAttachment,
+    depth: usize,
+) -> Vec<ResolvedAttachmentPoint> {
+    if depth > MAX_ATTACHMENTS {
+        return Vec::new();
+    }
+    match &att.anchor {
+        AttachmentAnchor::LimbJoint { .. } => resolve_limb_joint_points(blueprint, pose, &att.anchor, att.symmetry)
+            .into_iter()
+            .map(|p| ResolvedAttachmentPoint {
+                position: p.position,
+                normal: p.normal,
+                spine_segment: 0,
+                mirrored: p.mirrored,
+            })
+            .collect(),
+        AttachmentAnchor::PartSurface {
+            parent_attachment_id,
+            local_offset,
+            local_normal,
+            embed_depth,
+            parent_mirrored,
+        } => {
+            let Some(parent) = blueprint.attachments.iter().find(|p| p.id == *parent_attachment_id && p.id != att.id)
+            else {
+                return Vec::new();
+            };
+            let parent_points = resolve_attachment_points_inner(blueprint, sdf, pose, parent, depth + 1);
+            if parent_points.is_empty() {
+                return Vec::new();
+            }
+            let parent_is_paired = parent_points.len() >= 2;
+            let z_s = if att.scale[2].is_finite() { att.scale[2].clamp(0.25, 2.5) } else { 1.0 };
+            let embed = if embed_depth.is_finite() { *embed_depth } else { 0.0 } * z_s;
+            let inv_s = parent.scale.map(|s| 1.0 / s.max(1.0e-4));
+            let base_off = *local_offset;
+            let base_nrm = normalize_or(*local_normal, [0.0, 0.0, 1.0]);
+            let mut out = Vec::new();
+            let push_one = |ppt: ResolvedAttachmentPoint,
+                            loc_off: [f32; 3],
+                            loc_nrm: [f32; 3],
+                            child_mirrored: bool,
+                            dst: &mut Vec<ResolvedAttachmentPoint>| {
+                let mut pe = parent.rotation_xyz;
+                if ppt.mirrored {
+                    pe[1] = -pe[1];
+                    pe[2] = -pe[2];
+                }
+                let q_p = sdf
+                    .and_then(|s| crate::regions::region_rotation(blueprint, s, parent))
+                    .unwrap_or_else(|| quat_mul(parent.frame_quat(ppt.normal), quat_from_euler_xyz(pe)));
+                let surface = add(ppt.position, quat_rotate(q_p, mul_elem(loc_off, parent.scale)));
+                let world_n = normalize_or(quat_rotate(q_p, mul_elem(loc_nrm, inv_s)), ppt.normal);
+                let pos = sub(surface, scale(world_n, embed));
+                dst.push(ResolvedAttachmentPoint {
+                    position: pos,
+                    normal: world_n,
+                    spine_segment: ppt.spine_segment,
+                    mirrored: child_mirrored,
+                });
+            };
+            if parent_is_paired {
+                for ppt in parent_points {
+                    if att.symmetry == SymmetryMode::Single && ppt.mirrored != *parent_mirrored {
+                        continue;
+                    }
+                    let (off, nrm) =
+                        if ppt.mirrored { (mirror_x(base_off), mirror_x(base_nrm)) } else { (base_off, base_nrm) };
+                    push_one(ppt, off, nrm, ppt.mirrored, &mut out);
+                }
+            } else {
+                let ppt = parent_points[0];
+                match att.symmetry {
+                    SymmetryMode::BilateralX => {
+                        push_one(ppt, base_off, base_nrm, false, &mut out);
+                        push_one(ppt, mirror_x(base_off), mirror_x(base_nrm), true, &mut out);
+                    }
+                    SymmetryMode::Centerline => {
+                        let off = [0.0, base_off[1], base_off[2]];
+                        let nrm = normalize_or([0.0, base_nrm[1], base_nrm[2]], [0.0, 0.0, 1.0]);
+                        push_one(ppt, off, nrm, ppt.mirrored, &mut out);
+                    }
+                    SymmetryMode::Single => {
+                        push_one(ppt, base_off, base_nrm, ppt.mirrored, &mut out);
+                    }
+                }
+            }
+            out
+        }
+        _ => sdf.map_or_else(Vec::new, |sdf| sdf.resolve_anchor_scaled(&att.anchor, att.symmetry, att.scale)),
+    }
+}
+
 /// Solve a full procedural creature pose for a given activity, animation phase (seconds),
 /// normalized locomotion speed `[0..1]`, and local ground plane height `ground_y`.
 pub fn solve_creature_pose(
@@ -227,6 +419,26 @@ pub fn solve_creature_pose(
     speed: f32,
     ground_y: f32,
 ) -> SolvedCreaturePose {
+    solve_with_sleep(
+        blueprint,
+        activity,
+        time_sec,
+        speed,
+        ground_y,
+        if activity == AnimationActivity::Sleeping { 1. } else { 0. },
+    )
+}
+
+/// As above, with a continuous sleep blend for hosts animating a change of activity.
+pub fn solve_with_sleep(
+    blueprint: &CreatureBlueprint,
+    activity: AnimationActivity,
+    time_sec: f32,
+    speed: f32,
+    ground_y: f32,
+    sleep: f32,
+) -> SolvedCreaturePose {
+    let sleep = if sleep.is_finite() { sleep.clamp(0., 1.) } else { 0. };
     // Use spine-only SDF for root resolution so limb roots stay anchored cleanly inside the collars.
     let sdf = SpineSdf::from_blueprint_spine_only(blueprint);
     let nodes = sdf.nodes();
@@ -271,8 +483,12 @@ pub fn solve_creature_pose(
         spine_positions.push(p);
     }
 
+    let seated = leg_attachment_count <= 2;
+    if sleep > 0. {
+        sleep::bow(&mut spine_positions, seated, sleep);
+    }
     let root_rotation_xyz = match activity {
-        AnimationActivity::Sleeping => [0.06, 0.0, 1.15],
+        AnimationActivity::Sleeping => [0.; 3],
         AnimationActivity::Resting => [-0.14, (t * 1.1).sin() * 0.03, 0.0],
         AnimationActivity::Afraid => [0.08, (t * 11.0).sin() * 0.08, (t * 11.0).cos() * 0.04],
         AnimationActivity::Hurt => [0.10, 0.0, 0.14],
@@ -285,8 +501,7 @@ pub fn solve_creature_pose(
     // 2. Solve limb chains (locomotion legs, manipulator arms, and flexible tails).
     let mut limbs = Vec::new();
     let mut leg_ordinal = 0usize;
-    // Measure support in the tilted pose. A rolled sleeping animal rests
-    // on its side. Imported cages can end well above the visible feet.
+    // Measure support in the posed frame. Imported cages can end well above the visible feet.
     let [x, y, z, w] = crate::math::quat_from_euler_xyz(root_rotation_xyz);
     let up = crate::math::quat_rotate([-x, -y, -z, w], [0., 1., 0.]);
     let mut lowest_point_y = f32::INFINITY;
@@ -306,10 +521,12 @@ pub fn solve_creature_pose(
         }
     }
 
+    // Rest the pelvis or belly on the ground, independent of attachment order.
+    let bed = lowest_point_y;
     for att in &blueprint.attachments {
         let Some(chain) = &att.limb_chain else {
             if let Some(source) = att.design.source.as_ref().filter(|s| !s.contacts.is_empty()) {
-                use crate::math::{attachment_frame_quat, mul_elem, quat_from_euler_xyz, quat_mul, quat_rotate};
+                use crate::math::{mul_elem, quat_from_euler_xyz, quat_mul, quat_rotate};
                 let (lo, hi) = source
                     .contact_points()
                     .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| (a.min(v[2]), b.max(v[2])));
@@ -319,7 +536,10 @@ pub fn solve_creature_pose(
                         euler[1] *= -1.;
                         euler[2] *= -1.;
                     }
-                    let q = quat_mul(attachment_frame_quat(point.normal), quat_from_euler_xyz(euler));
+                    let mut q = quat_mul(att.frame_quat(point.normal), quat_from_euler_xyz(euler));
+                    if sleep > 0. {
+                        q = quat_mul(sleep_rotation(att, point.position[0], sleep), q);
+                    }
                     let sample = sdf.sample(point.position);
                     let mut root = point.position;
                     for (i, weight) in sample.joint_indices.into_iter().zip(sample.joint_weights) {
@@ -359,6 +579,22 @@ pub fn solve_creature_pose(
                 pole[0] = -pole[0];
             }
 
+            // Directions are stored in a single, unrotated side of the
+            // attachment. Reapply the current scale, socket and rotation here
+            // so an edited limb survives growth, mirroring and animation.
+            let directions = &att.design.joint_directions;
+            let rest = if !directions.is_empty() && directions.len() == seg_lengths.len() {
+                let mut joints = vec![root];
+                let mut p = root;
+                for (&dir, &length) in directions.iter().zip(&seg_lengths) {
+                    p = add(p, scale(if pt.mirrored { mirror_x(dir) } else { dir }, length));
+                    joints.push(p);
+                }
+                Some(joints)
+            } else {
+                None
+            };
+            let authored_tip = rest.as_ref().and_then(|j| j.last()).copied();
             let mut joints = match att.role {
                 PartRole::LocomotionLimb => {
                     // Alternate phase across left/right and front/back pairs (biped/quadruped/hexapod).
@@ -368,16 +604,22 @@ pub fn solve_creature_pose(
                     let gait_phase = (t * walk_freq / TAU + side_phase + pair_phase).fract() * TAU;
                     leg_ordinal += 1;
 
-                    let stance_y = (root[1] - total_len * 0.86).max(ground_y);
-                    let rest_foot = [root[0] + pt.normal[0] * total_len * 0.18, stance_y, root[2]];
+                    // Solve in creature space. A new leg on a low torso
+                    // must have room to unfold below the old floor. Apply
+                    // ground_y once, after all contact points are known.
+                    let stance_y = root[1] - total_len * 0.86;
+                    let splay = if att.part_id == "leg-insect" { 0.36 } else { 0.18 };
+                    let rest_foot =
+                        authored_tip.unwrap_or([root[0] + pt.normal[0] * total_len * splay, stance_y, root[2]]);
 
                     let target = match activity {
                         AnimationActivity::Moving => {
                             let stride = total_len * 0.34 * spd.max(0.55);
                             let lift = gait_phase.sin().max(0.0) * total_len * 0.22;
-                            [rest_foot[0], rest_foot[1] + lift, rest_foot[2] - gait_phase.cos() * stride]
+                            // Forward is -Z. Swing from behind the hip to the front while lifted.
+                            [rest_foot[0], rest_foot[1] + lift, rest_foot[2] + gait_phase.cos() * stride]
                         }
-                        AnimationActivity::Resting | AnimationActivity::Sleeping => {
+                        AnimationActivity::Resting => {
                             [rest_foot[0], root[1] - total_len * 0.45, rest_foot[2] - total_len * 0.35]
                         }
                         AnimationActivity::Afraid => {
@@ -386,7 +628,11 @@ pub fn solve_creature_pose(
                         _ => rest_foot,
                     };
 
-                    solve_fabrik(root, &seg_lengths, target, pole, 6)
+                    if let Some(joints) = rest.filter(|_| target == rest_foot) {
+                        joints
+                    } else {
+                        solve_leg_chain(&att.part_id, root, &seg_lengths, target, pole, pt.mirrored, 6)
+                    }
                 }
                 PartRole::ManipulatorLimb => {
                     let side_sign =
@@ -413,11 +659,29 @@ pub fn solve_creature_pose(
                             [side_sign * total_len * 0.12, -total_len * 0.15 + swing * 0.06, -total_len * 0.78],
                         ),
                         AnimationActivity::Moving => {
-                            add(root, [side_sign * total_len * 0.22, -total_len * 0.62, -swing * total_len * 0.38])
+                            let center = authored_tip
+                                .unwrap_or_else(|| add(root, [side_sign * total_len * 0.22, -total_len * 0.62, 0.]));
+                            add(center, [0., 0., -swing * total_len * 0.38])
                         }
                         AnimationActivity::Afraid => {
                             add(root, [side_sign * total_len * 0.16, total_len * 0.12, -total_len * 0.55])
                         }
+                        _ if att.part_id == "arm-relaxed" => add(
+                            root,
+                            [
+                                side_sign * total_len * (0.229 + 0.052 * (2. * t).sin()),
+                                -total_len * 0.54,
+                                -total_len * 0.51,
+                            ],
+                        ),
+                        _ if att.part_id == "arm-mitten" => add(
+                            root,
+                            [
+                                side_sign * total_len * (-0.016 + 0.049 * (2. * t).sin()),
+                                -total_len * 0.507,
+                                -total_len * 0.534,
+                            ],
+                        ),
                         _ => add(
                             root,
                             [
@@ -427,7 +691,34 @@ pub fn solve_creature_pose(
                             ],
                         ),
                     };
-                    solve_fabrik(root, &seg_lengths, target, pole, 6)
+                    if let Some(joints) = rest.filter(|_| {
+                        matches!(
+                            activity,
+                            AnimationActivity::Idle
+                                | AnimationActivity::Curious
+                                | AnimationActivity::Hurt
+                                | AnimationActivity::Resting
+                                | AnimationActivity::Sleeping
+                        ) || activity == AnimationActivity::Signaling && pt.mirrored
+                    }) {
+                        joints
+                    } else {
+                        solve_fabrik(root, &seg_lengths, target, pole, 6)
+                    }
+                }
+                _ if rest.is_some() => {
+                    let mut joints = rest.unwrap();
+                    if activity == AnimationActivity::Moving && att.role == PartRole::Tail {
+                        let mut parent = root;
+                        for (i, j) in (1..joints.len()).enumerate() {
+                            let offset = sub(joints[j], parent);
+                            parent = joints[j];
+                            let angle = 0.19 * (t * walk_freq - 0.5 * i as f32).sin();
+                            let q = crate::math::quat_from_euler_xyz([0., angle, 0.]);
+                            joints[j] = add(joints[j - 1], crate::math::quat_rotate(q, offset));
+                        }
+                    }
+                    joints
                 }
                 PartRole::Tail => solve_tail_chain(root, pt.normal, chain, mean_scale, activity, t, &att.part_id),
                 _ => {
@@ -447,17 +738,48 @@ pub fn solve_creature_pose(
                     *p = add(root, crate::math::quat_rotate(q, sub(*p, root)));
                 }
             }
-            if att.role == PartRole::LocomotionLimb {
-                if let Some(&tip) = joints.last() {
-                    let tip_r = chain.segments.last().map_or(0.03, |s| s.end_radius * mean_scale);
-                    lowest_point_y = lowest_point_y.min(dot(tip, up) - tip_r);
+            if sleep > 0. && bed.is_finite() && !seg_lengths.is_empty() {
+                let side = if root[0] < 0. || (root[0] == 0. && pt.mirrored) { -1. } else { 1. };
+                let ankle = bed
+                    + chain.segments.last().unwrap().end_radius
+                        * mean_scale
+                        * att.design.tip_transform.map_or(1., |tip| tip.scale);
+                let folded = match att.role {
+                    PartRole::LocomotionLimb if seated => {
+                        let target = [root[0] + side * total_len * 0.13, ankle, root[2] - total_len * 0.79];
+                        solve_fabrik(root, &seg_lengths, target, [side * 0.18, 1., -0.2], 8)
+                    }
+                    PartRole::LocomotionLimb => sleep::tuck(root, &seg_lengths, ankle, side, directions),
+                    PartRole::ManipulatorLimb => {
+                        let target = [
+                            root[0] * 0.78,
+                            (root[1] - total_len * 0.65).max(ankle + total_len * 0.2),
+                            root[2] - total_len * 0.52,
+                        ];
+                        solve_fabrik(root, &seg_lengths, target, [side * 0.7, -0.7, 0.45], 8)
+                    }
+                    PartRole::Tail => sleep::curl(&joints, &seg_lengths, chain, mean_scale, bed, side),
+                    _ => Vec::new(),
+                };
+                if !folded.is_empty() {
+                    sleep::blend(&mut joints, &folded, sleep);
                 }
+            }
+            // A bent ankle, elbow or tail can be lower than the final
+            // joint. Measure support after rotation, including both sides.
+            for (i, (&joint, segment)) in joints.iter().skip(1).zip(&chain.segments).enumerate() {
+                let mut radius = segment.end_radius * mean_scale.clamp(0.15, 4.);
+                if sleep > 0. && att.role == PartRole::LocomotionLimb && i + 1 == chain.segments.len() {
+                    radius *= lerp(1., att.design.tip_transform.map_or(1., |tip| tip.scale), sleep);
+                }
+                lowest_point_y = lowest_point_y.min(dot(joint, up) - radius);
             }
 
             limbs.push(SolvedLimbPose { attachment_id: att.id, mirrored: pt.mirrored, role: att.role, joints });
         }
     }
 
+    let ground_y = if ground_y.is_finite() { ground_y } else { 0.0 };
     let root_y_offset = if lowest_point_y.is_finite() { ground_y - lowest_point_y } else { 0.0 };
 
     SolvedCreaturePose { root_y_offset, root_rotation_xyz, spine_positions, limbs }
@@ -495,11 +817,23 @@ fn solve_tail_chain(
             let curl = if activity == AnimationActivity::Sleeping { 0.59 } else { 1. };
             let pitch = -0.216 + (frac - 0.25) * 5.54 * curl + (time_sec * 2.2 - frac * 2.).sin() * 0.055;
             dir = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
+        } else if matches!(style, "tail-tide" | "tail-brush") {
+            // Sample the same arc after the player inserts or removes a joint.
+            let turns =
+                if style == "tail-tide" { [-0.13, 0.17, 0.66, 1.28, 1.77] } else { [-0.31, 0.41, 1.43, 1.86, 0.47] };
+            let step = i as f32 * 4. / (chain.segments.len() - 1).max(1) as f32;
+            let j = (step as usize).min(3);
+            let lift =
+                if matches!(activity, AnimationActivity::Resting | AnimationActivity::Sleeping) { 0.61 } else { 1. };
+            let pitch =
+                lerp(turns[j], turns[j + 1], step - j as f32) * lift + 0.068 * (time_sec * 2.63 - frac * 2.7).sin();
+            let yaw = chain.pole_dir[0].atan2(chain.pole_dir[2]) + wag;
+            dir = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
         } else if style == "tail-plume" {
             let pitch = match activity {
                 AnimationActivity::Afraid => -0.42,
                 AnimationActivity::Sleeping | AnimationActivity::Resting => -0.19,
-                _ => -0.48 * (frac * std::f32::consts::TAU).sin() + 0.64 * frac * frac,
+                _ => lerp(-0.14, 0.58, frac) - 0.14 * (frac * std::f32::consts::PI).sin(),
             };
             dir = normalize_or(
                 [
@@ -516,4 +850,39 @@ fn solve_tail_chain(
         joints.push(cur);
     }
     joints
+}
+
+#[test]
+fn low_hips_can_accept_full_length_legs_and_floor_height_only_moves_the_root() {
+    use crate::{topology, PartCatalog};
+    let mut bp = CreatureBlueprint::preset_serpent();
+    let catalog = PartCatalog::starter_library();
+    let leg = catalog.get("leg-stout").unwrap();
+    let id = topology::place(
+        &mut bp,
+        leg,
+        None,
+        AttachmentAnchor::SdfSurface {
+            spine_segment: 3,
+            t: 0.5,
+            radial_dir: [1., 0., 0.],
+            embed_depth: leg.default_embed_depth,
+        },
+        SymmetryMode::BilateralX,
+    )
+    .unwrap();
+    let solve = |bp: &CreatureBlueprint, floor| solve_creature_pose(bp, AnimationActivity::Idle, 0., 0., floor);
+    let flat = solve(&bp, 0.);
+    let raised = solve(&bp, 3.);
+    assert_eq!(raised.limbs, flat.limbs);
+    assert!((raised.root_y_offset - flat.root_y_offset - 3.).abs() < 1e-5);
+    for leg in flat.limbs.iter().filter(|l| l.attachment_id == id) {
+        assert!(leg.joints[0][1] - leg.joints.last().unwrap()[1] > 0.33);
+    }
+    let leg = bp.attachments.iter_mut().find(|a| a.id == id).unwrap();
+    leg.design.joint_directions = vec![[0., -1., 0.], [0., 0.8, 0.6]];
+    leg.role = PartRole::ManipulatorLimb;
+    let posed = solve(&bp, 0.);
+    let elbow = posed.limbs.iter().find(|l| l.attachment_id == id).unwrap().joints[1];
+    assert!(elbow[1] + posed.root_y_offset >= 0.1049);
 }

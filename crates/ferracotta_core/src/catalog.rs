@@ -1,6 +1,6 @@
 //! Extensible modular part catalog (pure data, engine-agnostic).
 //!
-//! Ships with a 74-part procedural library organized into 11 categories
+//! Ships with a procedural library organized into 11 categories
 //! (at least six per category) including Mouths, Noses, Eyes, Ears, Hands, Legs, Feet, Horns, Shells,
 //! Tails/Wings, and Slime/Organic. Games can register additional `.glb` or custom parts.
 
@@ -11,8 +11,20 @@ use serde::{Deserialize, Serialize};
 use crate::blueprint::{EndEffectorKind, LimbChain, LimbSegment, PartRole, SymmetryMode};
 
 /// Canonical category display order for Studio palette tabs.
-pub const STARTER_PART_CATEGORIES: [&str; 11] =
-    ["Mouths", "Noses", "Eyes", "Ears", "Hands", "Legs", "Feet", "Horns", "Shells", "Tails & Wings", "Slime & Extra"];
+pub const STARTER_PART_CATEGORIES: [&str; 12] = [
+    "Head",
+    "Mouths",
+    "Noses",
+    "Eyes",
+    "Ears",
+    "Hands",
+    "Legs",
+    "Feet",
+    "Horns",
+    "Shells",
+    "Tails & Wings",
+    "Slime & Extra",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartDescriptor {
@@ -71,7 +83,7 @@ impl PartCatalog {
         self.parts.is_empty()
     }
 
-    /// Built-in 74-part starter library.
+    /// Built-in starter library.
     pub fn starter_library() -> Self {
         let mut catalog = Self::empty();
         let mut add = |id: &str,
@@ -102,6 +114,35 @@ impl PartCatalog {
                 external_asset: None,
             });
         };
+
+        // ------------------------------------------------------------------
+        // 0. HEADS (8)
+        // ------------------------------------------------------------------
+        for (id, name, embed, vol) in [
+            ("head-round", "Round Head", 0.05, 0.019),
+            ("head-long", "Elongated Head", 0.05, 0.020),
+            ("head-fox", "Fox Head", 0.055, 0.018),
+            ("head-feline", "Feline Head", 0.055, 0.019),
+            ("head-dragon", "Dragon Head", 0.050, 0.020),
+            ("head-owl", "Avian Head", 0.055, 0.018),
+            ("head-axolotl", "Amphibian Head", 0.050, 0.019),
+            ("head-beast", "Horned Beast Head", 0.055, 0.022),
+        ] {
+            add(
+                id,
+                name,
+                "Head",
+                PartRole::ArmorOrOrnament,
+                SymmetryMode::Centerline,
+                [1.0; 3],
+                embed,
+                None,
+                vol,
+                0.4,
+                0.15,
+                0.0,
+            );
+        }
 
         // ------------------------------------------------------------------
         // 1. MOUTHS (6)
@@ -288,7 +329,7 @@ impl PartCatalog {
             "Eyes",
             PartRole::VisionOrgan,
             SymmetryMode::BilateralX,
-            [0.96; 3],
+            [0.82; 3],
             0.022,
             None,
             0.0004,
@@ -302,7 +343,7 @@ impl PartCatalog {
             "Eyes",
             PartRole::VisionOrgan,
             SymmetryMode::BilateralX,
-            [1.02; 3],
+            [0.85; 3],
             0.020,
             None,
             0.0006,
@@ -316,7 +357,7 @@ impl PartCatalog {
             "Eyes",
             PartRole::VisionOrgan,
             SymmetryMode::BilateralX,
-            [0.98; 3],
+            [0.84; 3],
             0.020,
             None,
             0.0004,
@@ -358,7 +399,7 @@ impl PartCatalog {
             "Eyes",
             PartRole::VisionOrgan,
             SymmetryMode::Centerline,
-            [1.28; 3],
+            [1.00; 3],
             0.024,
             None,
             0.0009,
@@ -664,7 +705,7 @@ impl PartCatalog {
                     LimbSegment::new(0.22, 0.034, 0.024),
                     LimbSegment::new(0.20, 0.024, 0.015),
                 ],
-                pole_dir: [0.75, 0.65, 0.0],
+                pole_dir: [0.78, 0.58, -0.24],
                 end_effector: EndEffectorKind::Claw,
             }),
             0.0036,
@@ -692,7 +733,7 @@ impl PartCatalog {
         );
 
         // ------------------------------------------------------------------
-        // 7. FEET & HOOVES (6 — snap onto limb tips or body!)
+        // 7. FEET & HOOVES (7 — snap onto limb tips or body!)
         // ------------------------------------------------------------------
         add(
             "foot-paw",
@@ -763,6 +804,20 @@ impl PartCatalog {
             0.25,
             0.05,
             0.0,
+        );
+        add(
+            "foot-boot",
+            "Pilot Boot",
+            "Feet",
+            PartRole::ArmorOrOrnament,
+            SymmetryMode::BilateralX,
+            [1.0; 3],
+            0.014,
+            None,
+            0.0016,
+            0.,
+            0.18,
+            0.,
         );
         add(
             "foot-flipper",
@@ -1167,7 +1222,83 @@ impl PartCatalog {
             0.0,
         );
 
-        for part in crate::starters::kiln_parts() {
+        // Cosmetic details deliberately contribute no extra eyes or mouths.
+        for (id, name, category, symmetry, embed, volume) in [
+            ("brow-arch", "Arched Eyebrow", "Eyes", SymmetryMode::BilateralX, 0.005, 0.00005),
+            ("lash-fan", "Fan Eyelashes", "Eyes", SymmetryMode::BilateralX, 0.003, 0.00002),
+            ("tongue-round", "Round Tongue", "Mouths", SymmetryMode::Centerline, 0.012, 0.00018),
+            ("tongue-forked", "Forked Tongue", "Mouths", SymmetryMode::Centerline, 0.012, 0.00012),
+            ("tooth-incisor", "Incisor", "Mouths", SymmetryMode::BilateralX, 0.008, 0.00006),
+            ("tooth-fang", "Curved Fang", "Mouths", SymmetryMode::BilateralX, 0.009, 0.00007),
+            ("gill-external", "Feathery External Gill", "Ears", SymmetryMode::BilateralX, 0.017, 0.0007),
+        ] {
+            add(id, name, category, PartRole::ArmorOrOrnament, symmetry, [1.; 3], embed, None, volume, 0., 0., 0.);
+        }
+        add(
+            "mouth-lips",
+            "Simple Lips",
+            "Mouths",
+            PartRole::Mouth,
+            SymmetryMode::Centerline,
+            [1.; 3],
+            0.009,
+            None,
+            0.0004,
+            0.,
+            0.,
+            0.,
+        );
+        add(
+            "ear-bear",
+            "Cupped Teddy Ear",
+            "Ears",
+            PartRole::HearingOrgan,
+            SymmetryMode::BilateralX,
+            [1.; 3],
+            0.025,
+            None,
+            0.0013,
+            0.95,
+            0.,
+            0.,
+        );
+        for (id, name, lift) in [("wing-dragonfly", "Dragonfly Wing", 0.82), ("wing-butterfly", "Butterfly Wing", 1.05)]
+        {
+            add(
+                id,
+                name,
+                "Tails & Wings",
+                PartRole::WingOrFin,
+                SymmetryMode::BilateralX,
+                [1.; 3],
+                0.018,
+                None,
+                0.0015,
+                0.,
+                0.,
+                lift,
+            );
+        }
+        add(
+            "arm-fivefinger",
+            "Five-Finger Hand",
+            "Hands",
+            PartRole::ManipulatorLimb,
+            SymmetryMode::BilateralX,
+            [1.; 3],
+            0.04,
+            Some(LimbChain {
+                segments: vec![LimbSegment::new(0.22, 0.070, 0.052), LimbSegment::new(0.20, 0.050, 0.040)],
+                pole_dir: [0.25, -0.15, 0.95],
+                end_effector: EndEffectorKind::Hand,
+            }),
+            0.0052,
+            0.25,
+            0.,
+            0.,
+        );
+
+        for part in crate::starters::kiln_parts().into_iter().chain(crate::starters::companion_parts()) {
             catalog.register(part);
         }
         catalog

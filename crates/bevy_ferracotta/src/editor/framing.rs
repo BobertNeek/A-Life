@@ -1,7 +1,18 @@
-//! Measure the actual posed surface once on Open or Frame. Static Bevy
+//! Measure the posed surface on Open, Frame or a completed edit. Static Bevy
 //! culling bounds include every possible limb swing and are too large here.
 use super::*;
 use bevy::mesh::{skinning::SkinnedMesh, VertexAttributeValues};
+
+// Keep the optical center and the fitting planes in sync with the two trays.
+// A restricted game palette uses the original narrow tray.
+pub(super) fn trays(state: &StudioState) -> (f32, f32) {
+    if state.active_tab == StudioTab::Paint && state.tools.shelf.game.as_ref().is_none_or(|m| m.rules.palette.is_none())
+    {
+        (308., 323.)
+    } else {
+        (292., 166.)
+    }
+}
 
 struct Frame {
     lo: Vec3,
@@ -13,8 +24,9 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(window: Vec2, hidden: bool) -> Self {
-        let margin = if hidden { window * 0.07 } else { Vec2::new(205., 102.) * ui::scale(window) };
+    fn new(window: Vec2, hidden: bool, (left, right): (f32, f32)) -> Self {
+        let margin =
+            if hidden { window * 0.07 } else { Vec2::new((left + right) * 0.5 + 10., 102.) * ui::scale(window) };
         let room = (window * 0.5 - margin).max(window * 0.13);
         let focal = window.y * 0.5 / std::f32::consts::FRAC_PI_8.tan();
         Self { lo: Vec3::INFINITY, hi: Vec3::NEG_INFINITY, edges: Vec4::NEG_INFINITY, factor: focal / room }
@@ -29,6 +41,11 @@ impl Frame {
         self.lo = self.lo.min(p);
         self.hi = self.hi.max(p);
         self.edges = self.edges.max(self.slopes(p));
+    }
+
+    fn fits(&self, camera: &StudioOrbitCamera, basis: Quat) -> bool {
+        let target = basis.inverse() * camera.target;
+        (self.edges - self.slopes(target)).max_element() <= camera.distance
     }
 
     fn finish(&self, basis: Quat) -> Option<StudioOrbitCamera> {
@@ -47,28 +64,64 @@ pub(super) const MAX_DISTANCE: f32 = 32.;
 type CreatureSurface = Or<(With<CreatureBodyMesh>, With<CreatureAttachmentMesh>)>;
 type Surface<'a> = (&'a Mesh3d, &'a ChildOf, &'a GlobalTransform, Option<&'a SkinnedMesh>);
 
+#[derive(Default)]
+struct Fit {
+    pending: bool,
+    viewport: Vec2,
+    paint: bool,
+}
+
+#[derive(SystemParam)]
+pub(super) struct Framing<'w, 's> {
+    fit: Local<'s, Fit>,
+    orbit: ResMut<'w, StudioOrbitCamera>,
+    window: Query<'w, 's, &'static Window>,
+}
+
 pub(super) fn frame_subject(
+    Framing { mut fit, mut orbit, window }: Framing,
     mut state: ResMut<StudioState>,
-    mut orbit: ResMut<StudioOrbitCamera>,
-    window: Query<&Window>,
-    subject: Query<(&crate::CreatureVisualRig, &CreatureBlueprintComponent), With<StudioCreatureRoot>>,
+    subject: Query<(&crate::CreatureVisualRig, Ref<CreatureBlueprintComponent>), With<StudioCreatureRoot>>,
     meshes: Res<Assets<Mesh>>,
     pieces: Query<Surface, CreatureSurface>,
     transforms: Query<&GlobalTransform>,
 ) {
-    if !state.tools.frame {
-        return;
-    }
     let (Ok(window), Ok((rig, bp))) = (window.single(), subject.single()) else { return };
+    let resized = fit.viewport != window.size();
+    fit.viewport = window.size();
+    let painting = state.active_tab == StudioTab::Paint;
+    let switched = painting != fit.paint;
+    fit.paint = painting;
+    // Give a newly lengthened limb room without shifting the picking ray
+    // under a held handle. A deliberate pan or zoom lasts until Frame/Open.
+    if !state.tools.frame {
+        if state.tools.manual_view || state.active_tab == StudioTab::TestDrive || state.tools.hidden {
+            // Recheck the fit when the editor trays return.
+            fit.pending = !state.tools.manual_view;
+            return;
+        }
+        // A brush stroke rebuilds the mesh repeatedly. Keep the view fixed while painting.
+        fit.pending |= switched || resized || (!painting && bp.is_changed());
+        if !fit.pending
+            || state.tools.placement.is_some()
+            || state.dragging_limb_joint.is_some()
+            || state.dragging_node.is_some()
+            || state.dragging_attachment.is_some()
+            || state.scale_drag.is_some()
+            || state.tools.drag.is_some()
+        {
+            return;
+        }
+    }
     // A file drop can leave the previous rig on screen until the new
     // procedural mesh is ready. Keep the request pending during that bake.
-    if bp.dirty || window.size().min_element() <= 0. {
+    if bp.dirty || !usable(window.size()) {
         return;
     }
     let view = *orbit;
     let basis = Transform::from_translation(orbit_camera_position(&view)).looking_at(view.target, Vec3::Y).rotation;
     let inv = basis.inverse();
-    let mut frame = Frame::new(window.size(), state.tools.hidden);
+    let mut frame = Frame::new(window.size(), state.tools.hidden, trays(&state));
     for (handle, parent, global, skin) in &pieces {
         if parent.parent() != rig.root {
             continue;
@@ -103,17 +156,37 @@ pub(super) fn frame_subject(
             }
         }
     }
-    if let Some(camera) = frame.finish(basis) {
-        *orbit = StudioOrbitCamera { yaw: view.yaw, pitch: view.pitch, ..camera };
-        state.tools.frame = false;
+    fit.pending = false;
+    if !state.tools.frame && frame.fits(&view, basis) {
+        return;
     }
+    if let Some(camera) = frame.finish(basis) {
+        state.tools.manual_view = false;
+        *orbit = StudioOrbitCamera { yaw: view.yaw, pitch: view.pitch, ..camera };
+    }
+    // An empty surface can't be framed. Don't rescan it every frame.
+    state.tools.frame = false;
+}
+
+// `f32::min` skips NaN, so check every axis.
+fn usable(size: Vec2) -> bool {
+    size.is_finite() && size.min_element() > 0.
+}
+
+#[test]
+fn degenerate_viewports_and_empty_surfaces_are_not_framed() {
+    assert!(!usable(Vec2::new(f32::NAN, 760.)));
+    assert!(!usable(Vec2::new(1280., f32::INFINITY)));
+    assert!(!usable(Vec2::new(0., 760.)));
+    assert!(usable(Vec2::new(1280., 760.)));
+    assert!(Frame::new(Vec2::new(1280., 760.), false, (292., 166.)).finish(Quat::IDENTITY).is_none());
 }
 
 #[test]
 fn wide_and_near_features_stay_in_the_clear_viewport() {
     let points = [Vec3::new(-3., 0.8, 1.), Vec3::new(2., 0.8, -0.8), Vec3::new(0., 2.6, 0.7), Vec3::ZERO];
     for size in [Vec2::new(1280., 760.), Vec2::new(540., 810.), Vec2::new(960., 540.)] {
-        let mut f = Frame::new(size, false);
+        let mut f = Frame::new(size, false, (308., 323.));
         for p in points {
             f.include(p);
         }
@@ -124,5 +197,9 @@ fn wide_and_near_features_stay_in_the_clear_viewport() {
             assert!(screen.max_element() < 1.);
         }
         assert_eq!(c.target.x, -0.5);
+        assert!(f.fits(&c, Quat::IDENTITY));
+        f.include(Vec3::Y * 12.);
+        assert!(!f.fits(&c, Quat::IDENTITY));
+        assert!(f.fits(&f.finish(Quat::IDENTITY).unwrap(), Quat::IDENTITY));
     }
 }

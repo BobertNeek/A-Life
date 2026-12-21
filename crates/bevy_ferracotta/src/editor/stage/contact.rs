@@ -22,7 +22,8 @@ pub(super) fn setup(commands: &mut Commands, meshes: &mut Assets<Mesh>, images: 
         }
     }
     commands.spawn((
-        Stage,
+        game::Owned,
+        Stage(0.),
         Transform::IDENTITY,
         Visibility::Inherited,
         Contacts {
@@ -33,37 +34,46 @@ pub(super) fn setup(commands: &mut Commands, meshes: &mut Assets<Mesh>, images: 
     ));
 }
 
+type Subject<'a> = (
+    &'a CreatureBlueprintComponent,
+    &'a crate::runtime::CreatureVisualRig,
+    &'a CreatureAnimationDriver,
+    &'a Transform,
+    Option<&'a crate::runtime::PlacementPreview>,
+);
+
 pub(in crate::editor) fn update(
     mut commands: Commands,
-    mut stage: Query<(Entity, &mut Contacts, &Visibility), Without<Spot>>,
+    mut stage: Query<(Entity, &mut Contacts, &Visibility, &Transform), Without<Spot>>,
     mut spots: Query<(&mut Transform, &MeshMaterial3d<StandardMaterial>, &mut Visibility), With<Spot>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    subject: Query<
-        (&CreatureBlueprintComponent, &crate::runtime::CreatureVisualRig, &CreatureAnimationDriver, &GlobalTransform),
-        With<StudioCreatureRoot>,
-    >,
+    subject: Query<Subject, (With<StudioCreatureRoot>, Without<Spot>)>,
 ) {
-    let Ok((root, mut pool, visible)) = stage.single_mut() else { return };
+    let Ok((root, mut pool, visible, platform)) = stage.single_mut() else { return };
     if *visible == Visibility::Hidden {
         return;
     }
-    let Ok((bp, rig, driver, world)) = subject.single() else { return };
+    let Ok((bp, rig, driver, world, preview)) = subject.single() else { return };
     let Some(pose) = &rig.last_pose else { return };
-    let model = world.affine() * crate::runtime::visual_transform(driver, pose).compute_affine();
+    let bp = preview.map_or(&bp.blueprint, |p| p.0.as_ref());
+    let mut model = world.compute_affine() * crate::runtime::visual_transform(driver, pose).compute_affine();
+    model.translation.y -= platform.translation.y;
     let mut used = 0;
     for limb in &pose.limbs {
         if limb.role != ferracotta_core::PartRole::LocomotionLimb {
             continue;
         }
-        let Some(a) = bp.blueprint.attachments.iter().find(|a| a.id == limb.attachment_id) else { continue };
+        let Some(a) = bp.attachments.iter().find(|a| a.id == limb.attachment_id) else { continue };
         let Some(end) = a.limb_chain.as_ref().and_then(|c| c.segments.last()) else { continue };
         let Some(tip) = limb.joints.last() else { continue };
         let radius = end.end_radius * a.scale.iter().sum::<f32>() / 3.;
         let r = radius * model.matrix3.y_axis.length();
         let at = model.transform_point3(Vec3::from_array(*tip) + Vec3::NEG_Z * radius * 0.58);
         let lift = ((at.y - r) / r.max(0.001)).clamp(0., 1.);
-        let spread = ((2.85 + lift) * r).min(0.761 - at.xz().length());
-        if spread <= 0. || lift >= 1. {
+        let radial = at.xz().length();
+        let edge = 0.761 - radial;
+        let spread = ((2.85 + lift) * r).min(edge);
+        if spread <= 0. || lift >= 1. || radial > 0.765 {
             continue;
         }
         let tf = Transform::from_xyz(at.x, 0.0008, at.z).with_scale(Vec3::splat(spread));
@@ -92,6 +102,7 @@ pub(in crate::editor) fn update(
                     Mesh3d(pool.mesh.clone()),
                     MeshMaterial3d(mat),
                     tf,
+                    Visibility::Inherited,
                     NotShadowCaster,
                     NotShadowReceiver,
                     ChildOf(root),
@@ -106,5 +117,62 @@ pub(in crate::editor) fn update(
         if let Ok((_, _, mut visibility)) = spots.get_mut(*id) {
             visibility.set_if_neq(Visibility::Hidden);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RenderTier;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn contact_spots_hide_beyond_plinth_radius() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+            .init_asset::<Shader>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .add_plugins(crate::FerracottaRuntimePlugin { mesh_config: ferracotta_core::MeshConfig::INTERACTIVE });
+        app.world_mut()
+            .run_system_once(|mut c: Commands, mut m: ResMut<Assets<Mesh>>, mut img: ResMut<Assets<Image>>| {
+                setup(&mut c, &mut m, &mut img);
+            })
+            .unwrap();
+        let actor = app
+            .world_mut()
+            .spawn((
+                StudioCreatureRoot,
+                CreatureBlueprintComponent::new(ferracotta_core::CreatureBlueprint::preset_biped()),
+                CreatureAnimationDriver::default(),
+                Transform::IDENTITY,
+                RenderTier::Near,
+            ))
+            .id();
+        app.update();
+        app.update();
+        app.world_mut().run_system_once(update).unwrap();
+        let centered_spots = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Spot>>()
+            .iter(app.world())
+            .filter(|v| **v != Visibility::Hidden)
+            .count();
+        assert!(centered_spots >= 2, "centered biped should cast contact spots on plinth");
+
+        // Moving beyond the 0.765 plinth rim hides all contact spots (no floating rim shadows).
+        *app.world_mut().get_mut::<Transform>(actor).unwrap() = Transform::from_xyz(1.05, 0.0, 0.0);
+        app.update();
+        app.update();
+        app.world_mut().run_system_once(update).unwrap();
+        let off_rim_spots = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Spot>>()
+            .iter(app.world())
+            .filter(|v| **v != Visibility::Hidden)
+            .count();
+        assert_eq!(off_rim_spots, 0, "contact shadows must hide beyond the 0.765 plinth rim");
     }
 }

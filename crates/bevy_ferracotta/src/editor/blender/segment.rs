@@ -39,11 +39,25 @@ pub(super) fn loose(object: Object) -> Vec<Object> {
         return vec![object];
     }
     let mut groups = islands.into_values().collect::<Vec<_>>();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    // Rank islands by size, not density. A finely tessellated eye or rivet
+    // inside "Body" must not take the trunk's name.
+    let area = |faces: &[usize]| {
+        let (a, b) = bounds(faces.iter().flat_map(|&f| m.triangles[f]).map(|i| m.vertices[i as usize]));
+        let d = (b - a).max(Vec3::ZERO);
+        d.x * d.y + d.y * d.z + d.z * d.x
+    };
+    let mut ranked = groups.drain(..).map(|g| (area(&g), g)).collect::<Vec<_>>();
+    ranked.sort_by(|(a, f), (b, g)| b.total_cmp(a).then(g.len().cmp(&f.len())));
+    groups = ranked.into_iter().map(|(_, g)| g).collect();
     // A high-detail character can contain thousands of loose flakes.
     // Retain them as part of the trunk, well within the attachment limit.
+    // Debris carries no class, so a flake never becomes its own region.
+    let mut debris = vec![false; m.triangles.len()];
     while groups.len() > MAX_ATTACHMENTS + 1 {
         let overflow = groups.pop().unwrap();
+        for &f in &overflow {
+            debris[f] = true;
+        }
         groups[0].extend(overflow);
     }
     groups
@@ -56,7 +70,7 @@ pub(super) fn loose(object: Object) -> Vec<Object> {
             let mut tags = vec![];
             for f in faces {
                 if !classes.is_empty() {
-                    tags.push(classes[f]);
+                    tags.push(if debris[f] { 0 } else { classes[f] });
                 }
                 let tri = m.triangles[f].map(|i| {
                     *ids.entry(i).or_insert_with(|| {
@@ -214,7 +228,17 @@ pub(super) fn partition(
     for (key, faces) in parts {
         let interior = faces.iter().flatten().filter(|&&i| owners[ids[i as usize]] == key);
         let (lo, hi) = bounds(interior.map(|&i| m.vertices[i as usize]));
-        if selected.len() >= limit || !lo.is_finite() || (hi - lo).length_squared() < 1e-10 {
+        if selected.len() >= limit || !lo.is_finite() {
+            torso.extend(faces);
+            continue;
+        }
+        // Rotate from the seam (base of the ear or root of a horn).
+        let (a, b) =
+            bounds(faces.iter().flatten().filter(|&&i| owners[ids[i as usize]] == 0).map(|&i| m.vertices[i as usize]));
+        let pivot = if a.is_finite() { (a + b) * 0.5 } else { (lo + hi) * 0.5 };
+        // One interior vertex (a low-poly cone apex) is a movable region,
+        // as long as it sits away from the seam.
+        if (hi - lo).length_squared() < 1e-10 && (lo - pivot).length_squared() < 1e-10 {
             torso.extend(faces);
             continue;
         }
@@ -224,10 +248,7 @@ pub(super) fn partition(
             .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
             .take(42)
             .collect();
-        // Rotate from the seam (base of the ear or root of a horn).
-        let (a, b) =
-            bounds(faces.iter().flatten().filter(|&&i| owners[ids[i as usize]] == 0).map(|&i| m.vertices[i as usize]));
-        let pivot = if a.is_finite() { (a + b) * 0.5 } else { (lo + hi) * 0.5 };
+        let slug = if slug.is_empty() { "part".into() } else { slug };
         selected.push((key as usize, slug, faces, pivot.to_array()));
     }
     if selected.is_empty() {
@@ -254,6 +275,7 @@ pub(super) fn partition(
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::{loose, partition, MAX_ATTACHMENTS};
     use ferracotta_core::{bake_body_mesh, bake_regions, edit, topology, BrushKind, Stamp};
 
     fn strip() -> Object {
@@ -298,6 +320,7 @@ mod tests {
             offset[0] += 0.22;
         }
         bp.design.paint.push(Stamp {
+            target: None,
             kind: BrushKind::Color,
             angle: 0.,
             center: [0., 0.85, 0.],
@@ -354,11 +377,103 @@ mod tests {
         for v in &mut island.vertices {
             v[0] = v[0] * 0.3 + 1.2;
         }
-        append_mesh(&mut model.1, island);
+        append_mesh(&mut model.1, island).unwrap();
         let bp = fit("Joined", vec![model]).unwrap();
         assert_eq!(bp.attachments.len(), 1);
         assert_eq!(bp.attachments[0].design.source.as_ref().unwrap().triangles.len(), count);
         assert!(bp.design.regions.is_empty());
+    }
+
+    fn empty() -> SourceMesh {
+        SourceMesh { vertices: vec![], triangles: vec![], colors: vec![], rest: vec![], contacts: vec![] }
+    }
+
+    #[test]
+    fn dense_eyeball_inside_body_does_not_steal_the_trunk_name() {
+        let mut m = empty();
+        // A sparse cube body: 8 vertices, 12 triangles.
+        for i in 0..8u32 {
+            let p = |bit: u32| if i & bit == 0 { -0.5 } else { 0.5 };
+            m.vertices.push([p(1), p(2) + 0.5, p(4)]);
+        }
+        m.triangles.extend([
+            [0, 1, 3],
+            [0, 3, 2],
+            [4, 7, 5],
+            [4, 6, 7],
+            [0, 5, 1],
+            [0, 4, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 2, 6],
+            [0, 6, 4],
+            [1, 5, 7],
+            [1, 7, 3],
+        ]);
+        // A finely tessellated eye: 40 triangles, far smaller.
+        let center = m.vertices.len() as u32;
+        m.vertices.push([0.1, 0.8, -0.4]);
+        for k in 0..40u32 {
+            let (s, c) = (k as f32 * std::f32::consts::TAU / 40.).sin_cos();
+            m.vertices.push([0.1 + c * 0.04, 0.8 + s * 0.04, -0.42]);
+            m.triangles.push([center, center + 1 + k, center + 1 + (k + 1) % 40]);
+        }
+        m.colors = vec![[200; 3]; m.vertices.len()];
+        let out = loose(("Body".into(), m, default()));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "Body");
+        assert_eq!(out[0].1.triangles.len(), 12);
+        assert_eq!(out[1].0, "Island-1");
+        assert_eq!(out[1].1.triangles.len(), 40);
+    }
+
+    #[test]
+    fn overflow_debris_joins_the_trunk_without_a_class() {
+        let mut m = empty();
+        let count = MAX_ATTACHMENTS + 3;
+        for k in 0..count {
+            let x = k as f32 * 2.;
+            // The first island is the largest, so it is the trunk.
+            let r = if k == 0 { 1.5 } else { 1. - k as f32 * 0.001 };
+            let base = m.vertices.len() as u32;
+            m.vertices.extend([[x, 0., 0.], [x + r, 0., 0.], [x, r, 0.]]);
+            m.triangles.push([base, base + 1, base + 2]);
+        }
+        m.colors = vec![[200; 3]; m.vertices.len()];
+        let classes = vec![1; count];
+        let out = loose(("Body".into(), m, (vec!["".into(), "Hood".into()], classes)));
+        assert_eq!(out.len(), MAX_ATTACHMENTS + 1);
+        assert_eq!(out[0].0, "Body");
+        assert_eq!(out[0].2 .1, vec![1, 0, 0]);
+        assert!(out[1..].iter().all(|o| o.2 .1 == vec![1]));
+    }
+
+    #[test]
+    fn a_single_interior_apex_still_forms_a_region() {
+        let mut m = empty();
+        for k in 0..6u32 {
+            let (s, c) = (k as f32 * std::f32::consts::TAU / 6.).sin_cos();
+            m.vertices.push([c * 0.3, 0., s * 0.3]);
+        }
+        m.vertices.push([0., -1., 0.]);
+        m.vertices.push([0., 0.6, 0.]);
+        let mut tags = vec![];
+        for k in 0..6u32 {
+            let next = (k + 1) % 6;
+            m.triangles.push([6, next, k]);
+            tags.push(0);
+            m.triangles.push([7, k, next]);
+            tags.push(1);
+        }
+        m.colors = vec![[200; 3]; m.vertices.len()];
+        let names = vec!["".to_string(), "Horn".to_string()];
+        let regions = partition(&mut m, &names, tags, MAX_ATTACHMENTS);
+        assert_eq!(regions.len(), 1);
+        let (key, region) = &regions[0];
+        assert_eq!(*key, 1);
+        assert_eq!((region.first, region.count), (6, 6));
+        assert!(region.pivot[1].abs() < 1e-6, "pivot sits on the seam");
+        assert_eq!(m.triangles.len(), 12);
     }
 
     #[test]

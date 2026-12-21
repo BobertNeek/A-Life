@@ -1,13 +1,7 @@
-//! Procedural, editable creatures and a runtime plugin for Bevy.
-//!
-//! - `FerracottaRuntimePlugin`: minimal runtime to bake, cache, spawn, and procedurally
-//!   animate `ferracotta_core::CreatureBlueprint` entities with triplanar PBR surface
-//!   textures and multi-layer volumetric fur shells.
-//! - `FerracottaEditorPlugin` (enabled by the `editor` feature): interactive 3D
-//!   creature studio with spine sculpting, surface-snapping bilateral parts,
-//!   color & texture paint palettes, live IK test-drive, and genetic breed preview.
 #![doc = include_str!("../README.md")]
 
+mod document;
+pub use document::decode_card;
 pub mod mesh_convert;
 pub mod runtime;
 pub mod textures;
@@ -33,5 +27,20 @@ pub use editor::blender::{ImportDraft, Imported};
 pub use editor::{
     open_blueprint, open_part, save_blueprint, save_part, view_sheet, CoatTheme, FerracottaEditorPlugin, IconSet,
     ImportReview, PaintChannel, PartLibrary, StudioCreatureRoot, StudioFormBank, StudioIcons, StudioOrbitCamera,
-    StudioState, StudioTab, StudioTheme, StudioTool, COAT_THEMES, ICON_NAMES,
+    StudioOutcome, StudioRules, StudioSession, StudioState, StudioTab, StudioTemplate, StudioTheme, StudioTool,
+    COAT_THEMES, ICON_NAMES,
 };
+
+/// The components and plugins needed to put a creature in a Bevy scene.
+pub mod prelude {
+    pub use crate::{
+        ferracotta_core::{AnimationActivity, CreatureBlueprint},
+        CreatureAnimationDriver, CreatureBlueprintComponent, CreatureBuildError, CreatureExpression, CreatureGround,
+        FerracottaPresentation, FerracottaRuntimePlugin, RenderTier,
+    };
+    #[cfg(feature = "editor")]
+    pub use crate::{
+        FerracottaEditorPlugin, IconSet, StudioIcons, StudioOutcome, StudioRules, StudioSession, StudioTemplate,
+        StudioTheme,
+    };
+}

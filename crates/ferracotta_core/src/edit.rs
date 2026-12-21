@@ -104,9 +104,17 @@ enum Edit {
         pigment: Option<Rgb>,
         surface: Option<SurfaceTexture>,
         symmetry: Option<SymmetryMode>,
+        frame: Option<AttachmentFrame>,
         flipped: Option<bool>,
         #[serde(default)]
         clear_finish: bool,
+    },
+    Joint {
+        target: Selector,
+        index: usize,
+        delta: [f32; 3],
+        #[serde(default)]
+        mirrored: bool,
     },
     Segment {
         target: Selector,
@@ -202,7 +210,7 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
     }
 
     fn socket(&self, s: Socket, default_depth: f32) -> Result<AttachmentAnchor, String> {
-        if !(0.0..=1.).contains(&s.t) || math::len(s.direction) < 1e-4 || !math::all_finite(s.direction) {
+        if !(0.0..=1.).contains(&s.t) || !math::is_valid_dir(s.direction, 1e-4) {
             return Err("Use t in [0,1] and a nonzero direction".into());
         }
         if let Some(parent) = s.limb {
@@ -264,14 +272,39 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                     topology::place(self.bp, &desc, Some(&recipe.part), a, symmetry.unwrap_or(desc.default_symmetry))?;
                 self.label(id, alias)?;
             }
-            Edit::Part { target, at, scale, rotation, morph, pigment, surface, symmetry, flipped, clear_finish } => {
+            Edit::Part {
+                target,
+                at,
+                scale,
+                rotation,
+                morph,
+                pigment,
+                surface,
+                symmetry,
+                frame,
+                flipped,
+                clear_finish,
+            } => {
                 let id = self.id(target)?;
-                let anchor = at.map(|s| self.socket(s, 0.018)).transpose()?;
+                let default_embed = self
+                    .bp
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| match a.anchor {
+                        AttachmentAnchor::SdfSurface { embed_depth, .. }
+                        | AttachmentAnchor::PartSurface { embed_depth, .. } => Some(embed_depth),
+                        _ => None,
+                    })
+                    .unwrap_or(0.018);
+                let anchor_changed = at.is_some();
+                let anchor = at.map(|s| self.socket(s, default_embed)).transpose()?;
                 let a = self.bp.attachments.iter_mut().find(|a| a.id == id).unwrap();
                 set(&mut a.anchor, anchor);
                 set(&mut a.scale, scale);
                 set(&mut a.rotation_xyz, rotation);
                 set(&mut a.symmetry, symmetry);
+                set(&mut a.design.frame, frame);
                 set(&mut a.design.morph, morph);
                 set(&mut a.design.flipped, flipped);
                 if clear_finish {
@@ -284,7 +317,31 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                 if surface.is_some() {
                     a.design.surface = surface;
                 }
-                if scale.is_some() || morph.is_some() || pigment.is_some() || surface.is_some() || flipped.is_some() {
+                if anchor_changed
+                    || scale.is_some()
+                    || rotation.is_some()
+                    || symmetry.is_some()
+                    || morph.is_some()
+                    || pigment.is_some()
+                    || surface.is_some()
+                    || flipped.is_some()
+                    || frame.is_some()
+                    || clear_finish
+                {
+                    self.changed.insert(id);
+                }
+            }
+            Edit::Joint { target, index, delta, mirrored } => {
+                let id = self.id(target)?;
+                let pose = crate::solve_creature_pose(self.bp, crate::AnimationActivity::Idle, 0., 0., 0.);
+                let limb = pose
+                    .limbs
+                    .iter()
+                    .find(|l| l.attachment_id == id && l.mirrored == mirrored)
+                    .ok_or("No limb on that side")?;
+                let part = self.bp.attachments.iter_mut().find(|a| a.id == id).ok_or("Missing limb")?;
+                *part = part.with_joint_offset(limb, index, delta)?;
+                if delta != [0.; 3] {
                     self.changed.insert(id);
                 }
             }
@@ -301,7 +358,9 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                 set(&mut seg.length, length);
                 set(&mut seg.start_radius, start_radius);
                 set(&mut seg.end_radius, end_radius);
-                self.changed.insert(id);
+                if length.is_some() || start_radius.is_some() || end_radius.is_some() {
+                    self.changed.insert(id);
+                }
             }
             Edit::Duplicate { target, alias } => {
                 let src = self.id(target)?;
@@ -315,7 +374,18 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             }
             Edit::Transplant { target, index, at } => {
                 let id = self.id(target)?;
-                let anchor = self.socket(at, 0.018)?;
+                let default_embed = self
+                    .bp
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| match a.anchor {
+                        AttachmentAnchor::SdfSurface { embed_depth, .. }
+                        | AttachmentAnchor::PartSurface { embed_depth, .. } => Some(embed_depth),
+                        _ => None,
+                    })
+                    .unwrap_or(0.018);
+                let anchor = self.socket(at, default_embed)?;
                 let new = topology::transplant(self.bp, id, index, anchor)?;
                 self.changed.insert(new);
             }
@@ -346,7 +416,7 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                 set(&mut c.belly_patch, belly_patch);
             }
             Edit::Paint { stamp } => self.bp.design.paint.push(stamp),
-            Edit::ClearPaint => self.bp.design.paint.clear(),
+            Edit::ClearPaint => self.bp.design.clear_paint(),
         }
         self.bp.validate().map_err(|e| e.to_string())?;
         self.aliases.retain(|_, id| self.bp.attachments.iter().any(|a| a.id == *id));
@@ -440,12 +510,13 @@ pub fn guide() -> Value {
             "rename":"name","node":"index, position?, radius?, stretch?, roll?",
             "insert_node":"index (0 to node count)","remove_node":"index","blend":"smooth_k",
             "attach":"part, at, symmetry?, as?",
-            "part":"target, at?, scale?, rotation?, morph? [bend,flare,twist] in -1..1, pigment?, surface?, clear_finish?, symmetry?, flipped?",
+            "part":"target, at?, scale?, rotation?, morph? [bend,flare,twist] in -1..1, pigment?, surface?, clear_finish?, symmetry?, frame?, flipped?",
+            "joint":"target, index (1 = first bend, segment count = tip), delta [x,y,z] in metres, mirrored?",
             "segment":"target, index, length?, start_radius?, end_radius?",
             "duplicate":"target, as","unpair":"target, mirrored?, as","transplant":"target, index, at","remove":"target",
             "coat":"primary?, secondary?, accent?, iris? (RGB bytes), surface?, pattern?, marking_density?, fur_fluff?, belly_patch?",
             "paint":{"stamp":{"kind":"color | wet | dry | trim | grow | comb","center":"[x,y,z]","radius":"metres","rgb":"RGB bytes","strength":"0..1","bilateral":"boolean","angle":"optional radians"}},
-            "clear_paint":""
+            "clear_paint":"no fields ({ \"op\": \"clear_paint\" })"
         },
         "example":{"version":1,"operations":[
             {"op":"rename","name":"Cinders"},

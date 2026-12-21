@@ -1,12 +1,15 @@
 [package]
-publish = false
 name = "ferracotta_core"
-version = "0.1.0"
-edition = "2021"
+publish = false
+version = "0.2.0"
+edition.workspace = true
 license = "MIT OR Apache-2.0"
-description = "Portable procedural creature blueprints, mesh generation, animation and rigged glTF export"
-keywords = ["creature", "procedural", "animation", "meshing", "gltf"]
-categories = ["game-development", "graphics"]
+repository = "https://github.com/BobertNeek/Ferracotta"
+readme = "README.md"
+include = ["Cargo.toml", "LICENSE-*", "README.md", "src/**/*.rs", "tests/**/*.rs", "examples/*.rs"]
+description = "Engine-agnostic Rust creature creator core: smooth-min SDF Surface Nets meshing, procedural IK, 5-stage blueprints, and rigged glTF/GLB export"
+keywords = ["creature-creator", "sdf", "procedural", "gltf", "inverse-kinematics"]
+categories = ["game-development", "graphics", "rendering"]
 
 [features]
 default = []
@@ -15,5 +18,5 @@ metrics = []
 [dependencies]
 blake3 = "1.8"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"

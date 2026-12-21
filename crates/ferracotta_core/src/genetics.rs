@@ -53,9 +53,17 @@ pub fn crossover_and_mutate(
 
     let name = breed_name(&parent_a.name, &parent_b.name, &mut rng);
 
-    // Keep one coherent imported cage and its markings. Avoid duplicating
-    // two entire scanned models in a child with a much smaller budget.
-    let design = if rng.chance(0.5) { parent_a.design.clone() } else { parent_b.design.clone() };
+    // Keep one coherent imported cage and its markings. Drop an imported body mesh
+    // if the bred spine length no longer matches its saved rest nodes.
+    let mut design = if rng.chance(0.5) { parent_a.design.clone() } else { parent_b.design.clone() };
+    let spine_len = match &core {
+        BodyCore::SdfSpine { nodes, .. } => nodes.len(),
+        BodyCore::RiggedBase { .. } => 0,
+    };
+    if design.source.as_ref().is_some_and(|src| !src.rest.is_empty() && src.rest.len() != spine_len) {
+        design.source = None;
+        design.regions.clear();
+    }
     let mut remaining =
         crate::MAX_SOURCE_VERTICES.saturating_sub(design.source.as_ref().map_or(0, |src| src.vertices.len()));
     let mut inherited_regions = std::collections::BTreeSet::new();
@@ -74,6 +82,74 @@ pub fn crossover_and_mutate(
         remaining -= n;
         true
     });
+    // Re-validate LimbJoint and PartSurface parents after MAX_SOURCE_VERTICES pruning and normalize
+    // anchors if SdfSpine x RiggedBase crossover mixed incompatible core types.
+    let valid_limbs: std::collections::BTreeSet<u32> =
+        attachments.iter().filter(|a| a.limb_chain.is_some()).map(|a| a.id).collect();
+    let valid_part_hosts: std::collections::BTreeSet<u32> =
+        attachments.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect();
+    let is_rigged = matches!(core, BodyCore::RiggedBase { .. });
+    let fallback_anchor = |dir: [f32; 3]| {
+        if is_rigged {
+            AttachmentAnchor::BoneSocket { socket: "spine".into(), local_offset: [0.0; 3] }
+        } else {
+            AttachmentAnchor::SdfSurface {
+                spine_segment: max_segment.unwrap_or(0) / 2,
+                t: 0.5,
+                radial_dir: normalize_or(dir, [1., 0., 0.]),
+                embed_depth: 0.03,
+            }
+        }
+    };
+    for idx in 0..attachments.len() {
+        let mut reset_dir = None;
+        match &attachments[idx].anchor {
+            AttachmentAnchor::LimbJoint { parent_attachment_id, radial_dir, .. } => {
+                if !valid_limbs.contains(parent_attachment_id) {
+                    reset_dir = Some(*radial_dir);
+                }
+            }
+            AttachmentAnchor::PartSurface { parent_attachment_id, local_normal, .. } => {
+                let id = attachments[idx].id;
+                let mut ok = *parent_attachment_id != id && valid_part_hosts.contains(parent_attachment_id);
+                if ok {
+                    let mut seen = std::collections::BTreeSet::from([id]);
+                    let mut cur_pid = Some(*parent_attachment_id);
+                    for _ in 0..=attachments.len() {
+                        let Some(pid) = cur_pid else { break };
+                        if !seen.insert(pid) {
+                            ok = false;
+                            break;
+                        }
+                        cur_pid =
+                            attachments.iter().find(|p| p.id == pid).and_then(CreatureBlueprint::attachment_parent_id);
+                    }
+                }
+                if !ok {
+                    reset_dir = Some(*local_normal);
+                }
+            }
+            _ => {}
+        }
+        if let Some(dir) = reset_dir {
+            attachments[idx].anchor = fallback_anchor(dir);
+        }
+        match (&core, &mut attachments[idx].anchor) {
+            (BodyCore::SdfSpine { .. }, AttachmentAnchor::BoneSocket { .. }) => {
+                attachments[idx].anchor = AttachmentAnchor::SdfSurface {
+                    spine_segment: max_segment.unwrap_or(0) / 2,
+                    t: 0.5,
+                    radial_dir: [1.0, 0.0, 0.0],
+                    embed_depth: 0.03,
+                };
+            }
+            (BodyCore::RiggedBase { .. }, AttachmentAnchor::SdfSurface { .. } | AttachmentAnchor::Cage { .. }) => {
+                attachments[idx].anchor =
+                    AttachmentAnchor::BoneSocket { socket: "spine".into(), local_offset: [0.0; 3] };
+            }
+            _ => {}
+        }
+    }
     let offspring = CreatureBlueprint {
         design,
         schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
@@ -306,22 +382,43 @@ fn breed_attachments(
         .iter()
         .filter_map(|a| a.limb_chain.as_ref().map(|c| (a.id, c.segments.len())))
         .collect::<BTreeMap<_, _>>();
+    let inherited_parts =
+        result.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect::<std::collections::BTreeSet<_>>();
     for (part, side) in result.iter_mut().zip(origins) {
-        if let AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, radial_dir, .. } = &mut part.anchor {
-            if let Some((id, len)) =
-                old_ids.get(&(side, *parent_attachment_id)).and_then(|id| inherited_chains.get(id).map(|n| (*id, *n)))
-            {
-                *parent_attachment_id = id;
-                *segment_index = (*segment_index).min((len - 1) as u8);
-            } else {
-                // This parent limb was not inherited. Keep the ornament on the torso.
-                part.anchor = AttachmentAnchor::SdfSurface {
-                    spine_segment: max_segment.unwrap_or(0) / 2,
-                    t: 0.5,
-                    radial_dir: normalize_or(*radial_dir, [1., 0., 0.]),
-                    embed_depth: 0.03,
-                };
+        match &mut part.anchor {
+            AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, radial_dir, .. } => {
+                if let Some((id, len)) = old_ids
+                    .get(&(side, *parent_attachment_id))
+                    .and_then(|id| inherited_chains.get(id).map(|n| (*id, *n)))
+                {
+                    *parent_attachment_id = id;
+                    *segment_index = (*segment_index).min((len - 1) as u8);
+                } else {
+                    // This parent limb was not inherited. Keep the ornament on the torso.
+                    part.anchor = AttachmentAnchor::SdfSurface {
+                        spine_segment: max_segment.unwrap_or(0) / 2,
+                        t: 0.5,
+                        radial_dir: normalize_or(*radial_dir, [1., 0., 0.]),
+                        embed_depth: 0.03,
+                    };
+                }
             }
+            AttachmentAnchor::PartSurface { parent_attachment_id, local_normal, .. } => {
+                if let Some(&id) = old_ids
+                    .get(&(side, *parent_attachment_id))
+                    .filter(|id| inherited_parts.contains(id) && **id != part.id)
+                {
+                    *parent_attachment_id = id;
+                } else {
+                    part.anchor = AttachmentAnchor::SdfSurface {
+                        spine_segment: max_segment.unwrap_or(0) / 2,
+                        t: 0.5,
+                        radial_dir: normalize_or(*local_normal, [0., 0., 1.]),
+                        embed_depth: 0.03,
+                    };
+                }
+            }
+            _ => {}
         }
     }
     result
@@ -338,11 +435,22 @@ fn blend_attachment(
 ) -> ModularAttachment {
     let mut out = if pick_a { a.clone() } else { b.clone() };
     let w = rng.next_f32();
-    out.scale = lerp3(a.scale, b.scale, w);
-    out.rotation_xyz = lerp3(a.rotation_xyz, b.rotation_xyz, w);
+    if a.part_id == b.part_id && a.design.frame == b.design.frame {
+        out.scale = lerp3(a.scale, b.scale, w);
+        out.rotation_xyz = lerp3(a.rotation_xyz, b.rotation_xyz, w);
+    }
 
     if let (Some(ca), Some(cb)) = (&a.limb_chain, &b.limb_chain) {
-        out.limb_chain = Some(blend_limb_chain(ca, cb, rng, mut_rate, delta));
+        let orig_effector = out.limb_chain.as_ref().map(|c| c.end_effector);
+        let chain = blend_limb_chain(ca, cb, rng, mut_rate, delta);
+        if out.design.joint_directions.len() != chain.segments.len() {
+            out.design.joint_directions.clear();
+        }
+        if a.part_id != b.part_id || orig_effector != Some(chain.end_effector) {
+            out.design.tip_profile = None;
+            out.design.tip_transform = None;
+        }
+        out.limb_chain = Some(chain);
     }
 
     mutate_attachment(&out, max_segment, rng, mut_rate, delta)
@@ -392,7 +500,7 @@ fn mutate_attachment(
                 }
             }
         }
-        AttachmentAnchor::LimbJoint { .. } => {} // Reassigned after all limbs have been selected.
+        AttachmentAnchor::LimbJoint { .. } | AttachmentAnchor::PartSurface { .. } => {} // Reassigned after all parents have been selected.
     }
 
     if let Some(chain) = &mut att.limb_chain {

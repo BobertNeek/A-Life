@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/ferracotta_core", "crates/bevy_ferracotta"]
+members = ["crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/BobertNeek/Ferracotta"
+
+[workspace.dependencies]
+bevy = { version = "=0.20.1", default-features = false }
+rfd = "0.18"
 
 # Keep iteration fast while making interactive mesh edits usable in dev builds.
 [profile.dev]

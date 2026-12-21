@@ -11,7 +11,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CRATES = ("ferracotta_core", "bevy_ferracotta")
+CRATES = ("ferracotta_core", "bevy_ferracotta", "ferracotta")
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
 
 
@@ -28,6 +28,7 @@ def copy(src, dst):
 
 def standalone(dst, offline):
     copy(HERE / "Cargo.toml.in", dst / "Cargo.toml")
+    version = toml(dst / "Cargo.toml")["workspace"]["package"]["version"]
     for name in ("README.md", "CLI.md", "studio.png", "import.png", "kilnivore.png", "cinders.fedit"):
         copy(HERE / name, dst / name)
     # Studio docs move from scripts/ferracotta to the root of the export.
@@ -42,7 +43,8 @@ def standalone(dst, offline):
         folder = Path("crates") / name
         crate = ROOT / folder
         package = toml(crate / "Cargo.toml")["package"]
-        if package["name"] != name or package["license"] != "MIT OR Apache-2.0":
+        if (package["name"] != name or package["license"] != "MIT OR Apache-2.0"
+                or package["version"] != version):
             raise ValueError(f"Check package metadata on {name}")
         for f in ("Cargo.toml", "README.md", *LICENSES):
             copy(crate / f, dst / folder / f)
@@ -54,12 +56,18 @@ def standalone(dst, offline):
             for f in ("FiraSans-Bold.ttf", "FiraSans-Regular.ttf", "FiraSans-License.txt"):
                 fonts = Path("src/editor/fonts")
                 copy(crate / fonts / f, dst / folder / fonts / f)
-        for location, extensions in (("src", {".rs", ".wesl", ".py"}), ("examples", {".rs"})):
+        if name == "ferracotta":
+            for f in ("build.rs", "icons/studio.ico", "icons/terminal.ico", "assets/parts.json"):
+                copy(crate / f, dst / folder / f)
+            for sample in ("Bramble", "Caldera", "Forest", "Nova", "Ochre", "Pip", "Riptide"):
+                card = Path("assets/creatures") / f"{sample}.png"
+                copy(crate / card, dst / folder / card)
+        for location, extensions in (("src", {".rs", ".wesl", ".py"}), ("examples", {".rs"}), ("tests", {".rs"})):
             for src in sorted((crate / location).rglob("*")):
                 if src.suffix in extensions and not any(p.startswith(".") for p in src.relative_to(crate).parts):
                     copy(src, dst / src.relative_to(ROOT))
 
-    # The two-crate workspace has a separate lock. Check it strictly to
+    # The exported workspace has a separate lock. Check it strictly to
     # prevent a packaging run from silently changing release dependencies.
     copy(HERE / "Cargo.lock", dst / "Cargo.lock")
     cargo = ["cargo"] + (["--offline"] if offline else [])

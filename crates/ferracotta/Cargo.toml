@@ -1,0 +1,38 @@
+[package]
+name = "ferracotta"
+default-run = "ferracotta"
+publish = false
+version = "0.2.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/BobertNeek/Ferracotta"
+readme = "README.md"
+include = [
+    "Cargo.toml", "LICENSE-*", "README.md", "build.rs", "src/**/*.rs", "examples/*.rs",
+    "icons/*.ico", "assets/creatures/*.png", "assets/parts.json",
+]
+description = "Free Spore-style 3D creature creator and CLI for Rust & Bevy — sculpt SDF bodies, paint coats & fur, animate with IK, and round-trip Blender/glTF"
+keywords = ["creature-creator", "character-creator", "bevy", "blender", "gltf"]
+categories = ["game-development", "graphics", "command-line-utilities", "gui"]
+
+[dependencies]
+bevy.workspace = true
+bevy_ferracotta = { version = "0.2.0", path = "../bevy_ferracotta", features = ["editor"] }
+ferracotta_core = { version = "0.2.0", path = "../ferracotta_core" }
+rfd.workspace = true
+serde_json = "1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30", default-features = false }
+
+[build-dependencies]
+find-msvc-tools = "0.1.9"
+
+[[bin]]
+name = "ferracotta"
+path = "src/main.rs"
+
+[[bin]]
+name = "ferracotta-studio"
+path = "src/gui.rs"
+test = false

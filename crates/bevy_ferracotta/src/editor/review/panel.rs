@@ -206,7 +206,10 @@ pub(super) fn build(
                 Action::Through,
                 s.through,
             );
-            if let Some(at) = mouse.filter(|&at| layout.viewport.contains(at) && hover.is_none() && s.menu.is_none()) {
+            // Typing a label after New must not show a paint cursor.
+            if let Some(at) = mouse
+                .filter(|&at| layout.viewport.contains(at) && hover.is_none() && s.menu.is_none() && s.entry.is_none())
+            {
                 let size = Vec2::splat(2. * s.radius * layout.scale);
                 let ring =
                     p.add([0.; 4], None, Some(if s.tool == Brush::Erase { style.warning } else { style.accent }), 200.);
@@ -250,29 +253,22 @@ pub(super) fn build(
         p.add([783., 364., 377., 1.], Some(style.border), None, 1.);
         385.
     } else {
-        p.text([784., 98., 360., 44.], "My Parts", 25., style.text);
-        p.text([784., 147., 360., 38.], "One reusable mesh", 18., style.muted);
+        p.text([784., 154., 360., 44.], "My Parts", 25., style.text);
+        p.text([784., 203., 360., 38.], "One reusable mesh", 18., style.muted);
         p.text(
-            [784., 186., 360., 36.],
+            [784., 242., 360., 36.],
             format!("{} vertices   •   {} triangles", s.draft.mesh().vertices.len(), s.plan.assignments.len()),
             16.,
             style.muted,
         );
-        p.add([783., 241., 377., 1.], Some(style.border), None, 1.);
-        277.
+        p.add([783., 306., 377., 1.], Some(style.border), None, 1.);
+        // Leave room above Category for both columns of the full menu.
+        357.
     };
     let t = &s.plan.groups[s.current];
     let field = |p: &mut Panel, what, title, y, value: &str, menu| {
         let edit = s.entry.as_ref().filter(|e| e.field == what);
-        let display = if let Some(e) = edit {
-            let mut v = e.buffer.clone();
-            if !e.replace {
-                v.insert(v.char_indices().nth(e.cursor).map_or(v.len(), |s| s.0), '|');
-            }
-            v
-        } else {
-            value.to_string()
-        };
+        let display = edit.map_or_else(|| value.to_string(), |e| e.display(22));
         p.field(y, title, &display, Action::Focus(what), menu, edit);
     };
     field(&mut p, Field::Label, "Label", form_y, &t.label, None);

@@ -10,15 +10,32 @@ mod parts;
 use bevy::{
     app::AppExit,
     prelude::*,
-    render::view::screenshot::{save_to_disk, Screenshot},
+    render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
 };
 use bevy_ferracotta::{
-    CreatureAnimationDriver, CreatureBlueprintComponent, FerracottaEditorPlugin, FerracottaRuntimePlugin,
-    StudioCreatureRoot, StudioFormBank, StudioOrbitCamera, StudioState, StudioTab, COAT_THEMES,
+    CreatureAnimationDriver, CreatureBlueprintComponent, FerracottaEditorPlugin, StudioCreatureRoot, StudioFormBank,
+    StudioOrbitCamera, StudioState, StudioTab, COAT_THEMES,
 };
 use ferracotta_core::{
     AnimationActivity, AttachmentAnchor, CreatureBlueprint, CreatureFormId, ModularAttachment, PartRole, SymmetryMode,
 };
+
+fn samples() -> bevy_ferracotta::editor::StudioSamples {
+    bevy_ferracotta::editor::StudioSamples::new(&[
+        ("pip", include_bytes!("../assets/creatures/Pip.png")),
+        ("bramble", include_bytes!("../assets/creatures/Bramble.png")),
+        ("ochre", include_bytes!("../assets/creatures/Ochre.png")),
+        ("forest", include_bytes!("../assets/creatures/Forest.png")),
+        ("nova", include_bytes!("../assets/creatures/Nova.png")),
+        ("riptide", include_bytes!("../assets/creatures/Riptide.png")),
+        ("caldera", include_bytes!("../assets/creatures/Caldera.png")),
+    ])
+    .with_curated_part_pack(include_bytes!("../assets/parts.json"))
+}
+
+fn starter_ids() -> Vec<&'static str> {
+    ferracotta_core::STARTERS.iter().map(|s| s.id).chain(samples().ids()).collect()
+}
 
 #[derive(Resource)]
 struct SmokeGuard {
@@ -26,10 +43,52 @@ struct SmokeGuard {
 }
 
 #[derive(Resource)]
+struct CaptureGuard {
+    path: PathBuf,
+    warmup_frames: u32,
+    timeout_frames: u32,
+    requested: bool,
+    captured: bool,
+    post_frames: u32,
+}
+
+#[derive(Resource)]
 struct ShowcaseRunner {
     out_dir: PathBuf,
     step: usize,
     wait_frames: u32,
+    ready_wait: u32,
+}
+
+const SHOWCASE_FILES: [&str; 21] = [
+    "01_sculpt_sdf_fur.png",
+    "02_paint_panda_fur.png",
+    "03_paint_viper_scales.png",
+    "04_form_pregnant_fur.png",
+    "05_form_baby_fur.png",
+    "06_form_elder_fur.png",
+    "07_wave_detail.png",
+    "08_half_blink.png",
+    "09_closed_lids.png",
+    "10_portrait.png",
+    "11_rotate.png",
+    "12_morph.png",
+    "13_spine.png",
+    "14_sculptiary.png",
+    "15_drive.png",
+    "16_kilnivore.png",
+    "17_palms_up.png",
+    "18_controls.png",
+    "19_preview.png",
+    "20_legs.png",
+    "21_cancel.png",
+];
+
+fn is_valid_png(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    bytes.len() >= 33
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes[bytes.len() - 12..].windows(4).any(|w| w == b"IEND")
 }
 
 const HELP: &str = "\
@@ -40,11 +99,12 @@ Open a creature card (.png), a family (.json) or a trusted model (.blend, .glb, 
 Model import and .blend export require Blender.
 
   --open FILE             Open this file instead of a starter
-  --starter PLAN          kilnivore (default), biped, quadruped, serpent, glider or blank
+  --starter PLAN          kilnivore (default), pip, bramble, ripple, ochre, forest,
+                          nova, riptide, caldera, blank, biped, quadruped, serpent or glider
   --export FILE           Write .json, .png, .fpart, .glb or .blend, then exit
   --bundle DIR            New folder with JSON, editable card, rigged GLB and CPU views
   --sheet FILE.png        Four-view CPU preview without a graphics device
-  --list-parts            Print catalog and saved parts as JSON
+  --list-parts            Print catalog, example and saved parts as JSON
   --search WORD           Filter the part list by name, category or ID
   --schema                Describe the JSON editing protocol and give an example
   --inspect               Validate and print JSON details, digest and attachment IDs
@@ -64,24 +124,28 @@ Model import and .blend export require Blender.
   --type KIND             Suggested or custom type for --as part
   --pair | --no-pair      Default mirror behavior for a reusable part
   --library ROOT          Directory containing Parts and Sculptiary
+  --template DIR          Preview a game menu and its part limits, without saving
   --theme SET|FILE        kiln (default), neutral or custom theme JSON
   --print-theme           Print editable theme JSON without starting a window
   --icons SET|DIR         kilnivore, neutral or a directory of PNG replacements
   --list-icons            List built-in sets and valid icon keys as JSON
   --export-icons DIR      Extract the built-in set as editable PNG masks
-  --view VIEW             front, three-quarter, side or back for --capture
+  --view VIEW             front, three-quarter, side, back or degrees from front
   --pose ACTIVITY         Fixed activity for --capture, e.g. signaling
   --time SECONDS          Fixed pose clock for --capture
   --capture FILE.png      Save a hidden-window screenshot, then exit
   --capture-showcase DIR  Capture the example poses in a new or empty directory
   --size WIDTHxHEIGHT     Window size, default 1280x760
   --clean                 Hide the editor controls
-  --smoke                 Render six hidden frames, then exit";
+  --smoke                 Render six hidden frames, then exit
+  -h, --help              Print this help and exit
+  --version               Print the application version and exit";
 
 #[derive(Default, Debug)]
 struct Options {
     input: Option<PathBuf>,
     library: Option<PathBuf>,
+    template: Option<PathBuf>,
     theme: Option<PathBuf>,
     icons: Option<PathBuf>,
     print_theme: bool,
@@ -121,6 +185,7 @@ struct Options {
 fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, String> {
     let mut args = args.into_iter();
     let mut options = Options::default();
+    let mut preview_options = true;
     while let Some(arg) = args.next() {
         let flag = arg.to_string_lossy();
         let mut value = || {
@@ -128,7 +193,9 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
                 .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
+        preview_options &= matches!(flag.as_ref(), "--template" | "--size" | "--capture" | "--smoke" | "--view");
         match flag.as_ref() {
+            "--template" if options.template.is_none() => options.template = Some(value()?.into()),
             "--theme" if options.theme.is_none() => options.theme = Some(value()?.into()),
             "--icons" if options.icons.is_none() => options.icons = Some(value()?.into()),
             "--print-theme" => options.print_theme = true,
@@ -205,10 +272,17 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
                     "three-quarter" => PI - 0.448,
                     "side" => FRAC_PI_2,
                     "back" => 0.,
-                    _ => return Err("Choose front, three-quarter, side or back".into()),
+                    text => {
+                        let angle = text
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .ok_or("Choose front, three-quarter, side, back or a numeric angle in degrees")?;
+                        PI - angle.rem_euclid(360.).to_radians()
+                    }
                 });
             }
-            "--size" => {
+            "--size" if options.size.is_none() => {
                 let raw = value()?;
                 let raw = raw.to_string_lossy();
                 let pair = raw.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
@@ -222,6 +296,9 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
             path if !path.starts_with('-') && options.input.is_none() => options.input = Some(arg.into()),
             _ => return Err(format!("Unexpected argument {flag}")),
         }
+    }
+    if options.template.is_some() && !preview_options {
+        return Err("Use --template on its own or with --capture, --view, --smoke or --size".into());
     }
     if options.input.is_some() && options.starter.is_some() {
         return Err("Choose a file or a starter, not both".into());
@@ -243,7 +320,14 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
         [options.list_icons, options.print_theme, options.export_icons.is_some()].into_iter().filter(|x| *x).count();
     if design > 1
         || (design == 1
-            && (options.list || options.schema || options.dry || options.starter.is_some() || options.smoke))
+            && (options.list
+                || options.schema
+                || options.dry
+                || options.starter.is_some()
+                || options.smoke
+                || options.clean
+                || options.size.is_some()))
+        || (options.list_icons && (options.theme.is_some() || options.icons.is_some()))
     {
         return Err("Run theme and icon discovery separately".into());
     }
@@ -253,11 +337,30 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
             || !options.add.is_empty()
             || options.input.is_some()
             || options.inspect
+            || options.starter.is_some()
+            || options.smoke
+            || options.clean
+            || options.size.is_some()
             || options.list && options.schema)
+        || ((options.list || options.schema) && (options.theme.is_some() || options.icons.is_some()))
     {
         return Err("Run discovery commands separately from creature edits".into());
     }
+    if options.smoke && (outputs != 0 || options.inspect || options.dry || options.plan_out.is_some()) {
+        return Err("Run --smoke without file exports, captures, or dry-run inspection".into());
+    }
     import::validate(&options, outputs)?;
+    let no_window = options.list
+        || options.schema
+        || design != 0
+        || options.plan_out.is_some()
+        || options.export.is_some()
+        || options.sheet.is_some()
+        || options.bundle.is_some()
+        || ((options.inspect || options.dry) && options.capture.is_none() && options.showcase.is_none());
+    if no_window && (options.clean || options.size.is_some()) {
+        return Err("--clean and --size apply only when opening a window or capture".into());
+    }
     if options.form.is_some()
         && (options.apply.is_some()
             || options.review
@@ -271,14 +374,28 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
         return Err("Use --form for inspection, attachment or output. Put form inside an edit program.".into());
     }
     if let Some(p) = options.export.as_deref() {
+        parts::validate_output_name(p, false)?;
         if !matches!(parts::suffix(p).as_str(), "json" | "png" | "fpart" | "glb" | "blend") {
             return Err("Choose .json, .png, .fpart, .glb or .blend for export".into());
         }
     }
+    if let Some(p) = options.bundle.as_deref() {
+        parts::validate_output_name(p, true)?;
+    }
+    if let Some(p) = options.showcase.as_deref() {
+        parts::validate_output_name(p, true)?;
+    }
+    if let Some(p) = options.export_icons.as_deref() {
+        parts::validate_output_name(p, true)?;
+    }
     if let Some(path) = options.capture.as_ref() {
+        parts::validate_output_name(path, false)?;
         if path.parent().is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
             return Err("Choose an existing screenshot directory".into());
         }
+    }
+    if let Some(path) = options.sheet.as_ref() {
+        parts::validate_output_name(path, false)?;
     }
     let part_output = options.export.as_ref().is_some_and(|p| parts::suffix(p) == "fpart");
     if options.part_id.is_some() && !part_output {
@@ -304,6 +421,28 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
     Ok(options)
 }
 
+fn help_or_version_arg(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--help" | "-h" => return Some(HELP),
+            "--version" => return Some(env!("CARGO_PKG_VERSION")),
+            "--template" | "--theme" | "--icons" | "--export-icons" | "--open" | "--starter" | "--export"
+            | "--capture" | "--capture-showcase" | "--plan-in" | "--plan-out" | "--label" | "--category" | "--type"
+            | "--form" | "--search" | "--apply" | "--library" | "--bundle" | "--sheet" | "--as" | "--part-id"
+            | "--attach" | "--at" | "--pose" | "--time" | "--view" | "--size" => {
+                let _ = iter.next();
+            }
+            "--print-theme" | "--list-icons" | "--review" | "--pair" | "--no-pair" | "--inspect" | "--schema"
+            | "--list-parts" | "--dry-run" | "--single" | "--clean" | "--smoke" => {}
+            other if !other.starts_with('-') => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn run(desktop: bool, dialogs: bool) -> AppExit {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let interactive = dialogs && !args.iter().any(|s| s.to_string_lossy().starts_with('-'));
@@ -312,8 +451,7 @@ pub fn run(desktop: bool, dialogs: bool) -> AppExit {
             rfd::MessageDialog::new().set_title("Ferracotta Studio").set_level(level).set_description(message).show();
         }
     };
-    if args.iter().any(|s| s == "--help" || s == "-h" || s == "--version") {
-        let message = if args.iter().any(|s| s == "--version") { env!("CARGO_PKG_VERSION") } else { HELP };
+    if let Some(message) = help_or_version_arg(&args) {
         println!("{message}");
         show(message, rfd::MessageLevel::Info);
         return AppExit::Success;
@@ -329,13 +467,29 @@ pub fn run(desktop: bool, dialogs: bool) -> AppExit {
 }
 
 fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
+    if let Some(folder) = &options.template {
+        use bevy_ferracotta::{StudioSession, StudioTemplate};
+        let mut template = StudioTemplate::from_directory(folder)?;
+        if let Some(yaw) = options.view {
+            template.rules.initial_view_degrees = Some((std::f32::consts::PI - yaw).to_degrees());
+        }
+        let mut app = window(&options, "Creature editor");
+        template.install(&mut app)?;
+        app.world_mut().resource_mut::<StudioSession>().open()?;
+        app.add_systems(Update, |mut session: ResMut<StudioSession>, mut exit: MessageWriter<AppExit>| {
+            if session.take_result().is_some() {
+                exit.write(AppExit::Success);
+            }
+        });
+        return run_window(app, options);
+    }
     if appearance::discover(&options, desktop)? {
         return Ok(AppExit::Success);
     }
     let style = if options.list || options.schema {
         bevy_ferracotta::StudioTheme::default()
     } else {
-        appearance::theme(&options, &parts::root(options.library.clone(), desktop))?
+        appearance::theme(&options, &parts::validated_root(options.library.clone(), desktop)?)?
     };
     let (initial_blueprint, save_path, queued, proposal, form, receipt) =
         match parts::prepare(&options, desktop, &style)? {
@@ -347,36 +501,24 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
             }
             parts::Launch::Done => return Ok(AppExit::Success),
         };
-    let Options { size, smoke, clean, view, pose, phase, .. } = options;
-    let output = options.capture.clone();
-    let window_size = size.unwrap_or((1280, 760));
     if let Some(dir) = &options.showcase {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         if std::fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some() {
             return Err("Choose an empty showcase folder".into());
         }
     }
-    let smoke = smoke || output.is_some();
-    let mut app = App::new();
-    // Automated runs can reach the first screenshot (or exit) before async
-    // mesh pipelines are ready, especially with a cold driver cache.
-    let plugins = DefaultPlugins.set(bevy::render::RenderPlugin {
-        synchronous_pipeline_compilation: smoke || options.showcase.is_some(),
-        ..default()
-    });
-    app.add_plugins(plugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "Ferracotta Studio".into(),
-            resolution: window_size.into(),
-            visible: !smoke && options.showcase.is_none(),
-            focused: !smoke && options.showcase.is_none(),
-            ..default()
-        }),
-        ..default()
-    }))
-    .add_plugins(FerracottaRuntimePlugin::default())
-    .add_plugins(FerracottaEditorPlugin { initial_blueprint, save_path });
+    let mut app = window(&options, "Ferracotta Studio");
+    app.insert_resource(samples());
+    app.add_plugins(FerracottaEditorPlugin { initial_blueprint, save_path });
+    if interactive(&options) {
+        app.add_plugins(bevy_ferracotta::editor::StudioCloseGuard);
+    }
     appearance::install(&mut app, &options, desktop, style)?;
+    // Keep the standalone window icon out of embedded/white-label sessions.
+    #[cfg(windows)]
+    if style.icons == bevy_ferracotta::IconSet::Kilnivore && options.icons.is_none() {
+        app.add_systems(Startup, studio_window_icon);
+    }
     app.world_mut().resource_mut::<StudioFormBank>().active_form = form;
 
     {
@@ -384,16 +526,120 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
         if let Some(path) = queued {
             state.queue_open(path);
         }
-        if options.input.is_some() {
+        if options.starter.as_deref() == Some("blank") {
+            state.select_tool(bevy_ferracotta::StudioTool::Body);
+        }
+        if options.input.is_some() || options.starter.is_some() {
             state.frame_subject();
         }
-        if clean {
+        if options.clean {
             state.show_controls(false);
         }
     }
     if let Some(proposal) = proposal {
         let (draft, plan) = *proposal;
         app.world_mut().resource_mut::<bevy_ferracotta::editor::ImportReview>().open(draft, Some(plan))?;
+    }
+    let exit = run_window(app, options)?;
+    if exit.is_success() {
+        if let Some(report) = receipt {
+            println!("{report}");
+        }
+    }
+    Ok(exit)
+}
+
+#[cfg(windows)]
+fn studio_window_icon(
+    _main_thread: bevy::ecs::system::NonSendMarker,
+    window: Query<Entity, With<bevy::window::PrimaryWindow>>,
+) {
+    use winit::{
+        dpi::PhysicalSize,
+        platform::windows::{IconExtWindows, WindowExtWindows},
+        window::Icon,
+    };
+    let Ok(entity) = window.single() else { return };
+    bevy::winit::WINIT_WINDOWS.with_borrow(|windows| {
+        let Some(window) = windows.get_window(entity) else { return };
+        let icon = |px: f64| {
+            let size = (px * window.scale_factor()).round() as u32;
+            let dims = Some(PhysicalSize::new(size, size));
+            Icon::from_resource(2, dims).or_else(|_| Icon::from_resource(1, dims)).ok()
+        };
+        window.set_window_icon(icon(16.));
+        window.set_taskbar_icon(icon(32.));
+    });
+}
+
+fn interactive(options: &Options) -> bool {
+    options.template.is_none() && !options.smoke && options.capture.is_none() && options.showcase.is_none()
+}
+
+fn window(options: &Options, title: &str) -> App {
+    let smoke = options.smoke || options.capture.is_some();
+    let mut app = App::new();
+    let visible = !smoke && options.showcase.is_none();
+    if visible {
+        // Stay responsive to focus and file-dialog events without running a
+        // full-rate animated preview behind the player's game.
+        app.insert_resource(bevy::winit::WinitSettings {
+            unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(250)),
+            ..default()
+        });
+    }
+    // Automated runs can reach the first screenshot (or exit) before async
+    // mesh pipelines are ready, especially with a cold driver cache.
+    let plugins = DefaultPlugins.set(bevy::render::RenderPlugin {
+        synchronous_pipeline_compilation: smoke || options.showcase.is_some(),
+        ..default()
+    });
+    app.add_plugins(plugins.set(WindowPlugin {
+        close_when_requested: !interactive(options),
+        primary_window: Some(Window {
+            title: title.into(),
+            resolution: options.size.unwrap_or((1280, 760)).into(),
+            visible,
+            focused: visible,
+            resize_constraints: if visible {
+                bevy::window::WindowResizeConstraints { min_width: 480., min_height: 320., ..default() }
+            } else {
+                default()
+            },
+            ..default()
+        }),
+        ..default()
+    }));
+    app
+}
+
+fn run_window(mut app: App, options: Options) -> Result<AppExit, String> {
+    let Options { smoke, view, pose, phase, .. } = options;
+    let output = options.capture.clone();
+    let showcase_out = options.showcase.clone();
+    // A window can exit successfully even when a material failed to compile.
+    // Carry permanent errors back from the render thread for automated runs.
+    let shader_error = std::sync::Arc::new(std::sync::OnceLock::new());
+    if smoke || output.is_some() || showcase_out.is_some() {
+        use bevy::render::{
+            render_resource::{CachedPipelineState, PipelineCache},
+            Render, RenderApp, RenderSystems,
+        };
+        use bevy::shader::ShaderCacheError;
+
+        let failure = shader_error.clone();
+        let check = move |cache: Res<PipelineCache>| {
+            for pipeline in cache.pipelines() {
+                if let CachedPipelineState::Err(
+                    err @ (ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_)),
+                ) = &pipeline.state
+                {
+                    failure.get_or_init(|| err.to_string());
+                    break;
+                }
+            }
+        };
+        app.sub_app_mut(RenderApp).add_systems(Render, check.in_set(RenderSystems::Cleanup));
     }
     if let Some(path) = options.capture {
         if let Some(yaw) = view {
@@ -407,35 +653,76 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
                 d.activity = pose.unwrap_or_default();
             }
         });
-        app.insert_resource(SmokeGuard { frames_remaining: 48 }).add_systems(
+        app.insert_resource(CaptureGuard {
+            path,
+            warmup_frames: 16,
+            timeout_frames: 240,
+            requested: false,
+            captured: false,
+            post_frames: 4,
+        })
+        .add_systems(
             Update,
-            move |mut commands: Commands, mut guard: ResMut<SmokeGuard>, mut exit: MessageWriter<AppExit>| {
-                if guard.frames_remaining == 24 {
-                    commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path.clone()));
+            |mut commands: Commands,
+             mut guard: ResMut<CaptureGuard>,
+             subject: Query<&CreatureBlueprintComponent, With<StudioCreatureRoot>>,
+             mut exit: MessageWriter<AppExit>| {
+                if guard.timeout_frames == 0 {
+                    exit.write(AppExit::error());
+                    return;
                 }
-                if guard.frames_remaining == 0 {
-                    exit.write(AppExit::Success);
-                } else {
-                    guard.frames_remaining -= 1;
+                guard.timeout_frames -= 1;
+                if guard.captured {
+                    if guard.post_frames == 0 || is_valid_png(&guard.path) {
+                        exit.write(AppExit::Success);
+                    } else {
+                        guard.post_frames -= 1;
+                    }
+                    return;
                 }
+                if guard.requested {
+                    return;
+                }
+                if subject.single().is_ok_and(|bp| bp.dirty) {
+                    return;
+                }
+                if guard.warmup_frames > 0 {
+                    guard.warmup_frames -= 1;
+                    return;
+                }
+                guard.requested = true;
+                let dest = guard.path.clone();
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dest)).observe(
+                    |_: On<ScreenshotCaptured>, mut g: ResMut<CaptureGuard>| {
+                        g.captured = true;
+                    },
+                );
             },
         );
     } else if let Some(dir) = options.showcase {
-        app.insert_resource(ShowcaseRunner { out_dir: dir, step: 0, wait_frames: 8 })
+        app.insert_resource(ShowcaseRunner { out_dir: dir, step: 0, wait_frames: 8, ready_wait: 300 })
             .add_systems(Update, run_showcase_capture);
     } else if smoke {
         app.insert_resource(SmokeGuard { frames_remaining: 6 }).add_systems(Update, smoke_exit);
     }
 
     let exit = app.run();
+    if let Some(err) = shader_error.get() {
+        return Err(err.clone());
+    }
     if exit.is_success() {
         if let Some(path) = output {
-            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 8) {
+            if !is_valid_png(&path) {
                 return Err(format!("Could not save screenshot to {}", path.display()));
             }
         }
-        if let Some(report) = receipt {
-            println!("{report}");
+        if let Some(dir) = showcase_out {
+            for name in SHOWCASE_FILES {
+                let file = dir.join(name);
+                if !is_valid_png(&file) {
+                    return Err(format!("Missing or incomplete showcase screenshot {}", file.display()));
+                }
+            }
         }
     }
     Ok(exit)
@@ -453,6 +740,7 @@ fn smoke_exit(mut guard: ResMut<SmokeGuard>, mut exit: MessageWriter<AppExit>) {
 fn run_showcase_capture(
     mut commands: Commands,
     mut runner: ResMut<ShowcaseRunner>,
+    camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut state: ResMut<StudioState>,
     mut bank: ResMut<StudioFormBank>,
     mut orbit: ResMut<StudioOrbitCamera>,
@@ -466,43 +754,29 @@ fn run_showcase_capture(
     if bp_comp.dirty {
         return;
     }
+    if runner.step == 27 && !state.sculptiary_ready() {
+        if runner.ready_wait == 0 {
+            exit.write(AppExit::error());
+            return;
+        }
+        runner.ready_wait -= 1;
+        return;
+    }
     if runner.wait_frames > 0 {
         runner.wait_frames -= 1;
         return;
     }
 
     match runner.step {
-        // Stage 0: Setup Shot 1 — Sculpt Mode (Amber Fox furry biped + arm-mounted horn spikes + selected limb gizmos)
+        // Use the same cards and gestures that ship in the Sculptiary.
         0 => {
-            let mut bp = CreatureBlueprint::preset_biped();
-            bp.coat = COAT_THEMES[0].coat; // Amber Fox 3D fur
-                                           // Attach curved spikes directly onto the grabber arms (`AttachmentAnchor::LimbJoint`)!
-            let spike_id = bp.next_attachment_id();
-            bp.attachments.push(ModularAttachment {
-                design: Default::default(),
-                id: spike_id,
-                part_id: "horn-curved".into(),
-                role: PartRole::ArmorOrOrnament,
-                anchor: AttachmentAnchor::LimbJoint {
-                    parent_attachment_id: 4, // arm-grabber
-                    segment_index: 1,
-                    t: 0.55,
-                    radial_dir: [0.35, 0.25, 0.90],
-                    parent_mirrored: false,
-                },
-                symmetry: SymmetryMode::BilateralX,
-                scale: [0.62, 0.62, 0.62],
-                rotation_xyz: [0.0; 3],
-                limb_chain: None,
-            });
+            let bp = samples().open("pip").expect("bundled Pip card");
             bank.load_from_blueprint(bp);
             bp_comp.blueprint = bank.get_form(CreatureFormId::AdultFemale);
             bp_comp.mark_dirty();
-            state.active_tab = StudioTab::Sculpt;
-            state.selected_attachment = Some(4); // Highlight arm & its draggable orange limb joints!
-            state.status_message =
-                "Drag mint for size  |  Blue for shoulder, elbow or wrist thickness  |  Orange to bend or stretch"
-                    .into();
+            state.select_tool(bevy_ferracotta::StudioTool::Body);
+            state.selected_attachment = Some(4);
+            state.frame_subject();
             driver.activity = AnimationActivity::Idle;
             driver.time_sec = 0.0;
             driver.paused = true;
@@ -521,7 +795,7 @@ fn run_showcase_capture(
         }
         // Stage 2: Setup Shot 2 — Paint Mode (Panda Kin with thick 12-layer 3D volumetric fur!)
         2 => {
-            let mut bp = CreatureBlueprint::preset_biped();
+            let mut bp = samples().open("pip").expect("bundled Pip card");
             bp.name = "Panda Kin".into();
             bp.coat = COAT_THEMES[1].coat; // Panda Kin Fur + Mask + 85% fluff
             bank.load_from_blueprint(bp);
@@ -590,8 +864,7 @@ fn run_showcase_capture(
         }
         // Stage 6: Setup Shot 4 — Auto-Generated Pregnant Form (side-3/4 view showing rounded gravid belly!)
         6 => {
-            let mut bp = CreatureBlueprint::preset_biped();
-            bp.coat = COAT_THEMES[0].coat; // Amber Fox 3D fur
+            let bp = samples().open("pip").expect("bundled Pip card");
             bank.load_from_blueprint(bp);
             bank.active_form = CreatureFormId::Pregnant;
             bp_comp.blueprint = bank.get_form(CreatureFormId::Pregnant);
@@ -640,8 +913,7 @@ fn run_showcase_capture(
         }
         // Stage 10: Setup Shot 6 — Auto-Generated Elder Male / Elder Form (silvered coat, mature horns, Test Drive Walk!)
         10 => {
-            let mut bp = CreatureBlueprint::preset_biped();
-            bp.coat = COAT_THEMES[0].coat;
+            let mut bp = samples().open("pip").expect("bundled Pip card");
             let horn_id = bp.next_attachment_id();
             bp.attachments.push(ModularAttachment {
                 design: Default::default(),
@@ -686,8 +958,7 @@ fn run_showcase_capture(
         // Same lens and pose across the blink sequence, without UI selection rings.
         12 | 14 | 16 | 18 => {
             if runner.step == 12 {
-                let mut bp = CreatureBlueprint::preset_biped();
-                bp.coat = COAT_THEMES[0].coat;
+                let bp = samples().open("pip").expect("bundled Pip card");
                 bank.load_from_blueprint(bp);
                 bank.active_form = CreatureFormId::Baby;
                 bp_comp.blueprint = bank.get_form(bank.active_form);
@@ -728,14 +999,20 @@ fn run_showcase_capture(
             use bevy_ferracotta::StudioTool;
             if runner.step == 20 {
                 *orbit = StudioOrbitCamera::default();
-                state.selected_attachment = Some(2);
+                state.selected_attachment = Some(9);
                 state.select_tool(StudioTool::Rotate);
+                state.frame_subject();
                 driver.time_sec = 0.25;
             } else if runner.step == 22 {
                 state.select_tool(StudioTool::Morph);
             } else if runner.step == 24 {
                 state.select_tool(StudioTool::Body);
             } else if runner.step == 26 {
+                bank.load_from_blueprint(CreatureBlueprint::preset_kilnivore());
+                bp_comp.blueprint = bank.female.clone();
+                bp_comp.mark_dirty();
+                state.select_tool(StudioTool::Move);
+                state.frame_subject();
                 state.open_sculptiary(true);
             } else {
                 state.test_drive(true, true);
@@ -777,9 +1054,68 @@ fn run_showcase_capture(
             runner.wait_frames = 20;
             runner.step += 1;
         }
-        31 | 33 => {
-            let name = if runner.step == 31 { "16_kilnivore.png" } else { "17_palms_up.png" };
+        34 => {
+            state.show_controls(true);
+            state.show_shortcuts(true);
+            driver.activity = AnimationActivity::Idle;
+            runner.wait_frames = 10;
+            runner.step += 1;
+        }
+        31 | 33 | 35 => {
+            let name = match runner.step {
+                31 => "16_kilnivore.png",
+                33 => "17_palms_up.png",
+                _ => "18_controls.png",
+            };
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join(name)));
+            runner.wait_frames = 10;
+            runner.step += 1;
+        }
+        36 => {
+            state.show_shortcuts(false);
+            state.select_tool(bevy_ferracotta::StudioTool::Move);
+            bank.load_from_blueprint(CreatureBlueprint::preset_serpent());
+            bp_comp.blueprint = bank.female.clone();
+            bp_comp.mark_dirty();
+            state.active_part_category = "Ears".into();
+            orbit.yaw = std::f32::consts::PI - 0.64;
+            orbit.pitch = 0.23;
+            orbit.distance = 2.65;
+            orbit.target = Vec3::new(0., 0.23, -0.11);
+            driver.time_sec = 0.;
+            runner.step += 1;
+            runner.wait_frames = 12;
+        }
+        37 | 39 => {
+            // Exercise the real placement path without sending desktop
+            // input or committing a specimen to the user's library.
+            let Ok((camera, view)) = camera.single() else { return };
+            let (category, part, p) = if runner.step == 37 {
+                ("Ears", "ear-fennec", Vec3::new(0.06, 0.52, -0.77))
+            } else {
+                ("Legs", "leg-stout", Vec3::new(0.05, 0.19, -0.29))
+            };
+            state.active_part_category = category.into();
+            state.placing_part_id = Some(part.into());
+            state.virtual_pointer = camera.world_to_viewport(view, p).ok();
+            runner.wait_frames = 12;
+            runner.step += 1;
+        }
+        38 | 40 => {
+            let name = if runner.step == 38 { "19_preview.png" } else { "20_legs.png" };
+            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join(name)));
+            runner.wait_frames = 10;
+            runner.step += 1;
+        }
+        41 => {
+            state.virtual_pointer = None;
+            state.placing_part_id = None;
+            state.select_tool(bevy_ferracotta::StudioTool::Move);
+            runner.wait_frames = 10;
+            runner.step += 1;
+        }
+        42 => {
+            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join("21_cancel.png")));
             runner.wait_frames = 10;
             runner.step += 1;
         }
@@ -796,15 +1132,59 @@ mod tests {
     #[test]
     fn desktop_accepts_a_dropped_path_and_requires_unambiguous_actions() {
         let args = |s: &[&str]| parse(s.iter().map(|s| std::ffi::OsString::from(*s)));
-        let opts = args(&["my fox.blend", "--size", "1024x700", "--export", "fox.json"]).unwrap();
+        let opts = args(&["my fox.blend", "--export", "fox.json"]).unwrap();
         assert_eq!(opts.input, Some(PathBuf::from("my fox.blend")));
-        assert_eq!(opts.size, Some((1024, 700)));
         assert_eq!(opts.export, Some(PathBuf::from("fox.json")));
+        let sized = args(&["my fox.blend", "--size", "1024x700"]).unwrap();
+        assert_eq!(sized.size, Some((1024, 700)));
         assert!(args(&["--open", "--clean"]).is_err());
         assert!(args(&["--export"]).is_err());
         assert!(args(&["--open", "a.png", "b.png"]).is_err());
         assert!(args(&["a.png", "--starter", "glider"]).is_err());
         assert!(args(&["--export", "a.json", "--capture", "a.png"]).is_err());
         assert!(args(&["--size", "huge"]).is_err());
+        assert!(args(&["--template", "game", "--capture", "preview.png"]).is_ok());
+        assert!(args(&["--template", "game", "--capture", "preview.png", "--view", "45"]).is_ok());
+        assert!(args(&["--capture", "preview.png", "--view", "-45"]).is_ok());
+        assert!(args(&["--starter", "blank", "--apply", "-"]).is_ok());
+        for bad in ["inf", "NaN", "right-ish"] {
+            assert!(args(&["--capture", "preview.png", "--view", bad]).is_err());
+        }
+        assert!(args(&["--template", "game", "--open", "user.png"]).is_err());
+        assert!(args(&["--icons", "kilnivore", "--template", "game"]).is_err());
+        assert!(args(&["--template", "game", "--export", "save.json"]).is_err());
+
+        // Wave 7 flag conflict, duplicate, Windows output path, and --help precedence checks.
+        assert!(args(&["--size", "800x600", "--size", "1024x768"]).is_err());
+        assert!(args(&["--attach", "ear-imp", "--at", "2,0.5,1,0,0", "--at", "2,0.8,1,0,0"]).is_err());
+        for combo in [
+            &["--list-parts", "--starter", "pip"][..],
+            &["--list-parts", "--smoke"][..],
+            &["--list-parts", "--clean"][..],
+            &["--list-parts", "--icons", "neutral"][..],
+            &["--list-parts", "--theme", "neutral"][..],
+            &["--schema", "--starter", "pip"][..],
+            &["--schema", "--smoke"][..],
+            &["--smoke", "--export", "a.json"][..],
+            &["--smoke", "--sheet", "a.png"][..],
+            &["--smoke", "--bundle", "out_dir"][..],
+            &["--smoke", "--capture", "a.png"][..],
+            &["--smoke", "--dry-run"][..],
+            &["--clean", "--export", "a.json"][..],
+            &["--clean", "--sheet", "a.png"][..],
+            &["--clean", "--inspect"][..],
+            &["--size", "800x600", "--sheet", "a.png"][..],
+            &["--export", "out.json/"][..],
+            &["--sheet", "out.png/"][..],
+            &["--export", "CON.json"][..],
+            &["--sheet", "NUL.png"][..],
+            &["--export", "LPT1.fpart"][..],
+        ] {
+            assert!(args(combo).is_err(), "expected error for {combo:?}");
+        }
+        let bad_help = ["--badflag", "--help"].map(std::ffi::OsString::from);
+        assert!(help_or_version_arg(&bad_help).is_none());
+        let good_help = ["--help"].map(std::ffi::OsString::from);
+        assert!(help_or_version_arg(&good_help).is_some());
     }
 }

@@ -83,6 +83,17 @@ pub fn all_finite(v: [f32; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
 }
 
+/// True when `v` has all finite components and a finite Euclidean length `>= min_len`.
+/// Rejects huge finite vectors like `[1e20, 0, 0]` whose squared norm overflows to `+inf`.
+#[inline]
+pub fn is_valid_dir(v: [f32; 3], min_len: f32) -> bool {
+    if !all_finite(v) {
+        return false;
+    }
+    let l = len(v);
+    l.is_finite() && l >= min_len
+}
+
 #[inline]
 pub fn mirror_x(v: [f32; 3]) -> [f32; 3] {
     [-v[0], v[1], v[2]]
@@ -93,7 +104,7 @@ pub fn mirror_x(v: [f32; 3]) -> [f32; 3] {
 /// indicating how much `b` dominates (`0` = pure `a`, `1` = pure `b`).
 #[inline]
 pub fn smin_poly(a: f32, b: f32, k: f32) -> (f32, f32) {
-    if k <= 1.0e-6 {
+    if !k.is_finite() || k <= 1.0e-6 || !(b - a).is_finite() {
         return if a <= b { (a, 0.0) } else { (b, 1.0) };
     }
     let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
@@ -138,16 +149,16 @@ pub fn quat_from_basis(right: [f32; 3], up: [f32; 3], forward: [f32; 3]) -> [f32
     let m22 = forward[2];
     let trace = m00 + m11 + m22;
     let q = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
+        let s = (trace + 1.0).max(0.0).sqrt() * 2.0;
         [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
     } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        let s = (1.0 + m00 - m11 - m22).max(0.0).sqrt() * 2.0;
         [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
     } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        let s = (1.0 + m11 - m00 - m22).max(0.0).sqrt() * 2.0;
         [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
     } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        let s = (1.0 + m22 - m00 - m11).max(0.0).sqrt() * 2.0;
         [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
     };
     quat_normalize(q)
@@ -164,6 +175,18 @@ pub fn attachment_frame_quat(normal: [f32; 3]) -> [f32; 4] {
     let ref_up = if forward[1].abs() < 0.96 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, -1.0] };
     let right = normalize_or(cross(ref_up, forward), [1.0, 0.0, 0.0]);
     let up = normalize_or(cross(forward, right), [0.0, 1.0, 0.0]);
+    quat_from_basis(right, up, forward)
+}
+
+/// Pole-free dorsal/ventral attachment orientation quaternion `[x, y, z, w]`
+/// mapping local `+Z` onto `normal` and local `+Y` onto projected creature FRONT (`-Z`),
+/// avoiding any 180° flip across the `|normal.y| = 0.96` north/south pole seams while
+/// preserving exact bilateral mirror symmetry across `X = 0`.
+pub fn dorsal_frame_quat(normal: [f32; 3]) -> [f32; 4] {
+    let forward = normalize_or(normal, [0.0, 1.0, 0.0]);
+    let ref_up = if forward[2].abs() < 0.96 { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
+    let right = normalize_or(cross(ref_up, forward), [1.0, 0.0, 0.0]);
+    let up = normalize_or(cross(forward, right), [0.0, 0.0, -1.0]);
     quat_from_basis(right, up, forward)
 }
 

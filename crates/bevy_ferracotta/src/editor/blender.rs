@@ -72,20 +72,17 @@ pub fn executable() -> Option<PathBuf> {
 pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
     pub(super) fn new() -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-        let path = env::temp_dir().join(format!("ferracotta-{}-{id}", std::process::id()));
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("ferracotta-{}-{id}-{seq}", std::process::id()));
         fs::create_dir(&path).map_err(|e| e.to_string())?;
         Ok(Self(path))
     }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
-        for name in
-            ["extract.py", "part.json", "blender.log", "sample.blend", "export.glb", "export.blend", "rigged.blend"]
-        {
-            let _ = fs::remove_file(self.0.join(name));
-        }
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -118,27 +115,41 @@ fn run(exe: &Path, dir: &Path, script: &str, args: &[&Path]) -> Result<(), Strin
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
         .stderr(out);
     let mut child = cmd.spawn().map_err(|e| format!("Could not start Blender • {e}"))?;
+    let op = if script == WORKER { "conversion" } else { "export" };
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(code)) if code.success() => return Ok(()),
-            Ok(Some(_)) => {
-                let log = fs::read_to_string(&trace).unwrap_or_default();
-                let message = log
-                    .lines()
-                    .rev()
-                    .find(|l| l.contains("Error:") || l.contains("Exception:"))
-                    .unwrap_or("Check the Blender file and visible objects");
-                return Err(message.chars().take(220).collect());
-            }
+            Ok(Some(_)) => return Err(log_error(&fs::read(&trace).unwrap_or_default())),
             Ok(None) if start.elapsed() < Duration::from_secs(180) => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Blender conversion timed out".into());
+                return Err(format!("Blender {op} timed out"));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(wait_error(op, &e));
             }
         }
     }
+}
+
+fn wait_error(op: &str, e: &std::io::Error) -> String {
+    format!("Lost track of the Blender {op} • {e}")
+}
+
+/// A Windows codepage can put non-UTF-8 bytes in the log. Keep the
+/// readable lines instead of discarding the real error.
+fn log_error(bytes: &[u8]) -> String {
+    let log = String::from_utf8_lossy(bytes);
+    let message = log
+        .lines()
+        .rev()
+        .find(|l| l.contains("Error:") || l.contains("Exception:"))
+        .unwrap_or("Check the Blender file and visible objects");
+    message.chars().take(220).collect()
 }
 
 /// Run Blender in the background with automatic script execution disabled.
@@ -160,17 +171,54 @@ pub fn convert_part(path: &Path) -> Result<PartBlueprint, String> {
 fn combine(title: &str, objects: Vec<Object>) -> Result<PartBlueprint, String> {
     let mut all = objects.into_iter();
     let (_, mut single, _) = all.next().ok_or("No mesh objects to convert")?;
+    check_mesh(&single)?;
     for (_, mesh, _) in all {
-        append_mesh(&mut single, mesh);
+        check_mesh(&mesh)?;
+        append_mesh(&mut single, mesh)?;
     }
     PartBlueprint::from_mesh(title, single).map_err(|e| e.to_string())
 }
 
-fn append_mesh(to: &mut SourceMesh, from: SourceMesh) {
-    let base = to.vertices.len() as u32;
+fn check_mesh(m: &SourceMesh) -> Result<(), String> {
+    if m.vertices.len() > MAX_SOURCE_VERTICES {
+        return Err("Vertex limit exceeded".into());
+    }
+    if m.vertices.iter().flatten().any(|f| !f.is_finite())
+        || m.triangles.iter().flatten().any(|&i| i as usize >= m.vertices.len())
+        || !(m.colors.is_empty() || m.colors.len() == m.vertices.len())
+    {
+        return Err("Invalid mesh data from Blender".into());
+    }
+    Ok(())
+}
+
+fn append_mesh(to: &mut SourceMesh, from: SourceMesh) -> Result<(), String> {
+    let total = to.vertices.len().checked_add(from.vertices.len()).ok_or("Vertex limit exceeded")?;
+    if total > MAX_SOURCE_VERTICES {
+        return Err("Vertex limit exceeded".into());
+    }
+    let base = u32::try_from(to.vertices.len()).map_err(|_| "Vertex limit exceeded")?;
+    let mut triangles = Vec::with_capacity(from.triangles.len());
+    for t in &from.triangles {
+        let mut out = [0; 3];
+        for (o, &v) in out.iter_mut().zip(t) {
+            if v as usize >= from.vertices.len() {
+                return Err("Invalid mesh data from Blender".into());
+            }
+            *o = v.checked_add(base).ok_or("Vertex limit exceeded")?;
+        }
+        triangles.push(out);
+    }
+    // Keep one color per vertex, even when only one mesh carries colors.
+    if to.colors.len() != to.vertices.len() {
+        to.colors.resize(to.vertices.len(), [255; 3]);
+    }
+    let mut colors = from.colors;
+    colors.resize(from.vertices.len(), [255; 3]);
     to.vertices.extend(from.vertices);
-    to.colors.extend(from.colors);
-    to.triangles.extend(from.triangles.iter().map(|t| t.map(|v| v + base)));
+    to.colors.extend(colors);
+    to.triangles.extend(triangles);
+    Ok(())
 }
 
 /// A fully validated proposal. Saving to the library is an explicit step.
@@ -261,11 +309,48 @@ fn fit_spine(m: &SourceMesh) -> Vec<SpineNode> {
     spine
 }
 
+// A studio ground plane can be thousands of times larger than the model.
+// Restrict the heuristic to a single unrigged floor quad below a character.
+// Part imports always include all visible geometry, even a lone plane.
+fn exclude_studio_floor(objects: &mut Vec<Object>) {
+    // A scene can carry several ground quads (Floor + Ground). Remove each,
+    // always keeping at least one object.
+    while objects.len() >= 2 && remove_studio_floor(objects) {}
+}
+
+fn remove_studio_floor(objects: &mut Vec<Object>) -> bool {
+    let Some(i) = objects.iter().enumerate().position(|(i, (name, m, (_, tags)))| {
+        let name = name.to_ascii_lowercase();
+        let word = name.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| matches!(s, "ground" | "floor" | "plane"));
+        if !(word && m.triangles.len() == 2 && m.vertices.len() == 4 && tags.is_empty()) {
+            return false;
+        }
+        let (a, b) = bounds(m.vertices.iter().copied());
+        let (lo, hi) = bounds(
+            objects.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, (_, m, _))| m.vertices.iter().copied()),
+        );
+        let extent = (hi - lo).max_element();
+        extent > 1e-6
+            && (b.y - a.y) < 1e-5 * extent
+            && b.y <= lo.y + extent * 0.04
+            && (b.x - a.x).min(b.z - a.z) > extent * 8.
+            && a.x < lo.x
+            && a.z < lo.z
+            && b.x > hi.x
+            && b.z > hi.z
+    }) else {
+        return false;
+    };
+    objects.remove(i);
+    true
+}
+
 fn score(obj: &Object) -> (bool, f32) {
     let name = obj.0.to_ascii_lowercase();
     let (a, b) = bounds(obj.1.vertices.iter().copied());
     let d = b - a;
-    (["body", "torso", "trunk"].iter().any(|key| name.starts_with(key)), d.x * d.y + d.y * d.z + d.z * d.x)
+    let torso = name.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| matches!(s, "body" | "torso" | "trunk"));
+    (torso || ["body", "torso", "trunk"].iter().any(|key| name.starts_with(key)), d.x * d.y + d.y * d.z + d.z * d.x)
 }
 
 fn fit(title: &str, mut objects: Vec<Object>) -> Result<CreatureBlueprint, String> {
@@ -314,7 +399,7 @@ fn fit(title: &str, mut objects: Vec<Object>) -> Result<CreatureBlueprint, Strin
         if !labels.1.is_empty() {
             labels.1.resize(body.triangles.len() + object.triangles.len(), 0);
         }
-        append_mesh(&mut body, object);
+        append_mesh(&mut body, object)?;
     }
     let regions = segment::group(&mut body, labels, guess, MAX_ATTACHMENTS - objects.len());
     assemble(title, body, objects, regions)
@@ -340,6 +425,7 @@ fn assemble(
         src.fit_contacts();
         let slug: String =
             label.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(42).collect();
+        let slug = if slug.is_empty() { "part".into() } else { slug };
         attachments.push(ModularAttachment {
             id: 1 + i as u32,
             part_id: format!("model-{}-{}", i, slug),
@@ -407,6 +493,88 @@ fn wide_models_keep_their_wings_across_the_mirror_plane() {
 }
 
 #[test]
+fn floor_exclusion_only_applies_to_an_oversized_named_ground_quad() {
+    let quad = |name: &str, r: f32, y: f32| -> Object {
+        (
+            name.into(),
+            SourceMesh {
+                vertices: vec![[-r, y, -r], [r, y, -r], [r, y, r], [-r, y, r]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                colors: vec![[255; 3]; 4],
+                rest: vec![],
+                contacts: vec![],
+            },
+            default(),
+        )
+    };
+    let mut body = quad("Creature | Body", 1., 0.);
+    body.1.vertices[0][1] = 2.;
+    for (name, size, height, keep) in [
+        ("Studio_floor", 800., 0., false),
+        ("Plane", 30., -0.01, false),
+        ("Cape", 800., 0., true),
+        ("Floor", 3., 0., true),
+        ("Ground", 200., 1., true),
+    ] {
+        let mut source = vec![quad(name, size, height), body.clone()];
+        exclude_studio_floor(&mut source);
+        assert_eq!(source.len(), if keep { 2 } else { 1 }, "{name}");
+    }
+    let mut single = vec![quad("Plane", 400., 0.)];
+    exclude_studio_floor(&mut single);
+    assert_eq!(single.len(), 1);
+}
+
+#[test]
+#[ignore = "requires an installed Blender"]
+fn masked_hair_tapers_without_shrinking_an_opaque_mesh() {
+    let dir = Temp::new().unwrap();
+    let path = dir.0.join("ribbon.blend");
+    run(
+        &executable().unwrap(),
+        &dir.0,
+        r#"
+import bpy,sys
+bpy.ops.wm.read_factory_settings(use_empty=True)
+im=bpy.data.images.new("Cutout",width=16,height=16,alpha=True)
+im.pixels=[c for y in range(16) for x in range(16)
+           for c in (1.,0.35,0.1,float(6<=x<=9))]
+im.pack()
+for i in range(2):
+    bpy.ops.mesh.primitive_plane_add(size=2.,location=(4*i,0.,0.))
+    plane=bpy.context.active_object
+    plane.name=("Tuft","Plain")[i]
+    material=bpy.data.materials.new("Hair cards")
+    if not material.node_tree:
+        material.use_nodes=True
+    nodes=material.node_tree.nodes
+    shader=next(n for n in nodes if n.type=="BSDF_PRINCIPLED")
+    image=nodes.new("ShaderNodeTexImage")
+    image.image=im
+    material.node_tree.links.new(image.outputs["Color"],shader.inputs["Base Color"])
+    if i==0:
+        material.node_tree.links.new(image.outputs["Alpha"],shader.inputs["Alpha"])
+    plane.data.materials.append(material)
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"#,
+        &[&path],
+    )
+    .unwrap();
+    let (_, objects) = extract(&path).unwrap();
+    assert_eq!(objects.len(), 2);
+    for (name, mesh, _) in objects {
+        let (lo, hi) = bounds(mesh.vertices.iter().copied());
+        assert_eq!(mesh.triangles.len(), 2);
+        assert!((hi.z - lo.z - 2.).abs() < 0.001);
+        if name == "Tuft" {
+            assert!((0.37..0.65).contains(&(hi.x - lo.x)));
+        } else {
+            assert!((hi.x - lo.x - 2.).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires an installed Blender"]
 fn real_blend_uses_evaluated_mesh_preserves_source_and_round_trips() {
     let dir = Temp::new().unwrap();
@@ -432,6 +600,8 @@ if not mat.node_tree:
     mat.use_nodes=True
 next(n for n in mat.node_tree.nodes if n.type=="BSDF_PRINCIPLED").inputs["Base Color"].default_value=(0.9,0.12,0.04,1.)
 part.data.materials.append(mat)
+bpy.ops.mesh.primitive_plane_add(size=200)
+bpy.context.active_object.name="Studio_Ground"
 bpy.ops.mesh.primitive_cube_add(location=(20,0,15))
 bpy.context.active_object.hide_render=True
 bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
@@ -559,4 +729,129 @@ assert max((a-b).length for a,b in zip(before,after))>0.03
     assert!(eyes.unwrap() < tail.unwrap() - 0.1, "Face points away from the front view");
     assert!(floor.abs() < 0.005, "Feet are off the floor by {floor}");
     again.validate().unwrap();
+}
+
+#[test]
+fn non_ascii_names_and_plane_prop_before_studio_floor() {
+    let cube = |c: [f32; 3], r: f32| SourceMesh {
+        vertices: vec![
+            [c[0] - r, c[1] - r, c[2] - r],
+            [c[0] + r, c[1] - r, c[2] - r],
+            [c[0] + r, c[1] + r, c[2] - r],
+            [c[0] - r, c[1] + r, c[2] - r],
+            [c[0] - r, c[1] - r, c[2] + r],
+            [c[0] + r, c[1] - r, c[2] + r],
+            [c[0] + r, c[1] + r, c[2] + r],
+            [c[0] - r, c[1] + r, c[2] + r],
+        ],
+        triangles: vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 5, 1],
+            [0, 4, 5],
+            [2, 7, 3],
+            [2, 6, 7],
+            [1, 6, 2],
+            [1, 5, 6],
+            [0, 3, 7],
+            [0, 7, 4],
+        ],
+        colors: vec![[200, 180, 160]; 8],
+        rest: vec![],
+        contacts: vec![],
+    };
+    let quad = |y: f32, half: f32| SourceMesh {
+        vertices: vec![[-half, y, -half], [half, y, -half], [half, y, half], [-half, y, half]],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        colors: vec![[180, 180, 180]; 4],
+        rest: vec![],
+        contacts: vec![],
+    };
+
+    // 1. A small "Plane" prop listed BEFORE a giant "Studio_Floor" must not stop floor exclusion.
+    let mut objs: Vec<Object> = vec![
+        ("Plane".into(), quad(0.5, 0.2), (vec![], vec![])),
+        ("Body".into(), cube([0., 0.6, 0.], 0.4), (vec![], vec![])),
+        ("Studio_Floor".into(), quad(0.0, 50.0), (vec![], vec![])),
+    ];
+    exclude_studio_floor(&mut objs);
+    assert_eq!(objs.len(), 2);
+    assert!(objs.iter().any(|(n, _, _)| n == "Plane"));
+    assert!(!objs.iter().any(|(n, _, _)| n == "Studio_Floor"));
+
+    // 2. Non-ASCII Blender object names ("耳") fall back to valid labels instead of failing validation.
+    let non_ascii_objs: Vec<Object> = vec![
+        ("体".into(), cube([0., 0.5, 0.], 0.45), (vec![], vec![])),
+        ("耳".into(), cube([0.35, 0.9, -0.1], 0.14), (vec![], vec![])),
+    ];
+    let draft = ImportDraft::from_objects("狐", non_ascii_objs, ferracotta_core::ImportMode::Creature).unwrap();
+    draft.plan().check(draft.plan()).expect("non-ASCII draft plan should validate");
+    let resolved = draft.resolve(draft.plan()).expect("non-ASCII draft should resolve");
+    assert!(matches!(resolved, Imported::Creature(_)));
+}
+
+#[test]
+fn log_errors_survive_non_utf8_bytes_and_wait_failures_name_the_operation() {
+    let mut log = b"Read blend: \xE9t\xE9\n".to_vec();
+    log.extend_from_slice(b"ValueError: The model has non-finite coordinates \xFF\n");
+    let message = log_error(&log);
+    assert!(message.starts_with("ValueError: The model has non-finite coordinates"), "{message}");
+    assert_eq!(log_error(b"\xFF\xFE"), "Check the Blender file and visible objects");
+    let e = std::io::Error::other("handle closed");
+    let text = wait_error("export", &e);
+    assert!(text.contains("export") && text.contains("handle closed") && !text.contains("timed out"));
+}
+
+#[test]
+fn append_mesh_keeps_color_parity_and_rejects_bad_indices_and_budget() {
+    let tri = |colors: Vec<[u8; 3]>| SourceMesh {
+        vertices: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        triangles: vec![[0, 1, 2]],
+        colors,
+        rest: vec![],
+        contacts: vec![],
+    };
+    let mut to = tri(vec![[10; 3]; 3]);
+    append_mesh(&mut to, tri(vec![])).unwrap();
+    assert_eq!(to.vertices.len(), 6);
+    assert_eq!(to.colors.len(), 6);
+    assert_eq!(to.triangles[1], [3, 4, 5]);
+    let mut bad = tri(vec![[0; 3]; 3]);
+    bad.triangles[0] = [0, 1, 3];
+    assert!(append_mesh(&mut to, bad.clone()).is_err());
+    assert!(check_mesh(&bad).is_err());
+    assert_eq!(to.vertices.len(), 6, "a rejected mesh must not be partially appended");
+    let mut nan = tri(vec![]);
+    nan.vertices[0][1] = f32::NAN;
+    assert!(check_mesh(&nan).is_err());
+    let mut huge = tri(vec![]);
+    huge.vertices = vec![[0.; 3]; MAX_SOURCE_VERTICES];
+    assert!(append_mesh(&mut to, huge).is_err());
+    let objects: Vec<Object> = vec![("A".into(), tri(vec![]), default()), ("B".into(), bad, default())];
+    assert!(combine("Broken", objects).is_err());
+}
+
+#[test]
+fn floor_exclusion_removes_every_stacked_ground_quad() {
+    let quad = |name: &str, r: f32, y: f32| -> Object {
+        (
+            name.into(),
+            SourceMesh {
+                vertices: vec![[-r, y, -r], [r, y, -r], [r, y, r], [-r, y, r]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                colors: vec![[255; 3]; 4],
+                rest: vec![],
+                contacts: vec![],
+            },
+            default(),
+        )
+    };
+    let mut body = quad("Body", 1., 0.);
+    body.1.vertices[0][1] = 2.;
+    let mut source = vec![quad("Floor", 400., 0.), quad("Ground", 4000., -0.01), body];
+    exclude_studio_floor(&mut source);
+    assert_eq!(source.len(), 1);
+    assert_eq!(source[0].0, "Body");
 }

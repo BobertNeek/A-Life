@@ -10,18 +10,20 @@ mod shells;
 mod skin;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "editor"))]
+pub(crate) use tests::app as runtime_test_app;
 
 use bevy::{gltf::GltfAssetLabel, light::NotShadowCaster, mesh::MeshTag, prelude::*};
 use ferracotta_core::{
-    math, resolve_limb_joint_points, solve_creature_pose, AnimationActivity, AttachmentAnchor, CreatureBlueprint,
-    MeshConfig, PartCatalog, PartRole, SolvedCreaturePose, SpineSdf,
+    math, resolve_attachment_points, resolve_attachment_root_position, resolve_mounted_points, solve_creature_pose,
+    AnimationActivity, CreatureBlueprint, MeshConfig, PartCatalog, PartRole, SolvedCreaturePose, SpineSdf,
 };
 
 use crate::{
     mesh_convert::CreatureMeshCache,
     textures::{
-        create_fur_shell_material, create_surface_material, install_surface_materials, CreatureFurShellMaterial,
-        CreatureSurfaceMaterial, CreatureTextureLibrary, FUR_SHELL_LAYERS,
+        create_fur_shell_material, install_surface_materials, CreatureFurShellMaterial, CreatureSurfaceMaterial,
+        CreatureTextureLibrary, FUR_SHELL_LAYERS,
     },
 };
 
@@ -90,6 +92,12 @@ pub struct CreatureBuildError(pub ferracotta_core::BlueprintError);
 pub struct CreatureBlueprintComponent {
     pub blueprint: CreatureBlueprint,
     pub dirty: bool,
+}
+
+impl Default for CreatureBlueprintComponent {
+    fn default() -> Self {
+        Self::new(CreatureBlueprint::default())
+    }
 }
 
 impl CreatureBlueprintComponent {
@@ -162,6 +170,7 @@ pub enum CreatureExpression {
 struct Eyelids {
     owner: Entity,
     open: Handle<Mesh>,
+    imported: bool,
     step: u8,
 }
 
@@ -184,9 +193,14 @@ fn lid_step(activity: AnimationActivity, time: f32) -> u8 {
     ((relaxed + (1.0 - relaxed) * blink) * 10.0).round() as u8
 }
 
+/// A tentative pose is visible to the renderer only. Readers of the public
+/// component (saving, history, host integrations) see the committed form.
+#[derive(Component)]
+pub(crate) struct PlacementPreview(pub std::sync::Arc<CreatureBlueprint>);
+
 fn animate_eyes(
     roots: Query<
-        (&CreatureBlueprintComponent, &CreatureAnimationDriver, &CreatureVisualRig),
+        (&CreatureBlueprintComponent, &CreatureAnimationDriver, &CreatureVisualRig, Option<&PlacementPreview>),
         Without<CreatureBuildError>,
     >,
     mut cache: ResMut<CreatureMeshCache>,
@@ -194,7 +208,7 @@ fn animate_eyes(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     for (part, mut lids, mut mesh) in &mut eyes {
-        let Ok((bp, driver, rig)) = roots.get(lids.owner) else { continue };
+        let Ok((bp, driver, rig, preview)) = roots.get(lids.owner) else { continue };
         if bp.dirty {
             continue;
         }
@@ -204,7 +218,15 @@ fn animate_eyes(
             CreatureExpression::Happy => 2,
             _ => 0,
         };
-        let step = if rig.tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
+        // Imported eyes have their own iris and pupil. Only substitute
+        // a fully closed lid, never a partially open catalog eye.
+        let step = if lids.imported {
+            if driver.activity == AnimationActivity::Sleeping {
+                10
+            } else {
+                0
+            }
+        } else if rig.tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
             0
         } else {
             lid_step(driver.activity, driver.time_sec).max(mood)
@@ -212,13 +234,15 @@ fn animate_eyes(
         if step == lids.step {
             continue;
         }
-        lids.step = step;
         if step == 0 {
+            lids.step = 0;
             mesh.0 = lids.open.clone();
             continue;
         }
-        let Some(att) = bp.blueprint.attachments.iter().find(|a| a.id == part.attachment_id) else { continue };
-        if let Some(handle) = cache.lid(att, part.mirrored, &bp.blueprint.coat, step, &mut meshes) {
+        let bp = preview.map_or(&bp.blueprint, |p| p.0.as_ref());
+        let Some(att) = bp.attachments.iter().find(|a| a.id == part.attachment_id) else { continue };
+        if let Some(handle) = cache.lid(att, part.mirrored, &bp.coat, step, &mut meshes) {
+            lids.step = step;
             mesh.0 = handle;
         }
     }
@@ -286,8 +310,11 @@ pub struct CreatureVisualRig {
     parts: HashMap<PartKey, Piece>,
     config: MeshConfig,
     instanced: bool,
+    previewing: bool,
     last_driver: Option<CreatureAnimationDriver>,
+    had_ground: bool,
     since_pose: f32,
+    sleep: f32,
     spine: Vec<Vec3>,
 }
 
@@ -311,8 +338,16 @@ struct Piece {
     scene: bool,
 }
 
+// A preview must not promote far-away game creatures to the nearest LOD.
+#[derive(Component)]
+pub(crate) struct StudioCamera;
+
 #[derive(Component)]
 pub struct CreatureBodyMesh;
+
+/// This mesh shares the mouth's selection ID but moves in its own hinge frame.
+#[derive(Component)]
+pub(crate) struct CreatureJawMesh;
 
 #[derive(Component)]
 pub struct CreatureAttachmentMesh {
@@ -335,14 +370,13 @@ pub(crate) fn visual_transform(
 }
 
 pub(crate) fn attachment_transform(
+    att: &ferracotta_core::ModularAttachment,
     pos: [f32; 3],
     normal: [f32; 3],
     mirrored: bool,
-    rotation_xyz: [f32; 3],
-    scale_arr: [f32; 3],
 ) -> Transform {
-    let align = math::attachment_frame_quat(normal);
-    let mut euler = rotation_xyz;
+    let align = att.frame_quat(normal);
+    let mut euler = att.rotation_xyz;
     if mirrored {
         euler[1] = -euler[1];
         euler[2] = -euler[2];
@@ -351,7 +385,7 @@ pub(crate) fn attachment_transform(
     let q = math::quat_mul(align, extra);
     let rot = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
     // Keep strictly positive scale so triangle winding is never inverted under back-face culling!
-    let scale = Vec3::from_array(scale_arr);
+    let scale = Vec3::from_array(att.scale);
     Transform { translation: Vec3::from_array(pos), rotation: rot, scale }
 }
 

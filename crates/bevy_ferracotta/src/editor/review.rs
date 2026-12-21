@@ -105,65 +105,7 @@ fn group_color(index: usize) -> [u8; 3] {
     COLORS[index % COLORS.len()]
 }
 
-struct TextEntry {
-    field: Field,
-    buffer: String,
-    cursor: usize,
-    replace: bool,
-}
-
-impl TextEntry {
-    fn key(&mut self, event: &KeyboardInput, ctrl: bool) {
-        let len = self.buffer.chars().count();
-        match event.key_code {
-            KeyCode::KeyA if ctrl => {
-                self.replace = true;
-                self.cursor = len;
-                return;
-            }
-            KeyCode::ArrowLeft => self.cursor = if self.replace { 0 } else { self.cursor.saturating_sub(1) },
-            KeyCode::ArrowRight => self.cursor = if self.replace { len } else { (self.cursor + 1).min(len) },
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = len,
-            KeyCode::Backspace | KeyCode::Delete => {
-                if self.replace {
-                    self.buffer.clear();
-                    self.cursor = 0;
-                } else {
-                    let before = event.key_code == KeyCode::Backspace;
-                    if before && self.cursor == 0 {
-                        return;
-                    }
-                    self.cursor -= usize::from(before);
-                    if let Some((index, _)) = self.buffer.char_indices().nth(self.cursor) {
-                        self.buffer.remove(index);
-                    }
-                }
-            }
-            _ if !ctrl => {
-                let Some(text) = &event.text else {
-                    return;
-                };
-                let limit = if self.field == Field::Label { 48 } else { 32 };
-                for c in text.chars().filter(|c| !c.is_control()) {
-                    if self.replace {
-                        self.buffer.clear();
-                        self.cursor = 0;
-                        self.replace = false;
-                    }
-                    if self.buffer.chars().count() >= limit {
-                        break;
-                    }
-                    let index = self.buffer.char_indices().nth(self.cursor).map_or(self.buffer.len(), |v| v.0);
-                    self.buffer.insert(index, c);
-                    self.cursor += 1;
-                }
-            }
-            _ => return,
-        }
-        self.replace = false;
-    }
-}
+type TextEntry = entry::TextEntry<Field>;
 
 struct Session {
     draft: ImportDraft,
@@ -176,6 +118,7 @@ struct Session {
     radius: f32,
     previous: Option<Vec2>,
     last_paint: Option<Vec2>,
+    stroke_saved: bool,
     undo: Vec<(ImportPlan, usize)>,
     redo: Vec<(ImportPlan, usize)>,
     entry: Option<TextEntry>,
@@ -193,18 +136,20 @@ impl Session {
             .iter()
             .position(|g| g.category == PartCategory::Ears)
             .unwrap_or_else(|| usize::from(plan.groups.len() > 1));
+        let first = current.saturating_sub(3).min(plan.groups.len().saturating_sub(5));
         let view = View::new(&draft);
         Self {
             draft,
             plan,
             view,
             current,
-            first: current.saturating_sub(3),
+            first,
             tool: Brush::Pick,
             through: false,
             radius: 26.,
             previous: None,
             last_paint: None,
+            stroke_saved: false,
             undo: vec![],
             redo: vec![],
             entry: None,
@@ -245,7 +190,7 @@ impl Session {
     fn focus(&mut self, field: Field) {
         let group = &self.plan.groups[self.current];
         let buffer = if field == Field::Label { group.label.clone() } else { group.kind.clone() };
-        self.entry = Some(TextEntry { field, cursor: buffer.chars().count(), buffer, replace: true });
+        self.entry = Some(TextEntry::selected(field, buffer));
     }
     fn submit_text(&mut self) -> bool {
         let Some(entry) = self.entry.take() else { return true };
@@ -273,6 +218,16 @@ impl Session {
         }
         if action == Action::Abort {
             self.cancel = true;
+            return;
+        }
+        // Region editing belongs to a whole-creature import. A part import
+        // keeps exactly one group.
+        if !self.whole()
+            && matches!(
+                action,
+                Action::New | Action::Remove | Action::Brush(_) | Action::Through | Action::Pick(_) | Action::Scroll(_)
+            )
+        {
             return;
         }
         if !self.submit_text() {
@@ -320,15 +275,19 @@ impl Session {
             Focus(field) => self.focus(field),
             Toggle(m) => self.menu = (last != Some(m)).then_some(m),
             Category(cat) => {
-                self.checkpoint();
-                let t = &mut self.plan.groups[self.current];
-                t.category = cat;
-                t.kind = cat.types()[0].into();
-                t.paired = cat.paired();
+                if self.plan.groups[self.current].category != cat {
+                    self.checkpoint();
+                    let t = &mut self.plan.groups[self.current];
+                    t.category = cat;
+                    t.kind = cat.types()[0].into();
+                    t.paired = cat.paired();
+                }
             }
             Kind(name) => {
-                self.checkpoint();
-                self.plan.groups[self.current].kind = name.into();
+                if self.plan.groups[self.current].kind != name {
+                    self.checkpoint();
+                    self.plan.groups[self.current].kind = name.into();
+                }
             }
             Pair => {
                 self.checkpoint();
@@ -354,26 +313,45 @@ impl Session {
             return;
         }
         if pressed {
-            self.checkpoint();
+            self.stroke_saved = false;
         }
         let prev = self.last_paint.replace(uv).unwrap_or(uv);
         let id = self.current as u8;
+        let snapshot = (!self.stroke_saved).then(|| self.plan.clone());
+        let mut changed = false;
         self.view.stroke([prev, uv], radius, self.through, |i| {
             let slot = &mut self.plan.assignments[i];
-            if self.tool == Brush::Assign {
-                *slot = id;
+            let next = if self.tool == Brush::Assign {
+                id
             } else if *slot == id || id == 0 {
-                *slot = 0;
+                0
+            } else {
+                *slot
+            };
+            if *slot != next {
+                *slot = next;
+                changed = true;
             }
         });
-        self.view.dirty = true;
+        if changed {
+            if let Some(before) = snapshot {
+                self.error = None;
+                if self.undo.len() >= 32 {
+                    self.undo.remove(0);
+                }
+                self.undo.push((before, self.current));
+                self.redo.clear();
+                self.stroke_saved = true;
+            }
+            self.view.dirty = true;
+        }
     }
     fn keys(&mut self, input: &ButtonInput<KeyCode>, events: &mut MessageReader<KeyboardInput>) {
         if self.saving {
             events.clear();
             return;
         }
-        let ctrl = input.pressed(KeyCode::ControlLeft) || input.pressed(KeyCode::ControlRight);
+        let ctrl = super::shortcut(input);
         let shift = input.pressed(KeyCode::ShiftLeft) || input.pressed(KeyCode::ShiftRight);
         for event in events.read().filter(|e| e.state == ButtonState::Pressed) {
             use KeyCode::*;
@@ -388,10 +366,12 @@ impl Session {
                         self.submit_text();
                     }
                     Tab => {
-                        let next = if e.field == Field::Label { Field::Kind } else { Field::Label };
-                        self.act(Action::Focus(next));
+                        if !event.repeat {
+                            let next = if e.field == Field::Label { Field::Kind } else { Field::Label };
+                            self.act(Action::Focus(next));
+                        }
                     }
-                    _ => e.key(event, ctrl),
+                    _ => e.key(event, ctrl, if e.field == Field::Label { 48 } else { 32 }),
                 }
             } else if !event.repeat {
                 match event.key_code {
@@ -407,7 +387,8 @@ impl Session {
                     BracketLeft => self.act(Action::Resize(-1)),
                     BracketRight => self.act(Action::Resize(1)),
                     Tab => self.act(Action::Focus(Field::Label)),
-                    Enter | NumpadEnter => self.act(Action::Commit),
+                    // Like a click outside it, Enter first dismisses a menu.
+                    Enter | NumpadEnter if self.menu.take().is_none() => self.act(Action::Commit),
                     _ => {}
                 }
             }
@@ -421,6 +402,7 @@ impl Session {
 pub(super) fn update(
     mut commands: Commands,
     mut review: ResMut<ImportReview>,
+    state: Res<StudioState>,
     mut skin: icons::Skin,
     fonts: Res<ui::StudioFonts>,
     windows: Query<&Window>,
@@ -443,20 +425,19 @@ pub(super) fn update(
     };
     let Ok(window) = windows.single() else { return };
     let layout = Layout::new(window.size());
-    if skin.theme.is_changed() {
-        s.view.size = UVec2::ZERO;
-    }
-    let mouse = window.cursor_position();
+    let mouse = state.cursor(window);
     s.keys(&keys, &mut events);
     let scroll = wheel
         .read()
         .map(|ev| if ev.unit == bevy::input::mouse::MouseScrollUnit::Line { ev.y } else { ev.y / 48. })
         .sum::<f32>();
     let previous = std::mem::replace(&mut s.previous, mouse);
-    let left = buttons.pressed(MouseButton::Left);
-    let pressed = buttons.just_pressed(MouseButton::Left);
-    if !left {
+    let pointer::Left { press: pressed, held: left, released } = state.left(&buttons);
+    // A fast drag can reach us as a press and a release with no held
+    // frames in between. Paint through the release point before ending it.
+    if !left && !released {
         s.last_paint = None;
+        s.stroke_saved = false;
     }
     let mut hover = None;
     if let Some(cursor) = mouse.filter(|_| !s.saving) {
@@ -484,6 +465,9 @@ pub(super) fn update(
             let delta = cursor - previous.unwrap_or(cursor);
             let wh = layout.viewport.size();
             let uv = (cursor - layout.viewport.min) / wh;
+            // Navigating with the right or middle button never paints, even
+            // with the left button also held.
+            let navigating = buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle);
             if buttons.pressed(MouseButton::Right) && delta != Vec2::ZERO {
                 s.view.orbit(delta / layout.scale);
             } else if buttons.pressed(MouseButton::Middle) && delta != Vec2::ZERO {
@@ -496,11 +480,18 @@ pub(super) fn update(
                     s.view.zoom(scroll, uv - Vec2::splat(0.5));
                 }
             }
-            if pressed || (left && s.last_paint.is_some() && delta != Vec2::ZERO) {
+            if navigating {
+                s.last_paint = None;
+            } else if pressed || ((left || released) && s.last_paint.is_some() && delta != Vec2::ZERO) {
                 s.view.project(wh, &skin.theme);
                 s.stroke(uv, s.radius * layout.scale * s.view.size.x as f32 / wh.x, pressed);
             }
+        } else {
+            s.last_paint = None;
         }
+    }
+    if released || mouse.is_none() {
+        s.last_paint = None;
     }
     if s.cancel {
         review.current = None;

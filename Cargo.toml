@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +13,7 @@ alife_storage = { path = "crates/alife_storage" }
 alife_core = { path = "crates/alife_core" }
 bevy_ferracotta = { path = "crates/bevy_ferracotta", default-features = false }
 bevy = { version = "=0.20.1", default-features = false }
+rfd = "0.18"
 bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }

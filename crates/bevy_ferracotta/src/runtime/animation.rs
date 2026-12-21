@@ -2,10 +2,20 @@
 //! immutable through locomotion, including the geometry of moving hands.
 use super::*;
 
-fn expression(tf: &mut Transform, role: PartRole, mirrored: bool, driver: &CreatureAnimationDriver) {
+fn expression(
+    tf: &mut Transform,
+    part: &ferracotta_core::ModularAttachment,
+    mirrored: bool,
+    driver: &CreatureAnimationDriver,
+    sleep: f32,
+) {
     let t = driver.time_sec;
     let side = if mirrored { -1. } else { 1. };
-    match role {
+    if sleep > 0. {
+        tf.rotation =
+            Quat::from_array(ferracotta_core::ik::sleep_rotation(part, tf.translation.x, sleep)) * tf.rotation;
+    }
+    match part.role {
         PartRole::HearingOrgan => {
             let mood = match driver.expression {
                 CreatureExpression::Afraid | CreatureExpression::Pained => 0.52,
@@ -31,7 +41,9 @@ fn expression(tf: &mut Transform, role: PartRole, mirrored: bool, driver: &Creat
             tf.rotate_local_y(driver.gaze.x.clamp(-1., 1.) * 0.12);
             tf.rotate_local_x(driver.gaze.y.clamp(-1., 1.) * 0.08);
         }
-        PartRole::WingOrFin => tf.rotate_local_z(side * (t * 3.5).sin() * 0.084),
+        PartRole::WingOrFin => {
+            tf.rotate_local_z(side * (t * 3.5).sin() * 0.084 * (1. - sleep));
+        }
         PartRole::ChemicalSensor => tf.translation.y += 0.0018 * (t * 8.2).sin(),
         _ => {}
     }
@@ -49,7 +61,7 @@ fn reach(bp: &CreatureBlueprint, pose: &mut SolvedCreaturePose, driver: &Creatur
     let Some(att) = bp.attachments.iter().find(|a| a.id == limb.attachment_id) else { return };
     let Some(chain) = &att.limb_chain else { return };
     let scale = att.scale.iter().sum::<f32>() / 3.;
-    let lengths: Vec<_> = chain.segments.iter().map(|s| s.length * scale).collect();
+    let lengths: Vec<_> = chain.segments.iter().map(|s| (s.length * scale).max(0.03)).collect();
     let mut pole = chain.pole_dir;
     if limb.mirrored {
         pole[0] *= -1.;
@@ -63,6 +75,7 @@ type AnimatedRoot<'a> = (
     &'a mut CreatureVisualRig,
     Ref<'a, GlobalTransform>,
     Option<Ref<'a, CreatureGround>>,
+    Option<&'a PlacementPreview>,
 );
 
 pub(super) fn animate_creatures(
@@ -71,15 +84,24 @@ pub(super) fn animate_creatures(
     mut transforms: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs().min(0.08);
-    for (bp, mut driver, mut rig, world, ground) in &mut roots {
+    for (bp, mut driver, mut rig, world, ground, preview) in &mut roots {
+        if !driver.time_sec.is_finite() {
+            driver.time_sec = 0.;
+        }
+        if !driver.turntable_yaw.is_finite() {
+            driver.turntable_yaw = 0.;
+        }
         if !driver.paused {
             driver.time_sec += dt;
-            if driver.turntable_spin_rad_per_sec != 0. {
+            if driver.turntable_spin_rad_per_sec.is_finite() && driver.turntable_spin_rad_per_sec != 0. {
                 driver.turntable_yaw =
                     (driver.turntable_yaw + driver.turntable_spin_rad_per_sec * dt).rem_euclid(std::f32::consts::TAU);
             }
         }
-        if rig.last_driver.as_ref() == Some(&*driver)
+        let target: f32 = if driver.activity == AnimationActivity::Sleeping { 1. } else { 0. };
+        if rig.sleep == target
+            && rig.last_driver.as_ref() == Some(&*driver)
+            && rig.had_ground == ground.is_some()
             && !ground.as_ref().is_some_and(|g| g.is_changed() || world.is_changed())
         {
             continue;
@@ -96,13 +118,31 @@ pub(super) fn animate_creatures(
         if bp.dirty {
             continue;
         }
-        rig.since_pose = (rig.since_pose - rig.tier.period()).clamp(0., rig.tier.period());
-        let bp = &bp.blueprint;
-        let mut pose = solve_creature_pose(bp, driver.activity, driver.time_sec, driver.speed, driver.ground_y);
-        reach(bp, &mut pose, &driver);
+        // Paused previews and newly spawned sleepers must show the complete pose.
+        let step = rig.since_pose / 0.72;
+        rig.sleep = if driver.paused || rig.last_driver.is_none() {
+            target
+        } else {
+            target.clamp(rig.sleep - step, rig.sleep + step)
+        };
+        let sleep = rig.sleep * rig.sleep * (3. - 2. * rig.sleep);
+        rig.since_pose =
+            if rig.sleep != target { 0. } else { (rig.since_pose - rig.tier.period()).clamp(0., rig.tier.period()) };
+        let bp = preview.map_or(&bp.blueprint, |p| p.0.as_ref());
+        let mut pose = ferracotta_core::ik::solve_with_sleep(
+            bp,
+            driver.activity,
+            driver.time_sec,
+            driver.speed,
+            driver.ground_y,
+            sleep,
+        );
+        if sleep == 0. {
+            reach(bp, &mut pose, &driver);
+        }
         let feet = ground
             .as_ref()
-            .filter(|_| rig.tier != RenderTier::Far)
+            .filter(|_| rig.tier != RenderTier::Far && sleep == 0.)
             .map(|g| ground::plant(bp, &mut pose, &driver, &world, g))
             .unwrap_or_default();
         if let Ok(mut tf) = transforms.get_mut(rig.root) {
@@ -128,22 +168,8 @@ pub(super) fn animate_creatures(
             }
             let (PartKey::Part(id, mirrored) | PartKey::Jaw(id, mirrored)) = *key else { continue };
             let Some(att) = bp.attachments.iter().find(|a| a.id == id) else { continue };
-            let mut tf = piece.rest;
-            if piece.mounted {
-                if let Some(pt) = resolve_limb_joint_points(bp, &pose, &att.anchor, att.symmetry)
-                    .iter()
-                    .find(|p| p.mirrored == mirrored)
-                {
-                    tf = attachment_transform(pt.position, pt.normal, mirrored, att.rotation_xyz, att.scale);
-                }
-            } else if let Some(sample) = piece.follow {
-                for (i, w) in sample.joint_indices.into_iter().zip(sample.joint_weights) {
-                    if let (Some(pos), Some(rest)) = (pose.spine_positions.get(i as usize), rig.spine.get(i as usize)) {
-                        tf.translation += (Vec3::from_array(*pos) - *rest) * w;
-                    }
-                }
-            }
-            expression(&mut tf, att.role, mirrored, &driver);
+            let mut tf = base_pose(piece, bp, &pose, &rig.spine, att, mirrored);
+            expression(&mut tf, att, mirrored, &driver, sleep);
             if matches!(key, PartKey::Jaw(..)) {
                 let t = driver.time_sec;
                 let jaw = match driver.activity {
@@ -159,10 +185,30 @@ pub(super) fn animate_creatures(
                         _ => 0.017 * (1. + (t * 2.4).sin()),
                     },
                 };
-                let pivot = Vec3::new(0., -0.028, 0.012) * tf.scale;
-                let r = Quat::from_rotation_x(jaw);
-                tf.translation += tf.rotation * (pivot - r * pivot);
-                tf.rotation *= r;
+                apply_jaw_hinge(&mut tf, &att.part_id, jaw);
+            }
+            // Pieces share the visual root. Compose each ancestor's animation
+            // around its posed socket, inside out, independent of map iteration order.
+            // The base pose already includes limb IK and breathing.
+            let mut child = att;
+            let mut side = mirrored;
+            while let ferracotta_core::AttachmentAnchor::PartSurface { parent_attachment_id, .. } = child.anchor {
+                let Some(parent) = bp.attachments.iter().find(|a| a.id == parent_attachment_id) else { break };
+                let Some(parent_piece) = rig.parts.get(&PartKey::Part(parent.id, side)).or_else(|| {
+                    side = !side;
+                    rig.parts.get(&PartKey::Part(parent.id, side))
+                }) else {
+                    break;
+                }; // welded parents already follow the skin
+                let base = base_pose(parent_piece, bp, &pose, &rig.spine, parent, side);
+                let mut animated = base;
+                expression(&mut animated, parent, side, &driver, sleep);
+                if animated != base {
+                    let delta = animated.rotation * base.rotation.inverse();
+                    tf.translation = animated.translation + delta * (tf.translation - base.translation);
+                    tf.rotation = delta * tf.rotation;
+                }
+                child = parent;
             }
             if let Ok(mut actual) = transforms.get_mut(piece.entity) {
                 actual.set_if_neq(tf);
@@ -170,5 +216,61 @@ pub(super) fn animate_creatures(
         }
         rig.last_pose = Some(pose);
         rig.last_driver = Some(driver.clone());
+        rig.had_ground = ground.is_some();
+    }
+}
+
+fn base_pose(
+    piece: &Piece,
+    bp: &CreatureBlueprint,
+    pose: &SolvedCreaturePose,
+    spine: &[Vec3],
+    att: &ferracotta_core::ModularAttachment,
+    mirrored: bool,
+) -> Transform {
+    let mut tf = piece.rest;
+    if piece.mounted {
+        if let Some(pt) = resolve_mounted_points(bp, pose, att).iter().find(|p| p.mirrored == mirrored) {
+            tf = attachment_transform(att, pt.position, pt.normal, mirrored);
+        }
+    } else if let Some(sample) = piece.follow {
+        for (i, w) in sample.joint_indices.into_iter().zip(sample.joint_weights) {
+            if let (Some(pos), Some(rest)) = (pose.spine_positions.get(i as usize), spine.get(i as usize)) {
+                tf.translation += (Vec3::from_array(*pos) - *rest) * w;
+            }
+        }
+    }
+    tf
+}
+
+fn apply_jaw_hinge(tf: &mut Transform, part_id: &str, jaw: f32) {
+    let companion_muzzle = matches!(part_id, "mouth-kit" | "mouth-whisker" | "mouth-skipper");
+    let angle = if companion_muzzle { jaw * 0.55 } else { jaw };
+    let pivot = Vec3::new(0., -0.028, if companion_muzzle { -0.075 } else { 0.012 }) * tf.scale;
+    let r = Quat::from_rotation_x(angle);
+    tf.translation += tf.rotation * (pivot - r * pivot);
+    tf.rotation *= r;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_muzzle_jaw_keeps_rear_wrap_contained_on_wide_open() {
+        for id in ["mouth-kit", "mouth-whisker", "mouth-skipper"] {
+            let mut tf = Transform::IDENTITY;
+            apply_jaw_hinge(&mut tf, id, 0.49);
+            // Deepest rear lip vertex at z = -0.158 should lift by < 0.025m (down from +0.080m).
+            let rear_tip = tf.transform_point(Vec3::new(0.0, -0.032, -0.158));
+            assert!(
+                rear_tip.y - (-0.032) < 0.025,
+                "{id} rear wrap lifted too high: delta_y = {}",
+                rear_tip.y - (-0.032)
+            );
+            // Front chin tip at z = +0.080 still opens clearly downward.
+            let front_tip = tf.transform_point(Vec3::new(0.0, -0.032, 0.080));
+            assert!(front_tip.y < -0.055, "{id} front jaw barely opened: y = {}", front_tip.y);
+        }
     }
 }

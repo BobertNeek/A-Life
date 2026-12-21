@@ -1,26 +1,24 @@
 //! Native file dialogs and bounded card IO. A card is an ordinary RGBA PNG
 //! with one compressed UTF-8 record before IDAT. No files are referenced by
 //! the record, including for converted Blender meshes.
+mod close;
 use super::*;
 use bevy::{
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
     tasks::{block_on, poll_once, IoTaskPool, Task},
     window::FileDragAndDrop,
 };
+pub use close::StudioCloseGuard;
 use std::{
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 use tools::FileAction;
 
-const RECORD: &str = "Ferracotta.Blueprint";
-const LEGACY_RECORD: &str = "CreatureForge.Blueprint";
-
-fn is_blueprint(keyword: &str) -> bool {
-    matches!(keyword, RECORD | LEGACY_RECORD)
-}
-const LIMIT: usize = 128 * 1024 * 1024;
+pub use crate::document::decode_card;
+pub(super) use crate::document::read_bytes;
+use crate::document::{read_png, LIMIT, RECORD};
 const RES: usize = 384;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -59,48 +57,6 @@ pub fn encode_card_with_theme(bp: &CreatureBlueprint, style: &StudioTheme) -> Re
     Ok(data)
 }
 
-fn read_png(data: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, String> {
-    if data.len() > LIMIT {
-        return Err("Card too large".into());
-    }
-    let reader =
-        png::Decoder::new_with_limits(Cursor::new(data), png::Limits { bytes: LIMIT }).read_info().map_err(err)?;
-    let info = reader.info();
-    if info.width > 4096
-        || info.height > 4096
-        || info.utf8_text.iter().filter(|t| is_blueprint(&t.keyword)).count() != 1
-    {
-        return Err("Expected a Ferracotta creature card".into());
-    }
-    Ok(reader)
-}
-
-/// Decode and validate both the visible PNG and the blueprint. Limits apply
-/// to the compressed file, pixel dimensions and decompressed record.
-pub fn decode_card(data: &[u8]) -> Result<CreatureBlueprint, String> {
-    let mut reader = read_png(data)?;
-    let mut record =
-        reader.info().utf8_text.iter().find(|t| is_blueprint(&t.keyword)).ok_or("No creature data")?.clone();
-    record.decompress_text_with_limit(LIMIT).map_err(err)?;
-    let text = record.get_text().map_err(err)?;
-    let n = reader.output_buffer_size().filter(|&n| n <= LIMIT).ok_or("Image too large")?;
-    reader.next_frame(&mut vec![0; n]).map_err(err)?;
-    reader.finish().map_err(err)?;
-    CreatureBlueprint::from_json(&text).map_err(err)
-}
-
-pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let f = fs::File::open(path).map_err(err)?;
-    if !f.metadata().map_err(err)?.is_file() {
-        return Err("Expected a regular file".into());
-    }
-    f.take((LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(err)?;
-    if bytes.len() > LIMIT {
-        return Err("File exceeds 128 MiB".into());
-    }
-    Ok(bytes)
-}
 pub(super) fn ext(path: &Path) -> String {
     path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
@@ -108,7 +64,11 @@ pub(super) fn ext(path: &Path) -> String {
 /// Load a local JSON document, creature card, or trusted Blender-compatible model.
 pub fn read(path: &Path) -> Result<CreatureBlueprint, String> {
     match ext(path).as_str() {
-        "json" => CreatureBlueprint::from_json(std::str::from_utf8(&read_bytes(path)?).map_err(err)?).map_err(err),
+        "json" => {
+            let raw = read_bytes(path)?;
+            let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).map_err(err)?;
+            CreatureBlueprint::from_json(text).map_err(err)
+        }
         "png" => decode_card(&read_bytes(path)?),
         "blend" | "glb" | "gltf" | "obj" | "fbx" => super::blender::convert(path),
         _ => Err("Choose a Ferracotta JSON, PNG creature card or Blender model".into()),
@@ -231,7 +191,7 @@ enum Outcome {
     Program([u8; 32], Box<ferracotta_core::edit::Edited>),
     Shelf(library::Page, Option<(String, bool)>),
     Open(Box<CreatureBlueprint>, Option<usize>),
-    Wrote(PathBuf, bool),
+    Wrote(PathBuf, bool, Option<[u8; 32]>),
     Gallery(Vec<Preview>, usize),
     Photo(PathBuf),
     Cancelled,
@@ -241,7 +201,9 @@ enum Outcome {
 pub(super) struct Io {
     task: Option<Task<Result<Outcome, String>>>,
     review_parent: Option<usize>,
+    saved: Option<[u8; 32]>,
     photo: Option<(PathBuf, u8)>,
+    photo_deadline: Option<std::time::Instant>,
 }
 
 pub(super) use ferracotta_core::STARTERS;
@@ -251,10 +213,22 @@ pub(super) fn starter(i: usize) -> CreatureBlueprint {
 }
 
 fn safe_name(s: &str) -> String {
-    let mut name =
-        s.chars().take(48).map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
+    let mut name: String = s
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .take(48)
+        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let upper = name.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
     if name.is_empty() {
         name.push_str("Creature");
+    } else if reserved {
+        name.insert(0, '_');
     }
     name
 }
@@ -279,7 +253,7 @@ fn shelf_item(base: &Path, item: &ferracotta_core::PartBlueprint, place: bool) -
 }
 
 fn show_item(base: &Path, key: String, place: bool) -> Result<Outcome, String> {
-    let page = library::page(base, 0, Some(&key), None)?;
+    let page = library::page(base, 0, Some(&key))?;
     Ok(Outcome::Shelf(page, Some((key, place))))
 }
 
@@ -289,6 +263,7 @@ fn open_input(
     parent: Option<usize>,
     action: FileAction,
     bp: &CreatureBlueprint,
+    samples: Option<&StudioSamples>,
 ) -> Result<Outcome, String> {
     let ext = ext(path);
     let model = matches!(ext.as_str(), "blend" | "glb" | "gltf" | "obj" | "fbx");
@@ -297,16 +272,22 @@ fn open_input(
             return Err("Choose a creature as the parent".into());
         }
         let lib = PartLibrary::new(base.parent().unwrap_or_else(|| Path::new(".")));
+        let file = fs::File::open(path).map_err(err)?;
+        if !file.metadata().map_err(err)?.is_file() {
+            return Err("Expected a regular .fedit file".into());
+        }
         let mut data = Vec::new();
-        fs::File::open(path)
-            .map_err(err)?
-            .take(ferracotta_core::edit::MAX_PROGRAM_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(err)?;
-        let change = ferracotta_core::edit::apply(bp, &data, |key| lib.open(key)).map_err(err)?;
+        file.take(ferracotta_core::edit::MAX_PROGRAM_BYTES as u64 + 1).read_to_end(&mut data).map_err(err)?;
+        let change = ferracotta_core::edit::apply(bp, &data, |key| {
+            samples.map_or_else(|| lib.open(key), |s| s.resolve(key, &lib))
+        })
+        .map_err(err)?;
         return Ok(Outcome::Program(bp.digest(), Box::new(change)));
     }
     if ext == "fpart" {
+        if parent.is_some() {
+            return Err("Choose a whole creature as the parent".into());
+        }
         return shelf_item(base, &library::read(path)?, true);
     }
     if model {
@@ -321,7 +302,7 @@ fn open_input(
         return Ok(Outcome::Review(Box::new(blender::ImportDraft::read(path, mode)?), parent));
     }
     let bp = Box::new(read(path)?);
-    library::collect(base, &bp)?;
+    // Opening a document must not re-import its embedded meshes into My Parts.
     Ok(Outcome::Open(bp, parent))
 }
 
@@ -332,15 +313,24 @@ async fn request(
     bp: CreatureBlueprint,
     parent: Option<usize>,
     style: StudioTheme,
+    samples: Option<StudioSamples>,
 ) -> Result<Outcome, String> {
     use FileAction::*;
     if let Some(p) = path {
-        return open_input(&p, &base, parent, action, &bp);
+        return open_input(&p, &base, parent, action, &bp, samples.as_ref());
     }
     match action {
+        Example(id) => {
+            let samples = samples.ok_or("No examples are installed")?;
+            let bp = samples.open(id)?;
+            if parent.is_none() && !samples.is_curated_only() {
+                library::collect(&base, &bp)?;
+            }
+            Ok(Outcome::Open(Box::new(bp), parent))
+        }
         Choose(i) if i < STARTERS.len() => Ok(Outcome::Open(Box::new(starter(i)), parent)),
         Choose(_) => Err("Sculptiary entry no longer available".into()),
-        Stash => Ok(Outcome::Wrote(stash(&base, &bp, &style)?, true)),
+        Stash => Ok(Outcome::Wrote(stash(&base, &bp, &style)?, true, Some(bp.digest()))),
         AsPart | AsCreature => Err("Select a model before converting".into()),
         SavePart(selected) => {
             use ferracotta_core::PartBlueprint;
@@ -361,20 +351,22 @@ async fn request(
                 file.add_filter("Ferracotta", &["json", "png", "fpart", "fedit", "blend", "glb", "gltf", "obj", "fbx"])
             };
             let Some(file) = file.pick_file().await else { return Ok(Outcome::Cancelled) };
-            open_input(file.path(), &base, parent, action, &bp)
+            open_input(file.path(), &base, parent, action, &bp, samples.as_ref())
         }
         Save | Card | Photo | Glb | ExportBlend => {
-            let suffix = match action {
-                Save => "json",
-                Glb => "glb",
-                ExportBlend => "blend",
-                _ => "png",
+            // A photo and a card are both PNGs. Keep their suggested names
+            // distinct so taking a picture cannot silently replace the model.
+            let (suffix, label) = match action {
+                Save => ("json", "Editable creature"),
+                Glb => ("glb", "Rigged glTF model"),
+                ExportBlend => ("blend", "Blender project"),
+                Photo => ("png", "Photo only"),
+                _ => ("png", "Editable creature card"),
             };
-            let dialog = rfd::AsyncFileDialog::new().add_filter("Ferracotta", &[suffix]).set_file_name(format!(
-                "{}.{}",
-                safe_name(&bp.name),
-                suffix
-            ));
+            let name = safe_name(&bp.name);
+            let stem = if action == Photo { format!("{name}-photo") } else { name };
+            let dialog =
+                rfd::AsyncFileDialog::new().add_filter(label, &[suffix]).set_file_name(format!("{stem}.{suffix}"));
             let Some(file) = dialog.save_file().await else { return Ok(Outcome::Cancelled) };
             let mut path = file.path().to_owned();
             if path.extension().is_none() {
@@ -390,7 +382,7 @@ async fn request(
                 return Ok(Outcome::Photo(path));
             }
             write_with_theme(&bp, &path, &style)?;
-            Ok(Outcome::Wrote(path, false))
+            Ok(Outcome::Wrote(path, false, matches!(action, Save | Card).then(|| bp.digest())))
         }
     }
 }
@@ -421,6 +413,7 @@ fn capture(path: PathBuf) -> impl FnMut(On<ScreenshotCaptured>, ResMut<StudioSta
 pub(super) fn update(
     mut commands: Commands,
     mut io: ResMut<Io>,
+    samples: Option<Res<StudioSamples>>,
     mut review: ResMut<ImportReview>,
     style: Res<StudioTheme>,
     mut state: ResMut<StudioState>,
@@ -443,12 +436,19 @@ pub(super) fn update(
             return;
         }
         let (path, _) = io.photo.take().unwrap();
+        io.photo_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         commands.spawn(Screenshot::primary_window()).observe(capture(path));
         return;
     }
     if state.tools.hidden {
+        if io.photo_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            io.photo_deadline = None;
+            state.tools.hidden = false;
+            state.tools.notice = Some("Photo capture timed out".into());
+        }
         return;
     }
+    io.photo_deadline = None;
     if review.active() && io.task.is_none() {
         if let Some((draft, plan)) = review.take_request() {
             let parent = io.review_parent.take();
@@ -467,6 +467,7 @@ pub(super) fn update(
     if let Some(job) = io.task.as_mut() {
         let Some(result) = block_on(poll_once(job)) else { return };
         io.task = None;
+        state.tools.loading_gallery = false;
         if review.active() {
             if let Err(error) = result {
                 review.finish(Some(error));
@@ -529,14 +530,18 @@ pub(super) fn update(
                     state.active_tab = StudioTab::Sculpt;
                     state.tools.gallery = false;
                     state.tools.parent = None;
-                    state.tools.edit = Tool::Move;
+                    if place {
+                        state.select_tool(Tool::Move);
+                        state.selected_node = None;
+                        state.selected_attachment = None;
+                    }
                     state.active_part_category = library::CATEGORY.into();
-                    state.tools.shelf.filter = None;
                     state.tools.shelf.refresh = false;
                     state.placing_part_id = place.then_some(key);
+                    state.tools.adjustment = None;
                     state.tools.notice = Some(
                         if place {
-                            "In My Parts • Click a surface to place, or right-click to cancel"
+                            "In My Parts • Click a surface to place or press Esc to cancel"
                         } else {
                             "Saved to My Parts • Drag the tile to reuse"
                         }
@@ -558,6 +563,8 @@ pub(super) fn update(
                 history.sync(&bank);
                 history.push(bp.blueprint.clone());
                 bank.load_from_blueprint(*data);
+                // Reviewed imports are already archived in the Sculptiary.
+                io.saved = Some(bank.pack_for_save().digest());
                 history.sync(&bank);
                 bp.blueprint = bank.female.clone();
                 bp.mark_dirty();
@@ -571,10 +578,15 @@ pub(super) fn update(
                 state.tools.refresh_gallery = true;
                 state.tools.shelf.refresh = true;
                 state.tools.gallery = false;
-                state.tools.edit = Tool::Move;
+                state.select_tool(if bp.blueprint.attachments.is_empty() { Tool::Body } else { Tool::Move });
                 state.tools.notice = Some(format!("Opened {}", bp.blueprint.name));
             }
-            Ok(Outcome::Wrote(path, stash)) => {
+            Ok(Outcome::Wrote(path, stash, digest)) => {
+                if let Some(digest) = digest {
+                    // Use the snapshot dispatched to the IO worker. The user
+                    // can keep editing while the file dialog is open.
+                    io.saved = Some(digest);
+                }
                 state.tools.notice = Some(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()));
                 if stash {
                     state.tools.page = 0;
@@ -625,7 +637,10 @@ pub(super) fn update(
         };
         let mut snapshot = bank.clone();
         snapshot.store_current(&bp.blueprint);
-        let parent = if matches!(action, FileAction::Choose(_) | FileAction::Open | FileAction::Blend) {
+        let parent = if matches!(
+            action,
+            FileAction::Choose(_) | FileAction::Example(_) | FileAction::Open | FileAction::Blend
+        ) {
             state.tools.parent
         } else {
             None
@@ -642,16 +657,18 @@ pub(super) fn update(
         if export {
             state.tools.notice = Some("Preparing the selected form and its skeleton…".into());
         }
-        io.task = Some(IoTaskPool::get().spawn(request(action, path, base, document, parent, style)));
-    } else if state.active_part_category == library::CATEGORY && state.tools.shelf.refresh && !state.tools.gallery {
-        state.tools.shelf.refresh = false;
-        let page = state.tools.parts_page;
-        let filter = state.tools.shelf.filter;
-        io.task = Some(
-            IoTaskPool::get().spawn(async move { Ok(Outcome::Shelf(library::page(&base, page, None, filter)?, None)) }),
-        );
+        io.task = Some(IoTaskPool::get().spawn(request(
+            action,
+            path,
+            base,
+            document,
+            parent,
+            style,
+            samples.as_deref().cloned(),
+        )));
     } else if state.tools.gallery && state.tools.refresh_gallery {
         state.tools.refresh_gallery = false;
+        state.tools.loading_gallery = true;
         io.task = Some(IoTaskPool::get().spawn(async move {
             let (items, skipped) = list(&base)?;
             Ok(Outcome::Gallery(items, skipped))
@@ -662,6 +679,24 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opening_file_cards_and_json_never_archives_embedded_meshes() {
+        let dir = blender::Temp::new().unwrap();
+        let base = dir.0.join("creature.json");
+        let mut bp = CreatureBlueprint::preset_blank();
+        let item = ferracotta_core::PartBlueprint::from_body(&bp).unwrap();
+        let a = item.part;
+        bp.attachments.push(a);
+        for name in ["renamed.png", "saved.json"] {
+            let path = dir.0.join(name);
+            write(&bp, &path).unwrap();
+            let result = open_input(&path, &base, None, FileAction::Open, &bp, None).unwrap();
+            assert!(matches!(result, Outcome::Open(doc,None) if *doc == bp));
+            assert!(!dir.0.join("Parts").exists());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn dropped_edit_is_one_undo_and_cannot_overwrite_an_intervening_change() {
         use bevy::ecs::system::RunSystemOnce;
@@ -713,10 +748,21 @@ mod tests {
         bp.variants.as_mut().unwrap().elder.coat.iris_rgb = [1, 182, 47];
         let bytes = encode_card(&bp).unwrap();
         assert_eq!(decode_card(&bytes).unwrap(), bp);
+        assert_eq!(CreatureBlueprintComponent::from_bytes(&bytes).unwrap().blueprint, bp);
         let neutral = encode_card_with_theme(&bp, &StudioTheme::neutral()).unwrap();
         assert_ne!(bytes, neutral);
         assert_eq!(decode_card(&neutral).unwrap(), bp);
         assert!(decode_card(&bytes[..bytes.len() / 2]).is_err());
         assert!(decode_card(b"not an image").is_err());
+    }
+
+    #[test]
+    fn safe_name_sanitizes_windows_reserved_and_trailing_dots() {
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("nul"), "_nul");
+        assert_eq!(safe_name("com1"), "_com1");
+        assert_eq!(safe_name("LPT9."), "_LPT9");
+        assert_eq!(safe_name("Pip. . "), "Pip");
+        assert_eq!(safe_name("...   "), "Creature");
     }
 }

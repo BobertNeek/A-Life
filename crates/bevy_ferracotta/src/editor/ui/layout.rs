@@ -77,6 +77,23 @@ impl Rail {
 fn tool(c: Cmd) -> Act {
     Act::Tool(c)
 }
+fn form_glyph(form: CreatureFormId) -> &'static str {
+    match form {
+        CreatureFormId::Baby => "baby",
+        CreatureFormId::AdultFemale => "adult",
+        CreatureFormId::AdultMale => "male",
+        CreatureFormId::Pregnant => "expecting",
+        CreatureFormId::Elder => "elder",
+    }
+}
+
+fn other_forms_list(source: CreatureFormId) -> String {
+    let mut others: Vec<&str> =
+        CreatureFormId::ALL.into_iter().filter(|&f| f != source).map(CreatureFormId::label).collect();
+    let last = others.pop().unwrap_or_default();
+    format!("{} & {last}", others.join(", "))
+}
+
 fn file(f: FileAction) -> Act {
     tool(Cmd::File(f))
 }
@@ -94,25 +111,30 @@ pub(super) fn layout(
     let mid = l.w * 0.5;
     let bottom = l.h - 88.;
     let t = &state.tools;
-    for (i, (icon, action, tip)) in [
-        ("open", file(FileAction::Open), "Open a blueprint or creature card • Ctrl O"),
-        ("save", file(FileAction::Save), "Save all five forms as JSON • Ctrl S"),
-        ("import", file(FileAction::Blend), "Import a Blender model as a part or a whole creature • Ctrl I"),
-        ("gallery", tool(Cmd::Gallery), "Sculptiary • Starters, saved cards and breeding • G"),
-        (
-            "export_model",
-            file(FileAction::ExportBlend),
-            "Export this form to Blender with its rig and actions • Ctrl E",
-        ),
-        ("glb", file(FileAction::Glb), "Export a rigged GLB for 3D tools and games • Ctrl Shift E"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        l.circle(20. + i as f32 * 70., 15., icon, action, tip);
+    let game = t.shelf.game.as_deref();
+    if game.is_some() {
+        l.circle(20., 15., "check", tool(Cmd::Finish(true)), "Use this creature • Enter");
+        l.circle(90., 15., "close", tool(Cmd::Finish(false)), "Cancel and discard changes");
+    } else {
+        for (i, (icon, action, tip)) in [
+            ("open", file(FileAction::Open), "Open a blueprint or creature card • Ctrl O"),
+            ("save", file(FileAction::Save), "Save all five forms as JSON • Ctrl S"),
+            ("import", file(FileAction::Blend), "Import a Blender model as a part or a whole creature • Ctrl I"),
+            ("gallery", tool(Cmd::Gallery), "Sculptiary • Starters, saved cards and breeding • G"),
+            (
+                "export_model",
+                file(FileAction::ExportBlend),
+                "Export this form to Blender with its rig and actions • Ctrl E",
+            ),
+            ("glb", file(FileAction::Glb), "Export a rigged GLB for 3D tools and games • Ctrl Shift E"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            l.circle(20. + i as f32 * 70., 15., icon, action, tip);
+        }
     }
-    l.panel(mid - 161., 10., 322., 68.);
-    for (i, (icon, tab, tip)) in [
+    let tabs = [
         (
             "hand",
             StudioTab::Sculpt,
@@ -122,10 +144,13 @@ pub(super) fn layout(
         ("test", StudioTab::TestDrive, "Test Drive • Move with WASD. Shift to run. • 3"),
     ]
     .into_iter()
-    .enumerate()
-    {
+    .filter(|(_, tab, _)| game.is_none_or(|g| g.rules.tab(*tab)))
+    .collect::<Vec<_>>();
+    let radius = 64. + (tabs.len() as f32 - 1.) * 48.5;
+    l.panel(mid - radius, 10., radius * 2., 68.);
+    for (i, (icon, tab, tip)) in tabs.into_iter().enumerate() {
         l.add(
-            mid - 135. + i as f32 * 97.,
+            mid - radius + 26. + i as f32 * 97.,
             16.,
             76.,
             56.,
@@ -136,44 +161,71 @@ pub(super) fn layout(
             state.active_tab == tab,
         );
     }
-    for (i, (icon, action, tip)) in [
+    let utilities = [
+        ("help", tool(Cmd::QuickHelp), "Controls for this mode • F1"),
         ("undo", Act::UndoEdit, "Undo • Ctrl Z"),
         ("redo", Act::RedoEdit, "Redo • Ctrl Y"),
         ("photo", file(FileAction::Photo), "Take a clean photo without menus or handles • F12"),
     ]
     .into_iter()
-    .enumerate()
-    {
-        l.circle(l.w - 216. + i as f32 * 70., 15., icon, action, tip);
+    .filter(|(_, a, _)| game.is_none_or(|g| g.allows(a)))
+    .collect::<Vec<_>>();
+    let start = l.w - 6. - utilities.len() as f32 * 70.;
+    for (i, (icon, action, tip)) in utilities.into_iter().enumerate() {
+        l.circle(start + i as f32 * 70., 15., icon, action, tip);
     }
-    l.panel(mid - 225., bottom, 450., 73.);
-    for (i, form) in CreatureFormId::ALL.into_iter().enumerate() {
-        l.add(
-            mid - 213. + 86. * i as f32,
-            bottom + 7.,
-            81.,
-            59.,
-            Shape::Flat,
-            Art::Glyph(["baby", "adult", "male", "expecting", "elder"][i]),
-            Act::SwitchForm(form),
-            format!("Edit {} • Each form keeps its own edits", form.label()),
-            bank.active_form == form,
+    if game.is_none_or(|g| g.rules.forms) {
+        l.panel(mid - 225., bottom, 450., 73.);
+        for (i, form) in CreatureFormId::ALL.into_iter().enumerate() {
+            l.add(
+                mid - 213. + 86. * i as f32,
+                bottom + 7.,
+                81.,
+                59.,
+                Shape::Flat,
+                Art::Glyph(form_glyph(form)),
+                Act::SwitchForm(form),
+                format!("Edit {} • Each form keeps its own edits", form.label()),
+                bank.active_form == form,
+            );
+        }
+    }
+    if state.active_tab != StudioTab::TestDrive {
+        l.circle(
+            l.w - 357.,
+            bottom + 8.,
+            if driver.paused { "play" } else { "pause" },
+            Act::TogglePause,
+            "Pause or resume the preview • P",
         );
     }
     for (i, (icon, act, tip)) in [
+        ("minus", tool(Cmd::Zoom(-1.5)), "Zoom out • Scroll over empty space"),
+        ("plus", tool(Cmd::Zoom(1.5)), "Zoom in • Scroll over empty space"),
         ("frame", tool(Cmd::Frame), "Frame the whole creature • F"),
         ("sun", tool(Cmd::Light), "Cycle studio lighting and backdrop"),
     ]
     .into_iter()
     .enumerate()
     {
-        l.circle(l.w - 147. + 70. * i as f32, bottom + 8., icon, act, tip);
+        l.circle(l.w - 287. + 70. * i as f32, bottom + 8., icon, act, tip);
     }
     let y = (l.h - 528.) * 0.5;
-    l.panel(16., y, 276., 528.);
+    let palette = game.and_then(|m| m.rules.palette.as_deref());
+    let compact = match state.active_tab {
+        StudioTab::Sculpt => true,
+        StudioTab::Paint => true,
+        StudioTab::TestDrive => false,
+    };
+    if !compact {
+        l.panel(16., y, 276., 528.);
+    }
     match state.active_tab {
-        StudioTab::Sculpt => build(&mut l, y, state, bp, registry),
-        StudioTab::Paint => paint(&mut l, y, state, bp),
+        StudioTab::Sculpt => build(&mut l, y, state, bp, registry, bank.active_form),
+        StudioTab::Paint => match palette {
+            Some(colors) => swatches(&mut l, state, &bp.coat, colors),
+            None => paint(&mut l, y, state, bp),
+        },
         StudioTab::TestDrive => test(&mut l, y, state, driver),
     }
     if t.gallery {
@@ -181,6 +233,12 @@ pub(super) fn layout(
     }
     if let Some(path) = &t.import {
         import_options(&mut l, path);
+    }
+    if t.confirm_autogen {
+        confirm_autogen(&mut l, bank.active_form);
+    }
+    if let Some(menu) = game {
+        l.items.retain(|c| c.action.as_ref().is_none_or(|a| menu.allows(a)));
     }
     l.items
 }
@@ -223,13 +281,96 @@ fn import_options(l: &mut Rail, path: &std::path::Path) {
     l.circle(x + 407., y + 20., "close", tool(Cmd::CancelImport), "Cancel import • Esc");
 }
 
-fn build(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, registry: &CreaturePartRegistry) {
+fn game_part(l: &mut Rail, state: &StudioState, id: &str, slot: &game::Slot, x: f32, y: f32) {
+    l.add(
+        x,
+        y,
+        78.,
+        77.,
+        Shape::Tile,
+        Art::Part(id.to_owned()),
+        Act::SelectPart(id.to_owned()),
+        format!("{} • Drag to place", slot.descriptor.display_name),
+        state.placing_part_id.as_deref() == Some(id),
+    );
+}
+
+mod tray;
+use tray::tray;
+
+fn confirm_autogen(l: &mut Rail, form: CreatureFormId) {
+    let x = (l.w - 580.) * 0.5;
+    let y = (l.h - 230.) * 0.5;
+    l.items.push(Cell {
+        rect: l.rect(0., 0., l.w, l.h),
+        shape: Shape::Scrim,
+        art: None,
+        action: None,
+        tip: String::new(),
+        active: false,
+    });
+    l.panel(x, y, 580., 230.);
+    l.items.push(Cell {
+        rect: l.rect(x + 26., y + 32., 76., 76.),
+        shape: Shape::Tile,
+        art: Some(Art::Glyph(form_glyph(form))),
+        action: None,
+        tip: String::new(),
+        active: true,
+    });
+    l.items.push(Cell {
+        rect: l.rect(x + 120., y + 24., 434., 106.),
+        shape: Shape::Flat,
+        art: Some(Art::Prompt {
+            title: "Are you sure?".into(),
+            body: format!(
+                "Rebuild the other 4 forms from {}?\n{} will be overwritten. Undo restores them.",
+                form.label(),
+                other_forms_list(form)
+            ),
+        }),
+        action: None,
+        tip: String::new(),
+        active: false,
+    });
+    l.line(x + 26., y + 144., 528.);
+    l.add(
+        x + 104.,
+        y + 160.,
+        164.,
+        50.,
+        Shape::Tile,
+        Art::Choice { icon: "close", label: "Cancel".into() },
+        tool(Cmd::CancelAutoGen),
+        "Keep all five forms as they are • Esc",
+        false,
+    );
+    l.add(
+        x + 292.,
+        y + 160.,
+        184.,
+        50.,
+        Shape::Tile,
+        Art::Choice { icon: "check", label: format!("Use {}", form.label()) },
+        Act::AutoGenAllForms,
+        format!("Overwrite the other four forms from {} • Enter", form.label()),
+        true,
+    );
+}
+
+fn build(
+    l: &mut Rail,
+    y: f32,
+    state: &StudioState,
+    bp: &CreatureBlueprint,
+    registry: &CreaturePartRegistry,
+    active_form: CreatureFormId,
+) {
     let t = &state.tools;
     let current = bp.attachments.iter().find(|a| Some(a.id) == state.selected_attachment);
     use ferracotta_core::PartCategory as C;
-    let cat = state.active_part_category.as_str();
-    let mine = cat == library::CATEGORY;
     let groups = [
+        (C::Head, "head"),
         (C::Ears, "ear"),
         (C::Mouths, "mouth"),
         (C::Eyes, "eye"),
@@ -243,182 +384,65 @@ fn build(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, regi
         (C::Wings, "wing"),
         (C::Slime, "drop"),
         (C::Body, "torso"),
-        (C::Head, "head"),
         (C::Arms, "arm"),
         (C::Other, "spark"),
     ];
-    let (columns, pitch) = if mine { (4, 63.25) } else { (3, 85.) };
-    for (i, (category, glyph)) in groups.into_iter().take(columns * 4).enumerate() {
-        let name = if category == C::Slime { STARTER_PART_CATEGORIES[10] } else { category.title() };
-        let (action, tip, active) = if mine {
-            let selected = t.shelf.filter == Some(category);
-            let tip =
-                if selected { "Show all of My Parts".to_owned() } else { format!("My Parts • {}", category.title()) };
-            (tool(Cmd::Filter(category)), tip, selected)
-        } else {
-            (Act::SelectPartCategory(name.into()), name.into(), cat == name)
-        };
-        l.add(
-            30. + pitch * (i % columns) as f32,
-            y + 14. + 78. * (i / columns) as f32,
-            pitch - 7.,
-            70.,
-            Shape::Tile,
-            Art::Glyph(glyph),
-            action,
-            tip,
-            active,
-        );
-    }
-    l.line(36., y + 333., 236.);
-    l.add(
-        298.,
-        y + 15.,
-        46.,
-        46.,
-        Shape::Button,
-        Art::Glyph("shelf"),
-        Act::SelectPartCategory(if mine { "Ears" } else { library::CATEGORY }.into()),
-        if mine { "Back to the part catalog" } else { "My Parts • Imports and saved shapes" },
-        mine,
-    );
-    l.add(
-        298.,
-        y + 72.,
-        46.,
-        46.,
-        Shape::Button,
-        Art::Glyph("keep"),
-        file(FileAction::SavePart(current.map(|a| a.id))),
-        if current.is_some() {
-            "Keep the selected part with its edits • Ctrl P"
-        } else {
-            "Save the sculpted body as a reusable part • Ctrl P"
-        },
-        false,
-    );
-    let group = if matches!(cat, "Tails" | "Wings") { "Tails & Wings" } else { cat };
-    let custom = |name: &str| !STARTER_PART_CATEGORIES.contains(&name);
-    if !mine && registry.catalog.iter().any(|d| custom(&d.category)) {
-        l.add(
-            298.,
-            y + 254.,
-            46.,
-            46.,
-            Shape::Button,
-            Art::Glyph("cube"),
-            Act::SelectPartCategory("Custom".into()),
-            "Game parts • Browse all custom categories",
-            cat == "Custom",
-        );
-    }
-    let choices = || {
-        registry.catalog.iter().filter(|d| match cat {
-            library::CATEGORY => false,
-            "Custom" => custom(&d.category),
-            "Tails" => d.category == group && d.default_role == ferracotta_core::PartRole::Tail,
-            "Wings" => d.category == group && d.default_role != ferracotta_core::PartRole::Tail,
-            _ => d.category == group,
-        })
-    };
-    let last = if cat == library::CATEGORY { t.shelf.last } else { choices().count().saturating_sub(1) / 6 };
-    let page = t.parts_page.min(last);
-    if last > 0 {
-        for (i, (glyph, dest, tip)) in [
-            ("back", page.checked_sub(1).unwrap_or(last), "Previous parts"),
-            ("next", (page + 1) % (last + 1), "More parts"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            l.add(
-                298.,
-                y + 365. + i as f32 * 64.,
-                46.,
-                46.,
-                Shape::Button,
-                Art::Glyph(glyph),
-                tool(Cmd::Browse(dest)),
-                tip,
-                false,
-            );
+    if let Some(menu) = t.shelf.game.as_ref().filter(|m| m.slots.len() <= 12) {
+        // A game that offers a handful of cosmetics needs no category navigation.
+        let n = menu.slots.len();
+        if n > 0 {
+            let cols = match n {
+                1 => 1,
+                2 | 4 => 2,
+                _ => 3,
+            };
+            let w = (cols as f32) * 85. + 21.;
+            let h = (n.div_ceil(cols) as f32) * 84. + 21.;
+            let top = (l.h - h) * 0.5;
+            l.panel(16., top, w, h);
+            for (i, (id, slot)) in menu.slots.iter().enumerate() {
+                game_part(l, state, id, slot, 30. + (i % cols) as f32 * 85., top + 14. + (i / cols) as f32 * 84.);
+            }
         }
-    }
-    if cat == library::CATEGORY {
-        for (i, tile) in t.shelf.tiles.iter().enumerate() {
-            l.add(
-                30. + 85. * (i % 3) as f32,
-                y + 347. + 84. * (i / 3) as f32,
-                78.,
-                77.,
-                Shape::Tile,
-                Art::Portrait(tile.icon.clone()),
-                Act::SelectPart(tile.key.clone()),
-                tile.item.part.design.tag.as_ref().map_or_else(
-                    || format!("{} • Drag onto a creature or click to place", tile.item.name),
-                    |t| format!("{} • {} • {} • Drag to place", t.label, t.category.title(), t.kind),
-                ),
-                state.placing_part_id.as_deref() == Some(tile.key.as_str()),
-            );
-        }
-        if t.shelf.tiles.is_empty() {
-            l.add(
-                75.,
-                y + 357.,
-                158.,
-                130.,
-                Shape::Tile,
-                Art::Glyph("import"),
-                file(FileAction::Blend),
-                "Import a Blender part or a creature • Ctrl I",
-                false,
-            );
-        }
-    }
-    for (i, d) in choices().skip(6 * page).take(6).enumerate() {
-        l.add(
-            30. + 85. * (i % 3) as f32,
-            y + 347. + 84. * (i / 3) as f32,
-            78.,
-            77.,
-            Shape::Tile,
-            Art::Part(d.id.clone()),
-            Act::SelectPart(d.id.clone()),
-            format!("{} • Drag onto the body or click to place", d.display_name),
-            state.placing_part_id.as_deref() == Some(d.id.as_str()) || current.is_some_and(|a| a.part_id == d.id),
-        );
+    } else {
+        tray(l, y, state, registry, current, &groups);
     }
     let paired = current.map_or(t.pair, |a| a.symmetry == SymmetryMode::BilateralX);
     l.rail(vec![
         (
             "move",
             tool(Cmd::Edit(Tool::Move)),
-            "Move • Alt drag copies. Drag clear of the body or back to the catalog to delete.",
+            "Move • Drag parts, limb joints, or spine sections. Click a body section to shape it.",
             t.edit == Tool::Move,
         ),
-        ("rotate", tool(Cmd::Edit(Tool::Rotate)), "Rotate along three axes • Tab", t.edit == Tool::Rotate),
+        (
+            "rotate",
+            tool(Cmd::Edit(Tool::Rotate)),
+            "Rotate • Select a part, then drag a ring or click an arrow • R or Tab",
+            t.edit == Tool::Rotate,
+        ),
         (
             "scale",
             tool(Cmd::Edit(Tool::Size)),
-            "Resize • Mint for overall size. Colored arrows stretch one axis.",
+            "Resize • S • Mint for overall size. Blue grips change limb thickness.",
             t.edit == Tool::Size,
         ),
         (
             "morph",
             tool(Cmd::Edit(Tool::Morph)),
-            "Reshape • Bend, flare and twist the selected part.",
+            "Reshape • M • Bend, flare and twist the selected part.",
             t.edit == Tool::Morph,
         ),
         (
             "spine",
             tool(Cmd::Edit(Tool::Body)),
-            "Body • Drag the spine or lift the whole torso. Pull the end arrows to extend.",
+            "Body • Full spine skeleton, end grow arrows, torso lift, and click-through accessories • B",
             t.edit == Tool::Body,
         ),
         (
             if paired { "mirror" } else { "sides" },
             if current.is_some() { Act::CycleSelectedSymmetry } else { tool(Cmd::TogglePair) },
-            "Symmetry • X cycles modes. Hold A to place or move one side independently.",
+            "Symmetry • Toggle paired placement or cycle the selection’s symmetry • X",
             paired,
         ),
         ("clone", Act::DuplicateSelectedPart, "Duplicate selection • Ctrl D", false),
@@ -428,48 +452,103 @@ fn build(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, regi
             "Remove selection • Delete",
             false,
         ),
-        ("spark", tool(Cmd::ToggleExtras), "More shape tools", t.extras),
+        ("spark", tool(Cmd::ToggleExtras), "Drag options • Separate a pair, copy, move freely or join limbs", t.extras),
     ]);
-    let bottom = l.h - 80.;
+    // Leave a gap between single-creature actions and the two-parent group.
+    // The life-stage panel starts 225 units left of center.
+    let pitch = ((l.w * 0.5 - 225. - 35.) / 7.).min(70.);
+    let size = pitch * 0.86;
+    let bottom = l.h - 51. - size * 0.5;
+    let dna_tip = format!("Regenerate other forms from {} • Confirms first", active_form.label());
     for (i, (icon, act, tip)) in [
         ("cube", tool(Cmd::Gallery), "Sculptiary • Starter bodies and saved creatures • G"),
-        ("random", Act::MutateSlight, "Randomize proportions and colors"),
-        ("dna", Act::AutoGenAllForms, "Regenerate the four alternate forms from the adult female • Undo restores them"),
+        ("random", Act::MutateSlight, "Randomize shape and colors from the same design"),
+        ("dna", tool(Cmd::PromptAutoGen), dna_tip.as_str()),
         ("export", file(FileAction::Card), "Export a shareable PNG creature card"),
     ]
     .into_iter()
     .enumerate()
     {
-        l.circle(20. + 70. * i as f32, bottom, icon, act, tip);
+        l.add(20. + pitch * i as f32, bottom, size, size, Shape::Button, Art::Glyph(icon), act, tip, false);
     }
-    if t.extras || t.edit == Tool::Body {
-        let tools = if current.is_some_and(|a| a.limb_chain.is_some()) {
-            vec![
+    for (i, (glyph, cmd, tip)) in FAMILY.into_iter().enumerate() {
+        let (art, active) = family_icon(t, cmd, glyph);
+        l.add(30. + pitch * (4 + i) as f32, bottom, size, size, Shape::Button, art, tool(cmd), tip, active);
+    }
+    use tools::DragMode as Drag;
+    let limb = current.is_some_and(|a| a.limb_chain.is_some());
+    let mut options = Vec::new();
+    if t.extras {
+        if matches!(t.edit, Tool::Move | Tool::Body) {
+            options.extend([
+                ("sides", tool(Cmd::Drag(Drag::Separate)), "Drag one side away from its partner • A"),
+                ("clone", tool(Cmd::Drag(Drag::Copy)), "Drag to make a copy • Alt"),
+                (
+                    "grab",
+                    tool(Cmd::Drag(Drag::Free)),
+                    if t.edit == Tool::Body {
+                        "Drag a spine point sideways • Shift"
+                    } else {
+                        "Drag a part off the surface • Shift"
+                    },
+                ),
+            ]);
+            if t.edit == Tool::Body {
+                options.push((
+                    "chain",
+                    tool(Cmd::Drag(Drag::Join)),
+                    "Split a limb at a joint and drop it on another joint • Ctrl",
+                ));
+            }
+        }
+        if current.is_some() {
+            options.extend([
+                ("rotate", tool(Cmd::Flip), "Flip handedness or bend direction • Ctrl F"),
+                ("mirror", tool(Cmd::MirrorAcross), "Move to the other side"),
+                ("plus", Act::ScaleSelectedPart(0.12), "Grow the part • ]"),
+                ("minus", Act::ScaleSelectedPart(-0.12), "Shrink the part • ["),
+            ]);
+        } else if t.edit == Tool::Body {
+            options.extend([
+                ("plus", Act::InflateNode(0.025), "Thicken the selected spine point • ]"),
+                ("minus", Act::InflateNode(-0.025), "Thin the selected spine point • ["),
+            ]);
+        }
+    } else if t.edit == Tool::Rotate {
+        let step = std::f32::consts::PI / 12.;
+        options.extend([
+            ("up", Act::RotateSelectedPart([-step, 0., 0.]), "Pitch up 15°"),
+            ("down", Act::RotateSelectedPart([step, 0., 0.]), "Pitch down 15°"),
+            ("back", Act::RotateSelectedPart([0., -step, 0.]), "Turn left 15°"),
+            ("next", Act::RotateSelectedPart([0., step, 0.]), "Turn right 15°"),
+            ("undo", Act::RotateSelectedPart([0., 0., step]), "Roll counterclockwise 15°"),
+            ("redo", Act::RotateSelectedPart([0., 0., -step]), "Roll clockwise 15°"),
+            ("target", tool(Cmd::Drag(Drag::Snap)), "Snap the rings to 15° steps • Shift"),
+        ]);
+    } else if t.edit == Tool::Body {
+        if limb {
+            options.extend([
                 ("plus", Act::AdjustLimbLength(0.025), "Lengthen"),
                 ("minus", Act::AdjustLimbLength(-0.025), "Shorten"),
-                ("size", Act::AdjustLimbThickness(0.008), "Thicker joints"),
-                ("trim", Act::AdjustLimbThickness(-0.008), "Thinner joints"),
+                ("thicker", Act::AdjustLimbThickness(0.008), "Thicker joints"),
+                ("thinner", Act::AdjustLimbThickness(-0.008), "Thinner joints"),
                 ("cross", Act::FlipLimbKnee, "Reverse knee or elbow"),
                 ("paw", Act::CycleEndEffector, "Change hand, foot or tail tip"),
-                ("rotate", tool(Cmd::Flip), "Flip the selected limb • Ctrl F"),
-            ]
-        } else if current.is_some() && t.edit != Tool::Body {
-            vec![
-                ("rotate", tool(Cmd::Flip), "Flip handedness • Ctrl F"),
-                ("mirror", tool(Cmd::MirrorAcross), "Move to other side"),
-                ("back", Act::RotateSelectedPart([0., -0.15, 0.]), "Turn left"),
-                ("next", Act::RotateSelectedPart([0., 0.15, 0.]), "Turn right"),
-            ]
+                ("chain", tool(Cmd::Drag(Drag::Join)), "Split a limb at a joint and drop it on another joint • Ctrl"),
+            ]);
         } else {
-            vec![
-                ("hand", Act::SculptMode, "Return to spine editing"),
-                ("plus", Act::AddSpineNode, "Insert a vertebra"),
-                ("minus", Act::RemoveSpineNode, "Remove a vertebra"),
-            ]
-        };
-        let h = tools.len() as f32 * 56.;
+            options.extend([
+                ("plus", Act::AddSpineNode, "Insert a vertebra • Insert"),
+                ("minus", Act::RemoveSpineNode, "Remove a vertebra • Delete"),
+                ("grab", tool(Cmd::Drag(Drag::Free)), "Drag a spine point sideways • Shift"),
+            ]);
+        }
+    }
+    if !options.is_empty() {
+        let h = options.len() as f32 * 56.;
         l.panel(l.w - 166., (l.h - h) * 0.5 - 8., 64., h + 16.);
-        for (i, (icon, act, tip)) in tools.into_iter().enumerate() {
+        for (i, (icon, act, tip)) in options.into_iter().enumerate() {
+            let active = matches!(act, Act::Tool(Cmd::Drag(mode)) if t.modifier == Some(mode));
             l.add(
                 l.w - 160.,
                 (l.h - h) * 0.5 + 56. * i as f32,
@@ -479,57 +558,13 @@ fn build(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, regi
                 Art::Glyph(icon),
                 act,
                 tip,
-                false,
+                active,
             );
         }
     }
 }
 
-fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
-    let t = &state.tools;
-    let part = bp.attachments.iter().find(|a| Some(a.id) == state.selected_attachment && t.part_paint);
-    let coat = part.map_or(bp.coat, |a| a.design.coat(&bp.coat));
-    for (i, theme) in COAT_THEMES.iter().enumerate() {
-        l.add(
-            29. + 50.5 * (i % 5) as f32,
-            y + 13. + 48. * (i / 5) as f32,
-            46.,
-            45.,
-            Shape::Flat,
-            Art::Ball(i),
-            Act::ApplyTheme(i),
-            theme.label,
-            bp.coat == theme.coat,
-        );
-    }
-    l.line(35., y + 114., 238.);
-    for (i, surface) in SurfaceTexture::ALL.into_iter().enumerate() {
-        l.add(
-            29. + 42. * (i % 6) as f32,
-            y + 124. + 48. * (i / 6) as f32,
-            39.,
-            45.,
-            Shape::Tile,
-            Art::Surface(i),
-            Act::SetSurface(surface),
-            surface.label(),
-            surface == coat.surface,
-        );
-    }
-    for (i, pattern) in CoatPattern::ALL.into_iter().enumerate() {
-        l.add(
-            30. + 62.5 * (i % 4) as f32,
-            y + 231. + 53. * (i / 4) as f32,
-            59.,
-            49.,
-            Shape::Flat,
-            Art::Pattern(i),
-            Act::SetPattern(pattern),
-            pattern.label(),
-            pattern == coat.pattern,
-        );
-    }
-    l.line(35., y + 342., 238.);
+fn channels(l: &mut Rail, y: f32, state: &StudioState, coat: &CoatAppearance) {
     for (i, (channel, rgb)) in [
         (PaintChannel::Primary, coat.primary_rgb),
         (PaintChannel::Secondary, coat.secondary_rgb),
@@ -541,7 +576,7 @@ fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     {
         l.add(
             30. + 62.5 * i as f32,
-            y + 351.,
+            y,
             58.,
             45.,
             Shape::Tile,
@@ -551,100 +586,37 @@ fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
             state.paint_channel == channel,
         );
     }
-    if t.picker {
+}
+
+fn swatches(l: &mut Rail, state: &StudioState, coat: &CoatAppearance, palette: &[[u8; 3]]) {
+    let h = 88. + palette.len().div_ceil(4) as f32 * 52.;
+    let y = (l.h - h) * 0.5;
+    l.panel(16., y, 276., h);
+    channels(l, y + 14., state, coat);
+    l.line(35., y + 68., 238.);
+    for (i, &c) in palette.iter().enumerate() {
         l.add(
-            29.,
-            y + 400.,
-            249.,
-            82.,
-            Shape::Flat,
-            Art::Spectrum,
-            tool(Cmd::SetColor(t.paint)),
-            "Drag to set hue and saturation",
+            30. + 62.5 * (i % 4) as f32,
+            y + 78. + 52. * (i / 4) as f32,
+            58.,
+            45.,
+            Shape::Tile,
+            Art::Swatch(c),
+            Act::PickSwatch(c),
+            format!("{} • #{:02X}{:02X}{:02X}", state.paint_channel.label(), c[0], c[1], c[2]),
             false,
-        );
-        l.add(
-            29.,
-            y + 483.,
-            249.,
-            34.,
-            Shape::Flat,
-            Art::Value,
-            tool(Cmd::SetColor(t.paint)),
-            "Drag to set brightness",
-            false,
-        );
-    } else {
-        for (i, &rgb) in COLOR_SWATCHES.iter().enumerate() {
-            l.add(
-                30. + 42. * (i % 6) as f32,
-                y + 400. + 39. * (i / 6) as f32,
-                37.,
-                37.,
-                Shape::Flat,
-                Art::Swatch(rgb),
-                tool(Cmd::SetColor(rgb)),
-                format!("Color  #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-                t.paint == rgb,
-            );
-        }
-    }
-    let mut tools = vec![
-        ("body", tool(Cmd::Brush(None)), "Whole coat", t.brush.is_none() && !t.part_paint),
-        ("target", tool(Cmd::PartPaint), "Part finish • Click a part, then choose a swatch or texture", t.part_paint),
-    ];
-    for (icon, kind, tip) in [
-        ("brush", BrushKind::Color, "Brush color onto the body"),
-        ("wet", BrushKind::Wet, "Paint wet skin"),
-        ("sun", BrushKind::Dry, "Dry wet skin"),
-        ("trim", BrushKind::Trim, "Trim fur"),
-        ("fur", BrushKind::Grow, "Restore fur"),
-        ("wing", BrushKind::Comb, "Comb fur along your stroke"),
-    ] {
-        tools.push((icon, tool(Cmd::Brush(Some(kind))), tip, t.brush == Some(kind)));
-    }
-    tools.push(("mirror", tool(Cmd::StampPair), "Mirror brush strokes", t.brush_pair));
-    tools.push(("clear", tool(Cmd::ClearPaint), "Clear local strokes or selected part finish", false));
-    l.rail(tools);
-    for (i, (name, cmd, tip)) in [
-        ("palette", Cmd::CustomColor, "Full color picker"),
-        ("pick", Cmd::PickColor, "Sample color from the creature"),
-        ("minus", Cmd::BrushSize(0.8), "Smaller brush"),
-        ("plus", Cmd::BrushSize(1.25), "Larger brush"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        l.circle(20. + 70. * i as f32, l.h - 80., name, tool(cmd), tip);
-    }
-    l.panel(l.w - 166., l.h * 0.5 - 252., 63., 504.);
-    for (i, (ico, action, label)) in [
-        ("plus", Act::AdjustFluff(0.08), "Longer fur"),
-        ("fur", tool(Cmd::Brush(Some(BrushKind::Grow))), "Restore fur"),
-        ("minus", Act::AdjustFluff(-0.08), "Shorter fur"),
-        ("plus", Act::AdjustDensity(0.08), "Denser markings"),
-        ("spots", Act::SetPattern(CoatPattern::Spotted), "Spots"),
-        ("minus", Act::AdjustDensity(-0.08), "Fewer markings"),
-        ("plus", Act::AdjustBellyPatch(0.08), "Expand belly marking"),
-        ("belly", Act::ToggleWhiteBelly, "Toggle white belly"),
-        ("minus", Act::AdjustBellyPatch(-0.08), "Reduce belly marking"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        l.add(
-            l.w - 161.,
-            l.h * 0.5 - 241. + i as f32 * 54.,
-            53.,
-            47.,
-            Shape::Flat,
-            Art::Glyph(ico),
-            action,
-            label,
-            ico == "belly" && coat.belly_patch >= 0.45,
         );
     }
 }
+
+mod paint;
+use paint::paint;
+
+const FAMILY: [(&str, Cmd, &str); 3] = [
+    ("parent_left", Cmd::Parent(0), "Choose first parent"),
+    ("parent_right", Cmd::Parent(1), "Choose second parent"),
+    ("love", Cmd::Breed, "Create a child from both parents"),
+];
 
 fn family_icon(t: &tools::Tools, action: Cmd, glyph: &'static str) -> (Art, bool) {
     let Cmd::Parent(index) = action else { return (Art::Glyph(glyph), false) };
@@ -694,15 +666,15 @@ fn test(l: &mut Rail, y: f32, state: &StudioState, driver: &CreatureAnimationDri
         false,
     );
     l.line(34., y + 326., 240.);
-    for (i, (name, e)) in [
-        ("idle", CreatureExpression::Neutral),
-        ("happy", CreatureExpression::Happy),
-        ("tired", CreatureExpression::Tired),
-        ("afraid", CreatureExpression::Afraid),
-        ("hurt", CreatureExpression::Pained),
-        ("curious", CreatureExpression::Curious),
-        ("hungry", CreatureExpression::Hungry),
-        ("spark", CreatureExpression::Energized),
+    for (i, (name, e, label)) in [
+        ("idle", CreatureExpression::Neutral, "Calm"),
+        ("happy", CreatureExpression::Happy, "Happy"),
+        ("tired", CreatureExpression::Tired, "Tired"),
+        ("afraid", CreatureExpression::Afraid, "Afraid"),
+        ("hurt", CreatureExpression::Pained, "Hurt"),
+        ("curious", CreatureExpression::Curious, "Curious"),
+        ("hungry", CreatureExpression::Hungry, "Hungry"),
+        ("spark", CreatureExpression::Energized, "Excited"),
     ]
     .into_iter()
     .enumerate()
@@ -715,13 +687,14 @@ fn test(l: &mut Rail, y: f32, state: &StudioState, driver: &CreatureAnimationDri
             Shape::Flat,
             Art::Glyph(name),
             tool(Cmd::Emotion(e)),
-            format!("Expression • {e:?}"),
+            format!("Expression • {label}"),
             driver.expression == e,
         );
     }
     let t = &state.tools;
     l.rail(vec![
-        ("mountain", tool(Cmd::Arena), "Explore the arena • WASD, Shift to run, Space to jump", t.arena),
+        ("mountain", tool(Cmd::Arena), "Explore the arena • Click a destination or use WASD", t.arena),
+        ("run", tool(Cmd::Sprint), "Run to clicked destinations • Shift", t.sprint),
         ("baby", tool(Cmd::Companion), "Show a youngster that follows and imitates", t.companion),
         ("dance", tool(Cmd::Dance), "Dance", t.dance),
         ("sing", tool(Cmd::Sing), "Singing pose", t.sing),
@@ -729,18 +702,7 @@ fn test(l: &mut Rail, y: f32, state: &StudioState, driver: &CreatureAnimationDri
         (if driver.paused { "play" } else { "pause" }, Act::TogglePause, "Pause or resume", driver.paused),
         ("target", tool(Cmd::Home), "Return to the center", false),
     ]);
-    for (i, (name, action, tip)) in [
-        ("parent_left", Cmd::Parent(0), "Choose first parent"),
-        ("parent_right", Cmd::Parent(1), "Choose second parent"),
-        ("love", Cmd::Breed, "Create a child from the two chosen creatures"),
-        ("export", Cmd::File(FileAction::Card), "Share as a PNG card"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (art, active) = family_icon(t, action, name);
-        l.add(20. + 70. * i as f32, l.h - 80., 58., 58., Shape::Button, art, tool(action), tip, active);
-    }
+    l.circle(20., l.h - 80., "export", file(FileAction::Card), "Share as a PNG card");
 }
 
 fn gallery(l: &mut Rail, state: &StudioState) {
@@ -752,71 +714,114 @@ fn gallery(l: &mut Rail, state: &StudioState) {
         tip: String::new(),
         active: false,
     });
-    let x = l.w * 0.5 - 308.;
-    let y = l.h * 0.5 - 248.;
     let t = &state.tools;
-    l.panel(x, y, 616., 496.);
-    for (i, starter) in files::STARTERS.iter().enumerate() {
-        let title = starter.label;
-        l.add(
-            x + 18. + 88. * i as f32,
-            y + 20.,
-            82.,
-            100.,
-            Shape::Tile,
-            Art::Plan(i),
-            tool(Cmd::Shape(i)),
-            t.parent.map_or_else(|| title.to_owned(), |k| format!("Use {title} as parent {}", k + 1)),
-            false,
-        );
+    if let Some(entry) = &t.rename {
+        let x = (l.w - 704.) * 0.5;
+        let y = (l.h - 106.) * 0.5;
+        l.panel(x, y, 704., 106.);
+        l.items.push(Cell {
+            rect: l.rect(x + 20., y + 21., 510., 64.),
+            shape: Shape::Tile,
+            art: Some(Art::Name(entry.display(32))),
+            action: None,
+            tip: "Type a name for all five forms • Ctrl A to replace".into(),
+            active: entry.replace,
+        });
+        l.circle(x + 548., y + 24., "check", tool(Cmd::EndName(true)), "Keep this name • Enter");
+        l.circle(x + 626., y + 24., "close", tool(Cmd::EndName(false)), "Cancel renaming • Esc");
+        return;
     }
-    l.circle(x + 547., y + 26., "close", tool(Cmd::Gallery), "Close Sculptiary • Esc");
-    l.line(x + 22., y + 137., 570.);
+    let tip =
+        |name: &str| t.parent.map_or_else(|| format!("Open {name}"), |k| format!("Use {name} as parent {}", k + 1));
+    // Keep a separate start-from-scratch button. The main shelf contains
+    // finished examples; the alternate shelf keeps older body plans available.
+    let mut plans = Vec::new();
+    let mut blank = None;
+    for (i, plan) in files::STARTERS.iter().enumerate() {
+        if plan.id == "blank" {
+            blank = Some(i);
+            continue;
+        }
+        let featured = matches!(plan.id, "kilnivore" | "ripple");
+        if featured != t.plans {
+            plans.push((Art::Plan(i), tool(Cmd::Shape(i)), tip(plan.label)));
+        }
+    }
+    if !t.plans {
+        for (index, card) in t.shelf.examples.iter().enumerate() {
+            let at = if index < 2 { (index + 1).min(plans.len()) } else { plans.len() };
+            plans.insert(at, (Art::Portrait(card.icon.clone()), file(FileAction::Example(card.id)), tip(&card.name)));
+        }
+    }
+    let rows = t.cards.len().min(10).div_ceil(5);
+    // The same button switches shelves in both directions. Keep it still.
+    let shelf_size = (2 + t.shelf.examples.len()).max(files::STARTERS.len().saturating_sub(3));
+    let width = (shelf_size as f32 * 146. + 198.).clamp(804., 1180.);
+    let height = 280. + rows as f32 * 136.;
+    let x = (l.w - width) * 0.5;
+    let y = (l.h - height) * 0.5;
+    l.panel(x, y, width, height);
+    if let Some(index) = blank {
+        l.circle(x + 22., y + 26., "spine", tool(Cmd::Shape(index)), "Start from scratch with a bare spine");
+    }
+    l.add(
+        x + 22.,
+        y + 98.,
+        58.,
+        58.,
+        Shape::Button,
+        Art::Glyph(if t.plans { "gallery" } else { "cube" }),
+        tool(Cmd::Plans),
+        if t.plans { "Show featured creatures" } else { "Browse basic body plans" },
+        t.plans,
+    );
+    l.items.push(Cell {
+        rect: l.rect(x + 100., y + 24., 1.6, 133.),
+        shape: Shape::Divider,
+        art: None,
+        action: None,
+        tip: String::new(),
+        active: false,
+    });
+    let pitch = ((width - 198.) / plans.len().max(1) as f32).min(146.);
+    let tile = pitch - 8.;
+    let left = x + 10. + (width - pitch * plans.len() as f32) * 0.5;
+    for (i, (art, action, tip)) in plans.into_iter().enumerate() {
+        l.add(left + i as f32 * pitch + 4., y + 91. - tile * 0.5, tile, tile, Shape::Tile, art, action, tip, false);
+    }
+    l.circle(x + width - 73., y + 18., "close", tool(Cmd::Gallery), "Close Sculptiary • Esc");
+    l.line(x + 24., y + 179., width - 48.);
     for (index, card) in t.cards.iter().enumerate().skip(t.page * 10).take(10) {
         let i = index % 10;
-        let tip = if let Some(k) = t.parent {
-            format!("Use {} as parent {}", card.title, k + 1)
-        } else {
-            format!("Open {}", card.title)
-        };
         l.add(
-            x + 20. + 116. * (i % 5) as f32,
-            y + 154. + 119. * (i / 5) as f32,
-            108.,
-            108.,
+            x + (width - 680.) * 0.5 + 136. * (i % 5) as f32 + 6.,
+            y + 194. + 136. * (i / 5) as f32,
+            124.,
+            124.,
             Shape::Tile,
             Art::Portrait(card.icon.clone()),
             file(FileAction::Choose(index + files::STARTERS.len())),
-            tip,
+            tip(&card.title),
             false,
         );
     }
-    if t.cards.is_empty() {
-        l.add(
-            x + 235.,
-            y + 188.,
-            146.,
-            146.,
-            Shape::Tile,
-            Art::Glyph("save"),
-            file(FileAction::Stash),
-            "Save your first creature to the Sculptiary",
-            false,
-        );
+    let mut actions = vec![
+        ("open", Cmd::File(FileAction::Open), "Open a blueprint or creature card"),
+        ("rename", Cmd::Name, "Rename the current creature • F2"),
+        ("save", Cmd::File(FileAction::Stash), "Add all five forms to the Sculptiary"),
+    ];
+    actions.extend(FAMILY);
+    actions.push(("export", Cmd::File(FileAction::Card), "Export an editable creature card PNG"));
+    if t.cards.len() > 10 {
+        actions.insert(0, ("back", Cmd::Page(-1), "Previous page"));
+        actions.push(("next", Cmd::Page(1), "Next page"));
     }
-    for (i, (glyph, cmd, tip)) in [
-        ("back", Cmd::Page(-1), "Previous page"),
-        ("next", Cmd::Page(1), "Next page"),
-        ("save", Cmd::File(FileAction::Stash), "Add all forms to the Sculptiary"),
-        ("parent_left", Cmd::Parent(0), "Choose first parent"),
-        ("parent_right", Cmd::Parent(1), "Choose second parent"),
-        ("love", Cmd::Breed, "Create child"),
-        ("export", Cmd::File(FileAction::Card), "Export PNG card"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let left = x + (width - 86. * actions.len() as f32) * 0.5;
+    for (i, (glyph, cmd, tip)) in actions.into_iter().enumerate() {
         let (icon, active) = family_icon(t, cmd, glyph);
-        l.add(x + 26. + 82. * i as f32, y + 412., 65., 63., Shape::Tile, icon, tool(cmd), tip, active);
+        l.add(left + 11. + 86. * i as f32, y + height - 82., 64., 64., Shape::Tile, icon, tool(cmd), tip, active);
     }
 }
+
+#[cfg(test)]
+mod tests;

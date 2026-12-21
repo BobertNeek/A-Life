@@ -52,6 +52,7 @@ pub(super) fn backdrop(style: &StudioTheme, light: usize) -> Image {
             mix(style.halo, [30, 111, 118], 0.8),
             mix(style.floor, [24, 67, 85], 0.78),
         ),
+        3 => ([59, 59, 59], [157, 157, 157], [84, 84, 84]),
         _ => (style.backdrop, style.halo, style.floor),
     };
     let (wall, halo, floor) = (v(wall), v(halo), v(floor));
@@ -86,7 +87,7 @@ pub(in crate::editor) struct Tint(pub fn(&StudioTheme) -> Rgb);
 
 pub(in crate::editor) fn apply(
     style: Res<StudioTheme>,
-    mut clear: ResMut<ClearColor>,
+    mut cameras: Query<&mut Camera, With<StudioCamera>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     backgrounds: Query<&Backdrop>,
@@ -95,7 +96,9 @@ pub(in crate::editor) fn apply(
     if !style.is_changed() {
         return;
     }
-    clear.0 = theme::rgb(style.backdrop);
+    for mut camera in &mut cameras {
+        camera.clear_color = ClearColorConfig::Custom(theme::rgb(style.backdrop));
+    }
     for bg in &backgrounds {
         for (i, handle) in bg.0.iter().enumerate() {
             if let Some(mut material) = materials.get_mut(handle) {

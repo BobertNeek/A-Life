@@ -16,7 +16,10 @@ pub(super) struct View {
     pub size: UVec2,
     rgba: Vec<u8>,
     ids: Vec<u32>,
-    centers: Vec<Vec2>,
+    /// Projected corners of each source triangle, for depth painting.
+    tris: Vec<[Vec2; 3]>,
+    /// Theme colors baked into `rgba` and selection tint. A theme change re-renders.
+    backdrop: Option<[Vec3; 4]>,
     pub dirty: bool,
     pub handle: Option<Handle<Image>>,
 }
@@ -25,8 +28,11 @@ impl View {
     pub fn new(draft: &ImportDraft) -> Self {
         let coat = CoatAppearance { primary_rgb: [255; 3], pattern: CoatPattern::Solid, belly_patch: 0., ..default() };
         let mut surface = draft.mesh().bake(&[], &coat);
-        // Keep even a zero-area face's number in the picking buffer.
-        surface.indices = draft.mesh().triangles.iter().flatten().copied().collect();
+        // Keep even a zero-area face's number in the picking buffer. A mesh
+        // that failed to bake has no positions for those indices to name.
+        if !surface.positions.is_empty() {
+            surface.indices = draft.mesh().triangles.iter().flatten().copied().collect();
+        }
         let start = if draft.plan().mode == ImportMode::Part { 0.0 } else { std::f32::consts::PI };
         let mut this = Self {
             surface,
@@ -35,7 +41,8 @@ impl View {
             size: UVec2::ZERO,
             rgba: vec![],
             ids: vec![],
-            centers: vec![],
+            tris: vec![],
+            backdrop: None,
             dirty: true,
             handle: None,
         };
@@ -57,18 +64,29 @@ impl View {
         self.size = UVec2::ZERO;
     }
     pub fn zoom(&mut self, steps: f32, around: Vec2) {
+        if !steps.is_finite() || !around.is_finite() {
+            return;
+        }
         let old = self.camera.zoom;
         self.camera.zoom = (old * 1.16f32.powf(steps)).clamp(0.35, 9.);
-        self.camera.pan = around - (around - self.camera.pan) * (self.camera.zoom / old);
+        // Match pan(), so a later middle-drag does not snap the view.
+        self.camera.pan =
+            (around - (around - self.camera.pan) * (self.camera.zoom / old)).clamp(Vec2::splat(-3.), Vec2::splat(3.));
         self.size = UVec2::ZERO;
+    }
+    #[cfg(test)]
+    pub fn camera(&self) -> (f32, Vec2) {
+        (self.camera.zoom, self.camera.pan)
     }
 
     pub fn project(&mut self, size: Vec2, style: &StudioTheme) {
         let extent = (size * (1400. / size.max_element()).min(1.6)).round().max(Vec2::splat(8.)).as_uvec2();
-        if extent == self.size {
+        let backdrop = [theme::v(style.ink), theme::v(style.halo), theme::v(style.accent), theme::v(style.highlight)];
+        if extent == self.size && self.backdrop == Some(backdrop) {
             return;
         }
         self.size = extent;
+        self.backdrop = Some(backdrop);
         let wh = extent.as_vec2();
         let w = extent.x as usize;
         let h = extent.y as usize;
@@ -83,14 +101,7 @@ impl View {
         for p in &mut preview.points {
             *p = (*p - center) * Vec3::new(scale, -scale, scale) + offset;
         }
-        self.centers = preview
-            .triangles
-            .iter()
-            .map(|tri| {
-                let [x, y, z] = tri.map(|i| preview.points[i].xy());
-                (x + y + z) / 3.
-            })
-            .collect();
+        self.tris = preview.triangles.iter().map(|tri| tri.map(|i| preview.points[i].xy())).collect();
         self.rgba.resize(w * h * 4, 0);
         for (i, pixel) in self.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let uv = Vec2::new((i % w) as f32, (i / w) as f32) / wh;
@@ -106,6 +117,10 @@ impl View {
     }
 
     pub fn pick(&self, uv: Vec2) -> Option<usize> {
+        // `as u32` saturates a negative or NaN coordinate onto pixel 0.
+        if !uv.is_finite() || !uv.cmpge(Vec2::ZERO).all() || !uv.cmplt(Vec2::ONE).all() {
+            return None;
+        }
         let p = (uv * self.size.as_vec2()).as_uvec2();
         if !p.cmplt(self.size).all() {
             return None;
@@ -126,8 +141,16 @@ impl View {
             p.distance_squared(nearest) <= radius * radius
         };
         if through {
-            for (i, &center) in self.centers.iter().enumerate() {
-                if inside(center) {
+            // A large face can span the brush with its centroid outside.
+            // Test the centroid, the corners and the brush inside the face.
+            let contains = |[p, q, r]: [Vec2; 3], x: Vec2| {
+                let side = |u: Vec2, v: Vec2| (v - u).perp_dot(x - u);
+                let (s, t, w) = (side(p, q), side(q, r), side(r, p));
+                (s >= 0. && t >= 0. && w >= 0.) || (s <= 0. && t <= 0. && w <= 0.)
+            };
+            for (i, &tri) in self.tris.iter().enumerate() {
+                let center = (tri[0] + tri[1] + tri[2]) / 3.;
+                if inside(center) || tri.iter().any(|&p| inside(p)) || contains(tri, a) || contains(tri, b) {
                     paint(i);
                 }
             }
@@ -137,7 +160,8 @@ impl View {
         for y in lo.y..hi.y {
             for x in lo.x..hi.x {
                 let id = self.ids[(y * self.size.x + x) as usize];
-                if id != u32::MAX && inside(Vec2::new(x as f32, y as f32)) {
+                // The rasterizer samples pixel centers.
+                if id != u32::MAX && inside(Vec2::new(x as f32 + 0.5, y as f32 + 0.5)) {
                     paint(id as usize)
                 }
             }
@@ -163,9 +187,12 @@ impl View {
                     }
                     let lit = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
                     let lum = lit.dot(Vec3::new(0.27, 0.63, 0.10)) / 255.;
+                    let x = i % w;
                     let edge = g == selected
                         && i >= w
                         && i + w < self.ids.len()
+                        && x > 0
+                        && x + 1 < w
                         && [i - 1, i + 1, i - w, i + w].iter().any(|&j| group(j) != g);
                     let c = if g == selected {
                         if edge {
@@ -179,7 +206,19 @@ impl View {
                     p[..3].copy_from_slice(&c.to_array().map(|x| x as u8));
                 }
             }
-            self.handle = Some(images.add(ui::image(self.size.x, self.size.y, pixels)));
+            let mut pixels = Some(pixels);
+            let reused = self.handle.as_ref().and_then(|h| images.get_mut(h)).is_some_and(|mut img| {
+                let sz = img.texture_descriptor.size;
+                if sz.width == self.size.x && sz.height == self.size.y {
+                    img.data = pixels.take();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !reused {
+                self.handle = Some(images.add(ui::image(self.size.x, self.size.y, pixels.unwrap())));
+            }
             self.dirty = false;
         }
         self.handle.as_ref().unwrap().clone()

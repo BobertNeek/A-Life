@@ -124,6 +124,7 @@ fn sample(
             **camera = Transform::from_xyz(0., 0.7 + 0.87 * d, -2.6 * d).looking_at(Vec3::Y * 0.7, Vec3::Y);
             let tier = match std::env::var("FERRACOTTA_TIER").as_deref() {
                 Ok("studio") => RenderTier::Studio,
+                Ok("interactive") => RenderTier::Interactive,
                 Ok("near") => RenderTier::Near,
                 Ok("mid") => RenderTier::Mid,
                 Ok("far") => RenderTier::Far,

@@ -137,14 +137,21 @@ impl PartTag {
         // Blender names frequently include a character prefix, side suffix
         // and copy number (e.g. "Bear.Body.L.001"). Prefer an anatomical
         // word over an incidental substring such as "ear" in "bear".
-        let mut words = String::with_capacity(label.len());
-        let mut previous_lower = false;
-        for c in label.chars() {
-            if previous_lower && c.is_ascii_uppercase() {
-                words.push(' ');
+        let chars: Vec<char> = label.chars().collect();
+        let mut words = String::with_capacity(label.len() + 4);
+        for (i, &c) in chars.iter().enumerate() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1).copied();
+            if c.is_ascii_uppercase() {
+                let split_camel = prev.is_some_and(|p| p.is_ascii_lowercase());
+                let split_side = prev.is_some_and(|p| matches!(p, 'L' | 'R'))
+                    && (i == 1 || chars.get(i - 2).is_some_and(|pp| !pp.is_ascii_alphabetic()))
+                    && next.is_some_and(|n| n.is_ascii_lowercase());
+                if split_camel || split_side {
+                    words.push(' ');
+                }
             }
             words.push(c.to_ascii_lowercase());
-            previous_lower = c.is_ascii_lowercase();
         }
         let choices: &[(PartCategory, &[&str])] = &[
             (Eyes, &["eye", "pupil", "iris", "lid"]),
@@ -159,7 +166,7 @@ impl PartTag {
             (Feet, &["foot", "feet", "paw", "toe", "hoof", "talon"]),
             (Legs, &["leg", "thigh", "hindlimb", "knee"]),
             (Tails, &["tail", "stinger"]),
-            (Wings, &["wing", "fin", "feather"]),
+            (Wings, &["wing", "fin", "feather", "flipper"]),
             (Slime, &["slime", "droplet", "gel"]),
             (Body, &["body", "chest", "neck", "torso", "belly", "pelvis"]),
         ];
@@ -206,6 +213,9 @@ fn file_prefixes_and_copy_numbers_do_not_steal_the_part_category() {
         ("ear_tip.002", Ears),
         ("Clear Shell", Shells),
         ("EyeLid_R", Eyes),
+        ("LHand", Hands),
+        ("REar", Ears),
+        ("TailFlipper", Wings),
     ] {
         assert_eq!(PartTag::guess(name).category, expected, "{name}");
     }

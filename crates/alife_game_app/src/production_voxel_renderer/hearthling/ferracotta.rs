@@ -63,19 +63,28 @@ fn load(path: &Path) -> Result<Wardrobe, String> {
         return Ok(Wardrobe(vec![Family::new(bp)?]));
     }
     let mut paths = if path.is_dir() {
-        std::fs::read_dir(path)
+        // Preserve family indices in existing JSON libraries, including Studio
+        // bundles that also contain a card and ordinary PNG previews.
+        let (json, cards): (Vec<_>, Vec<_>) = std::fs::read_dir(path)
             .map_err(|e| e.to_string())?
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
-            .collect::<Vec<_>>()
+            .filter(|p| {
+                p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("png"))
+            })
+            .partition(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")));
+        if json.is_empty() {
+            cards
+        } else {
+            json
+        }
     } else {
         vec![path.to_owned()]
     };
     paths.sort();
     if paths.is_empty() || paths.len() > 32 {
-        return Err("Choose a JSON file or a folder containing 1 to 32 Ferracotta JSON files".into());
+        return Err("Choose 1 to 32 Ferracotta JSON blueprints or editable PNG cards".into());
     }
     let mut left = MAX_BYTES;
     let mut families = Vec::new();
@@ -84,11 +93,11 @@ fn load(path: &Path) -> Result<Wardrobe, String> {
         if !f.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("Expected a regular Ferracotta file".into());
         }
-        let mut text = String::new();
-        f.take(left + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
-        left = left.checked_sub(text.len() as u64).ok_or("Ferracotta skins exceed 128 MiB")?;
-        let bp = CreatureBlueprint::from_json(&text).map_err(|e| format!("{} • {e}", file.display()))?;
-        families.push(Family::new(bp)?);
+        let mut bytes = Vec::new();
+        f.take(left + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        left = left.checked_sub(bytes.len() as u64).ok_or("Ferracotta skins exceed 128 MiB")?;
+        let skin = Skin::from_bytes(&bytes).map_err(|e| format!("{} • {e}", file.display()))?;
+        families.push(Family::new(skin.blueprint)?);
     }
     Ok(Wardrobe(families))
 }
@@ -222,6 +231,30 @@ fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_cards_preserve_forms_and_do_not_renumber_json_libraries() {
+        let dir = std::env::temp_dir().join(format!("alife-skins-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let card = dir.join("Nova.PNG");
+        let json = dir.join("Nova.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferracotta/assets/creatures/Nova.png"), &card)
+            .unwrap();
+        let original = Skin::from_file(&card).unwrap().blueprint;
+        assert!(original.variants.is_some());
+        let cards = load(&dir).unwrap();
+        assert_eq!(cards.0[0].adult, original);
+        std::fs::write(&json, original.to_json_pretty().unwrap()).unwrap();
+        std::fs::write(&card, b"\x89PNG\r\n\x1a\n").unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(loaded.0.len(), 1);
+        assert_eq!(loaded.0[0].adult, original);
+        std::fs::remove_file(json).unwrap();
+        assert!(load(&dir).is_err());
+        std::fs::remove_file(card).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn appearance_projection_follows_the_existing_root_without_rewriting_its_identity() {
         use bevy::ecs::system::RunSystemOnce;

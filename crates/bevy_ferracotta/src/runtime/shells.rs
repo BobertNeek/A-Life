@@ -85,6 +85,9 @@ impl RenderCommand<Transparent3d> for DrawLayers {
         }
         // Don't widen the phase's own batch_range. Bevy also uses its length
         // to skip coalesced items while iterating the transparent phase.
+        // Five low bits carry the layer index; the offset must survive the shift.
+        debug_assert!(n <= 32, "fur shell layer count {n} exceeds the 5-bit instance field");
+        debug_assert!(item.batch_range.start < 1 << 27, "mesh instance offset overflows the layer shift");
         let start = item.batch_range.start << 5;
         let instanced = Transparent3d {
             sorting_info: item.sorting_info,

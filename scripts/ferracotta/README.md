@@ -1,10 +1,10 @@
-# Ferracotta
+# Ferracotta 0.2.0
 
 Ferracotta is a free, open-source 3D creature editor and animation toolkit for Bevy 0.20.1. Sculpt a spine, attach parts, paint the surface, then take your creation for a walk. A Rust library, a desktop app and a [command-line interface](CLI.md) share the same editable files.
 
-![Kilnivore in Ferracotta Studio with the parts palette, manipulation tools and five forms.](studio.png)
+![Ferracotta Studio with the parts palette, manipulation tools and five forms.](studio.png)
 
-Meet **Kilnivore**, a clay-eating gremlin with a kiln for a belly. His ears, eyelids, jaw, horns, clawed hands, feet, coiled tail and lit kiln are ordinary editable catalog parts. Try the [original editable card](kilnivore.png), one of five other starters, or a mesh of your own. The included procedural parts, shaders and icons work offline. Blender is optional for model conversion.
+Meet **Kilnivore**, a clay-eating gremlin with a kiln for a belly. His ears, eyelids, jaw, horns, clawed hands, feet, coiled tail and lit kiln are ordinary editable catalog parts. Try the [original editable card](kilnivore.png), one of the other built-in creatures, or a mesh of your own. The included procedural parts, shaders and icons work offline. Blender is optional for model conversion.
 
 ## Run Studio
 
@@ -14,11 +14,11 @@ Install Rust via rustup (the workspace selects 1.100.1), the native build tools 
 cargo run --locked --release --bin ferracotta
 ```
 
-Install both launchers with `cargo install --locked --path crates/bevy_ferracotta`. Use `ferracotta` for terminal commands and `ferracotta-studio` to open a desktop window. Both accept a model, JSON family, PNG card or saved part as their first argument. On Windows you can drop a file onto the Studio executable.
+Install both launchers with `cargo install --locked --path crates/ferracotta`. Use `ferracotta` for terminal commands and `ferracotta-studio` to open a desktop window. Both accept a model, JSON family, PNG card or saved part as their first argument. On Windows you can drop a file onto the Studio executable.
 
 Studio stores its local library under `~/Ferracotta` by default. The `studio` example uses its working directory. Set `FERRACOTTA_HOME` or pass `--library ROOT` to choose another location. The same root works for command-line edits. Back up both `Parts/` and `Sculptiary/`.
 
-The first build compiles Bevy. For a quicker development build omit `--release`. Use a two-button mouse with a wheel. The editor has icon menus. Hover over a tool for its name, gesture or shortcut. Press **G** and choose the last starter to begin with an empty body.
+The first build compiles Bevy. For a quicker development build omit `--release`. Use a two-button mouse with a wheel. The editor has icon menus. Hover over a tool for its name, gesture or shortcut. Press **G** and choose the blank starter to begin with an empty body.
 
 ## Make it yours
 
@@ -28,27 +28,40 @@ The kiln theme and Kilnivore icons are independent. Try `ferracotta --theme neut
 
 | Task | Controls |
 | --- | --- |
-| Orbit, pan, zoom | Right drag, middle drag, wheel over empty space. Ctrl + wheel always zooms. F frames the creature. |
-| Switch modes | 1 builds, 2 paints and 3 opens the movement preview. Esc returns to the previous editing context. |
-| Add a part | Drag a thumbnail onto the body. You can also click a thumbnail and then a socket. Right-click cancels placement. |
-| Reshape the body | Drag the torso in Move mode. B exposes individual vertebrae and two growth arrows. Drag between the nodes to lift the body and extend its legs. Hold Shift to sculpt off the center plane. Insert adds a node. |
-| Reuse parts | The stack icon opens My Parts. Click a category to filter, click it again to clear, or click the stack again for the catalog. Ctrl + P saves the selection, or the sculpted body if nothing is selected. |
-| Resize | Wheel over a part or vertebra. S exposes scale controls. The center grip scales uniformly and colored grips change one axis. Drag shoulder and limb grips for more local changes. |
-| Rotate and reshape | Tab or R shows rotation rings. Hold Shift for 15° steps. M shows part-specific shape handles. Select a vertebra for twist or blend. |
-| Symmetry | A during placement creates one side. A-drag a mirrored part to separate the two sides. X cycles the selected part through single, centered and paired modes. Ctrl + F flips handedness or bend. |
-| Attachments | Move a shoulder by dragging the limb. Select it and drag an orange joint to bend or extend. Drop a hand or foot at the tip to swap it. Ctrl-drag a joint to split or reattach a section. Shift-drag a body accessory to offset it from the surface. |
-| Copy or remove | Alt-drag or Ctrl + D copies a part with its attached ornaments. Drag it clear of the model or back to the palette to remove it. Delete removes the selection. |
-| Paint | Select a coat, pattern, material and pigment channel. Use the palette, color field or eyedropper. Paint the body with color, wetness, drying, trimming, growth and directional comb tools. Brackets resize the brush. Select a part for its own finish and pigment. |
-| Preview | Select an activity or expression. Walk with WASD or the arrow keys, Shift to run, Space to jump. Click a destination in the arena. Try the ramp or enable the juvenile companion. P pauses. |
-| History | Ctrl + Z undoes. Ctrl + Y or Ctrl + Shift + Z redoes. History stays in memory. |
-| Save | Ctrl + S writes a JSON blueprint. Ctrl + Shift + S writes a PNG card with embedded data. Ctrl + O opens either. F12 saves a photo without editing controls. |
-| Exchange | Ctrl + I converts a model. Ctrl + E exports the selected form to Blender. Ctrl + Shift + E writes a rigged GLB without Blender. |
+| Orbit, pan, zoom | Right drag to orbit, even while carrying a part. When your hands are empty, middle drag to pan or scroll over empty space to zoom. Ctrl + wheel zooms over the creature outside placement. The lower right −/+ buttons zoom and F fits the creature. |
+| Switch modes | The hand (1), brush (2) and running creature (3) along the top switch between Build, Paint and Test Drive. Hover any control to see its name. Click ? for help. |
+| Find a part | Each category includes the built-in parts, pieces from the examples and your saved shapes. Choose the grid icon for **All parts** to browse everything. Scroll over the tray or click the arrows below it to change pages. |
+| Add a part | Drag a thumbnail onto the creature, or click it and move the pointer over the surface. Release the left button or left-click to place. Esc cancels. |
+| Adjust a part before placing | Scroll to resize. Hold the wheel button and move left or right to turn the part, up or down to tilt it. The preview stays on its contact point while you turn the part or orbit the creature. |
+| Move parts and limbs | Choose the four arrows on the right. Drag ears, eyes, arms, legs or the head spine directly. Choose Body (B) for full spine and vertebra controls. |
+| Reshape the body | Select the spine on the right (B). Pull an end arrow to extend, drag a vertebra to shape it, or drag the torso between nodes to lift it. Use +/− to insert or remove a vertebra. Enable free dragging to move off the center plane (Shift). |
+| Try variations | In Build, click the dice at the bottom left. Each roll starts from the same design until you edit it. The dice keep the parts and joints, vary proportions together and try a new palette. Rigged, imported and brush-painted bodies keep their shape. Undo steps back one roll. |
+| Breed two creatures | In Build, use the two parent buttons beside the heart at the bottom left. Choose each parent from the Sculptiary or open a file. Click the heart to edit their offspring. Undo restores the previous creature. |
+| Reuse parts | Click the stack to see only **My Parts**. Pick any category to return to the full collection. The arrow into the tray (Ctrl + P) saves the selection, or the sculpted body with nothing selected. |
+| Resize | Scroll over the target or choose Size (S). Drag the mint grip for uniform scale or a colored grip for one axis. Blue grips change joint thickness. |
+| Rotate and reshape | Select Rotate (R or Tab) and a part. Drag the rings, enable the target for 15° snapping (Shift), or click the six arrows for precise steps. Reshape (M) shows the part’s shape handles. Select a vertebra in Body before switching tools to twist or blend it. |
+| Symmetry | Toggle the mirror before placement, or click it on a selection to cycle symmetry (X). Under the spark, choose separate and drag one side of a pair (A). The flip button reverses handedness or bend (Ctrl + F). |
+| Pose a limb | In Move, Shape or Body, drag a hand or foot directly or grab its mint cross. Drag a gold elbow or knee to bend the limb while keeping the tip in place. Orbit and drag again to adjust depth. Scroll over a joint to resize it. |
+| Move a limb | In Move, Shape or Body, drag the shoulder or hip. Under the spark, choose free dragging to move an entire limb (Shift), or the chain to split and reattach a section (Ctrl). The same free drag option in Move offsets accessories from the surface. Click the active option again to turn it off. |
+| Swap hands or feet | Pick an arm or foot in the tray and aim at a wrist or ankle ring. The new tip appears on the limb before you let go. Turn off the mirror first to replace only one side. |
+| Copy or remove | Click the overlapping squares (Ctrl + D) to duplicate the selection with its ornaments. For a drag copy, open the spark and click the copy option (Alt). Drag a part clear of the model or back to the tray, or click the trash can to remove it. |
+| Paint the coat | Choose the cube on the right for the whole coat. Under **Colors**, select a channel. Drag around the wheel for hue, outwards for saturation and along the strip for brightness. Click the hex value, type six digits and press Enter. The eyedropper samples the creature. |
+| Coordinate colors | **Harmony** builds a palette around the primary color. Lock any channel to keep it through Harmony, coat presets, saved palettes and Build dice rolls. **Save coat palette** stores all four colors in your local library. Click a saved row to reuse it. **Neutral daylight** shows the colors under white lights. |
+| Adjust a surface | Under **Materials**, choose a finish. Adjust texture size, depth, gloss, roughness and wear. Negative wear polishes the surface. These settings apply everywhere the creature uses that material. |
+| Add markings | Open **Patterns** to try a coat preset or adjust the spacing, width, angle and density of markings. **Natural markings** adds a dark back, lighter belly and shading around features. |
+| Paint a patch | Under **Brushes**, choose **Airbrush** for a soft stroke, **Gradient** for a two-color stroke or **Paint a material** for a local finish. For a gradient, set the first color, click **Swap**, then set the new first color. Drag from start to end. Adjust radius, hardness and opacity. Airbrush flow controls buildup while held. The mirror paints both sides. |
+| Edit layers | Pick one of four layers. The eye hides it, the arrows move it, **Eraser** removes paint along a stroke and the trash can clears that layer. The number beside each layer counts samples. All four share a limit of 1,024 samples, including eraser strokes. Undo or clear a layer to free space. |
+| Recolor one part | Choose the target on the right for Part Finish. Click the part, then pick its surface or color. In this mode the eraser resets only the selected part. |
+| Preview | Click the mountain and choose a destination in the arena. Use the run, jump and pause buttons. Keyboard controls are WASD or arrows, Shift, Space and P. |
+| History | The top arrows undo (Ctrl + Z) or redo (Ctrl + Y or Ctrl + Shift + Z). History stays in memory. |
+| Save | The disk (Ctrl + S) saves JSON. The export arrow (Ctrl + Shift + S) saves an editable PNG. The folder (Ctrl + O) opens either. The camera (F12) saves a clean photo. |
+| Exchange | The top import arrow (Ctrl + I) converts a model. The rig (Ctrl + E) exports the selected form to Blender. The cube (Ctrl + Shift + E) writes a rigged GLB. |
 
 ### Sculptiary and families
 
-The five bottom icons switch between baby, adult female, adult male, pregnant and elder. Each form has its own editable geometry and coat. The DNA tool regenerates the four alternatives from the adult female. Undo recovers overrides replaced by regeneration.
+The five bottom icons switch between baby, adult female, adult male, pregnant and elder. Each form has its own editable geometry and coat. The DNA tool regenerates the other four forms from whichever form is currently open, after a confirmation prompt. Undo recovers overrides replaced by regeneration.
 
-Open **Sculptiary** with **G**. Its disk saves an editable PNG card in `Sculptiary/`. Existing cards in the older `creature_gallery/` directory remain readable. Choose two parents from starters, saved cards or files and click the heart to create an editable offspring. The host game controls health, intelligence, movement speed, perception and action outcomes.
+Open **Sculptiary** with the framed face (**G**). Click the pencil (**F2**) to change the name on all five forms. The check mark keeps the name in the editor. The disk saves an editable PNG card in `Sculptiary/`. Previous cards keep their original names. Existing cards in the older `creature_gallery/` directory remain readable. The two parent buttons and heart also work inside the Sculptiary. The host game controls health, intelligence, movement speed, perception and action outcomes.
 
 A JSON blueprint or **original PNG card** preserves all five forms and embedded converted meshes. Resizing or recompressing a card in an image editor can remove the embedded data. A photo is a picture only. Keep the original JSON for further work.
 
@@ -58,19 +71,27 @@ A JSON blueprint or **original PNG card** preserves all five forms and embedded 
 
 Drop a trusted `.blend`, `.glb`, `.gltf`, `.obj` or `.fbx` on Studio, or press **Ctrl + I**. Studio runs local Blender in the background with automatic script execution disabled. Set `BLENDER_BIN` to the Blender executable if discovery fails. Use one visible character, facing Blender −Y with Z up. Hide other objects. Names, vertex groups and materials help the importer suggest useful selections.
 
-* **One part** (P) combines the visible pieces into one reusable object. Set a label, category and type, or type your own. Choose whether future placements should be mirrored. Confirm, then click the creature to place it. Right-click cancels placement while keeping the part.
+* **One part** (P) combines the visible pieces into one reusable object. Set a label, category and type, or type your own. Choose whether future placements should be mirrored. Confirm, then click the creature to place it. Esc cancels placement while keeping the part.
 * **Whole creature** (Enter) opens **Identify parts**. Select a suggested region in the list or on the model. **N** adds a new selection. Assign triangles with **B**, erase back to the body with **E**, and return to picking with **V**. The brush affects visible faces by default. **T** toggles painting through the mesh. Use brackets or Shift + wheel for brush size. Right drag rotates, middle drag pans, the wheel zooms and **F** resets the view.
 * Use **Ctrl + Z** and **Ctrl + Y** to revise the selections. Leave some triangles on the body. Each new selection needs faces and enough interior vertices to move. Escape dismisses a text field or menu first, then cancels the review. Confirming saves a creature card, adds reusable shapes to My Parts and replaces the current subject in one undo step. Cancelling review leaves the library alone.
 
-![An evaluated Blender model with its right ear selected for review.](import.png)
+![Pip’s right ear selected in Identify parts after importing a Blender model.](import.png)
 
-Studio fits an editable seven-node spine. Separate pieces get their own sockets. Regions cut from one connected surface share positions, normals and bone weights along their boundaries. Moving or reshaping a region pulls its interior while the boundary stays joined. Duplicate a region to place a free copy elsewhere. Edits do not reconstruct the original animation rig. A tagged leg on a sculpture is a region of skin. For a walking limb with a knee, use a procedural leg.
+Studio fits an editable seven-node spine to an imported body. Separate pieces get their own sockets. Regions cut from one connected surface share positions, normals and bone weights along their boundaries. Moving or reshaping a region pulls its interior while the boundary stays joined. Duplicate a region to place a free copy elsewhere. Edits do not reconstruct the original animation rig. A tagged leg on a sculpture is a region of skin. For a walking limb with a knee, use a procedural leg.
 
 The converter reads evaluated geometry, vertex colors, simple material colors and simple image textures. It simplifies heavy models to a budget of 120,000 vertices. A body supports up to 32 selections beyond the torso. Geometry beyond that limit stays on the body. Animated glTF armatures use their rest pose. Native Blender files use the evaluated visible pose.
 
+Studio 0.2.0 narrows simple hair ribbons using the opacity in their texture. The result is solid geometry. Complex shading networks, strand hair and Blender's lighting still need a new finish in Studio. A fitted body keeps its face in proportion when you generate a baby. You can then resize eyes or ears by hand.
+
+All [seven sample creatures](../../crates/ferracotta/assets/creatures/) have editable limbs and spines. Move Nova’s head to carry the goggles along, or put Caldera’s wings on Riptide. Try changing the coat and testing the walk in Test Drive.
+
+With symmetry on, the eye under the pointer keeps its original shape. The opposite eye mirrors it. Drop on the other side of the face to reverse the expression.
+
 ### Keep and exchange meshes
 
-My Parts keeps each new shape as a self-contained `.fpart` recipe. Removing or undoing a placement leaves the library intact. Identical recipes share one shelf entry. An explicit classification on reimport updates the matching entry. Use **Ctrl + P** to keep a reshaped version. A game can also [send indexed triangles directly to review](../../crates/bevy_ferracotta/README.md#review-meshes-from-a-host).
+Opening, dropping or exporting a PNG card or JSON family leaves its embedded meshes in the document. Use **Ctrl + P** to save a selection. Reviewed model imports still add reusable shapes.
+
+My Parts keeps each new shape as a self-contained `.fpart` recipe. Removing or undoing a placement leaves the library intact. Identical recipes share one shelf entry. An explicit classification on reimport updates the matching entry. Use the tray’s save button (**Ctrl + P**) to keep a reshaped version. When a saved shape is identical to a bundled one, the category shows it once and **My Parts** keeps the saved entry. A game can also [send indexed triangles directly to review](../../crates/bevy_ferracotta/README.md#review-meshes-from-a-host).
 
 The active form exports as a new skeleton with weighted meshes, vertex colors and sampled Walk and Greet clips. Blender opens the project in bind pose. To play a clip, select the armature and choose the action in Blender's Action Editor. GLB export also works from the engine-independent crate.
 
@@ -101,20 +122,20 @@ ferracotta Cinders/card.png
 cargo run --locked --release -p bevy_ferracotta --no-default-features --features window --example host
 ```
 
-Supply `-- path/to/creature.json` to see your own skin. A host owns gameplay, locomotion and its entity transform. Ferracotta creates a visual child and responds to presentation inputs. You can distribute blueprints in your own Bevy project without shipping the editor.
+Supply `-- path/to/creature.png` to see your own skin. A host owns gameplay, locomotion and its entity transform. Ferracotta creates a visual child and responds to presentation inputs. You can distribute blueprints in your own Bevy project without shipping the editor.
 
 ## Verify locally
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked --workspace --lib
+cargo test --locked -p ferracotta -p bevy_ferracotta -p ferracotta_core --all-targets
 cargo check --locked -p bevy_ferracotta --lib --no-default-features
-cargo run --locked --release -p bevy_ferracotta --example studio -- --smoke
-cargo run --locked --release -p bevy_ferracotta --example studio -- --capture-showcase captures
-cargo run --locked --release -p bevy_ferracotta --example herd
+cargo run --locked --release -p ferracotta --example studio -- --smoke
+cargo run --locked --release -p ferracotta --example studio -- --capture-showcase captures
+cargo run --locked --release -p bevy_ferracotta --features window --example herd
 ```
 
-With Blender installed, also run `cargo test --locked -p bevy_ferracotta --lib -- --ignored --test-threads=1`. Use `--open path/to/model.blend --capture preview.png --clean` after Studio's `--` to capture a conversion. Pick fresh output paths and an empty showcase folder. Use `--help` for all the launch options. Graphics checks use a hidden desktop window and require an available graphics adapter and window system.
+With Blender installed, also run `cargo test --locked -p bevy_ferracotta --features editor --lib -- --ignored --test-threads=1`. Use `--open path/to/model.blend --capture preview.png --clean` after Studio's `--` to capture a conversion. Pick fresh output paths and an empty showcase folder. Use `--help` for all the launch options. Graphics checks use a hidden desktop window and require an available graphics adapter and window system.
 
 The herd example measures 1, 10, 25 and 50 distinct moving and paused creatures. Set `FERRACOTTA_FRAMES`, `FERRACOTTA_COUNT` or `FERRACOTTA_TIER` (`studio`, `near`, `mid`, `far`) to control the workload. `FERRACOTTA_LAYERS=entities` enables the ordinary shell path for comparison. Timing is hardware and build dependent. Mesh allocator bytes cover Bevy's mesh buffers only. Missing GPU diagnostics are reported as unavailable. Entity counts do not measure GPU draw calls.
 

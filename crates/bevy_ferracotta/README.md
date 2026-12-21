@@ -1,35 +1,53 @@
 # bevy_ferracotta
 
-A 3D creature creator with a desktop editor and a runtime for **Bevy 0.20.1**. Run `cargo run --release --bin ferracotta` to sculpt, paint, animate or import a model from Blender.
+Drop Spore-style 3D creatures — and optionally a full in-game character creator — into an existing **Bevy 0.20.1** game. The default runtime plugin bakes smooth-min SDF bodies, renders PBR coats and multi-layer volumetric fur shells, and drives GPU-skinned procedural IK animation. Your game keeps ownership of movement, collisions, saves, and input.
 
-Attach editable, skinned creatures to entities in your own game. The plugin re-exports `ferracotta_core`. To embed it, keep both crates together, then adapt the local path in your game's Cargo.toml.
+Add the runtime to your Bevy 0.20.1 project. Include `--features editor` for the in-game creator.
+See the [migration guide](https://github.com/BobertNeek/Ferracotta/blob/main/docs/migrating-to-0.2.md)
+before updating an existing host.
 
-```toml
-[dependencies]
-bevy = "0.20.1"
-bevy_ferracotta = { path = "../ferracotta/crates/bevy_ferracotta", default-features = false }
+```sh
+cargo add bevy_ferracotta@0.2.0
 ```
+
+Add the plugin after `DefaultPlugins`. Drop it into any scene with a 3D camera and light and **Kilnivore** walks right in:
 
 ```rust
 use bevy::prelude::*;
-use bevy_ferracotta::{
-    ferracotta_core::CreatureBlueprint, CreatureBlueprintComponent,
-    FerracottaRuntimePlugin,
-};
+use bevy_ferracotta::prelude::*;
 
 fn install(app: &mut App) {
-    // Install once after the host's normal rendering, asset and PBR plugins.
     app.add_plugins(FerracottaRuntimePlugin::default())
         .add_systems(Startup, |mut commands: Commands| {
-            commands.spawn((
-                CreatureBlueprintComponent::new(CreatureBlueprint::preset_quadruped()),
-                Transform::from_xyz(0.0, 0.0, -1.0),
-            ));
+            commands.spawn(CreatureBlueprintComponent::default());
         });
 }
 ```
 
-Your host provides the camera and lights. The [host example](examples/host.rs) is runnable without the editor or game files. To load a saved skin, read the JSON and pass `CreatureBlueprint::from_json(&text)?` to the component constructor. A change to the component is detected by Bevy. Call `mark_dirty()` if you edit it through code that bypasses change detection. If an update fails validation, the host can query `CreatureBuildError` on that entity. Ferracotta holds its previous pose until you supply a valid blueprint.
+## Use your own creature
+
+Save an editable PNG with Ctrl + Shift + S in [Studio](https://github.com/BobertNeek/Ferracotta/releases/latest). Put it in your game's `assets` directory. To attach it to an existing actor at startup, insert the component on that entity.
+
+```rust
+use bevy::prelude::*;
+use bevy_ferracotta::prelude::*;
+
+fn dress_player(commands: &mut Commands, player: Entity) -> Result<(), String> {
+    let creature = CreatureBlueprintComponent::from_file("assets/player.png")?;
+    commands.entity(player).insert(creature);
+    Ok(())
+}
+```
+
+`from_file` reads a filesystem path synchronously. Use it at startup or in a worker task. With bundled assets, pass the bytes to `CreatureBlueprintComponent::from_bytes`. Both functions accept editable cards and JSON blueprints. They never invoke Blender. A screenshot or a re-encoded PNG has no editable data.
+
+Try the [host example](https://github.com/BobertNeek/Ferracotta/blob/main/crates/bevy_ferracotta/examples/host.rs) from the repository root.
+
+```sh
+cargo run --locked --release -p bevy_ferracotta --features window --example host -- kilnivore.png
+```
+
+To build a creature in code, use `CreatureBlueprintComponent::new(CreatureBlueprint::preset_quadruped())`. Bevy detects edits to the component. Call `mark_dirty()` if you bypass change detection. When validation fails, query `CreatureBuildError` on the entity. Its previous pose remains visible until you supply a valid blueprint.
 
 ### Host controls
 
@@ -45,17 +63,53 @@ Extend `CreaturePartRegistry.catalog` with a `PartDescriptor`. Use a stable uniq
 
 | Feature | What it supplies |
 | --- | --- |
-| All defaults disabled | Runtime, PBR materials, skinning, terrain probes and the visual catalog. The host owns platform setup. |
+| Default | Runtime, PBR materials, skinning, terrain probes and the visual catalog, including PNG and JSON loading. The host owns platform setup. |
 | `window` | Native desktop window and application features for the host and herd examples. |
-| `editor` (default) | Window features, the Studio interface, file dialogs, card I/O, thumbnails, and optional Blender conversion. |
+| `editor` | Window features, the Studio interface, file dialogs, card I/O, thumbnails, and optional Blender conversion. |
 
-[Studio](src/desktop.rs) adds `FerracottaEditorPlugin` after the runtime. It creates its own camera, lighting, stage, input systems and icon UI for one primary window. Use it in a dedicated editing app or scene. A game that only displays authored skins needs the runtime alone.
+### Put character creation in your game
+
+Enable the `editor` feature, install a `StudioTemplate` after `DefaultPlugins`, and open a session whenever the player enters character creation. Keep the default kiln aesthetic, flip to unbranded neutral, or lock down parts, icons, and paint swatches to match your game:
+
+```rust
+# #[cfg(feature = "editor")]
+fn add_creator(app: &mut bevy::prelude::App) -> Result<(), String> {
+    use bevy_ferracotta::prelude::*;
+    let mut menu = StudioTemplate::unbranded();
+    menu.rules.forms = false;
+    menu.rules.lighting = false;
+    menu.rules.part_ids = Some(vec!["eye-round".into(), "horn-curved".into()]);
+    menu.install(app)?;
+    app.world_mut().resource_mut::<StudioSession>().open()
+}
+```
+
+Use `StudioTemplate::default()` for the kiln theme. `StudioTemplate::from_directory(path)?` loads a game-owned starter, icon pack, colors, allowed tools and part recipes. While the editor is open, pause your gameplay input. Read `session.take_result()` to apply the accepted appearance or handle a cancellation. An embedded session has no desktop library or file dialogs.
+
+[Integration guide](https://github.com/BobertNeek/Ferracotta/blob/main/docs/embedding.md) · [Playable example](https://github.com/BobertNeek/Ferracotta/blob/main/crates/bevy_ferracotta/examples/game.rs) · [Sample template](https://github.com/BobertNeek/Ferracotta/tree/main/templates/tidepool)
+
+### Run a standalone authoring tool
+
+Enable `editor` on the dependency and add `FerracottaEditorPlugin` in a dedicated app or editing scene. It sets up the runtime if needed, plus its own camera, lights, stage and controls. For custom mesh settings, add your configured runtime plugin first.
+
+```rust
+# #[cfg(feature = "editor")]
+fn studio() {
+    use bevy::prelude::*;
+    use bevy_ferracotta::prelude::*;
+
+    App::new()
+        .add_plugins(DefaultPlugins)
+        .add_plugins(FerracottaEditorPlugin::default())
+        .run();
+}
+```
 
 To save through your own UI, clone `StudioFormBank`, call `store_current(&component.blueprint)` with the active `StudioCreatureRoot` and then `pack_for_save()` on that clone. Serialize as JSON or use `editor::encode_card`. `open_blueprint` handles JSON, PNG and trusted model files. Converting models or exporting native Blender files launches a local Blender process. Run that work outside the frame loop.
 
 ### Customize the studio
 
-With the `editor` feature, insert `StudioTheme` and `StudioIcons` before or after adding the editor plugin. Changes take effect at runtime. Defaults use a smoked brick wall, copper edges and Kilnivore pictograms. The neutral preset uses a plain background and unbranded icons. Customize either independently.
+With the `editor` feature, insert `StudioTheme` and `StudioIcons` before or after adding the editor plugin—changes apply live at runtime. Out of the box you get the smoked brick wall, copper trim, and Kilnivore pictograms, or flip to `StudioTheme::neutral()` for a clean graphite backdrop and generic icons (theme and icon pack can be customized independently):
 
 ```rust
 # #[cfg(feature = "editor")]

@@ -15,7 +15,10 @@ pub struct ImportDraft {
 
 impl ImportDraft {
     pub fn read(path: &Path, mode: ImportMode) -> Result<Self, String> {
-        let (title, objects) = extract(path)?;
+        let (title, mut objects) = extract(path)?;
+        if mode == ImportMode::Creature {
+            exclude_studio_floor(&mut objects);
+        }
         let mut draft = Self::from_objects(&title, objects, mode)?;
         draft.file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(draft)
@@ -35,7 +38,7 @@ impl ImportDraft {
         Self::from_objects(name, vec![(name.into(), mesh, default())], mode)
     }
 
-    fn from_objects(title: &str, objects: Vec<Object>, mode: ImportMode) -> Result<Self, String> {
+    pub(super) fn from_objects(title: &str, objects: Vec<Object>, mode: ImportMode) -> Result<Self, String> {
         let single = mode == ImportMode::Part;
         let keep_ungrouped = objects.len() > MAX_ATTACHMENTS + 1 || (single && objects.len() > 1);
         let mut originals = vec![];
@@ -65,6 +68,7 @@ impl ImportDraft {
         for a in &bp.attachments {
             let label = a.part_id.splitn(3, '-').nth(2).unwrap_or("Part");
             let label = readable(label);
+            let label = if label.is_empty() { "Part".into() } else { label };
             let slot = groups.len() as u8;
             groups.push(PartTag::guess(&label));
             if let Some(region) = bp.design.region(a) {
@@ -76,7 +80,7 @@ impl ImportDraft {
                 for v in &mut piece.vertices {
                     *v = math::add(*v, center);
                 }
-                append_mesh(&mut mesh, piece);
+                append_mesh(&mut mesh, piece)?;
                 assignments.resize(mesh.triangles.len(), slot);
             }
         }

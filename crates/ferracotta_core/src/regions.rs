@@ -103,12 +103,31 @@ impl BodyDesign {
         let mut mesh = self.extract(Some(r)).map_err(|_| "Invalid region")?;
         for v in &mut mesh.vertices {
             *v = sub(*v, r.pivot);
+            if !v.iter().all(|c| c.is_finite() && c.abs() <= 8.0) {
+                return Err("Detached region exceeds bounds");
+            }
         }
         mesh.fit_contacts();
         a.part_id = a.part_id.replacen("region-", "model-", 1);
         a.design.source = Some(std::sync::Arc::new(mesh));
         Ok(())
     }
+}
+
+/// Rotation about a welded selection's pivot. Its triangles are already
+/// in creature space, so there is no separate mesh entity transform to use.
+pub fn region_rotation(bp: &CreatureBlueprint, sdf: &SpineSdf, part: &ModularAttachment) -> Option<[f32; 4]> {
+    let region = bp.design.region(part)?;
+    let src = bp.design.source.as_ref()?;
+    let rest = SpineSdf::new(src.rest.clone(), 0.04);
+    let anchor = rest.cage_anchor(region.pivot, [0., 0., 1.]);
+    let from = sdf.resolve_anchor(&anchor, SymmetryMode::Single).first().copied()?;
+    let to = sdf.resolve_anchor(&part.anchor, SymmetryMode::Single).first().copied()?;
+    Some(pivot_rotation(from.normal, to.normal, part.rotation_xyz))
+}
+
+fn pivot_rotation(from: [f32; 3], to: [f32; 3], angles: [f32; 3]) -> [f32; 4] {
+    quat_mul(quat_from_rotation_arc(from, to), quat_from_euler_xyz(angles))
 }
 
 /// A skinned submesh with its paint masks. None denotes the body.
@@ -142,6 +161,9 @@ impl Surface {
                         mesh.normals.push(m.normals[i]);
                         mesh.uvs.push(m.uvs[i]);
                         mesh.colors.push(m.colors[i]);
+                        if !m.emission.is_empty() {
+                            mesh.emission.push(m.emission[i]);
+                        }
                         mesh.joint_indices.push(m.joint_indices[i]);
                         mesh.joint_weights.push(m.joint_weights[i]);
                         masks.push(self.masks[i]);
@@ -179,6 +201,9 @@ fn evaluate(bp: &CreatureBlueprint) -> Option<Surface> {
     }
     let sdf = SpineSdf::from_blueprint_spine_only(bp);
     let mut mesh = src.bake(sdf.nodes(), &bp.coat);
+    if bp.design.style.has_pattern_edits() {
+        src.colorize_styled(&mut mesh, &bp.coat, &bp.design.style);
+    }
     if mesh.is_empty() {
         return None;
     }
@@ -236,7 +261,9 @@ fn evaluate(bp: &CreatureBlueprint) -> Option<Surface> {
         if owner[j] != 0 && owner[j] != usize::MAX {
             let g = owner[j] - 1;
             vertices[g].push(i);
-            max_depth[g] = max_depth[g].max(depth[j]);
+            if depth[j] < 32 {
+                max_depth[g] = max_depth[g].max(depth[j]);
+            }
         }
     }
     let rest = SpineSdf::new(src.rest.clone(), 0.04);
@@ -275,7 +302,7 @@ fn evaluate(bp: &CreatureBlueprint) -> Option<Surface> {
         {
             continue;
         }
-        let q = quat_mul(quat_from_rotation_arc(from.normal, to.normal), quat_from_euler_xyz(a.rotation_xyz));
+        let q = pivot_rotation(from.normal, to.normal, a.rotation_xyz);
         let (lo, hi) = vertices[g]
             .iter()
             .map(|&i| mesh.positions[i][2] - from.position[2])

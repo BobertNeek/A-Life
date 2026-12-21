@@ -18,7 +18,9 @@ pub(super) struct Skin {
     rest: Vec<Vec3>,
     pub sockets: Vec<Vec3>,
     tip: Option<EndEffectorKind>,
+    pub flat_foot: bool,
     pub radius: f32,
+    pub tip_rotation: Quat,
 }
 
 impl Skin {
@@ -58,7 +60,16 @@ impl Skin {
             Aabb::from_min_max(lo - Vec3::splat(2.6), hi + Vec3::splat(2.6))
         };
         commands.entity(parent).insert((bones.clone(), NoAutoAabb, bounds));
-        Self { bones, bounds, rest: points, tip, sockets: Vec::new(), radius: 0. }
+        Self {
+            bones,
+            bounds,
+            rest: points,
+            tip,
+            sockets: Vec::new(),
+            flat_foot: false,
+            radius: 0.,
+            tip_rotation: Quat::IDENTITY,
+        }
     }
 
     pub fn spine(&self, pose: &SolvedCreaturePose, transforms: &mut Query<&mut Transform>) {
@@ -104,15 +115,16 @@ impl Skin {
                 if self.tip == Some(EndEffectorKind::Hand) && i + 2 == n {
                     // Reconstruct the hand's thumb direction in each pose
                     // instead of flipping the palm at a vertical forearm.
-                    let side = self.rest[n - 1].x.signum();
+                    let side = if self.rest[n - 1].x < 0. { -1. } else { 1. };
                     palm_frame(axis, side) * palm_frame(bind, side).inverse()
                 } else {
                     Quat::from_rotation_arc(bind, axis)
                 }
             } else if self.tip == Some(EndEffectorKind::Hand) {
                 let dir = (p - at(i - 1)).normalize_or(Vec3::NEG_Y);
-                wrist_rotation(dir, self.rest[n - 1].x.signum(), driver.activity) * last
-            } else if matches!(self.tip, Some(EndEffectorKind::Paw | EndEffectorKind::Hoof)) {
+                let side = if self.rest[n - 1].x < 0. { -1. } else { 1. };
+                wrist_rotation(dir, side, driver.activity) * last
+            } else if self.flat_foot || matches!(self.tip, Some(EndEffectorKind::Paw | EndEffectorKind::Hoof)) {
                 foot_rotation
             } else {
                 last
@@ -127,7 +139,8 @@ impl Skin {
             let wrist = self.rest[n - 1];
             let dir = (wrist - self.rest[n - 2]).normalize_or(Vec3::NEG_Y);
             let side = if wrist.x < 0. { -1. } else { 1. };
-            let axis = palm_frame(dir, side) * Vec3::X * side;
+            let axis = self.tip_rotation * (palm_frame(dir, side) * Vec3::X) * side;
+            let dir = self.tip_rotation * dir;
             let hold = if driver.activity == AnimationActivity::Interacting { 0.72 } else { 0. };
             let grip = driver.grip.clamp(0., 1.).max(hold);
             let mut rotation = last;

@@ -1,19 +1,16 @@
 //! An ordinary Bevy app without Studio, game assets, dialogs or Blender.
-//! Pass a Ferracotta JSON filename to use a custom skin.
+//! Pass a Ferracotta PNG card or JSON filename to use a custom skin.
 use bevy::{prelude::*, render::view::NoIndirectDrawing};
-use bevy_ferracotta::{
-    ferracotta_core::{AnimationActivity, CreatureBlueprint},
-    CreatureAnimationDriver, CreatureBlueprintComponent, FerracottaRuntimePlugin,
-};
+use bevy_ferracotta::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut smoke = false;
-    let mut creature = CreatureBlueprint::default();
+    let mut creature = CreatureBlueprintComponent::default();
     for arg in std::env::args_os().skip(1) {
         if arg == "--smoke" {
             smoke = true;
         } else {
-            creature = CreatureBlueprint::from_json(&std::fs::read_to_string(arg)?)?;
+            creature = CreatureBlueprintComponent::from_file(arg)?;
         }
     }
     let mut app = App::new();
@@ -22,7 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "A Ferracotta skin in Bevy".into(),
+                    resolution: if smoke { (480, 285).into() } else { (1280, 760).into() },
                     visible: !smoke,
+                    focused: !smoke,
                     ..default()
                 }),
                 ..default()
@@ -42,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         // The host owns this entity and its transform. All generated visuals are children.
         commands.spawn((
-            CreatureBlueprintComponent::new(creature.clone()),
+            creature.clone(),
             CreatureAnimationDriver { activity: AnimationActivity::Moving, speed: 0.65, ..default() },
         ));
     });

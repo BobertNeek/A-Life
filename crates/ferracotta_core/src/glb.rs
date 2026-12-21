@@ -2,7 +2,7 @@
 //! baked vertex pigments. No renderer, Blender installation or GPU required.
 use crate::{
     math::*,
-    mesher::{bake_fixed_part, bake_jaw, bake_profiled_limb, bind_grip},
+    mesher::{bake_attached_limb, bake_fixed_part, bake_jaw},
     *,
 };
 use serde_json::{json, Value};
@@ -152,6 +152,7 @@ impl Scene {
             0.15
         } else {
             match surface {
+                SurfaceTexture::Metal => 0.31,
                 SurfaceTexture::Slime => 0.19,
                 SurfaceTexture::Crystal => 0.23,
                 SurfaceTexture::Chitin => 0.36,
@@ -181,7 +182,7 @@ impl Scene {
             let heat = [[0., 0., 0.], [0.39, 0.041, 0.004], [1., 0.24, 0.007], [1., 0.67, 0.078]][band];
             let suffix = ["", " embers", " flame", " hot core"][band];
             self.materials.push(json!({"name":format!("{name} • {surface:?}{suffix}"),"doubleSided":true,
-                "emissiveFactor":heat, "pbrMetallicRoughness":{"metallicFactor":0.0,"roughnessFactor":rough}}));
+                "emissiveFactor":heat, "pbrMetallicRoughness":{"metallicFactor":if surface==SurfaceTexture::Metal{0.94}else{0.0},"roughnessFactor":rough}}));
             primitives.push(json!({"attributes":{"POSITION":pos,"NORMAL":norm,"COLOR_0":color,
                 "JOINTS_0":js,"WEIGHTS_0":ws},"indices":tris,"material":index}));
         }
@@ -243,20 +244,23 @@ fn at(part: &ModularAttachment, normal: V, mirror: bool, offset: V, point: V) ->
         euler[1] *= -1.;
         euler[2] *= -1.;
     }
-    let rot = quat_mul(attachment_frame_quat(normal), quat_from_euler_xyz(euler));
+    let rot = quat_mul(part.frame_quat(normal), quat_from_euler_xyz(euler));
     add(point, quat_rotate(rot, mul_elem(offset, part.scale)))
 }
-fn mounted(mut m: BakedMesh, part: &ModularAttachment, p: V, n: V, mirror: bool) -> BakedMesh {
+fn mounted(mut m: BakedMesh, bp: &CreatureBlueprint, part: &ModularAttachment, p: V, n: V, mirror: bool) -> BakedMesh {
     part.design.deform(&mut m);
     if mirror {
         m = mirror_baked_mesh_x(&m);
+    }
+    if part.design.source.is_some() && bp.design.stamp_count() > 0 {
+        bp.design.paint_target(&mut m, Some((part.id, mirror)));
     }
     let mut euler = part.rotation_xyz;
     if mirror {
         euler[1] *= -1.;
         euler[2] *= -1.;
     }
-    let q = quat_mul(attachment_frame_quat(n), quat_from_euler_xyz(euler));
+    let q = quat_mul(part.frame_quat(n), quat_from_euler_xyz(euler));
     for (pos, normal) in m.positions.iter_mut().zip(&mut m.normals) {
         *pos = add(p, quat_rotate(q, mul_elem(*pos, part.scale)));
         *normal = quat_rotate(q, mul_elem(*normal, part.scale.map(f32::recip)));
@@ -290,8 +294,7 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
         let name = format!("{}-{}.{}", part.part_id, part.id, side);
         let scale = part.scale.iter().sum::<f32>() / 3.;
         let coat = part.coat(&bp.coat);
-        let mut mesh = bake_profiled_limb(&part.part_id, &l.joints, chain, scale, &coat);
-        let pivots = bind_grip(&mut mesh, &l.joints, chain, scale);
+        let (mesh, pivots) = bake_attached_limb(part, chain, &l.joints, l.mirrored, scale, &coat);
         let mut parent = spine[nearest(&sdf, l.joints[0])];
         let mut bones = Vec::new();
         for (i, p) in l.joints.iter().copied().chain(pivots.into_iter().flatten()).enumerate() {
@@ -321,9 +324,46 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
         scene.piece(&name, mesh, bones, finish, false)?;
     }
     let mut jaws = Vec::new();
-    for part in bp.attachments.iter().filter(|a| a.limb_chain.is_none() && bp.design.region(a).is_none()) {
-        let points: Vec<_> =
-            if let AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, .. } = part.anchor {
+    let mut part_pivots = std::collections::HashMap::<(u32, bool), usize>::new();
+    let mut remaining: Vec<&ModularAttachment> =
+        bp.attachments.iter().filter(|a| a.limb_chain.is_none() && bp.design.region(a).is_none()).collect();
+    // Welded regions are already emitted with the body. Use their pivot
+    // as the common origin for all children instead of each child's nearest bone.
+    let mut emitted = std::collections::BTreeSet::new();
+    for region in bp.attachments.iter().filter(|a| bp.design.region(a).is_some()) {
+        if let Some(p) = sdf.resolve_anchor(&region.anchor, region.symmetry).first() {
+            let pivot = scene.joint(
+                format!("{}-{}.R", region.part_id, region.id),
+                p.position,
+                Some(spine[nearest(&sdf, p.position)]),
+            );
+            part_pivots.insert((region.id, false), pivot);
+            emitted.insert(region.id);
+        }
+    }
+    let mut ordered = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let before = remaining.len();
+        remaining.retain(|part| {
+            let ready = match part.anchor {
+                AttachmentAnchor::PartSurface { parent_attachment_id, .. } => emitted.contains(&parent_attachment_id),
+                _ => true,
+            };
+            if ready {
+                emitted.insert(part.id);
+                ordered.push(*part);
+                false
+            } else {
+                true
+            }
+        });
+        if remaining.len() == before {
+            ordered.append(&mut remaining);
+        }
+    }
+    for part in ordered {
+        let points: Vec<_> = match part.anchor {
+            AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, .. } => {
                 resolve_limb_joint_points(bp, &pose, &part.anchor, part.symmetry)
                     .into_iter()
                     .filter_map(|pt| {
@@ -336,25 +376,40 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
                         Some((pt.position, pt.normal, pt.mirrored, limb_bones[index][segment_index as usize]))
                     })
                     .collect()
-            } else {
-                sdf.resolve_anchor_scaled(&part.anchor, part.symmetry, part.scale)
+            }
+            AttachmentAnchor::PartSurface { parent_attachment_id, .. } => {
+                resolve_attachment_points(bp, &sdf, &pose, part)
                     .into_iter()
-                    .map(|pt| (pt.position, pt.normal, pt.mirrored, spine[nearest(&sdf, pt.position)]))
+                    .map(|pt| {
+                        let parent = part_pivots
+                            .get(&(parent_attachment_id, pt.mirrored))
+                            .or_else(|| part_pivots.get(&(parent_attachment_id, !pt.mirrored)))
+                            .copied()
+                            .unwrap_or_else(|| spine[nearest(&sdf, pt.position)]);
+                        (pt.position, pt.normal, pt.mirrored, parent)
+                    })
                     .collect()
-            };
+            }
+            _ => sdf
+                .resolve_anchor_scaled(&part.anchor, part.symmetry, part.scale)
+                .into_iter()
+                .map(|pt| (pt.position, pt.normal, pt.mirrored, spine[nearest(&sdf, pt.position)]))
+                .collect(),
+        };
         let coat = part.coat(&bp.coat);
         for (p, n, mirror, parent) in points {
             let side = if mirror { "L" } else { "R" };
             let name = format!("{}-{}.{}", part.part_id, part.id, side);
             let pivot = scene.joint(name.clone(), p, Some(parent));
+            part_pivots.insert((part.id, mirror), pivot);
             let m = if let Some(src) = &part.design.source {
-                src.bake(&[], &coat)
+                part.design.bake_sculpt(src, &coat, &bp.design.style)
             } else {
                 bake_fixed_part(&part.part_id, part.role, &coat)
             };
             scene.piece(
                 &name,
-                mounted(m, part, p, n, mirror),
+                mounted(m, bp, part, p, n, mirror),
                 &[pivot],
                 coat.surface,
                 part.role == PartRole::VisionOrgan,
@@ -364,7 +419,7 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
                 let j = scene.joint(format!("{name}.jaw"), hinge, Some(pivot));
                 let axis = normalize_or(sub(at(part, n, mirror, [1., 0., 0.], p), p), [1., 0., 0.]);
                 jaws.push((j, axis));
-                scene.piece(&format!("Jaw-{name}"), mounted(jaw, part, p, n, mirror), &[j], coat.surface, false)?;
+                scene.piece(&format!("Jaw-{name}"), mounted(jaw, bp, part, p, n, mirror), &[j], coat.surface, false)?;
             }
         }
     }
@@ -550,11 +605,11 @@ mod tests {
                     let start = payload + v["byteOffset"].as_u64().unwrap() as usize;
                     &data[start..start + v["byteLength"].as_u64().unwrap() as usize]
                 };
-                for j in bytes("JOINTS_0").as_chunks::<2>().0 {
-                    assert!((u16::from_le_bytes(*j) as usize) < joints);
+                for &j in bytes("JOINTS_0").as_chunks::<2>().0 {
+                    assert!((u16::from_le_bytes(j) as usize) < joints);
                 }
                 for weights in bytes("WEIGHTS_0").as_chunks::<16>().0 {
-                    let total: f32 = weights.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).sum();
+                    let total: f32 = weights.as_chunks::<4>().0.iter().map(|&w| f32::from_le_bytes(w)).sum();
                     assert!((total - 1.).abs() < 1e-4);
                 }
                 assert_eq!(bytes("COLOR_0").len(), bytes("WEIGHTS_0").len());

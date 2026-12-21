@@ -1,7 +1,10 @@
 //! Analytic smooth-minimum capsule-spline SDF evaluator, surface queries, and raycasting.
 
 use crate::blueprint::{AttachmentAnchor, BodyCore, CreatureBlueprint, PartRole, SpineNode, SymmetryMode};
-use crate::math::{add, distance, dot, len, lerp, lerp3, max3, min3, mirror_x, normalize_or, scale, smin_poly, sub};
+use crate::math::{
+    add, all_finite, distance, dot, is_valid_dir, len, lerp, lerp3, max3, min3, mirror_x, normalize_or, scale,
+    smin_poly, sub,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SdfHit {
@@ -86,10 +89,11 @@ impl SpineSdf {
                 let spine_scale = bone_scales.get("Spine").copied().unwrap_or([1.0, 1.0, 1.0]);
                 let head_scale = bone_scales.get("Head").copied().unwrap_or([1.0, 1.0, 1.0]);
                 let nodes = vec![
-                    SpineNode::new([0.0, 0.36, 0.04], 0.20 * spine_scale[0]).with_stretch([1.0, 0.95, 0.95]),
+                    SpineNode::new([0.0, 0.36 * spine_scale[1], 0.04], 0.20 * spine_scale[0])
+                        .with_stretch([1.0, 0.95, 0.95]),
                     SpineNode::new([0.0, 0.62 * spine_scale[1], 0.0], 0.21 * spine_scale[0]),
                     SpineNode::new([0.0, 0.88 * spine_scale[1], -0.02], 0.13),
-                    SpineNode::new([0.0, 1.02 * spine_scale[1], -0.06], 0.19 * head_scale[0]).with_stretch([
+                    SpineNode::new([0.0, 1.02 * spine_scale[1], -0.06], 0.19).with_stretch([
                         head_scale[0],
                         head_scale[1],
                         head_scale[2],
@@ -174,7 +178,8 @@ impl SpineSdf {
             for (a, b, k) in &collars {
                 let pad = *k * 0.55;
                 for n in [a, b] {
-                    let ext = [n.radius + pad; 3];
+                    let ext =
+                        [n.radius * n.stretch[0] + pad, n.radius * n.stretch[1] + pad, n.radius * n.stretch[2] + pad];
                     sdf.bounds_min = min3(sdf.bounds_min, sub(n.position, ext));
                     sdf.bounds_max = max3(sdf.bounds_max, add(n.position, ext));
                 }
@@ -210,7 +215,7 @@ impl SpineSdf {
             bmin = min3(bmin, sub(n.position, ext));
             bmax = max3(bmax, add(n.position, ext));
         }
-        if !bmin[0].is_finite() {
+        if !all_finite(bmin) || !all_finite(bmax) {
             bmin = [-0.5; 3];
             bmax = [0.5; 3];
         }
@@ -250,12 +255,20 @@ impl SpineSdf {
                     slot = bone;
                 }
             }
-            if strongest < 0.001 {
+            if strongest < 0.001 || (w[3] > 0.001 && strongest <= w[3]) {
                 continue;
             }
-            let scale = (1. - strongest) / (w[0] + w[1] + w[2]).max(1.0e-5);
-            for v in &mut w[..3] {
-                *v *= scale;
+            let keep = (1.0 - strongest).clamp(0.0, 1.0);
+            let base_sum = w[0] + w[1] + w[2];
+            if base_sum > 1.0e-5 {
+                let scale = keep / base_sum;
+                for v in &mut w[..3] {
+                    *v *= scale;
+                }
+            } else {
+                w[0] = keep;
+                w[1] = 0.0;
+                w[2] = 0.0;
             }
             w[3] = strongest;
             idx[3] = (self.nodes.len() + slot) as u16;
@@ -415,9 +428,13 @@ impl SpineSdf {
 
     /// Sphere-trace a ray against the SDF surface. Used for editor part-snapping.
     pub fn raycast(&self, origin: [f32; 3], direction: [f32; 3], max_dist: f32) -> Option<SdfHit> {
+        if max_dist.is_nan() || max_dist <= 0.0 || !all_finite(origin) || !is_valid_dir(direction, 1.0e-6) {
+            return None;
+        }
         let dir = normalize_or(direction, [0.0, 0.0, -1.0]);
-        let (t_enter, t_exit) =
-            ray_aabb_intersect(origin, dir, sub(self.bounds_min, [0.15; 3]), add(self.bounds_max, [0.15; 3]))?;
+        let extra_pad = if self.nodes.len() > 2 { self.smooth_k.max(0.0) * 0.5 } else { 0.0 };
+        let pad = [0.15 + extra_pad; 3];
+        let (t_enter, t_exit) = ray_aabb_intersect(origin, dir, sub(self.bounds_min, pad), add(self.bounds_max, pad))?;
         let mut t = t_enter.max(0.0);
         let t_limit = t_exit.min(max_dist);
         if t > t_limit {
@@ -501,7 +518,10 @@ impl SpineSdf {
 
     fn cage_frame(&self, u: f32) -> ([f32; 3], [f32; 3], f32, u8) {
         if self.nodes.len() < 2 {
-            return ([0.; 3], [1.; 3], 0., 0);
+            return self
+                .nodes
+                .first()
+                .map_or(([0.; 3], [1.; 3], 0., 0), |n| (n.position, scale(n.stretch, n.radius), n.roll_rad, 0));
         }
         let a = u.clamp(0., 1.) * (self.nodes.len() - 1) as f32;
         let j = (a as usize).min(self.nodes.len() - 2);
@@ -545,8 +565,17 @@ impl SpineSdf {
                     dir = normalize_or(dir, [0.0, 1.0, 0.0]);
                 }
                 // March outward from spine centerline until outside, then refine onto surface.
+                let stretch_ratio = if self.nodes.len() >= 2 {
+                    let s = lerp3(self.nodes[seg_idx].stretch, self.nodes[seg_idx + 1].stretch, t.clamp(0.0, 1.0));
+                    let hi = s[0].max(s[1]).max(s[2]);
+                    let lo = s[0].min(s[1]).min(s[2]).max(0.05);
+                    (hi / lo).clamp(1.0, 8.0)
+                } else {
+                    1.0
+                };
+                let max_steps = (32.0 * stretch_ratio).ceil() as usize;
                 let mut dist = approx_r * 0.5;
-                for _ in 0..32 {
+                for _ in 0..max_steps {
                     let probe = add(center, scale(dir, dist));
                     let d = self.eval(probe);
                     if d >= 0.0 {
@@ -556,7 +585,8 @@ impl SpineSdf {
                 }
                 let surface = self.nearest_surface(add(center, scale(dir, dist)));
                 let normal = self.normal(surface);
-                let effective_embed = *embed_depth * part_scale[2].clamp(0.25, 2.5);
+                let z_scale = if part_scale[2].is_finite() { part_scale[2].clamp(0.25, 2.5) } else { 1.0 };
+                let effective_embed = *embed_depth * z_scale;
                 let mut pos = sub(surface, scale(normal, effective_embed));
                 if symmetry == SymmetryMode::Centerline {
                     pos[0] = 0.0;
@@ -570,15 +600,13 @@ impl SpineSdf {
                     [c * x + s * z, y, -s * x + c * z]
                 };
                 let mut position = add(center, rotate(std::array::from_fn(|i| r[i] * offset[i])));
+                let mut n = normalize_or(rotate(*normal), [0., 0., 1.]);
                 if symmetry == SymmetryMode::Centerline {
                     position[0] = 0.;
+                    n[0] = 0.;
+                    n = normalize_or(n, [0., 0., 1.]);
                 }
-                ResolvedAttachmentPoint {
-                    position,
-                    normal: normalize_or(rotate(*normal), [0., 0., 1.]),
-                    spine_segment,
-                    mirrored: false,
-                }
+                ResolvedAttachmentPoint { position, normal: n, spine_segment, mirrored: false }
             }
             AttachmentAnchor::BoneSocket { socket, local_offset } => {
                 let mut pos = add(canonical_socket_position(socket), *local_offset);
@@ -593,9 +621,10 @@ impl SpineSdf {
                     mirrored: false,
                 }
             }
-            AttachmentAnchor::LimbJoint { .. } => {
-                // LimbJoint attachments are resolved dynamically against solved IK limb bones
-                // (see `ik::resolve_limb_joint_points`). Return empty here for torso-only queries.
+            AttachmentAnchor::LimbJoint { .. } | AttachmentAnchor::PartSurface { .. } => {
+                // LimbJoint and PartSurface attachments are resolved dynamically
+                // (see `ik::resolve_attachment_points` / `ik::resolve_limb_joint_points`).
+                // Return empty here for torso-only queries.
                 return Vec::new();
             }
         };
@@ -617,7 +646,8 @@ impl SpineSdf {
     /// Estimate enclosed volume (m^3) and center of mass via voxel quadrature.
     pub fn estimate_volume_and_centroid(&self, resolution: u32) -> (f32, [f32; 3]) {
         let res = resolution.clamp(8, 48);
-        let pad = [0.08; 3];
+        let extra_pad = if self.nodes.len() > 2 { self.smooth_k.max(0.0) * 0.5 } else { 0.0 };
+        let pad = [0.08 + extra_pad; 3];
         let bmin = sub(self.bounds_min, pad);
         let bmax = add(self.bounds_max, pad);
         let size = sub(bmax, bmin);
@@ -684,6 +714,9 @@ fn sd_tapered_capsule(p: [f32; 3], a: &SpineNode, b: &SpineNode) -> (f32, f32) {
 }
 
 fn ray_aabb_intersect(origin: [f32; 3], dir: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> Option<(f32, f32)> {
+    if !all_finite(origin) || !all_finite(dir) || !all_finite(bmin) || !all_finite(bmax) {
+        return None;
+    }
     let mut tmin = f32::NEG_INFINITY;
     let mut tmax = f32::INFINITY;
     for axis in 0..3 {

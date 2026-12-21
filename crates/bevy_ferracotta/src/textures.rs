@@ -26,12 +26,14 @@ pub type CreatureFurShellMaterial = ExtendedMaterial<StandardMaterial, CreatureF
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub struct CreatureSurfaceExtension {
-    #[texture(100)]
+    #[texture(100, dimension = "2d_array")]
     #[sampler(101)]
     pub detail_tex: Handle<Image>,
     /// `(tiling_scale, bump_strength, velvet_rim, iridescence)`
     #[uniform(102)]
     pub params: Vec4,
+    #[uniform(103)]
+    pub profiles: [Vec4; 24],
 }
 
 impl MaterialExtension for CreatureSurfaceExtension {
@@ -54,6 +56,8 @@ pub struct CreatureFurShellExtension {
     /// Up to 8 face-feature clearance spheres `(center.x, center.y, center.z, radius)`.
     #[uniform(104, visibility(vertex))]
     pub face_clearance: [Vec4; 8],
+    #[uniform(105)]
+    pub tips: Vec4,
 }
 
 impl MaterialExtension for CreatureFurShellExtension {
@@ -77,6 +81,7 @@ impl MaterialExtension for CreatureFurShellExtension {
 /// Pre-synthesized seamless procedural PBR textures for every `SurfaceTexture` + fur/feather shells.
 #[derive(Resource)]
 pub struct CreatureTextureLibrary {
+    pub atlas: Handle<Image>,
     pub detail_maps: HashMap<SurfaceTexture, Handle<Image>>,
     pub fur_strand_map: Handle<Image>,
     pub feather_strand_map: Handle<Image>,
@@ -104,11 +109,22 @@ fn init_texture_library(
     mut std_materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut detail_maps = HashMap::new();
+    let mut pixels = Vec::new();
     for surface in SurfaceTexture::ALL {
         let img = generate_surface_detail_image(surface, 192);
+        pixels.extend_from_slice(img.data.as_deref().expect("generated map pixels"));
         detail_maps.insert(surface, images.add(img));
     }
 
+    let mut atlas = Image::new(
+        Extent3d { width: 192, height: 192, depth_or_array_layers: SurfaceTexture::ALL.len() as u32 },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    atlas.sampler = repeat_linear_sampler();
+    let atlas = images.add(atlas);
     let fur_strand_map = images.add(generate_strand_height_image(256, false));
     let feather_strand_map = images.add(generate_strand_height_image(256, true));
 
@@ -134,8 +150,8 @@ fn init_texture_library(
         ..default()
     });
     let slime_gloss_material = std_materials.add(StandardMaterial {
-        base_color: Color::srgba(1.0, 1.0, 1.0, 0.86),
-        alpha_mode: AlphaMode::Blend,
+        base_color: Color::WHITE,
+        alpha_mode: AlphaMode::Opaque,
         perceptual_roughness: 0.05,
         metallic: 0.04,
         reflectance: 0.92,
@@ -150,6 +166,7 @@ fn init_texture_library(
 
     commands.insert_resource(CreatureTextureLibrary {
         detail_maps,
+        atlas,
         fur_strand_map,
         feather_strand_map,
         eye_gloss_material,
@@ -160,35 +177,76 @@ fn init_texture_library(
     });
 }
 
+/// Public constructors accept any coat; a NaN or infinite fluff falls back to bare.
+fn finite_fluff(coat: &CoatAppearance) -> f32 {
+    if coat.fur_fluff.is_finite() {
+        coat.fur_fluff
+    } else {
+        0.0
+    }
+}
+
 /// Build a configured triplanar PBR surface material for a creature's coat.
 pub fn create_surface_material(
     coat: &CoatAppearance,
     lib: &CreatureTextureLibrary,
     materials: &mut Assets<CreatureSurfaceMaterial>,
 ) -> Handle<CreatureSurfaceMaterial> {
-    let detail_tex = lib.detail_maps.get(&coat.surface).cloned().expect("all SurfaceTexture maps initialized");
+    styled_surface(coat, &Default::default(), lib, materials)
+}
 
-    let (roughness, metallic, tiling, bump, velvet, irid) = match coat.surface {
-        SurfaceTexture::Fur => {
-            ((0.68 + coat.fur_fluff * 0.24).clamp(0.45, 0.96), 0.0, 4.2, 0.13, 0.42 + coat.fur_fluff * 0.35, 0.0)
-        }
-        SurfaceTexture::Woolly => {
-            ((0.80 + coat.fur_fluff * 0.16).clamp(0.60, 0.98), 0.0, 5.2, 0.48, 0.55 + coat.fur_fluff * 0.35, 0.0)
-        }
-        SurfaceTexture::Scales => (0.28, 0.08, 4.8, 0.55, 0.08, 0.22),
-        SurfaceTexture::SmoothSkin => (0.32, 0.02, 3.6, 0.16, 0.18, 0.05),
-        SurfaceTexture::Slime => (0.06, 0.05, 3.4, 0.28, 0.22, 0.45),
-        SurfaceTexture::Chitin => (0.16, 0.22, 3.2, 0.42, 0.06, 0.68),
-        SurfaceTexture::Feathery => (0.62, 0.02, 4.5, 0.36, 0.48, 0.14),
-        SurfaceTexture::Pebbled => (0.72, 0.02, 4.4, 0.52, 0.12, 0.0),
-        SurfaceTexture::Bark => (0.86, 0.0, 3.8, 0.64, 0.08, 0.0),
-        SurfaceTexture::Terracotta => (0.674, 0.0, 1.25, 0.178, -0.84, 0.0),
-        SurfaceTexture::Crystal => (0.09, 0.35, 3.6, 0.62, 0.04, 0.85),
-    };
+pub(crate) fn styled_surface(
+    coat: &CoatAppearance,
+    finishes: &[ferracotta_core::FinishSettings; 12],
+    lib: &CreatureTextureLibrary,
+    materials: &mut Assets<CreatureSurfaceMaterial>,
+) -> Handle<CreatureSurfaceMaterial> {
+    let mut profiles = [Vec4::ZERO; 24];
+    let fluff = finite_fluff(coat);
+    for (i, surface) in SurfaceTexture::ALL.into_iter().enumerate() {
+        let f = finishes[i];
+        let (roughness, metallic, tiling, bump, velvet, irid) = match surface {
+            SurfaceTexture::Fur => ((0.68 + fluff * 0.24).clamp(0.45, 0.96), 0.0, 4.2, 0.13, 0.42 + fluff * 0.35, 0.0),
+            SurfaceTexture::Woolly => {
+                ((0.80 + fluff * 0.16).clamp(0.60, 0.98), 0.0, 5.2, 0.48, 0.55 + fluff * 0.35, 0.0)
+            }
+            SurfaceTexture::Scales => (0.52, 0.0, 2.95, 0.34, 0.0, 0.06),
+            SurfaceTexture::SmoothSkin => (0.32, 0.02, 3.6, 0.16, 0.18, 0.05),
+            SurfaceTexture::Slime => (0.06, 0.05, 3.4, 0.28, 0.22, 0.45),
+            SurfaceTexture::Chitin => (0.16, 0.22, 3.2, 0.42, 0.06, 0.68),
+            SurfaceTexture::Feathery => (0.62, 0.02, 4.5, 0.36, 0.48, 0.14),
+            SurfaceTexture::Pebbled => (0.72, 0.02, 4.4, 0.52, 0.12, 0.0),
+            SurfaceTexture::Bark => (0.84, 0.0, 1.48, 0.44, 0.0, 0.0),
+            SurfaceTexture::Terracotta => (0.674, 0.0, 1.25, 0.178, -0.84, 0.0),
+            SurfaceTexture::Metal => (0.31, 0.94, 2.5, 0.19, 0., 0.03),
+            SurfaceTexture::Crystal => (0.09, 0.35, 3.6, 0.62, 0.04, 0.85),
+        };
 
+        profiles[i] =
+            Vec4::new(tiling * 2f32.powf(-f.size as f32 / 4.), bump * (1. + f.depth as f32 / 8.), velvet, irid);
+        profiles[12 + i] = Vec4::new(
+            (roughness + f.roughness as f32 * 0.085).clamp(0.055, 0.99),
+            metallic,
+            1. + f.gloss as f32 * 0.125,
+            f.weathering as f32 / 8.,
+        );
+    }
+    let index = coat.surface as usize;
+    let response = profiles[12 + index];
     materials.add(CreatureSurfaceMaterial {
-        base: StandardMaterial { base_color: Color::WHITE, perceptual_roughness: roughness, metallic, ..default() },
-        extension: CreatureSurfaceExtension { detail_tex, params: Vec4::new(tiling, bump, velvet, irid) },
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            // The coat is the creature's skin. Even wet finishes must occlude internal geometry.
+            alpha_mode: AlphaMode::Opaque,
+            perceptual_roughness: response.x,
+            metallic: response.y,
+            ..default()
+        },
+        extension: CreatureSurfaceExtension {
+            detail_tex: lib.atlas.clone(),
+            params: Vec4::new(index as f32, 0., 0., 0.),
+            profiles,
+        },
     })
 }
 
@@ -205,17 +263,18 @@ pub fn create_fur_shell_material(
         SurfaceTexture::Feathery => (1.0, 0.98, 4.0),
         _ => return None,
     };
-    if coat.fur_fluff < 0.06 {
+    let fluff = finite_fluff(coat);
+    if fluff < 0.06 {
         return None;
     }
 
     let strand_tex = if feather_mode > 0.5 { lib.feather_strand_map.clone() } else { lib.fur_strand_map.clone() };
 
     // Keep regular fur short enough to reveal shoulders and ankles.
-    let max_len = (0.012 + coat.fur_fluff * 0.030) * loft_mult;
+    let max_len = (0.012 + fluff * 0.030) * loft_mult;
     let tiling = tiling_base;
-    let droop = if feather_mode > 0.5 { 0.72 } else { 0.44 + coat.fur_fluff * 0.26 };
-    let density = (0.52 + coat.fur_fluff * 0.42).clamp(0.32, 0.94);
+    let droop = if feather_mode > 0.5 { 0.72 } else { 0.44 + fluff * 0.26 };
+    let density = (0.52 + fluff * 0.42).clamp(0.32, 0.94);
 
     Some(materials.add(CreatureFurShellMaterial {
         base: StandardMaterial {
@@ -230,6 +289,7 @@ pub fn create_fur_shell_material(
             fur_params: Vec4::new(max_len, tiling, droop, FUR_SHELL_LAYERS as f32),
             fur_style: Vec4::new(feather_mode, 0.58, 0.92, density),
             face_clearance,
+            tips: Color::srgb_u8(coat.accent_rgb[0], coat.accent_rgb[1], coat.accent_rgb[2]).to_linear().to_vec4(),
         },
     }))
 }
@@ -314,6 +374,95 @@ fn cellular_distance(u: f32, v: f32, cols: i32, rows: i32, seed: u32, faceted: b
     best.sqrt().clamp(0.0, 1.0)
 }
 
+// Elongated plates with irregular, branching boundaries. The gap between
+// the two closest seeds closes at a fissure, including across tile edges.
+fn bark_plate(u: f32, v: f32) -> (f32, f32) {
+    const COLS: i32 = 15;
+    const ROWS: i32 = 4;
+    let (x, y) = (u * COLS as f32, v * ROWS as f32);
+    let mut nearest = f32::INFINITY;
+    let mut second = f32::INFINITY;
+    let mut tone = 0.;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let i = x.floor() as i32 + dx;
+            let j = y.floor() as i32 + dy;
+            let seed = |salt| hash2_periodic(i, j.rem_euclid(ROWS), COLS, salt);
+            let px = x - i as f32 - 0.12 - 0.76 * seed(331);
+            let py = y - j as f32 - 0.12 - 0.76 * seed(337);
+            let d = px * px + py * py;
+            if d < nearest {
+                second = nearest;
+                nearest = d;
+                tone = seed(347);
+            } else {
+                second = second.min(d);
+            }
+        }
+    }
+    (second.sqrt() - nearest.sqrt(), tone)
+}
+
+fn scale_detail(u: f32, v: f32) -> (f32, f32) {
+    // Warp the whole sheet so adjacent plates still share an edge. An even
+    // number of staggered rows keeps the overlap continuous at the wrap.
+    let x = 7. * u + 0.81 * tileable_noise(u, v, 3, 83) + 0.17 * tileable_noise(u, v, 7, 89);
+    let y = 8. * v + 0.91 * tileable_noise(u, v, 3, 91) + 0.23 * tileable_noise(u, v, 8, 97);
+    let mut row = y.floor() as i32;
+    let mut col = x + 0.5 * (row & 1) as f32;
+    let mut side = (2. * col.fract() - 1.).abs();
+    // A shallow point at the tip, steepening toward the shoulders.
+    let edge = |s: f32| s * (0.21 + 0.42 * s + 0.37 * s.powi(5));
+    let mut rise = y.fract();
+    if rise < edge(side) {
+        // Below this lip we see the plate underneath, one half-step over.
+        row -= 1;
+        col = x + 0.5 * (row & 1) as f32;
+        side = 1. - side;
+        rise += 1.;
+    }
+    let tone = hash2_periodic((col.floor() as i32).rem_euclid(7), row, 8, 103);
+    let tip = rise - edge(side);
+    let root = 1. + edge(1. - side) - rise;
+    let bevel = (tip * 5.).clamp(0., 1.);
+    let shadow = (root * 2.45).clamp(0., 1.);
+    let keel = (1. - side).powi(4);
+    let grain = tileable_noise(u, v, 47, 107) - 0.5;
+    let face = 0.46 + 0.19 * tone + 0.15 * keel + 0.14 * (1. - rise) + 0.045 * grain;
+    let h = 0.16 + (face - 0.16) * (0.60 + 0.40 * bevel) * shadow;
+    (h, 0.74 - 0.36 * h + 0.08 * grain)
+}
+
+fn bark_detail(u: f32, v: f32) -> (f32, f32) {
+    // Bend the grain with the plates. Smaller distortions break up straight
+    // edges while preserving the direction of the fibers inside each plate.
+    let bend = tileable_noise(u, v, 5, 353) - 0.5;
+    let splinter = tileable_noise(u * 2., v, 17, 359) - 0.5;
+    let mut x = u + 0.067 * bend + 0.018 * splinter + 0.007 * tileable_noise(u, v, 53, 367);
+    let y = v + 0.08 * tileable_noise(u, v, 8, 373) + 0.016 * tileable_noise(u, v, 32, 379);
+    // Flow around old branches. Use the shortest wrapped offset so the
+    // grain and the growth rings continue over the edge of the tile.
+    let mut radius = 2.0f32;
+    for (cx, cy, width, tilt) in [(0.24, 0.58, 0.052, 0.22), (0.77, 0.13, 0.067, -0.14)] {
+        let dy = (v - cy + 0.5).rem_euclid(1.) - 0.5;
+        let dx = (u - cx + 0.5).rem_euclid(1.) - 0.5 + tilt * dy + 0.012 * splinter;
+        let r = (dx * dx + 0.29 * dy * dy).sqrt() / width;
+        radius = radius.min(r);
+        x -= dx * (1.65 - r).clamp(0., 0.85);
+    }
+    let (gap, tone) = bark_plate(x, y);
+    let grain = tileable_noise(x * 6., y, 11, 383);
+    let split = (0.43 - grain).max(0.) * (1. - splinter);
+    let raised = (gap * 6.2).min(1.);
+    let lip = (1. - (gap - 0.16).abs() * 10.).max(0.);
+    let face = 0.29 + 0.23 * tone + 0.40 * grain + 0.21 * splinter - 0.52 * split;
+    let plate = 0.08 + raised * face + 0.12 * lip;
+    let rings = 0.52 - 0.29 * (radius * 13. + 0.9 * bend).cos() + 0.14 * splinter;
+    let knot = rings * (radius * 4.5).min(1.);
+    let height = (plate + (knot - plate) * ((1.16 - radius) * 4.).clamp(0., 1.)).clamp(0., 1.);
+    (height, 0.91 - 0.29 * height + 0.08 * splinter)
+}
+
 /// Generate a seamless RGBA8 micro-detail map:
 /// `R = height/AO`, `G = roughness`, `B = normal_x`, `A = normal_y`.
 fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image {
@@ -336,27 +485,14 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
                     let r = (0.72 - h * 0.22).clamp(0.3, 0.95);
                     (h, r)
                 }
-                SurfaceTexture::Scales => {
-                    // Overlapping diamond/hexagonal reptile scales.
-                    let cols = 10.0;
-                    let rows = 10.0;
-                    let sy = v * rows;
-                    let row = sy.floor() as i32;
-                    let shift = if row & 1 == 0 { 0.0 } else { 0.5 };
-                    let sx = (u * cols + shift).fract() - 0.5;
-                    let ly = sy.fract();
-                    let dome = 1.0 - (sx * sx * 3.4 + (ly - 0.55) * (ly - 0.55) * 2.1).sqrt();
-                    let ridge = (dome * 1.45).clamp(0.0, 1.0);
-                    let micro = tileable_noise(u, v, 24, 91) * 0.12;
-                    let h = (ridge * 0.88 + micro).clamp(0.0, 1.0);
-                    let r = (0.75 - ridge * 0.55).clamp(0.12, 0.9);
-                    (h, r)
-                }
+                SurfaceTexture::Scales => scale_detail(u, v),
                 SurfaceTexture::SmoothSkin => {
                     // Subtle organic skin pores + soft dermal grain.
                     let macro_n = tileable_noise(u, v, 8, 101);
                     let pores = tileable_worley(u, v, 28, 137);
-                    let h = (0.65 + (macro_n - 0.5) * 0.28 - (1.0 - pores).powf(3.0) * 0.26).clamp(0.0, 1.0);
+                    let fold = (v * TAU * 5. + macro_n * 2.).cos().max(0.).powi(16);
+                    let h =
+                        (0.65 - fold * 0.19 + (macro_n - 0.5) * 0.28 - (1.0 - pores).powf(3.0) * 0.26).clamp(0.0, 1.0);
                     let r = (0.45 + (1.0 - h) * 0.35).clamp(0.15, 0.85);
                     (h, r)
                 }
@@ -365,7 +501,8 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
                     let bands = ((v * 6.0 * TAU).sin() * 0.5 + 0.5).powf(0.55);
                     let bevel = ((u * 4.0 * TAU).cos() * 0.5 + 0.5) * 0.18;
                     let pits = tileable_worley(u, v, 20, 199);
-                    let h = (bands * 0.68 + bevel + pits * 0.14).clamp(0.0, 1.0);
+                    let seam = (u * TAU * 3. + 0.6 * bands).cos().max(0.).powi(14);
+                    let h = (bands * 0.68 - seam * 0.22 + bevel + pits * 0.14).clamp(0.0, 1.0);
                     let r = (0.35 - bands * 0.22 + (1.0 - pits) * 0.18).clamp(0.08, 0.75);
                     (h, r)
                 }
@@ -401,21 +538,18 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
                     let r = (0.14 - h * 0.08).clamp(0.03, 0.25);
                     (h, r)
                 }
-                SurfaceTexture::Bark => {
-                    // Deep vertical fibrous bark furrows.
-                    let warp = tileable_noise(u, v, 6, 331) * 0.35;
-                    let furrow = ((u * 14.0 * TAU + warp * TAU).sin() * 0.5 + 0.5).powf(0.65);
-                    let grain = tileable_noise(u * 3.0, v, 18, 349);
-                    let h = (furrow * 0.72 + grain * 0.28).clamp(0.0, 1.0);
-                    let r = (0.94 - h * 0.18).clamp(0.62, 0.98);
-                    (h, r)
-                }
+                SurfaceTexture::Bark => bark_detail(u, v),
                 SurfaceTexture::Crystal => {
                     // Sharp Voronoi crystalline facets with specular gleam.
                     let w = cellular_distance(u, v, 10, 10, 401, true);
                     let h = (1.0 - w * 1.18).max(0.0);
                     let r = (0.18 - h * 0.10).clamp(0.04, 0.35);
                     (h, r)
+                }
+                SurfaceTexture::Metal => {
+                    let polish = tileable_noise(u, v * 8., 12, 401);
+                    let scratches = (tileable_noise(u, v * 4., 25, 57) - 0.74).max(0.);
+                    (0.43 + 0.19 * polish - 0.82 * scratches, 0.23 + 0.38 * polish + scratches)
                 }
                 SurfaceTexture::Terracotta => {
                     // Broad changes in the fired slip, fine sand and scattered grog.
@@ -424,7 +558,8 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
                     let pore = hash2_periodic(x as i32, y as i32, size as i32, 879);
                     let pit = (1. - pore * 30.).max(0.);
                     let fleck = (pore * 48. - 47.).max(0.);
-                    let h = 0.254 + 0.26 * slip + 0.235 * grit - pit * 0.78 + fleck * 0.42;
+                    let tool = (v * TAU * 12. + slip * 4.).sin() * 0.031;
+                    let h = 0.254 + 0.30 * slip + 0.195 * grit - pit * 0.55 + fleck * 0.37 + tool;
                     (h, 0.51 + 0.14 * grit + 0.16 * pit)
                 }
                 SurfaceTexture::Pebbled => {
@@ -576,4 +711,124 @@ fn generate_strand_height_image(size: usize, feathers: bool) -> Image {
     );
     image.sampler = repeat_linear_sampler();
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tileable map's wrap step must look like an ordinary interior step.
+    fn assert_wraps(img: &Image, name: &str) {
+        let size = img.width() as usize;
+        let px = img.data.as_deref().expect("CPU pixels");
+        assert_eq!(px.len(), size * size * 4, "{name} pixel count");
+        let at = |x: usize, y: usize, c: usize| i32::from(px[(y * size + x) * 4 + c]);
+        for c in 0..4 {
+            let mut interior = 0;
+            let mut seam = 0;
+            for a in 0..size {
+                for b in 0..size - 1 {
+                    interior =
+                        interior.max((at(a, b, c) - at(a, b + 1, c)).abs()).max((at(b, a, c) - at(b + 1, a, c)).abs());
+                }
+                seam = seam.max((at(a, 0, c) - at(a, size - 1, c)).abs()).max((at(0, a, c) - at(size - 1, a, c)).abs());
+            }
+            assert!(seam <= interior + 16, "{name} channel {c}: seam step {seam} exceeds interior {interior}");
+        }
+    }
+
+    #[test]
+    fn scales_have_broad_faces_and_recessed_matte_edges() {
+        let map = generate_surface_detail_image(SurfaceTexture::Scales, 192);
+        let (pixels, _) = map.data.as_ref().unwrap().as_chunks::<4>();
+        let faces = pixels.iter().filter(|p| p[0] > 120 && p[1] > 90).count();
+        let seams = pixels.iter().filter(|p| p[0] < 74 && p[1] > 140).count();
+        assert!(faces > pixels.len() / 2);
+        assert!(seams > pixels.len() / 20);
+        for i in 0..192 {
+            let t = i as f32 / 192.;
+            assert!((scale_detail(0., t).0 - scale_detail(1., t).0).abs() < 1e-4);
+            assert!((scale_detail(t, 0.).0 - scale_detail(t, 1.).0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn bark_has_cross_cracks_and_uneven_plate_widths() {
+        let size = 192;
+        let map = generate_surface_detail_image(SurfaceTexture::Bark, size);
+        let pixels = map.data.unwrap();
+        let in_crack = |x, y| pixels[(y * size + x) * 4] < 80;
+        // Count entrances to dark fissures along each row and column.
+        // A repeating ribbed texture gives every row the same count.
+        let crossings = |vertical| {
+            (0..size)
+                .map(|line| {
+                    let dark = |i| if vertical { in_crack(line, i) } else { in_crack(i, line) };
+                    (0..size).filter(|&i| !dark(i) && dark((i + 1) % size)).count()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = crossings(false);
+        assert!(rows.iter().max().unwrap() - rows.iter().min().unwrap() >= 4);
+        let columns = crossings(true);
+        assert!(columns.iter().filter(|&&n| n >= 2).count() > size * 3 / 4);
+    }
+
+    #[test]
+    fn every_detail_and_strand_map_wraps_seamlessly() {
+        for (i, surface) in SurfaceTexture::ALL.into_iter().enumerate() {
+            assert_wraps(&generate_surface_detail_image(surface, 192), &format!("surface #{i}"));
+        }
+        assert_wraps(&generate_strand_height_image(256, false), "fur strands");
+        assert_wraps(&generate_strand_height_image(256, true), "feather strands");
+    }
+
+    fn library() -> CreatureTextureLibrary {
+        CreatureTextureLibrary {
+            atlas: Handle::default(),
+            detail_maps: SurfaceTexture::ALL.into_iter().map(|s| (s, Handle::default())).collect(),
+            fur_strand_map: Handle::default(),
+            feather_strand_map: Handle::default(),
+            eye_gloss_material: Handle::default(),
+            keratin_material: Handle::default(),
+            wet_nose_material: Handle::default(),
+            slime_gloss_material: Handle::default(),
+            glow_bulb_material: Handle::default(),
+        }
+    }
+
+    #[test]
+    fn slime_is_glossy_and_occludes_the_underlying_parts() {
+        let mut surfaces = Assets::<CreatureSurfaceMaterial>::default();
+        let coat = CoatAppearance { surface: SurfaceTexture::Slime, ..default() };
+        let handle = create_surface_material(&coat, &library(), &mut surfaces);
+        let skin = &surfaces.get(&handle).unwrap().base;
+        assert_eq!(skin.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(skin.base_color.alpha(), 1.0);
+        assert!(skin.perceptual_roughness < 0.2);
+    }
+
+    #[test]
+    fn non_finite_or_zero_fur_fluff_never_reaches_a_uniform() {
+        let lib = library();
+        let mut surfaces = Assets::<CreatureSurfaceMaterial>::default();
+        let mut furs = Assets::<CreatureFurShellMaterial>::default();
+        for surface in [SurfaceTexture::Fur, SurfaceTexture::Woolly, SurfaceTexture::Feathery] {
+            for fluff in [f32::NAN, f32::INFINITY, 0.0] {
+                let coat = CoatAppearance { surface, fur_fluff: fluff, ..CoatAppearance::default() };
+                let handle = create_surface_material(&coat, &lib, &mut surfaces);
+                let mat = surfaces.get(&handle).expect("surface material");
+                assert!(mat.extension.params.is_finite(), "fluff {fluff} leaked into surface params");
+                assert!(mat.base.perceptual_roughness.is_finite(), "fluff {fluff} leaked into roughness");
+                assert!(
+                    create_fur_shell_material(&coat, [Vec4::ZERO; 8], &lib, &mut furs).is_none(),
+                    "fluff {fluff} must not grow shells"
+                );
+            }
+            let coat = CoatAppearance { surface, fur_fluff: 0.6, ..CoatAppearance::default() };
+            let handle = create_fur_shell_material(&coat, [Vec4::ZERO; 8], &lib, &mut furs).expect("fluffy coat grows");
+            let ext = &furs.get(&handle).expect("shell material").extension;
+            assert!(ext.fur_params.is_finite() && ext.fur_style.is_finite());
+        }
+    }
 }

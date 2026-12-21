@@ -36,6 +36,7 @@ pub(super) fn validate(o: &Options, outputs: usize) -> Result<(), String> {
         return Err("--plan-out only writes a proposed import plan".into());
     }
     if let Some(p) = &o.plan_out {
+        parts::validate_output_name(p, false)?;
         if parts::suffix(p) != "json" {
             return Err("Choose a .json destination for --plan-out".into());
         }
@@ -51,13 +52,18 @@ pub(super) fn prepare(path: &Path, as_part: bool, o: &Options) -> Result<Proposa
             use std::io::Read;
             let mut bytes = vec![];
             const LIMIT: u64 = 8 * 1024 * 1024;
+            let meta = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is not a file", p.display()));
+            }
             std::fs::File::open(p)
                 .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{}: {e}", p.display()))?;
             if bytes.len() > LIMIT as usize {
                 return Err("Import plan exceeds 8 MiB".to_string());
             }
-            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).map_err(|e| e.to_string())
+            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .map_err(|e| format!("{}: {e}", p.display()))
         })
         .transpose()?;
     let part = as_part || (o.mode.is_none() && from_file.as_ref().is_some_and(|p| p.mode == ImportMode::Part));
@@ -89,13 +95,11 @@ pub(super) fn prepare(path: &Path, as_part: bool, o: &Options) -> Result<Proposa
 }
 
 pub(super) fn write_plan(path: &Path, plan: &ImportPlan) -> Result<(), String> {
-    use std::io::Write;
     let bytes = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| e.to_string())?;
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
+    parts::write_new_atomic(path, &bytes)?;
     println!(
         "{}",
-        json!({"ok":true,"plan":path,"mode":plan.mode,"source_digest":plan.source_digest,
+        json!({"ok":true,"plan":path.to_string_lossy(),"mode":plan.mode,"source_digest":plan.source_digest,
         "triangles":plan.assignments.len(),"groups":plan.groups})
     );
     Ok(())
@@ -108,4 +112,69 @@ pub(super) fn guide() -> Value {
         "groups":"Each group has label, category, type and paired (on reuse). Types can be custom. Index 0 is the body or the sole part.",
         "assignments":"One group index per evaluated triangle. Preserve version and source_digest. A sculpted region needs interior vertices to move."
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_validate_matrix_and_atomic_plan_write() {
+        let model = Some(PathBuf::from("fox.blend"));
+        // Reject --plan-out non-json & trailing slash.
+        assert!(validate(
+            &Options { input: model.clone(), plan_out: Some(PathBuf::from("p.txt")), ..Default::default() },
+            0
+        )
+        .is_err());
+        assert!(validate(
+            &Options { input: model.clone(), plan_out: Some(PathBuf::from("p.json/")), ..Default::default() },
+            0
+        )
+        .is_err());
+        assert!(validate(
+            &Options { input: model.clone(), plan_out: Some(PathBuf::from("p.json")), ..Default::default() },
+            0
+        )
+        .is_ok());
+        // Reject --as creature with --label and --review with --dry.
+        assert!(validate(
+            &Options {
+                input: model.clone(),
+                mode: Some("creature".into()),
+                label: Some("Ear".into()),
+                ..Default::default()
+            },
+            0
+        )
+        .is_err());
+        assert!(validate(&Options { input: model.clone(), review: true, dry: true, ..Default::default() }, 0).is_err());
+
+        // prepare() includes failing path on missing --plan-in.
+        let miss = PathBuf::from("nonexistent_plan_xyz.json");
+        let err = prepare(Path::new("fox.blend"), false, &Options { plan_in: Some(miss), ..Default::default() })
+            .err()
+            .unwrap();
+        assert!(err.contains("nonexistent_plan_xyz.json"), "{err}");
+
+        // write_plan() refuses overwrite cleanly.
+        let dir = std::env::temp_dir().join(format!(
+            "fc-import-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan_path = dir.join("plan.json");
+        let plan = ImportPlan {
+            version: 1,
+            mode: ImportMode::Part,
+            source_digest: "deadbeef".into(),
+            groups: vec![ferracotta_core::PartTag::new("Ear", PartCategory::Ears)],
+            assignments: vec![0],
+        };
+        write_plan(&plan_path, &plan).unwrap();
+        assert!(plan_path.is_file());
+        assert!(write_plan(&plan_path, &plan).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
