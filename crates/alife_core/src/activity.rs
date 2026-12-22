@@ -13,6 +13,7 @@ use crate::{
 
 pub const BRAIN_ACTIVITY_SCHEMA_VERSION: u16 = 1;
 pub const BRAIN_ACTIVITY_POLICY_VERSION: u16 = 1;
+pub const BRAIN_ACTIVITY_POLICY_V2_VERSION: u16 = 2;
 pub const BRAIN_ATP_Q16_MAX: u32 = 65_535;
 /// Exact basal organism ATP debit charged once before each world-tick neural
 /// opportunity. This is the Q16 policy value corresponding to one percent.
@@ -66,8 +67,23 @@ impl BrainAtpCostModel {
             memory_context_op_q24: 64,
         }
     }
+    pub const fn production_v2() -> Self {
+        Self {
+            schema_version: BRAIN_ACTIVITY_SCHEMA_VERSION,
+            q_fraction_bits: 24,
+            rounding_mode_raw: 1,
+            neuron_update_q24: 0,
+            tile_visit_q24: 0,
+            synapse_op_q24: 0,
+            decoder_candidate_op_q24: 0,
+            memory_context_op_q24: 0,
+        }
+    }
+    pub const fn production_current() -> Self {
+        Self::production_v2()
+    }
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if *self != Self::production_v1() {
+        if *self != Self::production_v1() && *self != Self::production_v2() {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
         Ok(())
@@ -123,8 +139,45 @@ impl BrainActivityPolicyV1 {
             policy
         })
     }
+    pub fn production_v2() -> Self {
+        static PRODUCTION_V2: OnceLock<BrainActivityPolicyV1> = OnceLock::new();
+        *PRODUCTION_V2.get_or_init(|| {
+            let mut policy = Self {
+                schema_version: BRAIN_ACTIVITY_SCHEMA_VERSION,
+                policy_version: BRAIN_ACTIVITY_POLICY_V2_VERSION,
+                cost: BrainAtpCostModel::production_v2(),
+                gpu_time_threshold_ns: [u64::MAX, u64::MAX, u64::MAX],
+                queue_depth_thresholds: [u32::MAX, u32::MAX, u32::MAX],
+                logical_heap_pressure_thresholds_q16: [u32::MAX, u32::MAX, u32::MAX],
+                // Preserve R83's calibrated 4->3 microstep transition at 0.75 ATP
+                // while eliminating EssentialOnly (2-step route-dropping) throttling
+                // and all hardware-pressure throttling + GPU ATP ledger debits.
+                atp_remaining_thresholds_q16_desc: [49_152, 0, 0],
+                policy_digest: [0; 4],
+            };
+            policy.policy_digest = policy.recompute_digest();
+            policy
+        })
+    }
+    pub fn production_current() -> Self {
+        Self::production_v2()
+    }
+    pub fn for_version_and_digest(version: u16, digest: [u64; 4]) -> Result<Self, ScaffoldContractError> {
+        let v2 = Self::production_v2();
+        if version == v2.policy_version && digest == v2.policy_digest {
+            return Ok(v2);
+        }
+        let v1 = Self::production_v1();
+        if version == v1.policy_version && digest == v1.policy_digest {
+            return Ok(v1);
+        }
+        Err(ScaffoldContractError::BrainActivityPolicyMismatch)
+    }
+    pub const fn no_hardware_throttling(&self) -> bool {
+        self.policy_version == BRAIN_ACTIVITY_POLICY_V2_VERSION
+    }
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if *self != Self::production_v1() {
+        if *self != Self::production_v1() && *self != Self::production_v2() {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
         Ok(())
@@ -255,11 +308,22 @@ impl GpuPressureSample {
         let logical_heap_pressure_q16 = q16_fraction(input.logical_heap_used, input.logical_heap_capacity)?;
         let brain_atp_fraction_q16 =
             q16_fraction(u64::from(input.brain_atp_remaining_q16), u64::from(input.brain_atp_capacity_q16))?;
-        let completed_gpu_time_bucket = threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns);
-        let queue_depth_bucket = threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds);
-        let neural_heap_pressure_bucket =
-            threshold_bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16);
-        let brain_atp_bucket = descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc);
+        let (completed_gpu_time_bucket, queue_depth_bucket, neural_heap_pressure_bucket, brain_atp_bucket) =
+            if policy.no_hardware_throttling() {
+                (
+                    0_u8,
+                    0_u8,
+                    0_u8,
+                    descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
+                )
+            } else {
+                (
+                    threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns),
+                    threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds),
+                    threshold_bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16),
+                    descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
+                )
+            };
         let mut sample = Self {
             schema_version: policy.schema_version,
             policy_version: policy.policy_version,
@@ -316,17 +380,30 @@ impl GpuPressureSample {
         self.dispatch_identity().validate_contract()?;
         let source_binding_valid = self.source_dispatch_generation < self.dispatch_generation
             && ((self.source_dispatch_generation == 0) == (self.source_frame_digest == [0; 4]));
+        let (expected_time_bucket, expected_queue_bucket, expected_heap_bucket, expected_atp_bucket) =
+            if policy.no_hardware_throttling() {
+                (
+                    0_u16,
+                    0_u8,
+                    0_u8,
+                    descending_atp_bucket(self.brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
+                )
+            } else {
+                (
+                    u16::from(threshold_bucket_u64(self.completed_gpu_time_ns, policy.gpu_time_threshold_ns)),
+                    threshold_bucket_u32(self.queue_depth, policy.queue_depth_thresholds),
+                    threshold_bucket_u32(self.logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16),
+                    descending_atp_bucket(self.brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
+                )
+            };
         if self.schema_version != policy.schema_version
             || self.policy_version != policy.policy_version
             || self.logical_heap_pressure_q16 > BRAIN_ATP_Q16_MAX
             || self.brain_atp_fraction_q16 > BRAIN_ATP_Q16_MAX
-            || self.completed_gpu_time_bucket
-                != u16::from(threshold_bucket_u64(self.completed_gpu_time_ns, policy.gpu_time_threshold_ns))
-            || self.queue_depth_bucket != threshold_bucket_u32(self.queue_depth, policy.queue_depth_thresholds)
-            || self.neural_heap_pressure_bucket
-                != threshold_bucket_u32(self.logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16)
-            || self.brain_atp_bucket
-                != descending_atp_bucket(self.brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc)
+            || self.completed_gpu_time_bucket != expected_time_bucket
+            || self.queue_depth_bucket != expected_queue_bucket
+            || self.neural_heap_pressure_bucket != expected_heap_bucket
+            || self.brain_atp_bucket != expected_atp_bucket
             || !source_binding_valid
             || self.sample_digest == [0; 4]
             || self.sample_digest != self.recompute_digest()
@@ -438,7 +515,7 @@ impl NeuralThrottleDecision {
         phenotype: &BrainPhenotype,
         execution: &BrainExecutionBudget,
     ) -> Result<(), ScaffoldContractError> {
-        let policy = BrainActivityPolicyV1::production_v1();
+        let policy = BrainActivityPolicyV1::for_version_and_digest(self.policy_version, self.policy_digest)?;
         self.pressure.validate_for(&policy)?;
         let identity = BrainDispatchIdentity {
             organism_id_raw: self.organism_id_raw,
@@ -577,8 +654,13 @@ impl NeuralThrottleDecision {
         execution: &BrainExecutionBudget,
     ) -> Result<(Self, BrainWorkReceipt), ScaffoldContractError> {
         crate::validate_weight_only_policy_successor(previous, next)?;
+        policy.validate_contract()?;
+        let record_policy = BrainActivityPolicyV1::for_version_and_digest(self.policy_version, self.policy_digest)?;
+        if record_policy.policy_version > policy.policy_version {
+            return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
+        }
         self.validate_for(previous, execution)?;
-        work.validate_for(policy, self)?;
+        work.validate_for(&record_policy, self)?;
         let mut rebound = self.clone();
         rebound.route_schedule_digest = route_schedule_digest(next, self.microsteps, &self.enabled_route_ids);
         rebound.decision_digest = rebound.recompute_digest();
@@ -586,7 +668,7 @@ impl NeuralThrottleDecision {
         let mut rebound_work = work.clone();
         rebound_work.route_schedule_digest = rebound.route_schedule_digest;
         rebound_work.receipt_digest = rebound_work.recompute_digest();
-        rebound_work.validate_for(policy, &rebound)?;
+        rebound_work.validate_for(&record_policy, &rebound)?;
         Ok((rebound, rebound_work))
     }
     fn recompute_digest(&self) -> [u64; 4] {

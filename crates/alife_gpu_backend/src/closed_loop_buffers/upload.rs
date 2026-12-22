@@ -280,6 +280,18 @@ impl GpuPhenotypeUpload {
             })
             .collect::<Vec<_>>();
         let expression = alife_core::phenotype::RecurrentExpression::for_brain(phenotype);
+        for (canonical_id, row) in &recurrent {
+            if expression.withdrawn(*canonical_id) {
+                let route_index = row.route_index() as u32;
+                let slot = route_metadata
+                    .get(route_index as usize)
+                    .filter(|entry| entry.route_index == route_index)
+                    .map(|_| route_index as usize)
+                    .or_else(|| route_metadata.iter().position(|entry| entry.route_index == route_index))
+                    .ok_or(GpuClosedLoopError::MalformedUpload)?;
+                route_metadata[slot].reserved0 = 1;
+            }
+        }
         let synapse_learning_metadata = ordered
             .iter()
             .enumerate()

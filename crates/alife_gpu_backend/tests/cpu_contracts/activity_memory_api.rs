@@ -265,3 +265,66 @@ fn required_gpu_api_is_public_without_constructing_a_device() {
     assert_eq!(profile.max_hot_brains, 500);
     assert_eq!(profile.growth_chunk_slots, 32);
 }
+
+#[test]
+fn activity_policy_v2_eliminates_hardware_and_essential_only_throttling_while_v1_stays_valid() {
+    use alife_core::{BrainWorkCounters, BrainWorkReceipt, NeuralThrottleLevel};
+    let capacity = BrainCapacityClass::n2048();
+    let phenotype =
+        support::phenotype_for_capacity_at_maturation(capacity, 4_510, 1.0, SensorProfile::GroundedObjectSlotsV1);
+    let id = identity(&phenotype, 0, 1, 1);
+
+    let v2 = BrainActivityPolicyV1::production_v2();
+    // High ATP stays Full even under extreme GPU/queue/heap pressure, with zero ATP debit.
+    let fresh_v2 = pressure(&v2, id, u64::MAX, u32::MAX, 65_535, 49_152);
+    assert_eq!(fresh_v2.completed_gpu_time_bucket, 0);
+    assert_eq!(fresh_v2.queue_depth_bucket, 0);
+    assert_eq!(fresh_v2.neural_heap_pressure_bucket, 0);
+    assert_eq!(fresh_v2.brain_atp_bucket, 0);
+    assert_eq!(fresh_v2.throttle_level(), NeuralThrottleLevel::Full);
+    let decision_full =
+        NeuralThrottleDecision::derive_with_ponder(&v2, &phenotype, capacity.execution(), id, fresh_v2, Some(6))
+            .unwrap();
+    assert_eq!(decision_full.level, NeuralThrottleLevel::Full);
+    assert_eq!(decision_full.microsteps, 6);
+    assert_eq!(decision_full.enabled_route_ids.len(), phenotype.projections().len());
+    decision_full.validate_for(&phenotype, capacity.execution()).unwrap();
+
+    // Even at zero ATP + extreme hardware pressure, v2 stays at Reduced (3 steps, all N2048 routes),
+    // never collapsing to EssentialOnly (2 steps, dropping Executive/Memory/Association), with zero debit.
+    let low_atp_v2 = pressure(&v2, id, u64::MAX, u32::MAX, 65_535, 0);
+    assert_eq!(low_atp_v2.completed_gpu_time_bucket, 0);
+    assert_eq!(low_atp_v2.queue_depth_bucket, 0);
+    assert_eq!(low_atp_v2.neural_heap_pressure_bucket, 0);
+    assert_eq!(low_atp_v2.brain_atp_bucket, 1);
+    assert_eq!(low_atp_v2.throttle_level(), NeuralThrottleLevel::Reduced);
+    let decision_reduced =
+        NeuralThrottleDecision::derive_with_ponder(&v2, &phenotype, capacity.execution(), id, low_atp_v2, Some(6))
+            .unwrap();
+    assert_eq!(decision_reduced.level, NeuralThrottleLevel::Reduced);
+    assert_eq!(decision_reduced.microsteps, 3);
+    assert_eq!(decision_reduced.enabled_route_ids.len(), phenotype.projections().len());
+    decision_reduced.validate_for(&phenotype, capacity.execution()).unwrap();
+    let work = BrainWorkCounters {
+        microsteps: 3,
+        neuron_updates: 6_144,
+        tile_visits: 150,
+        synapse_ops: 51_200,
+        decoder_candidate_ops: 16,
+        memory_context_ops: 16,
+    };
+    let receipt_v2 = BrainWorkReceipt::try_new(&v2, &decision_reduced, work, 0).unwrap();
+    assert_eq!(receipt_v2.neural_cost_q24, 0);
+    assert_eq!(receipt_v2.atp_debit_q16, 0);
+    assert_eq!(receipt_v2.atp_after_q16, 0);
+
+    // Frozen v1 remains valid for historical checkpoint/save verification.
+    let v1 = BrainActivityPolicyV1::production_v1();
+    let high_v1 = pressure(&v1, id, 5_000_000, 0, 0, 30_000);
+    assert_eq!(high_v1.throttle_level(), NeuralThrottleLevel::EssentialOnly);
+    let decision_v1 = NeuralThrottleDecision::derive(&v1, &phenotype, capacity.execution(), id, high_v1).unwrap();
+    decision_v1.validate_for(&phenotype, capacity.execution()).unwrap();
+    let work_v1 = BrainWorkCounters { microsteps: u32::from(decision_v1.microsteps), ..work };
+    let receipt_v1 = BrainWorkReceipt::try_new(&v1, &decision_v1, work_v1, 30_000).unwrap();
+    assert!(receipt_v1.atp_debit_q16 > 0);
+}

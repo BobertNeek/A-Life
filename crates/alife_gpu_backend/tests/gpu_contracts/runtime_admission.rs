@@ -366,7 +366,8 @@ mod activity_and_admission {
         let first_frame =
             support::perception_frame_for_profile_at_tick(1, 500, SensorProfile::GroundedObjectSlotsV1, true, 2);
         let first = brain.tick(&first_frame).unwrap();
-        assert!(first.work.atp_debit_q16 > 0);
+        assert_eq!(first.throttle.level, alife_core::NeuralThrottleLevel::Reduced);
+        assert_eq!(first.work.atp_debit_q16, 0);
         assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 500, 1.0).unwrap(), first.work.atp_after_q16);
         let before_rejected_tick = brain.backend.snapshot_activity_state(brain.handle).unwrap();
         for invalid_tick in [499, 502] {
@@ -376,7 +377,7 @@ mod activity_and_admission {
         assert_eq!(first.pressure.source_dispatch_generation, 0);
         assert_eq!(first.pressure.completed_gpu_time_ns, 0);
         assert_eq!(first.work.atp_before_q16, first_world_atp);
-        assert_eq!(first.work.atp_after_q16, first.work.atp_before_q16.checked_sub(first.work.atp_debit_q16).unwrap());
+        assert_eq!(first.work.atp_after_q16, first.work.atp_before_q16);
         brain.backend.discard_pending_eligibility(first.handle, first.pending_eligibility.identity()).unwrap();
         let second_world_atp = brain.backend.bind_world_brain_atp_tick(brain.handle, 501, 0.5).unwrap();
         assert_eq!(second_world_atp, 32_767);
@@ -387,11 +388,13 @@ mod activity_and_admission {
         assert_eq!(second.pressure.source_dispatch_generation, first.dispatch_generation);
         assert_eq!(second.pressure.source_frame_digest, first.frame_digest.0);
         assert!(second.pressure.completed_gpu_time_ns > 0);
+        assert_eq!(second.throttle.level, alife_core::NeuralThrottleLevel::Reduced);
         assert_eq!(second.work.atp_before_q16, second_world_atp);
+        assert_eq!(second.work.atp_debit_q16, 0);
         assert_eq!(brain.backend.brain_atp_q16(brain.handle).unwrap(), second.work.atp_after_q16);
         brain.backend.discard_pending_eligibility(second.handle, second.pending_eligibility.identity()).unwrap();
         assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 502, 0.0).unwrap(), 0);
-        assert!(!brain.backend.next_bounded_activity_is_affordable(brain.handle).unwrap());
+        assert!(brain.backend.next_bounded_activity_is_affordable(brain.handle).unwrap());
         assert_admission_budget_and_reclaim();
     }
 

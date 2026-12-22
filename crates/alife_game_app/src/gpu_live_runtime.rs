@@ -2072,10 +2072,7 @@ impl GpuLiveRuntimeConstructionOptions {
             // Full patch history is diagnostic-only. Production keeps the
             // bounded latest-per-organism view and backend replay state.
             retain_sealed_patch_history: false,
-            cognitive_work_cost_policy: CognitiveWorkCostPolicy {
-                enabled: true,
-                energy_per_work_unit: LIVE_COGNITIVE_ENERGY_PER_WORK_UNIT,
-            },
+            cognitive_work_cost_policy: CognitiveWorkCostPolicy::disabled(),
         }
     }
 
@@ -2090,7 +2087,16 @@ impl GpuLiveRuntimeConstructionOptions {
     }
 
     const fn causal_acceptance() -> Self {
-        Self { audited_cognition: true, schedule_sleep: false, retain_sealed_patch_history: true, ..Self::production() }
+        Self {
+            audited_cognition: true,
+            schedule_sleep: false,
+            retain_sealed_patch_history: true,
+            cognitive_work_cost_policy: CognitiveWorkCostPolicy {
+                enabled: true,
+                energy_per_work_unit: LIVE_COGNITIVE_ENERGY_PER_WORK_UNIT,
+            },
+            ..Self::production()
+        }
     }
 
     #[cfg(feature = "gpu-tests")]

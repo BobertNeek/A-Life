@@ -276,8 +276,8 @@ fn save_for_sleep(sleep: SleepState) -> GpuBrainSaveState {
         backend_provenance: backend_provenance(),
         runtime_profile_id: 1,
         runtime_profile_digest: [31, 32, 33, 34],
-        activity_policy_version: BrainActivityPolicyV1::production_v1().policy_version,
-        activity_policy_digest: BrainActivityPolicyV1::production_v1().policy_digest,
+        activity_policy_version: BrainActivityPolicyV1::production_current().policy_version,
+        activity_policy_digest: BrainActivityPolicyV1::production_current().policy_digest,
         throttle_replay: ThrottleReplaySaveState::bootstrap(asset("throttle-sequence")).unwrap(),
     }
 }

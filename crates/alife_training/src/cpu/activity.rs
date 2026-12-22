@@ -59,7 +59,7 @@ pub(super) fn cpu_activity_budget_with_ponder(
     {
         return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
     }
-    let policy = BrainActivityPolicyV1::production_v1();
+    let policy = BrainActivityPolicyV1::production_current();
     let available = (f64::from(canonical_atp) * f64::from(BRAIN_ATP_Q16_MAX)).floor() as u32;
     let identity = BrainDispatchIdentity {
         organism_id_raw: anchor.organism_id.raw(),

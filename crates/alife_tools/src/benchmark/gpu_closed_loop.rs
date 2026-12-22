@@ -197,7 +197,8 @@ impl GpuClosedLoopBenchmarkRow {
             || self.capacity_digest != capacity.canonical_digest()
             || self.phenotype_manifest.capacity_digest != self.capacity_digest
             || self.runtime_profile_digest == [0; 4]
-            || self.activity_policy_digest != BrainActivityPolicyV1::production_v1().policy_digest
+            || (self.activity_policy_digest != BrainActivityPolicyV1::production_current().policy_digest
+                && self.activity_policy_digest != BrainActivityPolicyV1::production_v1().policy_digest)
             || self.protocol_digest != protocol.protocol_digest
             || self.fixture_seed != protocol.row_seed(self.class_id_raw, self.sensor_profile_id_raw, self.population)
             || target.key() != self.key()
@@ -491,7 +492,7 @@ pub fn run_single_benchmark_row(
     let phenotype = compile_gpu_closed_loop_benchmark_phenotype(options)
         .map_err(|e| GpuBenchmarkError::ContractDetail(e.to_string()))?;
     let runtime_profile_digest = alife_gpu_backend::GpuRuntimeProfile::production_v1().canonical_digest()?;
-    let activity_policy_digest = BrainActivityPolicyV1::production_v1().policy_digest;
+    let activity_policy_digest = BrainActivityPolicyV1::production_current().policy_digest;
     let base = |environment, admission, status| GpuClosedLoopBenchmarkRow {
         schema_version: GPU_CLOSED_LOOP_BENCHMARK_SCHEMA,
         class_id_raw: target.class_id_raw,

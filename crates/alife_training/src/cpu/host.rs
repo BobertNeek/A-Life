@@ -754,7 +754,7 @@ fn charge_joint_membership_work(activity: &mut CpuActivityBudget, work: u64) -> 
         .memory_context_ops
         .checked_add(work)
         .ok_or(CpuHostError::State("joint membership work overflow"))?;
-    let policy = BrainActivityPolicyV1::production_v1();
+    let policy = BrainActivityPolicyV1::production_current();
     activity.debit_atp_q16 = policy.cost.q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&activity.work)?)?;
     activity.affordable = activity.debit_atp_q16 <= activity.available_atp_q16;
     if !activity.affordable {

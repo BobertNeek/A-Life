@@ -982,7 +982,9 @@ impl GpuBrainSaveState {
         self.sleep.validate_contract()?;
         self.backend_provenance.validate()?;
         self.throttle_replay.validate()?;
-        let activity_policy = BrainActivityPolicyV1::production_v1();
+        let activity_policy =
+            BrainActivityPolicyV1::for_version_and_digest(self.activity_policy_version, self.activity_policy_digest)
+                .map_err(|_| PersistenceError::Contract(ScaffoldContractError::BrainActivitySequenceMismatch))?;
         let throttle_binding_matches = self.throttle_replay.last_checkpoint.as_ref().is_none_or(|checkpoint| {
             checkpoint.organism_id_raw == self.organism_id.raw()
                 && checkpoint.class_id_raw == self.capacity_class_id.raw()

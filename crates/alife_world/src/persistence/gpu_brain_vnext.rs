@@ -207,7 +207,7 @@ impl PortableThrottleCheckpoint {
         Ok(self)
     }
     pub fn validate(&self) -> Result<(), PersistenceError> {
-        let policy = BrainActivityPolicyV1::production_v1();
+        let policy = BrainActivityPolicyV1::for_version_and_digest(self.policy_version, self.policy_digest)?;
         policy.validate_contract()?;
         let expected_cost = policy.cost.neural_cost_q24(&self.work)?;
         let expected_debit = policy.cost.q24_to_atp_q16_round_half_up(expected_cost)?;
@@ -341,7 +341,7 @@ impl ThrottleReplaySaveState {
         Ok(value)
     }
     pub fn bootstrap(sequence_asset: GpuBrainAssetRef) -> Result<Self, PersistenceError> {
-        let policy = BrainActivityPolicyV1::production_v1();
+        let policy = BrainActivityPolicyV1::production_current();
         Self::try_new(
             ThrottleReplaySaveInput {
                 schema_version: THROTTLE_REPLAY_SAVE_SCHEMA_VERSION,
@@ -358,7 +358,7 @@ impl ThrottleReplaySaveState {
         )
     }
     pub fn validate(&self) -> Result<(), PersistenceError> {
-        let policy = BrainActivityPolicyV1::production_v1();
+        let policy = BrainActivityPolicyV1::for_version_and_digest(self.policy_version, self.policy_digest)?;
         self.sequence_asset.validate()?;
         let checkpoint_valid = match (&self.last_checkpoint, self.last_committed_sequence_cursor) {
             (None, None) => self.next_sequence_cursor == 1,
@@ -366,8 +366,9 @@ impl ThrottleReplaySaveState {
                 checkpoint.validate().is_ok()
                     && last == checkpoint.sequence_cursor
                     && self.next_sequence_cursor == last.checked_add(1).unwrap_or(0)
-                    && checkpoint.policy_version == self.policy_version
-                    && checkpoint.policy_digest == self.policy_digest
+                    && checkpoint.policy_version <= self.policy_version
+                    && (checkpoint.policy_version < self.policy_version
+                        || checkpoint.policy_digest == self.policy_digest)
             }
             _ => false,
         };
@@ -478,9 +479,15 @@ fn throttle_level_for_pressure(
     logical_heap_pressure_q16: u32,
     brain_atp_fraction_q16: u32,
 ) -> NeuralThrottleLevel {
-    let time = bucket_u64(completed_gpu_time_ns, policy.gpu_time_threshold_ns);
-    let queue = bucket_u32(queue_depth, policy.queue_depth_thresholds);
-    let heap = bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16);
+    let (time, queue, heap) = if policy.no_hardware_throttling() {
+        (0, 0, 0)
+    } else {
+        (
+            bucket_u64(completed_gpu_time_ns, policy.gpu_time_threshold_ns),
+            bucket_u32(queue_depth, policy.queue_depth_thresholds),
+            bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16),
+        )
+    };
     let atp = if brain_atp_fraction_q16 >= policy.atp_remaining_thresholds_q16_desc[0] {
         0
     } else if brain_atp_fraction_q16 >= policy.atp_remaining_thresholds_q16_desc[1] {

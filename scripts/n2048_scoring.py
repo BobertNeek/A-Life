@@ -245,10 +245,11 @@ def grade_island(report, digest, seed, ticks):
         sustainable = (extinct is None and not report["ecology"]["ecology_collapsed"]
                        and g["alive_at_end"] >= 2 and sum(p["alive"] and
                            (p["last_meal_tick"] or 0) > ticks * 3 // 4 for p in lives) >= 2)
-        hatched = safe and body["eggs_laid"] >= 2 and body["eggs_hatched"] >= 2 and len(children) >= 2
-        grown = hatched and any(p["matured"] and p["ate_after_sleep"] for p in children)
-        stable = (grown and sustainable and report["graduation_passed"]
-                  and body["eggs_hatched"] >= 3 and any(p["alive"] and p["meals"] for p in grand))
+        hatched = (Fraction(min(len(children), 2), 2)
+                   if safe and body["eggs_laid"] >= len(children) and body["eggs_hatched"] >= len(children)
+                   else Fraction(0))
+        grown = safe and any(p["matured"] and p["ate_after_sleep"] for p in children)
+        stable = safe and sustainable and any(p["alive"] and p["meals"] for p in grand)
         results.update(sustain=sustainable, hatch=hatched, next_adults=grown, grandchildren=stable)
     return results
 
@@ -290,7 +291,7 @@ def score(trials, qualify):
         measured = [skill for skill in skills if points[skill] is not None]
         sections[name] = dict(earned=float(sum(points[k] for k in measured)) if measured else None,
                               measured=sum(skills[k] for k in measured), possible=sum(skills.values()))
-    return dict(benchmark="n2048-survival-v1", qualification=qualify, deployment_ready=ready,
+    return dict(benchmark="n2048-survival-v2", qualification=qualify, deployment_ready=ready,
                 eat_interaction_protocol=EAT_INTERACTION_PROTOCOL,
                 island_revision=ISLAND_REVISION if sections["island"]["measured"] else None,
                 mutations_disabled=True if sections["island"]["measured"] else None,

@@ -1227,11 +1227,13 @@ impl GpuCheckpointAssetStore {
         );
         let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
         state.backend_provenance.validate_portable_restore_against(current_provenance)?;
+        let saved_activity_policy =
+            BrainActivityPolicyV1::for_version_and_digest(state.activity_policy_version, state.activity_policy_digest)
+                .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
         fail_if!(
             !runtime_profile
                 .accepts_portable_checkpoint_profile(state.runtime_profile_id, state.runtime_profile_digest)?
-                || state.activity_policy_version != activity_policy.policy_version
-                || state.activity_policy_digest != activity_policy.policy_digest,
+                || saved_activity_policy.policy_version > activity_policy.policy_version,
             ScaffoldContractError::NeuralBackendUnavailable
         );
         let throttle_seq: Vec<PortableThrottleCheckpoint> =
@@ -1239,18 +1241,18 @@ impl GpuCheckpointAssetStore {
         for cp in &throttle_seq {
             cp.validate()?;
             fail_if!(
-                (cp.organism_id_raw, cp.class_id_raw, cp.policy_version, cp.policy_digest)
-                    != (
-                        state.organism_id.raw(),
-                        state.capacity_class_id.raw(),
-                        state.activity_policy_version,
-                        state.activity_policy_digest
-                    ),
+                (cp.organism_id_raw, cp.class_id_raw) != (state.organism_id.raw(), state.capacity_class_id.raw())
+                    || cp.policy_version > state.activity_policy_version
+                    || (cp.policy_version == state.activity_policy_version
+                        && cp.policy_digest != state.activity_policy_digest),
                 ScaffoldContractError::BrainActivitySequenceMismatch
             );
         }
         fail_if!(
-            !throttle_seq.windows(2).all(|p| p[0].sequence_cursor.checked_add(1) == Some(p[1].sequence_cursor))
+            !throttle_seq.windows(2).all(|p| {
+                p[0].sequence_cursor.checked_add(1) == Some(p[1].sequence_cursor)
+                    && p[0].policy_version <= p[1].policy_version
+            })
                 || throttle_seq.last() != state.throttle_replay.last_checkpoint.as_ref()
                 || throttle_seq.is_empty() != state.throttle_replay.last_checkpoint.is_none(),
             ScaffoldContractError::BrainActivitySequenceMismatch

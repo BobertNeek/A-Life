@@ -46,6 +46,13 @@ fn restore_growth_activity(
     let fail = || ScaffoldContractError::BrainActivitySequenceMismatch;
     let record = match (opening.pressure, opening.throttle, opening.work) {
         (Some(old_pressure), Some(old_throttle), Some(old_work)) => {
+            let record_policy = alife_core::BrainActivityPolicyV1::for_version_and_digest(
+                old_throttle.policy_version,
+                old_throttle.policy_digest,
+            )?;
+            if record_policy.policy_version > policy.policy_version {
+                return Err(fail());
+            }
             let identity = BrainDispatchIdentity {
                 organism_id_raw: handle.organism_id().raw(),
                 class_id_raw: handle.class_id().raw(),
@@ -57,7 +64,7 @@ fn restore_growth_activity(
                 frame_digest: old_work.frame_digest,
             };
             let pressure = GpuPressureSample::try_new(
-                &policy,
+                &record_policy,
                 GpuPressureSampleInput {
                     identity,
                     source_dispatch_generation: old_pressure.source_dispatch_generation,
@@ -71,21 +78,31 @@ fn restore_growth_activity(
                 },
             )?;
             let capacity = BrainCapacityClass::n4096_research();
-            let throttle =
-                NeuralThrottleDecision::derive(&policy, phenotype, capacity.execution(), identity, pressure)?;
+            let requested_ponder = (old_throttle.level == alife_core::NeuralThrottleLevel::Full
+                && old_throttle.microsteps > phenotype.microstep_count()
+                && old_throttle.microsteps <= alife_core::VNEXT_MAX_MICROSTEPS)
+                .then_some(old_throttle.microsteps);
+            let throttle = NeuralThrottleDecision::derive_with_ponder(
+                &record_policy,
+                phenotype,
+                capacity.execution(),
+                identity,
+                pressure,
+                requested_ponder,
+            )?;
             if (throttle.level, throttle.microsteps, &throttle.enabled_route_ids)
                 != (old_throttle.level, old_throttle.microsteps, &old_throttle.enabled_route_ids)
             {
                 return Err(fail());
             }
-            let work = BrainWorkReceipt::try_new(&policy, &throttle, old_work.counters, old_work.atp_before_q16)?;
+            let work = BrainWorkReceipt::try_new(&record_policy, &throttle, old_work.counters, old_work.atp_before_q16)?;
             if (work.neural_cost_q24, work.atp_debit_q16, work.atp_after_q16)
                 != (old_work.neural_cost_q24, old_work.atp_debit_q16, old_work.atp_after_q16)
             {
                 return Err(fail());
             }
             Some(GpuPortableActivityRestoreRecord {
-                policy_version: policy.policy_version,
+                policy_version: record_policy.policy_version,
                 organism_id_raw: identity.organism_id_raw,
                 tick: identity.tick,
                 class_id_raw: identity.class_id_raw,
@@ -107,7 +124,7 @@ fn restore_growth_activity(
                 atp_before_q16: work.atp_before_q16,
                 atp_debit_q16: work.atp_debit_q16,
                 atp_after_q16: work.atp_after_q16,
-                policy_digest: policy.policy_digest,
+                policy_digest: record_policy.policy_digest,
             })
         }
         (None, None, None) => None,

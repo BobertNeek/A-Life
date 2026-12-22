@@ -228,5 +228,26 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(maze(row), 0)
 
 
+    def test_v2_decouples_island_reproduction_tiers_while_keeping_deployment_gate(self):
+        report = population(DEV_SEEDS[0])
+        del report["individuals"]["5"]
+        report["generations"].update(gen2_born=1, alive_at_end=6)
+        report["survival_and_physiology"].update(meals_eaten=12, eggs_laid=2, eggs_hatched=2)
+        report["graduation_passed"] = False
+        rates = grade_island(report, "brain", DEV_SEEDS[0], FULL_TICKS)
+        self.assertEqual(rates["hatch"], Fraction(1, 2))
+        self.assertTrue(rates["next_adults"])
+        self.assertTrue(rates["grandchildren"])
+        sides = {side: (dict.fromkeys(REFLEX | TRANSFER, 1), {"deaths": []}) for side in "LR"}
+        full = [(DEV_SEEDS[0], sides, rates), *(run(s) for s in (DEV_SEEDS[1], *range(1000000, 1000000 + PRIVATE_TRIALS)))]
+        graded = score(full, True)
+        self.assertEqual(graded["benchmark"], "n2048-survival-v2")
+        self.assertFalse(graded["deployment_ready"])
+        self.assertEqual(graded["blockers"], ["hatch"])
+        self.assertEqual(graded["skills"]["hatch"]["earned"], 9.0)
+        self.assertEqual(graded["skills"]["next_adults"]["earned"], 10.0)
+        self.assertEqual(graded["skills"]["grandchildren"]["earned"], 10.0)
+
+
 if __name__ == "__main__":
     unittest.main()

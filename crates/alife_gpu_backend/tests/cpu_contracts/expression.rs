@@ -130,6 +130,21 @@ fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_
             assert_eq!(saved.genetic_weight_bits, rebound.genetic_weight_bits);
             assert_eq!(saved.source_indices, rebound.source_indices);
             assert_ne!(rebound.phenotype_hash, saved.phenotype_hash);
+            let upload = alife_gpu_backend::GpuPhenotypeUpload::try_from(&brain).unwrap();
+            let withdrawn_routes: std::collections::BTreeSet<u32> = brain
+                .synapses()
+                .iter()
+                .enumerate()
+                .filter(|(id, s)| matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent) && expression.withdrawn(*id))
+                .map(|(_, s)| u32::from(s.route_index()))
+                .collect();
+            for rm in &upload.route_metadata {
+                assert_eq!(rm.reserved0, u32::from(withdrawn_routes.contains(&rm.route_index)));
+                assert_eq!(rm.reserved1, 0);
+            }
+            let mut tampered = upload.clone();
+            tampered.route_metadata[0].reserved0 ^= 1;
+            assert!(tampered.validate_against(&brain).is_err());
         }
     }
 }

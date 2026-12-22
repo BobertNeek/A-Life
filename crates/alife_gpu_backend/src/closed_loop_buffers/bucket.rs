@@ -867,6 +867,19 @@ fn validate_learning_slot_layout(
         &ranges.synapse_learning_metadata_words,
         synapse_count,
     )?;
+    let route_metadata = read_pod_prefix::<super::GpuRouteMetadataRecord>(
+        immutable_plan_words,
+        immutable_plan_base,
+        &ranges.route_metadata_words,
+        counts.route_metadata,
+    )?;
+    let route_indices = validate_active_range(
+        immutable_plan_words,
+        immutable_plan_base,
+        &ranges.route_index_words,
+        record.recurrent_synapse_count as usize,
+    )?;
+    let mut route_has_withdrawn = vec![false; route_metadata.len()];
     for (index, row) in synapse_metadata.iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
         let recurrent = index < record.recurrent_synapse_count;
@@ -881,6 +894,22 @@ fn validate_learning_slot_layout(
             || row.decoder_metadata_local_or_max != expected_decoder_metadata
             || (row.reserved != 0 && !(recurrent && row.reserved == 1 && row.receptor_index == 0))
         {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        if recurrent && row.reserved != 0 {
+            let route_index =
+                *route_indices.get(index as usize).ok_or(GpuClosedLoopError::MalformedUpload)?;
+            let slot = route_metadata
+                .get(route_index as usize)
+                .filter(|entry| entry.route_index == route_index)
+                .map(|_| route_index as usize)
+                .or_else(|| route_metadata.iter().position(|entry| entry.route_index == route_index))
+                .ok_or(GpuClosedLoopError::MalformedUpload)?;
+            route_has_withdrawn[slot] = true;
+        }
+    }
+    for (entry, &has_withdrawn) in route_metadata.iter().zip(&route_has_withdrawn) {
+        if entry.reserved0 != u32::from(has_withdrawn) || entry.reserved1 != 0 {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
     }

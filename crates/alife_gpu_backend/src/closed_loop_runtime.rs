@@ -2377,8 +2377,9 @@ fn prepare_activity_restore(
     }
     let rebound = match &input.record {
         Some(record) => {
-            if record.policy_version != policy.policy_version
-                || record.policy_digest != policy.policy_digest
+            let record_policy =
+                BrainActivityPolicyV1::for_version_and_digest(record.policy_version, record.policy_digest)?;
+            if record_policy.policy_version > policy.policy_version
                 || record.organism_id_raw != organism_id.raw()
                 || record.class_id_raw != class_id.raw()
                 || record.tick > input.checkpoint_tick
@@ -2398,7 +2399,7 @@ fn prepare_activity_restore(
                 frame_digest: record.frame_digest,
             };
             let pressure = GpuPressureSample::try_new(
-                policy,
+                &record_policy,
                 GpuPressureSampleInput {
                     identity,
                     source_dispatch_generation: record.source_dispatch_generation,
@@ -2412,7 +2413,18 @@ fn prepare_activity_restore(
                 },
             )?;
             let capacity = capacity_for_gpu_class(class_id)?;
-            let throttle = NeuralThrottleDecision::derive(policy, phenotype, capacity.execution(), identity, pressure)?;
+            let requested_ponder = (record.level == NeuralThrottleLevel::Full
+                && record.microsteps > phenotype.microstep_count()
+                && record.microsteps <= alife_core::VNEXT_MAX_MICROSTEPS)
+                .then_some(record.microsteps);
+            let throttle = NeuralThrottleDecision::derive_with_ponder(
+                &record_policy,
+                phenotype,
+                capacity.execution(),
+                identity,
+                pressure,
+                requested_ponder,
+            )?;
             if throttle.level != record.level
                 || throttle.microsteps != record.microsteps
                 || throttle.enabled_route_ids != record.enabled_route_ids
@@ -2420,7 +2432,7 @@ fn prepare_activity_restore(
             {
                 return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
             }
-            let work = BrainWorkReceipt::try_new(policy, &throttle, record.work, record.atp_before_q16)?;
+            let work = BrainWorkReceipt::try_new(&record_policy, &throttle, record.work, record.atp_before_q16)?;
             if work.neural_cost_q24 != record.neural_cost_q24
                 || work.atp_debit_q16 != record.atp_debit_q16
                 || work.atp_after_q16 != record.atp_after_q16
@@ -2759,7 +2771,7 @@ impl GpuClosedLoopBackend {
                 &required.device.limits(),
                 required.hardware.limits_digest,
             )?;
-            let policy = BrainActivityPolicyV1::production_v1();
+            let policy = BrainActivityPolicyV1::production_current();
             policy.validate_contract()?;
             (budget, policy)
         };
@@ -3379,10 +3391,15 @@ impl GpuClosedLoopBackend {
             let throttle = &activity.throttle;
             let pressure = throttle.pressure;
             let work = &activity.work;
-            pressure.validate_for(&self.activity_policy)?;
+            let record_policy =
+                BrainActivityPolicyV1::for_version_and_digest(throttle.policy_version, throttle.policy_digest)?;
+            if record_policy.policy_version > self.activity_policy.policy_version {
+                return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
+            }
+            pressure.validate_for(&record_policy)?;
             let capacity = capacity_for_gpu_class(handle.class_id)?;
             throttle.validate_for(&resident.phenotype, capacity.execution())?;
-            work.validate_for(&self.activity_policy, throttle)?;
+            work.validate_for(&record_policy, throttle)?;
             if pressure.handle_slot != handle.slot || pressure.handle_generation != handle.generation {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }

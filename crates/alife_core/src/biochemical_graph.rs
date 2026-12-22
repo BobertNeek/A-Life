@@ -1066,10 +1066,11 @@ impl BiochemicalPhenotype {
             row.decay_retention = Self::norn_retention(codon);
         }
         let loss = |codon| 1.0 - Self::norn_retention(codon);
-        // Founders recover over roughly one incubation and juvenile period.
+        // Founders clear post-mating inhibition over roughly one gestation
+        // period (~95-tick half-life; cleared by the 600-tick pregnancy end).
         // Descendants inherit the inhibitor's decay rate and can evolve it.
         if !self.species.iter().any(|s| s.id == MATING_INHIBITOR) {
-            self.species.push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(48)));
+            self.species.push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(32)));
             self.species.sort_by_key(|row| row.id);
             // The world repeats the contact dose each tick. A single Norn
             // pheromone sample spans three updates of the half-speed organ.

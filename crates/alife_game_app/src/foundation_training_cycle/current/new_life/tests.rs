@@ -66,7 +66,7 @@ pub(super) fn metadata_life(
     let top = TopologySidecar::new_profiled(id, profile, TopologicalMapConfig::default()).unwrap();
     let fix: Value =
         serde_json::from_str(include_str!("../../../../../alife_world/tests/fixtures/p34/tiny_save.json")).unwrap();
-    let policy = BrainActivityPolicyV1::production_v1();
+    let policy = BrainActivityPolicyV1::production_current();
     let brain = GpuBrainSaveState {
         schema_version: GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
         organism_id: id,

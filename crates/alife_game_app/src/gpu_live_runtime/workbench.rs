@@ -413,7 +413,7 @@ impl WorkbenchRoom {
             &mut self.world,
             &mut self.residents,
             0,
-            GpuLiveRuntimeConstructionOptions::causal_acceptance().cognitive_work_cost_policy,
+            GpuLiveRuntimeConstructionOptions::production().cognitive_work_cost_policy,
             false,
             WorldMutationRollback::EnclosingStagedTick,
             PreparedSealInput {
@@ -879,7 +879,7 @@ pub(crate) fn preflight_workbench_restore(
         brain,
         &provenance,
         &profile,
-        &alife_core::BrainActivityPolicyV1::production_v1(),
+        &alife_core::BrainActivityPolicyV1::production_current(),
     )?;
     let sampling = checked.exact.private_training_sampling.as_ref().ok_or("saved private sampler missing")?;
     if live_policy::decode_sampling(sampling)? != expected_sampling {
