@@ -14,6 +14,8 @@ The [measurement record](n2048-r83-expression-results.json) compares commit `366
 
 **The expression checks passed. The first repair did not fully preserve the baseline.** In the 116 public room trials, the control succeeded on the U-shaped detour at seed 53047, left orientation. The repaired build missed it. The same miss occurred in an earlier run without foreground gameplay. All other scored room observations matched. This difference cost 0.25 points. The maze, seeds, observation horizon and grading rules were unchanged.
 
+The [paired memory limit tests](n2048-r83-concept-control.md) reproduced the original detour exactly when the repaired evaluator used the old limits of 32 active concepts and 32 unresolved questions. Restoring only the concept limit left the miss in place. The production evaluator keeps the inherited limits of 16 and 4 and bills the work performed. These tests explain the room difference. They did not measure the effect of these limits on Island reproduction.
+
 | Evaluator | Public score | Reflexes | Transfer | Island |
 |---|---:|---:|---:|---:|
 | Control | 85.00 | 25 | 15 | 45 |
@@ -33,6 +35,20 @@ On seed 53047 each build produced only one second-generation child. The [scoring
 The two founders that starved on the repaired seed 53047 had each eaten twice. One had accessible food on 699 of 8,421 hungry ticks and the other on 995 of 8,506. The evaluator counts a held food item or an unclaimed edible item within five units along a clear segment. The remaining 446 items rule out island-wide depletion at the end. The counts leave open whether specific deaths came from navigation, competition, failing to act on a local opportunity or a combination.
 
 On an earlier unshared run of the same repaired binary, seed 21419 also reached generation five but ended with nine alive, three starvation deaths and 404 edible items. We retained the extra result separately and excluded it from the paired score. A single Island cannot establish the effect of a gene. A separate earlier evaluator pair scored 99.99 on this checkpoint and reached generations six and three. We recorded the binary hashes separately. The 99.99 score is the public ceiling and does not establish deployment readiness.
+
+### What the earlier 99.99 measured
+
+R83 earned the public maximum on three T4 repeats with mutations disabled. Each repeat used the same two public seeds, four juvenile founders per Island, natural supplies and 18,000 ticks. All six populations reproduced and survived to the end. The score measures performance across skills. Individual creatures can die in a run that earns every available point.
+
+| T4 repeat | Score out of 100 | Highest generation on 21419 | Highest generation on 53047 | Living at end on 21419 / 53047 |
+|---|---:|---:|---:|---:|
+| v1 | 99.99 | 6 | 6 | 16 / 18 |
+| v2 | 99.99 | 5 | 7 | 12 / 17 |
+| v3 | 99.99 | 7 | 4 | 14 / 14 |
+
+These runs used room revision 3 and Island `nursery-grove-v4`. The local comparison above used room revision 4 and Island `nursery-grove-v5`. The hardware and binaries also differed. Use the matched local control to measure the local repair difference. The historical scores demonstrate multigenerational survival on those two worlds only. Qualification on fresh worlds and mutation viability require separate evidence.
+
+The lab's `source/R83/comparison.json` (SHA-256 `34db289d36d802b7312e545e3837064276413f7d864fb7886e30ac923a73a1df`) records the selected checkpoint and the hashes of all 15 matching reports under `runs/R83-family/t4/headway/{v1,v2,v3}`. Each repeat has one score, two room reports and two Island reports.
 
 ## Local expression results
 

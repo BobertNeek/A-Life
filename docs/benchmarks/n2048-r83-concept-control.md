@@ -1,63 +1,40 @@
-# Standard2048 R83 working-set capacity counterfactual
+# How the two inherited memory limits changed one R83 detour
 
-This note records an independent counterfactual test of the R83 baseline-preservation difference between pre-repair commit `366f340e` (`control`) and the first gene-expression repair `2afb0a7e` (`prod`, documented at `d944c32e`).
+The [expression audit](n2048-genetic-expression.md) found a 0.25-point difference on the left U-shaped detour at seed 53047. The old evaluator allowed 32 active concepts and 32 unresolved questions (gaps). R83 stores limits of 16 and 4. Once the evaluator began reading both values, the creature turned into the wrong corridor.
 
-## Findings
+**Restoring both old limits in a test build reproduced the original run exactly.** Restoring only the concept limit recovered all six-step chemistry traces, but the detour still failed. The test builds changed the limits in [ActiveContextLimits::for_brain](../../crates/alife_core/src/topology/working_set.rs) and kept the same checkpoint, learned weights, energy accounting, shaders and maze. Production continues to use each creature's genes.
 
-1. **Active concept capacity (`16` vs `32`) alone reconciles all 1,072 six-step trials bitwise, but is insufficient for `53047 L u_detour` and the 116-room suite.**
-   - R83's saved genome carries `active_concept_limit = 16` and `active_gap_limit = 4`, with 256 stored concepts and 0 open gaps in its restored topology sidecar.
-   - Restoring only effective concept capacity to `MAX_ACTIVE_CONCEPTS = 32` (`concept32`, keeping `active_gap_limit = 4` and honest work/ATP billing intact) reconciled **1,072 / 1,072** six-step chemistry trajectories bitwise in IEEE-754 `f32` against `chemistry-control.json` (eliminating all 360 neural mismatches: `heat: 194`, `neutral: 101`, `sham: 41`, `food_base: 24`).
-   - On `53047 L u_detour` (1,024 steps), `concept32` reconciled steps `0..58` bitwise across all 2,048 neurons and `interval_observations`, eliminating the step-12 `brain_atp` (neuron 263) divergence and step-23 candidate divergence seen in `prod`.
-   - However, at **step 59** `.after.energy` became `+1` ULP (`+5.96e-8`) higher in `concept32` than in `control` (growing to `+32` ULPs by step 117), causing neuron 256 (`hunger`) to diverge by 1 ULP at step 62, logits at step 81, and the same step-118 choice flip (`605` instead of `105`), so `53047 L u_detour` still scored `0` (`115/116` room observations matched `control`).
-2. **Active gap capacity (`4` vs `32`) is the exact second cause.**
-   - R83 starts with 0 open gaps; while open unresolved gaps remain `<= 4` (including all 6-step chemistry trials and `u_detour` steps `0..58`), `active_gap_limit = 4` and legacy `MAX_ACTIVE_GAPS = 32` behave identically.
-   - At step 59 of `53047 L u_detour`, open gaps exceed 4, capping `gap_ops` at 4 in both `prod` and `concept32` and lowering cognitive energy billing (`debit_energy_pro_rata`).
-   - Holding **both** `concepts = 32` and `gaps = 32` (`concept32+gap32`) on the otherwise unmodified `d944c32e` (`2afb0a7e`) codebase reconciled **100% of `53047 L u_detour` bitwise** across all 1,024 steps × 2,048 neurons (`0` ULPs, identical `decision_traces`, `interval_observations`, and `navigation_outcome`, score `1`) and **all 116 / 116 public room observations** (`0` diffs vs `control-shared-public`).
-   - Because `concept32+gap32` still uses `2afb0a7e`'s `target_bound_topology_scores` (scanning only the active 32 concepts/gaps rather than all 256), GPU shaders, developmental plasticity gains, predictor, and memory paths, those changes caused zero bitwise drift on R83.
+## What changed
 
-## Paired counterfactual summary
+The R83 save starts with 256 stored concepts and no open gaps. The [runtime](../../crates/alife_game_app/src/gpu_live_runtime.rs) charges energy for the concepts and gaps it processes. With a smaller active set, the creature spends slightly less energy. The first detectable changes in energy, neural activity and movement occur at different times.
 
-All runs used the immutable R83 checkpoint (`1871203b747df2f4fe891c55c27fbf51d87dbb3f13afd50768e14440f98011d4`), `room_revision = 4`, `biochemical_atp = true`, `plasticity_mode = "active"`, `controlled_gpu_time_ns = 0`, audio and SLM disabled, on the same NVIDIA GeForce RTX 3050 Vulkan driver (`e26da364c539829d79f7588984d0b24aa932b8220107eb24a453bf52e6acc0f0`) under `guarded.py`.
+| Build | Active concepts / gaps | Six-step neural traces matching control | Public room outcomes matching control | First changed neuron in detour | Movement at step 118 |
+|---|---:|---:|---:|---|---|
+| Control `366f340e` | 32 / 32 | Reference | Reference | Reference | Forward |
+| Repair `2afb0a7e` | 16 / 4 | 712 / 1,072 | 115 / 116 | Step 12, unit 263 (brain ATP) | Forward and right |
+| Test with old concept limit | 32 / 4 | 1,072 / 1,072 | 115 / 116 | Step 62, unit 256 (hunger) | Forward and right |
+| Test with both old limits | 32 / 32 | Untested | 116 / 116 | None over 1,024 steps | Forward |
 
-| Evaluator (`concepts / gaps`) | 1,072 six-step actions vs control | 1,072 six-step `f32` traces vs control | 116 room obs vs control | `53047 L u_detour` score | `u_detour` first `f32` act diff vs control | `u_detour` step-118 choice (`105` vs `605` logits) | `u_detour` 1,024-step `f32` SHA-256 |
-|---|---:|---:|---:|---:|---|---|---|
-| `control` (`366f340e`, `32 / 32`) | baseline | baseline | baseline (`116/116`) | `1` | — | `105` (`1918.71` vs `1912.37`) | `8dfe17063399f622...` |
-| `prod` (`2afb0a7e`, `16 / 4`) | `1072/1072` | `712/1072` | `115/116` (`u_detour=0`) | `0` | step 12, unit 263 (`2` ULP) | `605` (`1914.34` vs `1912.37`) | `69841d247468081c...` |
-| `concept32` (`d944c32e`, `32 / 4`) | `1072/1072` | `1072/1072` | `115/116` (`u_detour=0`) | `0` | step 62, unit 256 (`1` ULP) | `605` (`1910.69` vs `1912.37`) | `01bc9592dc10e3cc...` |
-| `concept32+gap32` (`d944c32e`, `32 / 32`) | not re-run* | not re-run* | `116/116` (`0` diffs) | `1` | none (`0` ULP across 1,024 steps) | `105` (`1918.71` vs `1912.37`) | `8dfe17063399f622...` |
+All 1,072 action sequences matched the control in each six-step comparison that was run. The 360 neural differences in the repair occurred in the heat (194), neutral (101), sham (41) and food (24) contexts. This check compares each stimulus with the same stimulus on the other build. It does not measure the strength of the behavioral response to a chemical.
 
-\* `concept32` (`32 / 4`) already achieved `1072/1072` bitwise action and `f32` neural-trace parity with `chemistry-control.json` across all six-step trials (open gaps never exceeded 4 within 6 steps).
+With 32 concepts and four gaps, the detour matched the control through step 58. At step 59 the observed energy after the action was higher by one representable `f32` increment (about 0.00000006). The gap limit was the only setting changed between the two test builds. The traces record energy and decisions, without a direct count of open gaps at this step.
 
-### Direct intervention proofs
+At step 118 the original control moved forward (action 105). Both builds that missed the detour moved forward **and** turned right (actions 105 and 605). A report of the representative action alone omits part of the movement. With both old limits restored, the 2,097,152 recorded neuron activations matched the control bit for bit. Decision traces, interval observations and the navigation result also matched. Every scored room observation matched on both public seeds.
 
-- **Concept override (`16 -> 32`)**: comparing pre-action `observed_drives[6]` (`brain_atp`) on `53047 L u_detour` between `concept32` and `prod` shows `concept32` lowered `brain_atp` by `-5.96e-8` (`-1` ULP) at steps 12–14, `-1.19e-7` (`-2` ULP) at step 15, `-1.79e-7` (`-3` ULP) at steps 16–17, `-2.38e-7` (`-4` ULP) at step 18, and `-2.98e-7` (`-5` ULP) at step 19, while matching `control` `.after.energy` at `0` ULP through step 58 (whereas `prod - control` already grew to `+44` ULPs by step 58).
-- **Gap override (`4 -> 32`)**: comparing `concept32+gap32` against `concept32` shows `0` ULP difference on steps `0..58`, then `.after.energy` drops by `-5.96e-8` (`-1` ULP) at step 59, `-1.19e-7` (`-2` ULP) at steps 60–61, and `-1.79e-7` (`-3` ULP) at steps 63–64 (with `brain_atp` dropping `-1` ULP at step 63), bringing all 1,024 steps back to bitwise identity with `control`.
+The test did not include the 16 / 32 combination. It cannot establish whether restoring only the gap limit would be sufficient. It also did not rerun the 18,000-tick Island cohorts. The separate loss of 15 Island points in both the control and repair remains unexplained by this experiment.
 
-## Reproducible recipe
+## Reproduction
 
-Run in a disposable worktree at `d944c32e` (do not commit the temporary override; restore immediately after building). A cloned checkpoint was not used because changing `active_concept_limit` alters the checkpoint SHA-256 and compiled `phenotype_hash` validated against saved GPU assets and `--reference` matching.
+Use the saved R83 adult and a clean checkout of `d944c32e` (same implementation as `2afb0a7e`). Keep the checkpoint unchanged so its digest and compiled phenotype remain valid. The test used an NVIDIA GeForce RTX 3050 with Vulkan, driver digest `e26da364c539829d79f7588984d0b24aa932b8220107eb24a453bf52e6acc0f0`, room revision 4, active lifetime plasticity, biochemical ATP, zero simulated GPU time pressure, no audio and no semantic prior.
 
-1. Apply one temporary global override in `crates/alife_core/src/topology/working_set.rs` (`ActiveContextLimits::for_brain`):
-   - `concept32`: `Self { concepts: crate::MAX_ACTIVE_CONCEPTS, gaps: plan.active_gap_limit().into() }`
-   - `concept32+gap32`: `Self { concepts: crate::MAX_ACTIVE_CONCEPTS, gaps: crate::MAX_ACTIVE_GAPS }`
-2. Save `git diff`, build with normal release features, copy the binary out, and restore the worktree:
-   ```powershell
-   cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin hot_weight_workbench
-   git checkout -- crates/alife_core/src/topology/working_set.rs
-   ```
-3. Run all GPU probes under the lab guard with audio and SLM disabled (`DIR = D:\Qualia-Local-Lab-20261128\runs\R83-expression-audit-20261221-223738`, `CP = D:\Qualia-Local-Lab-20261128\source\R83\Current.alife-checkpoint`):
-   ```powershell
-   $env:ALIFE_NO_AUDIO = "1"
-   python -B "$DIR\guarded.py" python -B "$DIR\neon-concept-control\probe_concept32_udetour.py"
-   python -B "$DIR\guarded.py" python -B "$DIR\neon-concept-control\probe_concept32_rooms.py"
-   python -B "$DIR\guarded.py" python -B scripts/n2048_chemical_expression.py "$DIR\neon-concept-control\hot_weight_workbench.exe" "$CP" "$DIR\neon-concept-control\chemistry-concept32.json" --reference "$DIR\chemistry-control.json"
-   python -B "$DIR\guarded.py" python -B "$DIR\neon-concept-control\probe_concept32_gap32_udetour.py"
-   python -B "$DIR\guarded.py" python -B "$DIR\neon-concept-control\probe_concept32_gap32_rooms.py"
-   ```
+1. Build two temporary workbench binaries separately. In the first, set `concepts` to `crate::MAX_ACTIVE_CONCEPTS` and read the gap limit from the brain. In the second, set both fields to their crate maxima. The exact patches are listed below. Neither override belongs in production.
+2. For each build, run `cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin hot_weight_workbench`. Copy the resulting executable to a distinct location before building the next variant.
+3. Use the [public room runner](../../scripts/run_n2048_benchmark.py) with `--rooms-only` in a fresh output directory for each binary. Compare both orientations on seeds 21419 and 53047. Use the [chemical probe](../../scripts/n2048_chemical_expression.py) with the control report as `--reference` for the 32 / 4 build.
+4. For the detailed detour, the lab scripts `probe_concept32_udetour.py` and `probe_concept32_gap32_udetour.py` record the 1,024 decisions. Check their local paths before rerunning. Run through the lab's `guarded.py` and retain the original reports. Compare the 2,048 activations at each step as little-endian 32-bit floats in step order. The control and 32 / 32 activation hashes both start with `8dfe17063399f622`. The 16 / 4 and 32 / 4 hashes start with `69841d247468081c` and `01bc9592dc10e3cc` respectively.
 
-## Provenance digests
+## Evidence
 
-All raw binaries, patches, and reports live in `D:\Qualia-Local-Lab-20261128\runs\R83-expression-audit-20261221-223738\neon-concept-control\`.
+The checkpoint path is relative to the Qualia lab root. Every other path is relative to its `runs/R83-expression-audit-20261221-223738` directory. The raw row files include the original observations. Room reports contain scored outcomes, which can be identical for different seeds.
 
 | Artifact | SHA-256 |
 |---|---|
@@ -77,11 +54,7 @@ All raw binaries, patches, and reports live in `D:\Qualia-Local-Lab-20261128\run
 | `neon-concept-control/udetour_concept32_gap32_summary.json` | `d37b91b424cac857a6e9dfabf68081864d3c6fe386f13556a3c8a11df9c5b6a2` |
 | `neon-concept-control/rooms-concept32-gap32-21419.json` | `6e6280a81c9f2aa6b8de68e4b61f1aabdad62e993975cc69928ac162e68a54d3` |
 | `neon-concept-control/rooms-concept32-gap32-53047.json` | `6e6280a81c9f2aa6b8de68e4b61f1aabdad62e993975cc69928ac162e68a54d3` |
-
-## Recommendation and uncertainty
-
-- **Do not weaken expression or fake billing parity.** Both `active_concept_limit` and `active_gap_limit` are acting honestly through `CognitiveWorkReceipt` -> `debit_energy_pro_rata`; zero other changes in `2afb0a7e` altered a single bit of R83's room or chemistry trajectories.
-- **General options (no checkpoint/maze special-casing):**
-  1. **Accept the expressed `(16, 4)` baseline on `2afb0a7e` (recommended for clean gene expression):** document that R83's stored `CognitiveArchitectureParameters::default()` alleles (`active_concept_limit = 16`, `active_gap_limit = 4`) now take effect and that the single `-0.25` detour miss comes from 1-ULP metabolic drift flipping a close step-118 logit contest.
-  2. **If strict legacy-checkpoint parity is required:** introduce an explicit versioned schema opt-in on `CognitiveArchitectureParameters` (defaulting legacy `schema_version = 1` records to `32/32` while expressing `active_concept_limit`/`active_gap_limit` for new schema versions), or update `CognitiveArchitectureParameters::default()` (`crates/alife_core/src/genome.rs`) from `(16, 4)` to `(32, 32)` for newly created founders.
-- **Open scope / uncertainty:** Only `hot_weight_workbench` rooms and six-step chemistry trials (`controlled_gpu_time_ns = 0`) were measured here. The 18,000-tick live-GPU-timing Island cohorts (`generational_survivor_eval`) were not re-run under `concept32` or `concept32+gap32`, so Island seed `21419`/`53047` differences remain unattributed between working-set expression and live GPU timing variance.
+| `neon-diag/udetour_control_row.json` | `a00b50e230beafc727518ed0a46615d4d555c88fff86ae2996cfbbe2eb5b63e7` |
+| `neon-diag/udetour_prod_row.json` | `105dcb1a85cbc22557a4ff459741032d91e72e14284dde046637b4625ffc940e` |
+| `neon-concept-control/udetour_concept32_row.json` | `27c204f06a1e358c6b7bd2af91536f3cb14d25e1cfe78ae88e1d40549f3afd39` |
+| `neon-concept-control/udetour_concept32_gap32_row.json` | `e54b649f3fcdb93dcc98e85b5dc160529d7e7bbccece7418fd5a1259a82775c0` |
