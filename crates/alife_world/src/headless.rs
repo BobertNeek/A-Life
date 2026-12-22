@@ -10151,12 +10151,20 @@ mod task_4_3a2_tests {
             )
             .unwrap();
         for organism_id in [MATERNAL_ID, PATERNAL_ID] {
+            let phenotype = world.organism_registry.get(organism_id).unwrap().phenotype().clone();
             world
                 .organism_registry
                 .with_biology_mut(organism_id, |biology| {
-                    biology.homeostasis.drives.reproductive_drive = 1.0;
-                    biology.homeostasis.hormones.developmental_hormone = 1.0;
-                    Ok(())
+                    biology
+                        .apply_chemical_overrides(
+                            &phenotype,
+                            &alife_core::ChemicalOverrides {
+                                reproductive_drive: Some(1.0),
+                                developmental_hormone: Some(1.0),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(crate::OrganismRegistryError::InvalidRecord)
                 })
                 .unwrap();
         }

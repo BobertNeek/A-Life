@@ -305,7 +305,7 @@ mod tests {
         let mut grip_world = HeadlessScenarioBuilder::new(202_617)
             .agent("actor", ORGANISM, Vec3f::ZERO)
             .food("behind-food", Vec3f::new(-0.8, 0.0, 0.0), 0.5)
-            .obstacle("front-rock", Vec3f::new(1.1, 0.0, 0.0), 0.2)
+            .obstacle("front-rock", Vec3f::new(0.45, 0.0, 0.0), 0.2)
             .build()
             .unwrap();
         let behind_food = grip_world.entity_id("behind-food").unwrap();

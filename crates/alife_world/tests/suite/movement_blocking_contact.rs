@@ -134,7 +134,7 @@ fn direct_target_sixty_degrees_away_pivots_when_clamped_step_is_blocked() {
     let angle = 60.0_f32.to_radians();
     let mut world = HeadlessScenarioBuilder::new(4251)
         .agent("creature", OrganismId(1), Vec3f::ZERO)
-        .obstacle("rock", Vec3f::new(0.32, 0.0, -0.06), 0.1)
+        .obstacle("rock", Vec3f::new(0.26, 0.0, -0.18), 0.115)
         .food("food", Vec3f::new(1.5 * angle.cos(), 0.0, 1.5 * angle.sin()), 0.5)
         .build()
         .unwrap();
@@ -203,6 +203,7 @@ fn local_steering_detour_exhausts_when_pivoting_or_tapering_without_progress() {
     world.enable_terrain_for_new_game(terrain, Vec3f::ZERO).unwrap();
     let body = world.entity_id("creature").unwrap();
     let food = world.entity_id("food").unwrap();
+    register_newborn(&mut world, OrganismId(1), body);
     let approach = structured_cmd(
         OrganismId(1),
         HeadlessActionIds::APPROACH,

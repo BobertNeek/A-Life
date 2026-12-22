@@ -12,7 +12,7 @@ use alife_core::{
 use alife_world::{
     island_dressing::IslandCareKind, ActionPhase, AudibleUtterance, CanonicalNewGameConfig, HeadlessActionIds,
     HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldCommand, LocomotionLimits, SpatialSpeechBus, TerrainData,
-    WildlifeKind, WorldObjectKind, WorldOrganismRecord, WorldTerrain,
+    WildlifeKind, WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord, WorldTerrain,
 };
 
 const ACTOR: OrganismId = OrganismId(1);
@@ -75,7 +75,7 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
         vec![channel_command_for_action(MotorChannel::Manipulation, &play_ball).unwrap()],
     )
     .unwrap();
-    let silent = NeuralEmissionFrame::new(world.tick(), 0, Vec::new()).unwrap();
+    let silent = NeuralEmissionFrame::new(world.tick(), 1, Vec::new()).unwrap();
     let receipt = world
         .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(&bundle, actor, &silent, 1.0, &[(ball, 1.0)])
         .unwrap();
@@ -163,7 +163,9 @@ fn turning_blocked_while_player_held_and_sleep_clears_stale_velocity() {
     let vel_after_move = world.entity(actor).unwrap().grounded_physical.velocity;
     assert!(vel_after_move.x.abs() > 1e-4);
 
-    // Stationary body-only tick (like sleep) clears stale velocity.
+    // Tick 0 -> 1 completes the move interval; tick 1 -> 2 is a stationary body-only tick (like sleep)
+    // which must clear stale velocity.
+    world.try_advance_tick().unwrap();
     world.try_advance_tick().unwrap();
     assert_eq!(world.entity(actor).unwrap().grounded_physical.velocity, Vec3f::ZERO);
 
@@ -254,8 +256,7 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
             VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
             u32::from(payload.speech_act as u8),
             flags,
-            payload.confidence.raw().to_bits(),
-            payload.tokens.len() as u32,
+            (payload.confidence.raw() * 65_535.0).round() as u32,
             u32::from(payload.tokens[0].raw()),
         ];
         MotorCommandBundle::new(ACTOR, ExperienceSequenceId(seq), tick, vec![ch]).unwrap()
@@ -292,7 +293,7 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
     let _ = register_organism(&mut world, "actor", ACTOR, 0xA501);
     let tick = world.tick();
     let draft = world
-        .perception_frame_draft(ACTOR, tick, SensorProfile::GroundedObjectSlotsV1, HomeostaticSnapshot::baseline(tick))
+        .perception_frame_draft(ACTOR, tick, SensorProfile::GroundedTerrainVisionV1, HomeostaticSnapshot::baseline(tick))
         .unwrap();
     let left_food = draft.sensory().channels.smell_chemistry[0];
     let right_food = draft.sensory().channels.smell_chemistry[3];
@@ -348,7 +349,18 @@ fn pressure_gate_disarms_if_emptied_early_and_island_chime_boat_wildlife_rules_h
         .obstacle("gate", Vec3f::new(3.0, 0.0, 0.0), 0.4)
         .build()
         .unwrap();
-    let plate = world.spawn_toy("plate", Vec3f::ZERO, false).unwrap();
+    let plate = world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "plate".to_string(),
+            kind: WorldObjectKind::PressurePlate,
+            organism_id: None,
+            position: Vec3f::ZERO,
+            nutrition: 0.0,
+            hazard_pain: 0.0,
+            radius: 0.5,
+            token_id: None,
+        })
+        .unwrap();
     let gate = world.entity_id("gate").unwrap();
     world.editor_link_pressure_gate_after(plate, gate, Vec3f::new(3.0, 0.0, 2.0), 0.1, 3).unwrap();
     let ball = world.spawn_toy("ball", Vec3f::ZERO, true).unwrap();

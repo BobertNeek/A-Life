@@ -160,15 +160,16 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     let forward = Vec3f::new(body_yaw.cos(), 0.0, body_yaw.sin());
     let backward = Vec3f::new(-body_yaw.cos(), 0.0, -body_yaw.sin());
 
-    // Place an opaque wall directly ahead and food right behind it (within 3.2m, > EAT_RADIUS, occluded),
+    // Place an opaque wall directly ahead and food right behind it (> EAT_RADIUS, occluded),
     // plus a second food directly behind the creature's facing direction (outside directional FOV).
-    let wall_pos = Vec3f::new(agent_pos.x + forward.x * 1.4, agent_pos.y, agent_pos.z + forward.z * 1.4);
-    let occluded_food_pos = Vec3f::new(agent_pos.x + forward.x * 2.8, agent_pos.y, agent_pos.z + forward.z * 2.8);
-    let behind_food_pos = Vec3f::new(agent_pos.x + backward.x * 2.2, agent_pos.y, agent_pos.z + backward.z * 2.2);
+    // Keep all three closer than ambient nursery props so they enter the bounded candidate/slot windows.
+    let wall_pos = Vec3f::new(agent_pos.x + forward.x * 0.65, agent_pos.y, agent_pos.z + forward.z * 0.65);
+    let occluded_food_pos = Vec3f::new(agent_pos.x + forward.x * 1.35, agent_pos.y, agent_pos.z + forward.z * 1.35);
+    let behind_food_pos = Vec3f::new(agent_pos.x + backward.x * 1.35, agent_pos.y, agent_pos.z + backward.z * 1.35);
     // Also place a visible, out-of-reach food slightly off-axis in front of the creature (clear LOS, > EAT_RADIUS).
-    let side_yaw = body_yaw + 0.55;
+    let side_yaw = body_yaw + 0.65;
     let visible_far_food_pos =
-        Vec3f::new(agent_pos.x + side_yaw.cos() * 3.0, agent_pos.y, agent_pos.z + side_yaw.sin() * 3.0);
+        Vec3f::new(agent_pos.x + side_yaw.cos() * 1.45, agent_pos.y, agent_pos.z + side_yaw.sin() * 1.45);
 
     let _wall = game
         .world
@@ -179,7 +180,7 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
             position: wall_pos,
             nutrition: 0.0,
             hazard_pain: 0.0,
-            radius: 0.9,
+            radius: 0.35,
             token_id: None,
         })
         .unwrap();
