@@ -142,7 +142,7 @@ impl HeadlessWorld {
         if actor.organism_id != Some(command.organism_id) {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let grip = Self::carry_grip(actor.position, actor.body_yaw);
+        let grip = self.carry_grip(actor.position, actor.body_yaw);
         grip.validate()?;
         let mut staged = Vec::with_capacity(2);
         let mut transfers = Vec::with_capacity(2);

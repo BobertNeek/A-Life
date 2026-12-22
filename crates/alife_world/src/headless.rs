@@ -3175,8 +3175,17 @@ impl HeadlessWorld {
         self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?.optical_opacity = opacity;
         Ok(())
     }
-    fn carry_grip(position: Vec3f, body_yaw: f32) -> Vec3f {
-        add(position, Vec3f::new(body_yaw.cos() * CARRY_GRIP_DISTANCE, 0.0, body_yaw.sin() * CARRY_GRIP_DISTANCE))
+    fn carry_grip(&self, position: Vec3f, body_yaw: f32) -> Vec3f {
+        let mut grip = add(
+            position,
+            Vec3f::new(body_yaw.cos() * CARRY_GRIP_DISTANCE, 0.0, body_yaw.sin() * CARRY_GRIP_DISTANCE),
+        );
+        if let Some(terrain) = &self.terrain {
+            if let Some(ground) = terrain.surface().height(grip.x, grip.z) {
+                grip.y = grip.y.max(ground);
+            }
+        }
+        grip
     }
     fn sync_carried_pose(&mut self, carrier: OrganismId) -> Result<(), ScaffoldContractError> {
         self.sync_carried_pose_cached(carrier, None)
@@ -3191,7 +3200,7 @@ impl HeadlessWorld {
                 return Ok(());
             }
             let agent = self.agent_for(carrier)?;
-            let grip = Self::carry_grip(agent.position, agent.body_yaw);
+            let grip = self.carry_grip(agent.position, agent.body_yaw);
             for id in cache.carried_ids_for(carrier) {
                 if let Some(object) = self.objects.get_mut(&id) {
                     if object.carried_by == Some(carrier) {
@@ -3204,7 +3213,7 @@ impl HeadlessWorld {
             return Ok(());
         }
         let agent = self.agent_for(carrier)?;
-        let grip = Self::carry_grip(agent.position, agent.body_yaw);
+        let grip = self.carry_grip(agent.position, agent.body_yaw);
         for object in self.objects.values_mut() {
             if object.carried_by == Some(carrier) {
                 let displacement = subtract(grip, object.position);
@@ -3295,8 +3304,8 @@ impl HeadlessWorld {
             for step in 1..=steps {
                 let fraction = step as f32 / steps as f32;
                 let body = add(agent.position, scale(subtract(position, agent.position), fraction));
-                let grip = Self::carry_grip(body, agent.body_yaw + delta_yaw * fraction);
-                if !self.solid_segment_clear_for_cache(body, grip, motor_cache)
+                let grip = self.carry_grip(body, agent.body_yaw + delta_yaw * fraction);
+                if !self.physical_contact_reachable_cached(body, grip, motor_cache)
                     || !self.solid_segment_clear_for_cache(previous, grip, motor_cache)
                 {
                     return false;
@@ -6258,10 +6267,11 @@ impl HeadlessWorld {
         );
         let target_is_self = target == agent_id || target_organism == Some(organism_id);
         let owned_by_other = target_carried_by.is_some_and(|owner| owner != organism_id);
-        let grip = Self::carry_grip(agent.position, agent.body_yaw);
+        let grip = self.carry_grip(agent.position, agent.body_yaw);
         let within_reach = self.physical_contact_reachable(agent_position, target_position)
             && (target_carried_by == Some(organism_id)
-                || (self.solid_segment_clear(agent_position, grip) && self.solid_segment_clear(target_position, grip)));
+                || (self.physical_contact_reachable(agent_position, grip)
+                    && self.solid_segment_clear(target_position, grip)));
         agent_is_live
             && has_manipulation_effector
             && target_is_live
@@ -9742,7 +9752,7 @@ mod eat_possession_tests {
         assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM));
         assert!(!world.entity(food).unwrap().consumed);
         assert_eq!(world.entity(food).unwrap().nutrition, 0.6);
-        let grip = HeadlessWorld::carry_grip(Vec3f::ZERO, 0.0);
+        let grip = world.carry_grip(Vec3f::ZERO, 0.0);
         assert_eq!(world.entity(food).unwrap().position, grip);
         assert_eq!(world.entity(food).unwrap().grounded_physical.velocity, subtract(grip, position_before));
         assert_eq!(world.ecology, ecology_before);

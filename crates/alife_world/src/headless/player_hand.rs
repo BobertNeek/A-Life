@@ -287,7 +287,7 @@ impl HeadlessWorld {
                 let carries = self.objects.values().any(|item| item.carried_by == Some(owner));
                 // Match the static reach used by carried_pose_reachable without
                 // sweeping from the old grip, which belongs to the air carry.
-                if carries && !self.solid_segment_clear(ground, Self::carry_grip(ground, object.body_yaw)) {
+                if carries && !self.physical_contact_reachable(ground, self.carry_grip(ground, object.body_yaw)) {
                     return Err(ScaffoldContractError::InvalidId);
                 }
             }
