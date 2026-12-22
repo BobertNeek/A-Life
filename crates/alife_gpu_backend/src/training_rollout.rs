@@ -246,11 +246,23 @@ pub(crate) fn build_receipt(
         log_probability(&logits, representative_mask, representative_index, sampling.temperature)?;
     let forced = forced_motor_slots[representative_index as usize] as usize;
     let mut motor_indices = [u16::MAX; 6];
+    let mut demonstrator = sampling.demonstrator;
     for motor in 0..6 {
         motor_indices[motor] = encoded_motor_indices[motor].checked_sub(1).unwrap_or(u16::MAX);
         if motor == forced {
             if motor_indices[motor] != representative_index {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+        } else if motor == 3 && motor_indices[motor] == u16::MAX && motor_masks[motor].count_ones() == 1 {
+            // Ancillary Vocal with zero emitted tokens is omitted by GPU decode.
+            // A singleton mask has log-probability 0.0, so clearing it preserves
+            // exact joint likelihood and matches CPU `omit_silent_ancillary_vocal`.
+            let sole_vocal = motor_masks[motor].trailing_zeros() as u16;
+            motor_masks[motor] = 0;
+            if let Some(demo) = &mut demonstrator {
+                if demo.motor_indices[motor] == sole_vocal {
+                    demo.motor_indices[motor] = u16::MAX;
+                }
             }
         } else if motor_masks[motor] == 0 {
             if motor_indices[motor] != u16::MAX {
@@ -263,7 +275,7 @@ pub(crate) fn build_receipt(
     }
     let policy_joint_log_probability = factor_log_probabilities.iter().sum();
     let (behavior, joint_log_probability) =
-        behavior_probability(sampling.demonstrator, representative_index, motor_indices, policy_joint_log_probability)?;
+        behavior_probability(demonstrator, representative_index, motor_indices, policy_joint_log_probability)?;
     Ok(GpuTrainingRolloutReceipt {
         organism_id: frame.organism_id().raw(),
         tick: frame.tick().raw(),
@@ -377,5 +389,100 @@ mod tests {
         assert_eq!(slot(ActionKind::Idle), None);
         assert_eq!(slot(ActionKind::Gesture), None);
         assert_eq!(slot(ActionKind::Rest), Some(4));
+    }
+
+    #[test]
+    fn training_receipt_handles_omitted_silent_ancillary_vocal_without_relaxing_primary_vocal() {
+        use alife_core::{
+            ActionCandidate, ActionId, ActionTarget, BodySnapshot, CandidateActionFamily, CandidateFeatureVector,
+            CandidateObservationRef, Confidence, DurationTicks, HomeostaticSnapshot, NormalizedScalar, OrganismId,
+            PerceptionContextBlock, PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance,
+            SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f, Velocity,
+        };
+        let organism = OrganismId(1);
+        let tick = Tick::new(1);
+        let candidates = vec![
+            ActionCandidate::new(
+                0,
+                ActionId(201),
+                ActionKind::Move,
+                CandidateActionFamily::Approach,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Move),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(0.0).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+            ActionCandidate::new(
+                1,
+                ActionKind::Vocalize.canonical_id(),
+                ActionKind::Vocalize,
+                CandidateActionFamily::Other,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Vocalize),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(0.05).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+        ];
+        let frame = PerceptionFrameDraft::new(
+            organism,
+            tick,
+            SensorProfile::GroundedObjectSlotsV1,
+            SensorySnapshot::new(organism, tick, Vec3f::ZERO, SensoryChannels::ZERO, Default::default()).unwrap(),
+            BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
+            HomeostaticSnapshot::baseline(tick),
+            candidates,
+            SensorProfileProvenance::new(SensorProfile::GroundedObjectSlotsV1, SensoryAbiVersion::CURRENT, tick)
+                .unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
+        .finalize(PerceptionContextBlock::empty())
+        .unwrap();
+        let enabled_with_vocal = (1 << 0) | (1 << 3);
+        let logits = [1.5_f32.to_bits(), 0.25_f32.to_bits()];
+        let decoder_inputs = vec![0_u32; 2 * 24];
+        let sampling = GpuTrainingSamplingConfig { seed: 7, counter: 1, temperature: 1.0, demonstrator: None };
+
+        // Ancillary silent vocal (slot 3 cleared to 0 by GPU decode) clears singleton motor_masks[3]
+        // and preserves the exact joint log-probability of an active singleton vocal slot.
+        let silent = build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
+            .unwrap();
+        let active = build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 2, 0, 0])
+            .unwrap();
+        assert_eq!(silent.motor_indices[3], u16::MAX);
+        assert_eq!(silent.motor_masks[3], 0);
+        assert_eq!(active.motor_indices[3], 1);
+        assert_eq!(active.motor_masks[3], 1 << 1);
+        assert_eq!(silent.policy_joint_log_probability.to_bits(), active.policy_joint_log_probability.to_bits());
+
+        // Teacher demonstrator specifying the sole vocal candidate still validates when GPU omits silent speech.
+        let demo_sampling = GpuTrainingSamplingConfig {
+            seed: 7,
+            counter: 1,
+            temperature: 1.0,
+            demonstrator: Some(GpuTrainingDemonstratorAction {
+                representative_index: 0,
+                motor_indices: [0, u16::MAX, u16::MAX, 1, u16::MAX, u16::MAX],
+            }),
+        };
+        let demo_silent =
+            build_receipt(&frame, 1, 1, enabled_with_vocal, demo_sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
+                .unwrap();
+        assert_eq!(demo_silent.behavior, GpuTrainingBehaviorKind::Demonstrator);
+        assert_eq!(demo_silent.motor_indices[3], u16::MAX);
+
+        // Explicit primary Vocalize CANNOT omit slot 3.
+        assert_eq!(
+            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 1, [1, 0, 0, 0, 0, 0]),
+            Err(ScaffoldContractError::InvalidDecisionEvidence)
+        );
     }
 }

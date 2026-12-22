@@ -4976,6 +4976,7 @@ impl HeadlessWorld {
         // Locomotion executes first. Charge only its accepted rotation, including
         // across the compass seam. Head swivel has its own independent allowance.
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
+        let has_non_vocal_channel = channels.iter().any(|command| command.channel != MotorChannel::Vocal);
         let mut executed = Vec::with_capacity(channels.len());
         for channel in &mut channels {
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
@@ -4985,6 +4986,7 @@ impl HeadlessWorld {
             }
             let command = legacy_action_for_motor_channel(bundle.organism_id, channel)?;
             let action_kind = classify_action(&command);
+            let mut ancillary_unavailable_vocal = false;
             let mut result = if translation.as_ref().is_some_and(|state| state.preempts(&command)) {
                 self.finish_action(
                     command,
@@ -5006,7 +5008,24 @@ impl HeadlessWorld {
                 self.execute_awake_translation(&command, translation.as_deref_mut().unwrap())?
             } else if channel.channel == MotorChannel::Vocal {
                 match decode_vocal_channel_payload(channel)? {
-                    Some((payload, prompted)) => self.apply_neural_command(&command, Some(payload), prompted)?,
+                    Some(decoded) => {
+                        if decoded.ancillary && !has_non_vocal_channel {
+                            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                        }
+                        if decoded.ancillary && self.is_speech_on_cooldown(command.organism_id, decoded.prompted) {
+                            ancillary_unavailable_vocal = true;
+                            self.finish_action(
+                                command,
+                                false,
+                                Some(ReferenceActionFailure::ActionRejected),
+                                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
+                                OutcomeProfile::no_manipulation(),
+                                Vec::new(),
+                            )?
+                        } else {
+                            self.apply_neural_command(&command, Some(decoded.payload), decoded.prompted)?
+                        }
+                    }
                     None => self.apply_neural_command(&command, None, false)?,
                 }
             } else {
@@ -5042,28 +5061,29 @@ impl HeadlessWorld {
             if let Some(state) = translation.as_deref_mut() {
                 state.observe_voluntary(&command, &result)?;
             }
-            executed.push((channel.clone(), result));
+            executed.push((channel.clone(), result, ancillary_unavailable_vocal));
         }
         let action_body_event = executed
             .iter()
-            .fold(BodyEventDelta::zero(), |total, (_, result)| combine_body_event(total, result.body_event));
+            .fold(BodyEventDelta::zero(), |total, (_, result, _)| combine_body_event(total, result.body_event));
         if let Some(state) = translation.as_deref_mut() {
             // Only fresh action damage is unlocalized. A harmful held object
             // is not an escapable source. Ingestion has already consumed and
             // released the food, so its new internal dose permits fallback.
             let acute_damage = executed
                 .iter()
-                .filter(|(_, result)| {
+                .filter(|(_, result, _)| {
                     !result.execution.physical.target_entity.is_some_and(|target| {
                         self.objects.get(&target.raw()).is_some_and(|object| {
                             object.kind == WorldObjectKind::Hazard && object.carried_by == Some(bundle.organism_id)
                         })
                     })
                 })
-                .map(|(_, result)| result.body_event.damage)
+                .map(|(_, result, _)| result.body_event.damage)
                 .fold(0.0_f32, f32::max);
-            let voluntary_displacement =
-                executed.iter().fold(Vec3f::ZERO, |sum, (_, result)| add(sum, result.execution.physical.displacement));
+            let voluntary_displacement = executed
+                .iter()
+                .fold(Vec3f::ZERO, |sum, (_, result, _)| add(sum, result.execution.physical.displacement));
             state.finish_late_response(
                 self,
                 bundle.organism_id,
@@ -5092,7 +5112,7 @@ impl HeadlessWorld {
         }
         let ordinary_body_event = normalize_sleep_recovery_for_motion(
             body_event,
-            executed.iter().map(|(_, result)| result.execution.physical.displacement),
+            executed.iter().map(|(_, result, _)| result.execution.physical.displacement),
         );
         if let Some(state) = translation.as_ref() {
             if let Some(reflex) = &state.withdrawal {
@@ -5109,7 +5129,7 @@ impl HeadlessWorld {
             body_event,
             executed
                 .iter()
-                .map(|(_, result)| result.execution.physical.displacement)
+                .map(|(_, result, _)| result.execution.physical.displacement)
                 .chain(translation.as_ref().and_then(|state| state.withdrawal.as_ref()).map(|r| r.displacement)),
         );
         if let Some(state) = translation.as_deref_mut() {
@@ -5131,8 +5151,12 @@ impl HeadlessWorld {
             // The typed entry validated the inherited recipe and neutral posture.
             // Every realized segment counts, including cancelled net paths. Fresh
             // damage/failed work cancels recovery but retains its complete costs.
-            let stationary = executed.iter().all(|(_, result)| result.execution.physical.displacement == Vec3f::ZERO);
-            let quiet = executed.iter().all(|(_, result)| result.execution.succeeded)
+            let stationary =
+                executed.iter().all(|(_, result, _)| result.execution.physical.displacement == Vec3f::ZERO);
+            let quiet = executed
+                .iter()
+                .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
+                .all(|(_, result, _)| result.execution.succeeded)
                 && body_event.damage == 0.0
                 && body_event.sleep_recovery == 0.0;
             let dose = if stationary && quiet {
@@ -5185,7 +5209,7 @@ impl HeadlessWorld {
         let mut channel_observations = Vec::new();
         let mut channel_outcomes = Vec::new();
         let mut channel_receipts = Vec::new();
-        for (channel, result) in &executed {
+        for (channel, result, _) in &executed {
             for entity in &result.touched_entities {
                 touched.insert(entity.raw());
             }
@@ -5216,7 +5240,12 @@ impl HeadlessWorld {
             touched.insert(hazard_id.raw());
         }
         self.last_touched_entities = touched.into_iter().map(WorldEntityId).collect();
-        self.last_action_result = executed.last().map(|(_, result)| result.clone());
+        self.last_action_result = executed
+            .iter()
+            .rev()
+            .find(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
+            .or_else(|| executed.last())
+            .map(|(_, result, _)| result.clone());
         let physical = aggregate_motor_physical_outcome(&executed)?;
         let actual_displacement = translation
             .as_ref()
@@ -5226,7 +5255,10 @@ impl HeadlessWorld {
         self.commit_carried_interval_velocity(bundle.organism_id, &carried_positions);
         let joint =
             JointPhysicalOutcome::new(physical, channel_observations)?.with_channel_outcomes(channel_outcomes)?;
-        let succeeded = executed.iter().all(|(_, result)| result.execution.succeeded);
+        let succeeded = executed
+            .iter()
+            .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
+            .all(|(_, result, _)| result.execution.succeeded);
         #[cfg(test)]
         if self.injected_post_action_failure {
             return Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
@@ -5237,7 +5269,7 @@ impl HeadlessWorld {
             succeeded,
             joint,
             channel_receipts,
-            grip_transfers: executed.iter().flat_map(|(_, result)| result.grip_transfers.iter().copied()).collect(),
+            grip_transfers: executed.iter().flat_map(|(_, result, _)| result.grip_transfers.iter().copied()).collect(),
             body_event,
             biology_before,
             biology_after,
@@ -5479,12 +5511,7 @@ impl HeadlessWorld {
             self.last_action_result = Some(result.clone());
             return Ok(result);
         };
-        let cooldown = if prompted { PROMPTED_SPEECH_COOLDOWN_TICKS } else { SPONTANEOUS_SPEECH_COOLDOWN_TICKS };
-        if self
-            .last_creature_utterance_ticks
-            .get(&command.organism_id.raw())
-            .is_some_and(|last| self.tick.raw().saturating_sub(last.raw()) < cooldown)
-        {
+        if self.is_speech_on_cooldown(command.organism_id, prompted) {
             let result = self.finish_action(
                 *command,
                 false,
@@ -5521,6 +5548,12 @@ impl HeadlessWorld {
         self.last_touched_entities.clear();
         self.last_action_result = Some(result.clone());
         Ok(result)
+    }
+    fn is_speech_on_cooldown(&self, organism_id: OrganismId, prompted: bool) -> bool {
+        let cooldown = if prompted { PROMPTED_SPEECH_COOLDOWN_TICKS } else { SPONTANEOUS_SPEECH_COOLDOWN_TICKS };
+        self.last_creature_utterance_ticks
+            .get(&organism_id.raw())
+            .is_some_and(|last| self.tick.raw().saturating_sub(last.raw()) < cooldown)
     }
     fn directed_speech_receiver(&self, speaker: OrganismId, act: SpeechActKind) -> Option<OrganismId> {
         if !matches!(
@@ -7801,26 +7834,32 @@ fn adapt_motor_channel_to_embodiment(
     Ok(adapted)
 }
 
-const VOCAL_CHANNEL_PAYLOAD_MAGIC_V1: u32 = 0x5348_5031;
+struct DecodedVocalChannelPayload {
+    payload: SpeechMotorPayload,
+    prompted: bool,
+    ancillary: bool,
+}
 
 fn decode_vocal_channel_payload(
     command: &ChannelCommand,
-) -> Result<Option<(SpeechMotorPayload, bool)>, ScaffoldContractError> {
+) -> Result<Option<DecodedVocalChannelPayload>, ScaffoldContractError> {
     let values = &command.payload.values;
     if values.is_empty() {
         return Ok(None);
     }
-    if values.len() < 5 || values[0] != VOCAL_CHANNEL_PAYLOAD_MAGIC_V1 {
+    if values.len() < 5 || values[0] != alife_core::VOCAL_CHANNEL_PAYLOAD_MAGIC_V1 {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
     let speech_act = SpeechActKind::try_from_raw(
         u8::try_from(values[1]).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
     )?;
-    let prompted = match values[2] {
-        0 => false,
-        1 => true,
-        _ => return Err(ScaffoldContractError::InvalidDecisionEvidence),
-    };
+    let flags = values[2];
+    let known_flags = alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1 | alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1;
+    if flags & !known_flags != 0 {
+        return Err(ScaffoldContractError::InvalidDecisionEvidence);
+    }
+    let prompted = flags & alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1 != 0;
+    let ancillary = flags & alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1 != 0;
     let confidence = Confidence::new(values[3] as f32 / 65_535.0)?;
     let tokens = values[4..]
         .iter()
@@ -7828,7 +7867,8 @@ fn decode_vocal_channel_payload(
             LanguageTokenId::new(u16::try_from(*raw).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    SpeechMotorPayload::try_new(speech_act, tokens, confidence).map(|payload| Some((payload, prompted)))
+    SpeechMotorPayload::try_new(speech_act, tokens, confidence)
+        .map(|payload| Some(DecodedVocalChannelPayload { payload, prompted, ancillary }))
 }
 
 fn legacy_action_for_motor_channel(
@@ -7988,7 +8028,7 @@ fn measured_motor_channel_observation(
 }
 
 fn aggregate_motor_physical_outcome(
-    executed: &[(ChannelCommand, HeadlessActionResult)],
+    executed: &[(ChannelCommand, HeadlessActionResult, bool)],
 ) -> Result<PhysicalActionOutcome, ScaffoldContractError> {
     let mut displacement = Vec3f::ZERO;
     let mut contact = PhysicalContactKind::None;
@@ -7996,7 +8036,7 @@ fn aggregate_motor_physical_outcome(
     let mut collision_normal = None;
     let mut contact_priority = 0;
     let mut energy_cost = 0.0;
-    for (_, result) in executed {
+    for (_, result, _) in executed {
         let physical = result.execution.physical;
         displacement = Vec3f::new(
             displacement.x + physical.displacement.x,

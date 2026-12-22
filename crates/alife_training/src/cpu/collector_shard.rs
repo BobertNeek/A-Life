@@ -319,6 +319,12 @@ fn validate_decision(
         dec.sampling_counter.ok_or_else(invalid)?,
         config.temperature,
     )?;
+    let speech = if sampled.motor_candidates[3].is_some() {
+        decode_cpu_speech(&trainer, features, &dec.replay_tick.effective_weight_offsets)?
+    } else {
+        None
+    };
+    omit_silent_ancillary_vocal(&mut sampled, speech.as_ref())?;
     sampled.old_joint_log_probability = dec.action.old_joint_log_probability;
     let phys = dec.patch.outcome().measured_physiology.as_ref().ok_or_else(invalid)?;
     let receptors = phys.before.neural_receptor_frame(rec.phenotype())?;

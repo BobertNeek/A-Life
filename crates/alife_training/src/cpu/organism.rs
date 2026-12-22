@@ -585,11 +585,11 @@ mod tests {
         routed.advance_with_vnext(&founder, context.clone(), &effects, Some(&mut vnext)).unwrap();
         assert_ne!(ordinary.neural_state().activations[1024], routed.neural_state().activations[1024]);
         assert_ne!(vnext.initial_kv_scratchpad, init_kv);
-        let mut state = CpuOrganismState::new(&p, OrganismId(7), initial).unwrap();
+        let mut state = CpuOrganismState::new(&p, OrganismId(7), initial.clone()).unwrap();
         state.checkpoint.last_decision_tick = Some(5);
         state.checkpoint.last_outcome_tick = Some(5);
         state.checkpoint.eligibility.fill(0.4);
-        let out = state.advance(&founder, context, &effects).unwrap();
+        let out = state.advance(&founder, context.clone(), &effects).unwrap();
         assert!(state.checkpoint().is_err());
         let action = PpoJointAction {
             candidate_count: 2,
@@ -619,6 +619,114 @@ mod tests {
         let staged = state.pending.as_ref().unwrap().staged.as_ref().unwrap();
         let r0 = &p.plasticity_receptors()[p.synapses()[0].receptor_index() as usize];
         assert!((staged[0] - 0.4 * r0.eligibility_decay().powi(3)).abs() < 2e-6);
+
+        // Ancillary Vocalize with zero emitted speech tokens must be omitted before
+        // eligibility staging so neither ActionCandidate(Other) nor SpeechPayload gets
+        // artificial credit, whereas active ancillary speech and explicit primary
+        // Vocalize retain their exact respective eligibility rules.
+        let mut silent_state = CpuOrganismState::new(&p, OrganismId(7), initial.clone()).unwrap();
+        let mut active_state = CpuOrganismState::new(&p, OrganismId(7), initial.clone()).unwrap();
+        let mut primary_silent_state = CpuOrganismState::new(&p, OrganismId(7), initial).unwrap();
+        let silent_out = silent_state.advance(&founder, context.clone(), &effects).unwrap();
+        let active_out = active_state.advance(&founder, context.clone(), &effects).unwrap();
+        let primary_out = primary_silent_state.advance(&founder, context, &effects).unwrap();
+
+        let make_binding = |action: &PpoJointAction, side: u8| CpuDecisionBinding {
+            sequence_id: ExperienceSequenceId(10),
+            frame_digest: PerceptionFrameDigest([2; 4]),
+            action_id: ActionId(4),
+            candidate_feature_digest: CandidateFeatureDigest([3; 2]),
+            dispatch_generation: 1,
+            active_activation_side: side,
+            joint_selection: JointActionSelectionV1::new(
+                action.motor_candidates.map(|i| i.map_or(0, |i| i + 1)),
+                &bundle,
+            )
+            .unwrap(),
+        };
+
+        let mut ancillary_silent = PpoJointAction {
+            candidate_count: 2,
+            representative_mask: 0b11,
+            motor_masks: [0, 0, 0, 0b10, 0b01, 0],
+            representative: 0,
+            forced_slots: vec![Some(4), Some(3)],
+            motor_candidates: [None, None, None, Some(1), Some(0), None],
+            old_joint_log_probability: -0.5,
+            temperature: 1.,
+        };
+        let ancillary_active = ancillary_silent.clone();
+        crate::cpu::omit_silent_ancillary_vocal(&mut ancillary_silent, None).unwrap();
+        assert_eq!(ancillary_silent.motor_candidates[3], None);
+        assert_eq!(ancillary_silent.motor_masks[3], 0);
+        assert_eq!(ancillary_silent.old_joint_log_probability, -0.5);
+
+        let speech = alife_core::SpeechMotorPayload::try_new(
+            alife_core::SpeechActKind::Declare,
+            vec![alife_core::LanguageTokenId::new(3).unwrap()],
+            alife_core::Confidence::new(0.8).unwrap(),
+        )
+        .unwrap();
+        let mut active_checked = ancillary_active.clone();
+        crate::cpu::omit_silent_ancillary_vocal(&mut active_checked, Some(&speech)).unwrap();
+        assert_eq!(active_checked.motor_candidates[3], Some(1));
+
+        let mut primary_silent = PpoJointAction {
+            candidate_count: 2,
+            representative_mask: 0b11,
+            motor_masks: [0, 0, 0, 0b10, 0b01, 0],
+            representative: 1,
+            forced_slots: vec![Some(4), Some(3)],
+            motor_candidates: [None, None, None, Some(1), Some(0), None],
+            old_joint_log_probability: -0.5,
+            temperature: 1.,
+        };
+        crate::cpu::omit_silent_ancillary_vocal(&mut primary_silent, None).unwrap();
+        assert_eq!(primary_silent.motor_candidates[3], Some(1), "primary Vocalize must never be omitted");
+
+        silent_state
+            .stage_selection(&p, &ancillary_silent, make_binding(&ancillary_silent, silent_out.active_activation_side), false)
+            .unwrap();
+        active_state
+            .stage_selection(&p, &active_checked, make_binding(&active_checked, active_out.active_activation_side), true)
+            .unwrap();
+        primary_silent_state
+            .stage_selection(&p, &primary_silent, make_binding(&primary_silent, primary_out.active_activation_side), false)
+            .unwrap();
+
+        let silent_elig = silent_state.pending.as_ref().unwrap().staged.as_ref().unwrap();
+        let active_elig = active_state.pending.as_ref().unwrap().staged.as_ref().unwrap();
+        let primary_elig = primary_silent_state.pending.as_ref().unwrap().staged.as_ref().unwrap();
+        let other_action_synapses: Vec<usize> = p
+            .synapses()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.kind() {
+                CompiledSynapseKind::Decoder(c)
+                    if c.head() == DecoderHeadKind::ActionCandidate && c.family() == CandidateActionFamily::Other =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        let speech_synapses: Vec<usize> = p
+            .synapses()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.kind() {
+                CompiledSynapseKind::Decoder(c) if c.head() == DecoderHeadKind::SpeechPayload => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert!(!other_action_synapses.is_empty());
+        assert!(!speech_synapses.is_empty());
+        assert!(other_action_synapses.iter().all(|&i| silent_elig[i] == 0.0));
+        assert!(speech_synapses.iter().all(|&i| silent_elig[i] == 0.0));
+        assert!(other_action_synapses.iter().any(|&i| active_elig[i] != 0.0));
+        assert!(speech_synapses.iter().any(|&i| active_elig[i] != 0.0));
+        assert!(other_action_synapses.iter().any(|&i| primary_elig[i] != 0.0));
+        assert!(speech_synapses.iter().all(|&i| primary_elig[i] == 0.0));
     }
 
     #[test]

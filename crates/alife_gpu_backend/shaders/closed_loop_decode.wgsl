@@ -514,6 +514,121 @@ fn load_speech_selection(base:u32) -> GpuSelectionRecord {
   );
 }
 
+fn decode_and_store_speech_payload(
+  brain:GpuBrainSlotRecord,
+  extension:GpuBrainSlotExtensionRecord,
+  selection:GpuSelectionRecord,
+  output_base:u32,
+) -> bool {
+  let decoder = load_decoder_plan(extension.decoder_input_plan_offset);
+  let source_start = decoder.motor_start + SPEECH_SOURCE_OFFSET;
+  let target_start = decoder.motor_start + SPEECH_TARGET_OFFSET;
+  if (!span_within(source_start, SPEECH_INPUT_WIDTH, brain.neuron_count)
+      || !span_within(target_start, SPEECH_OUTPUT_WIDTH, brain.neuron_count)) { return false; }
+
+  var speech_synapses = 0u;
+  for (var local = 0u; local < extension.decoder_synapse_count; local++) {
+    let metadata = load_decoder_eligibility_metadata(extension.decoder_metadata_offset + local * 8u);
+    if (metadata.decoder_head == DECODER_HEAD_SPEECH_PAYLOAD) {
+      speech_synapses += 1u;
+    }
+  }
+  if (speech_synapses != SPEECH_SYNAPSE_COUNT) { return false; }
+
+  let direct_weight_banks = load_weight_bank_pair_direct(brain);
+  let weight_bases = direct_weight_banks.active_bases;
+  let activation_base = select(
+    brain.activation_a_offset,
+    brain.activation_b_offset,
+    selection.active_activation_side == 1u
+  );
+  var inputs:array<f32,32>;
+  var outputs:array<f32,32>;
+  var tokens:array<u32,6>;
+  for (var lane = 0u; lane < SPEECH_INPUT_WIDTH; lane++) {
+    inputs[lane] = load_state_f32(activation_base + source_start + lane);
+  }
+
+  var speech_act = 0u;
+  var token_count = 0u;
+  var confidence_byte = 0u;
+  var valid = true;
+  for (var step = 0u; step < MAX_SPEECH_TOKENS && valid; step++) {
+    for (var output = 0u; output < SPEECH_OUTPUT_WIDTH; output++) {
+      outputs[output] = 0.0;
+    }
+    for (var local = 0u; local < extension.decoder_synapse_count && valid; local++) {
+      let metadata = load_decoder_eligibility_metadata(extension.decoder_metadata_offset + local * 8u);
+      if (metadata.decoder_head != DECODER_HEAD_SPEECH_PAYLOAD) { continue; }
+      let synapse = load_synapse_learning_metadata(
+        extension.synapse_metadata_offset + metadata.global_synapse_id * 8u
+      );
+      if (metadata.reserved != 0u
+          || metadata.input_lane >= SPEECH_INPUT_WIDTH
+          || synapse.global_synapse_id != metadata.global_synapse_id
+          || synapse.source_neuron != source_start + metadata.input_lane
+          || synapse.target_neuron < target_start
+          || synapse.target_neuron >= target_start + SPEECH_OUTPUT_WIDTH) {
+        valid = false;
+        continue;
+      }
+      let output = synapse.target_neuron - target_start;
+      let genetic = bitcast<f32>(immutable_weight_words[brain.genetic_weight_offset + metadata.global_synapse_id]);
+      let alpha = bitcast<f32>(immutable_weight_words[brain.alpha_offset + metadata.global_synapse_id]);
+      let lifetime = load_state_f32(weight_bases.lifetime + metadata.global_synapse_id);
+      let fast = load_state_f32(weight_bases.fast + metadata.global_synapse_id);
+      outputs[output] += inputs[metadata.input_lane] * (genetic + lifetime + alpha * fast);
+      valid = finite_decode(outputs[output]);
+    }
+    for (var output = 0u; output < SPEECH_OUTPUT_WIDTH && valid; output++) {
+      outputs[output] = tanh(outputs[output]);
+      valid = finite_decode(outputs[output]);
+    }
+    if (!valid) { break; }
+
+    if (step == 0u) {
+      var best = outputs[0];
+      for (var act = 1u; act < 8u; act++) {
+        if (outputs[act] > best) {
+          best = outputs[act];
+          speech_act = act;
+        }
+      }
+      confidence_byte = u32(round(clamp(abs(best), 0.0, 1.0) * 255.0));
+    }
+
+    if (outputs[16] > 0.0) {
+      var token = 0u;
+      for (var bit = 0u; bit < 8u; bit++) {
+        if (outputs[8u + bit] > 0.0) { token |= 1u << bit; }
+      }
+      if (token != 0u) {
+        tokens[token_count] = token;
+        token_count += 1u;
+      }
+    }
+    if (outputs[17] > 0.0) { break; }
+    for (var control = 0u; control < 14u; control++) {
+      inputs[18u + control] = outputs[18u + control];
+    }
+  }
+
+  if (!valid || token_count == 0u) { return false; }
+  let word0 = 1u
+    | (speech_act << 2u)
+    | (token_count << 5u)
+    | (tokens[0] << 8u)
+    | (tokens[1] << 16u)
+    | (tokens[2] << 24u);
+  let word1 = tokens[3]
+    | (tokens[4] << 8u)
+    | (tokens[5] << 16u)
+    | (confidence_byte << 24u);
+  store_state_u32(output_base, word0);
+  store_state_u32(output_base + 1u, word1);
+  return true;
+}
+
 // Runs after candidate selection in the same authoritative command buffer.
 // The host receives only the packed act/token receipt and never reads neural
 // activations or authors creature speech.
@@ -615,15 +730,27 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
     }
   }
   let selection = load_speech_selection(brain.selection_offset);
-  if (joint_mode && selection.status == 1u && selection.candidate_index < header.candidate_count) {
+  if (selection.status == 1u && selection.candidate_index < header.candidate_count) {
     let selected = load_candidate(header.candidate_offset + selection.candidate_index * 8u);
-    var slot = factorized_motor_slot(selected.kind);
-    if (selected.kind == ACTION_KIND_IDLE || selected.kind == ACTION_KIND_GESTURE) { slot = 4u; }
-    if (slot < FACTORIZED_MOTOR_CHANNEL_SLOT_COUNT) {
-      motor_found[slot] = true;
-      motor_candidates[slot] = selection.candidate_index;
+    if (joint_mode) {
+      var slot = factorized_motor_slot(selected.kind);
+      if (selected.kind == ACTION_KIND_IDLE || selected.kind == ACTION_KIND_GESTURE) { slot = 4u; }
+      if (slot < FACTORIZED_MOTOR_CHANNEL_SLOT_COUNT) {
+        motor_found[slot] = true;
+        motor_candidates[slot] = selection.candidate_index;
+      }
+      motor_words[1] = JOINT_SELECTION_V1_MARKER;
     }
-    motor_words[1] = JOINT_SELECTION_V1_MARKER;
+    let vocal_selected = select(selected.kind == ACTION_KIND_VOCALIZE, motor_found[3], joint_mode);
+    var speech_emitted = false;
+    if (vocal_selected) {
+      speech_emitted = decode_and_store_speech_payload(brain, extension, selection, output_base);
+    }
+    // Natural silence (zero emitted tokens) on an ancillary Vocal head emits no
+    // vocal command and accumulates no ancillary vocal eligibility credit.
+    if (joint_mode && selected.kind != ACTION_KIND_VOCALIZE && !speech_emitted) {
+      motor_found[3] = false;
+    }
   }
   for (var slot=0u; slot<FACTORIZED_MOTOR_CHANNEL_SLOT_COUNT; slot++) {
     if (motor_found[slot] && motor_candidates[slot] < 255u) {
@@ -633,118 +760,6 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
   }
   store_state_u32(output_base + 2u, motor_words[0]);
   store_state_u32(output_base + 3u, motor_words[1]);
-
-  if (selection.status != 1u || selection.candidate_index >= header.candidate_count) { return; }
-  let selected = load_candidate(header.candidate_offset + selection.candidate_index * 8u);
-  let vocal_selected = select(selected.kind == ACTION_KIND_VOCALIZE, motor_found[3], joint_mode);
-  if (!vocal_selected) { return; }
-
-  let decoder = load_decoder_plan(extension.decoder_input_plan_offset);
-  let source_start = decoder.motor_start + SPEECH_SOURCE_OFFSET;
-  let target_start = decoder.motor_start + SPEECH_TARGET_OFFSET;
-  if (!span_within(source_start, SPEECH_INPUT_WIDTH, brain.neuron_count)
-      || !span_within(target_start, SPEECH_OUTPUT_WIDTH, brain.neuron_count)) { return; }
-
-  var speech_synapses = 0u;
-  for (var local = 0u; local < extension.decoder_synapse_count; local++) {
-    let metadata = load_decoder_eligibility_metadata(extension.decoder_metadata_offset + local * 8u);
-    if (metadata.decoder_head == DECODER_HEAD_SPEECH_PAYLOAD) {
-      speech_synapses += 1u;
-    }
-  }
-  if (speech_synapses != SPEECH_SYNAPSE_COUNT) { return; }
-
-  let direct_weight_banks = load_weight_bank_pair_direct(brain);
-  let weight_bases = direct_weight_banks.active_bases;
-  let activation_base = select(
-    brain.activation_a_offset,
-    brain.activation_b_offset,
-    selection.active_activation_side == 1u
-  );
-  var inputs:array<f32,32>;
-  var outputs:array<f32,32>;
-  var tokens:array<u32,6>;
-  for (var lane = 0u; lane < SPEECH_INPUT_WIDTH; lane++) {
-    inputs[lane] = load_state_f32(activation_base + source_start + lane);
-  }
-
-  var speech_act = 0u;
-  var token_count = 0u;
-  var confidence_byte = 0u;
-  var valid = true;
-  for (var step = 0u; step < MAX_SPEECH_TOKENS && valid; step++) {
-    for (var output = 0u; output < SPEECH_OUTPUT_WIDTH; output++) {
-      outputs[output] = 0.0;
-    }
-    for (var local = 0u; local < extension.decoder_synapse_count && valid; local++) {
-      let metadata = load_decoder_eligibility_metadata(extension.decoder_metadata_offset + local * 8u);
-      if (metadata.decoder_head != DECODER_HEAD_SPEECH_PAYLOAD) { continue; }
-      let synapse = load_synapse_learning_metadata(
-        extension.synapse_metadata_offset + metadata.global_synapse_id * 8u
-      );
-      if (metadata.reserved != 0u
-          || metadata.input_lane >= SPEECH_INPUT_WIDTH
-          || synapse.global_synapse_id != metadata.global_synapse_id
-          || synapse.source_neuron != source_start + metadata.input_lane
-          || synapse.target_neuron < target_start
-          || synapse.target_neuron >= target_start + SPEECH_OUTPUT_WIDTH) {
-        valid = false;
-        continue;
-      }
-      let output = synapse.target_neuron - target_start;
-      let genetic = bitcast<f32>(immutable_weight_words[brain.genetic_weight_offset + metadata.global_synapse_id]);
-      let alpha = bitcast<f32>(immutable_weight_words[brain.alpha_offset + metadata.global_synapse_id]);
-      let lifetime = load_state_f32(weight_bases.lifetime + metadata.global_synapse_id);
-      let fast = load_state_f32(weight_bases.fast + metadata.global_synapse_id);
-      outputs[output] += inputs[metadata.input_lane] * (genetic + lifetime + alpha * fast);
-      valid = finite_decode(outputs[output]);
-    }
-    for (var output = 0u; output < SPEECH_OUTPUT_WIDTH && valid; output++) {
-      outputs[output] = tanh(outputs[output]);
-      valid = finite_decode(outputs[output]);
-    }
-    if (!valid) { break; }
-
-    if (step == 0u) {
-      var best = outputs[0];
-      for (var act = 1u; act < 8u; act++) {
-        if (outputs[act] > best) {
-          best = outputs[act];
-          speech_act = act;
-        }
-      }
-      confidence_byte = u32(round(clamp(abs(best), 0.0, 1.0) * 255.0));
-    }
-
-    if (outputs[16] > 0.0) {
-      var token = 0u;
-      for (var bit = 0u; bit < 8u; bit++) {
-        if (outputs[8u + bit] > 0.0) { token |= 1u << bit; }
-      }
-      if (token != 0u) {
-        tokens[token_count] = token;
-        token_count += 1u;
-      }
-    }
-    if (outputs[17] > 0.0) { break; }
-    for (var control = 0u; control < 14u; control++) {
-      inputs[18u + control] = outputs[18u + control];
-    }
-  }
-
-  if (!valid || token_count == 0u) { return; }
-  let word0 = 1u
-    | (speech_act << 2u)
-    | (token_count << 5u)
-    | (tokens[0] << 8u)
-    | (tokens[1] << 16u)
-    | (tokens[2] << 24u);
-  let word1 = tokens[3]
-    | (tokens[4] << 8u)
-    | (tokens[5] << 16u)
-    | (confidence_byte << 24u);
-  store_state_u32(output_base, word0);
-  store_state_u32(output_base + 1u, word1);
 }
 
 @compute @workgroup_size(1)
