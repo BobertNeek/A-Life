@@ -104,8 +104,21 @@ impl MeadowCover {
     }
 }
 
+#[derive(Component)]
+struct Forest;
 pub(super) fn distant_canopy(world: &mut World) {
-    for (species, mesh) in canopy::batches() {
+    refresh_forest(world, None);
+}
+pub(super) fn refresh_forest(world: &mut World, village: Option<&alife_world::Village>) {
+    if !world.contains_resource::<WindMaterials>() {
+        return;
+    }
+    let previous: Vec<_> = world.query_filtered::<Entity, With<Forest>>().iter(world).collect();
+    for e in previous {
+        world.despawn(e);
+    }
+    world.resource_mut::<WindMaterials>().canopy.clear();
+    for (species, mesh) in canopy::batches(village) {
         let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
         let texture =
             world.resource::<AssetServer>().load(format!("landscape/island-v2/materials/{species}-paint.png"));
@@ -125,6 +138,7 @@ pub(super) fn distant_canopy(world: &mut World) {
         cache.canopy.push(mat.clone());
         cache.branch_textures.push(texture);
         world.spawn((
+            Forest,
             Name::new(format!("Distant island forest {species}")),
             Mesh3d(mesh),
             MeshMaterial3d(mat),
@@ -340,6 +354,12 @@ pub(super) fn sync(
             let d2 = at.distance_squared(focus.xz());
             let ground = (d2 < draw_range * draw_range)
                 .then(|| surface.sample(at.x, at.y))
+                .filter(|_| {
+                    let id = alife_world::shaping::at(at.x, at.y);
+                    !surface.relief().finish.contains_key(&id)
+                        && !surface.relief().heights.contains_key(&id)
+                        && surface.water_height_at(at.x, at.y).is_none()
+                })
                 .flatten()
                 .filter(|(y, s)| *y > 0.45 && Vec2::from_array(*s).length_squared() < 1.8);
             if let Some((y, _)) = ground {

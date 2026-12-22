@@ -53,6 +53,7 @@ impl WaterFace {
 
 #[derive(Resource)]
 pub(in crate::production_voxel_renderer) struct BakedWater {
+    pub(super) edited: Option<std::sync::Arc<alife_world::TerrainSurface>>,
     elevations: Vec<f32>,
     tiles: Vec<Vec<WaterFace>>,
     min: Vec2,
@@ -64,6 +65,7 @@ pub(in crate::production_voxel_renderer) struct BakedWater {
 impl BakedWater {
     pub(super) fn new(surface: &alife_world::TerrainSurface) -> Self {
         Self {
+            edited: None,
             elevations: vec![f32::NEG_INFINITY; (SIZE * SIZE) as usize],
             tiles: vec![Vec::new(); (TILES * TILES) as usize],
             min: Vec2::new(surface.origin_x, surface.origin_z),
@@ -188,6 +190,11 @@ impl BakedWater {
     }
 
     pub(in crate::production_voxel_renderer) fn height(&self, at: Vec2) -> f32 {
+        if let Some(s) = &self.edited {
+            if s.flood().depth.contains_key(&alife_world::shaping::at(at.x, at.y)) {
+                return s.water_height_at(at.x, at.y).unwrap_or(f32::NEG_INFINITY);
+            }
+        }
         let uv = (at - self.min) / self.span;
         if uv.cmpge(Vec2::ZERO).all() && uv.cmplt(Vec2::ONE).all() {
             let t = tile(uv * SIZE as f32);

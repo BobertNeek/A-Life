@@ -386,7 +386,7 @@ setting_rows! {
         DefaultSpeed => choice!(gameplay.default_speed, DefaultPlaybackSpeed), LivePreview, [Low, Medium, Low],
             "Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).";
         PauseInStudio => Control::Toggle(toggle!(gameplay.pause_in_studio)), LivePreview, [Low, Low, Low],
-            "Pause in Studio", "Pause the island while shaping a clay ball. When off, only the ball in the kiln waits.";
+            "Pause in Studio", "Pause the island while shaping a clay ball. When off, only the ball in the Studio waits.";
         IslandHatchLimit => Control::Slider(slider!(gameplay.island_hatch_limit, 0, u16::from(MAX_ISLAND_HATCH_LIMIT), 1, 1)), RequiresApply, [High, High, High],
             "Island Awakening Limit", "Clay balls wait when the living population reaches this number. Only living creatures count. Set to 0 to pause awakenings. Larger populations use more memory.";
         AutoSave => choice!(gameplay.auto_save, AutoSaveFrequency), LivePreview, [Low, Low, Low],

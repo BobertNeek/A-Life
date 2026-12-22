@@ -313,7 +313,7 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
                 let (pin, acc) = match care.kind {
                     IslandCareKind::Nest => (Pin::Shelter(id), "Woven nest bed"),
                     IslandCareKind::Lantern => (Pin::Shelter(id), "Camp lantern"),
-                    IslandCareKind::Incubator => (Pin::Shelter(id), "Studio kiln • Drop a clay ball here to sculpt it"),
+                    IslandCareKind::Incubator => (Pin::Shelter(id), "Kiln • Load a clay ball to fire it"),
                     IslandCareKind::Memorial => (Pin::Memorial(id), "Memorial blossom stone"),
                     _ => continue,
                 };

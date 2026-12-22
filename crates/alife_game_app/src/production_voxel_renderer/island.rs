@@ -1,5 +1,7 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
+#[cfg(feature = "production-voxel-frontend")]
+pub(super) mod earthworks;
 mod falls;
 mod foliage;
 mod garden_ground;
@@ -329,6 +331,10 @@ fn register_water(
         };
         let wf = names.get(e).is_ok_and(|n| n.contains("Mist_Falls"))
             || parents.get(e).is_ok_and(|p| names.get(p.parent()).is_ok_and(|n| n.contains("Mist_Falls")));
+        #[cfg(feature = "production-voxel-frontend")]
+        if !wf {
+            commands.entity(e).insert(earthworks::Overlay(handle.0.clone(), true));
+        }
         let mat_h = materials.freshwater(wf);
         if wf {
             if let Some(mut m) = meshes.get_mut(&handle.0) {
@@ -370,6 +376,8 @@ fn light_ground_cover(
     for e in children.iter_descendants(ready.entity) {
         commands.entity(e).insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
         let Ok((h, mat)) = geometry.get(e) else { continue };
+        #[cfg(feature = "production-voxel-frontend")]
+        commands.entity(e).insert(earthworks::Overlay(h.0.clone(), false));
         commands.entity(e).insert(foliage::WindSurface::AuthoredGroundCover);
         if sm.insert(h.id()) {
             if let Some(mut m) = meshes.get_mut(&h.0) {

@@ -1,0 +1,520 @@
+//! Isolated turntable. The kiln, lighting and moving ball are rendered in 3D.
+use super::*;
+use bevy::{
+    camera::{
+        visibility::{RenderLayers, VisibilitySystems},
+        RenderTarget,
+    },
+    gltf::GltfAssetLabel,
+    render::render_resource::TextureFormat,
+    ui::FocusPolicy,
+};
+use bevy_ferracotta::editor::StudioFonts;
+
+const LAYER: usize = 27;
+#[derive(Component, Clone, Copy, PartialEq)]
+pub(super) enum Control {
+    Previous,
+    Next,
+    Load,
+    Fire,
+    Close,
+}
+
+pub(super) struct Screen {
+    piece: u64,
+    loaded: Option<WorldEntityId>,
+    pending: Option<Control>,
+    pub(super) selected: Option<WorldEntityId>,
+    form: Option<Arc<CreatureBlueprint>>,
+    count: usize,
+    index: usize,
+    message: &'static str,
+    insertion: f32,
+}
+impl Screen {
+    pub(super) fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
+        Self {
+            piece,
+            loaded: id,
+            pending: None,
+            selected: id,
+            form: None,
+            count: 0,
+            index: 0,
+            message: "",
+            insertion: 0.,
+        }
+    }
+    fn choose(&mut self, options: &[WorldEntityId], step: isize) {
+        let i = options.iter().position(|id| Some(*id) == self.selected).unwrap_or(0);
+        self.count = options.len();
+        self.index = (i as isize + step).rem_euclid(self.count.max(1) as isize) as usize;
+        self.selected = options.get(self.index).copied();
+    }
+    fn caption(&self) -> String {
+        if !self.message.is_empty() {
+            return self.message.into();
+        }
+        if self.loaded.is_some() {
+            return "Clay ball loaded".into();
+        }
+        if self.count == 0 {
+            return "No clay balls available".into();
+        }
+        format!("Clay ball   {} / {}", self.index + 1, self.count)
+    }
+    fn enabled(&self, button: Control) -> bool {
+        match button {
+            Control::Load => self.selected.is_some() && self.loaded.is_none(),
+            Control::Previous | Control::Next => self.count > 1 && self.loaded.is_none(),
+            Control::Fire => self.loaded.is_some(),
+            Control::Close => true,
+        }
+    }
+}
+
+pub(super) fn operate(
+    mut kiln: ResMut<Kiln>,
+    keys: Res<ButtonInput<KeyCode>>,
+    controls: Query<(&Control, Ref<UiPointer>)>,
+    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
+    library: Res<Wardrobe>,
+) {
+    let Some(screen) = kiln.screen.as_mut() else { return };
+    let action = if keys.just_pressed(KeyCode::Escape) {
+        Some(Control::Close)
+    } else if keys.just_pressed(KeyCode::ArrowLeft) {
+        Some(Control::Previous)
+    } else if keys.just_pressed(KeyCode::ArrowRight) {
+        Some(Control::Next)
+    } else if keys.just_pressed(KeyCode::Enter) {
+        Some(if screen.loaded.is_some() { Control::Fire } else { Control::Load })
+    } else {
+        controls.iter().find_map(|(c, b)| (b.is_changed() && *b == UiPointer::Pressed).then_some(*c))
+    };
+    // The GPU worker temporarily owns the world between ticks.
+    if action == Some(Control::Close) || screen.pending.is_none() {
+        screen.pending = action;
+    }
+    let Some(mut r) = runtime else { return };
+    let action = screen.pending.take();
+    let w = r.runtime.world();
+    let v = w.village_snapshot();
+    let Some(state) = w.island_dressing_state() else {
+        kiln.screen = None;
+        return;
+    };
+    if action == Some(Control::Close)
+        || !v.pieces.get(&screen.piece).is_some_and(|p| p.kind == KILN && v.progress(screen.piece) >= 1.)
+    {
+        if screen.loaded.is_some() {
+            r.runtime.reserve_clay_ball(None);
+        }
+        kiln.screen = None;
+        return;
+    }
+    if screen.loaded.is_some() && state.editing_ball != screen.loaded {
+        kiln.screen = None;
+        return;
+    }
+    if screen.loaded.is_none() {
+        let options: Vec<_> = state.eggs.keys().copied().map(WorldEntityId).filter(|&id| available(w, id)).collect();
+        let step = match action {
+            Some(Control::Previous) => -1,
+            Some(Control::Next) => 1,
+            _ => 0,
+        };
+        if step != 0 {
+            screen.message = "";
+        }
+        let previous = screen.selected;
+        screen.choose(&options, step);
+        if action == Some(Control::Load) && previous != screen.selected {
+            return;
+        }
+    }
+    screen.form = screen
+        .selected
+        .and_then(|id| state.eggs.get(&id.raw()))
+        .map(|e| e.form.as_ref().unwrap_or(&library.0[0].adult).clone());
+    match action.filter(|c| screen.enabled(*c)) {
+        Some(Control::Load) => {
+            let Some(id) = screen.selected else { return };
+            if r.runtime.load_station_ball(id, screen.piece) {
+                screen.loaded = Some(id);
+                screen.message = "";
+            } else {
+                screen.message = "This ball is unavailable";
+            }
+        }
+        Some(Control::Fire) => {
+            let Some(id) = screen.loaded else { return };
+            match r.runtime.fire_clay_ball(id) {
+                Ok(true) => {
+                    r.runtime.reserve_clay_ball(None);
+                    if let Some(mut schedule) = schedule {
+                        if schedule.is_paused() {
+                            schedule.queue_step();
+                        }
+                    }
+                    kiln.screen = None;
+                }
+                Ok(false) => screen.message = "Island population limit reached",
+                Err(_) => screen.message = "Unable to fire this ball",
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Resource)]
+struct View {
+    root: Entity,
+    ui: Entity,
+    ball: Entity,
+    lamp: Entity,
+    label: Entity,
+    shown: Option<Arc<CreatureBlueprint>>,
+    sparks: Vec<Entity>,
+}
+#[derive(Component)]
+struct Vault;
+pub(super) fn install(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        (present, isolate)
+            .chain()
+            .before(bevy::transform::TransformSystems::Propagate)
+            .before(VisibilitySystems::CheckVisibility),
+    );
+}
+fn isolate(
+    mut commands: Commands,
+    roots: Query<Entity, With<Vault>>,
+    children: Query<&Children>,
+    layers: Query<&RenderLayers>,
+) {
+    let layer = RenderLayers::layer(LAYER);
+    for root in &roots {
+        for e in children.iter_descendants(root) {
+            if layers.get(e).ok() != Some(&layer) {
+                commands.entity(e).insert(layer.clone());
+            }
+        }
+    }
+}
+
+fn setup(world: &mut World) -> View {
+    let layer = RenderLayers::layer(LAYER);
+    let root = world.spawn((Transform::default(), Visibility::Inherited, Vault)).id();
+    let image = world.resource_mut::<Assets<Image>>().add(Image::new_target_texture(
+        800,
+        800,
+        TextureFormat::Rgba8UnormSrgb,
+        None,
+    ));
+    let bg = Color::srgb_u8(32, 21, 22);
+    world.spawn((
+        Camera3d::default(),
+        Camera { order: -4, clear_color: ClearColorConfig::Custom(bg), ..default() },
+        RenderTarget::Image(image.clone().into()),
+        Transform::from_xyz(0., 1.07, 2.78).looking_at(Vec3::new(0., 0.615, 0.), Vec3::Y),
+        layer.clone(),
+        ChildOf(root),
+    ));
+    let scene = world
+        .resource::<AssetServer>()
+        .load(GltfAssetLabel::Scene(0).from_asset("landscape/island-v2/props/egg_incubator_cradle.glb"));
+    world.spawn((WorldAssetRoot(scene), Transform::default(), layer.clone(), ChildOf(root)));
+    let disk = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(0.87, 0.075));
+    let base = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb_u8(79, 48, 39));
+    world.spawn((
+        Mesh3d(disk),
+        MeshMaterial3d(base),
+        Transform::from_xyz(0., -0.039, 0.),
+        layer.clone(),
+        ChildOf(root),
+    ));
+    // The island sunlight is deliberately excluded from this camera.
+    // Light the front and rim independently of the player's time of day.
+    for (position, intensity, color) in [
+        (Vec3::new(-1.6, 2.8, 2.4), 6200., Color::srgb(1., 0.91, 0.80)),
+        (Vec3::new(1.6, 1.85, -0.85), 3800., Color::srgb(1., 0.64, 0.39)),
+    ] {
+        world.spawn((
+            DirectionalLight { illuminance: intensity, color, ..default() },
+            Transform::from_translation(position).looking_at(Vec3::ZERO, Vec3::Y),
+            layer.clone(),
+            ChildOf(root),
+        ));
+    }
+    let lamp = world
+        .spawn((
+            PointLight { color: Color::srgb(1., 0.49, 0.11), range: 1.9, radius: 0.13, ..default() },
+            Transform::from_xyz(0., 0.275, 0.53),
+            layer.clone(),
+            ChildOf(root),
+        ))
+        .id();
+    let spark = world.resource_mut::<Assets<Mesh>>().add(Sphere::new(0.005).mesh().uv(6, 4));
+    let ember = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial { emissive: LinearRgba::rgb(6., 1.6, 0.1), ..default() });
+    let sparks = (0..42)
+        .map(|_| {
+            world
+                .spawn((
+                    Mesh3d(spark.clone()),
+                    MeshMaterial3d(ember.clone()),
+                    Transform::default(),
+                    layer.clone(),
+                    ChildOf(root),
+                ))
+                .id()
+        })
+        .collect();
+    let clay = world.resource::<birth::Clay>();
+    let ball = world
+        .spawn((
+            Mesh3d(clay.ball.clone()),
+            MeshMaterial3d(clay.surface.clone()),
+            Transform::default(),
+            Visibility::Hidden,
+            layer,
+            ChildOf(root),
+        ))
+        .id();
+    let fonts = world.resource::<StudioFonts>().clone();
+    let ui = world
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                width: percent(100),
+                height: percent(100),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(9),
+                ..default()
+            },
+            BackgroundColor(bg),
+            FocusPolicy::Block,
+            GlobalZIndex(30000),
+        ))
+        .id();
+    let cream = Color::srgb_u8(255, 237, 201);
+    world.spawn((
+        Text::new("Kiln"),
+        TextFont::from(fonts.bold.clone()).with_font_size(26.),
+        TextColor(cream),
+        ChildOf(ui),
+    ));
+    world.spawn((
+        Node { height: percent(66), max_width: percent(98), aspect_ratio: Some(1.), ..default() },
+        ImageNode::new(image),
+        ChildOf(ui),
+    ));
+    let label = world
+        .spawn((
+            Text::new(""),
+            TextFont::from(fonts.regular.clone()).with_font_size(16.),
+            TextColor(cream),
+            ChildOf(ui),
+        ))
+        .id();
+    let row = world.spawn((Node { align_items: AlignItems::Center, column_gap: px(7), ..default() }, ChildOf(ui))).id();
+    for (action, text, width) in [
+        (Control::Previous, "‹", 42.),
+        (Control::Load, "Load ball", 106.),
+        (Control::Next, "›", 42.),
+        (Control::Fire, "Fire", 106.),
+        (Control::Close, "Close", 80.),
+    ] {
+        let btn = world
+            .spawn((
+                action,
+                UiPointer::None,
+                FocusPolicy::Block,
+                Node {
+                    width: px(width),
+                    height: px(42),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+                BorderColor::all(cream),
+                BackgroundColor(bg),
+                ChildOf(row),
+            ))
+            .id();
+        world.spawn((
+            Text::new(text),
+            TextFont::from(fonts.bold.clone()).with_font_size(if width < 50. { 25. } else { 16. }),
+            TextColor(cream),
+            bevy::picking::Pickable::IGNORE,
+            ChildOf(btn),
+        ));
+    }
+    View { root, ui, ball, lamp, label, shown: None, sparks }
+}
+
+fn present(world: &mut World) {
+    if world.resource::<Kiln>().screen.is_none() {
+        if let Some(view) = world.remove_resource::<View>() {
+            let _ = world.despawn(view.root);
+            let _ = world.despawn(view.ui);
+        }
+        return;
+    }
+    let mut view = world.remove_resource::<View>().unwrap_or_else(|| setup(world));
+    let mut kiln = world.remove_resource::<Kiln>().unwrap();
+    let screen = kiln.screen.as_mut().unwrap();
+    let time = world.resource::<Time<Real>>();
+    let t = time.elapsed_secs();
+    if screen.loaded.is_some() {
+        screen.insertion = (screen.insertion + time.delta_secs() * 1.5).min(1.);
+    }
+    let u = screen.insertion;
+    let u = u * u * (3. - 2. * u);
+    let pulse = (t * 13.).sin() * 0.6 + (t * 33.).cos() * 0.23 + (t * 8.).cos() * 0.17;
+    world.get_mut::<PointLight>(view.lamp).unwrap().intensity = (1450. + pulse * 320.) * (1. + u * 0.67);
+    if let Some(form) = &screen.form {
+        if view.shown.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, form)) {
+            let mut ball = birth::Ball::new(screen.selected.unwrap());
+            let mut mesh = Mesh3d(world.resource::<birth::Clay>().ball.clone());
+            ball.repaint(form, &mut mesh, &mut world.resource_mut::<Assets<Mesh>>());
+            world.entity_mut(view.ball).insert(mesh);
+            view.shown = Some(form.clone());
+        }
+        let y = 0.451 + u * 0.075 + (t * 2.).sin() * 0.014 + (u * std::f32::consts::PI).sin() * 0.08;
+        world.entity_mut(view.ball).insert((
+            Visibility::Inherited,
+            Transform::from_xyz(0., y, 0.90 - u * 0.535)
+                .with_scale(Vec3::splat(0.70))
+                .with_rotation(Quat::from_rotation_y(t * 0.41)),
+        ));
+    } else {
+        world.entity_mut(view.ball).insert(Visibility::Hidden);
+    }
+    for (i, e) in view.sparks.iter().enumerate() {
+        let angle = i as f32 * 2.399;
+        let q = (t * (0.49 + 0.22 * angle.cos()) + i as f32 * 0.617).fract();
+        let pos = Vec3::new(
+            0.225 * angle.sin() + 0.035 * (q * 6. + angle).cos(),
+            0.18 + q * 0.56,
+            0.48 + angle.cos() * 0.105,
+        );
+        *world.get_mut::<Transform>(*e).unwrap() =
+            Transform::from_translation(pos).with_scale(Vec3::new(0.8, 2., 0.8) * (1. - q));
+    }
+    let caption = screen.caption();
+    let mut label = world.get_mut::<Text>(view.label).unwrap();
+    if label.0 != caption {
+        label.0 = caption;
+    }
+    for (control, hover, mut bg, mut border) in
+        world.query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+    {
+        let enabled = screen.enabled(*control);
+        let hot = enabled && *hover != UiPointer::None;
+        bg.0 = if hot {
+            Color::srgb_u8(151, 70, 29)
+        } else if enabled && matches!(control, Control::Fire | Control::Load) {
+            Color::srgb_u8(123, 49, 20)
+        } else {
+            Color::srgb_u8(47, 33, 32)
+        };
+        *border = BorderColor::all(if enabled { Color::srgb_u8(222, 144, 79) } else { Color::srgb_u8(71, 51, 47) });
+    }
+    world.insert_resource(kiln);
+    world.insert_resource(view);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selection_tracks_identity_when_other_balls_awaken() {
+        let (a, b) = (WorldEntityId(41), WorldEntityId(42));
+        let mut screen = Screen::new(3, None);
+        screen.choose(&[a, b], -1);
+        assert_eq!(screen.selected, Some(b));
+        assert!(!screen.enabled(Control::Fire));
+        screen.choose(&[b], 0);
+        assert_eq!(screen.selected, Some(b));
+        screen.choose(&[], 0);
+        assert!(!screen.enabled(Control::Load));
+        assert_eq!(screen.selected, None);
+    }
+    #[test]
+    #[ignore = "Silent GPU review of empty, selected and loaded kiln"]
+    fn render_furnace() {
+        use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+        let mut app = App::new();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("../../target/shaper-design");
+        std::fs::create_dir_all(&dir).unwrap();
+        app.add_plugins(
+            DefaultPlugins
+                .set(AssetPlugin { file_path: root.join("assets").display().to_string(), ..default() })
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        visible: false,
+                        focused: false,
+                        resolution: (1040, 740).into(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .disable::<bevy::audio::AudioPlugin>(),
+        )
+        .init_resource::<StudioFonts>()
+        .add_systems(Startup, bevy_ferracotta::editor::install_fonts)
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
+        .insert_resource(Kiln { screen: Some(Screen::new(1, None)), ..default() });
+        birth::install(&mut app);
+        install(&mut app);
+        app.world_mut().spawn(Camera2d);
+        let subject = Arc::new(
+            Skin::from_bytes(include_bytes!("../../../../../assets/creatures/kilnkin.json")).unwrap().blueprint,
+        );
+        app.add_systems(
+            First,
+            move |mut commands: Commands,
+                  mut frame: Local<usize>,
+                  mut k: ResMut<Kiln>,
+                  mut exit: MessageWriter<AppExit>| {
+                *frame += 1;
+                let id = WorldEntityId(11);
+                if let Some(s) = k.screen.as_mut() {
+                    if *frame == 40 {
+                        s.choose(&[id, WorldEntityId(12)], 0);
+                        s.form = Some(subject.clone());
+                    }
+                    if *frame == 58 {
+                        s.loaded = Some(id);
+                    }
+                }
+                if [36, 55, 67, 84].contains(&*frame) || (56..=82).contains(&*frame) && *frame % 2 == 0 {
+                    commands
+                        .spawn(Screenshot::primary_window())
+                        .observe(save_to_disk(dir.join(format!("kiln-{}.png", *frame))));
+                }
+                if *frame == 92 {
+                    k.screen = None;
+                }
+                if *frame == 97 {
+                    exit.write(AppExit::Success);
+                }
+            },
+        );
+        assert!(app.run().is_success());
+        assert!(!app.world().contains_resource::<View>());
+    }
+}

@@ -2648,10 +2648,10 @@
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
-        "seed": "egg_incubator_cradle",
-        "tool": "authored botanical and handcraft meshes"
+        "config_path": "scripts/build_shaper_art.py",
+        "date": "2026-12-22",
+        "seed": "817",
+        "tool": "Blender pottery workshop and firing kiln"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
@@ -2660,8 +2660,30 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:f9e9c7446a765256",
-      "size_bytes": 90332
+      "digest": "fnv1a64:d56bd7fbbd71dc35",
+      "size_bytes": 2573476
+    },
+    {
+      "asset_id": "approved-island-studio",
+      "author": "A-Life island art",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_shaper_art.py",
+        "date": "2026-12-22",
+        "seed": "817",
+        "tool": "Blender pottery workshop and firing kiln"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/props/studio.glb",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "source": "generated:island-v2-handcraft",
+      "usage_category": "environment-dressing",
+      "digest": "fnv1a64:5e21ae75509378c5",
+      "size_bytes": 3053304
     },
     {
       "asset_id": "approved-island-memorial-blossom-stone",

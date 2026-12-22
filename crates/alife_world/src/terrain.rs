@@ -50,7 +50,7 @@ pub struct TerrainState {
 
 #[derive(Debug, Clone)]
 pub struct WorldTerrain {
-    surface: Arc<TerrainSurface>,
+    pub(crate) surface: Arc<TerrainSurface>,
     binding: TerrainBinding,
     limits: LocomotionLimits,
 }
@@ -122,6 +122,8 @@ impl TerrainSurface {
             heights: data.heights,
             obstacles: data.obstacles,
             water_level: data.water_level,
+            relief: Default::default(),
+            flood: Default::default(),
             digest: hasher.finish(),
             cells,
         })

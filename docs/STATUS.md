@@ -10,7 +10,7 @@
 | Island | New games and [survival trials](benchmarks/n2048-survival.md) use `nursery-grove-v5` with 476 edible items at startup and natural regrowth. The [chemical contract](NEUROCHEMICAL_CONTRACT.md) keeps retired drive slot `drive_ext1` at zero for checkpoint compatibility. |
 | Families | Reproductive drive stays off before puberty. Pregnancy lasts 600 ticks, followed by up to 1,200 ticks of incubation. The default hatch limit is 24 living creatures. Ready eggs wait at capacity. Ordinary play allows mutation. |
 | Creature editor | [Ferracotta 0.2.0](../scripts/ferracotta/ALIFE.md) is built into the Island frontend. Kilnkin inherit their parents’ forms. Players can [edit a clay ball at the kiln](../README.md#clay-families-and-buildings) and pass the artwork to descendants without changing the creature’s biology. |
-| Care and presentation | [Lantern Garden](LANTERN_GARDEN.md) includes hand care, an orchard, a kinship album and a field camera. Players can move buildings with F9 and save the layout. [Windows builds](DEVELOPMENT.md) use Rust 1.100.1, Bevy 0.20.1 and wgpu 30.0.2 with Vulkan by default. |
+| Care and presentation | [Lantern Garden](LANTERN_GARDEN.md) includes hand care, an orchard, a kinship album and a field camera. The [Shaper](../README.md#shape-the-island) opens with F9 for buildings, paths, planting and terrain. [Windows builds](DEVELOPMENT.md) use Rust 1.100.1, Bevy 0.20.1 and wgpu 30.0.2 with Vulkan by default. |
 | Persistence | `GeneticRebuild` reconstructs from the genome and foundation. `DurableLearnedFounder` carries consolidated learning into a new life. `ExactResume` restores the same individual from a sealed GPU checkpoint. See [checkpoint and archive semantics](ARCHITECTURE.md). |
 
 ## Cognition and training

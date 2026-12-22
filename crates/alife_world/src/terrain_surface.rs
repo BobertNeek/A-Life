@@ -60,6 +60,8 @@ mod tests {
             origin_x: 0.0,
             origin_z: 0.0,
             spacing: 1.0,
+            relief: Default::default(),
+            flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
             heights: vec![0.0, 2.0, 4.0, 10.0],
@@ -106,6 +108,8 @@ mod tests {
             origin_x: 0.0,
             origin_z: 0.0,
             spacing: 10.0,
+            relief: Default::default(),
+            flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
             heights: vec![1.0; 4],
@@ -141,6 +145,8 @@ pub struct TerrainSurface {
     pub origin_z: f32,
     pub spacing: f32,
     pub digest: u64,
+    pub(crate) relief: std::sync::Arc<crate::shaping::Relief>,
+    pub(crate) flood: std::sync::Arc<crate::shaping::Water>,
     pub(crate) heights: Vec<f32>,
     pub(crate) obstacles: Vec<[f32; 6]>,
     pub(crate) cells: HashMap<(i32, i32), Vec<usize>>,
@@ -162,6 +168,9 @@ impl TerrainSurface {
         self.bed_sample(x, z).map(|p| p.0)
     }
     fn bed_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        self.shaped_sample(x, z)
+    }
+    pub(crate) fn base_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let max_u = (self.width - 1) as f32;
         let max_v = (self.depth - 1) as f32;
         if !x.is_finite()
@@ -178,10 +187,18 @@ impl TerrainSurface {
         let v = ((z - self.origin_z) / self.spacing).clamp(0.0, max_v);
         Some(self.sample_grid(u, v))
     }
-    fn has_sanctuary_bridge(&self) -> bool {
+    pub(crate) fn has_sanctuary_bridge(&self) -> bool {
         self.digest == crate::island::ISLAND_V2_DIGEST
     }
     fn bridge_deck(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        if self.relief.replace_bridge {
+            return self
+                .relief
+                .bridges
+                .iter()
+                .filter_map(|span| span.deck(self, x, z))
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+        }
         let [cx, cz] = crate::sanctuary::BRIDGE_XZ;
         if !self.has_sanctuary_bridge() || (x - cx).abs() > 11.0001 || (z - cz).abs() > 1.1501 {
             return None;
@@ -236,6 +253,8 @@ impl TerrainSurface {
         }
         self.sample(x, z).is_some_and(|(h, g)| {
             self.water_level.is_none_or(|water| h >= water - limits.max_wading_depth)
+                && (self.flood.depth.is_empty()
+                    || self.water_height_at(x, z).is_none_or(|water| h >= water - limits.max_wading_depth))
                 && g[0].hypot(g[1]) <= limits.max_slope
                 && !self.obstacle_at(x, z, limits.body_radius)
         })
@@ -264,7 +283,9 @@ impl TerrainSurface {
         let water_floor = self.water_level.map(|water| f64::from(water - limits.max_wading_depth));
         let mut last_y: Option<f64> = None;
         for segment in self.grounded_sweep_segments(start, end)? {
-            if self.has_sanctuary_bridge() && last_y.is_some_and(|y| (y - segment.start[1]).abs() > 0.30) {
+            if (self.has_sanctuary_bridge() || !self.relief.bridges.is_empty())
+                && last_y.is_some_and(|y| (y - segment.start[1]).abs() > 0.30)
+            {
                 return None;
             }
             last_y = Some(segment.end[1]);
@@ -321,6 +342,13 @@ impl TerrainSurface {
             if from == to {
                 continue;
             }
+            let refinement =
+                if self.relief.heights.is_empty() && self.flood.depth.is_empty() && !self.relief.replace_bridge {
+                    1.
+                } else {
+                    8.
+                };
+            let (from, to) = (from * refinement, to * refinement);
             let first = from.min(to).floor() + 1.0;
             let last = from.max(to).ceil() - 1.0;
             let count = (last - first + 1.0).max(0.0);
@@ -334,22 +362,50 @@ impl TerrainSurface {
                 }
             }
         }
-        let [x, z] = crate::sanctuary::BRIDGE_XZ;
-        if self.has_sanctuary_bridge()
-            && start.x.max(end.x) >= x - 11.
-            && start.x.min(end.x) <= x + 11.
-            && start.z.max(end.z) >= z - 1.15
-            && start.z.min(end.z) <= z + 1.15
-        {
-            for (from, to, edge) in [
-                (start.x, end.x, x - 11.),
-                (start.x, end.x, x + 11.),
-                (start.z, end.z, z - 1.15),
-                (start.z, end.z, z + 1.15),
-            ] {
-                let t = f64::from(edge - from) / f64::from(to - from);
-                if t > 0. && t < 1. {
-                    cuts.push(t);
+        if self.relief.replace_bridge {
+            for span in &self.relief.bridges {
+                let (sin, cos) = span.yaw.sin_cos();
+                let half = span.length * 0.5;
+                let project = |p: Vec3f| {
+                    let (dx, dz) = (p.x - span.center[0], p.z - span.center[1]);
+                    (dx * cos - dz * sin, dx * sin + dz * cos)
+                };
+                let (u0, v0) = project(start);
+                let (u1, v1) = project(end);
+                if u0.max(u1) >= -half - 1e-4
+                    && u0.min(u1) <= half + 1e-4
+                    && v0.max(v1) >= -1.1501
+                    && v0.min(v1) <= 1.1501
+                {
+                    for (from, to, edge) in [(u0, u1, -half), (u0, u1, half), (v0, v1, -1.15), (v0, v1, 1.15)] {
+                        let denom = f64::from(to - from);
+                        if denom.abs() > 1e-12 {
+                            let t = f64::from(edge - from) / denom;
+                            if t > 0. && t < 1. {
+                                cuts.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let [x, z] = crate::sanctuary::BRIDGE_XZ;
+            if self.has_sanctuary_bridge()
+                && start.x.max(end.x) >= x - 11.
+                && start.x.min(end.x) <= x + 11.
+                && start.z.max(end.z) >= z - 1.15
+                && start.z.min(end.z) <= z + 1.15
+            {
+                for (from, to, edge) in [
+                    (start.x, end.x, x - 11.),
+                    (start.x, end.x, x + 11.),
+                    (start.z, end.z, z - 1.15),
+                    (start.z, end.z, z + 1.15),
+                ] {
+                    let t = f64::from(edge - from) / f64::from(to - from);
+                    if t > 0. && t < 1. {
+                        cuts.push(t);
+                    }
                 }
             }
         }
@@ -395,6 +451,20 @@ impl TerrainSurface {
             let mut from = position(interval[0]);
             let mut to = position(interval[1]);
             let mid = position(middle);
+            if !self.relief.heights.is_empty() || self.relief.replace_bridge {
+                for endpoint in [&mut from, &mut to] {
+                    endpoint[1] = self.height(endpoint[0] as f32, endpoint[2] as f32)? as f64;
+                }
+                let gradient = self.sample(mid[0] as f32, mid[2] as f32)?.1;
+                segments.push(GroundedSweepSegment {
+                    from: interval[0],
+                    to: interval[1],
+                    start: from,
+                    end: to,
+                    gradient,
+                });
+                continue;
+            }
             let gradient = if let Some((_, grade)) =
                 self.bridge_deck(mid[0] as f32, mid[2] as f32).filter(|(y, _)| f64::from(*y) > mid[1])
             {
@@ -472,6 +542,23 @@ impl TerrainSurface {
                 }
             }
         }
+        if !self.relief.heights.is_empty() || self.relief.replace_bridge {
+            for (o, d) in
+                [(origin.x, direction.x), (origin.z, direction.z), (origin.x - origin.z, direction.x - direction.z)]
+            {
+                if d.abs() < 1e-8 {
+                    continue;
+                }
+                let step = crate::shaping::STEP;
+                let (a, b) = ((o + d * enter) / step, (o + d * exit) / step);
+                for i in a.min(b).ceil() as i32..=a.max(b).floor() as i32 {
+                    let t = (i as f32 * step - o) / d;
+                    if t > enter && t < exit {
+                        cuts.push(t);
+                    }
+                }
+            }
+        }
         cuts.sort_by(f32::total_cmp);
         cuts.dedup();
         let mut previous = None;
@@ -481,7 +568,11 @@ impl TerrainSurface {
             // Slab-boundary rounding must not reject a valid clipped endpoint.
             let u = ((p.x - self.origin_x) / self.spacing).clamp(0.0, (self.width - 1) as f32);
             let v = ((p.z - self.origin_z) / self.spacing).clamp(0.0, (self.depth - 1) as f32);
-            let h = self.sample_grid(u, v).0;
+            let h = if self.relief.heights.is_empty() && !self.relief.replace_bridge {
+                self.sample_grid(u, v).0
+            } else {
+                self.height(p.x, p.z)?
+            };
             let gap = f64::from(p.y) - f64::from(h);
             if gap <= 0.0 {
                 if let Some((before, above)) = previous {

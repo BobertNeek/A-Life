@@ -67,7 +67,9 @@ fn toggle_simulation(
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn try_hud_input_between_ticks(world: &mut World) -> bool {
     #[cfg(feature = "production-voxel-frontend")]
-    if world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open()) {
+    if world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open())
+        || world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
+    {
         return false;
     }
     world.run_system_cached(hud_input_during_tick).unwrap_or(false)

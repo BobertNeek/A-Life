@@ -94,7 +94,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Outpost Stewardship:** Players can turn any scenic clearing on the island into a lived-in mini-sanctuary by placing a **Cozy Nest Bed**, a **Hearth Lantern**, a **Toy / Chime**, and planting **Garden Beds**—naturally drawing Hearthling families outward across generations.
 
 ### 1.5 Generational Lifecycle & Legacy Loop
-1. **Clay balls and the kiln.** A clay ball develops into a Kilnkin. The hand can carry it to a nest or set it down at the Studio kiln. The player can edit the blended parental artwork before birth. The child passes those forms to its descendants. The ball displays the saved baby coat. It awakens on its own or the player can choose **Fire now** in Studio to awaken it immediately, subject to the island population limit.
+1. **Clay balls and the kiln.** A clay ball displays its inherited baby coat. The Studio opens Ferracotta to edit the child before birth. The child passes the saved design to descendants. The separate animated Kiln accepts a chosen ball and fires it on request, subject to the island population limit. Balls also awaken naturally.
 2. **Baby → Child → Adolescent → Adult → Elder:**
    - **Baby/Child:** ~60% scale, oversized floppy ears, rounder face, bouncy trot, high playful chirps, stays close to warmth/parents.
    - **Adolescent:** ~85% scale, lanky energetic stride, bold curiosity.
@@ -174,7 +174,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Coords / Elev:** `(95, 185)`, `Y ≈ 10 m` (cozy sun-dappled sheltered amphitheater, radius `~42 m`).
 - **Look & Feel:** Soft warm clover-and-grass turf, dappled Hearth-Oak shade around the rim, worn dirt footpaths, warm stone accents—inviting the second the game loads!
 - **Signature Landmarks:**
-  - **The Hearth Pavilion** (open-sided timber-and-thatch rain shelter with a softly crackling **Warm Stone Hearth**, 2 cozy **Woven Nest Beds**, and the glowing **Studio kiln**).
+  - **The Hearth Pavilion** (open-sided timber-and-thatch rain shelter with a softly crackling **Warm Stone Hearth**, 2 cozy **Woven Nest Beds**, and the glowing **Kiln** with a separate **Studio** nearby).
   - **The Nursery Toy Ring** (smooth flat play patch with a **Stitched Ball**, **Wooden Bell-Wheel**, and **Toy Drum**).
   - **The Lineage Shrine** (mossy carved stone arch serving as the physical world anchor for the **Kinship Family Tree** & **Breed Promotion**).
   - **Shallow Pebble Brook** branching from the Silver-Run River right along the west edge of the clearing (safe wading & splashing!).
@@ -402,7 +402,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
 10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
 11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — Shallow mossy carved stone basin decorating the sanctuary (ordinary decorative prop; thirst/drinking mechanics have been removed).
-12. **Studio kiln** *(independently movable)* — Warm lined stone cradle keeping clay balls cozy, dry, and safe until awakening.
+12. **Studio** and **Kiln** are independently movable. Edit a clay ball in the Studio and load it into the Kiln to fire it.
 13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).
 15. **Trail Cairn / Wooden Signpost** *(Player Navigation Markers)* — Placeable mossy stacked-stone cairns so players can mark favorite groves, crossings, or outposts.
@@ -470,7 +470,7 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 ### Phase 2 — Full Food Catalog, Bodily-Need World Interface & Tactile Props
 - [ ] Implement all **14 physical foods** with natural recognizable meshes, grounded sensory properties, spoilage→compost→regrowth cycles, and multi-bite Honey-Melon support.
 - [ ] Wire Hot Springs warmth/healing pools, wading/rain coat wetting & drying, and shelter/shade/windbreak microclimates.
-- [ ] Build all **16 persisted interactive objects** (Stitched Ball, Bell-Wheel, Woven Doll, Toy Drum, Wind-Chime Arch, Rope Swing, Floating Leaf-Boat, Singing Stepping-Stones, Woven Nest Bed, Hearth/Camp Lantern, Dew-Bowl, Studio kiln, Garden Beds, Glowing Volcanic Emberstones, Trail Cairns, Lineage Shrine / Memorial Stones).
+- [ ] Build all **17 persisted interactive objects** (Stitched Ball, Bell-Wheel, Woven Doll, Toy Drum, Wind-Chime Arch, Rope Swing, Floating Leaf-Boat, Singing Stepping-Stones, Woven Nest Bed, Hearth/Camp Lantern, Dew-Bowl, Studio, Kiln, Garden Beds, Glowing Volcanic Emberstones, Trail Cairns, Lineage Shrine / Memorial Stones).
 
 ### Phase 3 — Diurnal Cycle, Weather & 12-Species Living Ecosystem
 - [ ] Implement the 16-minute **Day/Night cycle** (dynamic sun/moon lighting, golden hour, auto-lit lanterns & dusk fireflies, night cooling) and **4 save-persisted weather states** (Clear, Breeze, Soft Rain auto-watering gardens + wetting coats + post-rain mushrooms, Valley Mist).
