@@ -187,10 +187,10 @@ impl HeadlessWorld {
             }
         }
     }
-    fn dressing_mut(&mut self) -> &mut IslandDressingState {
+    pub(super) fn dressing_mut(&mut self) -> &mut IslandDressingState {
         self.island_life.as_mut().unwrap().dressing.as_mut().unwrap()
     }
-    fn spawn_island_care(
+    pub(super) fn spawn_island_care(
         &mut self,
         label: String,
         kind: IslandCareKind,
@@ -930,6 +930,7 @@ impl HeadlessWorld {
         (self.island_dressing_state()?.editing_ball != Some(id)
             && self.player_held_object() != Some(id)
             && body.carried_by.is_none()
+            && self.terrain.as_ref().is_none_or(|terrain| terrain.walkable(body.position.x, body.position.z))
             && self.tick.raw().saturating_add(if cozy { 200 } else { 0 }) >= egg.hatch_at.raw())
         .then_some(body.position)
     }
@@ -941,7 +942,7 @@ impl HeadlessWorld {
         })
     }
 
-    fn hatch_island_eggs(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn hatch_island_eggs(&mut self) -> Result<(), ScaffoldContractError> {
         let island = self.island_dressing_state().unwrap();
         let limit = self.island_hatch_limit().unwrap();
         if island.eggs.is_empty() {
@@ -1006,11 +1007,18 @@ impl HeadlessWorld {
         })
     }
     pub(super) fn island_care_at(&self, at: Vec3f, kind: IslandCareKind, reach: f32) -> Option<WorldEntityId> {
+        // A carried light may still radiate warmth; deployed shelters such as
+        // nests and incubators only apply while set down on the ground.
+        let allow_carried = kind == IslandCareKind::Lantern;
         self.island_dressing_state()?.care.iter().find_map(|(&id, care)| {
             let id = WorldEntityId(id);
             (care.kind == kind
                 && self.player_held_object() != Some(id)
-                && self.entity(id).is_some_and(|object| distance(at, object.position) < reach))
+                && self.entity(id).is_some_and(|object| {
+                    !object.consumed
+                        && (allow_carried || object.carried_by.is_none())
+                        && distance(at, object.position) < reach
+                }))
             .then_some(id)
         })
     }

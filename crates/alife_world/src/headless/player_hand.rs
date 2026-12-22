@@ -284,10 +284,18 @@ impl HeadlessWorld {
                 return Err(ScaffoldContractError::InvalidId);
             }
             if let Some(owner) = object.organism_id {
-                let carries = self.objects.values().any(|item| item.carried_by == Some(owner));
-                // Match the static reach used by carried_pose_reachable without
-                // sweeping from the old grip, which belongs to the air carry.
-                if carries && !self.physical_contact_reachable(ground, self.carry_grip(ground, object.body_yaw)) {
+                let previous_grip = self.carry_grip(hold.last_ground, object.body_yaw);
+                let next_grip = self.carry_grip(ground, object.body_yaw);
+                // Match the static reach and carried clearance used by
+                // carried_pose_reachable without sweeping from the old grip,
+                // which belongs to the air carry.
+                let blocked_carry = self.objects.values().any(|item| {
+                    item.carried_by == Some(owner)
+                        && !item.consumed
+                        && (!self.physical_contact_reachable(ground, next_grip)
+                            || !self.carried_static_pose_clear(previous_grip, next_grip, item.radius))
+                });
+                if blocked_carry {
                     return Err(ScaffoldContractError::InvalidId);
                 }
             }

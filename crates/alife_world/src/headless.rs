@@ -243,9 +243,7 @@ impl WorldObject {
         }
     }
     fn blocks_position(&self, position: Vec3f) -> bool {
-        self.kind == WorldObjectKind::Obstacle
-            && !self.consumed
-            && distance(self.position, position) <= self.radius.max(HEADLESS_CONTACT_RADIUS)
+        self.kind == WorldObjectKind::Obstacle && !self.consumed && distance(self.position, position) <= self.radius
     }
     fn blocks_segment(&self, start: Vec3f, end: Vec3f) -> bool {
         self.blocks_position(closest_point_on_segment(self.position, start, end))
@@ -3368,7 +3366,7 @@ impl HeadlessWorld {
                 let body = add(agent.position, scale(subtract(position, agent.position), fraction));
                 let grip = self.carry_grip(body, agent.body_yaw + delta_yaw * fraction);
                 if !self.physical_contact_reachable_cached(body, grip, motor_cache)
-                    || !self.solid_segment_clear_for_cache(previous, grip, motor_cache)
+                    || !self.carried_segment_clear_for_cache(previous, grip, object.radius, motor_cache)
                 {
                     return false;
                 }
@@ -6418,15 +6416,15 @@ impl HeadlessWorld {
             && target_organism.is_none_or(|organism_id| {
                 self.organism_registry.get(organism_id).is_none_or(|record| record.lifecycle().is_alive())
             });
-        let target_is_mobile = matches!(
-            target_kind,
-            WorldObjectKind::Food | WorldObjectKind::Hazard | WorldObjectKind::Token | WorldObjectKind::Ball
-        );
+        let already_held = target_carried_by == Some(organism_id);
+        let target_is_mobile = already_held
+            || (matches!(target_kind, WorldObjectKind::Food | WorldObjectKind::Token | WorldObjectKind::Ball)
+                && self.island_care(target).is_none_or(|care| care.kind.portable()));
         let target_is_self = target == agent_id || target_organism == Some(organism_id);
         let owned_by_other = target_carried_by.is_some_and(|owner| owner != organism_id);
         let grip = self.carry_grip(agent.position, agent.body_yaw);
         let within_reach = self.physical_contact_reachable(agent_position, target_position)
-            && (target_carried_by == Some(organism_id)
+            && (already_held
                 || (self.physical_contact_reachable(agent_position, grip)
                     && self.solid_segment_clear(target_position, grip)));
         agent_is_live
@@ -6504,13 +6502,39 @@ impl HeadlessWorld {
         let target_carried_by = self.objects[&target.raw()].carried_by;
         let previous_position = self.objects[&target.raw()].position;
         if !self.grab_target_is_legal(command.organism_id, agent_id, target) {
+            let hazard_touch = (target_carried_by != Some(command.organism_id))
+                .then(|| {
+                    let agent = self.objects.get(&agent_id.raw())?;
+                    let object = self.objects.get(&target.raw())?;
+                    let agent_is_live = !agent.consumed
+                        && self
+                            .organism_registry
+                            .get(command.organism_id)
+                            .is_none_or(|record| record.lifecycle().is_alive());
+                    let has_manipulation_effector = self.organism_registry.get(command.organism_id).is_none_or(|r| {
+                        r.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0
+                    });
+                    (agent_is_live
+                        && has_manipulation_effector
+                        && object.kind == WorldObjectKind::Hazard
+                        && !object.consumed
+                        && self.player_held_object() != Some(target)
+                        && self.physical_contact_reachable(agent.position, object.position))
+                    .then_some(object.hazard_pain)
+                })
+                .flatten();
+            let (contact, profile, touched) = if let Some(pain) = hazard_touch {
+                (PhysicalContactKind::Touch, OutcomeProfile::hazard(pain), vec![target])
+            } else {
+                (PhysicalContactKind::None, OutcomeProfile::missing_affordance(), Vec::new())
+            };
             return self.finish_action(
                 command,
                 false,
                 Some(ReferenceActionFailure::MissingAffordance),
-                physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                OutcomeProfile::missing_affordance(),
-                Vec::new(),
+                physical(contact, Some(target), Vec3f::ZERO, 0.06)?,
+                profile,
+                touched,
             );
         }
         if target_carried_by != Some(command.organism_id) {
@@ -6536,8 +6560,21 @@ impl HeadlessWorld {
             };
             return self.commit_hand_transition(command, agent_id, target, placement, true);
         }
-        // Same-target legacy Grab is still release, never a swap. Construct
-        // the receipt before detaching so a contract error preserves the hold.
+        // Same-target legacy Grab is still release, never a swap. Require a safe
+        // grounded local placement (never floating or through walls); otherwise
+        // defer honestly with unchanged grip.
+        let Some(position) = self.hand_placement(command.organism_id, target, None) else {
+            return self.finish_action(
+                command,
+                false,
+                Some(ReferenceActionFailure::MissingAffordance),
+                physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
+                OutcomeProfile::missing_affordance(),
+                Vec::new(),
+            );
+        };
+        position.validate()?;
+        // Construct the receipt before detaching so a contract error preserves the hold.
         let mut result = self.finish_action(
             command,
             true,
@@ -6546,7 +6583,10 @@ impl HeadlessWorld {
             OutcomeProfile::grab(),
             vec![target],
         )?;
+        self.toy_rolls.remove(&target.raw());
         let object = self.objects.get_mut(&target.raw()).expect("validated held target exists");
+        object.grounded_physical.velocity = subtract(position, previous_position);
+        object.position = position;
         object.carried_by = None;
         object.activity_hold = false;
         result.grip_transfers.push(GripTransfer {
@@ -6554,7 +6594,7 @@ impl HeadlessWorld {
             previous_owner: target_carried_by,
             new_owner: None,
             previous_position,
-            new_position: previous_position,
+            new_position: position,
             kind: GripTransferKind::Released,
         });
         Ok(result)
@@ -7317,6 +7357,63 @@ impl HeadlessWorld {
         } else {
             self.solid_segment_clear(start, end)
         }
+    }
+    fn carried_segment_clear_for_cache(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        carried_radius: f32,
+        motor_cache: Option<&HeadlessMotorCache>,
+    ) -> bool {
+        let boxes = self.terrain.iter().flat_map(|terrain| terrain.surface().obstacles.iter());
+        if let Some(cache) = motor_cache {
+            carried_segment_clear_among(
+                start,
+                end,
+                carried_radius,
+                cache.obstacles.iter().filter_map(|id| self.objects.get(id)),
+                boxes,
+            )
+        } else {
+            carried_segment_clear_among(start, end, carried_radius, self.objects.values(), boxes)
+        }
+    }
+    fn carried_static_pose_clear(&self, previous_grip: Vec3f, next_grip: Vec3f, carried_radius: f32) -> bool {
+        if !carried_radius.is_finite() || carried_radius < 0.0 {
+            return false;
+        }
+        let obstacle_blocked = self.objects.values().any(|obstacle| {
+            if obstacle.kind != WorldObjectKind::Obstacle || obstacle.consumed {
+                return false;
+            }
+            if obstacle.blocks_position(next_grip) {
+                return true;
+            }
+            if carried_radius == 0.0 {
+                return false;
+            }
+            let radius_squared = f64::from(obstacle.radius + carried_radius).powi(2);
+            let previous = sphere_distance_squared(previous_grip, obstacle.position);
+            let next = sphere_distance_squared(next_grip, obstacle.position);
+            next <= radius_squared && (previous > radius_squared || next < previous)
+        });
+        if obstacle_blocked {
+            return false;
+        }
+        !self.terrain.as_ref().is_some_and(|terrain| {
+            terrain.surface().obstacles.iter().any(|bounds| {
+                if sight_box_hit(next_grip, Vec3f::ZERO, *bounds, 0.0).is_some() {
+                    return true;
+                }
+                if carried_radius == 0.0 {
+                    return false;
+                }
+                let radius_squared = f64::from(carried_radius).powi(2);
+                let previous = box_distance_squared(previous_grip, *bounds);
+                let next = box_distance_squared(next_grip, *bounds);
+                next <= radius_squared && (previous > radius_squared || next < previous)
+            })
+        })
     }
     // Touch occlusion uses actual geometry, not the broad action-reach
     // envelope: neighboring small tiles must not hide contacted surfaces.
@@ -8876,6 +8973,70 @@ fn solid_segment_clear_among<'a, 'b>(
     }
     let direction = scale(subtract(end, start), 1.0 / length);
     !boxes.any(|bounds| sight_box_hit(start, direction, *bounds, length).is_some())
+}
+
+fn box_distance_squared(point: Vec3f, bounds: [f32; 6]) -> f64 {
+    let dx = f64::from((bounds[0] - point.x).max(0.0).max(point.x - bounds[2]));
+    let dy = f64::from((bounds[4] - point.y).max(0.0).max(point.y - bounds[5]));
+    let dz = f64::from((bounds[1] - point.z).max(0.0).max(point.z - bounds[3]));
+    dx * dx + dy * dy + dz * dz
+}
+
+fn carried_segment_clear_among<'a, 'b>(
+    start: Vec3f,
+    end: Vec3f,
+    carried_radius: f32,
+    mut obstacles: impl Iterator<Item = &'a WorldObject>,
+    mut boxes: impl Iterator<Item = &'b [f32; 6]>,
+) -> bool {
+    if !carried_radius.is_finite() || carried_radius < 0.0 {
+        return false;
+    }
+    let length = distance(start, end);
+    if !length.is_finite() {
+        return false;
+    }
+    if obstacles.any(|object| {
+        object.kind == WorldObjectKind::Obstacle
+            && !object.consumed
+            && (object.blocks_segment(start, end)
+                || (carried_radius > 0.0
+                    && motion_sphere_entry(start, end, object.position, object.radius + carried_radius).is_some()))
+    }) {
+        return false;
+    }
+    let direction = if length > f32::EPSILON { scale(subtract(end, start), length.recip()) } else { Vec3f::ZERO };
+    !boxes.any(|bounds| {
+        if sight_box_hit(start, direction, *bounds, length).is_some() {
+            return true;
+        }
+        if carried_radius == 0.0 {
+            return false;
+        }
+        let expanded = [
+            bounds[0] - carried_radius,
+            bounds[1] - carried_radius,
+            bounds[2] + carried_radius,
+            bounds[3] + carried_radius,
+            bounds[4] - carried_radius,
+            bounds[5] + carried_radius,
+        ];
+        if sight_box_hit(start, Vec3f::ZERO, expanded, 0.0).is_none() {
+            return sight_box_hit(start, direction, expanded, length).is_some();
+        }
+        // Start is already inside the carried buffer (e.g. legacy hold or large
+        // contact-radius pickup): permit only strictly outward escape from the AABB.
+        if length <= f32::EPSILON {
+            return true;
+        }
+        let cx = start.x.clamp(bounds[0], bounds[2]);
+        let cy = start.y.clamp(bounds[4], bounds[5]);
+        let cz = start.z.clamp(bounds[1], bounds[3]);
+        let dot = (f64::from(start.x) - f64::from(cx)) * (f64::from(end.x) - f64::from(start.x))
+            + (f64::from(start.y) - f64::from(cy)) * (f64::from(end.y) - f64::from(start.y))
+            + (f64::from(start.z) - f64::from(cz)) * (f64::from(end.z) - f64::from(start.z));
+        !(dot > 0.0 && box_distance_squared(end, *bounds) > box_distance_squared(start, *bounds))
+    })
 }
 
 fn closest_point_on_segment(point: Vec3f, start: Vec3f, end: Vec3f) -> Vec3f {

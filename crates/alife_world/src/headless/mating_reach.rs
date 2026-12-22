@@ -55,7 +55,7 @@ impl HeadlessWorld {
             .values()
             .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
             .filter(|object| {
-                let radius = object.radius.max(HEADLESS_CONTACT_RADIUS);
+                let radius = object.radius;
                 let coordinates = [object.position.x, object.position.y, object.position.z];
                 // Unbounded/imported values keep the exact full predicate.
                 if !radius.is_finite()
