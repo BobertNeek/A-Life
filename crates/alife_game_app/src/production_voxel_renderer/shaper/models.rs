@@ -22,8 +22,12 @@ struct Stage {
 #[derive(Component)]
 struct Original(Handle<StandardMaterial>);
 fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
-    let row = alife_world::island_dressing::island_dressing().iter().find(|row| row.kind == p.kind)?;
-    let path = GltfAssetLabel::Scene(0).from_asset(row.asset.clone());
+    let asset = if p.kind == "studio" {
+        "landscape/island-v2/props/studio.glb".to_owned()
+    } else {
+        alife_world::island_dressing::island_dressing().iter().find(|row| row.kind == p.kind)?.asset.clone()
+    };
+    let path = GltfAssetLabel::Scene(0).from_asset(asset);
     let scene = world.resource::<AssetServer>().load(path);
     Some(
         world
@@ -242,6 +246,7 @@ pub(super) fn project(world: &mut World) {
     let open = t.open
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
         && !world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open());
+    let growing = !t.erase && !t.down;
     let (preview, point, radius, tool, clay) = (
         t.preview.clone().filter(|_| open && t.firing.is_none()),
         t.pointer.filter(|_| open),
@@ -293,16 +298,21 @@ pub(super) fn project(world: &mut World) {
             }
         }
     }
+    let shift = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| keys.pressed(KeyCode::ShiftLeft));
+    let plant = point.and_then(|at| match tool {
+        Tool::Grow(i) if growing && !shift => {
+            Some(Piece { kind: FLORA[i.saturating_sub(1)].into(), x: at.x, z: at.z, yaw: 0., scale: 1., born: 0 })
+        }
+        _ => None,
+    });
+    let model = if matches!(tool, Tool::Build(_)) { preview.as_ref().map(|(p, _)| p) } else { plant.as_ref() };
     if let Some((e, k)) = &stage.ghost {
-        if !matches!(tool, Tool::Build(_))
-            || preview.as_ref().is_none_or(|(p, _)| p.kind != *k)
-            || world.get_entity(*e).is_err()
-        {
+        if model.is_none_or(|p| p.kind != *k) || world.get_entity(*e).is_err() {
             let _ = world.despawn(*e);
             stage.ghost = None;
         }
     }
-    if let Some((p, valid)) = preview.as_ref().filter(|_| matches!(tool, Tool::Build(_))) {
+    if let Some(p) = model {
         if stage.ghost.is_none() {
             stage.ghost = asset(world, p).map(|e| (e, p.kind.clone()));
         }
@@ -310,7 +320,7 @@ pub(super) fn project(world: &mut World) {
             let mut tf = pose(p, &s, 1.);
             tf.translation.y += 0.04;
             world.entity_mut(*e).insert(tf);
-            glaze(world, *e, Some(&stage.colors[usize::from(!valid)]));
+            // Keep authored materials visible. The footprint carries placement validity.
         }
     }
     if let Some(e) = stage.ring.take() {
@@ -359,7 +369,15 @@ mod tests {
         let mut t = Tray::default();
         t.act(Action::Toggle);
         for kind in STRUCTURES.iter().chain(FLORA) {
-            assert!(alife_world::island_dressing::island_dressing().iter().any(|p| p.kind == *kind), "missing {kind}");
+            let asset = if *kind == "studio" {
+                "landscape/island-v2/props/studio.glb"
+            } else {
+                &alife_world::island_dressing::island_dressing().iter().find(|p| p.kind == *kind).unwrap().asset
+            };
+            assert!(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(asset).is_file(),
+                "missing {kind}"
+            );
         }
         for tab in [Tab::Build, Tab::Grow, Tab::Paths, Tab::Sculpt] {
             t.act(Action::Tab(tab));
@@ -424,10 +442,25 @@ mod tests {
         let pavilion = v.pieces.remove(&1).unwrap();
         world.insert_resource(Stage { village: Some(Arc::new(v)), ..default() });
         world.insert_resource(Tray { open: true, pointer: Some(origin), preview: Some((p, true)), ..default() });
-        world.spawn((
-            Camera3d::default(),
-            Transform::from_translation(origin + Vec3::new(9., 10., 17.)).looking_at(origin - Vec3::Y * 0.48, Vec3::Y),
-        ));
+        let wide =
+            Transform::from_translation(origin + Vec3::new(9., 10., 17.)).looking_at(origin - Vec3::Y * 0.48, Vec3::Y);
+        let camera = world.spawn((Camera3d::default(), wide)).id();
+        let workshop = Piece { kind: "studio".into(), x: x + 5.6, z: z + 4.1, yaw: 0., scale: 1., born: 0 };
+        let oven = Piece {
+            kind: "egg_incubator_cradle".into(),
+            x: workshop.x + 2.8,
+            z: workshop.z + 0.65,
+            ..workshop.clone()
+        };
+        let kiln = asset(world, &oven).unwrap();
+        let preload = asset(world, &workshop).unwrap();
+        world.entity_mut(preload).insert(Visibility::Hidden);
+        let kiln_pose = pose(&oven, world.resource::<creature_grounding::SelectedTerrain>().0.surface(), 1.);
+        world.entity_mut(kiln).insert((kiln_pose, Visibility::Hidden));
+        let spot = Vec3::new(workshop.x + 0.5, kiln_pose.translation.y, workshop.z);
+        let close =
+            Transform::from_translation(spot + Vec3::new(3.9, 4.5, 9.2)).looking_at(spot - Vec3::Y * 0.42, Vec3::Y);
+
         world.spawn((
             DirectionalLight { illuminance: 6800., shadow_maps_enabled: true, ..default() },
             Transform::from_xyz(-3., 6., 4.).looking_at(Vec3::ZERO, Vec3::Y),
@@ -463,14 +496,30 @@ mod tests {
                     t.act(Action::Tab(Tab::Paths));
                 }
                 if *n == 78 {
+                    t.pointer = None;
                     t.act(Action::Tab(Tab::Grow));
                 }
                 if *n == 86 {
                     t.act(Action::Tab(Tab::Build));
-                    t.act(Action::Tool(Tool::Build(2)));
+                    t.act(Action::Tool(Tool::Build(3)));
+                    commands.entity(camera).insert(close);
+                    commands.entity(kiln).insert(Visibility::Inherited);
+                    t.preview = Some((workshop.clone(), true));
+                    t.pointer = Some(spot - Vec3::X * 0.5);
+                }
+                if *n == 94 {
+                    commands.entity(preload).despawn();
+                    commands.entity(camera).insert(wide);
+                    commands.entity(kiln).insert(Visibility::Hidden);
+                    t.preview = None;
+                    t.pointer = None;
                 }
                 if *n == 102 {
                     t.act(Action::Tab(Tab::Grow));
+                }
+                if *n == 134 {
+                    t.act(Action::Tab(Tab::Build));
+                    t.act(Action::Previous);
                 }
                 if *n == 126 {
                     t.act(Action::Tab(Tab::Sculpt));
@@ -478,12 +527,13 @@ mod tests {
                 if [94, 102, 110, 118, 126].contains(&*n) {
                     t.act(Action::Page);
                 }
-                if [30, 42, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130].contains(&*n) {
+                if [30, 42, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130, 138].contains(&*n) {
                     commands
                         .spawn(Screenshot::primary_window())
                         .observe(save_to_disk(dir.join(format!("shaper-{}.png", *n))));
                 }
-                if *n == 141 {
+
+                if *n == 150 {
                     exit.write(AppExit::Success);
                 }
             },

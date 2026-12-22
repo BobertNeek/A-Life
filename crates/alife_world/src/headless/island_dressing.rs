@@ -179,6 +179,9 @@ impl HeadlessWorld {
         if let Some(dressing) = self.island_life.as_mut().and_then(|life| life.dressing.as_mut()) {
             dressing.care.remove(&id.raw());
             dressing.eggs.remove(&id.raw());
+            if dressing.editing_ball == Some(id) {
+                dressing.editing_ball = None;
+            }
             for animal in &mut dressing.wildlife {
                 if animal.prey == Some(id) {
                     animal.prey = None;
@@ -382,7 +385,9 @@ impl HeadlessWorld {
             token_id: None,
         })?;
         self.apply_emberstone_physical_properties(spring_ember)?;
-        self.seed_island_wildlife()
+        self.seed_island_wildlife()?;
+        self.dressing_mut().village = Some(self.village_snapshot());
+        Ok(())
     }
     pub(super) fn validate_island_dressing(&self) -> bool {
         let Some(state) = self.island_dressing_state() else {

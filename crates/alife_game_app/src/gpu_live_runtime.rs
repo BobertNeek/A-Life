@@ -7446,6 +7446,11 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn load_station_ball(&mut self, id: WorldEntityId, piece_id: u64) -> bool {
+        self.world.load_station_ball(id, piece_id)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
     pub(crate) fn fire_clay_ball(&mut self, ball: WorldEntityId) -> Result<bool, ScaffoldContractError> {
         self.world.fire_clay_ball(ball)
     }

@@ -902,9 +902,9 @@ pub(super) fn input(
                 if let Some(released) = released {
                     let w = runtime.runtime.world();
                     #[cfg(feature = "production-voxel-frontend")]
-                    if natural_drop && w.ball_at_kiln(released) {
+                    if natural_drop {
                         if let Some(kiln) = kiln.as_mut() {
-                            kiln.request = Some(released);
+                            kiln.drop_ball(w, released);
                         }
                     }
                     let landed = w
@@ -1037,6 +1037,7 @@ type HandTransformFilter = (With<GodHand>, Without<Fvr03ProductionVoxelCamera>);
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animate(
     #[cfg(feature = "production-voxel-frontend")] tray: Option<Res<super::shaper::Tray>>,
+    #[cfg(feature = "production-voxel-frontend")] workshop: Option<Res<hearthling::ferracotta::kiln::Kiln>>,
     time: Res<Time<bevy::time::Real>>,
     review: Option<Res<graphics_capture::ReviewPointer>>,
     menu: Option<Res<menu::MenuState>>,
@@ -1058,7 +1059,7 @@ pub(super) fn animate(
     let family_capture =
         super::renderer_benchmark::enabled() && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some();
     #[cfg(feature = "production-voxel-frontend")]
-    let shaping = tray.as_ref().is_some_and(|t| t.captured());
+    let shaping = tray.as_ref().is_some_and(|t| t.captured()) || workshop.as_deref().is_some_and(|w| w.active());
     #[cfg(feature = "production-voxel-frontend")]
     let pose = tray.as_ref().and_then(|t| t.hand_pose());
     #[cfg(not(feature = "production-voxel-frontend"))]

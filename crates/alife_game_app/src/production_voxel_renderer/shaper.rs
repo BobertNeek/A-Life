@@ -134,6 +134,40 @@ pub(super) fn install(app: &mut App) {
                 .before(bevy::transform::TransformSystems::Propagate),
         );
 }
+/// A nearby kiln can sit flush with either side wall. This only chooses
+/// the placement transform, so moving a Studio never drags another piece.
+fn dock_kiln(p: &mut Piece, v: &Village) {
+    let mut best = 0.60;
+    let origin = Vec2::new(p.x, p.z);
+    for studio in v.pieces.values().filter(|q| q.kind == "studio") {
+        let (s, c) = studio.yaw.sin_cos();
+        for side in [-1., 1.] {
+            let wall = Vec2::new(studio.x, studio.z) + Vec2::new(c, -s) * side * (studio.extent()[0] + p.radius());
+            let along = Vec2::new(s, c);
+            let limit = (studio.extent()[1] - p.radius()).max(0.);
+            let target = wall + along * (origin - wall).dot(along).clamp(-limit, limit);
+            let distance = origin.distance(target);
+            if distance < best {
+                best = distance;
+                p.x = target.x;
+                p.z = target.y;
+                p.yaw = studio.yaw;
+            }
+        }
+    }
+}
+#[test]
+fn kiln_aligns_only_with_nearby_studio_side_walls() {
+    let mut v = Village::default();
+    v.pieces
+        .insert(1, Piece { kind: "studio".into(), x: 0., z: 0., yaw: std::f32::consts::FRAC_PI_2, scale: 1., born: 0 });
+    for z in [-2.6, 2.6, 5.] {
+        let mut kiln = Piece { kind: "egg_incubator_cradle".into(), x: 0., z, yaw: 0., scale: 1., born: 0 };
+        dock_kiln(&mut kiln, &v);
+        assert!((kiln.z.abs() - if z == 5. { 5. } else { 2.8 }).abs() < 0.001);
+    }
+}
+
 impl Tray {
     pub(super) fn captured(&self) -> bool {
         self.open || self.block
@@ -250,7 +284,11 @@ impl Tray {
             Tool::Build(i) => {
                 let scale =
                     self.picked.and_then(|id| world.village_snapshot().pieces.get(&id).map(|p| p.scale)).unwrap_or(1.);
-                let p = Piece { kind: STRUCTURES[i].into(), x: pos.x, z: pos.z, yaw: self.yaw, scale, born: 0 };
+                let mut p = Piece { kind: STRUCTURES[i].into(), x: pos.x, z: pos.z, yaw: self.yaw, scale, born: 0 };
+                if p.kind == "egg_incubator_cradle" && self.snap && !self.grid {
+                    dock_kiln(&mut p, &world.village_snapshot());
+                    self.pointer = Some(Vec3::new(p.x, pos.y, p.z));
+                }
                 let check = world.preview_piece(&p, self.picked);
                 self.preview = Some((p.clone(), check.is_ok()));
                 if (!self.down || press) && self.firing.is_none() {
@@ -364,6 +402,9 @@ impl Tray {
 #[allow(clippy::too_many_arguments)]
 fn input(
     mut t: ResMut<Tray>,
+    mut workshop: ResMut<hearthling::ferracotta::kiln::Kiln>,
+    selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    controls: Query<&UiPointer>,
     time: Res<Time<Real>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -436,6 +477,27 @@ fn input(
         return;
     }
     if !t.open {
+        if pressed && controls.iter().all(|p| *p == UiPointer::None) {
+            if let Some(runtime) = runtime.as_ref() {
+                let w = runtime.runtime.world();
+                let target = selection.as_ref().and_then(|v| v.hovered);
+                if target.is_some_and(|v| {
+                    v.kind == StableVoxelRefKind::Creature
+                        || v.stable_id
+                            .is_some_and(|id| w.island_dressing_state().is_some_and(|d| d.eggs.contains_key(&id.raw())))
+                }) {
+                    return;
+                }
+                if let Some(ray) =
+                    cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok())
+                {
+                    t.block = workshop.pick(w, ray);
+                }
+            } else {
+                workshop.pending_pick =
+                    cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok());
+            }
+        }
         return;
     }
     if let Some(f) = follow.as_mut() {

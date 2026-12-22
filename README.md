@@ -27,16 +27,16 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 ## Clay families and buildings
 
-Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. Leave it to awaken naturally or set it down by the kiln in the nursery pavilion. Studio opens on the baby. You can edit each life stage separately. These designs can pass to descendants without changing their biology.
+Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. It can awaken naturally. Edits to its appearance can pass to descendants without changing their biology.
 
-- **Save (Enter)** returns the newly painted ball to the island to finish waiting. Cancel discards your changes.
-- **Fire now** saves your edits and awakens the baby on the next simulation tick. A paused island advances one tick and stays paused. If the island is at its awakening limit, the ball keeps your edits and waits as usual.
+- **Studio** opens the in-game Ferracotta editor. Drop a clay ball here to edit that child, including its life stages. Save returns the ball to the island. Cancel discards your edits. Opening an empty Studio gives you a practice design for the session.
+- **Kiln** opens a separate firing screen. Choose an available clay ball with the arrows, then select **Load ball**. Dropping a ball on the kiln loads it directly. **Fire** awakens it on the next simulation tick. A paused island advances one tick and stays paused. If the island is full, the ball keeps its original deadline. Close or press Escape to leave without firing.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
 
 ### Shape the island
 
-Press **F9** or click **Shaper**. All designs are available. Use the arrows to turn the page. Choose **Studio & Kiln** to place a kiln for editing and firing clay balls.
+Press **F9** or click **Shaper**. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 
 - **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Remove or Repeat to revise the village.
 - **Paths** offers Brick, Stone, Sand and Grass. Hold **Shift** to restore the ground.

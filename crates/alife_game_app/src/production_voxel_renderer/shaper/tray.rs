@@ -28,7 +28,8 @@ pub(super) fn pages(tab: Tab) -> usize {
 pub(super) fn name(kind: &str) -> String {
     let title = match kind {
         "hearth_pavilion" => "Pavilion",
-        "egg_incubator_cradle" => "Studio & Kiln",
+        "egg_incubator_cradle" => "Kiln",
+        "studio" => "Studio",
         "lineage_shrine" => "Shrine",
         "celestial_sundial_ring" => "Sundial",
         "wind_chime_arch" => "Chime arch",
@@ -97,7 +98,15 @@ fn brush(b: Brush) -> (&'static str, &'static str) {
 }
 
 const WIDTH: f32 = 720.;
-const HEIGHT: f32 = 187.;
+fn portrait(action: Option<Action>) -> Option<&'static str> {
+    match action? {
+        Action::Tool(Tool::Build(i)) => Some(STRUCTURES[i]),
+        Action::Tool(Tool::Grow(0)) => Some("hearth_oak"),
+        Action::Tool(Tool::Grow(i)) => Some(FLORA[i - 1]),
+        _ => None,
+    }
+}
+const HEIGHT: f32 = 231.;
 fn factor(size: Vec2) -> f32 {
     ((size.x - 12.) / WIDTH).min((size.y - 10.) / HEIGHT).clamp(0.3, 1.)
 }
@@ -115,11 +124,16 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         }];
     }
     let scale = factor(size);
-    let origin = Vec2::new((size.x - WIDTH * scale) * 0.5, size.y - HEIGHT * scale - 12.);
+    let extra = if matches!(t.tab, Tab::Build | Tab::Grow) { 44. } else { 0. };
+    let origin = Vec2::new((size.x - WIDTH * scale) * 0.5, size.y - (187. + extra) * scale - 12.);
     let mut tiles = vec![];
     let mut add = |x, y, w, h, style, label: &str, icon, action, lit, tip| {
         tiles.push(Tile {
-            rect: Rect::from_corners(origin + Vec2::new(x, y) * scale, origin + Vec2::new(x + w, y + h) * scale),
+            rect: {
+                let top = if y >= 138. { y + extra } else { y };
+                let height = if y == 53. || y == 60. { h + extra } else { h };
+                Rect::from_corners(origin + Vec2::new(x, top) * scale, origin + Vec2::new(x + w, top + height) * scale)
+            },
             action,
             style,
             label: label.into(),
@@ -151,7 +165,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
                 let Some(&k) = STRUCTURES.get(i) else { break };
                 (name(k), k, Tool::Build(i))
             }
-            Tab::Grow if i == 0 => ("Woodland".into(), "mixed", Tool::Grow(0)),
+            Tab::Grow if i == 0 => ("Mixed".into(), "mixed", Tool::Grow(0)),
             Tab::Grow => {
                 let Some(&k) = FLORA.get(i - 1) else { break };
                 (name(k), k, Tool::Grow(i))
@@ -174,7 +188,11 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     }
     let start = (WIDTH - items.len() as f32 * 104.) * 0.5;
     for (i, (label, icon, tool)) in items.into_iter().enumerate() {
-        let tip = if icon == "egg_incubator_cradle" { "Studio & Kiln   ·   Edit or fire a clay ball" } else { "" };
+        let tip = match icon {
+            "studio" => "Open Ferracotta or edit a clay ball",
+            "egg_incubator_cradle" => "Load a clay ball and fire it",
+            _ => "",
+        };
         add(
             start + i as f32 * 104. + 2.,
             60.,
@@ -206,7 +224,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             (Action::Tool(Tool::Remove), "trash", "", "Remove   Delete", t.tool == Tool::Remove),
             (Action::Turn(-1.), "rotate", "", "Rotate left   Shift+R", false),
             (Action::Turn(1.), "rotate", "", "Rotate right   R", false),
-            (Action::Snap, "", "15°", "Snap rotation to 15°", t.snap),
+            (Action::Snap, "", "15°", "Snap rotation and kiln alignment", t.snap),
             (Action::Grid, "all_parts", "", "Snap to grid   G", t.grid),
             (Action::Repeat, "", "Repeat", "Place multiple copies", t.repeat),
         ]
@@ -257,6 +275,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
 
 #[derive(Resource, Default)]
 struct Display {
+    portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
     icons: std::collections::BTreeMap<&'static str, Handle<Image>>,
     root: Option<Entity>,
     tiles: Vec<Tile>,
@@ -265,6 +284,7 @@ struct Display {
 pub(super) fn draw(world: &mut World) {
     let Some(win) = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next() else { return };
     let visible = world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
+        && !world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
         && !world.get_resource::<StudioSession>().is_some_and(StudioSession::is_open)
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     let ui = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
@@ -285,6 +305,14 @@ pub(super) fn draw(world: &mut World) {
         return;
     }
     let mut d = world.remove_resource::<Display>().unwrap_or_default();
+    // Hold the catalog while the island is open. Loading on page changes
+    // could leave empty cards and the Pavilion shares a name with a tab icon.
+    if d.portraits.is_empty() {
+        let server = world.resource::<AssetServer>();
+        for &kind in STRUCTURES.iter().chain(FLORA) {
+            d.portraits.insert(kind, server.load(format!("care/shaper/{kind}.png")));
+        }
+    }
     if let Some(e) = d.root.take() {
         let _ = world.despawn(e);
     }
@@ -380,12 +408,17 @@ pub(super) fn draw(world: &mut World) {
             }
             let node = entity.id();
             if !b.icon.is_empty() {
-                let handle = d
-                    .icons
-                    .entry(b.icon)
-                    .or_insert_with(|| world.resource_mut::<Assets<Image>>().add(icons::image(b.icon)));
+                let model = portrait(b.action);
+                let handle = if let Some(kind) = model {
+                    &d.portraits[kind]
+                } else {
+                    d.icons
+                        .entry(b.icon)
+                        .or_insert_with(|| world.resource_mut::<Assets<Image>>().add(icons::image(b.icon)))
+                };
                 let h = scale
                     * match b.style {
+                        Item if model.is_some() => 76.,
                         Item => 33.,
                         Round if b.label.is_empty() => 23.,
                         Button => 19.,
@@ -393,8 +426,12 @@ pub(super) fn draw(world: &mut World) {
                     };
                 let flip_x = matches!(b.action,Some(Action::Turn(d))if d<0.);
                 world.spawn((
-                    Node { width: px(h), height: px(h), ..default() },
-                    ImageNode { color, flip_x, ..ImageNode::new(handle.clone()) },
+                    Node { width: px(if model.is_some() { 1.25 * h } else { h }), height: px(h), ..default() },
+                    ImageNode {
+                        color: if model.is_some() { Color::WHITE } else { color },
+                        flip_x,
+                        ..ImageNode::new(handle.clone())
+                    },
                     Pickable::IGNORE,
                     ChildOf(node),
                 ));
@@ -430,7 +467,8 @@ mod tests {
     fn menu_names_and_icons_match_each_tool() {
         let mut t = Tray::default();
         t.act(Action::Toggle);
-        assert_eq!(name("egg_incubator_cradle"), "Studio & Kiln");
+        assert_eq!(name("egg_incubator_cradle"), "Kiln");
+        assert_eq!(name("studio"), "Studio");
         assert_eq!(brush(Brush::Soil).0, "Brick");
         for tab in [Tab::Build, Tab::Paths, Tab::Sculpt, Tab::Grow] {
             t.act(Action::Tab(tab));
@@ -439,6 +477,12 @@ mod tests {
             for _ in 0..pages(tab) {
                 let list = layout(&t, Vec2::new(1024., 720.));
                 for b in list.iter().filter(|b| !b.icon.is_empty()) {
+                    if let Some(kind) = portrait(b.action) {
+                        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join(format!("assets/care/shaper/{kind}.png"));
+                        assert!(path.is_file(), "{}", path.display());
+                        continue;
+                    }
                     let img = icons::image(b.icon);
                     assert!(img.data.unwrap().chunks_exact(4).any(|c| c[3] > 0), "{}", b.icon);
                 }

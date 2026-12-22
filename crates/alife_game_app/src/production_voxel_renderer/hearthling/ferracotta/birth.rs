@@ -40,7 +40,7 @@ impl Ball {
         Self { id, shown: None }
     }
 
-    fn repaint(&mut self, form: &Arc<CreatureBlueprint>, mesh: &mut Mesh3d, assets: &mut Assets<Mesh>) {
+    pub(super) fn repaint(&mut self, form: &Arc<CreatureBlueprint>, mesh: &mut Mesh3d, assets: &mut Assets<Mesh>) {
         if self.shown.as_ref().is_some_and(|last| Arc::ptr_eq(last, form)) {
             return;
         }

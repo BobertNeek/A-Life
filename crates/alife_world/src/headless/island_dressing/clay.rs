@@ -25,6 +25,8 @@ fn blend(a: &CreatureBlueprint, b: &CreatureBlueprint, seed: u64) -> CreatureBlu
     child
 }
 
+const STUDIO_BALL_REACH: f32 = 0.45;
+
 impl HeadlessWorld {
     /// Bind the actual displayed founder designs once, before time advances.
     pub fn seed_clay_forms(&mut self, families: &[Arc<CreatureBlueprint>]) {
@@ -53,18 +55,195 @@ impl HeadlessWorld {
         self.dressing_mut().eggs.get_mut(&id.raw()).unwrap().form = Some(form);
     }
 
+    fn eligible_clay_ball(&self, id: WorldEntityId) -> Option<&WorldObject> {
+        let state = self.island_dressing_state()?;
+        if !state.eggs.contains_key(&id.raw()) || self.player_held_object() == Some(id) {
+            return None;
+        }
+        self.entity(id).filter(|body| !body.consumed && body.carried_by.is_none())
+    }
+
     pub fn ball_at_kiln(&self, id: WorldEntityId) -> bool {
-        self.island_dressing_state().is_some_and(|s| s.eggs.contains_key(&id.raw()))
-            && self.player_held_object() != Some(id)
-            && self.entity(id).is_some_and(|body| {
-                body.carried_by.is_none()
-                    && self.island_care_at(body.position, IslandCareKind::Incubator, 1.2).is_some()
+        self.eligible_clay_ball(id)
+            .is_some_and(|body| self.island_care_at(body.position, IslandCareKind::Incubator, 1.2).is_some())
+    }
+
+    pub fn ball_at_studio(&self, id: WorldEntityId) -> bool {
+        let Some(body) = self.eligible_clay_ball(id) else {
+            return false;
+        };
+        let v = self.village_snapshot();
+        v.pieces.iter().any(|(piece_id, p)| {
+            p.kind == "studio"
+                && !v.forming.contains_key(piece_id)
+                && p.distance(body.position.x, body.position.z) <= STUDIO_BALL_REACH
+        })
+    }
+
+    fn ball_at_clay_station(&self, id: WorldEntityId) -> bool {
+        self.ball_at_kiln(id) || self.ball_at_studio(id)
+    }
+
+    fn station_ball_spot(
+        &self,
+        v: &Village,
+        piece: &Piece,
+        is_kiln: bool,
+        station_xz: [f32; 2],
+        ball_id: WorldEntityId,
+        ball_radius: f32,
+        ignore_entity: Option<WorldEntityId>,
+    ) -> Option<Vec3f> {
+        let terrain = self.terrain()?;
+        let surface = terrain.surface();
+        let valid_site = |x: f32, z: f32| -> Option<Vec3f> {
+            if !x.is_finite()
+                || !z.is_finite()
+                || x.abs() >= 449.
+                || z.abs() >= 449.
+                || surface.bed_height(x, z).is_none_or(|h| h <= 0.)
+                || crate::island_climate::water_at(terrain, x, z).is_some()
+                || surface.obstacle_at(x, z, 0.2)
+            {
+                return None;
+            }
+            let y = surface.height(x, z)?;
+            let pos = Vec3f::new(x, y, z);
+            if self.objects.values().any(|o| {
+                o.id != ball_id
+                    && Some(o.id) != ignore_entity
+                    && !o.consumed
+                    && matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
+                    && (o.position.x - x).hypot(o.position.z - z) < o.radius + ball_radius
+            }) {
+                return None;
+            }
+            if is_kiln {
+                let kiln_pos = ignore_entity.and_then(|eid| self.entity(eid)).map(|o| o.position)?;
+                if distance(pos, kiln_pos) >= 1.15 {
+                    return None;
+                }
+            } else {
+                if piece.distance(x, z) > STUDIO_BALL_REACH
+                    || self.island_care_at(pos, IslandCareKind::Incubator, 1.2).is_some()
+                {
+                    return None;
+                }
+            }
+            Some(pos)
+        };
+        let avoids_flush_studio = |x: f32, z: f32| {
+            !is_kiln
+                || !v.pieces.iter().any(|(pid, p)| {
+                    p.kind == "studio" && !v.forming.contains_key(pid) && p.distance(x, z) <= STUDIO_BALL_REACH
+                })
+        };
+        let clear_of_loose = |x: f32, z: f32| {
+            !self.objects.values().any(|o| {
+                o.id != ball_id
+                    && Some(o.id) != ignore_entity
+                    && !o.consumed
+                    && o.carried_by.is_none()
+                    && Some(o.id) != self.player_held_object()
+                    && (o.position.x - x).hypot(o.position.z - z) < o.radius + ball_radius
             })
+        };
+        let center = valid_site(station_xz[0], station_xz[1]);
+        if let Some(pos) = center {
+            if avoids_flush_studio(pos.x, pos.z) && clear_of_loose(pos.x, pos.z) {
+                return Some(pos);
+            }
+        }
+        let radii: &[f32] = if is_kiln { &[0.62, 0.98] } else { &[0.62, 1.05, 1.48] };
+        for &radius in radii {
+            for step in 0..8 {
+                let angle = piece.yaw + step as f32 * std::f32::consts::FRAC_PI_4;
+                let (x, z) = (station_xz[0] + radius * angle.cos(), station_xz[1] + radius * angle.sin());
+                if let Some(pos) = valid_site(x, z) {
+                    if !avoids_flush_studio(x, z) {
+                        continue;
+                    }
+                    if clear_of_loose(x, z) {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+        // A crowded station must never stack balls or move one into the adjacent building.
+        None
+    }
+
+    /// Validate a completed Studio or Kiln piece, safely move an eligible unheld
+    /// clay ball to that station, and reserve it for editing or firing.
+    pub fn load_station_ball(&mut self, id: WorldEntityId, piece_id: u64) -> bool {
+        let Some(state) = self.island_dressing_state() else {
+            return false;
+        };
+        if state.editing_ball.is_some_and(|active| active != id) {
+            return false;
+        }
+        let Some(ball_radius) = self.eligible_clay_ball(id).map(|body| body.radius) else {
+            return false;
+        };
+        if self.terrain().is_none() {
+            return false;
+        }
+        let v = self.village_snapshot();
+        let Some(piece) = v.pieces.get(&piece_id) else {
+            return false;
+        };
+        if v.forming.contains_key(&piece_id) {
+            return false;
+        }
+        let is_kiln = match piece.kind.as_str() {
+            "egg_incubator_cradle" => true,
+            "studio" => false,
+            _ => return false,
+        };
+        let (station_xz, ignore_entity) = if is_kiln {
+            let label = super::village::piece_label(piece_id, piece);
+            let Some(kiln_id) = self.entity_id(&label) else {
+                return false;
+            };
+            if self.player_held_object() == Some(kiln_id)
+                || self.island_care(kiln_id).is_none_or(|care| care.kind != IslandCareKind::Incubator)
+            {
+                return false;
+            }
+            let Some(pos) = self.entity(kiln_id).map(|o| o.position) else {
+                return false;
+            };
+            ([pos.x, pos.z], Some(kiln_id))
+        } else {
+            ([piece.x, piece.z], None)
+        };
+        let Some(dest) = self.station_ball_spot(&v, piece, is_kiln, station_xz, id, ball_radius, ignore_entity) else {
+            return false;
+        };
+        let previous = self.entity(id).map(|o| (o.position, o.grounded_physical.velocity));
+        if self.editor_move_object(id, dest).is_err() {
+            return false;
+        }
+        if let Some(body) = self.objects.get_mut(&id.raw()) {
+            body.grounded_physical.velocity = Vec3f::ZERO;
+        }
+        let at_station = if is_kiln { self.ball_at_kiln(id) } else { self.ball_at_studio(id) };
+        if !at_station {
+            if let Some((pos, vel)) = previous {
+                let _ = self.editor_move_object(id, pos);
+                if let Some(body) = self.objects.get_mut(&id.raw()) {
+                    body.grounded_physical.velocity = vel;
+                }
+            }
+            return false;
+        }
+        self.dressing_mut().editing_ball = Some(id);
+        true
     }
 
     /// This short-lived reservation is deliberately absent from saved games.
     pub fn reserve_clay_ball(&mut self, ball: Option<WorldEntityId>) -> bool {
-        if self.island_dressing_state().is_none() || ball.is_some_and(|id| !self.ball_at_kiln(id)) {
+        if self.island_dressing_state().is_none() || ball.is_some_and(|id| !self.ball_at_clay_station(id)) {
             return false;
         }
         self.dressing_mut().editing_ball = ball;
@@ -93,7 +272,7 @@ impl HeadlessWorld {
         id: WorldEntityId,
         form: CreatureBlueprint,
     ) -> Result<(), ScaffoldContractError> {
-        if !self.ball_at_kiln(id) || form.validate().is_err() {
+        if !self.ball_at_clay_station(id) || form.validate().is_err() {
             return Err(ScaffoldContractError::InvalidId);
         }
         self.dressing_mut().eggs.get_mut(&id.raw()).unwrap().form = Some(Arc::new(form));
@@ -225,5 +404,195 @@ mod tests {
                 assert_eq!([fire.position.x, fire.position.z], w.hearth_xz());
             }
         }
+    }
+
+    #[test]
+    fn load_station_ball_and_studio_vs_kiln_editing_and_firing() {
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = create_canonical_new_game(&config, &foundation).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+
+        let v = w.village_snapshot();
+        let studio_id = v.pieces.iter().find_map(|(&id, p)| (p.kind == "studio").then_some(id)).unwrap();
+        let kiln_id = v.pieces.iter().find_map(|(&id, p)| (p.kind == "egg_incubator_cradle").then_some(id)).unwrap();
+        let pavilion_id = v.pieces.iter().find_map(|(&id, p)| (p.kind == "hearth_pavilion").then_some(id)).unwrap();
+
+        // Place a forming studio and forming kiln to verify forming stations are rejected.
+        let mut forming_sites = Vec::new();
+        for x in (68..130).step_by(6) {
+            for z in (164..202).step_by(6) {
+                let candidate = Piece { kind: "studio".into(), x: x as f32, z: z as f32, yaw: 0., scale: 1., born: 0 };
+                if w.preview_piece(&candidate, None).is_ok() {
+                    forming_sites.push((x as f32, z as f32));
+                    if forming_sites.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if forming_sites.len() == 2 {
+                break;
+            }
+        }
+        let (sx, sz) = forming_sites[0];
+        let (kx, kz) = forming_sites[1];
+        w.shape_island(Shape::Place(Piece { kind: "studio".into(), x: sx, z: sz, yaw: 0., scale: 1., born: 0 }, None))
+            .unwrap();
+        let forming_studio_id = w.village_snapshot().latest();
+        w.shape_island(Shape::Place(
+            Piece { kind: "egg_incubator_cradle".into(), x: kx, z: kz, yaw: 0., scale: 1., born: 0 },
+            None,
+        ))
+        .unwrap();
+        let forming_kiln_id = w.village_snapshot().latest();
+
+        let org = OrganismId(1);
+        let genome = w.organism_registry.get(org).unwrap().genome().clone();
+        let habitat = w.habitats.membership(org).unwrap().habitat_id;
+        let away = Vec3f::new(108., 0., 188.);
+        let ball = w.lay_island_egg(away, habitat, genome.clone(), None, 0.).unwrap();
+        let ball2 = w.lay_island_egg(Vec3f::new(109., 0., 188.), habitat, genome, None, 0.).unwrap();
+        let start_pos = w.entity(ball).unwrap().position;
+        let non_ball = w.objects.values().find(|o| o.organism_id == Some(org)).unwrap().id;
+
+        assert!(!w.ball_at_kiln(ball));
+        assert!(!w.ball_at_studio(ball));
+        assert!(!w.reserve_clay_ball(Some(ball)));
+
+        // Reject missing/invalid ball, non-egg entity, missing/wrong/forming station.
+        assert!(!w.load_station_ball(WorldEntityId(999_999), studio_id));
+        assert!(!w.load_station_ball(non_ball, studio_id));
+        assert!(!w.load_station_ball(ball, 999_999));
+        assert!(!w.load_station_ball(ball, pavilion_id));
+        assert!(!w.load_station_ball(ball, forming_studio_id));
+        assert!(!w.load_station_ball(ball, forming_kiln_id));
+        assert_eq!(w.entity(ball).unwrap().position, start_pos);
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+
+        // Reject player-held ball.
+        w.begin_player_hold(ball).unwrap();
+        assert!(!w.load_station_ball(ball, studio_id));
+        assert!(!w.load_station_ball(ball, kiln_id));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        w.release_player_hold().unwrap();
+
+        // Reject creature-carried ball.
+        w.objects.get_mut(&ball.raw()).unwrap().carried_by = Some(org);
+        assert!(!w.load_station_ball(ball, studio_id));
+        assert!(!w.load_station_ball(ball, kiln_id));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        w.objects.get_mut(&ball.raw()).unwrap().carried_by = None;
+
+        // Load onto completed Studio: moves, reserves, edits form, rejects firing.
+        assert!(w.load_station_ball(ball, studio_id));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
+        assert_eq!(w.entity(ball).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+        assert!(w.ball_at_studio(ball));
+        assert!(!w.ball_at_kiln(ball));
+
+        // Another ball cannot overwrite an active reservation.
+        assert!(!w.load_station_ball(ball2, kiln_id));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
+
+        let mut edit = CreatureBlueprint::preset_biped();
+        edit.auto_generate_variants();
+        edit.coat.primary_rgb = [24, 180, 162];
+        w.accept_clay_form(ball, edit.clone()).unwrap();
+        assert!(w.fire_clay_ball(ball).is_err());
+
+        // Release and re-reserve directly at Studio, then reload save.
+        assert!(w.reserve_clay_ball(None));
+        assert!(w.reserve_clay_ball(Some(ball)));
+        assert!(w.fire_clay_ball(ball).is_err());
+        let mut w = restore(&w);
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        assert_eq!(w.island_dressing_state().unwrap().eggs[&ball.raw()].form.as_deref(), Some(&edit));
+
+        // Load onto completed Kiln: moves, reserves, enforces cap, fires, and hatches with Studio form.
+        assert!(w.load_station_ball(ball, kiln_id));
+        assert!(w.ball_at_kiln(ball));
+        assert!(!w.ball_at_studio(ball));
+        let deadline = w.island_dressing_state().unwrap().eggs[&ball.raw()].hatch_at;
+        w.set_island_hatch_limit(0);
+        assert!(!w.fire_clay_ball(ball).unwrap());
+        assert_eq!(w.island_dressing_state().unwrap().eggs[&ball.raw()].hatch_at, deadline);
+        w.set_island_hatch_limit(5);
+        assert!(w.fire_clay_ball(ball).unwrap());
+        assert_eq!(w.island_dressing_state().unwrap().eggs[&ball.raw()].hatch_at, Tick::ZERO);
+        assert!(w.reserve_clay_ball(None));
+        let child = OrganismId(w.next_organism_id);
+        w.hatch_island_eggs().unwrap();
+        assert_eq!(w.island_dressing_state().unwrap().clay_forms.get(&child.raw()).map(Arc::as_ref), Some(&edit));
+    }
+
+    #[test]
+    fn flush_studio_and_kiln_keep_editing_firing_and_multi_ball_loading_distinct() {
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = create_canonical_new_game(&config, &foundation).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+
+        let mut pair = None;
+        'search: for x in 65..130 {
+            for z in 162..205 {
+                let kiln = Piece {
+                    kind: "egg_incubator_cradle".into(),
+                    x: x as f32,
+                    z: z as f32,
+                    yaw: 0.,
+                    scale: 1.,
+                    born: 0,
+                };
+                let studio =
+                    Piece { kind: "studio".into(), x: x as f32 + 2.8, z: z as f32, yaw: 0., scale: 1., born: 0 };
+                if w.preview_piece(&kiln, None).is_ok() && w.preview_piece(&studio, None).is_ok() {
+                    pair = Some((kiln, studio));
+                    break 'search;
+                }
+            }
+        }
+        let (kiln_piece, studio_piece) = pair.expect("flush site");
+        w.shape_island(Shape::Place(kiln_piece, None)).unwrap();
+        let kiln_id = w.village_snapshot().latest();
+        w.advance_shaping(3.0, Some(kiln_id), None).unwrap();
+        w.shape_island(Shape::Place(studio_piece, None)).unwrap();
+        let studio_id = w.village_snapshot().latest();
+        w.advance_shaping(3.0, Some(studio_id), None).unwrap();
+
+        let org = OrganismId(1);
+        let genome = w.organism_registry.get(org).unwrap().genome().clone();
+        let habitat = w.habitats.membership(org).unwrap().habitat_id;
+        let ball_a = w.lay_island_egg(Vec3f::new(108., 0., 188.), habitat, genome.clone(), None, 0.).unwrap();
+        let ball_b = w.lay_island_egg(Vec3f::new(109., 0., 188.), habitat, genome, None, 0.).unwrap();
+
+        // Load two balls onto the flush Studio: neither becomes fireable, and they do not overlap.
+        assert!(w.load_station_ball(ball_a, studio_id));
+        assert!(w.ball_at_studio(ball_a));
+        assert!(!w.ball_at_kiln(ball_a));
+        assert!(w.fire_clay_ball(ball_a).is_err());
+        assert!(w.reserve_clay_ball(None));
+
+        assert!(w.load_station_ball(ball_b, studio_id));
+        assert!(w.ball_at_studio(ball_b));
+        assert!(!w.ball_at_kiln(ball_b));
+        let pos_a = w.entity(ball_a).unwrap().position;
+        let pos_b = w.entity(ball_b).unwrap().position;
+        assert!((pos_a.x - pos_b.x).hypot(pos_a.z - pos_b.z) >= 0.54);
+        assert!(w.reserve_clay_ball(None));
+
+        // Load both balls onto the flush Kiln: both are fireable, neither overlaps nor drifts into the Studio.
+        assert!(w.load_station_ball(ball_a, kiln_id));
+        assert!(w.ball_at_kiln(ball_a));
+        assert!(!w.ball_at_studio(ball_a));
+        assert!(w.fire_clay_ball(ball_a).unwrap());
+        assert!(w.reserve_clay_ball(None));
+
+        assert!(w.load_station_ball(ball_b, kiln_id));
+        assert!(w.ball_at_kiln(ball_b));
+        assert!(!w.ball_at_studio(ball_b));
+        let kpos_a = w.entity(ball_a).unwrap().position;
+        let kpos_b = w.entity(ball_b).unwrap().position;
+        assert!((kpos_a.x - kpos_b.x).hypot(kpos_a.z - kpos_b.z) >= 0.54);
+        assert!(w.fire_clay_ball(ball_b).unwrap());
     }
 }

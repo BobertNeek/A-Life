@@ -21,6 +21,7 @@ pub const STRUCTURES: &[&str] = &[
     "hearth_pavilion",
     "lineage_shrine",
     "egg_incubator_cradle",
+    "studio",
     "celestial_sundial_ring",
     "wind_chime_arch",
     "rope_swing",
@@ -83,6 +84,7 @@ impl Piece {
         let r = Building::ALL.into_iter().find(|b| b.asset() == self.kind).map(|b| b.radius()).unwrap_or(
             match self.kind.as_str() {
                 "wooden_bridge" => 11.,
+                "studio" => 2.15,
                 "stepping_stones" => 1.5,
                 "woven_nest_bed" => 0.67,
                 "camp_lantern" => 0.32,
@@ -95,6 +97,7 @@ impl Piece {
         match self.kind.as_str() {
             "wooden_bridge" => [11. * self.scale, 1.15],
             "hearth_pavilion" => [3.8 * self.scale, 3.1 * self.scale],
+            "studio" => [2.15 * self.scale, 1.7 * self.scale],
             _ => [self.radius(); 2],
         }
     }
@@ -199,6 +202,12 @@ fn protected_foundation(v: &Village, x: f32, z: f32, ignore_piece: Option<u64>) 
         .any(|(&id, p)| Some(id) != ignore_piece && !p.plant() && p.kind != "wooden_bridge" && p.distance(x, z) < 0.4)
         || protected_landmark(x, z)
 }
+const INITIAL_STUDIO_XZ: [f32; 2] = [97.07, 179.8];
+
+fn initial_studio_piece() -> Piece {
+    Piece { kind: "studio".into(), x: INITIAL_STUDIO_XZ[0], z: INITIAL_STUDIO_XZ[1], yaw: 0., scale: 1., born: 0 }
+}
+
 impl HeadlessWorld {
     pub fn village_snapshot(&self) -> Arc<Village> {
         if let Some(v) = self.island_dressing_state().and_then(|s| s.village.as_ref()) {
@@ -215,6 +224,12 @@ impl HeadlessWorld {
                 i as u64 + 1,
                 Piece { kind: row.kind.clone(), x: at.x, z: at.z, yaw: row.yaw, scale: row.scale, born: 0 },
             );
+        }
+        let studio = initial_studio_piece();
+        if !v.pieces.values().any(|q| !q.plant() && studio.overlaps(q)) {
+            let id = v.next;
+            v.next += 1;
+            v.pieces.insert(id, studio);
         }
         Arc::new(v)
     }
@@ -1526,5 +1541,110 @@ mod tests {
         let reloaded = reload(&w);
         assert_eq!(reloaded.building_position(Building::Pavilion), moved_pos);
         assert_eq!(reloaded.village_shelter(moved_pos), Some(crate::IslandShelter::Pavilion));
+    }
+
+    #[test]
+    fn fresh_village_includes_finished_studio_near_initial_kiln() {
+        let kiln_idx = STRUCTURES.iter().position(|&k| k == "egg_incubator_cradle").unwrap();
+        assert_eq!(STRUCTURES.get(kiln_idx + 1), Some(&"studio"));
+
+        let w = world();
+        let v = w.village_snapshot();
+        assert_eq!(w.village(), Some(v.as_ref()));
+        let (&studio_id, studio) = v.pieces.iter().find(|(_, p)| p.kind == "studio").expect("initial studio");
+        assert!(!v.forming.contains_key(&studio_id));
+        assert_eq!(v.progress(studio_id), 1.0);
+        assert_eq!(studio.extent(), [2.15, 1.7]);
+        assert!(studio.care().is_none());
+        assert_eq!(w.preview_piece(studio, Some(studio_id)), Ok(0));
+
+        let kiln = w.building_position(Building::Kiln);
+        let dist = (studio.x - kiln.x).hypot(studio.z - kiln.z);
+        assert!(dist > 2.3 && dist < 6.0, "unexpected initial studio-kiln distance: {dist}");
+        for (&other_id, other) in &v.pieces {
+            if other_id != studio_id && !other.plant() {
+                assert!(!studio.overlaps(other), "initial studio overlaps piece {other_id} ({})", other.kind);
+            }
+        }
+
+        let reloaded = reload(&w);
+        assert_eq!(reloaded.village_snapshot().pieces.get(&studio_id), Some(studio));
+    }
+
+    #[test]
+    fn studio_place_flush_along_kiln_move_save_restore_and_reject_overlap() {
+        let mut w = world();
+        // Find an open site with room for a standalone kiln + adjacent flush studio.
+        let mut site = None;
+        'search: for x in 65..135 {
+            for z in 162..205 {
+                let kiln = Piece {
+                    kind: "egg_incubator_cradle".into(),
+                    x: x as f32,
+                    z: z as f32,
+                    yaw: 0.,
+                    scale: 1.,
+                    born: 0,
+                };
+                let studio_x =
+                    Piece { kind: "studio".into(), x: x as f32 + 2.8, z: z as f32, yaw: 0., scale: 1., born: 0 };
+                let studio_z =
+                    Piece { kind: "studio".into(), x: x as f32, z: z as f32 + 2.35, yaw: 0., scale: 1., born: 0 };
+                let yaw = 0.5_f32;
+                let (sn, cs) = yaw.sin_cos();
+                let studio_rot = Piece {
+                    kind: "studio".into(),
+                    x: x as f32 + 2.8 * cs,
+                    z: z as f32 - 2.8 * sn,
+                    yaw,
+                    scale: 1.,
+                    born: 0,
+                };
+                if w.preview_piece(&kiln, None).is_ok()
+                    && w.preview_piece(&studio_x, None).is_ok()
+                    && w.preview_piece(&studio_z, None).is_ok()
+                    && w.preview_piece(&studio_rot, None).is_ok()
+                {
+                    site = Some((kiln, studio_x, studio_z));
+                    break 'search;
+                }
+            }
+        }
+        let (kiln, studio_x, studio_z) = site.expect("open site for flush kiln + studio");
+        w.shape_island(Shape::Place(kiln.clone(), None)).unwrap();
+        let kiln_id = w.village().unwrap().latest();
+        w.advance_shaping(3.0, Some(kiln_id), None).unwrap();
+
+        // Flush on X and flush on Z are both allowed; overlapping into the kiln is rejected.
+        assert!(w.preview_piece(&studio_x, None).is_ok());
+        assert!(w.preview_piece(&studio_z, None).is_ok());
+        let bad_x = Piece { x: kiln.x + 2.5, ..studio_x.clone() };
+        let bad_z = Piece { z: kiln.z + 2.1, ..studio_z.clone() };
+        assert_eq!(w.preview_piece(&bad_x, None), Err("Overlaps another structure"));
+        assert_eq!(w.preview_piece(&bad_z, None), Err("Overlaps another structure"));
+
+        // Place flush studio, save/reload mid-forming, complete, move, save/reload, and undo.
+        let before_studio = w.shape_island(Shape::Place(studio_x.clone(), None)).unwrap();
+        let studio_id = w.village().unwrap().latest();
+        assert!(w.village().unwrap().forming.contains_key(&studio_id));
+        w.advance_shaping(2.5, None, None).unwrap();
+        assert!((w.village().unwrap().progress(studio_id) - 0.1).abs() < 0.001);
+        let mut w = reload(&w);
+        assert!(w.village().unwrap().forming.contains_key(&studio_id));
+        w.advance_shaping(2.5, Some(studio_id), None).unwrap();
+        assert_eq!(w.village().unwrap().progress(studio_id), 1.0);
+        assert!(w.village().unwrap().pieces[&studio_id].care().is_none());
+
+        // Move the completed studio to the flush-Z position along the same kiln.
+        w.shape_island(Shape::Place(studio_z.clone(), Some(studio_id))).unwrap();
+        assert_eq!(w.village().unwrap().progress(studio_id), 1.0);
+        let saved = reload(&w);
+        assert_eq!(saved.village().unwrap().pieces[&studio_id].x, studio_z.x);
+        assert_eq!(saved.village().unwrap().pieces[&studio_id].z, studio_z.z);
+
+        // Restoring before placing removes the added studio while keeping the initial studio.
+        w.restore_village(before_studio).unwrap();
+        assert!(!w.village().unwrap().pieces.contains_key(&studio_id));
+        assert_eq!(w.village().unwrap().pieces.values().filter(|q| q.kind == "studio").count(), 1);
     }
 }

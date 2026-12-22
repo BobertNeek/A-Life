@@ -1,31 +1,129 @@
-//! The game holds the ball. Studio owns an isolated, disposable copy.
+//! The Studio edits a disposable copy. Only a loaded kiln can fire a ball.
 use super::*;
+use alife_world::{HeadlessWorld, Piece};
 use bevy_ferracotta::{StudioOutcome, StudioSession, StudioTemplate};
+mod furnace;
 
 #[derive(Resource, Default)]
 pub(in crate::production_voxel_renderer) struct Kiln {
-    pub(in crate::production_voxel_renderer) request: Option<WorldEntityId>,
-    editing: Option<(WorldEntityId, bool)>,
+    request: Option<(u64, Option<WorldEntityId>)>,
+    pub(in crate::production_voxel_renderer) pending_pick: Option<Ray3d>,
+    editing: Option<(Option<WorldEntityId>, bool)>,
+    draft: Option<Box<CreatureBlueprint>>,
+    screen: Option<furnace::Screen>,
+}
+
+const KILN: &str = "egg_incubator_cradle";
+fn station(piece: &Piece) -> bool {
+    matches!(piece.kind.as_str(), KILN | "studio")
+}
+
+fn available(w: &HeadlessWorld, id: WorldEntityId) -> bool {
+    w.player_held_object() != Some(id) && w.entity(id).is_some_and(|o| o.carried_by.is_none() && !o.consumed)
+}
+fn nearest_station(w: &HeadlessWorld, id: WorldEntityId) -> Option<u64> {
+    let pos = w.entity(id)?.position;
+    let v = w.village_snapshot();
+    v.pieces
+        .iter()
+        .filter(|(i, p)| station(p) && v.progress(**i) >= 1. && p.distance(pos.x, pos.z) <= 0.8)
+        .min_by(|(_, a), (_, b)| a.distance(pos.x, pos.z).total_cmp(&b.distance(pos.x, pos.z)))
+        .map(|(&i, _)| i)
+}
+
+// Intersect the ray against the local box, including the roof, instead of
+// using the ground under the cursor (often several metres behind the wall).
+fn hit(p: &Piece, ground: f32, ray: Ray3d) -> Option<f32> {
+    let [x, z] = p.extent();
+    let height = if p.kind == KILN { 1.43 } else { 3.37 } * p.scale;
+    let rot = Quat::from_rotation_y(-p.yaw);
+    let origin = rot * (ray.origin - Vec3::new(p.x, ground + height * 0.5, p.z));
+    let dir = rot * *ray.direction;
+    let half = Vec3::new(x, height * 0.5, z);
+    let (mut near, mut far) = (0f32, 4000f32);
+    for i in 0..3 {
+        if dir[i].abs() < 1e-6 {
+            if origin[i].abs() > half[i] {
+                return None;
+            }
+        } else {
+            let a = (-half[i] - origin[i]) / dir[i];
+            let b = (half[i] - origin[i]) / dir[i];
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+    }
+    (near <= far).then_some(near)
+}
+
+impl Kiln {
+    pub(in crate::production_voxel_renderer) fn active(&self) -> bool {
+        self.screen.is_some() || self.editing.is_some()
+    }
+    pub(in crate::production_voxel_renderer) fn pick(&mut self, w: &HeadlessWorld, ray: Ray3d) -> bool {
+        let Some(terrain) = w.terrain() else { return false };
+        let v = w.village_snapshot();
+        let Some((i, t)) = v
+            .pieces
+            .iter()
+            .filter(|(i, p)| station(p) && v.progress(**i) >= 1.)
+            .filter_map(|(&i, p)| Some((i, hit(p, terrain.surface().bed_height(p.x, p.z)?, ray)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            return false;
+        };
+        let dir = *ray.direction;
+        if terrain
+            .surface()
+            .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), t.max(0.01))
+            .is_some()
+        {
+            return false;
+        }
+        self.request = Some((i, None));
+        true
+    }
+    pub(in crate::production_voxel_renderer) fn drop_ball(&mut self, w: &HeadlessWorld, id: WorldEntityId) {
+        if w.island_dressing_state().is_some_and(|s| s.eggs.contains_key(&id.raw())) {
+            if let Some(i) = nearest_station(w, id) {
+                self.request = Some((i, Some(id)));
+            }
+        }
+    }
+    fn begin(&mut self, id: Option<WorldEntityId>, pause: bool, schedule: &mut ProductionGpuBrainTickScheduleResource) {
+        self.editing = Some((id, pause && !schedule.is_paused()));
+        if pause {
+            schedule.pause_for_menu();
+        }
+    }
+    fn end(&mut self, schedule: &mut ProductionGpuBrainTickScheduleResource) {
+        if self.editing.take().is_some_and(|(_, resume)| resume) && schedule.is_paused() {
+            schedule.toggle_playback();
+        }
+    }
 }
 
 pub(super) fn install(app: &mut App) {
     crate::production_voxel_renderer::shaper::install(app);
     let mut template = StudioTemplate::default();
     template.rules.initial_form = Some(Form::Baby);
-    template.rules.alternate_accept =
-        Some(("Fire now".into(), "Save and awaken this creature immediately if there is room on the island".into()));
     template.install(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
-        .init_resource::<Notice>()
-        .add_systems(Update, dismiss_notice.before(ProductionVoxelPresentationSet::Input))
-        .configure_sets(Update, ProductionVoxelPresentationSet::Input.run_if(|s: Res<StudioSession>| !s.is_open()))
+        .configure_sets(
+            Update,
+            ProductionVoxelPresentationSet::Input
+                .run_if(|s: Res<StudioSession>, k: Res<Kiln>| !s.is_open() && !k.active()),
+        )
         .add_systems(Update, (finish, seed).chain().before(ProductionVoxelPresentationSet::Input))
         .add_systems(
             Update,
-            open.after(ProductionVoxelPresentationSet::Input).before(ProductionVoxelPresentationSet::LiveGpuTick),
+            (furnace::operate, open)
+                .chain()
+                .after(ProductionVoxelPresentationSet::Input)
+                .before(ProductionVoxelPresentationSet::LiveGpuTick),
         );
+    furnace::install(app);
 }
-
 fn seed(library: Res<Wardrobe>, runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>) {
     let Some(mut r) = runtime else { return };
     if r.runtime.world().island_dressing_state().is_some_and(|s| s.clay_forms.is_empty()) {
@@ -33,6 +131,7 @@ fn seed(library: Res<Wardrobe>, runtime: Option<NonSendMut<ProductionGpuBrainRun
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open(
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
@@ -42,128 +141,76 @@ fn open(
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
 ) {
-    let (Some(id), Some(mut runtime), Some(mut schedule), Some(mut ux)) = (kiln.request.take(), runtime, schedule, ux)
-    else {
+    let (Some(mut r), Some(mut schedule), Some(mut ux)) = (runtime, schedule, ux) else { return };
+    if kiln.active() || studio.is_open() {
         return;
+    }
+    let w = r.runtime.world();
+    if let Some(ray) = kiln.pending_pick.take() {
+        if kiln.request.is_none() && w.player_held_object().is_none() {
+            kiln.pick(w, ray);
+        }
+    }
+    let Some((piece, dropped)) = kiln.request.take() else { return };
+    let v = w.village_snapshot();
+    let Some(p) = v.pieces.get(&piece).filter(|p| station(p) && v.progress(piece) >= 1.) else { return };
+    let Some(s) = w.island_dressing_state() else { return };
+    let id = dropped.or_else(|| {
+        s.eggs.keys().copied().map(WorldEntityId).find(|&id| available(w, id) && nearest_station(w, id) == Some(piece))
+    });
+    if p.kind == KILN {
+        let loaded = dropped.filter(|&b| r.runtime.load_station_ball(b, piece));
+        let mut screen = furnace::Screen::new(piece, loaded);
+        screen.selected = id;
+        kiln.screen = Some(screen);
+        return;
+    }
+    let design = if let Some(id) = id {
+        let Some(egg) = s.eggs.get(&id.raw()) else { return };
+        let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult).as_ref().clone();
+        if !r.runtime.load_station_ball(id, piece) {
+            return;
+        }
+        bp
+    } else {
+        kiln.draft.as_deref().unwrap_or(&library.0[0].adult).clone()
     };
-    if !runtime.runtime.reserve_clay_ball(Some(id)) {
-        return;
-    }
-    let egg = &runtime.runtime.world().island_dressing_state().unwrap().eggs[&id.raw()];
-    let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult);
-    if let Err(e) = studio.edit((**bp).clone()) {
+    if let Err(e) = studio.edit(design) {
         ux.last_error = Some(e);
-        runtime.runtime.reserve_clay_ball(None);
+        if id.is_some() {
+            r.runtime.reserve_clay_ball(None);
+        }
         return;
     }
-    let pause = settings.is_none_or(|s| s.applied.gameplay.pause_in_studio);
-    kiln.begin(id, pause, &mut schedule);
+    kiln.begin(id, settings.is_none_or(|s| s.applied.gameplay.pause_in_studio), &mut schedule);
     ux.settings.paused = schedule.is_paused();
 }
 
-impl Kiln {
-    fn begin(&mut self, id: WorldEntityId, pause: bool, schedule: &mut ProductionGpuBrainTickScheduleResource) {
-        self.editing = Some((id, pause && !schedule.is_paused()));
-        if pause {
-            schedule.pause_for_menu();
-        }
-    }
-
-    fn end(&mut self, schedule: &mut ProductionGpuBrainTickScheduleResource) {
-        if self.editing.take().is_some_and(|(_, resume)| resume) && schedule.is_paused() {
-            schedule.toggle_playback();
-        }
-    }
-}
-
 fn finish(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut action: ResMut<Notice>,
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
 ) {
-    let (Some((id, _)), Some(mut runtime), Some(mut schedule), Some(mut ux)) = (kiln.editing, runtime, schedule, ux)
-    else {
+    let (Some((id, _)), Some(mut r), Some(mut schedule), Some(mut ux)) = (kiln.editing, runtime, schedule, ux) else {
         return;
     };
-    let Some(outcome) = studio.take_result() else { return };
-    if runtime.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(id)) {
-        let fire = matches!(&outcome, StudioOutcome::AcceptedAlternate(_));
-        let mut fired = false;
-        if let StudioOutcome::Accepted(form) | StudioOutcome::AcceptedAlternate(form) = outcome {
-            match runtime.runtime.accept_clay_form(id, *form) {
-                Err(e) => ux.last_error = Some(e.to_string()),
-                Ok(()) if fire => match runtime.runtime.fire_clay_ball(id) {
-                    Ok(true) => fired = true,
-                    Ok(false) => show_prompt(
-                        &mut commands,
-                        &mut action,
-                        time.elapsed_secs_f64(),
-                        "Design saved. The island is at its awakening limit.".into(),
-                    ),
-                    Err(e) => ux.last_error = Some(e.to_string()),
-                },
-                Ok(()) => {}
+    let Some(result) = studio.take_result() else { return };
+    if let Some(ball) = id {
+        if r.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(ball)) {
+            if let StudioOutcome::Accepted(form) = result {
+                if let Err(e) = r.runtime.accept_clay_form(ball, *form) {
+                    ux.last_error = Some(e.to_string());
+                }
             }
+            r.runtime.reserve_clay_ball(None);
         }
-        runtime.runtime.reserve_clay_ball(None);
-        kiln.end(&mut schedule);
-        if fired && schedule.is_paused() {
-            schedule.queue_step();
-        }
-    } else {
-        kiln.end(&mut schedule);
+    } else if let StudioOutcome::Accepted(form) = result {
+        kiln.draft = Some(form);
     }
+    kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();
-}
-
-#[derive(Resource, Default)]
-struct Notice {
-    prompt: Option<Entity>,
-    until: f64,
-}
-
-fn dismiss_notice(mut commands: Commands, time: Res<Time>, studio: Res<StudioSession>, mut action: ResMut<Notice>) {
-    if action.prompt.is_none() {
-        return;
-    }
-    let expired = time.elapsed_secs_f64() > action.until;
-    if expired || studio.is_open() {
-        if let Some(e) = action.prompt.take() {
-            commands.entity(e).try_despawn();
-        }
-    }
-}
-
-fn show_prompt(commands: &mut Commands, action: &mut Notice, now: f64, message: String) {
-    action.until = now + 3.;
-    if let Some(e) = action.prompt.take() {
-        commands.entity(e).try_despawn()
-    }
-    action.prompt = Some(
-        commands
-            .spawn((
-                Text::new(message),
-                TextColor(Color::srgb(1., 0.92, 0.77)),
-                TextFont { font_size: bevy::text::FontSize::Px(18.), ..default() },
-                BackgroundColor(Color::srgba(0.14, 0.07, 0.05, 0.94)),
-                Node {
-                    position_type: PositionType::Absolute,
-                    top: Val::Percent(12.),
-                    left: Val::Percent(30.),
-                    padding: UiRect::axes(Val::Px(18.), Val::Px(10.)),
-                    ..default()
-                },
-                GlobalZIndex(500),
-                bevy::picking::Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
-            ))
-            .id(),
-    );
 }
 
 #[test]
@@ -175,11 +222,22 @@ fn studio_only_resumes_a_world_it_paused() {
                 schedule.pause_for_menu();
             }
             let mut kiln = Kiln::default();
-            kiln.begin(WorldEntityId(7), preference, &mut schedule);
+            kiln.begin(Some(WorldEntityId(7)), preference, &mut schedule);
             assert_eq!(schedule.is_paused(), paused || preference);
             kiln.end(&mut schedule);
             assert_eq!(schedule.is_paused(), paused);
             assert!(kiln.editing.is_none());
         }
+    }
+}
+
+#[test]
+fn rotated_studio_and_exterior_kiln_have_independent_targets() {
+    let p = Piece { kind: "studio".into(), x: 0., z: 0., yaw: std::f32::consts::FRAC_PI_2, scale: 1., born: 0 };
+    let k = Piece { kind: KILN.into(), x: 2.37, ..p.clone() };
+    for (x, studio) in [(0., true), (2.37, false)] {
+        let ray = Ray3d::new(Vec3::new(x, 8., 0.), Dir3::NEG_Y);
+        assert_eq!(hit(&p, 0., ray).is_some(), studio);
+        assert_eq!(hit(&k, 0., ray).is_some(), !studio);
     }
 }
