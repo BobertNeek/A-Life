@@ -15,6 +15,8 @@ pub const CREATURE_GENOME_SCHEMA_VERSION: u16 = 3;
 pub const MAX_CROSSOVER_SEGMENTS: u8 = 8;
 pub const MAX_MUTATION_DELTA: f32 = 0.25;
 pub const MAX_MUTATION_RECORDS: usize = 4096;
+const BRAIN_MOTOR_HEAD_WIDTH_LOCUS: u16 = 69;
+const N2048_MOTOR_HEAD_WIDTH_MUTATION_FLOOR: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ContinuousLocus {
@@ -1160,7 +1162,7 @@ impl CreatureGenome {
             ^ paternal.id.0.rotate_right(11)
             ^ maternal.lineage_id.0.rotate_left(31)
             ^ paternal.lineage_id.0.rotate_right(23);
-        let mut context = ReproductionContext::new(mixed_seed, settings);
+        let mut context = ReproductionContext::new(class, mixed_seed, settings);
         let foundation = choose_child_foundation(maternal, paternal, &mut context.rng);
         let body = recombine_body(&maternal.body, &paternal.body, &mut context)?;
         let brain = recombine_brain(&maternal.brain, &paternal.brain, &mut context)?;
@@ -2032,6 +2034,7 @@ impl ReproductionSettings {
 }
 
 struct ReproductionContext {
+    brain_class: BrainClassId,
     rng: SeededRng,
     settings: ReproductionSettings,
     recombination: Vec<ChromosomeRecombinationRecord>,
@@ -2039,8 +2042,14 @@ struct ReproductionContext {
 }
 
 impl ReproductionContext {
-    fn new(seed: u64, settings: ReproductionSettings) -> Self {
-        Self { rng: SeededRng::new(seed), settings, recombination: Vec::with_capacity(6), mutations: Vec::new() }
+    fn new(brain_class: BrainClassId, seed: u64, settings: ReproductionSettings) -> Self {
+        Self {
+            brain_class,
+            rng: SeededRng::new(seed),
+            settings,
+            recombination: Vec::with_capacity(6),
+            mutations: Vec::new(),
+        }
     }
     fn selectors(&mut self) -> (GameteSelector, GameteSelector) {
         (
@@ -2642,9 +2651,23 @@ fn inherited_parameter(
             && context.rng.next_unit() < context.settings.discrete_mutation_rate
         {
             let before = value;
-            let step = (context.settings.max_mutation_delta * (upper - lower)).round().max(1.0);
+            // A percentage of the entire construction range can add hundreds
+            // of branches to a small brain or triple its motor width in one step.
+            let relative = context.brain_class == BrainCapacityClass::N2048_ID;
+            let step = if relative && context.settings.max_mutation_delta == 0.0 {
+                0.0
+            } else {
+                let scale = if relative { before } else { upper - lower };
+                (context.settings.max_mutation_delta * scale).round().max(1.0)
+            };
             let delta = if context.rng.next_bool() { step } else { -step };
-            value = reflect_into_bounds(value + delta, lower, upper)?.round().clamp(lower, upper);
+            let mut proposal = before + delta;
+            if relative && index == BRAIN_MOTOR_HEAD_WIDTH_LOCUS {
+                // Preserve inherited narrow alleles without letting a decrease
+                // bounce off the construction boundary into an increase.
+                proposal = proposal.max(before.min(N2048_MOTOR_HEAD_WIDTH_MUTATION_FLOOR));
+            }
+            value = reflect_into_bounds(proposal, lower, upper)?.round().clamp(lower, upper);
             if before != value {
                 context.mutations.push(MutationRecord::Continuous {
                     chromosome,

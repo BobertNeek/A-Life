@@ -101,7 +101,9 @@ impl Validate for InnatePriorityGenes {
 ///
 /// These values are capacity and policy inputs for a phenotype, never storage
 /// for lifetime weights, concepts, gaps, predictor state, or other acquired
-/// state.
+/// state. At a Standard2048 birth a nonzero count mutation uses a fraction
+/// of the inherited count, rounded to at least one unit. This keeps growth
+/// proportional as the brain changes. Saved values keep their original range.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CognitiveArchitectureGenomeParameters {
     schema_version: u16,
@@ -117,9 +119,15 @@ pub struct CognitiveArchitectureGenomeParameters {
     predictor_capacity: u16,
     predictor_learning_rate: f32,
     motor_head_count: u8,
+    /// Standard2048 mutations stop at 8. Narrowing to 4 or 1 removed trained
+    /// inputs and broke feeding or reproduction. A narrow legacy copy can grow.
     motor_head_width: u16,
+    /// Grow or trim relative to the inherited count. The old range-based
+    /// step could add 409 branches to 512. The wiring template must still fit.
     dendritic_branch_capacity: u16,
+    /// Scale by the current proposal budget to avoid large jumps in replay work.
     structural_candidate_budget: u16,
+    /// One edit is the smallest nonzero change in the per-phase allowance.
     structural_edit_budget: u8,
     sleep_trigger_threshold: f32,
     sleep_replay_rate: f32,

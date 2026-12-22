@@ -746,3 +746,71 @@ fn expression_custom_template_competes_for_slots_without_losing_requested_allele
         assert_eq!(expressed.inherited_wiring.unwrap().vnext_sparse_edges.len(), count);
     }
 }
+
+#[test]
+fn new_2048_motor_width_mutations_protect_the_founder_and_preserve_legacy_alleles() {
+    use alife_core::AlleleSide;
+    for (width, limit) in [(4, 4), (8, 8), (9, 8)] {
+        let mut parents = [n2048_parent(301), n2048_parent(302)];
+        for parent in &mut parents {
+            let c = &mut parent.brain.construction;
+            let mut raw = serde_json::to_value(c.maternal_architecture).unwrap();
+            raw["motor_head_width"] = serde_json::json!(width);
+            c.maternal_architecture = serde_json::from_value(raw).unwrap();
+            c.paternal_architecture = c.maternal_architecture;
+            parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+            parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.1, 0.1).unwrap();
+        }
+        let [a, b] = parents;
+        let unmutated = CreatureGenome::reproduce_with_mutation(&a, &b, 7, false).unwrap();
+        let saved: CreatureGenome = serde_json::from_slice(&serde_json::to_vec(&unmutated).unwrap()).unwrap();
+        assert_eq!(saved.express().unwrap().brain_genome.cognitive_architecture().motor_head_width(), width);
+
+        let mut observed = std::collections::BTreeSet::new();
+        for seed in 1..=12 {
+            let child = CreatureGenome::reproduce(&a, &b, seed).unwrap();
+            let c = &child.brain.construction;
+            for (side, arch) in
+                [(AlleleSide::Maternal, c.maternal_architecture), (AlleleSide::Paternal, c.paternal_architecture)]
+            {
+                let stored = arch.motor_head_width();
+                observed.insert(stored);
+                let journal: Vec<_> = child
+                    .provenance
+                    .mutations
+                    .iter()
+                    .filter_map(|record| match *record {
+                        MutationRecord::Continuous {
+                            chromosome: ChromosomeKind::Brain,
+                            locus_index: 69,
+                            allele,
+                            before,
+                            after,
+                            ..
+                        } if allele == side => Some((before, after)),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = (stored != width).then_some((f32::from(width), f32::from(stored)));
+                assert_eq!(journal, expected.as_slice());
+            }
+        }
+        assert_eq!(observed, [limit, width + 1].into());
+    }
+}
+
+#[test]
+fn n2048_structural_mutations_scale_with_the_inherited_budget() {
+    let mut parent = n2048_parent(303);
+    parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+    for delta in [0.0, 0.1] {
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(delta, delta).unwrap();
+        let child = CreatureGenome::reproduce(&parent, &parent, 17).unwrap();
+        let c = child.brain.construction;
+        for arch in [c.maternal_architecture, c.paternal_architecture] {
+            let branches = arch.dendritic_branch_capacity().abs_diff(512);
+            let proposals = arch.structural_candidate_budget().abs_diff(32);
+            assert_eq!((branches, proposals), if delta == 0.0 { (0, 0) } else { (51, 3) });
+        }
+    }
+}
