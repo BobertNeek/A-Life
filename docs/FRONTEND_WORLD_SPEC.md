@@ -94,7 +94,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Outpost Stewardship:** Players can turn any scenic clearing on the island into a lived-in mini-sanctuary by placing a **Cozy Nest Bed**, a **Hearth Lantern**, a **Toy / Chime**, and planting **Garden Beds**—naturally drawing Hearthling families outward across generations.
 
 ### 1.5 Generational Lifecycle & Legacy Loop
-1. **Clay balls and the kiln.** A clay ball develops into a Kilnkin. The hand can carry it to a nest or set it down at the Studio kiln. The player can edit the blended parental artwork before birth. The child passes those forms to its descendants. Unattended balls hatch on their own.
+1. **Clay balls and the kiln.** A clay ball develops into a Kilnkin. The hand can carry it to a nest or set it down at the Studio kiln. The player can edit the blended parental artwork before birth. The child passes those forms to its descendants. The ball displays the saved baby coat. It awakens on its own or the player can choose **Fire now** in Studio to awaken it immediately, subject to the island population limit.
 2. **Baby → Child → Adolescent → Adult → Elder:**
    - **Baby/Child:** ~60% scale, oversized floppy ears, rounder face, bouncy trot, high playful chirps, stays close to warmth/parents.
    - **Adolescent:** ~85% scale, lanky energetic stride, bold curiosity.
@@ -402,7 +402,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
 10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
 11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — Shallow mossy carved stone basin decorating the sanctuary (ordinary decorative prop; thirst/drinking mechanics have been removed).
-12. **Studio kiln** *(independently movable)* — Warm lined stone cradle keeping clay balls cozy, dry, and safe until hatching.
+12. **Studio kiln** *(independently movable)* — Warm lined stone cradle keeping clay balls cozy, dry, and safe until awakening.
 13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).
 15. **Trail Cairn / Wooden Signpost** *(Player Navigation Markers)* — Placeable mossy stacked-stone cairns so players can mark favorite groves, crossings, or outposts.
@@ -430,7 +430,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
   - Time & Weather pill (`Day 3`, Sun/Moon dial, Weather icon, Pause `Space`, `1x`, `2x`, `4x`)
   - `Map (M)` · `Family (Y)` · `Garden (F6)` · `Camera (F5)` · `Menu (Esc)`
 - **Top Left — Gentle Urgent Alert Pill (Hidden unless needed!):**
-  - Only appears if a creature is urgently hungry, freezing, hurt, or an egg is hatching—shows that creature's tiny portrait + need icon; clicking (or pressing `N`) glides smoothly straight to them!
+  - Only appears if a creature is urgently hungry, freezing, hurt, or a clay ball is awakening—shows that creature's tiny portrait + need icon; clicking (or pressing `N`) glides smoothly straight to them!
 
 ### 9.3 The Interactive Illustrated Island Map (`M`)
 - Opens a full, gorgeous **hand-illustrated parchment topographic map** of the `900 m × 900 m` island showing:

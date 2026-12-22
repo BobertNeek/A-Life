@@ -12,7 +12,8 @@ fn host(t: StudioTemplate) -> App {
 fn start(world: &mut World) -> Entity {
     world.resource_mut::<StudioSession>().open().unwrap();
     world.run_system_once(begin).unwrap();
-    let draft = world.resource::<StudioFormBank>().female.clone();
+    let bank = world.resource::<StudioFormBank>();
+    let draft = bank.get_form(bank.active_form);
     world.spawn((Owned, StudioCreatureRoot, CreatureBlueprintComponent::new(draft))).id()
 }
 
@@ -69,6 +70,27 @@ fn no_relaxed_fallback_on_bad_config_or_missing_parts() {
     assert_eq!(t.theme, StudioTheme::neutral());
     assert!(t.install(&mut App::new()).is_err());
     fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn secondary_action_returns_the_edited_initial_form_only() {
+    let mut t = StudioTemplate::default();
+    t.rules.initial_form = Some(CreatureFormId::Baby);
+    t.rules.alternate_accept = Some(("Use now".into(), "Apply immediately".into()));
+    let mut app = host(t);
+    let w = app.world_mut();
+    let e = start(w);
+    let bank = w.resource::<StudioFormBank>();
+    assert_eq!(bank.active_form, CreatureFormId::Baby);
+    let adult = bank.female.coat;
+    w.get_mut::<CreatureBlueprintComponent>(e).unwrap().blueprint.coat.primary_rgb = [20, 40, 80];
+    w.resource_mut::<StudioState>().tools.finish = Some(tools::Decision::Alternate);
+    w.run_system_once(finish).unwrap();
+    let Some(StudioOutcome::AcceptedAlternate(bp)) = w.resource_mut::<StudioSession>().take_result() else {
+        panic!("expected alternate acceptance")
+    };
+    assert_eq!(bp.coat, adult);
+    assert_eq!(bp.variants.unwrap().baby.coat.primary_rgb, [20, 40, 80]);
 }
 
 #[test]

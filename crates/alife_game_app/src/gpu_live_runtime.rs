@@ -7431,6 +7431,11 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn fire_clay_ball(&mut self, ball: WorldEntityId) -> Result<bool, ScaffoldContractError> {
+        self.world.fire_clay_ball(ball)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
     pub(crate) fn accept_clay_form(
         &mut self,
         ball: WorldEntityId,

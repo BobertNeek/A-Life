@@ -9,7 +9,11 @@ pub(in crate::production_voxel_renderer) struct Kiln {
 }
 
 pub(super) fn install(app: &mut App) {
-    StudioTemplate::default().install(app).expect("embedded Ferracotta Studio");
+    let mut template = StudioTemplate::default();
+    template.rules.initial_form = Some(Form::Baby);
+    template.rules.alternate_accept =
+        Some(("Fire now".into(), "Save and awaken this creature immediately if there is room on the island".into()));
+    template.install(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
         .init_resource::<Move>()
         .add_systems(Update, cancel_move.before(ProductionVoxelPresentationSet::Input))
@@ -80,6 +84,9 @@ impl Kiln {
 }
 
 fn finish(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut action: ResMut<Move>,
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
@@ -92,17 +99,33 @@ fn finish(
     };
     let Some(outcome) = studio.take_result() else { return };
     if runtime.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(id)) {
-        if let StudioOutcome::Accepted(form) = outcome {
-            if let Err(e) = runtime.runtime.accept_clay_form(id, *form) {
-                ux.last_error = Some(e.to_string())
+        let fire = matches!(&outcome, StudioOutcome::AcceptedAlternate(_));
+        let mut fired = false;
+        if let StudioOutcome::Accepted(form) | StudioOutcome::AcceptedAlternate(form) = outcome {
+            match runtime.runtime.accept_clay_form(id, *form) {
+                Err(e) => ux.last_error = Some(e.to_string()),
+                Ok(()) if fire => match runtime.runtime.fire_clay_ball(id) {
+                    Ok(true) => fired = true,
+                    Ok(false) => show_prompt(
+                        &mut commands,
+                        &mut action,
+                        time.elapsed_secs_f64(),
+                        "Design saved. The island is at its awakening limit.".into(),
+                    ),
+                    Err(e) => ux.last_error = Some(e.to_string()),
+                },
+                Ok(()) => {}
             }
         }
         runtime.runtime.reserve_clay_ball(None);
         kiln.end(&mut schedule);
-        ux.settings.paused = schedule.is_paused();
+        if fired && schedule.is_paused() {
+            schedule.queue_step();
+        }
     } else {
-        kiln.editing = None;
+        kiln.end(&mut schedule);
     }
+    ux.settings.paused = schedule.is_paused();
 }
 
 #[derive(Resource, Default)]
@@ -177,6 +200,10 @@ fn place(
             "Point at a building and press F9 to move it".to_owned()
         }
     };
+    show_prompt(&mut commands, &mut action, now, message);
+}
+
+fn show_prompt(commands: &mut Commands, action: &mut Move, now: f64, message: String) {
     action.until = now + if action.selected.is_some() { 60. } else { 3. };
     if let Some(e) = action.prompt.take() {
         commands.entity(e).try_despawn()

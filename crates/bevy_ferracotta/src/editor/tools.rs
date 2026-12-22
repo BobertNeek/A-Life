@@ -1,6 +1,23 @@
 use super::*;
 use crate::CreatureExpression;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Decision {
+    Accept,
+    Alternate,
+    Cancel,
+}
+
+impl From<bool> for Decision {
+    fn from(accept: bool) -> Self {
+        if accept {
+            Self::Accept
+        } else {
+            Self::Cancel
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tool {
     #[default]
@@ -43,6 +60,7 @@ pub(super) enum Command {
     Zoom(f32),
     Sprint,
     Finish(bool),
+    FinishAlternate,
     QuickHelp,
     Frame,
     Light,
@@ -86,7 +104,7 @@ pub(super) struct Tools {
     pub modifier: Option<DragMode>,
     pub zoom: f32,
     pub sprint: bool,
-    pub finish: Option<bool>,
+    pub finish: Option<Decision>,
     pub quick_help: bool,
     pub over_ui: bool,
     pub extras: bool,
@@ -255,7 +273,8 @@ pub(super) fn apply(
             t.modifier = None;
         }
         TogglePair => t.pair = !t.pair,
-        Finish(accept) => t.finish = Some(accept),
+        Finish(accept) => t.finish = Some(Decision::from(accept)),
+        FinishAlternate => t.finish = Some(Decision::Alternate),
         QuickHelp => t.quick_help = !t.quick_help,
         Frame => t.frame = true,
         Light => t.light = (t.light + 1) % 4,

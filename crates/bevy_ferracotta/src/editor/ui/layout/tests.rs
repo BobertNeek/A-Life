@@ -52,6 +52,24 @@ fn mouse_steps_turn_both_sides_and_undo_without_keys() {
 }
 
 #[test]
+fn optional_accept_button_is_reachable_and_separate_from_save_and_cancel() {
+    let (mut app, win, actor, _) = crate::editor::tests::pointer_fixture();
+    let w = app.world_mut();
+    w.init_resource::<Time<Real>>();
+    let rules = StudioRules { alternate_accept: Some(("Fire now".into(), "Awaken".into())), ..default() };
+    let menu = game::Menu::new(rules, Vec::new(), Some(w.resource::<CreaturePartRegistry>())).unwrap();
+    w.resource_mut::<StudioState>().tools.shelf.game = Some(Arc::new(menu));
+    for (command, expected) in [
+        (Cmd::FinishAlternate, tools::Decision::Alternate),
+        (Cmd::Finish(true), tools::Decision::Accept),
+        (Cmd::Finish(false), tools::Decision::Cancel),
+    ] {
+        press(w, actor, win, tool(command));
+        assert_eq!(w.resource_mut::<StudioState>().tools.finish.take(), Some(expected));
+    }
+}
+
+#[test]
 fn restricted_layout_has_only_host_controls_and_no_brand_or_file_tips() {
     let mut state = StudioState::initial(PathBuf::new());
     let bank = StudioFormBank::new(CreatureBlueprint::preset_blank());
@@ -71,6 +89,7 @@ fn restricted_layout_has_only_host_controls_and_no_brand_or_file_tips() {
         let cells = layout(Vec2::new(1280., 760.), &state, &bank, &registry, &bank.female, &default());
         assert!(cells.iter().any(|c| c.action == Some(tool(Cmd::Finish(true)))));
         assert!(cells.iter().any(|c| c.action == Some(tool(Cmd::Finish(false)))));
+        assert!(cells.iter().all(|c| c.action != Some(tool(Cmd::FinishAlternate))));
         for c in &cells {
             if let Some(action) = &c.action {
                 assert!(menu.allows(action));

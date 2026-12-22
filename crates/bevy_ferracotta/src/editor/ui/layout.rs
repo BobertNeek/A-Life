@@ -112,8 +112,21 @@ pub(super) fn layout(
     let bottom = l.h - 88.;
     let t = &state.tools;
     let game = t.shelf.game.as_deref();
-    if game.is_some() {
-        l.circle(20., 15., "check", tool(Cmd::Finish(true)), "Use this creature • Enter");
+    if let Some(game) = game {
+        if let Some((label, tip)) = &game.rules.alternate_accept {
+            l.add(
+                160.,
+                15.,
+                154.,
+                58.,
+                Shape::Tile,
+                Art::Choice { icon: "spark", label: label.clone() },
+                tool(Cmd::FinishAlternate),
+                tip,
+                true,
+            );
+        }
+        l.circle(20., 15., "check", tool(Cmd::Finish(true)), "Save changes and return • Enter");
         l.circle(90., 15., "close", tool(Cmd::Finish(false)), "Cancel and discard changes");
     } else {
         for (i, (icon, action, tip)) in [

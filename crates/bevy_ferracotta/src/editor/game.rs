@@ -29,6 +29,10 @@ pub struct StudioRules {
     pub camera_order: isize,
     /// Initial yaw in degrees from the front. Players can still orbit freely.
     pub initial_view_degrees: Option<f32>,
+    /// Form to show when opening a multi-form document.
+    pub initial_form: Option<CreatureFormId>,
+    /// Optional second way to accept the edits, with a host-provided label and tooltip.
+    pub alternate_accept: Option<(String, String)>,
 }
 
 impl Default for StudioRules {
@@ -46,6 +50,8 @@ impl Default for StudioRules {
             layer: 31,
             camera_order: 100,
             initial_view_degrees: None,
+            initial_form: None,
+            alternate_accept: None,
         }
     }
 }
@@ -310,6 +316,7 @@ impl Menu {
             SetActivity(..) => self.rules.test_drive,
             AutoGenAllForms | MutateSlight => false,
             Tool(cmd) => match cmd {
+                C::FinishAlternate => self.rules.alternate_accept.is_some(),
                 C::Finish(_) | C::Frame | C::Zoom(_) | C::QuickHelp => true,
                 C::Light => self.rules.lighting,
                 C::Edit(_)
@@ -344,6 +351,7 @@ impl Menu {
 #[derive(Debug)]
 pub enum StudioOutcome {
     Accepted(Box<CreatureBlueprint>),
+    AcceptedAlternate(Box<CreatureBlueprint>),
     Cancelled,
 }
 
@@ -458,6 +466,9 @@ fn begin(
     bank.load_from_blueprint(subject);
     *state = StudioState::initial(PathBuf::new());
     let menu = &session.menu;
+    if let Some(form) = menu.rules.initial_form.filter(|_| menu.rules.forms) {
+        bank.active_form = form;
+    }
     state.active_tab = [StudioTab::Sculpt, StudioTab::Paint, StudioTab::TestDrive]
         .into_iter()
         .find(|t| menu.rules.tab(*t))
@@ -503,8 +514,9 @@ fn finish(
     roots: Query<Entity, With<Owned>>,
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
-    let Some(accept) = session.exit.take().or(state.tools.finish.take()) else { return };
-    let outcome = if accept {
+    use tools::Decision;
+    let Some(decision) = session.exit.take().map(Decision::from).or(state.tools.finish.take()) else { return };
+    let outcome = if decision != Decision::Cancel {
         let Ok(component) = subject.single() else { return };
         bank.store_current(&component.blueprint);
         let bp = if session.had_forms || session.menu.rules.forms { bank.pack_for_save() } else { bank.female.clone() };
@@ -512,7 +524,11 @@ fn finish(
             state.tools.notice = Some(e.to_string());
             return;
         }
-        StudioOutcome::Accepted(Box::new(bp))
+        if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
+            StudioOutcome::AcceptedAlternate(Box::new(bp))
+        } else {
+            StudioOutcome::Accepted(Box::new(bp))
+        }
     } else {
         StudioOutcome::Cancelled
     };

@@ -887,9 +887,11 @@ impl HeadlessWorld {
             return Ok(());
         }
         let living = self.organism_registry.iter().filter(|r| r.lifecycle().is_alive()).count();
-        let ready: Vec<_> = island
-            .eggs
-            .iter()
+        // Fired balls use the same validated newborn path as natural births.
+        let fired = island.eggs.iter().filter(|(_, e)| e.hatch_at == Tick::ZERO);
+        let waiting = island.eggs.iter().filter(|(_, e)| e.hatch_at != Tick::ZERO);
+        let ready: Vec<_> = fired
+            .chain(waiting)
             .filter_map(|(&id, egg)| {
                 let id = WorldEntityId(id);
                 self.ready_egg_position(id, egg).map(|position| (id, position, egg.clone()))

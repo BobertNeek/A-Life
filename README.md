@@ -27,7 +27,10 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 ## Clay families and buildings
 
-Each clay ball holds a mix of its parents' Ferracotta forms. Leave it alone to hatch naturally, or carry it to the cradle in the nursery pavilion and set it down within reach of the kiln. Studio opens inside the game. Select the baby form to see the hatchling. Each life stage can be edited separately. Accept to keep your artwork for this child and its future offspring, or cancel to keep the original. Neither changes its biology.
+Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. Leave it to awaken naturally or set it down by the kiln in the nursery pavilion. Studio opens on the baby. You can edit each life stage separately. These designs can pass to descendants without changing their biology.
+
+- **Save (Enter)** returns the newly painted ball to the island to finish waiting. Cancel discards your changes.
+- **Fire now** saves your edits and awakens the baby on the next simulation tick. A paused island advances one tick and stays paused. If the island is at its awakening limit, the ball keeps your edits and waits as usual.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
 

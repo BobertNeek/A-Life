@@ -71,6 +71,23 @@ impl HeadlessWorld {
         true
     }
 
+    /// Make this reserved ball due on the next authoritative tick. A full
+    /// island keeps the original deadline, so a failed firing never queues
+    /// an unexpected birth when the limit is raised later.
+    pub fn fire_clay_ball(&mut self, id: WorldEntityId) -> Result<bool, ScaffoldContractError> {
+        if !self.ball_at_kiln(id) || self.island_dressing_state().and_then(|s| s.editing_ball) != Some(id) {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let living = self.organism_registry.iter().filter(|r| r.lifecycle().is_alive()).count();
+        if living >= usize::from(self.island_hatch_limit().unwrap()) {
+            return Ok(false);
+        }
+        // Natural deadlines are always positive. Zero gives the fired ball
+        // first claim on a free place, including across a save and reload.
+        self.dressing_mut().eggs.get_mut(&id.raw()).unwrap().hatch_at = Tick::ZERO;
+        Ok(true)
+    }
+
     pub fn accept_clay_form(
         &mut self,
         id: WorldEntityId,
@@ -139,6 +156,39 @@ mod tests {
         assert_eq!(w.dressing_mut().eggs[&next.raw()].form.as_deref(), Some(&expected));
         assert_eq!(*w.dressing_mut().clay_forms[&1], mom);
         assert!(w.accept_clay_form(ball, edit).is_err());
+    }
+
+    #[test]
+    fn clay_firing_preserves_limits_and_prioritizes_the_selected_ball() {
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = create_canonical_new_game(&config, &foundation).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+        let genome = w.organism_registry.get(OrganismId(1)).unwrap().genome().clone();
+        let habitat = w.habitats.membership(OrganismId(1)).unwrap().habitat_id;
+        let mut at = w.building_position(Building::Kiln);
+        at.x += 0.9;
+        let first = w.lay_island_egg(at, habitat, genome.clone(), None, 0.).unwrap();
+        at.x -= 1.8;
+        let selected = w.lay_island_egg(at, habitat, genome, None, 0.).unwrap();
+        assert!(w.fire_clay_ball(selected).is_err());
+        assert!(w.reserve_clay_ball(Some(selected)));
+        assert!(w.fire_clay_ball(first).is_err());
+        let deadline = w.dressing_mut().eggs[&selected.raw()].hatch_at;
+        w.set_island_hatch_limit(0);
+        assert!(!w.fire_clay_ball(selected).unwrap());
+        assert_eq!(w.dressing_mut().eggs[&selected.raw()].hatch_at, deadline);
+        w.set_island_hatch_limit(5);
+        assert!(w.fire_clay_ball(selected).unwrap());
+        assert_eq!(w.ready_island_egg_count(), 0);
+        w.reserve_clay_ball(None);
+        assert_eq!(w.ready_island_egg_count(), 1);
+        w.dressing_mut().eggs.get_mut(&first.raw()).unwrap().hatch_at = Tick::new(1);
+        let mut w = restore(&w);
+        assert_eq!(w.ready_island_egg_count(), 2);
+        w.hatch_island_eggs().unwrap();
+        assert!(!w.dressing_mut().eggs.contains_key(&selected.raw()));
+        assert!(w.dressing_mut().eggs.contains_key(&first.raw()));
     }
 
     #[test]

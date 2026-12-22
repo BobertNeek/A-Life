@@ -245,6 +245,7 @@ pub(super) fn sync_care_objects(
                 {
                     parent
                         .spawn((
+                            hearthling::ferracotta::birth::Ball::new(WorldEntityId(id)),
                             Mesh3d(clay.ball.clone()),
                             MeshMaterial3d(clay.surface.clone()),
                             Transform::from_xyz(0., -0.03, 0.),
