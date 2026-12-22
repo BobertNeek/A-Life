@@ -2,6 +2,8 @@
 
 Use this benchmark for the Standard2048 brain that will found an Island population. A score of 100 means that the exact checkpoint passed every requirement on both public worlds and three fresh worlds. It certifies brain behavior under these conditions. It does not certify rendering speed, later brain tiers, or indefinite survival.
 
+For inheritance and neural mechanism checks, see the [Standard2048 brain gene audit](n2048-genetic-expression.md).
+
 ## Run
 
 Use Python 3.11 or newer. Build the two headless GPU executables with the same source and feature set. From the repository root in PowerShell, set `$brain` to a single-subject Current checkpoint.
