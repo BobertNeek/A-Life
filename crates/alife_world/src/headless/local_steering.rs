@@ -354,7 +354,7 @@ impl HeadlessWorld {
                 target,
                 non_progress_steps: if progress {
                     0
-                } else if detour {
+                } else if detour || count > 0 {
                     count.saturating_add(1).min(MAX_NON_PROGRESS_STEPS)
                 } else {
                     count

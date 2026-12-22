@@ -197,7 +197,7 @@ fn local_steering_detour_exhausts_when_pivoting_or_tapering_without_progress() {
         -10.0,
         1.0,
         vec![0.0; 21 * 21],
-        vec![[0.22, -8.0, 0.32, 8.0, 0.0, 0.2]],
+        vec![[0.201, -8.0, 0.301, 8.0, 0.0, 0.2]],
         None,
     );
     world.enable_terrain_for_new_game(terrain, Vec3f::ZERO).unwrap();
@@ -208,7 +208,7 @@ fn local_steering_detour_exhausts_when_pivoting_or_tapering_without_progress() {
         HeadlessActionIds::APPROACH,
         ActionKind::Move,
         ActionTarget::new(Some(food), None),
-        0.35,
+        1.0,
     );
 
     let first = world.apply_command(&approach).unwrap();
