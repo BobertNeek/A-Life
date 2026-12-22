@@ -9388,7 +9388,7 @@ mod task_6_factorized_motor_tests {
         assert_ne!(world.entity(agent).unwrap().body_yaw, yaw_before);
         assert_rest_suppressed_with_active_success(&pivot, "pivot+rest");
 
-        // 4. Eat (unheld pickup) + Rest
+        // 4. Eat (unheld acquire + first bite) + Rest
         let (mut world, agent, food, _) = prepared_world();
         let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
         bundle.channels.push(make_cmd(
@@ -9398,7 +9398,8 @@ mod task_6_factorized_motor_tests {
             Vec3f::ZERO,
         ));
         let eat_pickup = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM_ID));
+        assert!(world.entity(food).unwrap().is_consumed());
+        assert_eq!(eat_pickup.joint.execution.contact, PhysicalContactKind::Consumed);
         assert_rest_suppressed_with_active_success(&eat_pickup, "eat-pickup+rest");
 
         // 5. Eat (held bite/consume) + Rest

@@ -175,6 +175,8 @@ fn mirrored_same_tick_approach_and_push_conceives_regardless_of_acting_order() {
     let gap = Vec3f::new(HEADLESS_MATING_RADIUS + 0.015, 0.0, 0.0);
     for (swap_sexes, lower_id_approaches) in [(false, true), (false, false), (true, true), (true, false)] {
         let (mut world, next_tick) = prepared_world(gap, COMPATIBILITY_FAMILY_ID);
+        let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
+        world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         if swap_sexes {
             set_pair_sexes(&mut world, Male, Female);
         }
@@ -259,10 +261,11 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
     // 1. Solid barrier between partners blocks both contact and conception.
     {
         let (mut world, next_tick) = prepared_world(gap, COMPATIBILITY_FAMILY_ID);
+        let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
+        world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.terrain = Some(terrain(vec![[0.55, -0.4, 0.75, 0.4, 0.0, 2.0]]));
         let tick = world.tick();
         let low_entity = world.agent_entity_id(MATERNAL_ID).unwrap();
-        let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
             .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)
@@ -281,12 +284,13 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         let entity = low.world_entity_id();
         let genome = low.genome().clone();
         let phenotype = low.phenotype().clone();
-        let juvenile_bio = alife_core::BiochemistryState::new(&phenotype, juvenile_tick).unwrap();
+        let juvenile_bio = alife_core::BiochemistryState::new_with_age(&phenotype, juvenile_tick, Tick::ZERO).unwrap();
         low = WorldOrganismRecord::new(MATERNAL_ID, entity, genome, phenotype, juvenile_bio, juvenile_tick).unwrap();
         low.birth_appearance = world.organism_registry().get(MATERNAL_ID).unwrap().birth_appearance();
         world.replace_organism_record_exact(low).unwrap();
         assert!(!world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().development.puberty_reached);
         let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
+        world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, juvenile_tick, 1), entity).unwrap();
         world
             .apply_registered_motor_bundle(
@@ -312,6 +316,7 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         let tick = world.tick();
         let low_entity = world.agent_entity_id(MATERNAL_ID).unwrap();
         let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
+        world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
             .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)
@@ -336,6 +341,7 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         let tick = world.tick();
         let low_entity = world.agent_entity_id(MATERNAL_ID).unwrap();
         let high_entity = world.agent_entity_id(PATERNAL_ID).unwrap();
+        world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
             .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)

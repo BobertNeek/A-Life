@@ -224,18 +224,15 @@ mod tests {
         assert_eq!(unknown_target.phase, ActionPhase::Attempt);
         assert_eq!(unknown_target.eat_failure, Some(EatFailureReason::MissingTarget));
 
-        // Successful pickup and bite record no eat_failure; repeating Eat on consumed food records TargetConsumed.
+        // Successful acquire-and-bite records no eat_failure; repeating Eat on consumed food records TargetConsumed.
         let eat_near = HeadlessWorldCommand::eat(ORGANISM, near_food).unwrap();
-        let pickup = world.apply_command(&eat_near).unwrap();
-        assert_eq!(pickup.phase, ActionPhase::Preparation);
-        assert_eq!(pickup.eat_failure, None);
-        assert_eq!(pickup.grip_transfers.len(), 1);
-        assert_eq!(pickup.grip_transfers[0].kind, GripTransferKind::Acquired);
-
         let meal = world.apply_command(&eat_near).unwrap();
         assert_eq!(meal.phase, ActionPhase::Completed);
         assert_eq!(meal.eat_failure, None);
         assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
+        assert_eq!(meal.grip_transfers.len(), 2);
+        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
+        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
 
         let already_eaten = world.apply_command(&eat_near).unwrap();
         assert_eq!(already_eaten.phase, ActionPhase::Attempt);
