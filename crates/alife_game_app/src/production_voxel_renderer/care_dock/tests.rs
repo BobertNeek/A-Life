@@ -50,6 +50,7 @@ pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResour
             preferences: Default::default(), selected_stable_id: None, source_save_path: String::new(),
             runtime_save_path: String::new(), created_world_save_path: String::new(), asset_manifest_path: String::new(),
             backend_descriptor: "UI-only fixture".into(), validation_receipt: String::new(),
+            speech_word_bindings_by_save: Default::default(),
         },
         animation_speed: 0.0, debug_mode: false, show_help: false, ui_settings_path: PathBuf::new(),
         source_save_path: PathBuf::new(), asset_root: PathBuf::new(), profile_id: profile, profile_budget: profile.budget(),

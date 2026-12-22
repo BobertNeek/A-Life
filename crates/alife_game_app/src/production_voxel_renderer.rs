@@ -1530,6 +1530,30 @@ impl Fvr05ProductionUxStateResource {
             }
         }
     }
+
+    #[cfg(feature = "gpu-runtime")]
+    pub(crate) fn persist_speech_word_bindings(
+        &mut self,
+        save_id: &str,
+        bindings: &[alife_core::SurfaceTokenBinding],
+    ) {
+        if save_id.trim().is_empty()
+            || crate::speech_presentation::validate_persisted_novel_bindings(bindings).is_err()
+        {
+            return;
+        }
+        let changed = if bindings.is_empty() {
+            self.settings.speech_word_bindings_by_save.remove(save_id).is_some()
+        } else if self.settings.speech_word_bindings_by_save.get(save_id).is_some_and(|p| p.as_slice() == bindings) {
+            false
+        } else {
+            self.settings.speech_word_bindings_by_save.insert(save_id.to_string(), bindings.to_vec());
+            true
+        };
+        if changed && !self.ui_settings_path.as_os_str().is_empty() {
+            let _ = self.settings.to_json_file(&self.ui_settings_path);
+        }
+    }
 }
 
 #[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
@@ -1661,7 +1685,9 @@ fn apply_production_runtime_load(world: &mut World) {
             current_ux.profile_id,
             population,
         )?;
+        let loaded_save_id = loaded.save.save_id.clone();
         let candidate_world = loaded.save.restore_headless_world()?;
+        let loaded_utterances = candidate_world.audible_utterances();
         let candidate_frame =
             LiveBrainPresentationFrameResource::from_authoritative_world(&candidate_world).map_err(|e| {
                 GameAppShellError::InvalidProductionFrontend {
@@ -1672,6 +1698,12 @@ fn apply_production_runtime_load(world: &mut World) {
         if current_ux.ui_settings_path.exists() {
             candidate_settings = Fvr05ProductionUxSettings::from_json_file(&current_ux.ui_settings_path)?;
             candidate_settings.refresh_runtime_context(&current_ux.settings);
+            for (sid, bindings) in &current_ux.settings.speech_word_bindings_by_save {
+                candidate_settings
+                    .speech_word_bindings_by_save
+                    .entry(sid.clone())
+                    .or_insert_with(|| bindings.clone());
+            }
             candidate_settings.validate()?;
         }
         let renderer_settings = Fvr03ProductionVoxelRendererSettings::for_profile(current_ux.profile_id);
@@ -1761,6 +1793,14 @@ fn apply_production_runtime_load(world: &mut World) {
                 ux.persist_ui_settings();
             }
             ux.last_error = None;
+        }
+        let saved_bindings = world
+            .resource::<Fvr05ProductionUxStateResource>()
+            .settings
+            .speech_word_bindings_by_save
+            .clone();
+        if let Some(mut conv) = world.get_resource_mut::<ProductionConversationLineageUiState>() {
+            conv.reset_after_runtime_load(&loaded_save_id, &saved_bindings, &loaded_utterances);
         }
         despawn_fvr04_runtime_scene(world);
         let assets = world.remove_resource::<Fvr04RuntimeSceneAssets>().expect("FVR04 scene assets validated");

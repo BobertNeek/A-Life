@@ -112,6 +112,9 @@ pub struct Fvr05ProductionUxSettings {
     pub asset_manifest_path: String,
     pub backend_descriptor: String,
     pub validation_receipt: String,
+    /// Trusted novel word bindings (`129..=192`) scoped by authoritative `save_id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub speech_word_bindings_by_save: std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +198,7 @@ impl Fvr05ProductionUxSettings {
                 save_metadata.voxel_visible_chunk_signatures,
                 save_metadata.voxel_stable_selection_refs
             ),
+            speech_word_bindings_by_save: std::collections::BTreeMap::new(),
         }
     }
 
@@ -226,6 +230,10 @@ impl Fvr05ProductionUxSettings {
             || !(0.10..=5.0).contains(&self.simulation_speed)
             || self.preferences.volumes.iter().any(|v| !(0.0..=1.0).contains(v))
             || non_empty.iter().any(|s| s.trim().is_empty())
+            || self.speech_word_bindings_by_save.iter().any(|(save_id, bindings)| {
+                save_id.trim().is_empty()
+                    || crate::speech_presentation::validate_persisted_novel_bindings(bindings).is_err()
+            })
         {
             return Err(invalid("invalid FVR05 production UX settings"));
         }

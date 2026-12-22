@@ -86,6 +86,8 @@ pub use production_voxel_frontend::*;
 mod player_settings;
 pub use player_settings::*;
 
+pub(crate) mod speech_presentation;
+
 #[cfg(feature = "foundation-training")]
 mod foundation_acquisition_rehearsal;
 #[cfg(feature = "foundation-training")]

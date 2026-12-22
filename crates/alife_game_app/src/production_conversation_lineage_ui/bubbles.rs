@@ -97,6 +97,7 @@ fn bubble_position(screen: Vec2, viewport: bevy::math::Rect, scale: f32) -> Opti
 fn sync_bubbles(
     mut any_visible: Local<bool>,
     ui_scale: Option<Res<bevy::ui::UiScale>>,
+    time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
     state: Res<ProductionConversationLineageUiState>,
     menu_state: Option<Res<menu::MenuState>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
@@ -120,32 +121,17 @@ fn sync_bubbles(
         if let (Some(rt), Some(map), Some((cam, cam_xf))) = (runtime.as_ref(), map.as_ref(), cameras.iter().next()) {
             let (viewport, scale, world) =
                 (cam.logical_viewport_rect(), ui_scale.as_deref().map_or(1.0, |s| s.0), rt.runtime.world());
-            let tick = world.tick().raw();
-            let mut active: Vec<_> = rt
-                .runtime
-                .active_utterances()
-                .into_iter()
-                .filter(|u| {
-                    u.source_kind == UtteranceSourceKind::Creature
-                        && !u.tokens.is_empty()
-                        && u.emitted_tick.raw() <= tick
-                        && u.expires_after_tick.raw() >= tick
-                        && state.narration.allows(u.utterance_id)
-                })
-                .collect();
-            active.sort_by(|a, b| {
-                b.emitted_tick
-                    .raw()
-                    .cmp(&a.emitted_tick.raw())
-                    .then_with(|| b.utterance_id.raw().cmp(&a.utterance_id.raw()))
-            });
+            let now = time.as_deref().map(|t| t.elapsed_secs());
+            let active = state.presentation.visible_bubbles(now, state.muted, state.narration);
             let mut seen = BTreeSet::new();
-            for u in active {
+            for b in active {
                 if entries.len() >= MAX_BUBBLES {
                     break;
                 }
-                let Some(sp) = u.speaker_id.filter(|s| seen.insert(s.raw())) else { continue };
-                let Some(rec) = world.organism_registry().get(sp).filter(|r| r.lifecycle().is_alive()) else {
+                if !seen.insert(b.speaker_id.raw()) {
+                    continue;
+                }
+                let Some(rec) = world.organism_registry().get(b.speaker_id).filter(|r| r.lifecycle().is_alive()) else {
                     continue;
                 };
                 let sid = rec.world_entity_id();
@@ -159,12 +145,12 @@ fn sync_bubbles(
                     continue;
                 };
                 let Some(pos) = viewport.and_then(|r| bubble_position(screen, r, scale)) else { continue };
-                let primary = format_raw_creature_tokens(&u.tokens, &state.bindings);
+                let primary = format_raw_creature_tokens(&b.tokens, &state.bindings);
                 if !primary.is_empty() {
                     let gloss = bubble_gloss(
                         state.rendered_translation_visible,
-                        state.last_creature_receipt.as_ref(),
-                        u.utterance_id,
+                        b.receipt.as_ref(),
+                        b.utterance_id,
                         &primary,
                     );
                     entries.push((pos, primary, gloss));

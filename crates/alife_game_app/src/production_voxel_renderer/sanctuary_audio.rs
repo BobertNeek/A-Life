@@ -45,7 +45,7 @@ pub(crate) enum AudioCue {
     CarePraise,
     CareScold,
     CareSlap,
-    #[cfg(any(feature = "gpu-runtime", test))]
+    #[cfg(test)]
     CreatureVoice {
         pitch_hz: u16,
         pan_tenths: i8,
@@ -59,7 +59,7 @@ impl AudioCue {
     pub(crate) const fn bus(self) -> AudioBus {
         match self {
             Self::UiClick | Self::UiNavigate | Self::UiConfirm | Self::UiBack | Self::UiToggle => AudioBus::Ui,
-            #[cfg(any(feature = "gpu-runtime", test))]
+            #[cfg(test)]
             Self::CreatureVoice { .. } => AudioBus::Voice,
             _ => AudioBus::Sfx,
         }
@@ -315,7 +315,7 @@ pub(crate) fn synthesize_cue(cue: AudioCue, spatial_enabled: bool) -> Arc<[f32]>
         AudioCue::CarePraise => render_segments(0.26, &[(0.0, 0.10, 523.25, 523.25, 0.28, 0.15, 0.0), (0.08, 0.10, 659.25, 659.25, 0.28, 0.15, 0.0), (0.16, 0.10, 783.99, 783.99, 0.28, 0.15, 0.0)]),
         AudioCue::CareScold => render_segments(0.18, &[(0.0, 0.17, 246.94, 174.61, 0.30, 0.30, 0.0)]),
         AudioCue::CareSlap => render_segments(0.12, &[(0.0, 0.11, 310.0, 130.0, 0.34, 0.35, 0.0)]),
-        #[cfg(any(feature = "gpu-runtime", test))]
+        #[cfg(test)]
         AudioCue::CreatureVoice { pitch_hz, pan_tenths } => {
             let (f0, pan) = (f32::from(pitch_hz.clamp(220, 1100)), sp(f32::from(pan_tenths.clamp(-10, 10)) / 10.0));
             render_segments(0.20, &[(0.0, 0.09, f0, f0 * 1.12, 0.28, 0.26, pan), (0.09, 0.10, f0 * 1.06, f0 * 0.94, 0.24, 0.22, pan)])

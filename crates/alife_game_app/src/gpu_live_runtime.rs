@@ -7714,6 +7714,28 @@ impl GpuLiveBrainRuntime {
         self.world.audible_utterances()
     }
 
+    /// Bitmask over the 64 `LearnedAliasDialect` novel token slots (`129..=192`) that are already
+    /// recorded in any resident creature's `LanguageGroundingLedger`, so UI speech translation
+    /// never reuses a learned token ID for an unrelated new word.
+    pub fn reserved_learned_alias_token_mask(&self) -> u64 {
+        let mut mask = 0_u64;
+        for resident in self.residents.values() {
+            for entry in resident.language_grounding.entries() {
+                let raw = entry.token.raw();
+                if (129..=192).contains(&raw) {
+                    mask |= 1_u64 << (raw - 129);
+                }
+            }
+            for receipt in resident.language_grounding.utterance_receipts_v2() {
+                let raw = receipt.token.raw();
+                if (129..=192).contains(&raw) {
+                    mask |= 1_u64 << (raw - 129);
+                }
+            }
+        }
+        mask
+    }
+
     /// Compact receipts from the most recently attempted world tick. Receipts
     /// contain generation and causal identity only, never weight payloads.
     pub fn last_learning_receipts(&self) -> &[GpuLearningReceipt] {

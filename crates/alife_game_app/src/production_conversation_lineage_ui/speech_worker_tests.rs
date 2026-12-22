@@ -208,3 +208,63 @@ fn worker_panic_is_reported_as_failure_without_losing_its_context() {
     assert_eq!(completion.result.unwrap_err(), "local SLM translation worker panicked");
     assert!(worker.active_key().is_none() && worker.poll().is_none());
 }
+
+#[test]
+fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_english() {
+    let creature_req = SpeechTranslationRequest::try_new(
+        UtteranceId::new(9).unwrap(),
+        None,
+        SpeechTranslationInput::CreatureTokens { tokens: vec![LanguageTokenId::new(1).unwrap()] },
+        alife_core::creature_english_vocabulary_bindings(),
+    )
+    .unwrap();
+    let SpeechTranslationJobContext::Player { runtime_identity, .. } =
+        synthetic_context("dual-lane", None, Vec3f::ZERO)
+    else {
+        unreachable!()
+    };
+    let creature_ctx = SpeechTranslationJobContext::Creature {
+        utterance_id: UtteranceId::new(9).unwrap(),
+        speaker_id: Some(OrganismId(1)),
+        emitted_tick: Tick::new(1),
+        tokens: vec![LanguageTokenId::new(1).unwrap()],
+        runtime_identity,
+    };
+    let mut worker = ProductionSpeechTranslationWorker::default();
+    let (mut creature_gate, creature_obs) = install_synthetic(&mut worker, false);
+    assert!(worker.start(&creature_req, creature_ctx).unwrap());
+    creature_obs.recv_timeout(WAIT_LIMIT).unwrap();
+
+    // Player speech starts immediately while creature translation is still blocked.
+    let player_req = SpeechTranslationRequest::try_new(
+        UtteranceId::new(1).unwrap(),
+        Some(OrganismId(1)),
+        SpeechTranslationInput::PlayerText { text: "Don't touch the hot fire!".into() },
+        alife_core::creature_english_vocabulary_bindings(),
+    )
+    .unwrap();
+    let (mut player_gate, player_obs) = install_synthetic(&mut worker, false);
+    assert!(worker.start(&player_req, synthetic_context("dual-lane", Some(OrganismId(1)), Vec3f::ZERO)).unwrap());
+    player_obs.recv_timeout(WAIT_LIMIT).unwrap();
+
+    player_gate.release();
+    let player_done = wait_completion(&mut worker);
+    assert!(matches!(player_done.context, SpeechTranslationJobContext::Player { .. }));
+    let (player_receipt, _) = player_done.result.unwrap();
+    assert_eq!(
+        player_receipt.literal_tokens,
+        vec![
+            LanguageTokenId::new(123).unwrap(),
+            LanguageTokenId::new(208).unwrap(),
+            LanguageTokenId::new(52).unwrap(),
+            LanguageTokenId::new(47).unwrap(),
+        ]
+    );
+    assert!(player_receipt.novel_tokens.is_empty());
+
+    creature_gate.release();
+    let creature_done = wait_completion(&mut worker);
+    assert!(matches!(creature_done.context, SpeechTranslationJobContext::Creature { .. }));
+    assert!(creature_done.result.is_ok());
+    assert!(worker.active_key().is_none() && worker.poll().is_none());
+}

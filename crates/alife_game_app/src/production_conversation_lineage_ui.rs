@@ -9,12 +9,12 @@ use std::{
 
 use alife_archive::{LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ResolvedFounder};
 use alife_core::{
-    basic_vocabulary_bindings, ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest,
-    BrainCapacityClass, BrainClassId, FoundationWeightAsset, FounderMode, FounderSelection, GenomeId,
-    LanguageCodebookV1, LineageId, MetricReading, N512FounderFoundationProjection, OrganismId, PassiveLifeStatistics,
-    PassiveMetricKind, PolicyBackend, ScaffoldContractError, SensorProfile, SpeechTranslationInput,
-    SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind,
-    Validate, Vec3f, WorldEntityId, SPEECH_TRANSLATION_MAX_BINDINGS,
+    ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest, BrainCapacityClass, BrainClassId,
+    FoundationWeightAsset, FounderMode, FounderSelection, GenomeId, LanguageCodebookV1, LanguageTokenId, LineageId,
+    MetricReading, N512FounderFoundationProjection, OrganismId, PassiveLifeStatistics, PassiveMetricKind,
+    PolicyBackend, ScaffoldContractError, SensorProfile, SpeechTranslationInput, SpeechTranslationReceipt,
+    SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Validate, Vec3f,
+    WorldEntityId,
 };
 use alife_semantic::{
     BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator, TranslationAssistance,
@@ -44,16 +44,23 @@ use crate::{
     },
     curated_founder_reset::CuratedFounderAgentInput,
     gpu_live_runtime::{CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent},
-    player_settings::{GameAction, SpeechFrequencySetting, SubtitlesMode},
+    player_settings::{GameAction, SubtitlesMode},
     production_voxel_renderer::{
-        care_dock, menu, sanctuary_audio,
+        care_dock, menu,
         settings_runtime::{self, PlayerSettingsState},
         ui_kit::{self, set_text_if_changed},
         ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
     },
+    speech_presentation::{
+        extract_persisted_novel_bindings, merge_novel_tokens, resolve_addressed_player_speech,
+        trusted_bindings_for_save, validate_creature_receipt, CreatureSpeechPresentationBuffer,
+        NarrationDisplayFrequency,
+    },
     BevyEntityMap, Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
     Fvr05ProductionUxStateResource, GameAppShellError, GpuLiveBrainRuntime, ProductionVoxelLaunchSummary,
 };
+#[cfg(test)]
+use crate::speech_presentation::named_addressee;
 
 mod bubbles;
 pub(crate) mod composer;
@@ -91,7 +98,13 @@ impl SpeechRuntimeIdentity {
 #[derive(Debug, Clone)]
 enum SpeechTranslationJobContext {
     Player { addressee: Option<OrganismId>, source_position: Vec3f, runtime_identity: SpeechRuntimeIdentity },
-    Creature { utterance_id: UtteranceId, speaker_id: Option<OrganismId>, runtime_identity: SpeechRuntimeIdentity },
+    Creature {
+        utterance_id: UtteranceId,
+        speaker_id: Option<OrganismId>,
+        emitted_tick: Tick,
+        tokens: Vec<LanguageTokenId>,
+        runtime_identity: SpeechRuntimeIdentity,
+    },
 }
 impl SpeechTranslationJobContext {
     const fn key(&self) -> SpeechTranslationJobKey {
@@ -121,20 +134,41 @@ type SyntheticSpeechTranslation =
 
 #[derive(Default)]
 pub(crate) struct ProductionSpeechTranslationWorker {
-    active: Option<ActiveSpeechTranslationJob>,
+    player_active: Option<ActiveSpeechTranslationJob>,
+    creature_active: Option<ActiveSpeechTranslationJob>,
     #[cfg(test)]
     synthetic_translation: Option<SyntheticSpeechTranslation>,
 }
 impl ProductionSpeechTranslationWorker {
+    #[cfg(test)]
     fn active_key(&self) -> Option<SpeechTranslationJobKey> {
-        self.active.as_ref().map(|j| j.context.key())
+        self.player_active.as_ref().or(self.creature_active.as_ref()).map(|j| j.context.key())
     }
+    fn active_creature_key(&self) -> Option<UtteranceId> {
+        self.creature_active.as_ref().and_then(|j| match j.context.key() {
+            SpeechTranslationJobKey::Creature(id) => Some(id),
+            SpeechTranslationJobKey::Player => None,
+        })
+    }
+    #[cfg(test)]
     fn start(
         &mut self,
         request: &SpeechTranslationRequest,
         context: SpeechTranslationJobContext,
     ) -> Result<bool, String> {
-        if self.active.is_some() {
+        self.start_with_reserved_mask(request, 0, context)
+    }
+    fn start_with_reserved_mask(
+        &mut self,
+        request: &SpeechTranslationRequest,
+        reserved_novel_mask: u64,
+        context: SpeechTranslationJobContext,
+    ) -> Result<bool, String> {
+        let slot = match context {
+            SpeechTranslationJobContext::Player { .. } => &mut self.player_active,
+            SpeechTranslationJobContext::Creature { .. } => &mut self.creature_active,
+        };
+        if slot.is_some() {
             return Ok(false);
         }
         let (request, worker_ctx) = (request.clone(), context.clone());
@@ -149,79 +183,32 @@ impl ProductionSpeechTranslationWorker {
                 }
                 SpeechTranslationJobCompletion {
                     context: worker_ctx,
-                    result: translate_speech_assisted_with_fallback(&request),
+                    result: translate_speech_assisted_with_fallback(&request, reserved_novel_mask),
                 }
             })
             .map_err(|e| format!("could not start local SLM translation: {e}"))?;
-        self.active = Some(ActiveSpeechTranslationJob { context, handle });
+        *slot = Some(ActiveSpeechTranslationJob { context, handle });
         Ok(true)
     }
     fn poll(&mut self) -> Option<SpeechTranslationJobCompletion> {
-        if !self.active.as_ref().is_some_and(|j| j.handle.is_finished()) {
-            return None;
+        for slot in [&mut self.player_active, &mut self.creature_active] {
+            if slot.as_ref().is_some_and(|j| j.handle.is_finished()) {
+                let job = slot.take().expect("finished job remains owned");
+                return Some(job.handle.join().unwrap_or_else(|_| SpeechTranslationJobCompletion {
+                    context: job.context,
+                    result: Err("local SLM translation worker panicked".into()),
+                }));
+            }
         }
-        let job = self.active.take().expect("finished job remains owned");
-        Some(job.handle.join().unwrap_or_else(|_| SpeechTranslationJobCompletion {
-            context: job.context,
-            result: Err("local SLM translation worker panicked".into()),
-        }))
+        None
     }
 }
 impl Drop for ProductionSpeechTranslationWorker {
     fn drop(&mut self) {
-        if let Some(job) = self.active.take() {
-            let _ = job.handle.join();
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum NarrationDisplayFrequency {
-    Off,
-    Sparse,
-    #[default]
-    Normal,
-    Frequent,
-}
-impl NarrationDisplayFrequency {
-    const fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Sparse,
-            Self::Sparse => Self::Normal,
-            Self::Normal => Self::Frequent,
-            Self::Frequent => Self::Off,
-        }
-    }
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Sparse => "sparse",
-            Self::Normal => "normal",
-            Self::Frequent => "frequent",
-        }
-    }
-    pub(super) const fn allows(self, id: UtteranceId) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Sparse => id.raw().is_multiple_of(4),
-            Self::Normal => id.raw().is_multiple_of(2),
-            Self::Frequent => true,
-        }
-    }
-    const fn from_setting(s: SpeechFrequencySetting) -> Self {
-        match s {
-            SpeechFrequencySetting::Off => Self::Off,
-            SpeechFrequencySetting::Sparse => Self::Sparse,
-            SpeechFrequencySetting::Normal => Self::Normal,
-            SpeechFrequencySetting::Frequent => Self::Frequent,
-        }
-    }
-    const fn to_setting(self) -> SpeechFrequencySetting {
-        match self {
-            Self::Off => SpeechFrequencySetting::Off,
-            Self::Sparse => SpeechFrequencySetting::Sparse,
-            Self::Normal => SpeechFrequencySetting::Normal,
-            Self::Frequent => SpeechFrequencySetting::Frequent,
+        for slot in [&mut self.player_active, &mut self.creature_active] {
+            if let Some(job) = slot.take() {
+                let _ = job.handle.join();
+            }
         }
     }
 }
@@ -608,6 +595,9 @@ pub struct ProductionConversationLineageUiState {
     slm_off: bool,
     developer_overlay: bool,
     bindings: Vec<SurfaceTokenBinding>,
+    active_save_id: Option<String>,
+    last_observed_tick: Option<Tick>,
+    pub(super) presentation: CreatureSpeechPresentationBuffer,
     pub(crate) last_player_emission: Option<(u64, Vec3f)>,
     last_player_receipt: Option<SpeechTranslationReceipt>,
     last_creature_receipt: Option<SpeechTranslationReceipt>,
@@ -633,16 +623,47 @@ pub struct ProductionConversationLineageUiState {
 
 impl ProductionConversationLineageUiState {
     pub(crate) fn new(summary: &ProductionVoxelLaunchSummary) -> Self {
+        let iface = &summary.player_settings.interface;
+        let save_id = summary.save_metadata.save_id.clone();
         Self {
-            rendered_translation_visible: true,
+            narration: NarrationDisplayFrequency::from_setting(iface.speech_frequency),
+            rendered_translation_visible: iface.subtitles_mode == SubtitlesMode::FullWithTranslation,
             raw_tokens_visible: summary.developer_overlay,
             slm_off: true,
             developer_overlay: summary.developer_overlay,
-            bindings: basic_vocabulary_bindings(),
+            bindings: trusted_bindings_for_save(&save_id, &summary.ui_settings.speech_word_bindings_by_save),
+            active_save_id: (!save_id.trim().is_empty()).then_some(save_id),
             status: "Lineage Library loads when opened".into(),
             lineage_root: default_lineage_root(),
             ..Default::default()
         }
+    }
+    pub(crate) fn reset_after_runtime_load(
+        &mut self,
+        save_id: &str,
+        saved_bindings_by_save: &std::collections::BTreeMap<String, Vec<SurfaceTokenBinding>>,
+        already_on_bus: &[alife_world::AudibleUtterance],
+    ) {
+        self.input_open = false;
+        self.naming = None;
+        self.name_pointer_capture = false;
+        self.input_capture_held = false;
+        self.input_help_open = false;
+        self.input_cue = SpeechInputCue::None;
+        self.input_error = None;
+        self.input.clear();
+        self.last_player_emission = None;
+        self.last_player_receipt = None;
+        self.last_creature_receipt = None;
+        self.last_creature_utterance_id = None;
+        self.last_creature_speaker = None;
+        self.creature_utterance_active = false;
+        self.habitat_focus_id = None;
+        self.habitat_partner_id = None;
+        self.last_observed_tick = None;
+        self.active_save_id = (!save_id.trim().is_empty()).then(|| save_id.to_string());
+        self.bindings = trusted_bindings_for_save(save_id, saved_bindings_by_save);
+        self.presentation.reset_for_reload(already_on_bus);
     }
     pub const fn blocks_world_shortcuts(&self) -> bool {
         self.captures_menu_input() || self.name_pointer_capture
@@ -654,12 +675,7 @@ impl ProductionConversationLineageUiState {
         self.input_cue
     }
     pub(crate) fn active_subtitle_receipt(&self) -> Option<(Option<OrganismId>, &SpeechTranslationReceipt)> {
-        if !self.creature_utterance_active
-            || !self.last_creature_utterance_id.is_none_or(|id| self.narration.allows(id))
-        {
-            return None;
-        }
-        self.last_creature_receipt.as_ref().map(|r| (self.last_creature_speaker, r))
+        self.presentation.active_subtitle_receipt(self.muted, self.narration)
     }
     pub(crate) fn open_player_speech_input(&mut self) {
         self.naming = None;
@@ -1321,7 +1337,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     mut key_messages: MessageReader<KeyboardInput>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
-    ux: Res<Fvr05ProductionUxStateResource>,
+    mut ux: ResMut<Fvr05ProductionUxStateResource>,
     menu: Option<Res<menu::MenuState>>,
     dock: Option<Res<care_dock::State>>,
     mut settings: Option<ResMut<PlayerSettingsState>>,
@@ -1331,6 +1347,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut composer_input: ResMut<composer::InputState>,
     mut state: ResMut<ProductionConversationLineageUiState>,
+    time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
 ) {
     if let Some(ref ps) = settings {
         if ps.is_changed() {
@@ -1421,8 +1438,16 @@ pub(crate) fn handle_production_conversation_lineage_input(
         return;
     }
     if edit_player_speech_input(&mut state, &keyboard, key_messages.read(), pointer) {
-        if let Err(e) = send_player_speech(&selection, &creatures, &mut runtime.runtime, &mut speech_worker, &mut state)
-        {
+        let now_secs = time.as_deref().map_or(0.0, |t| t.elapsed_secs());
+        if let Err(e) = send_player_speech(
+            &selection,
+            &creatures,
+            &mut runtime.runtime,
+            &mut speech_worker,
+            &mut state,
+            Some(&mut *ux),
+            now_secs,
+        ) {
             state.input_cue = SpeechInputCue::Failed;
             state.status = format!("Player speech failed: {e}");
         }
@@ -1549,10 +1574,12 @@ fn send_player_speech(
     runtime: &mut GpuLiveBrainRuntime,
     worker: &mut ProductionSpeechTranslationWorker,
     state: &mut ProductionConversationLineageUiState,
+    ux: Option<&mut Fvr05ProductionUxStateResource>,
+    now_secs: f32,
 ) -> Result<(), GameAppShellError> {
-    let text = state.input.trim().to_string();
-    let explicit = match named_addressee(&text, runtime.world()) {
-        Ok(a) => a,
+    let raw_text = state.input.trim().to_string();
+    let (explicit, text) = match resolve_addressed_player_speech(&raw_text, runtime.world()) {
+        Ok(resolved) => resolved,
         Err(msg) => {
             state.input_cue = SpeechInputCue::Failed;
             state.input_error = Some(msg);
@@ -1570,6 +1597,7 @@ fn send_player_speech(
             return Ok(());
         }
     };
+    let reserved_mask = runtime.reserved_learned_alias_token_mask();
     let req = SpeechTranslationRequest::try_new(
         UtteranceId::new(1)?,
         addressee,
@@ -1582,25 +1610,27 @@ fn send_player_speech(
             source_position: pos,
             runtime_identity: SpeechRuntimeIdentity::capture(runtime)?,
         };
-        match worker.start(&req, ctx) {
+        match worker.start_with_reserved_mask(&req, reserved_mask, ctx) {
             Ok(true) => {
                 state.accept_player_speech_translation();
                 return Ok(());
             }
             Ok(false) => {
                 state.input_cue = SpeechInputCue::Failed;
-                state.status = "Local SLM translation is busy; speech was not emitted".into();
+                state.status = "Local SLM player speech translation is busy; speech was not emitted".into();
                 return Ok(());
             }
             Err(e) => {
                 return complete_player_speech(
                     runtime,
                     state,
+                    ux,
                     addressee,
                     pos,
-                    translate_speech_unaided(&req)?,
+                    translate_speech_unaided_with_reserved_mask(&req, reserved_mask)?,
                     PlayerSpeechCompletionOrigin::Inline,
                     Some(format!("Local SLM worker failed to start ({e}); used bounded unaided translation")),
+                    now_secs,
                 )
             }
         }
@@ -1608,11 +1638,13 @@ fn send_player_speech(
     complete_player_speech(
         runtime,
         state,
+        ux,
         addressee,
         pos,
-        translate_speech_unaided(&req)?,
+        translate_speech_unaided_with_reserved_mask(&req, reserved_mask)?,
         PlayerSpeechCompletionOrigin::Inline,
         None,
+        now_secs,
     )
 }
 
@@ -1644,26 +1676,33 @@ fn player_speech_position(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_player_speech(
     rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
+    ux: Option<&mut Fvr05ProductionUxStateResource>,
     addressee: Option<OrganismId>,
     pos: Vec3f,
     mut receipt: SpeechTranslationReceipt,
     origin: PlayerSpeechCompletionOrigin,
     warning: Option<String>,
+    now_secs: f32,
 ) -> Result<(), GameAppShellError> {
     let audible = rt.emit_player_tokens(addressee, pos, receipt.literal_tokens.clone())?;
     receipt.utterance_id = audible.utterance_id;
     receipt.validate_contract()?;
-    for novel in &receipt.novel_tokens {
-        if state.bindings.len() >= SPEECH_TRANSLATION_MAX_BINDINGS {
-            break;
-        }
-        if !state.bindings.iter().any(|b| b.token == novel.token) {
-            state.bindings.push(SurfaceTokenBinding::try_new(&novel.surface, novel.token)?);
+    let reserved_mask = rt.reserved_learned_alias_token_mask();
+    if merge_novel_tokens(&mut state.bindings, &receipt.novel_tokens, reserved_mask) {
+        let save_id = rt
+            .live_save_authority_view()
+            .ok()
+            .map(|a| a.save_id)
+            .or_else(|| state.active_save_id.clone());
+        if let (Some(ux), Some(save_id)) = (ux, save_id) {
+            ux.persist_speech_word_bindings(&save_id, &extract_persisted_novel_bindings(&state.bindings));
         }
     }
+    state.presentation.note_player_speech(now_secs);
     state.last_player_emission = Some((audible.utterance_id.raw(), audible.source_position));
     state.last_player_receipt = Some(receipt);
     state.complete_player_speech_input(origin);
@@ -1676,38 +1715,6 @@ fn complete_player_speech(
     Ok(())
 }
 
-fn named_addressee(text: &str, world: &HeadlessWorld) -> Result<Option<OrganismId>, &'static str> {
-    let norm = text.trim().to_lowercase();
-    let matches: BTreeSet<_> = world
-        .object_snapshot_map()
-        .values()
-        .filter(|o| o.kind == WorldObjectKind::Agent && !o.consumed)
-        .filter_map(|o| {
-            let org = o.organism_id?;
-            if world
-                .organism_registry()
-                .get(org)
-                .is_some_and(|r| !r.lifecycle().is_alive() || r.world_entity_id() != o.id)
-            {
-                return None;
-            }
-            [o.label.to_lowercase(), format!("creature {}", org.raw())]
-                .into_iter()
-                .any(|lbl| {
-                    norm == lbl
-                        || norm
-                            .strip_prefix(&lbl)
-                            .is_some_and(|r| r.chars().next().is_some_and(|c| matches!(c, ',' | ':' | ' ')))
-                })
-                .then_some(org.raw())
-        })
-        .collect();
-    match matches.len() {
-        0 => Ok(None), 1 => Ok(matches.into_iter().next().map(OrganismId)),
-        _ => Err("Speech failed: that name matches more than one individual. Use a unique name or select one and omit the name."),
-    }
-}
-
 fn selected_organism(
     sel: &Fvr03ProductionVoxelSelectionResource,
     creatures: &Fvr04ProductionCreatureSceneResource,
@@ -1717,100 +1724,161 @@ fn selected_organism(
         .map(|s| s.organism_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_creature_receipt(
     state: &mut ProductionConversationLineageUiState,
-    audio: &mut Option<ResMut<sanctuary_audio::AudioEventQueue>>,
-    id: UtteranceId,
     speaker: Option<OrganismId>,
+    id: UtteranceId,
+    emitted_tick: Tick,
+    tokens: Vec<LanguageTokenId>,
     receipt: SpeechTranslationReceipt,
-) {
-    state.last_creature_utterance_id = Some(id);
-    state.last_creature_speaker = speaker;
-    state.last_creature_receipt = Some(receipt);
-    if let Some(q) = audio.as_deref_mut() {
-        let seed = id.raw() ^ speaker.map_or(0, |s| s.raw().wrapping_mul(31));
-        q.push(sanctuary_audio::AudioCue::CreatureVoice {
-            pitch_hz: 320 + ((seed % 7) as u16) * 55,
-            pan_tenths: ((seed % 9) as i8) - 4,
-        });
+    now_secs: f32,
+    is_speaker_alive: bool,
+    refresh_duration: bool,
+) -> bool {
+    let Some(sp) = speaker else {
+        return false;
+    };
+    let attached = state.presentation.attach_receipt(
+        sp,
+        id,
+        emitted_tick,
+        tokens,
+        receipt.clone(),
+        now_secs,
+        is_speaker_alive,
+        refresh_duration,
+    );
+    if !attached {
+        return false;
     }
+    state.last_creature_utterance_id = Some(id);
+    state.last_creature_speaker = Some(sp);
+    state.last_creature_receipt = Some(receipt);
+    state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
+    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_creature_speech_receipt(
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
     frame: Res<LiveBrainPresentationFrameResource>,
+    selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    creatures: Option<Res<Fvr04ProductionCreatureSceneResource>>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
     mut worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
-    mut audio: Option<ResMut<sanctuary_audio::AudioEventQueue>>,
 ) {
+    let now_secs = time.as_deref().map_or(0.0, |t| t.elapsed_secs());
+    let world = runtime.runtime.world();
+    let is_alive = |sp: OrganismId| world.organism_registry().get(sp).is_some_and(|r| r.lifecycle().is_alive());
+
+    // Guard against reload/rollback contamination even if runtime replacement occurred outside the menu hook.
+    let current_save_id = runtime.runtime.live_save_authority_view().ok().map(|a| a.save_id);
+    let current_tick = world.tick();
+    let save_changed =
+        current_save_id.is_some() && state.active_save_id.is_some() && current_save_id != state.active_save_id;
+    let tick_rewound = state.last_observed_tick.is_some_and(|prev| current_tick < prev);
+    if save_changed || tick_rewound {
+        let empty = std::collections::BTreeMap::new();
+        let saved_map = ux.as_deref().map_or(&empty, |u| &u.settings.speech_word_bindings_by_save);
+        state.reset_after_runtime_load(
+            current_save_id.as_deref().unwrap_or(""),
+            saved_map,
+            &runtime.runtime.active_utterances(),
+        );
+        state.last_observed_tick = Some(current_tick);
+        return;
+    }
+
+    // Prune expired human-readable bubbles every frame, even while paused.
+    if state.presentation.needs_prune(now_secs, is_alive) {
+        state.presentation.prune(now_secs, is_alive);
+        state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
+    }
     if !frame.is_changed() {
         return;
     }
-    let Some(u) = runtime
-        .runtime
-        .active_utterances()
-        .into_iter()
-        .filter(|u| u.source_kind == UtteranceSourceKind::Creature)
-        .max_by_key(|u| u.utterance_id.raw())
-    else {
-        if state.creature_utterance_active {
-            state.creature_utterance_active = false;
-        }
-        return;
-    };
-    if !state.creature_utterance_active {
-        state.creature_utterance_active = true;
+    if state.last_observed_tick != Some(current_tick) {
+        state.last_observed_tick = Some(current_tick);
     }
-    if state.last_creature_utterance_id == Some(u.utterance_id)
-        || (!state.slm_off && worker.active_key() == Some(SpeechTranslationJobKey::Creature(u.utterance_id)))
-    {
+    let utterances = runtime.runtime.active_utterances();
+    let has_unseen_creature = utterances.iter().any(|u| {
+        u.source_kind == UtteranceSourceKind::Creature
+            && !u.tokens.is_empty()
+            && !state.presentation.is_seen(u.utterance_id)
+    });
+    if !has_unseen_creature {
         return;
     }
-    let req = match SpeechTranslationRequest::try_new(
-        u.utterance_id,
-        u.addressee,
-        SpeechTranslationInput::CreatureTokens { tokens: u.tokens },
-        state.bindings.clone(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            state.status = format!("Creature speech translation failed: {e}");
-            return;
-        }
-    };
-    if !state.slm_off {
-        let runtime_identity = match SpeechRuntimeIdentity::capture(&runtime.runtime) {
-            Ok(identity) => identity,
-            Err(error) => {
-                state.status = format!("Creature speech authority unavailable: {error}");
-                return;
+    let selected =
+        selection.as_deref().zip(creatures.as_deref()).and_then(|(sel, cr)| selected_organism(sel, cr));
+    let state = &mut *state;
+    let accepted = state.presentation.ingest_world_utterances(
+        &utterances,
+        now_secs,
+        state.narration,
+        selected,
+        is_alive,
+    );
+    state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
+    for u in accepted {
+        let req = match SpeechTranslationRequest::try_new(
+            u.utterance_id,
+            u.addressee,
+            SpeechTranslationInput::CreatureTokens { tokens: u.tokens.clone() },
+            state.bindings.clone(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                state.status = format!("Creature speech translation failed: {e}");
+                continue;
             }
         };
-        let ctx = SpeechTranslationJobContext::Creature {
-            utterance_id: u.utterance_id,
-            speaker_id: u.speaker_id,
-            runtime_identity,
-        };
-        match worker.start(&req, ctx) {
-            Ok(true) => state.status = "Translating creature speech".into(),
-            Ok(false) => {}
-            Err(e) => match translate_speech_unaided(&req) {
-                Ok(r) => {
-                    record_creature_receipt(&mut state, &mut audio, u.utterance_id, u.speaker_id, r);
+        // Immediately attach bounded unaided rendering so the reply is readable even before/without SLM.
+        match translate_speech_unaided(&req) {
+            Ok(r) => {
+                if validate_creature_receipt(&r, u.utterance_id, &u.tokens, &state.bindings).is_ok() {
+                    record_creature_receipt(
+                        state,
+                        u.speaker_id,
+                        u.utterance_id,
+                        u.emitted_tick,
+                        u.tokens.clone(),
+                        r,
+                        now_secs,
+                        true,
+                        false,
+                    );
+                }
+            }
+            Err(e) => state.status = format!("Creature speech translation failed: {e}"),
+        }
+        if !state.slm_off && worker.active_creature_key() != Some(u.utterance_id) {
+            let runtime_identity = match SpeechRuntimeIdentity::capture(&runtime.runtime) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    state.status = format!("Creature speech authority unavailable: {error}");
+                    continue;
+                }
+            };
+            let ctx = SpeechTranslationJobContext::Creature {
+                utterance_id: u.utterance_id,
+                speaker_id: u.speaker_id,
+                emitted_tick: u.emitted_tick,
+                tokens: u.tokens,
+                runtime_identity,
+            };
+            match worker.start_with_reserved_mask(&req, 0, ctx) {
+                Ok(true) => state.status = "Translating creature speech".into(),
+                Ok(false) => {}
+                Err(e) => {
                     state.status =
                         format!("Creature SLM worker failed to start ({e}); used bounded unaided translation");
                 }
-                Err(fb) => {
-                    state.status =
-                        format!("Creature SLM translation could not start ({e}); bounded fallback failed: {fb}")
-                }
-            },
+            }
         }
-        return;
-    }
-    match translate_speech_unaided(&req) {
-        Ok(r) => record_creature_receipt(&mut state, &mut audio, u.utterance_id, u.speaker_id, r),
-        Err(e) => state.status = format!("Creature speech translation failed: {e}"),
     }
 }
 
@@ -1818,67 +1886,100 @@ fn poll_speech_translation_worker(
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
     mut worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
-    mut audio: Option<ResMut<sanctuary_audio::AudioEventQueue>>,
+    mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
 ) {
-    let Some(SpeechTranslationJobCompletion { context, result }) = worker.poll() else { return };
-    if !context.runtime_identity().still_matches(&runtime.runtime) {
-        if matches!(context, SpeechTranslationJobContext::Player { .. }) {
-            state.input_cue = SpeechInputCue::Unavailable;
+    let now_secs = time.as_deref().map_or(0.0, |t| t.elapsed_secs());
+    while let Some(SpeechTranslationJobCompletion { context, result }) = worker.poll() {
+        if !context.runtime_identity().still_matches(&runtime.runtime) {
+            if matches!(context, SpeechTranslationJobContext::Player { .. }) {
+                state.input_cue = SpeechInputCue::Unavailable;
+            }
+            state.status = "Discarded stale speech translation after runtime replacement".into();
+            continue;
         }
-        state.status = "Discarded stale speech translation after runtime replacement".into();
-        return;
-    }
-    match (context, result) {
-        (SpeechTranslationJobContext::Player { addressee, source_position, .. }, Ok((r, w))) => {
-            if let Err(e) = complete_player_speech(
-                &mut runtime.runtime,
-                &mut state,
-                addressee,
-                source_position,
-                r,
-                PlayerSpeechCompletionOrigin::Worker,
-                w,
-            ) {
+        match (context, result) {
+            (SpeechTranslationJobContext::Player { addressee, source_position, .. }, Ok((r, w))) => {
+                if let Err(e) = complete_player_speech(
+                    &mut runtime.runtime,
+                    &mut state,
+                    ux.as_deref_mut(),
+                    addressee,
+                    source_position,
+                    r,
+                    PlayerSpeechCompletionOrigin::Worker,
+                    w,
+                    now_secs,
+                ) {
+                    state.input_cue = SpeechInputCue::Failed;
+                    state.status = format!("Player speech failed after translation: {e}");
+                }
+            }
+            (
+                SpeechTranslationJobContext::Creature { utterance_id, speaker_id, emitted_tick, tokens, .. },
+                Ok((r, w)),
+            ) => {
+                if let Err(err) = validate_creature_receipt(&r, utterance_id, &tokens, &state.bindings) {
+                    state.status = format!("Rejected untrusted creature speech translation: {err}");
+                    continue;
+                }
+                let is_alive = speaker_id.is_some_and(|sp| {
+                    runtime.runtime.world().organism_registry().get(sp).is_some_and(|rec| rec.lifecycle().is_alive())
+                });
+                if record_creature_receipt(
+                    &mut state,
+                    speaker_id,
+                    utterance_id,
+                    emitted_tick,
+                    tokens,
+                    r,
+                    now_secs,
+                    is_alive,
+                    true,
+                ) {
+                    state.status = w.unwrap_or_else(|| "Creature speech translated".into());
+                } else {
+                    state.status = "Discarded superseded creature speech translation".into();
+                }
+            }
+            (SpeechTranslationJobContext::Player { .. }, Err(e)) => {
                 state.input_cue = SpeechInputCue::Failed;
-                state.status = format!("Player speech failed after translation: {e}");
+                state.status = format!("Player SLM translation failed; speech was not emitted: {e}");
             }
-        }
-        (SpeechTranslationJobContext::Creature { utterance_id, speaker_id, .. }, Ok((r, w))) => {
-            if !runtime.runtime.active_utterances().iter().any(|u| u.utterance_id == utterance_id) {
-                state.creature_utterance_active = false;
-                state.status = "Discarded expired creature speech translation".into();
-                return;
+            (SpeechTranslationJobContext::Creature { .. }, Err(e)) => {
+                state.status = format!("Creature SLM translation failed: {e}")
             }
-            record_creature_receipt(&mut state, &mut audio, utterance_id, speaker_id, r);
-            state.status = w.unwrap_or_else(|| "Creature speech translated".into());
-        }
-        (SpeechTranslationJobContext::Player { .. }, Err(e)) => {
-            state.input_cue = SpeechInputCue::Failed;
-            state.status = format!("Player SLM translation failed; speech was not emitted: {e}");
-        }
-        (SpeechTranslationJobContext::Creature { .. }, Err(e)) => {
-            state.status = format!("Creature SLM translation failed: {e}")
         }
     }
 }
 
 fn translate_speech_unaided(req: &SpeechTranslationRequest) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
-    BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)?.translate(req)
+    translate_speech_unaided_with_reserved_mask(req, 0)
+}
+
+fn translate_speech_unaided_with_reserved_mask(
+    req: &SpeechTranslationRequest,
+    reserved_novel_mask: u64,
+) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)?
+        .translate_natural_english_with_reserved_mask(req, reserved_novel_mask)
 }
 
 fn translate_speech_assisted_with_fallback(
     req: &SpeechTranslationRequest,
+    reserved_novel_mask: u64,
 ) -> Result<(SpeechTranslationReceipt, Option<String>), String> {
     match LlamaCppSpeechTranslator::new(LlamaCppSpeechTranslationConfig {
         timeout_ms: SLM_TRANSLATION_TIMEOUT_MS,
         ..default()
     })
     .map_err(|e| format!("invalid local SLM configuration: {e:?}"))
-    .and_then(|t| t.translate(req))
+    .and_then(|t| t.translate_with_reserved_mask(req, reserved_novel_mask))
     {
         Ok(r) => Ok((r, None)),
         Err(e) => Ok((
-            translate_speech_unaided(req).map_err(|fb| format!("{e}; bounded fallback failed: {fb:?}"))?,
+            translate_speech_unaided_with_reserved_mask(req, reserved_novel_mask)
+                .map_err(|fb| format!("{e}; bounded fallback failed: {fb:?}"))?,
             Some(format!("Local SLM failed ({e}); used bounded unaided translation")),
         )),
     }
@@ -2176,21 +2277,21 @@ fn sync_production_conversation_lineage_ui(
         }
     }
     for (mut text, mut xf, mut vis) in &mut panels.p3() {
-        let receipt = state.last_creature_receipt.as_ref();
-        let pos = state
-            .last_creature_speaker
+        let Some((speaker, r)) = state.active_subtitle_receipt() else {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let pos = speaker
             .and_then(|sp| creatures.expression_buffer.iter().find(|s| s.organism_id == sp).map(|s| s.stable_id))
             .and_then(|id| {
                 let (r, p) = roots.get(map.as_ref()?.bevy_entity(id)?).ok()?;
                 (r.stable_id == id).then_some(p.translation)
             });
-        let allowed = state.last_creature_utterance_id.is_some_and(|id| state.narration.allows(id));
-        if state.muted || !state.creature_utterance_active || !allowed || receipt.is_none() || pos.is_none() {
+        let Some(pos) = pos else {
             vis.set_if_neq(Visibility::Hidden);
             continue;
-        }
+        };
         if changed || text.0.is_empty() || *vis == Visibility::Hidden {
-            let r = receipt.unwrap();
             let mut next = if state.rendered_translation_visible {
                 format!("{}\n{}", r.literal_text, r.rendered_text)
             } else {
@@ -2207,7 +2308,7 @@ fn sync_production_conversation_lineage_ui(
                 text.0 = next;
             }
         }
-        let next_pos = pos.unwrap() + Vec3::Y * 1.95;
+        let next_pos = pos + Vec3::Y * 1.95;
         if xf.translation != next_pos {
             xf.translation = next_pos;
         }
@@ -2543,8 +2644,8 @@ mod tests {
     };
     use alife_archive::GeneticArchiveInput;
     use alife_core::{
-        BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity, LanguageTokenId, NormalizedScalar,
-        PhenotypeHash, LEGACY_NANO512_V1_COORDINATE_SEED,
+        BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity, NormalizedScalar, PhenotypeHash,
+        LEGACY_NANO512_V1_COORDINATE_SEED,
     };
     use alife_world::{
         HabitatBreedingKind, HeadlessScenarioBuilder, LocomotionLimits, StableVoxelObjectRef, TerrainData,
