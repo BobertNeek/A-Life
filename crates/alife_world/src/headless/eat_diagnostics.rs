@@ -325,7 +325,18 @@ mod tests {
             .apply_command(&command(ORGANISM, HeadlessActionIds::GRAB, ActionKind::Hold, Some(ball)))
             .unwrap();
         assert!(grab_ball.execution.succeeded);
-        hand_world.spawn_toy("crowd-toy", Vec3f::ZERO, false).unwrap();
+        hand_world
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: "crowd-prop".to_string(),
+                kind: WorldObjectKind::Token,
+                organism_id: None,
+                position: Vec3f::ZERO,
+                nutrition: 0.0,
+                hazard_pain: 0.0,
+                radius: 1.05,
+                token_id: Some(99),
+            })
+            .unwrap();
         let hand_fail = hand_world.apply_command(&HeadlessWorldCommand::eat(ORGANISM, meal).unwrap()).unwrap();
         assert_eq!(hand_fail.phase, ActionPhase::Attempt);
         assert_eq!(hand_fail.eat_failure, Some(EatFailureReason::HandPlacementBlocked));

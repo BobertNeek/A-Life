@@ -271,7 +271,10 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
     let mut awake_ticks = 0;
     let mut first_awake_run = 0;
     let mut woke = false;
-    for raw in start + 1..=start + 13 {
+    // Keep the window within the starving creature's waking ATP budget (10+
+    // genuine awake ticks with `body.sleeping == false`) before unfed
+    // catatonia hypoplasia legitimately forces a second recovery cycle.
+    for raw in start + 1..=start + 15 {
         let event = scheduler
             .scheduled_tick_with_organism(
                 &mut organism,

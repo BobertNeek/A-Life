@@ -328,14 +328,21 @@ impl HeadlessWorld {
         }
         let body_radius = self.locomotion_body_radius();
         let reach = (body_radius + object.radius + 0.05).clamp(CARRY_GRIP_DISTANCE, EAT_RADIUS);
-        let ring = [0.0_f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0].into_iter().map(|degrees| {
-            let yaw = agent.body_yaw + degrees.to_radians();
-            add(agent.position, Vec3f::new(yaw.cos() * reach, 0.0, yaw.sin() * reach))
-        });
-        // The ground anchor beneath the actor is a valid last local candidate.
-        // Contact radii are not mesh volumes: ordinary carry already overlaps
-        // the carrier, and its newly carried target vacates its old ground slot.
-        ring.chain(std::iter::once(agent.position))
+        let outer_reach = (EAT_RADIUS - 0.10).clamp(reach, EAT_RADIUS);
+        let angles = [0.0_f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0];
+        let ring = move |radius: f32| {
+            angles.into_iter().map(move |degrees| {
+                let yaw = agent.body_yaw + degrees.to_radians();
+                add(agent.position, Vec3f::new(yaw.cos() * radius, 0.0, yaw.sin() * radius))
+            })
+        };
+        let outer = (outer_reach > reach + 0.05).then(|| ring(outer_reach)).into_iter().flatten();
+        // Prefer comfortable arm's-length placement, then extended reach within
+        // EAT_RADIUS when standing over a large nearby item (e.g., nursery food),
+        // and fall back to the ground anchor beneath the actor last.
+        ring(reach)
+            .chain(outer)
+            .chain(std::iter::once(agent.position))
             .find_map(|position| self.supported_hand_placement(agent.id, object, acquiring, position))
     }
     fn is_island_egg(&self, id: WorldEntityId) -> bool {
@@ -385,8 +392,8 @@ impl HeadlessWorld {
         }
         // Keep the existing conservative spacing for unrelated items/peers.
         // This is placement policy, not a new universal hard-sphere model:
-        // the carrier, atomically acquired target, and a deployed nest bed for
-        // an egg are the only exceptions.
+        // the carrier, atomically acquired target, and a deployed nest bed or
+        // egg incubator cradle for an egg are the only exceptions.
         if self.objects.values().any(|other| {
             other.id != object.id
                 && other.id != agent
@@ -396,9 +403,13 @@ impl HeadlessWorld {
                 && other.kind != WorldObjectKind::PressurePlate
                 && !(placing_egg
                     && other.carried_by.is_none()
-                    && self
-                        .island_care(other.id)
-                        .is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::Nest))
+                    && self.island_care(other.id).is_some_and(|care| {
+                        matches!(
+                            care.kind,
+                            crate::island_dressing::IslandCareKind::Nest
+                                | crate::island_dressing::IslandCareKind::Incubator
+                        )
+                    }))
                 && distance(other.position, position) <= other.radius + object.radius
         }) {
             return None;
