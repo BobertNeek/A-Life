@@ -1519,32 +1519,52 @@ impl HeadlessWorld {
         source: Vec3f,
         kind: crate::PlayerInteractionV1,
     ) -> Result<crate::PlayerInteractionQueueOutcomeV1, ScaffoldContractError> {
-        let praise = kind.is_social();
+        let social = kind.is_social();
         source.validate()?;
         let record = self.organism_registry.get(organism).ok_or(ScaffoldContractError::InvalidId)?;
         let body = self.objects.get(&record.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let reach = if praise { HEADLESS_VISION_RADIUS } else { HEADLESS_CONTACT_RADIUS };
+        let dist = distance(source, body.position);
+        let reach = if social { DEFAULT_HEARING_RADIUS } else { HEADLESS_CONTACT_RADIUS };
         if !record.lifecycle().is_alive()
-            || distance(source, body.position) > reach
-            || if praise {
-                self.blocking_object_between(source, body.position, None).is_some()
-            } else {
-                !self.physical_contact_reachable(source, body.position)
-            }
+            || dist > reach
+            || (!social && !self.physical_contact_reachable(source, body.position))
         {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
-        // New vocal disapproval reaches biology only through actual hearing.
-        // Zero hearing is an accepted but unperceived input, not psychic stress.
-        let received_social = record.embodiment().sensor_gain(SensorCapability::Hearing).clamp(0.0, 1.0);
-        if kind == crate::PlayerInteractionV1::Scold && received_social == 0.0 {
+        // Non-damaging care is not consciously received while sleeping; real
+        // physical damage (Slap) still arrives.
+        if !kind.is_damaging() && record.biochemistry().body.sleeping {
             return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
+        }
+        if social {
+            // Both vocal praise and vocal scold reach biology only through
+            // actual spatial hearing. Zero received hearing is an accepted
+            // but unperceived input, never psychic reward or stress.
+            let hearing_gain = record.embodiment().sensor_gain(SensorCapability::Hearing).clamp(0.0, 1.0);
+            let distance_gain = (1.0 - dist / DEFAULT_HEARING_RADIUS).clamp(0.0, 1.0);
+            let received_social = (hearing_gain * distance_gain).clamp(0.0, 1.0);
+            if received_social == 0.0 {
+                return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
+            }
+            let event = self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero);
+            match kind {
+                crate::PlayerInteractionV1::Praise => event.player_reward = received_social,
+                crate::PlayerInteractionV1::Scold => event.social_disapproval_v1 = received_social,
+                _ => unreachable!(),
+            }
+            return Ok(crate::PlayerInteractionQueueOutcomeV1::Queued);
+        }
+        if kind == crate::PlayerInteractionV1::Pet {
+            let touch_gain = record.embodiment().sensor_gain(SensorCapability::Touch).clamp(0.0, 1.0);
+            if touch_gain == 0.0 {
+                return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
+            }
+            let event = self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero);
+            event.social_contact = (0.25 * touch_gain).clamp(0.0, 1.0);
+            return Ok(crate::PlayerInteractionQueueOutcomeV1::Queued);
         }
         let event = self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero);
         kind.apply(event);
-        if kind == crate::PlayerInteractionV1::Scold {
-            event.social_disapproval_v1 = received_social;
-        }
         Ok(crate::PlayerInteractionQueueOutcomeV1::Queued)
     }
 
@@ -1853,8 +1873,26 @@ impl HeadlessWorld {
                         ambient_event,
                         body_events.get(&organism_id.raw()).copied().unwrap_or_else(BodyEventDelta::zero),
                     );
-                    let applied_care =
+                    let sleeping_before = candidate
+                        .organism_registry
+                        .get(organism_id)
+                        .ok_or(ScaffoldContractError::InvalidId)?
+                        .biochemistry()
+                        .body
+                        .sleeping;
+                    let unreceptive = sleeping_before
+                        || body_event.sleep_recovery > 0.0
+                        || contact_organisms.is_some_and(|ids| ids.contains(&organism_id.raw()));
+                    let queued_care =
                         candidate.pending_player_care.remove(&organism_id.raw()).unwrap_or_else(BodyEventDelta::zero);
+                    let applied_care = if unreceptive {
+                        // Discard non-damaging queued care on sleeping/unreceptive
+                        // body-only intervals so it never fabricates learning or
+                        // receipts, while preserving real physical damage (Slap).
+                        BodyEventDelta { damage: queued_care.damage, ..BodyEventDelta::zero() }
+                    } else {
+                        queued_care
+                    };
                     let body_event = combine_body_event(body_event, applied_care);
                     let unlocalized_damage = body_event.damage;
                     // Stationary/body-only intervals receive the same actual
@@ -3869,17 +3907,22 @@ impl HeadlessWorld {
                 } else {
                     None
                 };
-                // Player cues are present in every grounded profile. Environmental touch
-                // is already calibrated by the terrain helper; calibrate each
-                // player touch once, then max-mix without attenuating that contact.
-                // Praise retains its legacy received-dose contract (no extra hearing gain).
+                // Player cues are present in every grounded profile. Vocal praise and
+                // scold are already calibrated by spatial hearing on receipt, and
+                // non-damaging touch is calibrated by touch gain on receipt. Calibrate
+                // player damage touch once, then max-mix without attenuating.
                 if let Some(event) = self.pending_player_care.get(&organism_id.raw()) {
-                    sensory.channels.auditory_acoustic[1] = event.player_reward;
-                    sensory.channels.auditory_acoustic[2] = event.social_disapproval_v1;
+                    let sleeping =
+                        self.organism_registry.get(organism_id).is_some_and(|r| r.biochemistry().body.sleeping);
                     let touch_gain = embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Touch));
-                    sensory.channels.tactile_contact[0] = sensory.channels.tactile_contact[0]
-                        .max((event.social_contact * touch_gain).clamp(0.0, 1.0))
-                        .max((event.damage * touch_gain).clamp(0.0, 1.0));
+                    if !sleeping {
+                        sensory.channels.auditory_acoustic[1] = event.player_reward;
+                        sensory.channels.auditory_acoustic[2] = event.social_disapproval_v1;
+                        sensory.channels.tactile_contact[0] =
+                            sensory.channels.tactile_contact[0].max(event.social_contact.clamp(0.0, 1.0));
+                    }
+                    sensory.channels.tactile_contact[0] =
+                        sensory.channels.tactile_contact[0].max((event.damage * touch_gain).clamp(0.0, 1.0));
                 }
                 let hearing_gain = embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Hearing));
                 let heard = if hearing_gain > 0.0 {
@@ -6753,16 +6796,6 @@ impl HeadlessWorld {
         visible.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.id.raw().cmp(&b.id.raw())));
         visible.truncate(MAX_VISIBLE_ENTITIES);
         visible
-    }
-    fn blocking_object_between(
-        &self,
-        start: Vec3f,
-        end: Vec3f,
-        ignored: Option<WorldEntityId>,
-    ) -> Option<WorldEntityId> {
-        self.objects.iter().find_map(|(id, object)| {
-            (Some(object.id) != ignored && object.blocks_segment(start, end)).then_some(WorldEntityId(*id))
-        })
     }
 
     /// Terrain owns the declared locomotion limits; worlds without a heightfield

@@ -1776,6 +1776,7 @@ fn apply_production_runtime_load(world: &mut World) {
         if let Some(mut d) = world.get_resource_mut::<care_dock::State>() {
             d.reset();
         }
+        live_care_feedback::reset(world);
         world.resource_mut::<ProductionGpuBrainTickScheduleResource>().reset_after_load(playback, mode);
         {
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
@@ -4036,7 +4037,7 @@ pub(crate) fn v0_confirmed_creature_response(
             return Some("Attempt blocked");
         }
         if o.patch_success == Some(true)
-            && target.is_some_and(|t| t.label == "player-plaything")
+            && target.is_some_and(|t| alife_world::is_player_plaything_label(&t.label))
             && row.motor.as_ref().and_then(|m| m.action_kind) == Some(ActionKind::Inspect)
         {
             return Some("Inspected plaything");

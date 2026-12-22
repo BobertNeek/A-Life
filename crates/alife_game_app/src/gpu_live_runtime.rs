@@ -7544,75 +7544,32 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Queue one of the four player interactions (praise, scold, pet, slap)
-    /// through canonical world authority. Returns the queue outcome: a
-    /// zero-hearing scold is accepted but receives no dose, and the caller
-    /// must not present it as queued.
+    /// through canonical world authority. Returns the queue outcome: unperceived
+    /// cues (e.g. zero hearing or sleeping non-damaging care) receive no dose,
+    /// and callers must not present them as queued.
     pub fn provide_player_interaction_v1(
         &mut self,
         organism: OrganismId,
         source: Vec3f,
         kind: alife_world::PlayerInteractionV1,
     ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
+        if !kind.is_damaging()
+            && self.evidence_sleep_state(organism).is_ok_and(|state| state.phase != SleepPhase::Awake)
+        {
+            // Validate target and source reachability first so invalid or
+            // out-of-range calls still reject cleanly.
+            let mut probe = self.world.clone();
+            probe.queue_player_interaction_v1(organism, source, kind)?;
+            return Ok(alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
+        }
         Ok(self.world.queue_player_interaction_v1(organism, source, kind)?)
     }
 
-    /// A reusable physical plaything. This offers inspection and contact without
-    /// setting a creature's intent, chemical reward, or social relationship.
+    /// A bounded pool of reusable physical playthings. Offers inspection and
+    /// contact without stealing a toy from another creature or setting intent,
+    /// chemical reward, or social relationship.
     pub fn offer_player_play(&mut self, organism: OrganismId) -> Result<WorldEntityId, GameAppShellError> {
-        let object = self
-            .world
-            .organism_registry()
-            .get(organism)
-            .filter(|record| record.lifecycle().is_alive())
-            .and_then(|record| self.world.entity(record.world_entity_id()))
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let ground = |mut p: Vec3f, radius: f32| -> Result<Vec3f, ScaffoldContractError> {
-            if let Some(terrain) = self.world.terrain() {
-                let mut limits = terrain.limits();
-                limits.body_radius = radius;
-                let surface = terrain.surface();
-                if !surface.walkable_with(p.x, p.z, limits) {
-                    return Err(ScaffoldContractError::InvalidActionDecision);
-                }
-                p.y = surface.height(p.x, p.z).ok_or(ScaffoldContractError::InvalidId)?;
-            }
-            Ok(p)
-        };
-        let position = ground(
-            Vec3f::new(
-                object.position.x + 1.5 * object.body_yaw.cos(),
-                object.position.y,
-                object.position.z + 1.5 * object.body_yaw.sin(),
-            ),
-            0.3,
-        )?;
-        let mut staged = self.world.clone();
-        let toy = if let Some(id) = staged.entity_id("player-plaything") {
-            let toy = staged.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
-            if toy.carried_by.is_some() {
-                return Err(ScaffoldContractError::InvalidActionDecision.into());
-            }
-            if toy.kind == WorldObjectKind::Token && toy.token_id == Some(1) {
-                // Explicitly replace the old development prop on a new player
-                // offer; ordinary save/load leaves identities untouched.
-                staged.editor_remove_object(id)?;
-                staged.spawn_toy("player-plaything", position, true)?
-            } else if toy.kind == WorldObjectKind::Ball {
-                staged.editor_move_object(id, position)?;
-                id
-            } else {
-                return Err(ScaffoldContractError::InvalidActionDecision.into());
-            }
-        } else {
-            staged.spawn_toy("player-plaything", position, true)?
-        };
-        // The activity toy has a persistent fixed location after placement.
-        if staged.entity_id("player-activity-toy").is_none() {
-            let station_position = ground(Vec3f::new(position.x + 1.5, position.y, position.z + 1.5), 0.5)?;
-            staged.spawn_toy("player-activity-toy", station_position, false)?;
-        }
-        self.world = staged;
-        Ok(toy)
+        Ok(self.world.offer_player_play(organism)?)
     }
 
     pub fn residency_summary(&self) -> GpuLiveResidencySummary {
@@ -9955,7 +9912,7 @@ pub(crate) fn rename_player_creature_in_world(
     name: &str,
 ) -> Result<(), alife_world::RenameAgentError> {
     // These labels are used to find the player's persistent physical toys.
-    if matches!(name.trim().to_lowercase().as_str(), "player-plaything" | "player-activity-toy") {
+    if alife_world::is_player_plaything_label(name) || name.trim().eq_ignore_ascii_case("player-activity-toy") {
         return Err(alife_world::RenameAgentError::ReservedName);
     }
     world.rename_agent(id, name)

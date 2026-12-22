@@ -32,6 +32,23 @@ impl CareGlyph {
     }
 }
 
+#[derive(Resource, Default)]
+pub(super) struct CareFeedbackEpoch(u64);
+
+#[cfg(any(feature = "gpu-runtime", test))]
+pub(super) fn reset(world: &mut World) {
+    world.init_resource::<CareFeedbackEpoch>();
+    let mut epoch = world.resource_mut::<CareFeedbackEpoch>();
+    epoch.0 = epoch.0.wrapping_add(1);
+}
+
+#[derive(Default)]
+pub(super) struct FeedbackTracker {
+    last_epoch: u64,
+    last_world_tick: Option<u64>,
+    shown: BTreeMap<u64, (Entity, u64)>,
+}
+
 #[derive(Resource)]
 pub(super) struct CareArt {
     quad: Handle<Mesh>,
@@ -114,6 +131,7 @@ fn glyph_transform(root_rotation: Quat, camera_rotation: Quat) -> Transform {
 pub(super) fn sync(
     mut commands: Commands,
     art: Option<Res<CareArt>>,
+    epoch: Option<Res<CareFeedbackEpoch>>,
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
@@ -129,8 +147,22 @@ pub(super) fn sync(
         (&CareGlyph, &mut Transform),
         (Without<CareCue>, Without<ProductionCreatureAssemblyRoot>, Without<Fvr03ProductionVoxelCamera>),
     >,
-    mut shown: Local<BTreeMap<u64, u64>>,
+    mut tracker: Local<FeedbackTracker>,
 ) {
+    let current_epoch = epoch.as_deref().map_or(0, |e| e.0);
+    let current_tick = frame.as_ref().map(|f| f.current.authoritative_world_tick.raw());
+    let reset = current_epoch != tracker.last_epoch
+        || current_tick.is_none()
+        || tracker.last_world_tick.zip(current_tick).is_some_and(|(prev, now)| now < prev);
+    if reset {
+        tracker.last_epoch = current_epoch;
+        tracker.shown.clear();
+        for (entity, _, _, _) in &cues {
+            commands.entity(entity).despawn();
+        }
+    }
+    tracker.last_world_tick = current_tick;
+
     let paused = ux.as_ref().is_some_and(|u| u.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |u| u.animation_speed);
     use crate::player_settings::QualityLevelWithOff as Q;
@@ -145,64 +177,82 @@ pub(super) fn sync(
     let camera_rotation = cameras.iter().next().map_or(Quat::IDENTITY, |t| t.rotation);
 
     let mut eligible = BTreeMap::new();
-    if show_cues {
-        if let Some(frame) = frame.as_ref() {
-            for (entity, root, visual, transform) in &roots {
-                if !transform.scale.is_finite() || transform.scale.abs().min_element() <= f32::EPSILON {
-                    continue;
+    if let Some(frame) = frame.as_ref() {
+        for (entity, root, visual, transform) in &roots {
+            let organism_id = root.organism_id.raw();
+            let receipt = cared_receipt(&frame.current, root, visual);
+            match receipt {
+                None => {
+                    tracker.shown.remove(&organism_id);
                 }
-                if let Some(receipt) = cared_receipt(&frame.current, root, visual) {
-                    eligible.insert((root.stable_id.raw(), root.organism_id.raw()), (entity, *transform, receipt));
+                Some(receipt) => {
+                    if tracker.shown.get(&organism_id).is_some_and(|&(prev_root, prev_tick)| {
+                        prev_root != entity || receipt.applied_tick.raw() < prev_tick
+                    }) {
+                        tracker.shown.remove(&organism_id);
+                    }
+                    if show_cues && transform.scale.is_finite() && transform.scale.abs().min_element() > f32::EPSILON {
+                        eligible.insert((root.stable_id.raw(), organism_id), (entity, *transform, receipt));
+                    }
                 }
             }
         }
     }
-    if eligible.is_empty() && cues.is_empty() {
+    if eligible.is_empty() && (reset || cues.is_empty()) {
         return;
     }
-    let active: BTreeSet<_> =
-        cues.iter().map(|(_, c, _, _)| (c.root, c.stable_id.raw(), c.organism_id.raw(), c.shown_tick)).collect();
+    let active: BTreeSet<_> = if reset {
+        BTreeSet::new()
+    } else {
+        cues.iter().map(|(_, c, _, _)| (c.root, c.stable_id.raw(), c.organism_id.raw(), c.shown_tick)).collect()
+    };
     eligible.retain(|&(stable_id, organism_id), (root, _, receipt)| {
         let tick = receipt.applied_tick.raw();
         active.contains(&(*root, stable_id, organism_id, tick))
-            || shown.get(&organism_id).is_none_or(|last| tick > *last)
+            || tracker.shown.get(&organism_id).is_none_or(|&(prev_root, last)| prev_root != *root || tick > last)
     });
     let mut eligible: BTreeMap<_, _> = eligible.into_iter().take(max_cues).collect();
 
-    for (entity, mut cue, mut transform, children) in &mut cues {
-        let key = (cue.stable_id.raw(), cue.organism_id.raw());
-        let showing = eligible.get(&key).filter(|(r, _, _)| *r == cue.root).map(|(_, p, r)| (*p, *r));
-        if let Some((pose, receipt)) = showing {
-            if cue.shown_tick == receipt.applied_tick.raw() {
-                cue.seconds = advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
-                if cue.seconds >= CARE_GLYPH_SECONDS {
-                    commands.entity(entity).despawn();
-                    eligible.remove(&key);
-                    continue;
-                }
-                transform.set_if_neq(cue_transform(
-                    &pose,
-                    camera_rotation,
-                    if reduced_motion { 0.0 } else { cue.seconds },
-                ));
-                for child in children {
-                    if let Ok((_, mut tf)) = glyphs.get_mut(*child) {
-                        tf.set_if_neq(glyph_transform(pose.rotation, camera_rotation));
+    if !reset {
+        for (entity, mut cue, mut transform, children) in &mut cues {
+            let key = (cue.stable_id.raw(), cue.organism_id.raw());
+            let showing = eligible.get(&key).filter(|(r, _, _)| *r == cue.root).map(|(_, p, r)| (*p, *r));
+            if let Some((pose, receipt)) = showing {
+                if cue.shown_tick == receipt.applied_tick.raw() {
+                    cue.seconds = advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
+                    if cue.seconds >= CARE_GLYPH_SECONDS {
+                        commands.entity(entity).despawn();
+                        eligible.remove(&key);
+                        continue;
                     }
+                    transform.set_if_neq(cue_transform(
+                        &pose,
+                        camera_rotation,
+                        if reduced_motion { 0.0 } else { cue.seconds },
+                    ));
+                    for child in children {
+                        if let Ok((_, mut tf)) = glyphs.get_mut(*child) {
+                            tf.set_if_neq(glyph_transform(pose.rotation, camera_rotation));
+                        }
+                    }
+                    eligible.remove(&key);
+                } else {
+                    commands.entity(entity).despawn();
                 }
-                eligible.remove(&key);
             } else {
                 commands.entity(entity).despawn();
             }
-        } else {
-            commands.entity(entity).despawn();
         }
     }
     for ((stable_id, organism_id), (root, pose, receipt)) in eligible {
-        if shown.get(&organism_id).is_some_and(|t| *t >= receipt.applied_tick.raw()) {
+        if tracker
+            .shown
+            .get(&organism_id)
+            .is_some_and(|&(prev_root, t)| prev_root == root && t >= receipt.applied_tick.raw())
+        {
             continue;
         }
-        shown.insert(organism_id, receipt.applied_tick.raw());
+        tracker.shown.insert(organism_id, (root, receipt.applied_tick.raw()));
         let Some(display) = receipt.display_kind() else { continue };
         commands
             .spawn((

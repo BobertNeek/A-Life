@@ -313,3 +313,74 @@ fn escape_cancels_food_move_and_menu_captures_until_release() {
     assert!(!menu::is_captured(app.world().resource::<menu::MenuState>()));
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
 }
+
+#[test]
+fn vocal_source_override_honors_real_source_while_direct_care_stays_accessible() {
+    let mut port = TestPort::new();
+    let stable = port.world.entity_id("agent").unwrap();
+    let selected = Some(reference(StableVoxelRefKind::Creature, Some(stable)));
+    let real_source = Vec3f::new(3.0, 0.0, 0.0);
+
+    // Explicit real source is forwarded instead of bypassing via actor's own position.
+    assert_eq!(
+        dispatch_core_with_feed_and_source(&mut port, Action::Praise, selected, None, Some(real_source)).unwrap(),
+        Evidence::Queued
+    );
+    assert_eq!(
+        port.calls.last(),
+        Some(&Call::Care(OrganismId(1), real_source, alife_world::PlayerInteractionV1::Praise))
+    );
+
+    // Without a world pointer source (dock / AccessKit / direct hand care), creature position works.
+    assert_eq!(
+        dispatch_core_with_feed_and_source(&mut port, Action::Pet, selected, None, None).unwrap(),
+        Evidence::Queued
+    );
+    assert_eq!(port.calls.last(), Some(&Call::Care(OrganismId(1), Vec3f::ZERO, alife_world::PlayerInteractionV1::Pet)));
+}
+
+#[test]
+fn feed_contextual_target_resolves_bogus_hover_only_for_selected_creature_and_never_redirects_explicit_placement() {
+    let mut world = authoritative_world();
+    let agent_id = world.entity_id("agent").unwrap();
+    world
+        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+            label: "rock".into(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position: Vec3f::new(10.5, 10.5, 0.0),
+            nutrition: 0.0,
+            hazard_pain: 0.0,
+            radius: 0.8,
+            token_id: None,
+        })
+        .unwrap();
+    let tile_ref = |x, z| StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(x, z)),
+        tile: Some(VoxelTileCoord::new(x, z)),
+    };
+    let creature_ref = reference(StableVoxelRefKind::Creature, Some(agent_id));
+    let valid_tile = tile_ref(4, 7);
+    let blocked_tile = tile_ref(10, 10);
+
+    // Selected living creature + bogus/blocked hover falls back to creature's offering tile.
+    let fallback = contextual_target(Action::Food, Some(creature_ref), Some(blocked_tile), None, &world);
+    assert_eq!(fallback.and_then(|r| r.stable_id), Some(agent_id));
+
+    // Selected living creature + valid ground hover places at the aimed ground tile.
+    assert_eq!(contextual_target(Action::Food, Some(creature_ref), Some(valid_tile), None, &world), Some(valid_tile));
+
+    // Explicit blocked ground selection never silently redirects to a followed creature.
+    assert_eq!(contextual_target(Action::Food, Some(blocked_tile), None, Some(agent_id), &world), None);
+
+    // Unguided blocked hover with no selected creature never silently redirects to a followed creature.
+    assert_eq!(contextual_target(Action::Food, None, Some(blocked_tile), Some(agent_id), &world), None);
+
+    // Explicit blocked hover with an older selected valid tile never silently redirects to the old tile.
+    assert_eq!(contextual_target(Action::Food, Some(valid_tile), Some(blocked_tile), None, &world), None);
+
+    // Explicit valid ground selection places directly at that tile.
+    assert_eq!(contextual_target(Action::Food, Some(valid_tile), None, Some(agent_id), &world), Some(valid_tile));
+}

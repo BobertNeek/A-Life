@@ -676,7 +676,7 @@ fn care_target(
     (rec.lifecycle().is_alive() && rec.world_entity_id() == obj.id).then_some((org, obj.position))
 }
 
-#[cfg(feature = "gpu-runtime")]
+#[cfg(any(feature = "gpu-runtime", test))]
 pub(super) fn contextual_target(
     action: Action,
     selected: Option<StableVoxelObjectRef>,
@@ -689,7 +689,17 @@ pub(super) fn contextual_target(
             && food_tile(Some(*s)).is_some()
     };
     if action == Action::Food {
-        if let Some(pt) = pointed.filter(ground).or_else(|| selected.filter(ground)) {
+        if let Some(pt) = pointed.filter(ground) {
+            if tile_accepts_offering(world, pt.tile?) {
+                return Some(pt);
+            }
+            // Fall back from a bogus hover only when the player has explicitly
+            // selected a living creature; never silently redirect explicit
+            // ground placement or unguided hover.
+            if care_target(world, selected).is_none() {
+                return None;
+            }
+        } else if let Some(pt) = selected.filter(ground) {
             return tile_accepts_offering(world, pt.tile?).then_some(pt);
         }
     }
@@ -733,7 +743,7 @@ pub(super) fn contextual_target(
     })
 }
 
-#[cfg(feature = "gpu-runtime")]
+#[cfg(any(feature = "gpu-runtime", test))]
 fn tile_accepts_offering(world: &alife_world::HeadlessWorld, tile: VoxelTileCoord) -> bool {
     let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
     if world.terrain().is_some_and(|t| !t.walkable(x, z)) {
@@ -797,11 +807,12 @@ impl CarePort for crate::GpuLiveBrainRuntime {
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
-fn dispatch_core_with_feed(
+fn dispatch_core_with_feed_and_source(
     port: &mut impl CarePort,
     action: Action,
     selected: Option<StableVoxelObjectRef>,
     feed: Option<alife_world::FoodVariety>,
+    source_override: Option<Vec3f>,
 ) -> Result<Evidence, GameAppShellError> {
     if action == Action::Speech {
         return Err(GameAppShellError::InvalidProductionFrontend {
@@ -832,7 +843,7 @@ fn dispatch_core_with_feed(
         let aim = toy_play::default_aim(port.world(), ball);
         return port.roll(id, aim.to_array()).map(|()| Evidence::Rolled(id));
     }
-    let (organism, source) = care_target(port.world(), selected).ok_or_else(|| {
+    let (organism, fallback_source) = care_target(port.world(), selected).ok_or_else(|| {
         GameAppShellError::InvalidProductionFrontend { message: "select a living creature first".into() }
     })?;
     if action == Action::Toy {
@@ -845,10 +856,21 @@ fn dispatch_core_with_feed(
         Action::Slap => alife_world::PlayerInteractionV1::Slap,
         _ => unreachable!(),
     };
+    let source = source_override.unwrap_or(fallback_source);
     match port.care(organism, source, kind)? {
         alife_world::PlayerInteractionQueueOutcomeV1::Queued => Ok(Evidence::Queued),
         alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose => Ok(Evidence::None),
     }
+}
+
+#[cfg(test)]
+fn dispatch_core_with_feed(
+    port: &mut impl CarePort,
+    action: Action,
+    selected: Option<StableVoxelObjectRef>,
+    feed: Option<alife_world::FoodVariety>,
+) -> Result<Evidence, GameAppShellError> {
+    dispatch_core_with_feed_and_source(port, action, selected, feed, None)
 }
 
 pub(super) fn requested_with_settings(
@@ -872,13 +894,14 @@ pub(super) fn dispatch(
     runtime: Option<&mut crate::GpuLiveBrainRuntime>,
     frame: &mut LiveBrainPresentationFrameResource,
 ) -> Evidence {
-    dispatch_with_feed(action, selected, None, ux, runtime, frame)
+    dispatch_with_feed_and_source(action, selected, None, None, ux, runtime, frame)
 }
 
-pub(super) fn dispatch_with_feed(
+pub(super) fn dispatch_with_feed_and_source(
     action: Action,
     selected: Option<StableVoxelObjectRef>,
     feed: Option<alife_world::FoodVariety>,
+    #[cfg(feature = "gpu-runtime")] source_override: Option<Vec3f>,
     ux: &mut Fvr05ProductionUxStateResource,
     #[cfg(feature = "gpu-runtime")] runtime: Option<&mut crate::GpuLiveBrainRuntime>,
     #[cfg(feature = "gpu-runtime")] frame: &mut LiveBrainPresentationFrameResource,
@@ -890,7 +913,7 @@ pub(super) fn dispatch_with_feed(
             ux.last_action = format!("{} unavailable", action.label());
             return Evidence::Unavailable;
         };
-        match dispatch_core_with_feed(runtime, action, selected, feed) {
+        match dispatch_core_with_feed_and_source(runtime, action, selected, feed, source_override) {
             Ok(evidence) => {
                 frame.refresh_world_objects(runtime.world());
                 ux.last_error = None;
@@ -1029,13 +1052,12 @@ pub(super) fn sync(world: &mut World) {
                 .get_resource::<Fvr04ProductionCreatureFollowResource>()
                 .filter(|f| f.enabled)
                 .and_then(|f| f.target_stable_id);
-            let creature = contextual_target(Action::Pet, selected, None, followed, live).is_some();
-            let free_toy = live
-                .entity_id("player-plaything")
-                .and_then(|id| live.entity(id))
-                .is_none_or(|o| o.carried_by.is_none());
+            let care_creature = contextual_target(Action::Pet, selected, None, followed, live);
+            let creature = care_creature.is_some();
+            let recipient = care_creature.and_then(|c| care_target(live, Some(c))).map(|(org, _)| org);
+            let free_toy = live.can_offer_player_play(recipient);
             [
-                creature || food_tile(selected).is_some(),
+                contextual_target(Action::Food, selected, None, followed, live).is_some(),
                 creature,
                 selected_ball.unwrap_or(creature && free_toy),
                 creature,

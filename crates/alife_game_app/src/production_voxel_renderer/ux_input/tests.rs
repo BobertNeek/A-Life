@@ -84,3 +84,52 @@ fn focus_loss_unfocused_and_repeats_never_toggle_playback() {
         assert!(!app.world().resource::<Playback>().paused && app.world().resource::<Playback>().toggles == 2);
     }
 }
+
+#[test]
+fn care_audio_is_gated_on_confirmed_evidence_only() {
+    use crate::production_voxel_renderer::sanctuary_audio::AudioCue;
+    for action in care_dock::ACTIONS {
+        for unconfirmed in [care_dock::Evidence::None, care_dock::Evidence::Rejected, care_dock::Evidence::Unavailable]
+        {
+            assert_eq!(care_audio_cue(action, unconfirmed), None, "{action:?} / {unconfirmed:?}");
+        }
+        for confirmed in [
+            care_dock::Evidence::Queued,
+            care_dock::Evidence::Placed(WorldEntityId(1)),
+            care_dock::Evidence::Rolled(WorldEntityId(2)),
+        ] {
+            let cue = care_audio_cue(action, confirmed).expect("confirmed evidence must emit cue");
+            if action == care_dock::Action::Pet {
+                assert_eq!(cue, AudioCue::CarePet);
+            }
+        }
+    }
+}
+
+#[test]
+fn care_input_mode_parity_respects_focus_and_debug_mode_for_keyboard_mouse_and_gamepad() {
+    let mut keys = ButtonInput::<KeyCode>::default();
+    let pet_key = settings_runtime::bindable_to_keycode(GameAction::Pet.default_slot().primary.unwrap());
+    keys.press(pet_key);
+
+    // Focused, non-debug: pointer, keyboard, and gamepad QuickPet all work for Pet.
+    assert_eq!(
+        care_input_mode_flags(care_dock::Action::Pet, Some(care_dock::Action::Pet), &keys, false, true, true, None),
+        (true, true, true)
+    );
+    // Unfocused window suppresses keyboard and gamepad care triggers.
+    assert_eq!(
+        care_input_mode_flags(care_dock::Action::Pet, None, &keys, false, false, true, None),
+        (false, false, false)
+    );
+    // Debug mode suppresses both keyboard Pet and gamepad QuickPet equally.
+    assert_eq!(
+        care_input_mode_flags(care_dock::Action::Pet, None, &keys, true, true, true, None),
+        (false, false, false)
+    );
+    // Gamepad QuickPet never triggers unrelated actions.
+    assert_eq!(
+        care_input_mode_flags(care_dock::Action::Praise, None, &ButtonInput::default(), false, true, true, None),
+        (false, false, false)
+    );
+}

@@ -126,6 +126,7 @@ pub(crate) struct GamepadWorldInput {
     pub pan: Vec2,
     pub zoom_delta: f32,
     pub just_pressed: Vec<GamepadAction>,
+    pub quick_pet_gamepad: Option<Entity>,
 }
 
 impl GamepadWorldInput {
@@ -1211,6 +1212,7 @@ fn sync_gamepad_settings_and_input(
     world_input.pan = Vec2::ZERO;
     world_input.zoom_delta = 0.0;
     world_input.just_pressed.clear();
+    world_input.quick_pet_gamepad = None;
 
     if gamepads.is_empty() {
         settings.active_input = ActiveInputKind::KeyboardMouse;
@@ -1308,13 +1310,8 @@ fn sync_gamepad_settings_and_input(
                 && !world_input.just_pressed.contains(&action)
             {
                 world_input.just_pressed.push(action);
-                if ctrl.vibration_enabled && matches!(action, GamepadAction::QuickPet) {
-                    let s = f32::from(ctrl.vibration_intensity.min(100)) / 100.0;
-                    rumble_writer.write(GamepadRumbleRequest::Add {
-                        gamepad: entity,
-                        duration: Duration::from_millis(90),
-                        intensity: GamepadRumbleIntensity::weak_motor(s * 0.45),
-                    });
+                if matches!(action, GamepadAction::QuickPet) {
+                    world_input.quick_pet_gamepad = Some(entity);
                 }
             }
         }

@@ -181,4 +181,27 @@ fn care_receipt_validation_display_expiry_and_replacement_work() {
     advance(&mut app, 0);
     let c = cues(&mut app);
     assert!(c.len() == 1 && icon(&app, c[0]) == "praise");
+
+    // Tick reversal / world reload resets badge history so lower-tick care displays again.
+    let mut earlier = cared_game();
+    let (org2, ent2) = earlier.organism_entity_ids()[0];
+    let pos2 = earlier.entity(ent2).unwrap().position;
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&earlier).unwrap();
+    advance(&mut app, 0);
+    assert!(cues(&mut app).is_empty());
+
+    earlier.queue_player_care(org2, pos2, false).unwrap();
+    earlier.try_advance_tick().unwrap();
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&earlier).unwrap();
+    advance(&mut app, 0);
+    let c = cues(&mut app);
+    assert!(c.len() == 1 && icon(&app, c[0]) == "touch");
+
+    // Explicit reload epoch reset also clears active cues and allows fresh replay at same tick.
+    advance(&mut app, 4_000);
+    assert!(cues(&mut app).is_empty());
+    reset(app.world_mut());
+    advance(&mut app, 0);
+    let c = cues(&mut app);
+    assert!(c.len() == 1 && icon(&app, c[0]) == "touch");
 }

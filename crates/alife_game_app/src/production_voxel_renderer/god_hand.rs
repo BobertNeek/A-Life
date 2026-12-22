@@ -164,6 +164,8 @@ pub(super) struct HandInteraction {
     pending_pluck: Option<(VoxelTileCoord, f64)>,
     pub held: Option<WorldEntityId>,
     pub placement_valid: Option<bool>,
+    #[cfg_attr(not(any(feature = "gpu-runtime", test)), allow(dead_code))]
+    awaiting_valid_drop: bool,
     #[cfg(feature = "gpu-runtime")]
     flick: Option<(Vec2, f64)>,
     #[cfg(feature = "gpu-runtime")]
@@ -301,6 +303,7 @@ fn submit_chime_direct_aim<E>(
     move_exact: impl FnOnce(Vec3f) -> Result<Vec3f, E>,
 ) {
     let raised = move_exact(aim).ok();
+    hand.placement_valid = Some(raised.is_some());
     if REOPENED_CHIME_COMMIT_REVIEW {
         if let Some(grip) = hand.reopened_chime.as_mut() {
             grip.direct = hand.held.zip(raised).map(|(id, raised)| ChimeDirectSeat { id, aim, raised });
@@ -413,6 +416,8 @@ fn reset_chime_hand(hand: &mut HandInteraction) {
     hand.reopened_chime = None;
     hand.held = None;
     hand.pressed = None;
+    hand.placement_valid = None;
+    hand.awaiting_valid_drop = false;
     hand.resume_follow_after_drop = false;
 }
 
@@ -667,6 +672,39 @@ fn allows_prey_pointer_setdown(
     pointer_up && prior_direct.is_some_and(|d| d.id == id && d.held_pose == pose && Some(d.aim) == pointer_ground)
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeDropDecision {
+    Proceed,
+    DeferAndTrack,
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+fn native_drop_decision(
+    native_island: bool,
+    natural_drop: bool,
+    reopened_native_release: bool,
+    placement_valid: Option<bool>,
+    awaiting_valid_drop: &mut bool,
+    just_pressed_left: bool,
+) -> NativeDropDecision {
+    if !native_island || !natural_drop || reopened_native_release {
+        *awaiting_valid_drop = false;
+        return NativeDropDecision::Proceed;
+    }
+    if just_pressed_left {
+        *awaiting_valid_drop = false;
+    }
+    if placement_valid == Some(false) {
+        *awaiting_valid_drop = true;
+        return NativeDropDecision::DeferAndTrack;
+    }
+    if *awaiting_valid_drop {
+        return NativeDropDecision::DeferAndTrack;
+    }
+    NativeDropDecision::Proceed
+}
+
 #[cfg(feature = "gpu-runtime")]
 fn dropped_creature_selection(id: WorldEntityId, ground: Vec3f, terrain_bound: bool) -> StableVoxelObjectRef {
     let tile =
@@ -711,32 +749,37 @@ pub(super) fn input(
         {
             hand.direct_prey_aim = None;
         }
-        #[cfg(feature = "gpu-runtime")]
-        let grab_target = grab_intent_target(selection.hovered, runtime.as_deref().map(|r| r.runtime.world()));
-        #[cfg(not(feature = "gpu-runtime"))]
-        let grab_target = None::<StableVoxelObjectRef>;
-        hand.pressed = grab_target.and_then(|s| window.cursor_position().map(|p| (s, now, p)));
-        #[cfg(feature = "gpu-runtime")]
-        {
-            hand.pending_pluck = grab_target
-                .is_none()
-                .then(|| {
-                    ripe_garden_tile(selection.hovered, runtime.as_deref().map(|r| r.runtime.world())).map(|t| (t, now))
-                })
-                .flatten();
-        }
-        if let Some(s) = selection.hovered.filter(|s| s.kind == StableVoxelRefKind::Creature) {
-            hand.last_tile_click = None;
-            follow.target_stable_id = s.stable_id;
-            if settings.as_deref().is_none_or(|ps| ps.live_preview().gameplay.auto_follow_selection) {
-                follow.enabled = true;
+        if hand.held.is_some() {
+            hand.awaiting_valid_drop = false;
+        } else {
+            #[cfg(feature = "gpu-runtime")]
+            let grab_target = grab_intent_target(selection.hovered, runtime.as_deref().map(|r| r.runtime.world()));
+            #[cfg(not(feature = "gpu-runtime"))]
+            let grab_target = None::<StableVoxelObjectRef>;
+            hand.pressed = grab_target.and_then(|s| window.cursor_position().map(|p| (s, now, p)));
+            #[cfg(feature = "gpu-runtime")]
+            {
+                hand.pending_pluck = grab_target
+                    .is_none()
+                    .then(|| {
+                        ripe_garden_tile(selection.hovered, runtime.as_deref().map(|r| r.runtime.world()))
+                            .map(|t| (t, now))
+                    })
+                    .flatten();
             }
-        } else if should_recenter_camera_on_click(selection.hovered, now, &mut hand.last_tile_click) {
-            follow.enabled = false;
-            if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
-                for mut camera in &mut cameras {
-                    let focus = island::focus_on_surface(&camera, terrain.0.surface());
-                    camera.translation += Vec3::new(target.x - focus.x, 0.0, target.z - focus.z);
+            if let Some(s) = selection.hovered.filter(|s| s.kind == StableVoxelRefKind::Creature) {
+                hand.last_tile_click = None;
+                follow.target_stable_id = s.stable_id;
+                if settings.as_deref().is_none_or(|ps| ps.live_preview().gameplay.auto_follow_selection) {
+                    follow.enabled = true;
+                }
+            } else if should_recenter_camera_on_click(selection.hovered, now, &mut hand.last_tile_click) {
+                follow.enabled = false;
+                if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
+                    for mut camera in &mut cameras {
+                        let focus = island::focus_on_surface(&camera, terrain.0.surface());
+                        camera.translation += Vec3::new(target.x - focus.x, 0.0, target.z - focus.z);
+                    }
                 }
             }
         }
@@ -809,6 +852,8 @@ pub(super) fn input(
             hand.reopened_chime = None;
             hand.held = None;
             hand.direct_prey_aim = None;
+            hand.placement_valid = None;
+            hand.awaiting_valid_drop = false;
             hand.resume_follow_after_drop = false;
             hand.release_until = now + 0.18;
         }
@@ -856,73 +901,82 @@ pub(super) fn input(
                     return;
                 }
                 let native_island = runtime.runtime.world().island_dressing_state().is_some();
-                if native_island && natural_drop && hand.placement_valid == Some(false) {
-                    hand.pressed = None;
-                    return;
-                }
-                let flick = (native_island && natural_drop && mouse.just_released(MouseButton::Left))
-                    .then(|| hand.flick.take().filter(|(_, at)| now - at < 0.105).map(|(o, _)| o))
-                    .flatten();
-                let release = match reopened {
-                    ReopenedChimeEnd::Native(r) => r,
-                    ReopenedChimeEnd::Stock => runtime.runtime.release_player_hold(),
-                    ReopenedChimeEnd::Retained => unreachable!(),
-                };
-                let released = match release {
-                    Ok(released) => {
-                        if let (Some(id), Some(flick)) = (released, flick) {
-                            if runtime.runtime.world().can_roll_toy(id) {
-                                let _ = runtime.runtime.roll_player_toy(id, (flick * 4.0).to_array());
+                let drop_decision = native_drop_decision(
+                    native_island,
+                    natural_drop,
+                    matches!(&reopened, ReopenedChimeEnd::Native(_)),
+                    hand.placement_valid,
+                    &mut hand.awaiting_valid_drop,
+                    mouse.just_pressed(MouseButton::Left),
+                );
+                if drop_decision == NativeDropDecision::Proceed {
+                    let flick = (native_island && natural_drop && mouse.just_released(MouseButton::Left))
+                        .then(|| hand.flick.take().filter(|(_, at)| now - at < 0.105).map(|(o, _)| o))
+                        .flatten();
+                    let release = match reopened {
+                        ReopenedChimeEnd::Native(r) => r,
+                        ReopenedChimeEnd::Stock => runtime.runtime.release_player_hold(),
+                        ReopenedChimeEnd::Retained => unreachable!(),
+                    };
+                    let released = match release {
+                        Ok(released) => {
+                            if let (Some(id), Some(flick)) = (released, flick) {
+                                if runtime.runtime.world().can_roll_toy(id) {
+                                    let _ = runtime.runtime.roll_player_toy(id, (flick * 4.0).to_array());
+                                }
+                            }
+                            released
+                        }
+                        Err(error) => {
+                            hand.pressed = None;
+                            detach_denied_reopened_chime(&mut hand);
+                            if let Some(ux) = ux.as_deref_mut() {
+                                ux.last_error = Some(error.to_string());
+                                ux.last_action = "Hand release failed; hold retained".into();
+                            }
+                            if let Some(frame) = frame.as_deref_mut() {
+                                frame.refresh_world_objects(runtime.runtime.world());
+                            }
+                            return;
+                        }
+                    };
+                    hand.held = None;
+                    hand.reopened_chime = None;
+                    hand.placement_valid = None;
+                    hand.awaiting_valid_drop = false;
+                    let resume_follow = std::mem::take(&mut hand.resume_follow_after_drop);
+                    if let Some(ux) = ux.as_deref_mut() {
+                        if ux.last_action == "Hand release failed; hold retained" {
+                            ux.last_error = None;
+                            ux.last_action = "Hand released".into();
+                        }
+                    }
+                    if let Some(released) = released {
+                        let w = runtime.runtime.world();
+                        #[cfg(feature = "production-voxel-frontend")]
+                        if natural_drop && w.ball_at_kiln(released) {
+                            if let Some(kiln) = kiln.as_mut() {
+                                kiln.request = Some(released);
                             }
                         }
-                        released
-                    }
-                    Err(error) => {
-                        hand.pressed = None;
-                        detach_denied_reopened_chime(&mut hand);
-                        if let Some(ux) = ux.as_deref_mut() {
-                            ux.last_error = Some(error.to_string());
-                            ux.last_action = "Hand release failed; hold retained".into();
+                        let landed = w
+                            .entity(released)
+                            .filter(|o| o.kind == WorldObjectKind::Agent && o.organism_id.is_some())
+                            .map(|o| o.position);
+                        if let (true, Some(ground)) = (natural_drop, landed) {
+                            selection.selected =
+                                Some(dropped_creature_selection(released, ground, w.terrain().is_some()));
+                            follow.target_stable_id = Some(released);
+                            if resume_follow {
+                                follow.enabled = true;
+                            }
                         }
-                        if let Some(frame) = frame.as_deref_mut() {
-                            frame.refresh_world_objects(runtime.runtime.world());
-                        }
-                        return;
                     }
-                };
-                hand.held = None;
-                hand.reopened_chime = None;
-                let resume_follow = std::mem::take(&mut hand.resume_follow_after_drop);
-                if let Some(ux) = ux.as_deref_mut() {
-                    if ux.last_action == "Hand release failed; hold retained" {
-                        ux.last_error = None;
-                        ux.last_action = "Hand released".into();
+                    if let Some(frame) = frame.as_deref_mut() {
+                        frame.refresh_world_objects(runtime.runtime.world());
                     }
+                    hand.release_until = now + 0.18;
                 }
-                if let Some(released) = released {
-                    let w = runtime.runtime.world();
-                    #[cfg(feature = "production-voxel-frontend")]
-                    if natural_drop && w.ball_at_kiln(released) {
-                        if let Some(kiln) = kiln.as_mut() {
-                            kiln.request = Some(released);
-                        }
-                    }
-                    let landed = w
-                        .entity(released)
-                        .filter(|o| o.kind == WorldObjectKind::Agent && o.organism_id.is_some())
-                        .map(|o| o.position);
-                    if let (true, Some(ground)) = (natural_drop, landed) {
-                        selection.selected = Some(dropped_creature_selection(released, ground, w.terrain().is_some()));
-                        follow.target_stable_id = Some(released);
-                        if resume_follow {
-                            follow.enabled = true;
-                        }
-                    }
-                }
-                if let Some(frame) = frame.as_deref_mut() {
-                    frame.refresh_world_objects(runtime.runtime.world());
-                }
-                hand.release_until = now + 0.18;
             }
             hand.pressed = None;
             hand.pending_pluck = None;
@@ -943,6 +997,7 @@ pub(super) fn input(
                 {
                     if runtime.runtime.begin_player_hold(id).is_ok() {
                         hand.held = Some(id);
+                        hand.awaiting_valid_drop = false;
                         hand.resume_follow_after_drop = target.kind == StableVoxelRefKind::Creature
                             && follow.enabled
                             && follow.target_stable_id == Some(id);
@@ -964,6 +1019,7 @@ pub(super) fn input(
                 {
                     if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
                         hand.held = Some(fruit_id);
+                        hand.awaiting_valid_drop = false;
                     }
                     if let Some(frame) = frame.as_deref_mut() {
                         frame.refresh_world_objects(runtime.runtime.world());
@@ -989,6 +1045,8 @@ pub(super) fn input(
                 } else if runtime.runtime.world().island_dressing_state().is_some() {
                     let accepted = runtime.runtime.move_player_hold(desired).is_ok();
                     hand.placement_valid = Some(accepted);
+                    hand.direct_prey_aim = terrain_prey_hold(hand.held, runtime.runtime.world())
+                        .and_then(|(id, pose)| DirectPreyAim::observe(id, desired, accepted.then_some(desired), pose));
                     if accepted {
                         if let Some(prev) = current {
                             let delta = Vec2::new(desired.x - prev.x, desired.z - prev.z);
@@ -1251,6 +1309,7 @@ pub(super) fn cancel_for_menu(world: &mut World) {
         }
         hand.resume_follow_after_drop = false;
         hand.placement_valid = None;
+        hand.awaiting_valid_drop = false;
     }
 }
 
@@ -1476,5 +1535,61 @@ mod tests {
             }
         }
         assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), Some(tile));
+    }
+
+    #[test]
+    fn invalid_native_drop_recovers_on_valid_ground_without_teleport_or_hold_loss() {
+        let mut world = alife_world::HeadlessScenarioBuilder::new(17)
+            .food("food", Vec3f::ZERO, 0.5)
+            .obstacle("rock", Vec3f::new(4.0, 0.0, 0.0), 0.8)
+            .build()
+            .unwrap();
+        let id = world.entity_id("food").unwrap();
+        world.begin_player_hold(id).unwrap();
+        let valid_start = Vec3f::new(1.0, 0.0, 0.0);
+        assert!(world.move_player_hold(valid_start).is_ok());
+
+        // Drag onto obstacle -> invalid placement, world hold stays at valid_start.
+        let blocked = Vec3f::new(4.0, 0.0, 0.0);
+        assert!(world.move_player_hold(blocked).is_err());
+        let mut placement_valid = Some(false);
+        let mut awaiting_valid_drop = false;
+
+        // LMB up over invalid placement defers release and enters recovery tracking.
+        assert_eq!(
+            native_drop_decision(true, true, false, placement_valid, &mut awaiting_valid_drop, false),
+            NativeDropDecision::DeferAndTrack
+        );
+        assert!(awaiting_valid_drop);
+        assert_eq!(world.player_held_object(), Some(id));
+        assert_eq!(world.entity(id).unwrap().position, Vec3f::new(1.0, 0.0, 1.3));
+
+        // While LMB stays up, moving cursor back to valid ground updates hold & ring
+        // without prematurely dropping on the first edge pixel.
+        let valid_dest = Vec3f::new(2.0, 0.0, 0.0);
+        assert!(world.move_player_hold(valid_dest).is_ok());
+        placement_valid = Some(true);
+        assert_eq!(
+            native_drop_decision(true, true, false, placement_valid, &mut awaiting_valid_drop, false),
+            NativeDropDecision::DeferAndTrack
+        );
+        assert_eq!(world.player_held_object(), Some(id));
+
+        // Clicking LMB on valid ground proceeds and releases at valid_dest.
+        assert_eq!(
+            native_drop_decision(true, true, false, placement_valid, &mut awaiting_valid_drop, true),
+            NativeDropDecision::Proceed
+        );
+        assert!(!awaiting_valid_drop);
+        assert_eq!(world.release_player_hold().unwrap(), Some(id));
+        assert_eq!(world.entity(id).unwrap().position, valid_dest);
+
+        // Escape / focus loss (natural_drop = false) cancels recovery cleanly without stall.
+        awaiting_valid_drop = true;
+        assert_eq!(
+            native_drop_decision(true, false, false, Some(false), &mut awaiting_valid_drop, false),
+            NativeDropDecision::Proceed
+        );
+        assert!(!awaiting_valid_drop);
     }
 }

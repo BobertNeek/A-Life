@@ -12,6 +12,9 @@ impl PlayerInteractionV1 {
     pub(crate) fn is_social(self) -> bool {
         matches!(self, Self::Praise | Self::Scold)
     }
+    pub fn is_damaging(self) -> bool {
+        matches!(self, Self::Slap)
+    }
     pub(crate) fn apply(self, event: &mut alife_core::BodyEventDelta) {
         // Assignment, not addition: repeated/held input before delivery is capped.
         match self {

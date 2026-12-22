@@ -236,12 +236,51 @@ fn hud_input_during_tick(
     true
 }
 
+fn care_audio_cue(
+    action: care_dock::Action,
+    evidence: care_dock::Evidence,
+) -> Option<super::sanctuary_audio::AudioCue> {
+    if !matches!(
+        evidence,
+        care_dock::Evidence::Queued | care_dock::Evidence::Placed(_) | care_dock::Evidence::Rolled(_)
+    ) {
+        return None;
+    }
+    use super::sanctuary_audio::AudioCue;
+    Some(match action {
+        care_dock::Action::Food => AudioCue::CareFood,
+        care_dock::Action::Pet => AudioCue::CarePet,
+        care_dock::Action::Toy => AudioCue::CareToy,
+        care_dock::Action::Praise => AudioCue::CarePraise,
+        care_dock::Action::Scold => AudioCue::CareScold,
+        care_dock::Action::Slap => AudioCue::CareSlap,
+        care_dock::Action::Speech => AudioCue::UiClick,
+    })
+}
+
+fn care_input_mode_flags(
+    action: care_dock::Action,
+    pointer_action: Option<care_dock::Action>,
+    keyboard: &ButtonInput<KeyCode>,
+    debug_mode: bool,
+    window_focused: bool,
+    pad_pet: bool,
+    settings: Option<&PlayerSettingsState>,
+) -> (bool, bool, bool) {
+    let from_pointer = pointer_action == Some(action);
+    let from_keyboard =
+        window_focused && care_dock::requested_with_settings(action, None, keyboard, debug_mode, settings);
+    let from_pad = window_focused && !debug_mode && pad_pet && action == care_dock::Action::Pet;
+    (from_pointer, from_keyboard, from_pad)
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct UxRuntimeExtras<'w> {
     hud: Option<Res<'w, status_hud::HudInput>>,
     settings: Option<ResMut<'w, PlayerSettingsState>>,
     gamepad_world: Option<Res<'w, GamepadWorldInput>>,
     audio: Option<ResMut<'w, super::sanctuary_audio::AudioEventQueue>>,
+    rumble: Option<ResMut<'w, bevy::ecs::message::Messages<bevy::input::gamepad::GamepadRumbleRequest>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,9 +308,11 @@ pub(super) fn handle_fvr05_production_ux_input(
     #[cfg(feature = "gpu-runtime")] mut load_request: ResMut<ProductionRuntimeLoadRequest>,
     extras: UxRuntimeExtras,
 ) {
-    let UxRuntimeExtras { hud, mut settings, gamepad_world, mut audio } = extras;
+    let UxRuntimeExtras { hud, mut settings, gamepad_world, mut audio, mut rumble } = extras;
     let hud_action = hud.as_ref().and_then(|i| i.action);
-    let focused_win = windows.single().ok().filter(|(_, w)| w.focused).map(|(e, _)| e);
+    let primary_win = windows.single().ok();
+    let window_focused = primary_win.is_none_or(|(_, w)| w.focused);
+    let focused_win = primary_win.filter(|(_, w)| w.focused).map(|(e, _)| e);
     let toggle_playback =
         playback_toggle_requested_with_settings(&keyboard, key_events.read(), focused_win, settings.as_deref())
             || gamepad_world.as_deref().is_some_and(|g| g.consumed_action(GamepadAction::PlayPause))
@@ -479,14 +520,21 @@ pub(super) fn handle_fvr05_production_ux_input(
     let feed = dock.take_feed_choice();
     for action in care_dock::ACTIONS.into_iter().filter(|a| *a != care_dock::Action::Speech) {
         let feed = feed.filter(|_| action == care_dock::Action::Food);
-        if care_dock::requested_with_settings(action, pointer_action, &keyboard, ux.debug_mode, settings.as_deref())
-            || (pad_pet && action == care_dock::Action::Pet)
-        {
+        let (from_pointer, from_keyboard, from_pad) = care_input_mode_flags(
+            action,
+            pointer_action,
+            &keyboard,
+            ux.debug_mode,
+            window_focused,
+            pad_pet,
+            settings.as_deref(),
+        );
+        if from_pointer || from_keyboard || from_pad {
             #[cfg(feature = "gpu-runtime")]
             let target = gpu_runtime.as_ref().and_then(|r| {
                 let hover = if let Some((_, aim)) = feed {
                     aim
-                } else if pointer_action.is_some() {
+                } else if from_pointer || from_pad {
                     None
                 } else {
                     selection.hovered
@@ -501,10 +549,27 @@ pub(super) fn handle_fvr05_production_ux_input(
             });
             #[cfg(not(feature = "gpu-runtime"))]
             let target = selection.selected;
-            let evidence = care_dock::dispatch_with_feed(
+            #[cfg(feature = "gpu-runtime")]
+            let source_override = {
+                let using_gamepad =
+                    settings.as_deref().is_some_and(|s| s.active_input == settings_runtime::ActiveInputKind::Gamepad);
+                let hovered_target = target
+                    .and_then(|t| t.stable_id)
+                    .is_some_and(|id| selection.hovered.and_then(|h| h.stable_id) == Some(id));
+                (matches!(action, care_dock::Action::Praise | care_dock::Action::Scold)
+                    && !from_pointer
+                    && !from_pad
+                    && !using_gamepad
+                    && !hovered_target)
+                    .then(|| hand.as_deref().and_then(|h| h.ground).map(|p| Vec3f::new(p.x, p.y, p.z)))
+                    .flatten()
+            };
+            let evidence = care_dock::dispatch_with_feed_and_source(
                 action,
                 target,
                 feed.map(|(v, _)| v),
+                #[cfg(feature = "gpu-runtime")]
+                source_override,
                 &mut ux,
                 #[cfg(feature = "gpu-runtime")]
                 gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),
@@ -512,18 +577,26 @@ pub(super) fn handle_fvr05_production_ux_input(
                 &mut frame,
             );
             dock.record(action, evidence);
-            if !matches!(evidence, care_dock::Evidence::Unavailable) {
+            if let Some(cue) = care_audio_cue(action, evidence) {
                 if let Some(ref mut q) = audio {
-                    use super::sanctuary_audio::AudioCue;
-                    q.push(match action {
-                        care_dock::Action::Food => AudioCue::CareFood,
-                        care_dock::Action::Pet => AudioCue::CarePet,
-                        care_dock::Action::Toy => AudioCue::CareToy,
-                        care_dock::Action::Praise => AudioCue::CarePraise,
-                        care_dock::Action::Scold => AudioCue::CareScold,
-                        care_dock::Action::Slap => AudioCue::CareSlap,
-                        care_dock::Action::Speech => AudioCue::UiClick,
-                    });
+                    q.push(cue);
+                }
+                if from_pad && matches!(evidence, care_dock::Evidence::Queued) {
+                    if let (Some(pad_entity), Some(s), Some(ref mut r)) = (
+                        gamepad_world.as_deref().and_then(|g| g.quick_pet_gamepad),
+                        settings.as_deref(),
+                        rumble.as_deref_mut(),
+                    ) {
+                        let ctrl = &s.live_preview().controller;
+                        if ctrl.vibration_enabled {
+                            let strength = f32::from(ctrl.vibration_intensity.min(100)) / 100.0;
+                            r.write(bevy::input::gamepad::GamepadRumbleRequest::Add {
+                                gamepad: pad_entity,
+                                duration: std::time::Duration::from_millis(90),
+                                intensity: bevy::input::gamepad::GamepadRumbleIntensity::weak_motor(strength * 0.45),
+                            });
+                        }
+                    }
                 }
             }
         }
