@@ -415,19 +415,32 @@ class TestSettingEvidence(unittest.TestCase):
             self.assertEqual(by_vid["diag_floor_dendrites_256"]["clamped"], "true")
             self.assertEqual(by_vid["diag_genetic_weight_var"]["phenotype_equivalence"], "no_expressed_change")
             self.assertEqual(by_vid["diag_invalid_zero_lr"]["evidence_status"], "not_run_invalid_construction")
-            self.assertEqual(by_vid["motor_width_1"]["evidence_status"], "replicated_harm")
-            self.assertEqual(by_vid["credit_pain_0"]["evidence_status"], "replicated_benefit_candidate")
-            self.assertEqual(by_vid["decoder_rate_0"]["evidence_status"], "replicated_near_baseline")
+            self.assertEqual(by_vid["motor_width_1"]["evidence_status"], "repeated_adverse_signal_fdr")
+            self.assertEqual(by_vid["credit_pain_0"]["evidence_status"], "repeated_positive_signal_fdr")
+            self.assertEqual(by_vid["decoder_rate_0"]["evidence_status"], "no_clear_signal_2a_2b")
+            self.assertIn("not evidence of neutrality", by_vid["decoder_rate_0"]["seed_overlap_and_caveats"])
             self.assertEqual(by_vid["plast_0"]["evidence_status"], "exploratory_high_harm_candidate")
             self.assertEqual(by_vid["dend_4096"]["evidence_status"], "untested")
-            self.assertEqual(by_vid["vnext_rollout_on"]["evidence_status"], "mixed_or_unreplicated")
+            self.assertEqual(by_vid["vnext_rollout_on"]["evidence_status"], "unrepeated_or_mixed_2a_2b")
             self.assertEqual(by_vid["vnext_rollout_on"]["edit_scope"], "multi_edit_coupled")
             self.assertEqual(by_vid["int_motor_4h_w56"]["edit_scope"], "multi_edit")
-            self.assertEqual(by_vid["int_motor_4h_w56"]["evidence_status"], "exploratory_inconclusive")
+            self.assertEqual(by_vid["int_motor_4h_w56"]["evidence_status"], "exploratory_no_clear_signal")
             self.assertEqual(by_vid["int_motor_4h_w56"]["stage2b_selection_role"], "omitted_by_stratified_2b")
             self.assertEqual(by_vid["int_motor_4h_w224_clamped"]["evidence_status"], "clamp_equivalence_check")
             self.assertEqual(by_vid["int_motor_4h_w224_clamped"]["independent_evidence"], "false")
             self.assertIn("duplicate_of:int_motor_4h_w56 (matched 6/6 shared seeds)", by_vid["int_motor_4h_w224_clamped"]["phenotype_equivalence"])
+
+            # Verify BH fdr_q and Holm-Bonferroni holm_p are surfaced in CSV
+            self.assertEqual(by_vid["motor_width_1"]["s2b_alive_q"], "0.0417")
+            self.assertEqual(by_vid["motor_width_1"]["s2b_alive_holm"], "0.1250")
+            self.assertEqual(by_vid["motor_width_1"]["s2b_min_core_q"], "0.0417")
+            self.assertEqual(by_vid["motor_width_1"]["s2b_min_core_holm"], "0.1250")
+            self.assertEqual(by_vid["credit_pain_0"]["s2b_alive_q"], "0.0417")
+            self.assertEqual(by_vid["credit_pain_0"]["s2b_alive_holm"], "0.1250")
+            self.assertEqual(by_vid["int_motor_4h_w224_clamped"]["s2a_alive_holm"], "")
+            self.assertIn("2A: 6/6 extinct (ctrl 0/6)", by_vid["motor_width_1"]["extinction_warnings"])
+            self.assertIn("2B: 6/6 extinct (ctrl 0/6)", by_vid["motor_width_1"]["extinction_warnings"])
+            self.assertIn("WARNING: extinction observed", by_vid["motor_width_1"]["seed_overlap_and_caveats"])
 
             # Verify actual independent seed counts (no inflation from shared 2B/2C/3 seeds or T4/L4 repeats!)
             self.assertEqual(by_vid["control_r83"]["s2a_n"], "6")
@@ -448,13 +461,18 @@ class TestSettingEvidence(unittest.TestCase):
             self.assertEqual(by_vid["credit_pain_0"]["s3_throttle_red_ess"], "150/50")
             self.assertEqual(by_vid["credit_pain_0"]["s3_vs_ctrl_d_alive"], "-1.00")
 
-            # Verify Markdown covers every single catalog entry and leaks no machine paths
+            # Verify Markdown covers every single catalog entry, plain-language definitions, and leaks no machine paths
             md = out_md.read_text(encoding="utf-8")
             csv_txt = out_csv.read_text(encoding="utf-8")
             for vid in by_id:
                 self.assertIn(f"`{vid}`", md)
             self.assertNotIn(str(td), md)
             self.assertNotIn(str(td), csv_txt)
+            self.assertNotIn("replicated_near_baseline", md)
+            self.assertNotIn("replicated_near_baseline", csv_txt)
+            self.assertIn("## Evidence label definitions (plain language)", md)
+            self.assertIn("NOT evidence of neutrality or equivalence", md)
+            self.assertIn("Extinction warnings", md)
             self.assertIn("Do not infer individual gene effects from these rows", md)
             self.assertIn("no** composite viability score", md)
             self.assertIn("evidence.csv", md)
@@ -567,8 +585,158 @@ class TestSettingEvidence(unittest.TestCase):
             with out_csv.open("r", encoding="utf-8", newline="") as fh:
                 rows = {r["variant_id"]: r for r in csv.DictReader(fh)}
             self.assertEqual(rows["credit_pain_0"]["s2a_n"], "6")
-            self.assertEqual(rows["credit_pain_0"]["evidence_status"], "exploratory_positive_signal")
+            self.assertEqual(rows["credit_pain_0"]["evidence_status"], "exploratory_positive_candidate")
             self.assertEqual(rows["motor_width_1"]["evidence_status"], "untested")
+
+    def test_four_seed_stage2b_never_near_baseline_or_repeated(self) -> None:
+        """At n=4, even all 4/4 same-sign seeds cannot achieve two-sided p <= 0.05 (min 0.125)."""
+        audit_rows = self._build_rich_audit()[:8]  # control + diags + motor_width_1, credit_pain_0, decoder_rate_0
+        by_id = {r["id"]: r for r in audit_rows}
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            (lab / "stage2a").mkdir()
+            (lab / "stage2b").mkdir()
+            (lab / "variant_audit.json").write_text(
+                json.dumps({"checkpoint_sha256": analyze.EXPECTED_R83_SHA256, "total": len(audit_rows), "variants": audit_rows}),
+                encoding="utf-8",
+            )
+            (lab / "stage2b_plan.json").write_text(
+                json.dumps({
+                    "stage2b_scope": "stratified_4seed_confirmation",
+                    "extra_seeds": [201, 202, 203, 204],
+                    "target_ids": ["control_r83", "credit_pain_0", "decoder_rate_0"],
+                }),
+                encoding="utf-8",
+            )
+            for s in (101, 102, 103, 104, 105, 106):
+                (lab / "stage2a" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10)), encoding="utf-8")
+                (lab / "stage2a" / f"cp_{s}.json").write_text(json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=15)), encoding="utf-8")
+                (lab / "stage2a" / f"dr_{s}.json").write_text(json.dumps(_make_trial(by_id["decoder_rate_0"], s, alive=10)), encoding="utf-8")
+            for s in (201, 202, 203, 204):
+                (lab / "stage2b" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10)), encoding="utf-8")
+                # All 4/4 strictly higher than control, yet n=4 cannot meet p<=0.05
+                (lab / "stage2b" / f"cp_{s}.json").write_text(json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=15)), encoding="utf-8")
+                # Identical to control on all 4 seeds -> still underpowered, NOT near_baseline!
+                (lab / "stage2b" / f"dr_{s}.json").write_text(json.dumps(_make_trial(by_id["decoder_rate_0"], s, alive=10)), encoding="utf-8")
+
+            bundle = setting_evidence.build_setting_evidence(lab)
+            by_vid = {r["variant_id"]: r for r in bundle["rows"]}
+            self.assertEqual(by_vid["credit_pain_0"]["evidence_status"], "underpowered_2b_sample")
+            self.assertEqual(by_vid["decoder_rate_0"]["evidence_status"], "underpowered_2b_sample")
+            self.assertIn("exact two-sided p<=0.05 unattainable", by_vid["decoder_rate_0"]["seed_overlap_and_caveats"])
+
+    def test_no_2a_or_overlapping_seeds_never_produce_repeated_signal(self) -> None:
+        """A variant with no 2A or overlapping 2A/2B seeds must NEVER be labeled a repeated signal."""
+        audit_rows = self._build_rich_audit()[:8]
+        by_id = {r["id"]: r for r in audit_rows}
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            (lab / "stage2a").mkdir()
+            (lab / "stage2b").mkdir()
+            (lab / "variant_audit.json").write_text(
+                json.dumps({"checkpoint_sha256": analyze.EXPECTED_R83_SHA256, "total": len(audit_rows), "variants": audit_rows}),
+                encoding="utf-8",
+            )
+            # motor_width_1: ONLY in 2B (no 2A at all), all 6/6 extinct
+            # credit_pain_0: in 2A (101..106) AND 2B (106, 202..206) -> overlaps on seed 106!
+            (lab / "stage2b_plan.json").write_text(
+                json.dumps({
+                    "extra_seeds": [106, 202, 203, 204, 205, 206],
+                    "target_ids": ["control_r83", "motor_width_1", "credit_pain_0"],
+                }),
+                encoding="utf-8",
+            )
+            for s in (101, 102, 103, 104, 105, 106):
+                (lab / "stage2a" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10)), encoding="utf-8")
+                (lab / "stage2a" / f"cp_{s}.json").write_text(
+                    json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=0, gen2=0, gen3=0, meals=5, starved=4, extinct_at=3000, grad=False)),
+                    encoding="utf-8",
+                )
+            for s in (106, 202, 203, 204, 205, 206):
+                (lab / "stage2b" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10)), encoding="utf-8")
+                (lab / "stage2b" / f"mw_{s}.json").write_text(
+                    json.dumps(_make_trial(by_id["motor_width_1"], s, alive=0, gen2=0, gen3=0, meals=5, starved=4, extinct_at=3000, grad=False)),
+                    encoding="utf-8",
+                )
+                (lab / "stage2b" / f"cp_{s}.json").write_text(
+                    json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=0, gen2=0, gen3=0, meals=5, starved=4, extinct_at=3000, grad=False)),
+                    encoding="utf-8",
+                )
+
+            bundle = setting_evidence.build_setting_evidence(lab)
+            by_vid = {r["variant_id"]: r for r in bundle["rows"]}
+            self.assertEqual(by_vid["motor_width_1"]["evidence_status"], "single_stage_2b_only")
+            self.assertIn("2B: 6/6 extinct", by_vid["motor_width_1"]["extinction_warnings"])
+            self.assertEqual(by_vid["credit_pain_0"]["evidence_status"], "non_disjoint_2a_2b_seeds")
+            self.assertIn("2B overlaps 1/6 seeds with 2A", by_vid["credit_pain_0"]["seed_overlap_and_caveats"])
+            self.assertIn("2B: 6/6 extinct", by_vid["credit_pain_0"]["extinction_warnings"])
+
+    def test_same_endpoint_requirement_unadjusted_candidate_and_single_world_extinction_warning(self) -> None:
+        """Repeated signals require the SAME endpoint in both disjoint stages, flag unadjusted when BH q>0.05,
+        and keep single-world extinctions visible as descriptive warnings."""
+        audit_rows = self._build_rich_audit()[:10]  # includes motor_width_1, credit_pain_0, decoder_rate_0, plast_0, dend_4096
+        by_id = {r["id"]: r for r in audit_rows}
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            (lab / "stage2a").mkdir()
+            (lab / "stage2b").mkdir()
+            (lab / "variant_audit.json").write_text(
+                json.dumps({"checkpoint_sha256": analyze.EXPECTED_R83_SHA256, "total": len(audit_rows), "variants": audit_rows}),
+                encoding="utf-8",
+            )
+            (lab / "stage2b_plan.json").write_text(
+                json.dumps({
+                    "extra_seeds": [201, 202, 203, 204, 205, 206],
+                    "target_ids": ["control_r83", "motor_width_1", "credit_pain_0", "decoder_rate_0", "dend_4096"],
+                }),
+                encoding="utf-8",
+            )
+            # 4 independent variants in 2B -> a lone variant with p_two_sided=0.03125 gets BH q=0.125, Holm=0.125 (unadjusted!)
+            for s in (101, 102, 103, 104, 105, 106):
+                (lab / "stage2a" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                # motor_width_1: adverse on alive_at_end in BOTH 2A and 2B, only 1 of 4 in 2B -> BH q=0.125 > 0.05 -> unadjusted candidate!
+                (lab / "stage2a" / f"mw_{s}.json").write_text(json.dumps(_make_trial(by_id["motor_width_1"], s, alive=6, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                # credit_pain_0: adverse on gen2_born in 2A ONLY, and adverse on starved_after_prior_meal in 2B ONLY -> NOT same endpoint -> unrepeated_or_mixed_2a_2b!
+                (lab / "stage2a" / f"cp_{s}.json").write_text(json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=10, gen2=1, gen3=2, starved=0)), encoding="utf-8")
+                # decoder_rate_0: 1/6 single-world extinction in 2A, identical on other 5 seeds -> no clear signal, BUT visible extinction warning!
+                if s == 101:
+                    (lab / "stage2a" / f"dr_{s}.json").write_text(
+                        json.dumps(_make_trial(by_id["decoder_rate_0"], s, alive=0, gen2=0, gen3=0, meals=10, starved=4, extinct_at=5000, grad=False)),
+                        encoding="utf-8",
+                    )
+                else:
+                    (lab / "stage2a" / f"dr_{s}.json").write_text(json.dumps(_make_trial(by_id["decoder_rate_0"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                # dend_4096: identical to control in 2A and 2B
+                (lab / "stage2a" / f"d4_{s}.json").write_text(json.dumps(_make_trial(by_id["dend_4096"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+
+            for s in (201, 202, 203, 204, 205, 206):
+                (lab / "stage2b" / f"c_{s}.json").write_text(json.dumps(_make_trial(by_id["control_r83"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                (lab / "stage2b" / f"mw_{s}.json").write_text(json.dumps(_make_trial(by_id["motor_width_1"], s, alive=6, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                (lab / "stage2b" / f"cp_{s}.json").write_text(json.dumps(_make_trial(by_id["credit_pain_0"], s, alive=10, gen2=4, gen3=2, starved=2, starved_after_meal=True)), encoding="utf-8")
+                (lab / "stage2b" / f"dr_{s}.json").write_text(json.dumps(_make_trial(by_id["decoder_rate_0"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+                (lab / "stage2b" / f"d4_{s}.json").write_text(json.dumps(_make_trial(by_id["dend_4096"], s, alive=10, gen2=4, gen3=2, starved=0)), encoding="utf-8")
+
+            out_csv = lab / "out" / "ev.csv"
+            out_md = lab / "out" / "ev.md"
+            setting_evidence.generate_setting_evidence(lab, out_csv=out_csv, out_md=out_md)
+            with out_csv.open("r", encoding="utf-8", newline="") as fh:
+                by_vid = {r["variant_id"]: r for r in csv.DictReader(fh)}
+            md = out_md.read_text(encoding="utf-8")
+
+            # motor_width_1: same-endpoint adverse in disjoint 2A+2B, but 2B BH q=0.125 > 0.05 -> unadjusted candidate!
+            self.assertEqual(by_vid["motor_width_1"]["evidence_status"], "repeated_adverse_candidate_unadjusted")
+            self.assertEqual(by_vid["motor_width_1"]["s2b_alive_q"], "0.1250")
+            self.assertEqual(by_vid["motor_width_1"]["s2b_alive_holm"], "0.1250")
+            self.assertIn("unadjusted nominal repeated adverse", by_vid["motor_width_1"]["seed_overlap_and_caveats"])
+
+            # credit_pain_0: different adverse endpoints in 2A vs 2B -> NOT repeated!
+            self.assertEqual(by_vid["credit_pain_0"]["evidence_status"], "unrepeated_or_mixed_2a_2b")
+
+            # decoder_rate_0: single-world extinction in 2A stays visibly warned in CSV and Markdown!
+            self.assertEqual(by_vid["decoder_rate_0"]["evidence_status"], "no_clear_signal_2a_2b")
+            self.assertEqual(by_vid["decoder_rate_0"]["extinction_warnings"], "2A: 1/6 extinct (ctrl 0/6)")
+            self.assertIn("WARNING: extinction observed (2A: 1/6 extinct (ctrl 0/6))", by_vid["decoder_rate_0"]["seed_overlap_and_caveats"])
+            self.assertIn("`decoder_rate_0` (`no_clear_signal_2a_2b`): 2A: 1/6 extinct (ctrl 0/6).", md)
 
 
 if __name__ == "__main__":

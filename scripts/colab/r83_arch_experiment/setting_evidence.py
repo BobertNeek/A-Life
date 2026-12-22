@@ -14,8 +14,11 @@ Design principles:
   - Reports actual independent seeds per stage and unique seeds across stages, explicitly
     disclosing seed overlap (e.g. Stage 2C / Stage 3 reusing Stage 2B seeds) and selection
     exposure (exploratory Stage 2A vs disjoint Stage 2B confirmation vs focal 2C/3 panels).
-  - Keeps untested, insufficient-sample, exploratory high-harm candidates, and replicated
-    effects strictly honest. Emits NO composite fitness score and NO freeze/allow decisions.
+  - Keeps untested, insufficient-sample, underpowered, non-disjoint, exploratory candidates,
+    and repeated two-stage signals strictly honest. Distinguishes lack of a clear signal
+    from evidence of neutrality/equivalence, keeps single-world extinctions visible as
+    warnings, and emits NO composite fitness score, NO viability pronouncements, and NO
+    freeze/allow decisions.
   - Never embeds local machine paths in generated CSV or Markdown outputs.
 """
 
@@ -69,6 +72,20 @@ RECEPTOR_LANE_NAMES = (
     "aversive",
 )
 
+MIN_ADEQUATE_STAGE_SEEDS = 6  # Smallest n where exact paired sign-flip can reach two-sided p <= 0.05 (2/64 = 0.03125)
+HARM_CHECK_METRICS = (
+    "survived_horizon",
+    "alive_at_end",
+    "gen2_born",
+    "gen3_born",
+    "starved_after_prior_meal",
+)
+POSITIVE_CHECK_METRICS = (
+    "alive_at_end",
+    "gen2_born",
+    "gen3_born",
+)
+
 CSV_COLUMNS = [
     # Identity, edits & realized phenotype
     "catalog_idx",
@@ -93,6 +110,7 @@ CSV_COLUMNS = [
     "s3_n",
     "stage2b_selection_role",
     "seed_overlap_and_caveats",
+    "extinction_warnings",
     # Stage 2A: exploratory 18k controlled GPU pressure = 0
     "s2a_grad_var",
     "s2a_grad_ctrl",
@@ -101,6 +119,9 @@ CSV_COLUMNS = [
     "s2a_d_alive",
     "s2a_alive_p",
     "s2a_alive_q",
+    "s2a_alive_holm",
+    "s2a_min_core_q",
+    "s2a_min_core_holm",
     "s2a_gen2_var",
     "s2a_gen2_ctrl",
     "s2a_d_gen2",
@@ -124,6 +145,9 @@ CSV_COLUMNS = [
     "s2b_d_alive",
     "s2b_alive_p",
     "s2b_alive_q",
+    "s2b_alive_holm",
+    "s2b_min_core_q",
+    "s2b_min_core_holm",
     "s2b_d_gen2",
     "s2b_gen3_var",
     "s2b_d_gen3",
@@ -155,15 +179,19 @@ CSV_COLUMNS = [
 
 EVIDENCE_STATUS_ORDER = (
     "control_baseline",
-    "replicated_harm",
-    "replicated_benefit_candidate",
-    "replicated_near_baseline",
-    "mixed_or_unreplicated",
-    "confirmation_insufficient_n",
+    "repeated_adverse_signal_fdr",
+    "repeated_adverse_candidate_unadjusted",
+    "repeated_positive_signal_fdr",
+    "repeated_positive_candidate_unadjusted",
+    "unrepeated_or_mixed_2a_2b",
+    "no_clear_signal_2a_2b",
+    "non_disjoint_2a_2b_seeds",
+    "single_stage_2b_only",
+    "underpowered_2b_sample",
     "exploratory_high_harm_candidate",
-    "exploratory_harm_signal",
-    "exploratory_positive_signal",
-    "exploratory_inconclusive",
+    "exploratory_adverse_candidate",
+    "exploratory_positive_candidate",
+    "exploratory_no_clear_signal",
     "insufficient_sample",
     "untested",
     "clamp_equivalence_check",
@@ -445,8 +473,14 @@ def _load_stage(
     else:
         cached = _load_json(lab_dir / analysis_json_name)
         if isinstance(cached, dict) and cached.get("control_n_seeds"):
-            cohort = cached
-            source = "accepted_analysis_json"
+            cond = cached.get("condition") or {}
+            cond_ticks = cond.get("ticks_requested")
+            cond_press = cond.get("controlled_gpu_time_ns", analyze._UNSET)
+            ticks_ok = cond_ticks is None or cond_ticks == exp_ticks
+            press_ok = cond_press is analyze._UNSET or cond_press == expected_pressure
+            if ticks_ok and press_ok:
+                cohort = cached
+                source = "accepted_analysis_json"
 
     throttle_by_var = _stage3_throttle_summary(rows, expected_ticks=exp_ticks) if (stage_key == "stage3" and rows) else {}
     return {
@@ -504,6 +538,172 @@ def _metric_sign(stat: dict[str, Any] | None) -> int:
     return -1 if md > 0 else 1
 
 
+def _is_adverse_metric_signal(metric_name: str, stat: dict[str, Any] | None, n_pairs: int) -> bool:
+    """True when an adequately covered stage shows an adverse directional signal on `metric_name`."""
+    if not stat or n_pairs < MIN_ADEQUATE_STAGE_SEEDS:
+        return False
+    if metric_name == "survived_horizon":
+        if (
+            float(stat.get("control_mean", 0.0)) >= 0.80
+            and float(stat.get("variant_mean", 1.0)) <= 0.35
+            and float(stat.get("p_harm_one_sided", 1.0)) <= 0.0625
+        ):
+            return True
+    return _metric_sign(stat) == -1 and float(stat.get("p_harm_one_sided", 1.0)) <= 0.05
+
+
+def _is_positive_metric_signal(metric_name: str, stat: dict[str, Any] | None, n_pairs: int) -> bool:
+    """True when an adequately covered stage shows a positive directional signal on `metric_name`."""
+    if not stat or n_pairs < MIN_ADEQUATE_STAGE_SEEDS or metric_name not in POSITIVE_CHECK_METRICS:
+        return False
+    return _metric_sign(stat) == 1 and float(stat.get("p_benefit_one_sided", 1.0)) <= 0.05
+
+
+def _passes_multiplicity_adjustment(stat: dict[str, Any] | None, *, alpha: float = 0.05) -> bool:
+    """True when BH fdr_q (or stricter Holm holm_p) from existing analysis is <= alpha."""
+    if not stat:
+        return False
+    q = stat.get("fdr_q")
+    h = stat.get("holm_p")
+    return (q is not None and float(q) <= alpha) or (h is not None and float(h) <= alpha)
+
+
+def _min_core_adjusted(metrics_map: dict[str, Any] | None, field: str) -> float | None:
+    if not metrics_map:
+        return None
+    vals = [
+        float(metrics_map[m][field])
+        for m in HARM_CHECK_METRICS
+        if m in metrics_map and metrics_map[m].get(field) is not None
+    ]
+    return min(vals) if vals else None
+
+
+def _evaluate_variant_evidence(
+    *,
+    audit_status: str,
+    is_equiv_dup: bool,
+    e2a: dict[str, Any] | None,
+    e2b: dict[str, Any] | None,
+    early_harm_flagged: bool,
+    s2a_seeds: set[int] | None = None,
+    s2b_seeds: set[int] | None = None,
+) -> dict[str, Any]:
+    """Classify variant evidence using descriptive, multiplicity-aware labels.
+
+    Requires two adequately covered (`n >= 6` each, the minimum sample size where exact
+    paired sign-flip can reach two-sided p <= 0.05) and strictly disjoint seed sets, plus an
+    adverse/positive effect in the same direction on the same endpoint in both stages to call
+    a repeated signal. Never equates lack of significance with neutrality or equivalence.
+    """
+    base_res: dict[str, Any] = {
+        "status": "untested",
+        "repeated_adverse_metrics": [],
+        "repeated_positive_metrics": [],
+        "s2a_adverse_metrics": [],
+        "s2b_adverse_metrics": [],
+        "s2a_positive_metrics": [],
+        "s2b_positive_metrics": [],
+    }
+    if audit_status == "control":
+        base_res["status"] = "control_baseline"
+        return base_res
+    if audit_status == "unchanged_neutral":
+        base_res["status"] = "not_run_unchanged_neutral"
+        return base_res
+    if audit_status == "invalid_construction":
+        base_res["status"] = "not_run_invalid_construction"
+        return base_res
+    if is_equiv_dup:
+        base_res["status"] = "clamp_equivalence_check"
+        return base_res
+
+    n2a = int(e2a["n_pairs"]) if e2a else 0
+    n2b = int(e2b["n_pairs"]) if e2b else 0
+    if n2a == 0 and n2b == 0:
+        return base_res
+
+    seeds_a = (
+        set(s2a_seeds)
+        if s2a_seeds is not None
+        else ({int(s) for s in (e2a or {}).get("seeds") or []})
+    )
+    seeds_b = (
+        set(s2b_seeds)
+        if s2b_seeds is not None
+        else ({int(s) for s in (e2b or {}).get("seeds") or []})
+    )
+
+    m2a = (e2a or {}).get("metrics") or {}
+    m2b = (e2b or {}).get("metrics") or {}
+    adverse_2a = [m for m in HARM_CHECK_METRICS if _is_adverse_metric_signal(m, m2a.get(m), n2a)]
+    adverse_2b = [m for m in HARM_CHECK_METRICS if _is_adverse_metric_signal(m, m2b.get(m), n2b)]
+    pos_2a = [m for m in POSITIVE_CHECK_METRICS if _is_positive_metric_signal(m, m2a.get(m), n2a)]
+    pos_2b = [m for m in POSITIVE_CHECK_METRICS if _is_positive_metric_signal(m, m2b.get(m), n2b)]
+    base_res.update({
+        "s2a_adverse_metrics": adverse_2a,
+        "s2b_adverse_metrics": adverse_2b,
+        "s2a_positive_metrics": pos_2a,
+        "s2b_positive_metrics": pos_2b,
+    })
+
+    if n2a > 0 and n2b > 0:
+        disjoint_verified = (
+            len(seeds_a) == n2a
+            and len(seeds_b) == n2b
+            and seeds_a.isdisjoint(seeds_b)
+        )
+        if not disjoint_verified:
+            base_res["status"] = "non_disjoint_2a_2b_seeds"
+            return base_res
+
+    if n2b > 0:
+        if n2b < MIN_ADEQUATE_STAGE_SEEDS:
+            base_res["status"] = "underpowered_2b_sample"
+            return base_res
+        if n2a < MIN_ADEQUATE_STAGE_SEEDS:
+            base_res["status"] = "single_stage_2b_only"
+            return base_res
+
+        # Both 2A and 2B are adequately covered (n >= 6 each) on verified disjoint seed sets.
+        rep_adverse = [m for m in adverse_2b if m in adverse_2a]
+        rep_pos = [m for m in pos_2b if m in pos_2a] if not adverse_2b else []
+        base_res["repeated_adverse_metrics"] = rep_adverse
+        base_res["repeated_positive_metrics"] = rep_pos
+
+        if rep_adverse:
+            if any(_passes_multiplicity_adjustment(m2b.get(m)) for m in rep_adverse):
+                base_res["status"] = "repeated_adverse_signal_fdr"
+            else:
+                base_res["status"] = "repeated_adverse_candidate_unadjusted"
+            return base_res
+        if rep_pos:
+            if any(_passes_multiplicity_adjustment(m2b.get(m)) for m in rep_pos):
+                base_res["status"] = "repeated_positive_signal_fdr"
+            else:
+                base_res["status"] = "repeated_positive_candidate_unadjusted"
+            return base_res
+        if adverse_2a or adverse_2b or pos_2a or pos_2b:
+            base_res["status"] = "unrepeated_or_mixed_2a_2b"
+            return base_res
+        base_res["status"] = "no_clear_signal_2a_2b"
+        return base_res
+
+    if n2a < MIN_ADEQUATE_STAGE_SEEDS:
+        base_res["status"] = "insufficient_sample"
+        return base_res
+
+    if early_harm_flagged:
+        base_res["status"] = "exploratory_high_harm_candidate"
+    elif adverse_2a:
+        base_res["status"] = "exploratory_adverse_candidate"
+    elif pos_2a:
+        base_res["status"] = "exploratory_positive_candidate"
+    else:
+        base_res["status"] = "exploratory_no_clear_signal"
+    return base_res
+
+
 def _classify_variant_evidence(
     *,
     audit_status: str,
@@ -511,86 +711,37 @@ def _classify_variant_evidence(
     e2a: dict[str, Any] | None,
     e2b: dict[str, Any] | None,
     early_harm_flagged: bool,
+    s2a_seeds: set[int] | None = None,
+    s2b_seeds: set[int] | None = None,
 ) -> str:
-    if audit_status == "control":
-        return "control_baseline"
-    if audit_status == "unchanged_neutral":
-        return "not_run_unchanged_neutral"
-    if audit_status == "invalid_construction":
-        return "not_run_invalid_construction"
-    if is_equiv_dup:
-        return "clamp_equivalence_check"
+    return _evaluate_variant_evidence(
+        audit_status=audit_status,
+        is_equiv_dup=is_equiv_dup,
+        e2a=e2a,
+        e2b=e2b,
+        early_harm_flagged=early_harm_flagged,
+        s2a_seeds=s2a_seeds,
+        s2b_seeds=s2b_seeds,
+    )["status"]
 
-    n2a = int(e2a["n_pairs"]) if e2a else 0
-    n2b = int(e2b["n_pairs"]) if e2b else 0
-    if n2a == 0 and n2b == 0:
-        return "untested"
 
-    core_metrics = ("survived_horizon", "alive_at_end", "gen2_born", "gen3_born")
-    starv_metric = "starved_after_prior_meal"
-
-    if n2b >= 4:
-        m2b = e2b["metrics"]
-        m2a = e2a["metrics"] if e2a else {}
-        surv_2b = m2b.get("survived_horizon", {})
-        extinct_2b = (
-            float(surv_2b.get("control_mean", 0.0)) >= 0.80
-            and float(surv_2b.get("variant_mean", 1.0)) <= 0.35
-        )
-        rep_harm = extinct_2b or any(
-            m in m2b
-            and float(m2b[m]["p_harm_one_sided"]) <= 0.05
-            and (not m2a or _metric_sign(m2a.get(m)) == -1)
-            for m in (*core_metrics, starv_metric)
-        )
-        any_2b_harm = extinct_2b or any(
-            m in m2b and float(m2b[m]["p_harm_one_sided"]) <= 0.05
-            for m in (*core_metrics, starv_metric)
-        )
-        rep_ben = (not any_2b_harm) and any(
-            m in m2b
-            and float(m2b[m]["p_benefit_one_sided"]) <= 0.05
-            and (not m2a or _metric_sign(m2a.get(m)) == 1)
-            for m in ("alive_at_end", "gen2_born", "gen3_born")
-        )
-        if rep_harm:
-            return "replicated_harm"
-        if rep_ben:
-            return "replicated_benefit_candidate"
-        any_2a_p05 = bool(m2a) and any(
-            m in m2a and float(m2a[m]["p_two_sided"]) <= 0.05
-            for m in (*core_metrics, starv_metric)
-        )
-        any_2b_p05 = any(
-            m in m2b and float(m2b[m]["p_two_sided"]) <= 0.05
-            for m in (*core_metrics, starv_metric)
-        )
-        if not any_2a_p05 and not any_2b_p05:
-            return "replicated_near_baseline"
-        return "mixed_or_unreplicated"
-
-    if n2b > 0:
-        return "confirmation_insufficient_n"
-
-    if n2a < 6:
-        return "insufficient_sample"
-
-    m2a = e2a["metrics"]
-    if early_harm_flagged:
-        return "exploratory_high_harm_candidate"
-    any_2a_harm = any(
-        m in m2a and float(m2a[m]["p_harm_one_sided"]) <= 0.05
-        for m in (*core_metrics, starv_metric)
-    )
-    any_2a_ben = any(
-        m in m2a and float(m2a[m]["p_benefit_one_sided"]) <= 0.05
-        for m in ("alive_at_end", "gen2_born", "gen3_born")
-    )
-    if any_2a_harm:
-        return "exploratory_harm_signal"
-    if any_2a_ben:
-        return "exploratory_positive_signal"
-    return "exploratory_inconclusive"
+def _stage_extinction_warning(
+    tag: str,
+    n: int,
+    surv_var: Any,
+    surv_ctrl: Any,
+    *,
+    is_ctrl: bool,
+) -> str | None:
+    if n <= 0 or surv_var == "" or surv_var is None:
+        return None
+    ext_v = n - int(surv_var)
+    if ext_v <= 0:
+        return None
+    if is_ctrl or surv_ctrl == "" or surv_ctrl is None:
+        return f"{tag}: {ext_v}/{n} extinct"
+    ext_c = n - int(surv_ctrl)
+    return f"{tag}: {ext_v}/{n} extinct (ctrl {ext_c}/{n})"
 
 
 def _compute_stage2b_selection_role(
@@ -844,13 +995,16 @@ def build_setting_evidence(
         uniq_18k = len(s2a_seeds | s2b_seeds)
         uniq_all = len(s2a_seeds | s2b_seeds | s2c_seeds | s3_seeds)
 
-        ev_status = _classify_variant_evidence(
+        ev_info = _evaluate_variant_evidence(
             audit_status=audit_status,
             is_equiv_dup=is_equiv_dup,
             e2a=e2a,
             e2b=e2b,
             early_harm_flagged=(vid in flagged_early_harm),
+            s2a_seeds=s2a_seeds,
+            s2b_seeds=s2b_seeds,
         )
+        ev_status = ev_info["status"]
         sel_role = _compute_stage2b_selection_role(
             vid,
             audit_status,
@@ -868,16 +1022,55 @@ def build_setting_evidence(
             caveats.append("multi-edit combo (do not attribute to single gene)")
         elif edit_scope == "multi_edit_coupled":
             caveats.append("coupled 2-key edit (not isolated single setting)")
-        if ev_status == "insufficient_sample":
+        def _fmt_rep_metrics(metric_names: list[str], m_stage: dict[str, Any]) -> str:
+            parts: list[str] = []
+            for m in metric_names:
+                st = m_stage.get(m) or {}
+                q_s = _fmt_p(st.get("fdr_q"))
+                h_s = _fmt_p(st.get("holm_p"))
+                if q_s and h_s:
+                    parts.append(f"{m} [2B q={q_s}, H={h_s}]")
+                else:
+                    parts.append(m)
+            return ", ".join(parts)
+
+        m2b_for_cav = (e2b or {}).get("metrics") or {}
+        if ev_status == "repeated_adverse_signal_fdr":
+            caveats.append(
+                f"same-endpoint adverse in disjoint 2A+2B ({_fmt_rep_metrics(ev_info['repeated_adverse_metrics'], m2b_for_cav)}; passes 2B BH q<=0.05)"
+            )
+        elif ev_status == "repeated_adverse_candidate_unadjusted":
+            caveats.append(
+                f"unadjusted nominal repeated adverse ({_fmt_rep_metrics(ev_info['repeated_adverse_metrics'], m2b_for_cav)}; 2B BH q>0.05)"
+            )
+        elif ev_status == "repeated_positive_signal_fdr":
+            caveats.append(
+                f"same-endpoint positive in disjoint 2A+2B ({_fmt_rep_metrics(ev_info['repeated_positive_metrics'], m2b_for_cav)}; passes 2B BH q<=0.05)"
+            )
+        elif ev_status == "repeated_positive_candidate_unadjusted":
+            caveats.append(
+                f"unadjusted nominal repeated positive ({_fmt_rep_metrics(ev_info['repeated_positive_metrics'], m2b_for_cav)}; 2B BH q>0.05)"
+            )
+        elif ev_status == "no_clear_signal_2a_2b":
+            caveats.append("no clear paired signal in 2A/2B (not evidence of neutrality or equivalence)")
+        elif ev_status == "non_disjoint_2a_2b_seeds":
+            caveats.append("2A/2B seeds not verified disjoint (cannot treat as repeated confirmation)")
+        elif ev_status == "single_stage_2b_only":
+            caveats.append(f"single-stage 2B only without adequate 2A (n2a={n2a}<{MIN_ADEQUATE_STAGE_SEEDS}; not repeated)")
+        elif ev_status == "underpowered_2b_sample":
+            caveats.append(
+                f"underpowered 2B n={n2b} (<{MIN_ADEQUATE_STAGE_SEEDS}; exact two-sided p<=0.05 unattainable)"
+            )
+        elif ev_status == "insufficient_sample":
             rt2a = (e2a or {}).get("raw_totals") or {}
             if n2a > 0 and rt2a.get("survived_horizon_count") == 0:
                 caveats.append(f"tiny sample n={n2a} (extinct {n2a}/{n2a}; unreplicated)")
             else:
                 caveats.append(f"tiny sample n={n2a} (do not generalize)")
-        elif ev_status == "confirmation_insufficient_n":
-            caveats.append(f"2B confirmation tiny sample n={n2b}")
+        elif ev_status == "exploratory_no_clear_signal":
+            caveats.append("exploratory 2A only; no clear paired signal (not evidence of neutrality)")
         elif ev_status.startswith("exploratory_"):
-            caveats.append("exploratory 2A only (no fresh-seed 2B confirmation)")
+            caveats.append("exploratory 2A unadjusted candidate (no disjoint 2B confirmation)")
         elif ev_status == "clamp_equivalence_check":
             caveats.append("excluded from independent counts and FDR/Holm")
         elif ev_status == "not_run_invalid_construction":
@@ -976,6 +1169,9 @@ def build_setting_evidence(
                 "s2a_d_alive": _fmt_num(al.get("mean_diff"), 2, signed=True),
                 "s2a_alive_p": _fmt_p(al.get("p_two_sided")) if n2a >= 2 else "",
                 "s2a_alive_q": _fmt_p(al.get("fdr_q")) if (n2a >= 2 and al.get("fdr_q") is not None) else "",
+                "s2a_alive_holm": _fmt_p(al.get("holm_p")) if (n2a >= 2 and al.get("holm_p") is not None) else "",
+                "s2a_min_core_q": _fmt_p(_min_core_adjusted(ms, "fdr_q")) if n2a >= 2 else "",
+                "s2a_min_core_holm": _fmt_p(_min_core_adjusted(ms, "holm_p")) if n2a >= 2 else "",
                 "s2a_gen2_var": rt.get("total_gen2_born", ""),
                 "s2a_gen2_ctrl": rt.get("control_total_gen2_born", ""),
                 "s2a_d_gen2": _fmt_num(g2.get("mean_diff"), 2, signed=True),
@@ -1020,6 +1216,9 @@ def build_setting_evidence(
                 "s2b_d_alive": _fmt_num(al.get("mean_diff"), 2, signed=True),
                 "s2b_alive_p": _fmt_p(al.get("p_two_sided")) if n2b >= 2 else "",
                 "s2b_alive_q": _fmt_p(al.get("fdr_q")) if (n2b >= 2 and al.get("fdr_q") is not None) else "",
+                "s2b_alive_holm": _fmt_p(al.get("holm_p")) if (n2b >= 2 and al.get("holm_p") is not None) else "",
+                "s2b_min_core_q": _fmt_p(_min_core_adjusted(ms, "fdr_q")) if n2b >= 2 else "",
+                "s2b_min_core_holm": _fmt_p(_min_core_adjusted(ms, "holm_p")) if n2b >= 2 else "",
                 "s2b_d_gen2": _fmt_num(g2.get("mean_diff"), 2, signed=True),
                 "s2b_gen3_var": rt.get("total_gen3_born", ""),
                 "s2b_d_gen3": _fmt_num(g3.get("mean_diff"), 2, signed=True),
@@ -1075,6 +1274,23 @@ def build_setting_evidence(
                 "s3_throttle_red_ess": s3_throt_str,
                 "s3_vs_ctrl_d_alive": _fmt_num(s3_vs_ctrl_alive, 2, signed=True),
             })
+
+        # Surface any world extinctions (including single-world extinctions) as visible warnings.
+        ext_warns: list[str] = []
+        for tag, n_st, pref in (("2A", n2a, "s2a"), ("2B", n2b, "s2b"), ("2C", n2c, "s2c"), ("S3", n3, "s3")):
+            w = _stage_extinction_warning(
+                tag,
+                n_st,
+                row[f"{pref}_surv_var"],
+                row[f"{pref}_surv_ctrl"],
+                is_ctrl=is_ctrl,
+            )
+            if w:
+                ext_warns.append(w)
+        if ext_warns:
+            row["extinction_warnings"] = "; ".join(ext_warns)
+            caveats.append("WARNING: extinction observed (" + "; ".join(ext_warns) + ")")
+            row["seed_overlap_and_caveats"] = "; ".join(caveats)
 
         rows_out.append(row)
 
@@ -1173,10 +1389,20 @@ def _fmt_md_row_summary(row: dict[str, Any]) -> tuple[str, str, str, str, str]:
         starv = f"{tag} {row[f'{pref}_starv_after_var']}/{row[f'{pref}_starv_tot_var']} (after/tot)"
     else:
         p_txt = row[f"{pref}_alive_p"]
+        q_txt = row[f"{pref}_alive_q"]
+        h_txt = row[f"{pref}_alive_holm"]
         show_p = bool(p_txt) and n >= 4
-        d_alive = f"{tag} {row[f'{pref}_d_alive']}" + (f" (p={p_txt})" if show_p else "")
+        if show_p and q_txt and h_txt:
+            stat_suffix = f" (p={p_txt}, q={q_txt}, H={h_txt})"
+        elif show_p and q_txt:
+            stat_suffix = f" (p={p_txt}, q={q_txt})"
+        elif show_p:
+            stat_suffix = f" (p={p_txt})"
+        else:
+            stat_suffix = ""
+        d_alive = f"{tag} {row[f'{pref}_d_alive']}{stat_suffix}"
         if pref == "s2b" and n2a > 0:
-            d_alive = f"2A {row['s2a_d_alive']}; 2B {row['s2b_d_alive']}" + (f" (p={p_txt})" if show_p else "")
+            d_alive = f"2A {row['s2a_d_alive']}; 2B {row['s2b_d_alive']}{stat_suffix}"
         if n2c > 0 and row["s2c_d_alive"]:
             d_alive += f"; 2C {row['s2c_d_alive']}"
         repro = f"{tag} g2 {row[f'{pref}_d_gen2']}, g3 {row[f'{pref}_d_gen3']}"
@@ -1221,8 +1447,13 @@ def render_evidence_markdown(
     if bundle.get("audit_sha256"):
         lines.append(f"- **Variant audit SHA-256:** `{bundle['audit_sha256']}`")
     if verif:
+        e2e_part = (
+            f", `end_to_end_complete={verif.get('end_to_end_complete')}`"
+            if "end_to_end_complete" in verif
+            else ""
+        )
         lines.append(
-            f"- **Independent verification:** `all_present_stages_valid={verif.get('all_present_stages_valid')}`, "
+            f"- **Independent verification:** `all_present_stages_valid={verif.get('all_present_stages_valid')}`{e2e_part}, "
             f"`total_valid_trials={verif.get('total_valid_trials')}`, `invalid_files={verif.get('total_invalid_files')}`, "
             f"`runtime_errors={verif.get('total_runtime_errors')}`, `failed_births={verif.get('total_failed_births')}`, "
             f"`key_conflicts={verif.get('total_key_conflicts')}`."
@@ -1235,9 +1466,12 @@ def render_evidence_markdown(
     lines.append(
         "- **How to read this table honestly:** All trials hold R83's 32,768 foundation weights and non-brain "
         "chromosomes fixed on natural Island (`nursery-grove-v5`, 4 juvenile founders, `mutations_disabled=true`). "
-        "This table assigns **no** freeze/allow rules, uses **no** composite viability score, and does **not** infer "
-        "individual gene effects from multi-edit combinations. Tiny samples (`n < 6` exploratory or `n < 4` confirmation) "
-        "are marked insufficient rather than generalized."
+        "This table assigns **no** freeze/allow rules, makes **no** viability pronouncements, uses **no** composite "
+        "viability score, and does **not** infer individual gene effects from multi-edit combinations. "
+        "Lack of a statistically clear difference (`no_clear_signal_2a_2b` or `exploratory_no_clear_signal`) is "
+        "**not** evidence of neutrality or equivalence to baseline (no equivalence margin was tested, and small "
+        "samples have limited power). In table cells, `p` is the exact two-sided paired sign-flip p-value, `q` is "
+        "the Benjamini-Hochberg FDR q-value, and `H` is the Holm-Bonferroni adjusted p-value from `analyze.py`."
     )
     lines.append(
         "- **Runtime cost note:** Stages 2A, 2B, and 2C run multiple workers per GPU under `controlled_gpu_time_ns=0`, "
@@ -1334,8 +1568,56 @@ def render_evidence_markdown(
         lines.append(f"| `{st_name}` | {n_single} | {n_multi} | {n_other} | {len(sub)} |")
     lines.append("")
 
+    # Plain-language definitions of every descriptive evidence label
+    lines.append("## Evidence label definitions (plain language)")
+    lines.append("")
+    lines.append(
+        f"- **Adequate per-stage sample size (`n >= {MIN_ADEQUATE_STAGE_SEEDS}`):** The smallest paired sample size "
+        "at which an exact paired sign-flip test can achieve two-sided `p <= 0.05` (`2/64 = 0.03125`). At `n = 4`, "
+        "even all 4/4 seeds moving in the same direction only reach one-sided `p = 0.0625` and two-sided `p = 0.125`, "
+        "so `n < 6` stages are never treated as adequately powered confirmation."
+    )
+    lines.append(
+        "- **Checked endpoints:** Adverse signals check `survived_horizon`, `alive_at_end`, `gen2_born`, `gen3_born`, "
+        "and `starved_after_prior_meal` (one-sided `p <= 0.05` in the adverse direction, or high extinction vs control "
+        "`control >= 0.80, variant <= 0.35, one-sided p <= 0.0625` on `survived_horizon`). Positive signals check "
+        "`alive_at_end`, `gen2_born`, and `gen3_born` (one-sided `p <= 0.05` in the positive direction, with no adverse "
+        "endpoint in Stage 2B)."
+    )
+    lines.append(
+        "- `repeated_adverse_signal_fdr` / `repeated_positive_signal_fdr`: Stage 2A (`n >= 6`) and Stage 2B (`n >= 6`) "
+        "use verified disjoint seed sets, the **same endpoint** shifts in the **same direction** in both stages, and "
+        "that endpoint passes Stage 2B Benjamini-Hochberg `fdr_q <= 0.05` (Holm-Bonferroni `holm_p` is also reported in CSV/table)."
+    )
+    lines.append(
+        "- `repeated_adverse_candidate_unadjusted` / `repeated_positive_candidate_unadjusted`: Same disjoint two-stage "
+        "and same-endpoint directional criteria as above, but **unadjusted nominal only** (Stage 2B BH `fdr_q > 0.05`)."
+    )
+    lines.append(
+        "- `unrepeated_or_mixed_2a_2b`: Disjoint `n >= 6` in both 2A and 2B, with at least one nominal signal in 2A or 2B "
+        "that did not repeat in the same direction on the same endpoint in the other stage."
+    )
+    lines.append(
+        "- `no_clear_signal_2a_2b` / `exploratory_no_clear_signal`: Neither stage showed a nominal signal on the checked "
+        "endpoints. **This means no clear evidence of a difference at current n — NOT evidence of neutrality or equivalence.**"
+    )
+    lines.append(
+        "- `non_disjoint_2a_2b_seeds` / `single_stage_2b_only` / `underpowered_2b_sample` / `insufficient_sample`: "
+        "Seeds overlap between 2A and 2B, Stage 2A is missing/`n < 6`, or sample size is `< 6`; never promoted to a repeated signal."
+    )
+    lines.append(
+        "- `exploratory_high_harm_candidate` / `exploratory_adverse_candidate` / `exploratory_positive_candidate`: "
+        "Stage 2A (`n >= 6`) descriptive candidates without disjoint Stage 2B confirmation; unadjusted unless Stage 2A BH/Holm values indicate otherwise."
+    )
+    lines.append(
+        "- **Single-world extinction warnings:** Any variant with `>= 1` extinct world in any stage (even `1/6`) is "
+        "flagged in `extinction_warnings`, `seed_overlap_and_caveats`, and the highlights list as a descriptive warning "
+        "only — with no policy change or viability pronouncement."
+    )
+    lines.append("")
+
     # Shortlists (honest, plain-language, never inferring single-gene effects from combos)
-    lines.append("## Replicated, high-harm, and meaningful runtime-cost highlights")
+    lines.append("## Repeated signals, exploratory candidates, extinction warnings, and runtime-cost highlights")
     lines.append("")
 
     def _add_shortlist(title: str, subset: list[dict[str, Any]], empty_note: str) -> None:
@@ -1346,29 +1628,57 @@ def render_evidence_markdown(
         for r in subset:
             scope_lbl = "single-edit" if r["edit_scope"] == "single_edit" else r["edit_scope"]
             seeds_str, surv_grad, d_alive, repro, starv = _fmt_md_row_summary(r)
+            pref, _ = _primary_stage_prefix(r)
+            min_q = r[f"{pref}_min_core_q"]
+            min_h = r[f"{pref}_min_core_holm"]
+            adj_txt = f"; min core BH q=`{min_q}`, Holm=`{min_h}`" if (min_q and min_h) else ""
             lines.append(
                 f"  - `{r['variant_id']}` (`{r['domain']}`, {scope_lbl}, seeds `{seeds_str}`): "
-                f"{surv_grad}; Δalive `{d_alive}`; {repro}; starved-after-meal `{starv}`."
+                f"{surv_grad}; Δalive `{d_alive}`; {repro}; starved-after-meal `{starv}`{adj_txt}."
             )
 
-    rep_harm = [r for r in rows if r["evidence_status"] == "replicated_harm"]
-    rep_ben = [r for r in rows if r["evidence_status"] == "replicated_benefit_candidate"]
+    rep_adv_fdr = [r for r in rows if r["evidence_status"] == "repeated_adverse_signal_fdr"]
+    rep_adv_unadj = [r for r in rows if r["evidence_status"] == "repeated_adverse_candidate_unadjusted"]
+    rep_pos_fdr = [r for r in rows if r["evidence_status"] == "repeated_positive_signal_fdr"]
+    rep_pos_unadj = [r for r in rows if r["evidence_status"] == "repeated_positive_candidate_unadjusted"]
     exp_high_harm = [r for r in rows if r["evidence_status"] == "exploratory_high_harm_candidate"]
     _add_shortlist(
-        "Replicated harm (Stage 2A + disjoint Stage 2B)",
-        rep_harm,
-        "None yet (requires `n >= 4` disjoint Stage 2B confirmation worlds).",
+        "Repeated adverse signals (disjoint 2A n>=6 + 2B n>=6, same endpoint, 2B BH q<=0.05)",
+        rep_adv_fdr,
+        f"None yet (requires disjoint 2A and 2B with `n >= {MIN_ADEQUATE_STAGE_SEEDS}` each, same adverse endpoint in both, and 2B BH `q <= 0.05`).",
     )
     _add_shortlist(
-        "Replicated benefit candidates (Stage 2A + disjoint Stage 2B)",
-        rep_ben,
-        "None yet (requires `n >= 4` disjoint Stage 2B confirmation worlds).",
+        "Repeated adverse candidates — unadjusted (disjoint 2A n>=6 + 2B n>=6, same endpoint, nominal only)",
+        rep_adv_unadj,
+        "None at current coverage.",
     )
     _add_shortlist(
-        "Exploratory high-harm candidates (Stage 2A n>=6, not yet replicated in 2B)",
+        "Repeated positive signals (disjoint 2A n>=6 + 2B n>=6, same endpoint, 2B BH q<=0.05)",
+        rep_pos_fdr,
+        f"None yet (requires disjoint 2A and 2B with `n >= {MIN_ADEQUATE_STAGE_SEEDS}` each, same positive endpoint in both, and 2B BH `q <= 0.05`).",
+    )
+    _add_shortlist(
+        "Repeated positive candidates — unadjusted (disjoint 2A n>=6 + 2B n>=6, same endpoint, nominal only)",
+        rep_pos_unadj,
+        "None at current coverage.",
+    )
+    _add_shortlist(
+        "Exploratory high-harm candidates (Stage 2A n>=6 only, not confirmed in disjoint 2B)",
         exp_high_harm,
         "None yet at current Stage 2A coverage.",
     )
+
+    ext_rows = [r for r in rows if r["extinction_warnings"]]
+    if ext_rows:
+        lines.append(
+            f"- **Extinction warnings ({len(ext_rows)} entries with >=1 extinct world; descriptive warning only, no policy change):**"
+        )
+        for r in ext_rows:
+            lines.append(
+                f"  - `{r['variant_id']}` (`{r['evidence_status']}`): {r['extinction_warnings']}."
+            )
+    else:
+        lines.append("- **Extinction warnings:** None observed across valid trials.")
 
     # Meaningful runtime / metabolic cost shifts
     cost_notes: list[str] = []

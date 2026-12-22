@@ -784,10 +784,173 @@ class TestExperimentScripts(unittest.TestCase):
 
             summary = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True)
             self.assertTrue(summary["all_present_stages_valid"])
+            self.assertFalse(summary["end_to_end_complete"])
+            self.assertEqual(summary["missing_required_stages"], ["stage2b", "stage2c_30k", "stage3_normal_gpu"])
             self.assertEqual(summary["total_valid_trials"], 2)
             self.assertEqual(summary["total_key_conflicts"], 0)
             self.assertTrue((lab / "independent_verification.json").exists())
             self.assertTrue((lab / "verified_trial_hashes.json").exists())
+
+    def test_verify_and_reanalyze_strict_end_to_end_negative_and_partial_cases(self) -> None:
+        """Verify strict 4-stage end-to-end checks, plan/empty-list rejection, 2A/2B disjointness,
+        stale precomputed analysis detection, and useful partial-stage checks."""
+        s2a_seeds = list(run_experiment.STAGE2A_SEEDS)
+        s2b_seeds = list(run_experiment.STAGE2B_EXTRA_SEEDS[:2])
+        s2c_seeds = list(s2b_seeds)
+        s3_seeds = list(s2b_seeds)
+
+        def _populate_lab(lab: Path, *, stages: set[str]) -> None:
+            ctrl_sample = _fake_report("control_r83", s2a_seeds[0])
+            var_sample = _fake_report("v1", s2a_seeds[0], edits={"plasticity": 0.0}, alive=12)
+            audit_payload = {
+                "checkpoint_sha256": analyze.EXPECTED_R83_SHA256,
+                "total": 2,
+                "variants": [ctrl_sample["audit"], var_sample["audit"]],
+            }
+            (lab / "variant_audit.json").write_text(json.dumps(audit_payload), encoding="utf-8")
+
+            if "stage2a" in stages:
+                (lab / "stage2a").mkdir()
+                for s in s2a_seeds:
+                    (lab / "stage2a" / f"ctrl_{s}.json").write_text(json.dumps(_fake_report("control_r83", s)), encoding="utf-8")
+                    (lab / "stage2a" / f"v1_{s}.json").write_text(json.dumps(_fake_report("v1", s, edits={"plasticity": 0.0}, alive=12)), encoding="utf-8")
+
+            if "stage2b" in stages:
+                (lab / "stage2b").mkdir()
+                (lab / "stage2b_plan.json").write_text(
+                    json.dumps({"target_ids": ["control_r83", "v1"], "extra_seeds": s2b_seeds}),
+                    encoding="utf-8",
+                )
+                for s in s2b_seeds:
+                    (lab / "stage2b" / f"ctrl_{s}.json").write_text(json.dumps(_fake_report("control_r83", s)), encoding="utf-8")
+                    (lab / "stage2b" / f"v1_{s}.json").write_text(json.dumps(_fake_report("v1", s, edits={"plasticity": 0.0}, alive=13)), encoding="utf-8")
+
+            if "stage2c_30k" in stages:
+                (lab / "stage2c_30k").mkdir()
+                (lab / "stage2c_plan.json").write_text(
+                    json.dumps({"focal_ids": ["control_r83", "v1"], "seeds": s2c_seeds, "ticks": 30000}),
+                    encoding="utf-8",
+                )
+                for s in s2c_seeds:
+                    (lab / "stage2c_30k" / f"ctrl_{s}.json").write_text(json.dumps(_fake_report("control_r83", s, ticks_requested=30000)), encoding="utf-8")
+                    (lab / "stage2c_30k" / f"v1_{s}.json").write_text(json.dumps(_fake_report("v1", s, edits={"plasticity": 0.0}, ticks_requested=30000, alive=11)), encoding="utf-8")
+
+            if "stage3_normal_gpu" in stages:
+                (lab / "stage3_normal_gpu").mkdir()
+                (lab / "stage3_plan.json").write_text(
+                    json.dumps({"focal_ids": ["control_r83", "v1"], "seeds": s3_seeds, "ticks": 18000}),
+                    encoding="utf-8",
+                )
+                for s in s3_seeds:
+                    (lab / "stage3_normal_gpu" / f"ctrl_{s}.json").write_text(json.dumps(_fake_report("control_r83", s, controlled_gpu_time_ns=None)), encoding="utf-8")
+                    (lab / "stage3_normal_gpu" / f"v1_{s}.json").write_text(json.dumps(_fake_report("v1", s, edits={"plasticity": 0.0}, controlled_gpu_time_ns=None, alive=11)), encoding="utf-8")
+
+        # 1. Stage 2A complete alone: partial check passes, strict --require-complete MUST fail!
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            _populate_lab(lab, stages={"stage2a"})
+            partial = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True, require_present_complete=True)
+            self.assertTrue(partial["all_present_stages_valid"])
+            self.assertTrue(partial["all_present_stages_complete"])
+            self.assertFalse(partial["end_to_end_complete"])
+            with self.assertRaises(SystemExit):
+                verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+
+        # 2. Full 4-stage lab: strict --require-complete PASSES!
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            _populate_lab(lab, stages={"stage2a", "stage2b", "stage2c_30k", "stage3_normal_gpu"})
+            full = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True, require_complete=True)
+            self.assertTrue(full["all_required_stages_present"])
+            self.assertTrue(full["all_present_stages_valid"])
+            self.assertTrue(full["all_present_stages_complete"])
+            self.assertTrue(full["end_to_end_complete"])
+            self.assertTrue(full["stage2a_2b_disjointness"]["disjoint"])
+            self.assertEqual(full["stale_precomputed_analyses"], [])
+
+            # 3. Stale precomputed analysis on disk fails --check-only --require-complete, then passes once refreshed!
+            s2b_path = lab / "stage2b_fresh_confirmation_analysis.json"
+            tampered = json.loads(s2b_path.read_text(encoding="utf-8"))
+            tampered["control_seeds"] = [999999]
+            s2b_path.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+            check_stale = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False)
+            self.assertEqual([x["file"] for x in check_stale["stale_precomputed_analyses"]], ["stage2b_fresh_confirmation_analysis.json"])
+            # Refreshing via write_outputs=True resolves staleness cleanly
+            refreshed = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True, require_complete=True)
+            self.assertTrue(refreshed["end_to_end_complete"])
+            self.assertEqual(refreshed["stale_precomputed_analyses"], [])
+
+        # 4. Present 2B/2C/3 directories WITHOUT plan files MUST fail both strict and partial complete checks!
+        for missing_plan in ("stage2b_plan.json", "stage2c_plan.json", "stage3_plan.json"):
+            with tempfile.TemporaryDirectory() as td:
+                lab = Path(td)
+                _populate_lab(lab, stages={"stage2a", "stage2b", "stage2c_30k", "stage3_normal_gpu"})
+                (lab / missing_plan).unlink()
+                res = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False)
+                self.assertFalse(res["all_present_stages_valid"], f"Expected failure when {missing_plan} is missing")
+                self.assertFalse(res["end_to_end_complete"])
+                with self.assertRaises(SystemExit):
+                    verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_present_complete=True)
+                with self.assertRaises(SystemExit):
+                    verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+
+        # 5. Empty non-control variant list or empty seeds in a plan MUST NEVER pass!
+        for bad_plan_name, bad_payload in (
+            ("stage2b_plan.json", {"target_ids": ["control_r83"], "extra_seeds": s2b_seeds}),
+            ("stage2c_plan.json", {"focal_ids": [], "seeds": s2c_seeds, "ticks": 30000}),
+            ("stage3_plan.json", {"focal_ids": ["control_r83", "v1"], "seeds": [], "ticks": 18000}),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                lab = Path(td)
+                _populate_lab(lab, stages={"stage2a", "stage2b", "stage2c_30k", "stage3_normal_gpu"})
+                (lab / bad_plan_name).write_text(json.dumps(bad_payload), encoding="utf-8")
+                res = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False)
+                self.assertFalse(res["end_to_end_complete"], f"Expected failure for bad {bad_plan_name}")
+                with self.assertRaises(SystemExit):
+                    verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+
+        # 6. Overlapping Stage 2A and Stage 2B seeds (planned OR leaked file in stage2b/) MUST fail!
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            _populate_lab(lab, stages={"stage2a", "stage2b", "stage2c_30k", "stage3_normal_gpu"})
+            # 6a. Planned overlap in stage2b_plan.json
+            (lab / "stage2b_plan.json").write_text(
+                json.dumps({"target_ids": ["control_r83", "v1"], "extra_seeds": [s2a_seeds[0], s2b_seeds[0]]}),
+                encoding="utf-8",
+            )
+            res_ov = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False)
+            self.assertFalse(res_ov["stage2a_2b_disjointness"]["disjoint"])
+            self.assertEqual(res_ov["stage2a_2b_disjointness"]["planned_overlap_seeds"], [s2a_seeds[0]])
+            with self.assertRaises(SystemExit):
+                verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            _populate_lab(lab, stages={"stage2a", "stage2b", "stage2c_30k", "stage3_normal_gpu"})
+            # 6b. Plan looks disjoint, but a Stage 2A seed trial was accidentally written into stage2b/
+            (lab / "stage2b" / f"leaked_ctrl_{s2a_seeds[0]}.json").write_text(
+                json.dumps(_fake_report("control_r83", s2a_seeds[0])), encoding="utf-8"
+            )
+            res_leak = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False)
+            self.assertFalse(res_leak["stage2a_2b_disjointness"]["disjoint"])
+            self.assertEqual(res_leak["stage2a_2b_disjointness"]["observed_overlap_seeds"], [s2a_seeds[0]])
+            with self.assertRaises(SystemExit):
+                verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_complete=True)
+
+        # 7. Orphan precomputed analysis for a missing stage MUST fail strict and present-complete checks!
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            _populate_lab(lab, stages={"stage2a"})
+            (lab / "stage2b_fresh_confirmation_analysis.json").write_text(
+                json.dumps({"control_seeds": s2b_seeds, "variants": {}}), encoding="utf-8"
+            )
+            res_orphan = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True)
+            self.assertEqual([x["file"] for x in res_orphan["stale_precomputed_analyses"]], ["stage2b_fresh_confirmation_analysis.json"])
+            self.assertFalse(res_orphan["all_present_stages_complete"])
+            with self.assertRaises(SystemExit):
+                verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=False, require_present_complete=True)
 
     def test_stratified_stage2b_budget_and_selection(self) -> None:
         b = run_experiment.compute_pipeline_budget(
