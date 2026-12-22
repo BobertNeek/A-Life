@@ -38,3 +38,5 @@ mod cpu_policy_config;
 
 #[path = "suite/generational_survivor_loop.rs"]
 mod generational_survivor_loop;
+#[path = "suite/grounded_contact_sensing.rs"]
+mod grounded_contact_sensing;

@@ -4105,6 +4105,17 @@ impl HeadlessWorld {
                 None => self.solid_segment_clear(start, end),
             }
         };
+        let tactile_clear = |target_id: WorldEntityId, end: Vec3f| -> bool {
+            match index {
+                Some(index) => self.tactile_segment_clear_from(
+                    observer.position,
+                    end,
+                    Some(target_id),
+                    index.obstacle_entities.iter().filter_map(|id| self.objects.get(id)),
+                ),
+                None => self.tactile_segment_clear_from(observer.position, end, Some(target_id), self.objects.values()),
+            }
+        };
         let mut visible = objects
             .filter(|object| object.id != observer.id && !object.consumed)
             .filter_map(|object| {
@@ -4117,6 +4128,13 @@ impl HeadlessWorld {
                     } else {
                         false
                     };
+                    let contact = object.carried_by == Some(organism_id)
+                        || if terrain_vision {
+                            measured_distance <= object.radius.max(HEADLESS_CONTACT_RADIUS)
+                                && tactile_clear(object.id, object.position)
+                        } else {
+                            measured_distance <= object.radius && reachable
+                        };
                     Ok((
                         measured_distance,
                         PhysicalObservedObject {
@@ -4126,13 +4144,12 @@ impl HeadlessWorld {
                             position: object.position,
                             properties: {
                                 let mut properties = object.grounded_physical;
-                                if terrain_vision && !reachable {
+                                if terrain_vision && !reachable && !contact {
                                     properties.chemical[2] = 0.0;
                                 }
                                 properties
                             },
-                            contact: object.carried_by == Some(organism_id)
-                                || (measured_distance <= object.radius && reachable),
+                            contact,
                             confidence: Confidence::new(
                                 proximity_salience(measured_distance, HEADLESS_VISION_RADIUS).max(0.1),
                             )?,
