@@ -355,16 +355,16 @@ pub struct GenerationalSurvivorReport {
     pub criteria: Vec<GraduationCriterionResult>,
 }
 
-struct LoadedCheckpointGermline {
-    sha256: String,
-    policy_version: u64,
-    compiler_inputs: PhenotypeCompilerInputs,
-    sensor_profile: SensorProfile,
-    germline_v11: Option<InheritedNeuralWiring>,
-    germline_source: &'static str,
-    donor: Option<alife_core::CreatureGenome>,
+pub(crate) struct LoadedCheckpointGermline {
+    pub(crate) sha256: String,
+    pub(crate) policy_version: u64,
+    pub(crate) compiler_inputs: PhenotypeCompilerInputs,
+    pub(crate) sensor_profile: SensorProfile,
+    pub(crate) germline_v11: Option<InheritedNeuralWiring>,
+    pub(crate) germline_source: &'static str,
+    pub(crate) donor: Option<alife_core::CreatureGenome>,
     #[cfg(feature = "cpu-training")]
-    actor_config: alife_training::AdamWConfig,
+    pub(crate) actor_config: alife_training::AdamWConfig,
 }
 
 struct OrganismTelemetry {
@@ -396,8 +396,8 @@ impl OrganismTelemetry {
     }
 }
 
-struct CohortTracker {
-    individuals: BTreeMap<u64, IndividualSurvival>,
+pub(crate) struct CohortTracker {
+    pub(crate) individuals: BTreeMap<u64, IndividualSurvival>,
     supplies: Option<IslandSupplies>,
     placed_supplies: BTreeMap<(u64, bool), alife_core::WorldEntityId>,
     initial_edible_foods: usize,
@@ -408,15 +408,15 @@ struct CohortTracker {
     peak_ready_eggs_at_limit: usize,
     eggs_seen: BTreeSet<u64>,
     prev_eggs: BTreeSet<u64>,
-    eggs_laid: u64,
-    eggs_hatched: u64,
-    conceptions: u64,
-    meals_eaten: u64,
-    rest_ticks: u64,
-    sleep_ticks: u64,
+    pub(crate) eggs_laid: u64,
+    pub(crate) eggs_hatched: u64,
+    pub(crate) conceptions: u64,
+    pub(crate) meals_eaten: u64,
+    pub(crate) rest_ticks: u64,
+    pub(crate) sleep_ticks: u64,
     action_counts: BTreeMap<String, u64>,
-    extinct_at_tick: Option<u64>,
-    runtime_errors: Vec<String>,
+    pub(crate) extinct_at_tick: Option<u64>,
+    pub(crate) runtime_errors: Vec<String>,
 }
 
 fn is_edible_food(world: &HeadlessWorld, object: &WorldObject) -> bool {
@@ -489,7 +489,7 @@ fn median_sorted(values: &mut [f64]) -> f64 {
 }
 
 impl CohortTracker {
-    fn new(world: &HeadlessWorld) -> Self {
+    pub(crate) fn new(world: &HeadlessWorld) -> Self {
         let mut tracker = Self {
             individuals: BTreeMap::new(),
             supplies: world.island_dressing_state().map(|_| IslandSupplies::default()),
@@ -540,7 +540,7 @@ impl CohortTracker {
     }
 
     /// Give each living founder its own reachable opportunity before the next decision.
-    fn provision_island(
+    pub(crate) fn provision_island(
         &mut self,
         world: &mut HeadlessWorld,
         natural_supplies: bool,
@@ -721,7 +721,7 @@ impl CohortTracker {
 
     // The GPU can retire a dead resident before the world registry is sampled.
     // Its terminal biology is available only until the next tick.
-    fn observe_retirements(
+    pub(crate) fn observe_retirements(
         &mut self,
         terminal: impl Fn(alife_core::OrganismId) -> Option<alife_core::BiochemistryState>,
     ) {
@@ -734,7 +734,7 @@ impl CohortTracker {
         }
     }
 
-    fn observe_tick(&mut self, world: &HeadlessWorld, summaries: &[LiveBrainTickSummary]) {
+    pub(crate) fn observe_tick(&mut self, world: &HeadlessWorld, summaries: &[LiveBrainTickSummary]) {
         let organisms_before = self.organisms.len();
 
         let mut summary_by_org: BTreeMap<u64, &LiveBrainTickSummary> = BTreeMap::new();
@@ -847,11 +847,11 @@ impl CohortTracker {
         }
     }
 
-    fn is_extinct(&self) -> bool {
+    pub(crate) fn is_extinct(&self) -> bool {
         self.extinct_at_tick.is_some()
     }
 
-    fn finalize(
+    pub(crate) fn finalize(
         &self,
         config: &GenerationalSurvivorConfig,
         loaded: &LoadedCheckpointGermline,
@@ -1169,7 +1169,7 @@ pub fn evaluate_graduation_criteria(
     (passed, criteria)
 }
 
-fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
+pub(crate) fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let sha256 = alife_training::native_receipt::sha256(&bytes);
     let checkpoint = CurrentTrainingCheckpointV1::decode(&bytes)?;
@@ -1250,7 +1250,7 @@ fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box
     })
 }
 
-fn build_cohort_world(
+pub(crate) fn build_cohort_world(
     config: &GenerationalSurvivorConfig,
     loaded: &LoadedCheckpointGermline,
 ) -> Result<CanonicalNewGame, Box<dyn std::error::Error>> {

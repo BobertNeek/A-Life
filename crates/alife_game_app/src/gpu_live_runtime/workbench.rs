@@ -176,6 +176,19 @@ impl GpuLiveBrainRuntime {
         let p = self.workbench_pressure(time_ns);
         self.backend.set_controlled_pressure_for_workbench_parity(Some(p));
     }
+
+    pub(crate) fn set_controlled_gpu_pressure(
+        &mut self,
+        completed_gpu_time_ns: u64,
+        logical_heap_used_bytes: u64,
+        logical_heap_capacity_bytes: u64,
+    ) {
+        self.backend.set_controlled_pressure_for_workbench_parity(Some(WorkbenchPressureControl {
+            completed_gpu_time_ns,
+            logical_heap_used_bytes,
+            logical_heap_capacity_bytes,
+        }));
+    }
 }
 
 pub(crate) fn validate_workbench_save_envelope(save: &PortableSaveFile, seed: u64) -> Result<()> {

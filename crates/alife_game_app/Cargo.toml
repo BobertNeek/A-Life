@@ -65,6 +65,11 @@ name = "hot_weight_workbench"
 path = "src/bin/hot_weight_workbench.rs"
 required-features = ["hot-weight-workbench"]
 
+[[bin]]
+name = "r83_arch_experiment"
+path = "src/bin/r83_arch_experiment.rs"
+required-features = ["hot-weight-workbench"]
+
 [[test]]
 name = "bevy_texture_decode"
 required-features = ["bevy-app"]

@@ -12,6 +12,7 @@ impl GpuLiveBrainRuntime {
         self.last_learning_receipts.clear();
         self.last_gpu_authority_receipts.clear();
         self.last_activity_work_receipts.clear();
+        self.last_throttle_decisions.clear();
         self.last_cognitive_work_receipts.clear();
         self.last_memory_recall_receipts.clear();
         self.last_memory_update_receipts.clear();

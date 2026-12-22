@@ -3484,6 +3484,7 @@ pub struct GpuLiveBrainRuntime {
     last_learning_receipts: Vec<GpuLearningReceipt>,
     last_gpu_authority_receipts: Vec<GpuAuthorityReceiptV1>,
     last_activity_work_receipts: Vec<BrainWorkReceipt>,
+    last_throttle_decisions: Vec<alife_core::NeuralThrottleDecision>,
     last_cognitive_work_receipts: Vec<CognitiveWorkReceipt>,
     last_memory_recall_receipts: Vec<MemoryRecallReceipt>,
     last_memory_update_receipts: Vec<MemoryUpdateReceipt>,
@@ -5692,6 +5693,7 @@ impl GpuLiveBrainRuntime {
             last_learning_receipts: Vec::new(),
             last_gpu_authority_receipts: Vec::new(),
             last_activity_work_receipts: Vec::new(),
+            last_throttle_decisions: Vec::new(),
             last_cognitive_work_receipts: Vec::new(),
             last_memory_recall_receipts: Vec::new(),
             last_memory_update_receipts: Vec::new(),
@@ -7730,6 +7732,10 @@ impl GpuLiveBrainRuntime {
         &self.last_activity_work_receipts
     }
 
+    pub fn last_throttle_decisions(&self) -> &[alife_core::NeuralThrottleDecision] {
+        &self.last_throttle_decisions
+    }
+
     /// Hardware-independent cognitive work sealed by the most recent world
     /// tick. A cost policy can consume these receipts without changing action
     /// legality or world candidate enumeration.
@@ -8217,6 +8223,7 @@ impl GpuLiveBrainRuntime {
 
     fn record_gpu_tick_metrics(&mut self, gpu_ticks: &[GpuClosedLoopTick]) -> Result<(), ScaffoldContractError> {
         self.last_activity_work_receipts.extend(gpu_ticks.iter().map(|tick| tick.work.clone()));
+        self.last_throttle_decisions.extend(gpu_ticks.iter().map(|tick| tick.throttle.clone()));
         let compact_readback_bytes = gpu_ticks
             .iter()
             .try_fold(0_usize, |total, tick| total.checked_add(tick.compact_readback_bytes))
