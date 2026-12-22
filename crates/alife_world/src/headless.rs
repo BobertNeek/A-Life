@@ -281,6 +281,9 @@ pub struct HeadlessActionResult {
     /// Measured grip changes; these do not change the selected motor primitive.
     pub grip_transfers: Vec<GripTransfer>,
     pub emitted_utterance: Option<AudibleUtterance>,
+    /// Ephemeral diagnostic cause for a failed `Eat` execution; never
+    /// persisted, hashed, or fed back to cognition.
+    pub eat_failure: Option<EatFailureReason>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -550,6 +553,9 @@ pub struct HeadlessMotorChannelReceipt {
     pub investigation: f32,
     pub observation: Option<MeasuredChannelObservation>,
     pub physical: PhysicalActionOutcome,
+    /// Ephemeral diagnostic cause when a failed `Eat` channel attempt occurs;
+    /// never persisted, hashed, or fed back to cognition.
+    pub eat_failure: Option<EatFailureReason>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -851,6 +857,8 @@ pub use island_life::{island_shelter_at, FoodStage, IslandFood, IslandLife, Isla
 mod thermal_contact_candidate;
 pub use thermal_contact_candidate::ThermalContactCandidate;
 
+mod eat_diagnostics;
+pub use eat_diagnostics::EatFailureReason;
 mod hands;
 pub use hands::{ActionPhase, GripTransfer, GripTransferKind};
 mod pressure_gates;
@@ -5210,6 +5218,7 @@ impl HeadlessWorld {
                 investigation: result.body_event.investigation,
                 observation,
                 physical,
+                eat_failure: result.eat_failure,
             });
         }
         if let Some((hazard_id, _)) = hazard_contact {
@@ -5806,7 +5815,13 @@ impl HeadlessWorld {
                 }
                 Ok(result)
             }
-            HeadlessAction::Eat => self.execute_eat(*command),
+            HeadlessAction::Eat => {
+                let mut result = self.execute_eat(*command)?;
+                if !result.execution.succeeded {
+                    result.eat_failure = Some(self.classify_failed_eat(command));
+                }
+                Ok(result)
+            }
             HeadlessAction::Move => self.execute_move_cached(*command, agent_id, MoveIntent::Absolute, motor_cache),
             HeadlessAction::Approach => self.execute_move_cached(*command, agent_id, MoveIntent::Approach, motor_cache),
             HeadlessAction::Flee => self.execute_move_cached(*command, agent_id, MoveIntent::Flee, motor_cache),
@@ -6559,6 +6574,7 @@ impl HeadlessWorld {
             touched_entities,
             grip_transfers: Vec::new(),
             emitted_utterance: None,
+            eat_failure: None,
         };
         self.commit_current_interval_velocity(command.organism_id, physical.displacement)?;
         Ok(result)

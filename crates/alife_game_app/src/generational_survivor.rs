@@ -28,8 +28,8 @@ use alife_gpu_backend::{GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRu
 use alife_training::CurrentTrainingCheckpointV1;
 use alife_world::{
     create_canonical_new_game_with_n2048_germline, persistence::PortableSaveFile, ActionPhase, CanonicalNewGame,
-    CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessActionIds, HeadlessWorld, OrganismLifecycle, WorldObject,
-    WorldObjectKind,
+    CanonicalNewGameConfig, EatFailureReason, FoodStage, FoodVariety, GripTransferKind, HeadlessActionIds,
+    HeadlessWorld, OrganismLifecycle, WorldObject, WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -286,6 +286,8 @@ pub struct IndividualSurvival {
     pub hungry_ticks: u64,
     pub hungry_ticks_with_reachable_food: u64,
     pub failed_eat_attempts: u64,
+    pub eat_failure_counts: BTreeMap<String, u64>,
+    pub eat_pickups: u64,
     pub starved: bool,
     pub birth_tick: u64,
     pub death_tick: Option<u64>,
@@ -750,7 +752,18 @@ impl CohortTracker {
                         continue;
                     }
                     if receipt.phase == ActionPhase::Attempt {
-                        self.individuals.entry(summary.organism_id.raw()).or_default().failed_eat_attempts += 1;
+                        let life = self.individuals.entry(summary.organism_id.raw()).or_default();
+                        life.failed_eat_attempts += 1;
+                        let reason = receipt.eat_failure.unwrap_or(EatFailureReason::Other);
+                        *life.eat_failure_counts.entry(reason.as_str().to_string()).or_insert(0) += 1;
+                    }
+                    let acquired = receipt
+                        .grip_transfers
+                        .iter()
+                        .filter(|transfer| transfer.kind == GripTransferKind::Acquired)
+                        .count() as u64;
+                    if acquired > 0 {
+                        self.individuals.entry(summary.organism_id.raw()).or_default().eat_pickups += acquired;
                     }
                     if receipt.phase == ActionPhase::Completed
                         && receipt.physical.contact == alife_core::PhysicalContactKind::Consumed
@@ -2186,5 +2199,248 @@ mod tests {
         };
         let (passed, _) = evaluate_graduation_criteria(&thresholds, &passing_gens, &eco, &[]);
         assert!(passed);
+    }
+
+    #[test]
+    fn individual_eat_telemetry_tracks_failure_reasons_pickups_and_backward_serde() {
+        let config = CanonicalNewGameConfig::phase3(2026122201, 2).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let game = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
+        let organism_id = game.receipt.founders[0].organism_id;
+        let target = alife_core::WorldEntityId(99);
+        let mut tracker = CohortTracker::new(&game.world);
+
+        let channel = |motor: alife_core::MotorChannel, primitive: alife_core::ActionId| {
+            alife_core::ChannelCommand::new(
+                motor,
+                primitive,
+                Some(alife_core::ActionTarget::new(Some(target), None)),
+                alife_core::Vec3f::ZERO,
+                alife_core::Intensity::new(1.0).unwrap(),
+                alife_core::DurationTicks::new(1),
+                0.0,
+                alife_core::Confidence::new(1.0).unwrap(),
+                0,
+            )
+            .unwrap()
+        };
+        let receipt = |cmd: alife_core::ChannelCommand,
+                       phase: ActionPhase,
+                       contact: alife_core::PhysicalContactKind,
+                       grip_transfers: Vec<alife_world::GripTransfer>,
+                       eat_failure: Option<EatFailureReason>| {
+            alife_world::HeadlessMotorChannelReceipt {
+                command: cmd,
+                phase,
+                grip_transfers,
+                play_stimulation: 0.0,
+                investigation: 0.0,
+                observation: None,
+                physical: alife_core::PhysicalActionOutcome {
+                    contact,
+                    target_entity: Some(target),
+                    displacement: alife_core::Vec3f::ZERO,
+                    collision_normal: None,
+                    energy_cost: alife_core::NormalizedScalar::new(0.0).unwrap(),
+                },
+                eat_failure,
+            }
+        };
+        let acquired = || alife_world::GripTransfer {
+            object: target,
+            previous_owner: None,
+            new_owner: Some(organism_id),
+            previous_position: alife_core::Vec3f::ZERO,
+            new_position: alife_core::Vec3f::ZERO,
+            kind: GripTransferKind::Acquired,
+        };
+        let summary_with = |seq: u64,
+                            succeeded: bool,
+                            contact: alife_core::PhysicalContactKind,
+                            receipts: Vec<alife_world::HeadlessMotorChannelReceipt>| {
+            let requested_channels = receipts.iter().map(|r| r.command.clone()).collect();
+            LiveBrainTickSummary {
+                schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
+                schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+                organism_id,
+                tick_before: alife_core::Tick(seq),
+                tick_after: alife_core::Tick(seq + 1),
+                world_tick_before: alife_core::Tick(seq),
+                world_tick_after: alife_core::Tick(seq + 1),
+                status: alife_core::BrainTickStatus::Normal,
+                selected_action_kind: Some(ActionKind::Interact),
+                selected_action_id: Some(HeadlessActionIds::EAT),
+                target_entity: Some(target),
+                patch_sealed: true,
+                patch_sequence_id: Some(seq),
+                patch_success: Some(succeeded),
+                physical_contact: Some(contact),
+                action_failure: None,
+                motor_execution: Some(crate::LiveMotorExecutionTrace {
+                    requested_channels,
+                    channel_receipts: receipts,
+                }),
+                sealed_patch_count: 1,
+                packed_record_count: 0,
+                memory_updates: 0,
+                topology_updates: 0,
+                learning_updates: 0,
+                invalid_or_rejected_action_count: u32::from(!succeeded),
+                last_diagnostic: None,
+                causal_stages: Vec::new(),
+            }
+        };
+
+        let eat_cmd = channel(alife_core::MotorChannel::Manipulation, HeadlessActionIds::EAT);
+        let grab_cmd = channel(alife_core::MotorChannel::Manipulation, HeadlessActionIds::GRAB);
+        let move_cmd = channel(alife_core::MotorChannel::Locomotion, HeadlessActionIds::STEP_FORWARD);
+        let no_manip_cmd = channel(alife_core::MotorChannel::Manipulation, HeadlessActionIds::NO_MANIPULATION);
+
+        // Failed locomotion without EAT must not count as a failed eat attempt.
+        let non_eat_failure = summary_with(
+            1,
+            false,
+            alife_core::PhysicalContactKind::Blocked,
+            vec![
+                receipt(move_cmd.clone(), ActionPhase::Attempt, alife_core::PhysicalContactKind::Blocked, vec![], None),
+                receipt(no_manip_cmd, ActionPhase::Completed, alife_core::PhysicalContactKind::None, vec![], None),
+            ],
+        );
+        // Distinct failed EAT reasons (including locomotion success + EAT failure, and None -> other fallback).
+        let fail_out_of_reach = summary_with(
+            2,
+            false,
+            alife_core::PhysicalContactKind::None,
+            vec![
+                receipt(move_cmd, ActionPhase::Completed, alife_core::PhysicalContactKind::Moved, vec![], None),
+                receipt(
+                    eat_cmd.clone(),
+                    ActionPhase::Attempt,
+                    alife_core::PhysicalContactKind::None,
+                    vec![],
+                    Some(EatFailureReason::FoodOutOfReach),
+                ),
+            ],
+        );
+        let fail_obstruction = summary_with(
+            3,
+            false,
+            alife_core::PhysicalContactKind::None,
+            vec![receipt(
+                eat_cmd.clone(),
+                ActionPhase::Attempt,
+                alife_core::PhysicalContactKind::None,
+                vec![],
+                Some(EatFailureReason::FoodSolidObstruction),
+            )],
+        );
+        let fail_nonfood = summary_with(
+            4,
+            false,
+            alife_core::PhysicalContactKind::Touch,
+            vec![receipt(
+                eat_cmd.clone(),
+                ActionPhase::Attempt,
+                alife_core::PhysicalContactKind::Touch,
+                vec![],
+                Some(EatFailureReason::ReachableNonfood),
+            )],
+        );
+        let fail_fallback = summary_with(
+            5,
+            false,
+            alife_core::PhysicalContactKind::None,
+            vec![receipt(eat_cmd.clone(), ActionPhase::Attempt, alife_core::PhysicalContactKind::None, vec![], None)],
+        );
+        // Successful EAT preparation pickup: increments eat_pickups, excludes failed_eat_attempts and meals.
+        let eat_prep_pickup = summary_with(
+            6,
+            true,
+            alife_core::PhysicalContactKind::Touch,
+            vec![receipt(
+                eat_cmd.clone(),
+                ActionPhase::Preparation,
+                alife_core::PhysicalContactKind::Touch,
+                vec![acquired()],
+                None,
+            )],
+        );
+        // Multi-bite EAT completion without acquisition: increments meals only.
+        let eat_bite = summary_with(
+            7,
+            true,
+            alife_core::PhysicalContactKind::Consumed,
+            vec![receipt(
+                eat_cmd.clone(),
+                ActionPhase::Completed,
+                alife_core::PhysicalContactKind::Consumed,
+                vec![],
+                None,
+            )],
+        );
+        // Future-proof single-step EAT acquiring and biting in one receipt: increments both eat_pickups and meals.
+        let eat_acquire_and_bite = summary_with(
+            8,
+            true,
+            alife_core::PhysicalContactKind::Consumed,
+            vec![receipt(
+                eat_cmd,
+                ActionPhase::Completed,
+                alife_core::PhysicalContactKind::Consumed,
+                vec![acquired()],
+                None,
+            )],
+        );
+        // Non-EAT Grab pickup must not increment eat_pickups.
+        let grab_pickup = summary_with(
+            9,
+            true,
+            alife_core::PhysicalContactKind::Touch,
+            vec![receipt(
+                grab_cmd,
+                ActionPhase::Completed,
+                alife_core::PhysicalContactKind::Touch,
+                vec![acquired()],
+                None,
+            )],
+        );
+
+        for summary in [
+            non_eat_failure,
+            fail_out_of_reach,
+            fail_obstruction,
+            fail_nonfood,
+            fail_fallback,
+            eat_prep_pickup,
+            eat_bite,
+            eat_acquire_and_bite,
+            grab_pickup,
+        ] {
+            tracker.observe_tick(&game.world, &[summary]);
+        }
+
+        let life = &tracker.individuals[&organism_id.raw()];
+        assert_eq!(life.failed_eat_attempts, 4);
+        assert_eq!(life.eat_failure_counts.values().sum::<u64>(), life.failed_eat_attempts);
+        assert_eq!(life.eat_failure_counts.get("food_out_of_reach"), Some(&1));
+        assert_eq!(life.eat_failure_counts.get("food_solid_obstruction"), Some(&1));
+        assert_eq!(life.eat_failure_counts.get("reachable_nonfood"), Some(&1));
+        assert_eq!(life.eat_failure_counts.get("other"), Some(&1));
+        assert_eq!(life.eat_pickups, 2);
+        assert_eq!(life.meals, 2);
+
+        // Historical JSON without eat_failure_counts / eat_pickups deserializes with backward defaults.
+        let legacy: IndividualSurvival = serde_json::from_str(
+            r#"{"hungry_ticks":10,"hungry_ticks_with_reachable_food":4,"failed_eat_attempts":3,"meals":2,"alive":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.failed_eat_attempts, 3);
+        assert!(legacy.eat_failure_counts.is_empty());
+        assert_eq!(legacy.eat_pickups, 0);
+
+        let roundtrip: IndividualSurvival = serde_json::from_str(&serde_json::to_string(life).unwrap()).unwrap();
+        assert_eq!(roundtrip.failed_eat_attempts, life.failed_eat_attempts);
+        assert_eq!(roundtrip.eat_failure_counts, life.eat_failure_counts);
+        assert_eq!(roundtrip.eat_pickups, life.eat_pickups);
     }
 }
