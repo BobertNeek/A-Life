@@ -1,34 +1,39 @@
 # Current status
 
-Source integration snapshot as of **4 December 2026**. Source integration is not a new hardware run or playtest; dated measurements live in [Evidence](EVIDENCE.md).
+**22 December 2026 · Research alpha** · Source reviewed through `3a67851d`. New Game defaults to **Nano512**. The Standard2048 candidate **R83 remains unqualified**. The immediate goal is a population that feeds, rests, matures and reproduces without assistance across unfamiliar Islands.
 
 ## Integration summary
 
-| Area | Status | Notes |
-| --- | --- | --- |
-| GPU closed-loop cognition | Integrated | WGSL encoding, recurrent dynamics, signed action/speech decoding, credit-gated Oja fast plasticity, sleep consolidation, batched training capture |
-| World, biology & aging | Integrated | Grounded terrain sight, unscored candidates, hands-on Eat/Play prep, progressive organ wear & aging (default-on in New Game; `--disable-age-death` opt-out) |
-| Production voxel shell & UX | Integrated | Lantern Garden wordless UX: 7-control care dock (`E/C/J/K/V/B/Enter`), familiarity, kinship album (`Y`), lantern pear orchard + survey (`F6`), field signs + fieldglass (`Z`), field camera (`F5`), rattle play, grounded landmarks, island geology |
-| Save/load & archives | Integrated | `GeneticRebuild`, `DurableLearnedFounder`, `ExactResume` (digest-bound GPU checkpoint); birth archive precedes GPU admission, final life archive precedes retirement |
-| Offline training & evaluation | Integrated | GPU foundation trainer + opt-in native CPU backend (exact weights/moments/integer ages), single-current checkpoint workflow ([training/current-checkpoint.md](training/current-checkpoint.md)), lifelong habitats harness ([benchmarks/qualia-lifelong-habitats.md](benchmarks/qualia-lifelong-habitats.md)) |
-| 50 creatures @ 20 FPS | **Unmeasured** | Target hardware (`i7-3770K` / 32 GB / `RTX 3050` 8 GB, 1080p) not yet measured on current `HEAD` |
+| Area | Implemented behavior |
+| --- | --- |
+| Gameplay | The [GPU brain](ARCHITECTURE.md) selects actions and speech and learns from sealed outcomes. The world validates actions and carries speech spatially. A missing GPU stops cognition. The local language model can assist with translation. |
+| Island | New games and [survival trials](benchmarks/n2048-survival.md) use `nursery-grove-v5` with 476 edible items at startup and natural regrowth. The [chemical contract](NEUROCHEMICAL_CONTRACT.md) keeps retired drive slot `drive_ext1` at zero for checkpoint compatibility. |
+| Families | Reproductive drive stays off before puberty. Pregnancy lasts 600 ticks, followed by up to 1,200 ticks of incubation. The default hatch limit is 24 living creatures. Ready eggs wait at capacity. Ordinary play allows mutation. |
+| Creature editor | [Ferracotta 0.2.0](../scripts/ferracotta/ALIFE.md) is built into the Island frontend. Kilnkin inherit their parents’ forms. Players can [edit a clay ball at the kiln](../README.md#clay-families-and-buildings) and pass the artwork to descendants without changing the creature’s biology. |
+| Care and presentation | [Lantern Garden](LANTERN_GARDEN.md) includes hand care, an orchard, a kinship album and a field camera. Players can move buildings with F9 and save the layout. [Windows builds](DEVELOPMENT.md) use Rust 1.100.1, Bevy 0.20.1 and wgpu 30.0.2 with Vulkan by default. |
+| Persistence | `GeneticRebuild` reconstructs from the genome and foundation. `DurableLearnedFounder` carries consolidated learning into a new life. `ExactResume` restores the same individual from a sealed GPU checkpoint. See [checkpoint and archive semantics](ARCHITECTURE.md). |
 
-## Cognition & training details
+## Cognition and training
 
-- **Decoders & sign policy:** Signed `ActionCandidate` and `SpeechPayload` readouts survive compilation and offline training. Legacy/V2 recurrent `MotorProposal` genetic weights stay nonnegative; opt-in fresh `N2048ExperimentalGraphV3` permits signed recurrent `MotorProposal` weights (incompatible with V2 checkpoints).
-- **Action families:** `Play` uses `Other`, `Grab` uses `Contact`, preserving physical lanes (including angular speed). Non-contact `Avoid` uses spatial bearing under danger urgency; object chemistry/temperature remain contact observations.
-- **Orientation:** Opt-in schema-2 independent orientation (`with_independent_orientation_v2`) separates `Look` sampling from locomotion; not enabled by default and not a navigation policy.
-- **Plasticity:** Waking Oja normalization scales by `abs(local_third_factor * credited_eligibility)`; zero local credit preserves genetic/lifetime weights.
-- **Language & SLM:** Spatial world speech with optional local SLM surface translation. The SLM developmental-prior service is offline-only and never wired into live gameplay cognition.
-- **Retired paths:** Former synthetic evolution, active-battery, and Era 1/EI runners are retired (preserved in Git history).
+Production admits N512, N1024 and N2048. The [bundled terrain founder](../assets/founders/terrain-care-n2048-v3/README.md) is experimental and separate from R83. [Larger brains](BRAIN_SCALING_AND_EVOLUTION_PLAN.md) remain research targets. Offline training supports an opt-in CPU backend. Follow the [current checkpoint guide](training/current-checkpoint.md) for publication and recovery.
 
-## Known limits & unmeasured behavior
+Standard2048 now expresses inherited circuit settings at birth. A living creature retains its own learned weights and memory on restore. The [gene audit](benchmarks/n2048-genetic-expression.md) records which settings affected the measured behavior.
 
-- **Needs live hardware verification:** Full autonomous family lifecycle (birth → learning → reproduction → ageing/death → archive → fresh-process reload), rendered controls, and human first-time playability on current `HEAD`.
-- **Presentation limits:** Dynamic overlays and some VFX triggers still derive from launch snapshots (live sleep feedback follows authoritative sleep phase/pose). Creature LOD selects by graphics profile rather than camera distance.
-- **Brain admission:** Production admits `N512`, `N1024`, and `N2048`. Default New Game uses the built-in `Nano512` founder; the [N2048 terrain founder v3](../assets/founders/terrain-care-n2048-v3/README.md) remains experimental. `Large4096` and upper tiers (`Cognitive32768`–`Ascended5M`) are research-only.
-- **Release status:** Research alpha. Public release requires a packaged game, observed care/learning, retained individual state across restart, measured performance, and the user's release decision.
+## Measured R83 survival
 
-## Historical experiments
+The [matched public run](benchmarks/n2048-r83-expression-results.json) used the same R83 checkpoint on an RTX 3050 with Vulkan. Each build ran 116 room trials at revision 4 and two 18,000-tick Islands with four juvenile founders, natural supplies, lifetime learning and mutations disabled.
 
-EI0 (bounded lifecycle/archive/save + GPU battery) and EI1 (`Blocked` learning comparison across 2,640 receipts / 52,800 dispatches) describe their original revisions only and do not gate current gameplay fixes. Exact reports and revisions live in [Evidence](EVIDENCE.md).
+| Build | Reflexes / 25 | Transfer / 15 | Island / 60 | Total / 100 |
+| --- | ---: | ---: | ---: | ---: |
+| Before inherited circuit changes (`366f340e`) | 25 | 15 | 45 | 85.00 |
+| With inherited circuit changes (`2afb0a7e`) | 25 | 14.75 | 45 | 84.75 |
+
+- **Navigation.** The second build missed one left-hand U-shaped detour. [Paired memory tests](benchmarks/n2048-r83-concept-control.md) recovered it when both old memory limits were restored. Those tests did not measure reproduction.
+- **Survival.** On the second build, seed 21419 reached generation five with 15 alive. On 53047, two founders starved and only one second-generation child hatched. Both builds missed the two-child minimum on 53047. Neither recorded reproductive drive before puberty.
+
+## Known limits and unmeasured behavior
+
+- **Deployment.** The earlier 99.99 was a public score on different binaries. [Qualification](benchmarks/n2048-survival.md) requires all criteria across 290 room trials and five Islands, including three fresh seeds. It covers the exact checkpoint under those conditions. Survival with mutations enabled needs separate evidence.
+- **Live play.** Verify the full family lifecycle through ageing, death, archive and fresh-process reload, including retained learning. First-time use of the care controls and embedded editor still needs a playtest on this revision.
+- **Performance.** The [50-creature target](ROADMAP.md) of 20 FPS with 20 Hz simulation and cognition remains unverified at 1080p on the i7-3770K, 32 GB RAM and RTX 3050 8 GB. The separate goal of smooth 60 FPS rendering in ordinary play also needs a live measurement.
+- **Release.** Packaging, observed care and learning, restart persistence, measured performance and the owner’s release decision remain open. [Evidence](EVIDENCE.md) records the scope of historical tests.
