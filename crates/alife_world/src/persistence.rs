@@ -2049,7 +2049,17 @@ impl WorldSaveState {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
         }
-        self.validate_interactions(|id| records.get(&id).is_some_and(|record| record.lifecycle().is_alive()))?;
+        let has_records = self.organism_records.is_some();
+        let external_actors: BTreeSet<u64> = self
+            .objects
+            .iter()
+            .filter(|object| object.kind == WorldObjectKind::Agent)
+            .filter_map(|object| object.organism_id.map(OrganismId::raw))
+            .filter(|id| !records.contains_key(id))
+            .collect();
+        self.validate_interactions(|id| {
+            has_records && id > 0 && id < self.next_organism_id && !external_actors.contains(&id)
+        })?;
         let habitat_creatures =
             self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
         self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;

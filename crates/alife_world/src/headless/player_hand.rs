@@ -169,6 +169,9 @@ impl HeadlessWorld {
     fn is_leaf_boat(&self, id: WorldEntityId) -> bool {
         self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::LeafBoat)
     }
+    fn is_island_egg_care(&self, id: WorldEntityId) -> bool {
+        self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::Egg)
+    }
     fn canonical_player_hold_ground_for(
         &self,
         id: WorldEntityId,
@@ -254,8 +257,21 @@ impl HeadlessWorld {
         ground.validate()?;
         let hold = self.player_hold.as_ref().ok_or(ScaffoldContractError::InvalidActionDecision)?;
         let id = hold.object_id;
-        let ground = self.canonical_player_hold_ground(ground)?;
         let chime = self.player_holds_original_chime();
+        let ground = match self.canonical_player_hold_ground(ground) {
+            Ok(ground) => ground,
+            Err(_) if initial_pickup && !chime && self.is_island_egg_care(id) => {
+                // Allow rescuing an egg stranded on unwalkable ground by an earlier save;
+                // moving/placing it still requires valid walkable ground.
+                if let Some(terrain) = &self.terrain {
+                    let y = terrain.surface().height(ground.x, ground.z).ok_or(ScaffoldContractError::InvalidId)?;
+                    Vec3f::new(ground.x, y, ground.z)
+                } else {
+                    Vec3f::new(ground.x, ground.y, 0.0)
+                }
+            }
+            Err(error) => return Err(error),
+        };
         if chime {
             self.revalidate_original_chime_seat(id, hold.last_ground, ground, !initial_pickup)?;
         }
@@ -344,7 +360,10 @@ impl HeadlessWorld {
             let valid_leaf_boat_water = self.is_leaf_boat(hold.object_id)
                 && self.island_water_at(ground.x, ground.z).is_some()
                 && terrain.surface().water_level.is_none_or(|level| (level - ground.y).abs() <= 0.001);
+            let valid_stranded_egg_rescue = self.is_island_egg_care(hold.object_id)
+                && terrain.surface().height(ground.x, ground.z).is_some_and(|h| (h - ground.y).abs() <= 0.001);
             if !valid_leaf_boat_water
+                && !valid_stranded_egg_rescue
                 && (!terrain.walkable(ground.x, ground.z)
                     || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001))
             {

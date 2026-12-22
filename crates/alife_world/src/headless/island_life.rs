@@ -787,6 +787,66 @@ impl HeadlessWorld {
     pub fn island_vitals(&self, organism: OrganismId) -> Option<IslandVitals> {
         self.island_life.as_ref()?.bodies.get(&organism.raw()).copied()
     }
+    pub(super) fn island_vitals_valid(body: &IslandVitals, tick: Tick) -> bool {
+        [body.warmth, body.mood, body.wetness, body.play].iter().all(|v| (0. ..=1.).contains(v))
+            && (-0.18..=0.24).contains(&body.warmth_bonus)
+            && body.last_position.validate().is_ok()
+            && body.recovery_until.raw() <= tick.raw().saturating_add(400)
+    }
+    pub(super) fn retire_island_organism(&mut self, organism_id: OrganismId) {
+        let pending_paternal_inheritance = self
+            .organism_registry
+            .iter()
+            .any(|other| other.pregnancy().is_some_and(|p| p.father == organism_id));
+        if let Some(life) = &mut self.island_life {
+            life.bodies.remove(&organism_id.raw());
+            if let Some(dressing) = &mut life.dressing {
+                for animal in &mut dressing.wildlife {
+                    if animal.victim == Some(organism_id) {
+                        animal.victim = None;
+                    }
+                }
+                if !pending_paternal_inheritance {
+                    dressing.clay_forms.remove(&organism_id.raw());
+                }
+            }
+        }
+    }
+    pub(super) fn clear_dead_island_wildlife_victim(&mut self, organism_id: OrganismId) {
+        if let Some(dressing) = self.island_life.as_mut().and_then(|life| life.dressing.as_mut()) {
+            for animal in &mut dressing.wildlife {
+                if animal.victim == Some(organism_id) {
+                    animal.victim = None;
+                }
+            }
+        }
+    }
+    pub(super) fn prune_retired_island_orphans(&mut self) {
+        let Some(life) = &mut self.island_life else {
+            return;
+        };
+        let tick = self.tick;
+        let next_organism_id = self.next_organism_id;
+        let registry = &self.organism_registry;
+        let objects = &self.objects;
+        // Prune only proven pre-existing retired-organism body vitals; leave
+        // invalid IDs, external actors, and out-of-range vitals to fail validation.
+        life.bodies.retain(|&id, body| {
+            let is_proven_retired_orphan = id > 0
+                && id < next_organism_id
+                && registry.get(OrganismId(id)).is_none()
+                && !objects.values().any(|o| o.kind == WorldObjectKind::Agent && o.organism_id == Some(OrganismId(id)))
+                && Self::island_vitals_valid(body, tick);
+            !is_proven_retired_orphan
+        });
+        if let Some(dressing) = &mut life.dressing {
+            for animal in &mut dressing.wildlife {
+                if animal.victim.is_some_and(|id| registry.get(id).is_none_or(|r| !r.lifecycle().is_alive())) {
+                    animal.victim = None;
+                }
+            }
+        }
+    }
     pub(super) fn validate_island_life(&self) -> Result<(), ScaffoldContractError> {
         let Some(life) = &self.island_life else {
             return Ok(());
@@ -814,11 +874,7 @@ impl HeadlessWorld {
                 })
         });
         let valid_bodies = life.bodies.iter().all(|(&id, body)| {
-            self.organism_registry.get(OrganismId(id)).is_some()
-                && [body.warmth, body.mood, body.wetness, body.play].iter().all(|v| (0. ..=1.).contains(v))
-                && (-0.18..=0.24).contains(&body.warmth_bonus)
-                && body.last_position.validate().is_ok()
-                && body.recovery_until.raw() <= self.tick.raw().saturating_add(400)
+            self.organism_registry.get(OrganismId(id)).is_some() && Self::island_vitals_valid(body, self.tick)
         });
         if self.island_climate.is_some() && valid_food && valid_bodies && self.validate_island_dressing() {
             Ok(())

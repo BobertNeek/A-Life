@@ -173,6 +173,9 @@ impl HeadlessWorld {
     }
     pub(super) fn remove_island_care(&mut self, id: WorldEntityId) {
         if let Some(dressing) = self.island_life.as_mut().and_then(|life| life.dressing.as_mut()) {
+            if dressing.editing_ball == Some(id) {
+                dressing.editing_ball = None;
+            }
             dressing.care.remove(&id.raw());
             dressing.eggs.remove(&id.raw());
             for animal in &mut dressing.wildlife {
@@ -924,18 +927,94 @@ impl HeadlessWorld {
         Some(island.hatch_limit.unwrap_or(DEFAULT_ISLAND_HATCH_LIMIT).min(MAX_ISLAND_HATCH_LIMIT))
     }
 
-    fn ready_egg_position(&self, id: WorldEntityId, egg: &IslandEgg) -> Option<Vec3f> {
+    fn ready_egg_position_at(&self, id: WorldEntityId, egg: &IslandEgg, tick: Tick) -> Option<Vec3f> {
         let body = self.entity(id)?;
+        if body.consumed
+            || self.island_dressing_state()?.editing_ball == Some(id)
+            || self.player_held_object() == Some(id)
+            || body.carried_by.is_some()
+            || body.position.validate().is_err()
+        {
+            return None;
+        }
         let cozy = self.egg_is_sheltered(body.position);
-        (self.island_dressing_state()?.editing_ball != Some(id)
-            && self.player_held_object() != Some(id)
-            && body.carried_by.is_none()
-            && self.terrain.as_ref().is_none_or(|terrain| terrain.walkable(body.position.x, body.position.z))
-            && self.tick.raw().saturating_add(if cozy { 200 } else { 0 }) >= egg.hatch_at.raw())
-        .then_some(body.position)
+        if tick.raw().saturating_add(if cozy { 200 } else { 0 }) < egg.hatch_at.raw() {
+            return None;
+        }
+        let position = if let Some(terrain) = self.terrain.as_ref() {
+            if !terrain.walkable(body.position.x, body.position.z) {
+                return None;
+            }
+            let y = terrain.surface().height(body.position.x, body.position.z)?;
+            Vec3f::new(body.position.x, y, body.position.z)
+        } else {
+            body.position
+        };
+        Some(position)
     }
 
-    /// Eggs ready to hatch now, excluding eggs being carried or still incubating.
+    fn ready_egg_position(&self, id: WorldEntityId, egg: &IslandEgg) -> Option<Vec3f> {
+        self.ready_egg_position_at(id, egg, self.tick)
+    }
+
+    /// Cost-aware rollback guard check for due Island egg admissions on `next_tick`.
+    pub(super) fn has_due_island_egg_hatch(
+        &self,
+        next_tick: Tick,
+        body_events: &BTreeMap<u64, BodyEventDelta>,
+    ) -> bool {
+        if self.island_climate.is_none() {
+            return false;
+        }
+        let Some(island) = self.island_dressing_state() else {
+            return false;
+        };
+        if island.eggs.is_empty() {
+            return false;
+        }
+        let cozy_horizon = next_tick.raw().saturating_add(200);
+        if !island.eggs.values().any(|egg| egg.hatch_at.raw() <= cozy_horizon) {
+            return false;
+        }
+        let Some(limit) = self.island_hatch_limit().map(usize::from) else {
+            return false;
+        };
+        let living = self.organism_registry.iter().filter(|r| r.lifecycle().is_alive()).count();
+        let mortality_risk = || {
+            !body_events.is_empty()
+                || self.organism_registry.iter().any(|r| {
+                    r.lifecycle().is_alive() && {
+                        let body = &r.biochemistry().body;
+                        PassiveBodyUpkeepPolicy::body_has_failed(body)
+                            || body.health <= 0.1
+                            || body.energy <= 0.05
+                            || body.temperature_stress >= 0.9
+                    }
+                })
+        };
+        if living >= limit && !mortality_risk() {
+            return false;
+        }
+        island.eggs.iter().any(|(&raw, egg)| {
+            let id = WorldEntityId(raw);
+            if self.ready_egg_position_at(id, egg, next_tick).is_some() {
+                return true;
+            }
+            // A due egg carried by an organism at mortality risk could detach and hatch on this tick.
+            self.entity(id).is_some_and(|body| {
+                !body.consumed
+                    && body.carried_by.is_some()
+                    && self.player_held_object() != Some(id)
+                    && island.editing_ball != Some(id)
+                    && next_tick.raw().saturating_add(if self.egg_is_sheltered(body.position) { 200 } else { 0 })
+                        >= egg.hatch_at.raw()
+                    && self.terrain.as_ref().is_none_or(|t| t.walkable(body.position.x, body.position.z))
+                    && mortality_risk()
+            })
+        })
+    }
+
+    /// Eggs ready to hatch now, excluding eggs being carried, blocked on unwalkable ground, or still incubating.
     pub fn ready_island_egg_count(&self) -> usize {
         self.island_dressing_state().map_or(0, |island| {
             island.eggs.iter().filter(|(id, egg)| self.ready_egg_position(WorldEntityId(**id), egg).is_some()).count()
@@ -962,9 +1041,12 @@ impl HeadlessWorld {
             .collect();
         for (id, position, egg) in ready {
             let child = OrganismId(self.next_organism_id);
-            self.next_organism_id = child.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
-            let entity = self.spawn_social_agent(&format!("organism-{}", child.raw()), child, position, 0.)?;
+            child.validate()?;
+            child.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
             let phenotype = egg.genome.express()?;
+            let mut habitats = self.habitats.clone();
+            habitats.register_creature(child, egg.habitat, self.tick).map_err(|_| ScaffoldContractError::InvalidId)?;
+            let entity = self.spawn_social_agent(&format!("organism-{}", child.raw()), child, position, 0.)?;
             let mut record = WorldOrganismRecord::newborn(child, entity, egg.genome, phenotype, self.tick)
                 .map_err(map_organism_registry_error)?;
             record.birth_appearance = egg.appearance;
@@ -974,8 +1056,6 @@ impl HeadlessWorld {
                 self.dressing_mut().clay_forms.insert(child.raw(), form);
             }
             self.init_island_organism_vitals(child, position);
-            let mut habitats = self.habitats.clone();
-            habitats.register_creature(child, egg.habitat, self.tick).map_err(|_| ScaffoldContractError::InvalidId)?;
             self.replace_habitat_authority(habitats).map_err(|_| ScaffoldContractError::InvalidId)?;
             self.editor_remove_object(id)?;
         }

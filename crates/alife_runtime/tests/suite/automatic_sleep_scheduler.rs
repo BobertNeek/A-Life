@@ -269,7 +269,9 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
     let mut driver = RecordingConsolidationDriver::with_phase_data(OrganismId(14), false);
     scheduler.force_recovery_sleep(Tick::new(start)).unwrap();
     let mut awake_ticks = 0;
-    for raw in start + 1..=start + 24 {
+    let mut first_awake_run = 0;
+    let mut woke = false;
+    for raw in start + 1..=start + 13 {
         let event = scheduler
             .scheduled_tick_with_organism(
                 &mut organism,
@@ -281,7 +283,9 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
             .unwrap();
         assert!(organism.authoritative_sleep_input().unwrap().energy < 0.20);
         if event.phase == SleepPhase::Awake {
+            woke = true;
             awake_ticks += 1;
+            first_awake_run += 1;
             if awake_ticks >= 2 {
                 assert!(
                     !organism.authoritative_sleep_input().unwrap().body_sleeping,
@@ -289,10 +293,10 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
                 );
             }
         } else {
-            assert_eq!(awake_ticks, 0, "hunger must not immediately force sleep again");
+            assert!(!woke, "hunger must not immediately force sleep again (woke for {first_awake_run} ticks)");
         }
     }
-    assert!(awake_ticks >= 2, "completed recovery must let a hungry creature wake and feed");
+    assert!(awake_ticks >= 8, "completed recovery must let a hungry creature wake and feed");
     assert_eq!(driver.intents().len(), 1);
 }
 

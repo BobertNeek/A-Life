@@ -1712,16 +1712,22 @@ impl HeadlessWorld {
         self.try_advance_tick_with_body_events(&BTreeMap::new())
     }
 
+    #[cfg(test)]
     fn tick_needs_rollback_guard(&self) -> bool {
-        let next_tick = self.tick.raw().saturating_add(1);
+        self.tick_needs_rollback_guard_for_events(&BTreeMap::new())
+    }
+
+    fn tick_needs_rollback_guard_for_events(&self, body_events: &BTreeMap<u64, BodyEventDelta>) -> bool {
+        let next_tick = Tick::new(self.tick.raw().saturating_add(1));
         let due_birth = self.organism_registry.iter().any(|record| {
-            record.lifecycle().is_alive() && record.pregnancy().is_some_and(|p| p.due_at.raw() <= next_tick)
+            record.lifecycle().is_alive() && record.pregnancy().is_some_and(|p| p.due_at.raw() <= next_tick.raw())
         });
+        let due_egg_hatch = self.has_due_island_egg_hatch(next_tick, body_events);
         #[cfg(test)]
         let test_fault = self.injected_tick_late_failure_after_first_organism;
         #[cfg(not(test))]
         let test_fault = false;
-        due_birth || test_fault
+        due_birth || due_egg_hatch || test_fault
     }
 
     /// Advances the world clock while composing one authoritative body event
@@ -1730,7 +1736,7 @@ impl HeadlessWorld {
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<Tick, ScaffoldContractError> {
-        if self.tick_needs_rollback_guard() {
+        if self.tick_needs_rollback_guard_for_events(body_events) {
             let mut candidate = self.clone();
             let next_tick = candidate.try_advance_tick_with_body_events_in_staged_tick(body_events)?;
             *self = candidate;
@@ -1754,7 +1760,7 @@ impl HeadlessWorld {
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
-        if self.tick_needs_rollback_guard() {
+        if self.tick_needs_rollback_guard_for_events(body_events) {
             let mut candidate = self.clone();
             let receipt = candidate.try_advance_tick_with_body_contact_candidate_in_staged_tick(body_events)?;
             *self = candidate;
@@ -2051,9 +2057,20 @@ impl HeadlessWorld {
                 PassiveBodyUpkeepPolicy::body_has_failed(&record.biochemistry().body)
             };
             if terminal {
+                let entity_id = candidate
+                    .organism_registry
+                    .get(organism_id)
+                    .ok_or(ScaffoldContractError::InvalidId)?
+                    .world_entity_id();
                 candidate.organism_registry.mark_dead(organism_id, next_tick).map_err(map_organism_registry_error)?;
+                if candidate.player_held_object() == Some(entity_id) {
+                    candidate.release_player_hold()?;
+                }
                 candidate.detach_carried_objects(organism_id);
                 candidate.ingestion_observations.remove(&organism_id.raw());
+                candidate.pending_player_care.remove(&organism_id.raw());
+                candidate.peer_pushes.retain(|actor, push| *actor != organism_id.raw() && push.target != organism_id);
+                candidate.clear_dead_island_wildlife_victim(organism_id);
             }
         }
         let living_capacity =
@@ -2913,13 +2930,19 @@ impl HeadlessWorld {
         let final_record = candidate.organism_registry.remove_dead(organism_id).map_err(map_organism_registry_error)?;
         let final_object = candidate.remove_agent_entity(object.id)?;
         candidate.habitats.retire_creature(organism_id);
-        if candidate.last_action_result.as_ref().is_some_and(|result| result.command.organism_id == organism_id) {
+        if candidate.last_action_result.as_ref().is_some_and(|result| {
+            result.command.organism_id == organism_id || result.command.target_entity == Some(object.id)
+        }) {
             candidate.last_action_result = None;
         }
         candidate.peer_pushes.retain(|actor, push| *actor != organism_id.raw() && push.target != organism_id);
+        candidate.pending_player_care.remove(&organism_id.raw());
+        candidate.last_player_care.remove(&organism_id.raw());
+        candidate.last_familiarity.remove(&organism_id.raw());
         candidate.last_creature_utterance_ticks.remove(&organism_id.raw());
         candidate.last_peer_reply_ticks.remove(&organism_id.raw());
         candidate.delivered_utterance_ticks.retain(|&(listener, _), _| listener != organism_id.raw());
+        candidate.retire_island_organism(organism_id);
         candidate.validate_organism_bindings()?;
         *self = candidate;
         Ok((final_record, final_object))
@@ -3191,6 +3214,12 @@ impl HeadlessWorld {
             self.ingestion_observations.remove(&organism_id.raw());
         }
         self.ecology.autonomous_critters.retain(|c| c.object_id != id);
+        for bed in &mut self.ecology.orchard_beds {
+            if bed.last_fruit == Some(id) {
+                bed.last_fruit = None;
+                bed.offered = false;
+            }
+        }
         self.rebuild_ecology_metrics();
         Ok(object)
     }
@@ -3553,9 +3582,16 @@ impl HeadlessWorld {
             }
         }
         state.validate_interactions(|id| {
-            organism_registry.get(OrganismId(id)).is_some_and(|record| record.lifecycle().is_alive())
+            has_authoritative_organism_records
+                && id > 0
+                && id < state.next_organism_id
+                && !objects.values().any(|o| {
+                    o.kind == WorldObjectKind::Agent
+                        && o.organism_id == Some(OrganismId(id))
+                        && organism_registry.get(OrganismId(id)).is_none()
+                })
         })?;
-        let world = Self {
+        let mut world = Self {
             thermal_contact_candidate: None,
             seed: state.seed,
             disable_age_death: state.disable_age_death,
@@ -3599,6 +3635,19 @@ impl HeadlessWorld {
         };
         if has_authoritative_organism_records {
             world.validate_complete_organism_bindings(true)?;
+            world.pending_player_care.retain(|id, _| {
+                world.organism_registry.get(OrganismId(*id)).is_some_and(|record| record.lifecycle().is_alive())
+            });
+            world.last_player_care.retain(|id, _| world.organism_registry.get(OrganismId(*id)).is_some());
+            world.last_familiarity.retain(|id, _| world.organism_registry.get(OrganismId(*id)).is_some());
+            world.prune_retired_island_orphans();
+        }
+        for bed in &mut world.ecology.orchard_beds {
+            if bed.last_fruit.is_some_and(|id| id.raw() < state.next_entity_id && !world.objects.contains_key(&id.raw()))
+            {
+                bed.last_fruit = None;
+                bed.offered = false;
+            }
         }
         world.validate_ingestion_observations()?;
         world.validate_player_hold()?;
@@ -10547,5 +10596,7 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
 
 #[cfg(test)]
 mod body_clearance_tests;
+#[cfg(test)]
+mod lifecycle_safety_tests;
 
 mod translation_budget;

@@ -135,6 +135,13 @@ impl HeadlessWorld {
             if island {
                 let ball = self.lay_island_egg(position, habitat, genome, Some(child.appearance), child.provision)?;
                 self.inherit_clay_form(ball, id, child.father);
+                if self.organism_registry.get(child.father).is_none()
+                    && !self.organism_registry.iter().any(|other| other.pregnancy().is_some_and(|p| p.father == child.father))
+                {
+                    if let Some(dressing) = self.island_life.as_mut().and_then(|life| life.dressing.as_mut()) {
+                        dressing.clay_forms.remove(&child.father.raw());
+                    }
+                }
             } else {
                 // Gardens have live births. Only a delivered child needs a brain.
                 remaining -= 1;

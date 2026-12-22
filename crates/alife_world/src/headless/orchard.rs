@@ -288,7 +288,7 @@ impl HeadlessWorld {
     /// consumed, the existing unripe planter can move. Neither a previous
     /// harvest nor a past offering is rewritten. Look at current custody and
     /// geometry rather than recording a new permanent quest or pickup flag.
-    fn orchard_crop_clears_planter(&self, bed: OrchardBed, at: VoxelTileCoord) -> bool {
+    pub(super) fn orchard_crop_clears_planter(&self, bed: OrchardBed, at: VoxelTileCoord) -> bool {
         let Some(id) = bed.last_fruit else {
             return !bed.offered;
         };
