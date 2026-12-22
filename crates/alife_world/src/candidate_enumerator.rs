@@ -126,6 +126,9 @@ impl GroundedCandidateBinding {
     pub const fn coverage_plan(&self) -> Option<CandidateOpportunityCoveragePlan> {
         self.coverage_plan
     }
+    pub fn slot_entities(&self) -> Vec<WorldEntityId> {
+        self.grounded.transports().iter().map(|t| t.transport_entity).collect()
+    }
 
     /// Explicit new adapter activation; Some(None) is enabled without an incumbent.
     pub fn with_active_approach(mut self, active: Option<TrackedObjectId>) -> Self {

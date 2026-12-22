@@ -99,7 +99,7 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
     let peer_res = world.apply_command(&play_peer).unwrap();
     assert!(peer_res.execution.succeeded);
     assert_eq!(peer_res.phase, ActionPhase::Completed);
-    assert!(peer_res.body_event.play_stimulation > 0.0);
+    assert!(peer_res.body_event.social_contact > 0.0);
 
     world.begin_player_hold(peer).unwrap();
     let held_peer_res = world.apply_command(&play_peer).unwrap();
@@ -266,6 +266,7 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
         world.try_advance_tick().unwrap();
     }
     assert!(!world.apply_registered_motor_bundle(&speak_bundle(world.tick(), 2, 0), actor).unwrap().succeeded);
+    world.try_advance_tick().unwrap();
     assert!(world
         .apply_registered_motor_bundle(&speak_bundle(world.tick(), 3, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1), actor)
         .unwrap()

@@ -334,7 +334,11 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
             .organism_registry
             .with_biology_mut(MATERNAL_ID, |bio| {
                 bio.pay_egg_cost(&phenotype).map_err(crate::OrganismRegistryError::InvalidRecord)?;
-                bio.homeostasis.drives.reproductive_drive = 0.0;
+                bio.apply_chemical_overrides(
+                    &phenotype,
+                    &alife_core::ChemicalOverrides { reproductive_drive: Some(0.0), ..Default::default() },
+                )
+                .map_err(crate::OrganismRegistryError::InvalidRecord)?;
                 Ok(())
             })
             .unwrap();

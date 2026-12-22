@@ -143,8 +143,7 @@ fn canonical_new_game_binds_exact_populations_deterministically_and_checks_found
 #[test]
 fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_mismatch() {
     use alife_core::{
-        ActionCommand, ActionKind, ActionTarget, CandidateObservationRef, Confidence, DurationTicks, Intensity,
-        PhysicalContactKind, Vec3f,
+        ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, PhysicalContactKind, Vec3f,
     };
     use alife_world::{HeadlessActionIds, HeadlessWorldCommand, WorldEditorSpawnSpec, WorldObjectKind};
 
@@ -223,6 +222,11 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
             token_id: None,
         })
         .unwrap();
+    for food_id in [occluded_food, visible_far_food] {
+        let mut props = game.world.entity(food_id).unwrap().grounded_physical;
+        props.chemical[2] = 0.6;
+        game.world.set_grounded_physical_properties(food_id, props).unwrap();
+    }
     // Place a touching-but-reachable warmth cue or inspect hearth warmth near the founder.
     let homeostasis = game.world.organism_registry().get(organism).unwrap().biochemistry().homeostasis;
     let tick = game.world.tick();
@@ -230,22 +234,17 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     // 1) Under GroundedObjectSlotsV1:
     //    - 360-degree & behind-wall objects leak into grounded_object_slots WITH per-object chemical[2].
     //    - visual_affordance, smell_chemistry, and tactile_contact stay all zero.
-    let slots_draft = game
+    let (slots_draft, slots_binding) = game
         .world
-        .perception_frame_draft(organism, tick, SensorProfile::GroundedObjectSlotsV1, homeostasis)
+        .perception_frame_draft_with_bindings(organism, tick, SensorProfile::GroundedObjectSlotsV1, homeostasis)
         .unwrap();
-    let slot_for = |draft: &alife_core::PerceptionFrameDraft, entity| {
-        draft.candidates().iter().find_map(|c| match c.observation {
-            CandidateObservationRef::ObjectSlot(slot_idx) if c.target.entity == Some(entity) => {
-                Some(usize::from(slot_idx))
-            }
-            _ => None,
-        })
-    };
-    let occluded_slot_idx = slot_for(&slots_draft, occluded_food)
+    let slots_entities = slots_binding.unwrap().slot_entities();
+    let occluded_slot_idx = slots_entities
+        .iter()
+        .position(|e| *e == occluded_food)
         .expect("GroundedObjectSlotsV1 leaks food behind an opaque wall into object slots");
     assert!(
-        slot_for(&slots_draft, behind_food).is_some(),
+        slots_entities.contains(&behind_food),
         "GroundedObjectSlotsV1 leaks food behind facing direction in 360 degrees"
     );
     assert!(
@@ -295,19 +294,16 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     //    - Visible out-of-reach food has chemical[2] reach-gated to 0.0.
     //    - Terrain vision fan, bilateral smell, and radiant warmth / tactile channels arrive.
     //    - Directional step/turn/look candidates are enumerated.
-    let terrain_draft = game
+    let (terrain_draft, terrain_binding) = game
         .world
-        .perception_frame_draft(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        .perception_frame_draft_with_bindings(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
         .unwrap();
-    assert!(
-        slot_for(&terrain_draft, occluded_food).is_none(),
-        "GroundedTerrainVisionV1 hides food occluded by a wall"
-    );
-    assert!(
-        slot_for(&terrain_draft, behind_food).is_none(),
-        "GroundedTerrainVisionV1 hides food outside directional FOV"
-    );
-    let visible_idx = slot_for(&terrain_draft, visible_far_food)
+    let terrain_entities = terrain_binding.unwrap().slot_entities();
+    assert!(!terrain_entities.contains(&occluded_food), "GroundedTerrainVisionV1 hides food occluded by a wall");
+    assert!(!terrain_entities.contains(&behind_food), "GroundedTerrainVisionV1 hides food outside directional FOV");
+    let visible_idx = terrain_entities
+        .iter()
+        .position(|e| *e == visible_far_food)
         .expect("visible clear-LOS food in front should be observed");
     assert_eq!(
         terrain_draft.grounded_object_slots()[visible_idx].chemical[2],
