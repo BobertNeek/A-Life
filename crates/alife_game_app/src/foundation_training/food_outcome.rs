@@ -220,12 +220,14 @@ impl FoundationFoodOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alife_core::experience::ChannelPhysicalOutcome;
     use alife_core::{
-        ActionCommand, ActionKind, ActionTarget, BiochemistryState, BodyEventDelta, BrainCapacityClass,
-        ChannelCommand, ChannelPhysicalOutcome, Confidence, CreatureGenome, DecisionSnapshot, DurationTicks,
-        ExperiencePatch, ExperienceSequenceId, FoundationGeneticIdentity, Intensity, JointPhysicalOutcome,
-        MeasuredPhysiologyTransition, MotorCommandBundle, NormalizedScalar, PostActionOutcome,
-        PreActionObservation, ReferenceOutcomeObservation, SensorProfile, SignedValence, Vec3f,
+        ActionTarget, BiochemistryState, BodyEventDelta, BrainCapacityClass, BrainClassSpec, BrainScaleTier,
+        ChannelCommand, CognitiveContextFrame, CognitiveWorkReceipt, Confidence, CreatureGenome, DevelopmentState,
+        DurationTicks, ExecutedChannelEvidenceV1, ExperiencePatch, ExperienceSequenceId, FoundationGeneticIdentity,
+        HomeostaticDelta, Intensity, JointMotorCondition, JointPhysicalOutcome, MeasuredPhysiologyTransition,
+        MemoryExpectancySnapshot, MotorCommandBundle, NormalizedScalar, PostActionOutcome, PreActionSnapshot,
+        PredictionTargetReceipt, SemanticStateVector, SensorProfile, SignedValence, Vec3f, WeightSplitContract,
     };
     use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
 
@@ -251,26 +253,30 @@ mod tests {
         .unwrap();
         let phenotype = genome.express().unwrap();
         let mut bio_before = BiochemistryState::new(&phenotype, Tick::new(tick)).unwrap();
-        // Ensure hunger > 0 and energy < 1 so eating produces measurable benefit.
-        let hungry = BodyEventDelta { energy: -0.25, ..BodyEventDelta::zero() };
-        bio_before = bio_before.advance(Tick::new(tick), hungry, &phenotype).unwrap();
+        // Ensure energy < 1 so eating produces measurable physiological benefit.
+        bio_before.body.set_energy(0.6).unwrap();
         let record = WorldOrganismRecord::new(org, agent, genome, phenotype.clone(), bio_before, Tick::ZERO).unwrap();
         world.register_organism_record(record).unwrap();
         let frame = world
             .perception_frame(org, Tick::new(tick), SensorProfile::GroundedObjectSlotsV1, bio_before.homeostasis)
             .unwrap();
-        let action = ActionCommand::structured(
-            org,
-            primitive,
-            if primitive == Id::GRAB { ActionKind::Hold } else { ActionKind::Interact },
-            ActionTarget::new(Some(target), None),
-            Intensity::new(1.0).unwrap(),
-            DurationTicks::new(1),
-            Confidence::new(1.0).unwrap(),
-            0,
-            None,
-            None,
-            None,
+        let seq = ExperienceSequenceId(tick + 1);
+        let spec = BrainClassSpec::for_tier(BrainScaleTier::Nano512);
+        let brain_genome = phenotype.brain_genome.clone();
+        let pre = PreActionSnapshot::from_heuristic_frame(
+            seq,
+            frame,
+            spec.clone(),
+            brain_genome.clone(),
+            DevelopmentState::new(brain_genome.id, Tick::new(tick), NormalizedScalar::new(0.5).unwrap()),
+            WeightSplitContract::for_brain_class(
+                spec.id,
+                spec.max_active_synapses,
+                spec.max_active_microtiles,
+                brain_genome.genetic_prior_seed,
+            )
+            .unwrap(),
+            MemoryExpectancySnapshot::neutral(),
         )
         .unwrap();
         let ch = ChannelCommand::new(
@@ -285,20 +291,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let bundle = MotorCommandBundle::new(org, ExperienceSequenceId(tick + 1), Tick::new(tick), vec![ch]).unwrap();
-        let decision = DecisionSnapshot::new(
-            org,
-            ExperienceSequenceId(tick + 1),
-            Tick::new(tick),
-            frame.frame_digest(),
-            action,
-            alife_core::PolicyBackend::ReferenceHost,
-            0,
-            None,
-        )
-        .unwrap()
-        .with_selected_bundle(bundle)
-        .unwrap();
+        let bundle = MotorCommandBundle::new(org, seq, Tick::new(tick), vec![ch]).unwrap();
         let energy = (nutrition * 0.5 - damage * 0.25 - 0.03).clamp(-1.0, 1.0);
         let body_event = BodyEventDelta { energy, nutrition, damage, ..BodyEventDelta::zero() };
         let bio_after = bio_before.advance(Tick::new(tick + 1), body_event, &phenotype).unwrap();
@@ -314,39 +307,42 @@ mod tests {
             .with_channel_outcomes(vec![ChannelPhysicalOutcome::new(Chan::Manipulation, physical)
                 .unwrap()
                 .with_execution_evidence(
-                    alife_core::ExecutedChannelEvidenceV1::new(primitive, Some(target), true, body_event).unwrap(),
+                    ExecutedChannelEvidenceV1::new(primitive, Some(target), true, body_event).unwrap(),
                 )
                 .unwrap()])
             .unwrap();
-        let obs = ReferenceOutcomeObservation::new(
+        let work = CognitiveWorkReceipt::from_counters(1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0).unwrap();
+        let prediction = PredictionTargetReceipt::for_successor(
+            org,
+            seq,
+            primitive,
+            Tick::new(tick),
+            [1, 2, 3, 4],
+            SemanticStateVector::new(vec![0.5, 0.25]).unwrap(),
+            JointMotorCondition::from_bundle(&bundle).unwrap(),
+            SemanticStateVector::new(vec![0.2, 0.8]).unwrap(),
+        )
+        .unwrap();
+        let context = CognitiveContextFrame::empty(org, seq, Tick::new(tick)).unwrap();
+        let outcome = PostActionOutcome::new(
+            org,
+            seq,
+            Tick::new(tick + 1),
             true,
-            alife_core::HomeostaticDelta::zero(),
+            physical,
+            HomeostaticDelta::zero(),
             SignedValence::ZERO,
             NormalizedScalar::ZERO,
             NormalizedScalar::new(damage).unwrap(),
             SignedValence::new(energy).unwrap(),
             NormalizedScalar::ZERO,
         )
-        .unwrap();
-        let outcome = PostActionOutcome::new(
-            org,
-            ExperienceSequenceId(tick + 1),
-            Tick::new(tick + 1),
-            true,
-            None,
-            physical,
-            obs,
-            Vec::new(),
-        )
         .unwrap()
-        .with_joint(joint)
+        .with_measured_physiology(MeasuredPhysiologyTransition::new(bio_before, bio_after).unwrap())
         .unwrap()
-        .with_measured_physiology(MeasuredPhysiologyTransition::from_biochemistry(&bio_before, &bio_after).unwrap())
+        .with_v12_joint(joint, work)
         .unwrap();
-        let pre = PreActionObservation::new(frame).unwrap();
-        let mut patch = ExperiencePatch::new_pending(pre, decision).unwrap();
-        patch.seal(outcome).unwrap();
-        patch
+        ExperiencePatch::new_v12(pre, bundle, outcome, prediction, work, context).unwrap()
     }
 
     #[test]

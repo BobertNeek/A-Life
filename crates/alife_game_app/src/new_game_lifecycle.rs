@@ -157,7 +157,7 @@ fn stage_new_game(
     };
     #[cfg(feature = "gpu-runtime")]
     let mut promotion = None;
-    let mut sensor_profile = config.sensor_profile;
+    let sensor_profile;
     let mut game = match founder {
         NewGameFounderSelection::BuiltinNano512 => {
             config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;

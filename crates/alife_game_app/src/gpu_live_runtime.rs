@@ -85,9 +85,11 @@ use alife_core::{
     PassiveLifeEvent, PassiveLifeStatistics, PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs,
     PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt, ScaffoldContractError, SensorProfile,
     SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase,
-    SleepState, SleepTransition, Tick, TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar,
-    UtteranceSourceKind, Validate, Vec3f, WorldEntityId,
+    SleepState, SleepTransition, Tick, TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar, Validate,
+    Vec3f, WorldEntityId,
 };
+#[cfg(feature = "hot-weight-workbench")]
+use alife_core::UtteranceSourceKind;
 #[cfg(test)]
 use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
 #[cfg(feature = "gpu-tests")]
