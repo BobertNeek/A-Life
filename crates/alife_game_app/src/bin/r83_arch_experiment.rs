@@ -8,8 +8,8 @@
 use std::{ffi::OsString, fs, path::PathBuf};
 
 use alife_game_app::arch_mutation_experiment::{
-    write_json_atomic, ExperimentTrialReport, R83GermlineFixture, TrialJobSpec, VariantSpec,
-    EXPERIMENT_SCHEMA, EXPERIMENT_SCHEMA_VERSION,
+    write_json_atomic, ExperimentTrialReport, R83GermlineFixture, TrialJobSpec, VariantSpec, EXPERIMENT_SCHEMA,
+    EXPERIMENT_SCHEMA_VERSION,
 };
 
 fn report_matches_job_for_resume(
@@ -44,10 +44,8 @@ fn report_matches_job_for_resume(
     if !existing.survivor.runtime_errors.is_empty() {
         return false;
     }
-    let valid_termination = existing.survivor.ticks_executed == existing.survivor.ticks_requested
-        || (existing.survivor.extinct_at_tick.is_some()
-            && existing.survivor.generations.alive_at_end == 0);
-    valid_termination
+    existing.survivor.ticks_executed == existing.survivor.ticks_requested
+        || (existing.survivor.extinct_at_tick.is_some() && existing.survivor.generations.alive_at_end == 0)
 }
 
 type Error = Box<dyn std::error::Error>;

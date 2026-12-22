@@ -211,6 +211,6 @@ pub mod generational_survivor;
 pub mod simulator_rehearsal;
 
 #[cfg(feature = "hot-weight-workbench")]
-pub mod hot_weight_workbench;
-#[cfg(feature = "hot-weight-workbench")]
 pub mod arch_mutation_experiment;
+#[cfg(feature = "hot-weight-workbench")]
+pub mod hot_weight_workbench;

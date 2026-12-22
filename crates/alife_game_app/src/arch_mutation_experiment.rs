@@ -17,8 +17,7 @@ use alife_core::{
     NeuralAllocationV1, NeuralThrottleLevel, OrganismId, PhenotypeCompiler, PhenotypeCompilerInputs, Tick,
 };
 use alife_gpu_backend::{
-    GpuClosedLoopBackend, GpuDevelopmentalPlasticity, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile,
-    GpuV11CausalState,
+    GpuClosedLoopBackend, GpuDevelopmentalPlasticity, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile, GpuV11CausalState,
 };
 use alife_runtime::canonical_preparation::{
     attention_selection_policy_for, foundation_construction_development, predictor_for_phenotype,
@@ -268,13 +267,8 @@ impl R83GermlineFixture {
         cfg.habitat = GenerationalHabitat::Island;
         let loaded = load_checkpoint_germline(checkpoint_path)?;
         let game = build_cohort_world(&cfg, &loaded)?;
-        let base_donor = game
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .ok_or("missing canonical founder 1")?
-            .genome()
-            .clone();
+        let base_donor =
+            game.world.organism_registry().get(OrganismId(1)).ok_or("missing canonical founder 1")?.genome().clone();
         let base_compiled = compile_newborn(&loaded, base_donor.clone())?;
         Ok(Self { checkpoint_path: checkpoint_path.to_path_buf(), loaded, base_donor, base_compiled })
     }
@@ -380,13 +374,8 @@ impl R83GermlineFixture {
         if !foundation_ok {
             return Err("foundation genetic weights or source indices diverged from R83".into());
         }
-        let base_wiring = self
-            .base_donor
-            .brain
-            .construction
-            .inherited_wiring
-            .as_deref()
-            .ok_or("missing base inherited wiring")?;
+        let base_wiring =
+            self.base_donor.brain.construction.inherited_wiring.as_deref().ok_or("missing base inherited wiring")?;
         let base_branches = base_wiring.dendritic_branches.branches();
         let compiled_branches = compiled.state.dendritic_branches().branches();
         let branches_preserved = compiled_branches.len() >= base_branches.len()
@@ -414,12 +403,8 @@ impl R83GermlineFixture {
         world_cfg.brain_class = BrainScaleTier::Standard2048;
         world_cfg.sensor_profile = self.loaded.sensor_profile;
         let wiring = compiled.donor.brain.construction.inherited_wiring.as_deref();
-        let mut game = create_canonical_new_game_with_n2048_germline(
-            &world_cfg,
-            &compiled.inputs,
-            Some(&compiled.donor),
-            wiring,
-        )?;
+        let mut game =
+            create_canonical_new_game_with_n2048_germline(&world_cfg, &compiled.inputs, Some(&compiled.donor), wiring)?;
         game.world.enable_island_v2_for_new_game()?;
         game.world.disable_island_offspring_mutations()?;
         game.world.validate_organism_bindings()?;
@@ -592,7 +577,9 @@ impl R83GermlineFixture {
             let deadline = Instant::now() + timeout;
             let outcome = loop {
                 match runtime.survivor_tick_outcome() {
-                    pending @ Ok(GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending)) => {
+                    pending @ Ok(GpuLiveTickOutcome::NoProgress(
+                        GpuLiveNoProgressReason::CheckpointPublicationPending,
+                    )) => {
                         if Instant::now() >= deadline {
                             break pending;
                         }
@@ -890,9 +877,9 @@ pub fn apply_brain_architecture_edits(
                 wiring.vnext_config = serde_json::from_value(vnext_wire)?;
             }
             field => {
-                let slot = arch_wire
-                    .get_mut(field)
-                    .ok_or_else(|| format!("unknown or forbidden edit key '{field}' (only brain architecture loci allowed)"))?;
+                let slot = arch_wire.get_mut(field).ok_or_else(|| {
+                    format!("unknown or forbidden edit key '{field}' (only brain architecture loci allowed)")
+                })?;
                 *slot = value.clone();
                 arch_wire_modified = true;
             }
@@ -932,14 +919,8 @@ fn compile_newborn(loaded: &LoadedCheckpointGermline, donor: CreatureGenome) -> 
     let development = expressed.development_state_at(Tick::ZERO)?;
     let construction =
         foundation_construction_development(&expressed.brain_genome, &BrainCapacityClass::n2048(), &development)?;
-    let asset = donor
-        .n2048_foundation_candidate
-        .clone()
-        .ok_or("missing n2048_foundation_candidate on donor")?;
-    let reference = loaded
-        .compiler_inputs
-        .n2048_candidate_asset()
-        .ok_or("missing reference N2048 asset")?;
+    let asset = donor.n2048_foundation_candidate.clone().ok_or("missing n2048_foundation_candidate on donor")?;
+    let reference = loaded.compiler_inputs.n2048_candidate_asset().ok_or("missing reference N2048 asset")?;
     if asset.weights().len() != reference.weights().len()
         || !asset.weights().iter().zip(reference.weights()).all(|(a, b)| a.to_bits() == b.to_bits())
     {
@@ -987,20 +968,14 @@ fn snapshot_realized_phenotype(
             }
         }
     }
-    let mean_recurrent_alpha = if recurrent_total > 0 { (recurrent_alpha_sum / recurrent_total as f64) as f32 } else { 0.0 };
-    let mean_recurrent_receptor_lr = if recurrent_total > 0 { (recurrent_lr_sum / recurrent_total as f64) as f32 } else { 0.0 };
-    let withdrawn_recurrent_synapses = upload
-        .synapse_learning_metadata_words
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .filter(|r| r[7] != 0)
-        .count();
-    let total_recurrent = brain
-        .synapses()
-        .iter()
-        .filter(|s| matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent))
-        .count();
+    let mean_recurrent_alpha =
+        if recurrent_total > 0 { (recurrent_alpha_sum / recurrent_total as f64) as f32 } else { 0.0 };
+    let mean_recurrent_receptor_lr =
+        if recurrent_total > 0 { (recurrent_lr_sum / recurrent_total as f64) as f32 } else { 0.0 };
+    let withdrawn_recurrent_synapses =
+        upload.synapse_learning_metadata_words.as_chunks::<8>().0.iter().filter(|r| r[7] != 0).count();
+    let total_recurrent =
+        brain.synapses().iter().filter(|s| matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent)).count();
     let template = donor.brain.construction.inherited_wiring.as_deref();
     let inherited_dendritic_branches_template = template.map_or(0, |w| w.dendritic_branches.branches().len());
     let inherited_sparse_edges_template = template.map_or(0, |w| w.vnext_sparse_edges.len());
@@ -1025,10 +1000,7 @@ fn snapshot_realized_phenotype(
         allocation_working_context: alloc.working_context,
         allocation_recurrent_edges: alloc.recurrent_edges,
         episodic_capacity: MemoryBankConfig::for_newborn(brain)?.capacity as u32,
-        memory_candidate_bound: brain
-            .candidate_decoder()
-            .memory_channel()
-            .map_or(0.0, |m| m.max_candidate_gain()),
+        memory_candidate_bound: brain.candidate_decoder().memory_channel().map_or(0.0, |m| m.max_candidate_gain()),
         attention_capacity: attention_selection_policy_for(brain).requested_focal_count as u8,
         active_concept_limit: plan.active_concept_limit(),
         active_gap_limit: plan.active_gap_limit(),
