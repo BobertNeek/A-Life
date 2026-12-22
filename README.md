@@ -34,7 +34,16 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
 
-Point at the pavilion, kiln, shrine, sundial, chime arch or swing and press **F9**. Point at clear, level ground and press **F9** again to place it. **Esc** cancels. The pavilion and kiln move independently. Save the island to keep the layout.
+### Shape the island
+
+Press **F9** or click **Shaper**. All designs are available. Use **More** to turn the page.
+
+- **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Dissolve or Repeat to revise the village.
+- **Paths** paints clay, stone, sand or grass. Hold **Shift** to restore the ground.
+- **Grow** sprouts plants immediately. Keep the brush over them to speed up growth, or hold **Shift** to uproot the selected kind. Mature food plants supply the island.
+- **Sculpt** raises, lowers, levels and smooths the terrain. Choose both ends to make a ramp. Scoop stores clay in the hand for Pour. The other sculpting tools work without a clay supply. Water adds a pool, Spring keeps adding water and Drain removes it.
+
+Use **[** and **]** to resize the brush. **Ctrl+Z** and **Ctrl+Y** undo and redo design changes. **Esc** or right-click cancels a selection or closes the tray. Save the island to keep the layout, landscape and work in progress.
 
 ## Live shader editing on Windows
 

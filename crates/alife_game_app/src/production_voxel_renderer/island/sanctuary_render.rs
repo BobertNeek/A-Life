@@ -98,6 +98,7 @@ pub(super) struct Dressing {
     focus: Vec2,
     pending: Vec<DressingRequest>,
     settled_rain: Option<bool>,
+    village: Option<std::sync::Arc<alife_world::Village>>,
     buildings: BTreeMap<Building, Vec3f>,
 }
 impl Dressing {
@@ -157,6 +158,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             focus: Vec2::ZERO,
             pending: Vec::new(),
             settled_rain: None,
+            village: None,
             buildings: default(),
         });
     } else {
@@ -255,6 +257,13 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             ))
             .observe(configure_scene);
     }
+}
+
+fn offset(s: &alife_world::TerrainSurface, p: Vec3, r: &alife_world::shaping::Relief) -> f32 {
+    if r.heights.is_empty() {
+        return 0.;
+    }
+    s.bed_height(p.x, p.z).unwrap_or(0.) - s.base_height(p.x, p.z).unwrap_or(0.)
 }
 
 fn align_landmark(pose: &mut Transform, kind: &str, surface: &alife_world::TerrainSurface) {
@@ -459,9 +468,15 @@ pub(super) fn animate_hearth(
     effects: crate::player_settings::QualityLevelWithOff,
 ) {
     use crate::player_settings::QualityLevelWithOff as Q;
+    let has_hearth = world
+        .get_resource::<Dressing>()
+        .and_then(|d| d.village.as_ref())
+        .is_none_or(|v| v.pieces.iter().any(|(id, p)| p.kind == "hearth_pavilion" && !v.forming.contains_key(id)));
     let evening = matches!(climate.phase(), alife_world::DayPhase::Dusk | alife_world::DayPhase::Night);
     for (h, mut light) in world.query::<(&HearthLight, &mut PointLight)>().iter_mut(world) {
-        let base = if h.emberstone {
+        let base = if !h.emberstone && !has_hearth {
+            0.
+        } else if h.emberstone {
             2800.
         } else if evening {
             9200.
@@ -479,7 +494,10 @@ pub(super) fn animate_hearth(
         Q::High => u8::MAX,
     };
     for (m, mut pose, mut vis) in world.query::<(&EmberMote, &mut Transform, &mut Visibility)>().iter_mut(world) {
-        let active = m.index < max_motes && (m.emberstone || evening || m.index < 4) && focus.distance(m.source) < 85.;
+        let active = (has_hearth || m.emberstone)
+            && m.index < max_motes
+            && (m.emberstone || evening || m.index < 4)
+            && focus.distance(m.source) < 85.;
         if active {
             pose.set_if_neq(spark_pose(m, elapsed));
         }
@@ -538,11 +556,21 @@ impl Dressing {
         else {
             return;
         };
-        if state.buildings == self.buildings {
+        let buildings = state.buildings.clone();
+        if state.village.as_ref().map(|v| v.revision) != self.village.as_ref().map(|v| v.revision) {
+            let refresh_trees = state.village.as_ref().map(|v| &v.cleared) != self.village.as_ref().map(|v| &v.cleared);
+            self.village = state.village.clone();
+            if refresh_trees {
+                foliage::refresh_forest(world, self.village.as_deref());
+            }
+            self.next_update = 0.;
+            self.settled_rain = None;
+        }
+        if buildings == self.buildings {
             return;
         }
         let old = Self::site(&self.buildings, Building::Pavilion.site());
-        self.buildings.clone_from(&state.buildings);
+        self.buildings = buildings;
         self.next_update = 0.;
         self.settled_rain = None;
         for (&index, &(e, _)) in &self.active {
@@ -585,10 +613,26 @@ impl Dressing {
         self.pending.clear();
         let server = world.resource::<AssetServer>().clone();
         for (index, row) in island_dressing().iter().enumerate() {
+            if self.village.as_ref().is_some_and(|v| !v.includes_row(index)) {
+                if let Some((e, _)) = self.active.remove(&index) {
+                    world.despawn(e);
+                }
+                continue;
+            }
             if row.care().is_some() || row.food().is_some() || row.garden() {
                 continue;
             }
-            let pos = Self::site(&self.buildings, row);
+            let mut pos = Self::site(&self.buildings, row);
+            if let Some(v) = &self.village {
+                if let Some(a) = world.get_resource::<IslandAssets>() {
+                    pos.y += offset(&a.surface, pos, &v.terrain);
+                }
+                if let Some((e, _)) = self.active.get(&index) {
+                    if let Some(mut t) = world.get_mut::<Transform>(*e) {
+                        t.translation.y = pos.y;
+                    }
+                }
+            }
             let dist = pos.xz().distance(focus.xz());
             let tree = row.asset.contains("/sanctuary/")
                 && (row.kind.contains("tree")
@@ -683,6 +727,9 @@ impl Dressing {
                     .with_rotation(Quat::from_rotation_y(row.yaw))
                     .with_scale(Vec3::splat(row.scale));
                 if let Some(island) = world.get_resource::<IslandAssets>() {
+                    if let Some(v) = &self.village {
+                        pose.translation.y += offset(&island.surface, pose.translation, &v.terrain);
+                    }
                     align_landmark(&mut pose, &row.kind, &island.surface);
                 }
                 let mut root = world.spawn((
@@ -747,6 +794,7 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
         focus: Vec2::ZERO,
         pending: Vec::new(),
         settled_rain: None,
+        village: None,
         buildings: default(),
     };
     for i in 0..SCENES_PER_FRAME + 2 {

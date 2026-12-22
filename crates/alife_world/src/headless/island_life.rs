@@ -590,7 +590,7 @@ impl HeadlessWorld {
         fruit.placement_source = Some(index);
         Ok(())
     }
-    fn grow_fruit(
+    pub(super) fn grow_fruit(
         &mut self,
         label: String,
         position: Vec3f,
@@ -684,7 +684,13 @@ impl HeadlessWorld {
                     if let Some(source) = food.source {
                         self.grow_food_at_source(source)?;
                     } else if let Some(placement) = food.placement_source {
-                        self.grow_dressed_food(placement)?;
+                        if !self
+                            .island_dressing_state()
+                            .and_then(|s| s.village.as_ref())
+                            .is_some_and(|v| v.cleared.contains(&(placement as usize)))
+                        {
+                            self.grow_dressed_food(placement)?;
+                        }
                     } else if let Some(site) = food.nursery_site {
                         self.grow_nursery_fruit(site, food.variety)?;
                     } else {
@@ -715,7 +721,7 @@ impl HeadlessWorld {
             warmth: 0.88,
             mood: 0.72,
             wetness: 0.,
-            shelter: shelter_at(position, self.pavilion_xz()),
+            shelter: self.village_shelter(position),
             bramble_touch: false,
             last_position: position,
             warmth_bonus: 0.,
@@ -730,7 +736,7 @@ impl HeadlessWorld {
         use crate::island_dressing::IslandCareKind;
         let x = position.x;
         let z = position.z;
-        let shelter = shelter_at(position, self.pavilion_xz());
+        let shelter = self.village_shelter(position);
         let outside = shelter.is_none();
         let rainy = climate.weather == IslandWeather::Rain;
         let zone = self.island_microclimate_at(x, z);
@@ -752,7 +758,7 @@ impl HeadlessWorld {
         let water = (grounded && !under_bridge && outside).then(|| self.island_water_at(x, z)).flatten();
         let hot_spring =
             water == Some(IslandWater::Fresh) && (96. ..=193.).contains(&x) && (-249. ..=-163.).contains(&z);
-        let near_hearth = sanctuary::within(position, self.hearth_xz(), PAVILION_HEARTH_WARMTH_RADIUS);
+        let near_hearth = self.village_warmth(position, PAVILION_HEARTH_WARMTH_RADIUS);
         let near_ember = self.objects.values().any(|object| {
             object.label.starts_with("island-landmark-volcanic_emberstone-")
                 && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS

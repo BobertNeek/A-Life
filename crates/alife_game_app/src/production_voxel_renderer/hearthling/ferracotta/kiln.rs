@@ -9,22 +9,15 @@ pub(in crate::production_voxel_renderer) struct Kiln {
 }
 
 pub(super) fn install(app: &mut App) {
+    crate::production_voxel_renderer::shaper::install(app);
     let mut template = StudioTemplate::default();
     template.rules.initial_form = Some(Form::Baby);
     template.rules.alternate_accept =
         Some(("Fire now".into(), "Save and awaken this creature immediately if there is room on the island".into()));
     template.install(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
-        .init_resource::<Move>()
-        .add_systems(Update, cancel_move.before(ProductionVoxelPresentationSet::Input))
-        .add_systems(
-            Update,
-            place
-                .in_set(ProductionVoxelPresentationSet::Input)
-                .after(god_hand::input)
-                .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
-        )
+        .init_resource::<Notice>()
+        .add_systems(Update, dismiss_notice.before(ProductionVoxelPresentationSet::Input))
         .configure_sets(Update, ProductionVoxelPresentationSet::Input.run_if(|s: Res<StudioSession>| !s.is_open()))
         .add_systems(Update, (finish, seed).chain().before(ProductionVoxelPresentationSet::Input))
         .add_systems(
@@ -86,7 +79,7 @@ impl Kiln {
 fn finish(
     mut commands: Commands,
     time: Res<Time>,
-    mut action: ResMut<Move>,
+    mut action: ResMut<Notice>,
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
@@ -129,82 +122,25 @@ fn finish(
 }
 
 #[derive(Resource, Default)]
-struct Move {
-    selected: Option<alife_world::sanctuary::Building>,
+struct Notice {
     prompt: Option<Entity>,
     until: f64,
 }
 
-fn cancel_move(
-    mut commands: Commands,
-    mut keys: ResMut<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    studio: Res<StudioSession>,
-    mut action: ResMut<Move>,
-) {
+fn dismiss_notice(mut commands: Commands, time: Res<Time>, studio: Res<StudioSession>, mut action: ResMut<Notice>) {
     if action.prompt.is_none() {
         return;
     }
     let expired = time.elapsed_secs_f64() > action.until;
-    if expired || studio.is_open() || (action.selected.is_some() && keys.clear_just_pressed(KeyCode::Escape)) {
+    if expired || studio.is_open() {
         if let Some(e) = action.prompt.take() {
             commands.entity(e).try_despawn();
         }
-        action.selected = None;
     }
 }
 
-fn place(
-    mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    mut action: ResMut<Move>,
-    hand: Option<Res<god_hand::HandInteraction>>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
-    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
-) {
-    use alife_world::sanctuary::Building;
-    let now = time.elapsed_secs_f64();
-    if !keys.just_pressed(KeyCode::F9) {
-        return;
-    }
-    let (Some(hand), Some(mut runtime)) = (hand, runtime) else { return };
-    let Some(point) = hand.ground.filter(|p| p.is_finite()) else { return };
-    let world = runtime.runtime.world();
-    if world.island_dressing_state().is_none() || hand.held.is_some() {
-        return;
-    }
-    let message = if let Some(b) = action.selected {
-        if runtime.runtime.move_building(b, point.x, point.z).is_ok() {
-            if let Some(frame) = frame.as_mut() {
-                frame.refresh_world_objects(runtime.runtime.world())
-            }
-            action.selected = None;
-            format!("{b:?} moved")
-        } else {
-            format!("{b:?} needs clear, level ground  •  F9 to retry")
-        }
-    } else {
-        let nearest = Building::ALL
-            .into_iter()
-            .filter_map(|b| {
-                let p = world.building_position(b);
-                let dist = point.xz().distance(Vec2::new(p.x, p.z));
-                (dist < b.radius() + 0.8).then_some((b, dist))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((b, _)) = nearest {
-            action.selected = Some(b);
-            format!("Move {b:?}   •   Point at open ground and press F9   •   Esc to cancel")
-        } else {
-            "Point at a building and press F9 to move it".to_owned()
-        }
-    };
-    show_prompt(&mut commands, &mut action, now, message);
-}
-
-fn show_prompt(commands: &mut Commands, action: &mut Move, now: f64, message: String) {
-    action.until = now + if action.selected.is_some() { 60. } else { 3. };
+fn show_prompt(commands: &mut Commands, action: &mut Notice, now: f64, message: String) {
+    action.until = now + 3.;
     if let Some(e) = action.prompt.take() {
         commands.entity(e).try_despawn()
     }

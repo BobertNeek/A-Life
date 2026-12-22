@@ -60,3 +60,4 @@ pub trait ActionLegalityChecker {
 }
 pub mod island_dressing;
 pub mod sanctuary;
+pub mod shaping;

@@ -1,0 +1,400 @@
+//! Local refinements of the island heightfield. The authored map remains shared
+//! by unedited games. Coordinates here are exact subdivisions of its triangles.
+use crate::{TerrainSurface, WorldTerrain};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub const STEP: f32 = 2.8125 / 4.;
+pub const EDGE: i32 = 640;
+pub fn cell(x: i32, z: i32) -> u32 {
+    ((z + EDGE) * 1281 + x + EDGE) as u32
+}
+pub fn coords(id: u32) -> (i32, i32) {
+    ((id % 1281) as i32 - EDGE, (id / 1281) as i32 - EDGE)
+}
+pub fn point(id: u32) -> [f32; 2] {
+    let (x, z) = coords(id);
+    [x as f32 * STEP, z as f32 * STEP]
+}
+pub fn at(x: f32, z: f32) -> u32 {
+    cell(((x / STEP).round() as i32).clamp(-EDGE, EDGE), ((z / STEP).round() as i32).clamp(-EDGE, EDGE))
+}
+pub fn disk([x, z]: [f32; 2], radius: f32) -> impl Iterator<Item = (u32, f32)> {
+    let (i, j) = coords(at(x, z));
+    let n = (radius / STEP).ceil() as i32;
+    ((j - n).max(1 - EDGE)..=(j + n).min(EDGE - 1)).flat_map(move |b| {
+        ((i - n).max(1 - EDGE)..=(i + n).min(EDGE - 1)).filter_map(move |a| {
+            let d = (a as f32 * STEP - x).hypot(b as f32 * STEP - z);
+            (d <= radius).then_some((cell(a, b), d))
+        })
+    })
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Relief {
+    pub heights: BTreeMap<u32, f32>,
+    pub finish: BTreeMap<u32, u8>,
+    pub bridges: Vec<Span>,
+    pub replace_bridge: bool,
+    pub springs: BTreeSet<u32>,
+    pub drains: BTreeSet<u32>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub center: [f32; 2],
+    pub yaw: f32,
+    pub length: f32,
+}
+impl Span {
+    pub fn end(&self, sign: f32) -> [f32; 2] {
+        let l = sign * self.length * 0.5;
+        [self.center[0] + self.yaw.cos() * l, self.center[1] - self.yaw.sin() * l]
+    }
+    pub fn deck(&self, s: &TerrainSurface, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let (sin, cos) = self.yaw.sin_cos();
+        let dx = x - self.center[0];
+        let dz = z - self.center[1];
+        let t = (dx * cos - dz * sin) / self.length + 0.5;
+        if !(-1e-4..=1.0001).contains(&t) || (dx * sin + dz * cos).abs() > 1.1501 {
+            return None;
+        }
+        let t = t.clamp(0., 1.);
+        let [a, b] = self.end(-1.);
+        let [c, d] = self.end(1.);
+        let lo = s.bed_height(a, b)?;
+        let hi = s.bed_height(c, d)?;
+        let rise = (hi - lo + 2.78 * (1. - 2. * t)) / self.length;
+        Some((lo + (hi - lo) * t + 0.055 + 2.78 * t * (1. - t), [rise * cos, -rise * sin]))
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Brush {
+    Raise,
+    Lower,
+    Level,
+    Smooth,
+    Ramp,
+    Terrace,
+    Restore,
+    Scoop,
+    Pour,
+    Water,
+    Drain,
+    Spring,
+    Soil,
+    Stone,
+    Grass,
+    Sand,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Water {
+    /// Metres above the local bed. Explicit dry cells also mask the baked river.
+    pub depth: BTreeMap<u32, f32>,
+    pub revision: u64,
+}
+impl TerrainSurface {
+    pub fn relief(&self) -> &Relief {
+        &self.relief
+    }
+    pub fn flood(&self) -> &Water {
+        &self.flood
+    }
+    pub fn base_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.base_sample(x, z).map(|p| p.0)
+    }
+    pub(crate) fn shaped_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let base = self.base_sample(x, z)?;
+        if self.relief.heights.is_empty() {
+            return Some(base);
+        }
+        let (u, v) = (x / STEP, z / STEP);
+        let (i, j) = ((u.floor() as i32).clamp(-EDGE, EDGE - 1), (v.floor() as i32).clamp(-EDGE, EDGE - 1));
+        let (u, v) = ((u - i as f32).clamp(0., 1.), (v - j as f32).clamp(0., 1.));
+        let h = |a, b| {
+            self.relief.heights.get(&cell(a, b)).copied().or_else(|| self.base_height(a as f32 * STEP, b as f32 * STEP))
+        };
+        let (a, b, c, d) = (h(i, j)?, h(i + 1, j)?, h(i + 1, j + 1)?, h(i, j + 1)?);
+        Some(if v >= u {
+            (a * (1. - v) + d * (v - u) + c * u, [(c - d) / STEP, (d - a) / STEP])
+        } else {
+            (a * (1. - u) + b * (u - v) + c * v, [(b - a) / STEP, (c - b) / STEP])
+        })
+    }
+    pub fn water_height_at(&self, x: f32, z: f32) -> Option<f32> {
+        let id = at(x, z);
+        let depth = *self.flood.depth.get(&id)?;
+        let [a, b] = point(id);
+        (depth > 0.015).then(|| self.bed_height(a, b).unwrap_or(0.) + depth)
+    }
+}
+impl Relief {
+    pub fn sculpt(
+        &mut self,
+        s: &TerrainSurface,
+        tool: Brush,
+        p: [f32; 2],
+        r: f32,
+        amount: f32,
+        soft: f32,
+        target: f32,
+        clay: &mut f32,
+        water: &mut Water,
+    ) {
+        self.sculpt_masked(s, tool, p, r, amount, soft, target, clay, water, |_, _| false);
+    }
+
+    pub(crate) fn sculpt_masked(
+        &mut self,
+        s: &TerrainSurface,
+        tool: Brush,
+        p: [f32; 2],
+        r: f32,
+        amount: f32,
+        soft: f32,
+        target: f32,
+        clay: &mut f32,
+        water: &mut Water,
+        mut protected: impl FnMut(u32, [f32; 2]) -> bool,
+    ) {
+        let height_tool = matches!(
+            tool,
+            Brush::Raise
+                | Brush::Lower
+                | Brush::Level
+                | Brush::Smooth
+                | Brush::Ramp
+                | Brush::Terrace
+                | Brush::Restore
+                | Brush::Scoop
+                | Brush::Pour
+        );
+        let mut changes = Vec::new();
+        for (k, d) in disk(p, r) {
+            let [x, z] = point(k);
+            let Some(old) = s.bed_height(x, z) else { continue };
+            let u = ((1. - d / r) / soft.max(0.001)).clamp(0., 1.);
+            let weight = u * u * (3. - 2. * u);
+            if weight <= 0. {
+                continue;
+            }
+            if height_tool && protected(k, [x, z]) {
+                continue;
+            }
+            let blend = |h: f32| old + (h - old) * (amount * weight).min(1.);
+            let next = match tool {
+                Brush::Raise | Brush::Pour => old + amount * weight,
+                Brush::Lower | Brush::Scoop => old - amount * weight,
+                Brush::Level | Brush::Ramp => blend(target),
+                Brush::Terrace => blend((old / 2.).round() * 2.),
+                Brush::Restore => {
+                    self.finish.remove(&k);
+                    self.springs.remove(&k);
+                    self.drains.remove(&k);
+                    if water.depth.remove(&k).is_some() {
+                        water.revision = water.revision.wrapping_add(1);
+                    }
+                    s.base_height(x, z).unwrap_or(old)
+                }
+                Brush::Smooth => {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0_u32;
+                    for neighbor in [
+                        s.bed_height(x - STEP, z),
+                        s.bed_height(x + STEP, z),
+                        s.bed_height(x, z - STEP),
+                        s.bed_height(x, z + STEP),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        sum += neighbor;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        old
+                    } else {
+                        blend(sum / count as f32)
+                    }
+                }
+                Brush::Water | Brush::Spring | Brush::Drain => {
+                    let depth = water.depth.entry(k).or_default();
+                    if tool == Brush::Drain {
+                        self.springs.remove(&k);
+                        self.drains.insert(k);
+                        *depth = 0.;
+                    } else {
+                        self.drains.remove(&k);
+                        if tool == Brush::Spring && d <= STEP {
+                            self.springs.insert(k);
+                        }
+                        *depth = (*depth + amount * weight).min(32.);
+                    }
+                    water.revision = water.revision.wrapping_add(1);
+                    continue;
+                }
+                _ => {
+                    self.finish.insert(
+                        k,
+                        match tool {
+                            Brush::Soil => 1,
+                            Brush::Stone => 2,
+                            Brush::Sand => 3,
+                            _ => 4,
+                        },
+                    );
+                    continue;
+                }
+            };
+            let dh = next.clamp(-80., 240.) - old;
+            if tool == Brush::Restore || dh.abs() > 0. {
+                changes.push((k, old, dh));
+            }
+        }
+        let cell_area = f64::from(STEP) * f64::from(STEP);
+        let volume: f64 = changes.iter().map(|(_, _, dh)| f64::from(dh.abs()) * cell_area).sum();
+        let fraction = if tool == Brush::Pour && volume > 0. { (f64::from(*clay) / volume).min(1.) } else { 1. };
+        let mut moved_volume = 0.0_f64;
+        let mut water_changed = false;
+        for (k, h, dh) in changes {
+            if tool == Brush::Restore {
+                self.heights.remove(&k);
+            } else {
+                let new_h = (h + (f64::from(dh) * fraction) as f32).clamp(-80., 240.);
+                let actual_dh = new_h - h;
+                moved_volume += f64::from(actual_dh.abs()) * cell_area;
+                self.heights.insert(k, new_h);
+                if actual_dh > 0. {
+                    if let Some(depth) = water.depth.get_mut(&k) {
+                        let next_depth = (*depth - actual_dh).max(0.);
+                        if *depth != next_depth {
+                            *depth = next_depth;
+                            water_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if water_changed {
+            water.revision = water.revision.wrapping_add(1);
+        }
+        if tool == Brush::Scoop {
+            *clay = (f64::from(*clay) + moved_volume) as f32;
+        } else if tool == Brush::Pour {
+            *clay = (f64::from(*clay) - moved_volume).max(0.) as f32;
+        }
+    }
+}
+impl Water {
+    const MAX_CELLS: usize = 16_384;
+    const SPRING_HEAD: f32 = 1.2;
+
+    pub fn open(&mut self, terrain: &WorldTerrain, p: [f32; 2], radius: f32) {
+        if !terrain.surface().has_sanctuary_bridge() {
+            return;
+        }
+        let original = crate::island_v2_terrain();
+        let mut changed = false;
+        for (k, _) in disk(p, radius + STEP * 3.) {
+            let [x, z] = point(k);
+            if let Some(stage) = crate::island_climate::fresh_stage(&original, x, z) {
+                self.depth.entry(k).or_insert_with(|| {
+                    changed = true;
+                    (stage - terrain.surface().bed_height(x, z).unwrap_or(stage)).max(0.)
+                });
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+    /// Four-way conservative flux. Outflow is limited by the donor's volume.
+    /// Outside the active reach the existing river acts as an open boundary.
+    pub fn step(&mut self, s: &TerrainSurface) -> bool {
+        if self.depth.is_empty() && s.relief.springs.is_empty() {
+            return false;
+        }
+        let mut delta = BTreeMap::<u32, f32>::new();
+        let is_island_v2 = s.has_sanctuary_bridge();
+        let base = is_island_v2.then(crate::island_v2_terrain);
+        let sea = s.water_level.unwrap_or(0.);
+        for (&k, &depth) in &self.depth {
+            let [x, z] = point(k);
+            let Some(bed) = s.bed_height(x, z) else { continue };
+            let (i, j) = coords(k);
+            if i.abs() >= EDGE || j.abs() >= EDGE {
+                continue;
+            }
+            let k_natural = base.as_ref().and_then(|b| crate::island_climate::fresh_stage(b, x, z));
+            for n in [k - 1, k + 1, k - 1281, k + 1281] {
+                let [nx, nz] = point(n);
+                let nb = s.bed_height(nx, nz).unwrap_or(bed);
+                let bound = self.depth.get(&n).is_none();
+                let natural = if bound {
+                    base.as_ref().and_then(|b| crate::island_climate::fresh_stage(b, nx, nz))
+                } else {
+                    None
+                };
+                let stage = natural.unwrap_or_else(|| {
+                    if bound && nb <= sea {
+                        sea
+                    } else {
+                        nb + self.depth.get(&n).copied().unwrap_or(0.)
+                    }
+                });
+                let diff = bed + depth - stage;
+                if diff > 0.001 && depth > 0.002 {
+                    if bound && natural.is_none() && nb > sea && depth <= 0.015 {
+                        continue;
+                    }
+                    let flux = (diff * 0.17).min(depth * 0.245);
+                    *delta.entry(k).or_default() -= flux;
+                    if natural.is_none() && nb > sea {
+                        *delta.entry(n).or_default() += flux;
+                    }
+                } else if diff < -0.001
+                    && natural.is_some()
+                    && stage > nb
+                    && k_natural.is_none_or(|ks| stage >= ks - 0.001)
+                {
+                    *delta.entry(k).or_default() += (-diff * 0.17).min((stage - nb).max(0.) * 0.245);
+                }
+            }
+        }
+        for &k in &s.relief.springs {
+            if s.relief.drains.contains(&k) {
+                continue;
+            }
+            let current = self.depth.get(&k).copied().unwrap_or(0.);
+            let add = (Self::SPRING_HEAD - current).clamp(0., 0.12);
+            if add > 0. {
+                *delta.entry(k).or_default() += add;
+            }
+        }
+        let mut changed = false;
+        for (k, d) in delta {
+            let existing = self.depth.get(&k).copied();
+            if existing.is_none() && self.depth.len() >= Self::MAX_CELLS {
+                continue;
+            }
+            let old = existing.unwrap_or(0.);
+            let new = if s.relief.drains.contains(&k) { 0. } else { (old + d).clamp(0., 128.) };
+            if existing.is_none() && new <= 0. {
+                continue;
+            }
+            if old != new {
+                self.depth.insert(k, new);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+}
+
+pub(crate) fn install(terrain: &mut WorldTerrain, relief: Arc<Relief>, water: Arc<Water>) {
+    let surface = Arc::make_mut(&mut terrain.surface);
+    surface.relief = relief;
+    surface.flood = water;
+}

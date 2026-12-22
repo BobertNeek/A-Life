@@ -23,9 +23,12 @@ pub(super) fn species(kind: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) fn batches() -> impl Iterator<Item = (&'static str, Mesh)> {
+pub(super) fn batches(village: Option<&alife_world::Village>) -> impl Iterator<Item = (&'static str, Mesh)> {
     let mut forest = BTreeMap::<_, Branches>::new();
     for (i, row) in alife_world::island_dressing::island_dressing().iter().enumerate() {
+        if village.is_some_and(|v| !v.includes_row(i)) {
+            continue;
+        }
         let Some(sp) = species(&row.kind) else { continue };
         let b = forest.entry(sp).or_default();
         (b.root, b.yaw, b.scale) = (Vec3::from_array(row.position), Quat::from_rotation_y(row.yaw), row.scale);

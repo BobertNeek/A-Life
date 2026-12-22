@@ -181,10 +181,20 @@ fn river_stage(x: f32, z: f32) -> Option<f32> {
 
 pub(crate) fn water_at(terrain: &WorldTerrain, x: f32, z: f32) -> Option<IslandWater> {
     let ground = terrain.surface().bed_height(x, z)?;
+    if terrain.surface().water_level.is_some_and(|sea| ground < sea) {
+        return Some(IslandWater::Salt);
+    }
+    if terrain.surface().flood().depth.contains_key(&crate::shaping::at(x, z)) {
+        return terrain.surface().water_height_at(x, z).filter(|y| *y > ground).map(|_| IslandWater::Fresh);
+    }
+    fresh_stage(terrain, x, z).map(|_| IslandWater::Fresh)
+}
+
+pub(crate) fn fresh_stage(terrain: &WorldTerrain, x: f32, z: f32) -> Option<f32> {
+    let ground = terrain.surface().bed_height(x, z)?;
     // Three distinct travertine basins on the high bench.
-    let spring = (97.0..=192.0).contains(&x)
-        && (-248.0..=-164.0).contains(&z)
-        && [
+    if (97.0..=192.0).contains(&x) && (-248.0..=-164.0).contains(&z) {
+        let basins = [
             (
                 80.1,
                 &[
@@ -224,21 +234,24 @@ pub(crate) fn water_at(terrain: &WorldTerrain, x: f32, z: f32) -> Option<IslandW
                     (105., -166.),
                 ][..],
             ),
-        ]
-        .iter()
-        .any(|&(stage, outline)| ground < stage && inside_outline(x, z, outline));
-    if river_stage(x, z).is_some_and(|stage| stage > 0.0 && ground < stage)
-        || ((x / 57.).powi(2) + ((z + 40.) / 61.).powi(2) <= 1. && ground < 18.)
-        || ((240.0..=302.0).contains(&x) && (54.0..134.0).contains(&z) && ground < (2.15 * (134. - z) / 80.).max(0.))
-        || spring
-        || (x.abs() < 22. && (-244. ..=-102.).contains(&z) && ground > 18. && ground < 23. + (-z - 100.) * 0.39)
-    {
-        Some(IslandWater::Fresh)
-    } else if terrain.surface().water_level.is_some_and(|sea| ground < sea) {
-        Some(IslandWater::Salt)
-    } else {
-        None
+        ];
+        if let Some((stage, _)) =
+            basins.into_iter().find(|&(stage, outline)| ground < stage && inside_outline(x, z, outline))
+        {
+            return Some(stage);
+        }
     }
+    if let Some(stage) = river_stage(x, z).filter(|v| *v > 0. && ground < *v) {
+        return Some(stage);
+    }
+    if (x / 57.).powi(2) + ((z + 40.) / 61.).powi(2) <= 1. && ground < 18. {
+        return Some(18.);
+    }
+    if (240.0..=302.0).contains(&x) && (54.0..134.0).contains(&z) && ground < (2.15 * (134. - z) / 80.).max(0.) {
+        return Some(2.15 * (134. - z) / 80.);
+    }
+    (x.abs() < 22. && (-244. ..=-102.).contains(&z) && ground > 18. && ground < 23. + (-z - 100.) * 0.39)
+        .then_some(23. + (-z - 100.) * 0.39)
 }
 
 fn inside_outline(x: f32, z: f32, outline: &[(f32, f32)]) -> bool {

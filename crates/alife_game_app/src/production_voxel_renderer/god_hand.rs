@@ -1036,6 +1036,7 @@ type HandTransformFilter = (With<GodHand>, Without<Fvr03ProductionVoxelCamera>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animate(
+    #[cfg(feature = "production-voxel-frontend")] tray: Option<Res<super::shaper::Tray>>,
     time: Res<Time<bevy::time::Real>>,
     review: Option<Res<graphics_capture::ReviewPointer>>,
     menu: Option<Res<menu::MenuState>>,
@@ -1056,12 +1057,21 @@ pub(super) fn animate(
     });
     let family_capture =
         super::renderer_benchmark::enabled() && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some();
+    #[cfg(feature = "production-voxel-frontend")]
+    let shaping = tray.as_ref().is_some_and(|t| t.captured());
+    #[cfg(feature = "production-voxel-frontend")]
+    let pose = tray.as_ref().and_then(|t| t.hand_pose());
+    #[cfg(not(feature = "production-voxel-frontend"))]
+    let (shaping, pose): (bool, Option<(Vec3, usize)>) = (false, None);
+    let mut contact = if shaping { pose.map(|(p, _)| p) } else { hand.position };
     let visible = !family_capture
         && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
         && (review.is_some() || pointer.is_some_and(|(_, p)| p.is_some()))
-        && hand.position.is_some();
-    let state = if hand.held.is_some() {
+        && contact.is_some();
+    let state = if let Some((_, state)) = pose {
+        state
+    } else if hand.held.is_some() {
         3
     } else if time.elapsed_secs_f64() < hand.release_until {
         4
@@ -1079,7 +1089,6 @@ pub(super) fn animate(
             pose.state = state;
         }
     }
-    let mut contact = hand.position;
     let mut hover = None;
     if visible && hand.stroke.is_none() && hand.rub.is_none() && matches!(state, 0 | 1) {
         if let (Projection::Perspective(lens), Some((viewport, cursor)), Some(point)) = (projection, pointer, contact) {
@@ -1128,7 +1137,7 @@ pub(super) fn animate(
                     .map_or(Vec3::ZERO, |(_, st)| stroke_offset(st, time.elapsed_secs_f64(), camera.rotation, extent))
             };
             *transform = pose_transform(camera.rotation, contact + stroke, extent, state);
-            if visible && hand.ground_hover && matches!(state, 0 | 4) {
+            if visible && !shaping && hand.ground_hover && matches!(state, 0 | 4) {
                 clear_ground(&mut transform, state, contact, |at| surface.height(at));
             }
         }

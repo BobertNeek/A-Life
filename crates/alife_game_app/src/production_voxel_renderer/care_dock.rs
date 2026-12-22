@@ -977,6 +977,8 @@ pub(super) fn sync(world: &mut World) {
         .unwrap_or((true, 1.0, false));
     let safe_bottom = dock_bottom(world, size);
     let hidden = debug || !show_care_dock;
+    #[cfg(feature = "production-voxel-frontend")]
+    let hidden = hidden || world.get_resource::<super::shaper::Tray>().is_some_and(|t| t.active());
     let (feed_open, feed_focus) = {
         let s = world.resource::<State>();
         (s.feed_open && !hidden, s.feed_focus)

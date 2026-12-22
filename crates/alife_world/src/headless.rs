@@ -840,12 +840,12 @@ pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
 mod island_dressing;
 mod island_life;
 pub use island_dressing::{
-    IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT,
-    ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE,
-    ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL,
-    ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR, ISLAND_LANTERN_MATERIAL,
-    ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL, ISLAND_NEST_SHAPE,
-    ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT,
+    IslandCare, IslandDressingState, IslandEgg, Piece, Shape, Village, Wildlife, WildlifeKind, WildlifeMode,
+    DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL,
+    ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR,
+    ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
+    ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL,
+    ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT, STRUCTURES,
 };
 pub use island_life::{island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals};
 mod thermal_contact_candidate;
@@ -3422,7 +3422,7 @@ impl HeadlessWorld {
         state.validate_interactions(|id| {
             organism_registry.get(OrganismId(id)).is_some_and(|record| record.lifecycle().is_alive())
         })?;
-        let world = Self {
+        let mut world = Self {
             thermal_contact_candidate: None,
             seed: state.seed,
             disable_age_death: state.disable_age_death,
@@ -3466,6 +3466,7 @@ impl HeadlessWorld {
             world.validate_complete_organism_bindings(true)?;
         }
         world.validate_ingestion_observations()?;
+        world.restore_relief()?;
         world.validate_player_hold()?;
         world.validate_island_life()?;
         Ok(world)
@@ -4135,7 +4136,7 @@ impl HeadlessWorld {
             }
             // Island radiant warmth from hearths, volcanic emberstones, and dusk/night lanterns.
             if let Some(climate) = self.island_climate {
-                let radiant_source = if object.label == "island-landmark-pavilion_hearth" {
+                let radiant_source = if self.is_pavilion_hearth_object(object) {
                     Some((
                         island_life::PAVILION_HEARTH_WARMTH_RADIUS,
                         object.grounded_physical.surface_temperature.max(0.0),
@@ -4166,7 +4167,9 @@ impl HeadlessWorld {
         if self.island_climate.is_some() {
             // Fallback radiant warmth for pre-hook Island saves lacking the hearth landmark.
             if let Some(terrain) = &self.terrain {
-                if self.entity_id("island-landmark-pavilion_hearth").is_none() {
+                if self.entity_id("island-landmark-pavilion_hearth").is_none()
+                    && self.island_dressing_state().and_then(|s| s.village.as_ref()).is_none()
+                {
                     let [hx, hz] = self.hearth_xz();
                     let hearth_pos =
                         Vec3f::new(hx, terrain.surface().height(hx, hz).unwrap_or(observer.position.y), hz);

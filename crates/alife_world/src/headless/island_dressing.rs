@@ -1,5 +1,7 @@
 //! The persistent, interactive subset of the authored island dressing.
 mod buildings;
+mod village;
+pub use village::*;
 mod clay;
 mod generation_capture;
 
@@ -50,6 +52,8 @@ pub struct IslandCare {
 pub struct IslandDressingState {
     #[serde(skip)]
     pub editing_ball: Option<WorldEntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub village: Option<std::sync::Arc<Village>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buildings: BTreeMap<crate::sanctuary::Building, Vec3f>,
     pub care: BTreeMap<u64, IslandCare>,
@@ -384,11 +388,16 @@ impl HeadlessWorld {
         let Some(state) = self.island_dressing_state() else {
             return true;
         };
-        if state
-            .buildings
-            .values()
-            .any(|p| p.validate().is_err() || self.terrain.as_ref().is_none_or(|t| !t.walkable(p.x, p.z)))
-        {
+        if state.buildings.values().any(|p| {
+            p.validate().is_err()
+                || self.terrain.as_ref().is_none_or(|t| {
+                    if state.village.is_some() {
+                        t.surface().height(p.x, p.z).is_none()
+                    } else {
+                        !t.walkable(p.x, p.z)
+                    }
+                })
+        }) {
             return false;
         }
         if state.clay_forms.values().any(|bp| bp.validate().is_err()) {
@@ -568,6 +577,7 @@ impl HeadlessWorld {
             updates.push(animal);
         }
         self.dressing_mut().wildlife = updates;
+        self.advance_village()?;
         self.hatch_island_eggs()?;
         self.place_island_memorials()?;
         Ok(())

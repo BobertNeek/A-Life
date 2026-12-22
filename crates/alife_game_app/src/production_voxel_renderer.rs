@@ -64,6 +64,15 @@ mod creature_grounding;
 #[cfg(feature = "gpu-runtime")]
 mod field_signs;
 mod god_hand;
+#[cfg(feature = "production-voxel-frontend")]
+mod shaper;
+fn ordinary_world_input(#[cfg(feature = "production-voxel-frontend")] tray: Option<Res<shaper::Tray>>) -> bool {
+    #[cfg(feature = "production-voxel-frontend")]
+    if tray.is_some_and(|t| t.captured()) {
+        return false;
+    }
+    true
+}
 mod graphics_capture;
 mod groundlight;
 mod hearthling;
@@ -1588,6 +1597,10 @@ fn despawn_fvr04_runtime_scene(world: &mut World) {
 #[cfg(feature = "gpu-runtime")]
 fn clear_production_load_focus(world: &mut World) {
     god_hand::clear_chime_hand_on_load(world);
+    #[cfg(feature = "production-voxel-frontend")]
+    if world.contains_resource::<shaper::Tray>() {
+        world.insert_resource(shaper::Tray::default());
+    }
     if let Some(mut s) = world.get_resource_mut::<Fvr03ProductionVoxelSelectionResource>() {
         s.hovered = None;
         s.selected = None;
@@ -1971,13 +1984,15 @@ pub fn spawn_fvr03_production_voxel_scene(
         Update,
         (
             status_hud::collect_input.before(care_dock::collect_input),
-            care_dock::collect_input.before(menu::handle_input),
+            care_dock::collect_input.before(menu::handle_input).run_if(ordinary_world_input),
             handle_fvr03_mouse_selection
+                .run_if(ordinary_world_input)
                 .before(god_hand::input)
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
             god_hand::input
+                .run_if(ordinary_world_input)
                 .run_if(orchard::ordinary_hand)
                 .before(handle_fvr05_production_ux_input)
                 .after(menu::handle_input)

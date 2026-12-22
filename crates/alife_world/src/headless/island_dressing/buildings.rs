@@ -14,6 +14,13 @@ impl HeadlessWorld {
             .map_or(crate::sanctuary::PAVILION_XZ, |p| [p.x, p.z])
     }
     pub(in crate::headless) fn hearth_xz(&self) -> [f32; 2] {
+        if let Some(hearth) = self
+            .island_dressing_state()
+            .and_then(|s| s.village.as_deref())
+            .and_then(|v| v.pieces.values().find(|p| p.kind == "hearth_pavilion").map(Piece::hearth))
+        {
+            return hearth;
+        }
         let [x, z] = self.pavilion_xz();
         [x, z - 2.01]
     }
@@ -39,14 +46,36 @@ impl HeadlessWorld {
             }
         }
         let overlaps = |p: Vec3f, b: f32| (p.x - x).powi(2) + (p.z - z).powi(2) < (r + b).powi(2);
-        if Building::ALL
-            .into_iter()
-            .any(|other| other != building && overlaps(self.building_position(other), other.radius()))
-        {
-            return Err(deny);
-        }
-        let label =
-            if building == Building::Pavilion { "island-landmark-pavilion_hearth" } else { &building.site().id };
+        let village_target = if let Some(v) = state.village.as_deref() {
+            let (&id, piece) = v
+                .pieces
+                .iter()
+                .find(|(id, p)| p.kind == building.asset() && !v.forming.contains_key(id))
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            let mut moved = piece.clone();
+            moved.x = x;
+            moved.z = z;
+            moved.yaw = 0.;
+            if v.pieces.iter().any(|(&other_id, other)| other_id != id && !other.plant() && moved.overlaps(other)) {
+                return Err(deny);
+            }
+            Some((id, moved))
+        } else {
+            if Building::ALL
+                .into_iter()
+                .any(|other| other != building && overlaps(self.building_position(other), other.radius()))
+            {
+                return Err(deny);
+            }
+            None
+        };
+        let label = if let Some((id, ref moved)) = village_target {
+            super::village::piece_label(id, moved)
+        } else if building == Building::Pavilion {
+            "island-landmark-pavilion_hearth".to_owned()
+        } else {
+            building.site().id.clone()
+        };
         let physical = self.objects.values().find(|o| o.label == label).map(|o| o.id);
         if self.objects.values().any(|o| {
             Some(o.id) != physical
@@ -57,18 +86,37 @@ impl HeadlessWorld {
         }) {
             return Err(deny);
         }
-        if building == Building::Pavilion || building.site().care().is_some() {
-            let id = physical.ok_or(ScaffoldContractError::InvalidId)?;
-            let dz = if building == Building::Pavilion { -2.01 } else { 0. };
-            self.editor_move_object(id, Vec3f::new(x, h, z + dz))?;
+        if let Some(id) = physical {
+            let [px, pz] = if building == Building::Pavilion { [x, z - 2.01] } else { [x, z] };
+            self.editor_move_object(id, Vec3f::new(px, h, pz))?;
+            if let Some(c) = self.dressing_mut().care.get_mut(&id.raw()) {
+                c.yaw = 0.;
+            }
+        } else if building == Building::Pavilion || building.site().care().is_some() {
+            return Err(ScaffoldContractError::InvalidId);
         }
         if building == Building::Pavilion {
             at.y -= 0.1
         }
         self.dressing_mut().buildings.insert(building, at);
+        if let Some((id, moved)) = village_target {
+            if let Some(v) = self.dressing_mut().village.as_mut() {
+                let v = std::sync::Arc::make_mut(v);
+                v.pieces.insert(id, moved);
+                v.revision = v.revision.wrapping_add(1);
+            }
+        }
         if building == Building::Pavilion {
-            for body in self.island_life.as_mut().unwrap().bodies.values_mut() {
-                body.shelter = super::super::island_life::shelter_at(body.last_position, [x, z]);
+            let shelters: Vec<_> = self
+                .island_life
+                .as_ref()
+                .unwrap()
+                .bodies
+                .iter()
+                .map(|(&id, b)| (id, self.village_shelter(b.last_position)))
+                .collect();
+            for (id, shelter) in shelters {
+                self.island_life.as_mut().unwrap().bodies.get_mut(&id).unwrap().shelter = shelter;
             }
         }
         Ok(())

@@ -7418,13 +7418,26 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
-    pub(crate) fn move_building(
+    pub(crate) fn shape_island(
         &mut self,
-        building: alife_world::sanctuary::Building,
-        x: f32,
-        z: f32,
+        action: alife_world::Shape,
+    ) -> Result<std::sync::Arc<alife_world::Village>, &'static str> {
+        self.world.shape_island(action)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn restore_village(&mut self, design: std::sync::Arc<alife_world::Village>) -> Result<(), &'static str> {
+        self.world.restore_village(design)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn advance_shaping(
+        &mut self,
+        seconds: f32,
+        held: Option<u64>,
+        growth: Option<([f32; 2], f32)>,
     ) -> Result<(), ScaffoldContractError> {
-        self.world.move_building(building, x, z)
+        self.world.advance_shaping(seconds, held, growth)
     }
 
     #[cfg(feature = "production-voxel-frontend")]
