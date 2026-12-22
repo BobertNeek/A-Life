@@ -284,6 +284,339 @@ mod tests {
         );
         via_json(&world);
     }
+
+    fn channel_cmd(
+        channel: MotorChannel,
+        primitive: ActionId,
+        target: Option<WorldEntityId>,
+        direction: Vec3f,
+    ) -> ChannelCommand {
+        ChannelCommand::new(
+            channel,
+            primitive,
+            target.map(|entity| alife_core::ActionTarget::new(Some(entity), None)),
+            direction,
+            Intensity::new(1.0).unwrap(),
+            alife_core::DurationTicks::new(1),
+            0.0,
+            Confidence::new(0.9).unwrap(),
+            0,
+        )
+        .unwrap()
+    }
+
+    fn injure_organism(world: &mut HeadlessWorld, organism: OrganismId, health: f32, energy: f32) {
+        let existing = world.organism_registry().get(organism).unwrap().clone();
+        let mut bio = *existing.biochemistry();
+        bio.body.set_health(health).unwrap();
+        bio.body.set_energy(energy).unwrap();
+        let updated = WorldOrganismRecord::new(
+            existing.organism_id(),
+            existing.world_entity_id(),
+            existing.genome().clone(),
+            existing.phenotype().clone(),
+            bio,
+            existing.birth_tick(),
+        )
+        .unwrap();
+        world.replace_organism_record_exact(updated).unwrap();
+    }
+
+    #[test]
+    fn salve_moss_wires_ingested_repair_without_manufacturing_sleep_or_double_dosing() {
+        let mut world = nursery();
+        let founder = OrganismId(1);
+        let agent = world.organism_registry().get(founder).unwrap().world_entity_id();
+        // Every native SalveMoss source starts wired with its recipe recovery dose.
+        let native_moss = *world
+            .island_life
+            .as_ref()
+            .unwrap()
+            .foods
+            .iter()
+            .find(|(_, food)| food.variety == FoodVariety::SalveMoss)
+            .expect("island spawns SalveMoss")
+            .0;
+        assert!((world.entity(WorldEntityId(native_moss)).unwrap().ingested_repair_v1 - 0.12).abs() < 1e-6);
+
+        // Spoiling SalveMoss clears its repair substrate so spoiled food cannot heal.
+        let mut spoil_world = world.clone();
+        let fresh_ticks = FoodVariety::SalveMoss.recipe().fresh_ticks;
+        spoil_world.tick = Tick::new(fresh_ticks * 3 / 4);
+        spoil_world.advance_island_food().unwrap();
+        assert_eq!(spoil_world.island_food(WorldEntityId(native_moss)).unwrap().stage, FoodStage::Aging);
+        assert!((spoil_world.entity(WorldEntityId(native_moss)).unwrap().ingested_repair_v1 - 0.12).abs() < 1e-6);
+        spoil_world.tick = Tick::new(fresh_ticks);
+        spoil_world.advance_island_food().unwrap();
+        assert_eq!(spoil_world.island_food(WorldEntityId(native_moss)).unwrap().stage, FoodStage::Spoiled);
+        assert_eq!(spoil_world.entity(WorldEntityId(native_moss)).unwrap().ingested_repair_v1, 0.0);
+
+        // Eating fresh SalveMoss repairs injured organs via ingested_repair_v1,
+        // paid from organ reserve, without setting body.sleeping or a 400-tick sleep timer.
+        let pos = world.entity(agent).unwrap().position;
+        let moss = world.spawn_player_food(pos, FoodVariety::SalveMoss).unwrap();
+        assert!((world.entity(moss).unwrap().ingested_repair_v1 - 0.12).abs() < 1e-6);
+        let grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(moss), None).unwrap();
+        assert!(world.apply_command(&grab).unwrap().execution.succeeded);
+        injure_organism(&mut world, founder, 0.5, 0.7);
+        let mut zero_energy_world = world.clone();
+        injure_organism(&mut zero_energy_world, founder, 0.5, 0.0);
+
+        // Joint path eat.
+        let eat_bundle = MotorCommandBundle::new(
+            founder,
+            alife_core::ExperienceSequenceId::new(1).unwrap(),
+            world.tick(),
+            vec![channel_cmd(MotorChannel::Manipulation, HeadlessActionIds::EAT, Some(moss), Vec3f::ZERO)],
+        )
+        .unwrap();
+        let receipt = world.apply_registered_motor_bundle(&eat_bundle, agent).unwrap();
+        assert!(receipt.succeeded);
+        assert!((receipt.body_event.ingested_repair_v1 - 0.12).abs() < 1e-6);
+        assert_eq!(receipt.body_event.sleep_recovery, 0.0);
+        assert!(!receipt.biology_after.body.sleeping);
+        assert!(
+            receipt.biology_after.body.health > receipt.biology_before.body.health + 0.05,
+            "SalveMoss must repair injured organs: before={} after={}",
+            receipt.biology_before.body.health,
+            receipt.biology_after.body.health
+        );
+        // Reserve-paid check: compare against identical meal with zero repair dose.
+        let mut no_repair_world = nursery();
+        let nr_pos = no_repair_world.entity(agent).unwrap().position;
+        let nr_moss = no_repair_world.spawn_player_food(nr_pos, FoodVariety::SalveMoss).unwrap();
+        no_repair_world.editor_set_food_repair(nr_moss, 0.0).unwrap();
+        let nr_grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(nr_moss), None).unwrap();
+        assert!(no_repair_world.apply_command(&nr_grab).unwrap().execution.succeeded);
+        injure_organism(&mut no_repair_world, founder, 0.5, 0.7);
+        let nr_bundle = MotorCommandBundle::new(
+            founder,
+            alife_core::ExperienceSequenceId::new(1).unwrap(),
+            no_repair_world.tick(),
+            vec![channel_cmd(MotorChannel::Manipulation, HeadlessActionIds::EAT, Some(nr_moss), Vec3f::ZERO)],
+        )
+        .unwrap();
+        let nr_receipt = no_repair_world.apply_registered_motor_bundle(&nr_bundle, agent).unwrap();
+        assert_eq!(nr_receipt.body_event.ingested_repair_v1, 0.0);
+        assert!(receipt.biology_after.body.health > nr_receipt.biology_after.body.health + 0.05);
+        assert!(
+            receipt.biology_after.body.energy < nr_receipt.biology_after.body.energy,
+            "SalveMoss organ repair must debit organ energy reserves rather than grant free energy"
+        );
+        // Zero-energy organism cannot get free organ repair beyond meal energy gained.
+        let zero_receipt = zero_energy_world.apply_registered_motor_bundle(&eat_bundle, agent).unwrap();
+        assert!(!zero_receipt.biology_after.body.sleeping);
+        assert!(zero_receipt.biology_after.body.health < receipt.biology_after.body.health);
+
+        // Walking on subsequent ticks after eating SalveMoss must NOT manufacture sleep.
+        world.try_advance_tick().unwrap();
+        let walk_bundle = MotorCommandBundle::new(
+            founder,
+            alife_core::ExperienceSequenceId::new(2).unwrap(),
+            world.tick(),
+            vec![channel_cmd(
+                MotorChannel::Locomotion,
+                HeadlessActionIds::STEP_FORWARD,
+                None,
+                Vec3f::new(1.0, 0.0, 0.0),
+            )],
+        )
+        .unwrap();
+        let walk = world.apply_registered_motor_bundle(&walk_bundle, agent).unwrap();
+        assert_eq!(walk.body_event.sleep_recovery, 0.0);
+        assert!(!walk.biology_after.body.sleeping);
+        assert_eq!(world.island_vitals(founder).unwrap().recovery_until, Tick::new(0));
+
+        // Legacy snapshot compatibility: loading an older IslandVitals with pending recovery_until
+        // succeeds and still never manufactures sleep_recovery while walking.
+        let mut legacy_state = world.save_state();
+        legacy_state.island_life.as_mut().unwrap().bodies.get_mut(&founder.raw()).unwrap().recovery_until =
+            Tick::new(world.tick().raw() + 200);
+        let legacy_json = serde_json::to_vec(&legacy_state).unwrap();
+        let restored_state = serde_json::from_slice(&legacy_json).unwrap();
+        let mut legacy_world = HeadlessWorld::from_save_state(&restored_state).unwrap();
+        legacy_world.try_advance_tick().unwrap();
+        let legacy_walk = MotorCommandBundle::new(
+            founder,
+            alife_core::ExperienceSequenceId::new(3).unwrap(),
+            legacy_world.tick(),
+            vec![channel_cmd(
+                MotorChannel::Locomotion,
+                HeadlessActionIds::STEP_FORWARD,
+                None,
+                Vec3f::new(1.0, 0.0, 0.0),
+            )],
+        )
+        .unwrap();
+        let legacy_receipt = legacy_world.apply_registered_motor_bundle(&legacy_walk, agent).unwrap();
+        assert_eq!(legacy_receipt.body_event.sleep_recovery, 0.0);
+        assert!(!legacy_receipt.biology_after.body.sleeping);
+
+        // Legacy single-command path also delivers SalveMoss ingested_repair_v1 cleanly.
+        let mut legacy_eat_world = nursery();
+        let lpos = legacy_eat_world.entity(agent).unwrap().position;
+        let lmoss = legacy_eat_world.spawn_player_food(lpos, FoodVariety::SalveMoss).unwrap();
+        let lgrab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(lmoss), None).unwrap();
+        assert!(legacy_eat_world.apply_command(&lgrab).unwrap().execution.succeeded);
+        injure_organism(&mut legacy_eat_world, founder, 0.5, 0.7);
+        let lreceipt = legacy_eat_world
+            .apply_registered_command(&HeadlessWorldCommand::eat(founder, lmoss).unwrap(), agent, Tick(1))
+            .unwrap();
+        assert!(lreceipt.action_result.execution.succeeded);
+        assert!((lreceipt.action_result.body_event.ingested_repair_v1 - 0.12).abs() < 1e-6);
+        assert_eq!(lreceipt.action_result.body_event.sleep_recovery, 0.0);
+        assert!(!lreceipt.biology_after.body.sleeping);
+        assert!(lreceipt.biology_after.body.health > lreceipt.biology_before.body.health + 0.05);
+        via_json(&world);
+    }
+
+    #[test]
+    fn hot_spring_and_cozy_nest_aid_stationary_reserve_paid_healing_without_sleep_and_never_sleep_while_moving() {
+        let mut base = nursery();
+        let founder = OrganismId(1);
+        let agent = base.organism_registry().get(founder).unwrap().world_entity_id();
+        // Set comfortable Dawn/Dusk climate so hot spring (+0.28) stays inside comfort band (<= 1.03)
+        // and ordinary ground / cozy nest are also comfortably warm.
+        let night_offset = ((ISLAND_DAY_TICKS - (base.tick().raw() % ISLAND_DAY_TICKS) + ISLAND_DAY_TICKS / 2)
+            % ISLAND_DAY_TICKS) as u32;
+        base.island_climate = Some(crate::IslandClimate::at(base.seed(), base.tick(), night_offset));
+
+        // Find a walkable hot-spring tile where air is inside the comfort band.
+        let spring_pos = (100..=190)
+            .step_by(2)
+            .flat_map(|x| (-245..=-165).step_by(2).map(move |z| (x as f32, z as f32)))
+            .filter_map(|(x, z)| {
+                let y = base.terrain.as_ref()?.surface().height(x, z)?;
+                let pos = Vec3f::new(x, y, z);
+                let site = base.island_thermal_site(pos)?;
+                let air = site.ambient_air(y, 0.0, 0.0);
+                (base.terrain.as_ref()?.walkable(x, z)
+                    && site.hot_spring
+                    && (ISLAND_COMFORT_AIR_MIN..=ISLAND_COMFORT_AIR_MAX).contains(&air)
+                    && base.objects.values().all(|o| {
+                        o.id == agent || o.consumed || distance(pos, o.position) > o.radius + 1.0
+                    }))
+                .then_some(pos)
+            })
+            .next()
+            .expect("island must have a walkable comfortable hot spring spot");
+
+        // Find an existing cozy nest spot (or walkable spot right next to a nest).
+        let nest_pos = base
+            .island_dressing_state()
+            .expect("island dressing active")
+            .care
+            .values()
+            .find(|prop| prop.kind == crate::island_dressing::IslandCareKind::Nest)
+            .map(|prop| {
+                let pos = prop.position;
+                terrain_pos(&base, pos.x, pos.z)
+            })
+            .expect("island must have a cozy nest");
+        assert!(base.island_thermal_site(nest_pos).unwrap().cozy_nest);
+
+        // Also pick a comfortable ordinary ground spot (near pavilion, not nest/spring).
+        let plain_pos = terrain_pos(&base, sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1] + 2.0);
+        let plain_site = base.island_thermal_site(plain_pos).unwrap();
+        assert!(!plain_site.hot_spring && !plain_site.cozy_nest);
+
+        let setup_at = |pos: Vec3f, health: f32, energy: f32| {
+            let mut w = base.clone();
+            w.editor_move_object(agent, pos).unwrap();
+            if let Some(vitals) = w.island_life.as_mut().unwrap().bodies.get_mut(&founder.raw()) {
+                vitals.last_position = pos;
+                vitals.wetness = 0.0;
+            }
+            injure_organism(&mut w, founder, health, energy);
+            w
+        };
+
+        // 1. Stationary awake Idle in hot spring & cozy nest repairs faster than ordinary ground,
+        //    spends organ reserve, and NEVER manufactures sleep_recovery or body.sleeping.
+        let run_idle = |pos: Vec3f, health: f32, energy: f32| {
+            let mut w = setup_at(pos, health, energy);
+            let bundle = MotorCommandBundle::new(
+                founder,
+                alife_core::ExperienceSequenceId::new(1).unwrap(),
+                w.tick(),
+                vec![channel_cmd(MotorChannel::Posture, ActionKind::Idle.canonical_id(), None, Vec3f::ZERO)],
+            )
+            .unwrap();
+            let r = w.apply_registered_motor_bundle(&bundle, agent).unwrap();
+            assert!(r.succeeded);
+            assert_eq!(r.body_event.sleep_recovery, 0.0);
+            assert!(!r.biology_after.body.sleeping);
+            r
+        };
+
+        let plain_idle = run_idle(plain_pos, 0.6, 0.7);
+        let spring_idle = run_idle(spring_pos, 0.6, 0.7);
+        let nest_idle = run_idle(nest_pos, 0.6, 0.7);
+        assert!(spring_idle.biology_after.body.health > plain_idle.biology_after.body.health);
+        assert!(nest_idle.biology_after.body.health > plain_idle.biology_after.body.health);
+        assert!(spring_idle.biology_after.body.energy < plain_idle.biology_after.body.energy);
+        assert!(nest_idle.biology_after.body.energy < plain_idle.biology_after.body.energy);
+
+        // Zero energy reserve cannot heal for free in a hot spring.
+        let broke_spring = run_idle(spring_pos, 0.6, 0.0);
+        assert_eq!(broke_spring.biology_after.body.health, broke_spring.biology_before.body.health);
+        assert!(!broke_spring.biology_after.body.sleeping);
+
+        // 2. Walking in hot spring or cozy nest NEVER manufactures sleep or stationary passive repair.
+        for pos in [spring_pos, nest_pos] {
+            let mut w = setup_at(pos, 0.6, 0.7);
+            let walk = MotorCommandBundle::new(
+                founder,
+                alife_core::ExperienceSequenceId::new(1).unwrap(),
+                w.tick(),
+                vec![channel_cmd(
+                    MotorChannel::Locomotion,
+                    HeadlessActionIds::STEP_FORWARD,
+                    None,
+                    Vec3f::new(1.0, 0.0, 0.0),
+                )],
+            )
+            .unwrap();
+            let r = w.apply_registered_motor_bundle(&walk, agent).unwrap();
+            assert_eq!(r.body_event.sleep_recovery, 0.0);
+            assert!(!r.biology_after.body.sleeping);
+            // Walking does not receive stationary passive repair boost.
+            assert_eq!(r.biology_after.body.health, plain_idle.biology_after.body.health);
+        }
+
+        // 3. Genuine stationary undamaged Rest in hot spring preserves legitimate sleep.
+        let mut rest_world = setup_at(spring_pos, 0.6, 0.7);
+        let rest = MotorCommandBundle::new(
+            founder,
+            alife_core::ExperienceSequenceId::new(1).unwrap(),
+            rest_world.tick(),
+            vec![channel_cmd(MotorChannel::Posture, ActionKind::Rest.canonical_id(), None, Vec3f::ZERO)],
+        )
+        .unwrap();
+        let rest_receipt = rest_world.apply_registered_motor_bundle(&rest, agent).unwrap();
+        assert!(rest_receipt.succeeded);
+        assert_eq!(rest_receipt.body_event.sleep_recovery, 1.0);
+        assert!(rest_receipt.biology_after.body.sleeping);
+
+        // 4. Fresh hazard damage in hot spring blocks BOTH sleep_recovery and passive soothing repair.
+        let mut damaged_spring = setup_at(spring_pos, 0.6, 0.7);
+        damaged_spring
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: "spring-hazard".into(),
+                kind: WorldObjectKind::Hazard,
+                organism_id: None,
+                position: spring_pos,
+                nutrition: 0.0,
+                hazard_pain: 0.2,
+                radius: 0.6,
+                token_id: None,
+            })
+            .unwrap();
+        let dmg_receipt = damaged_spring.apply_registered_motor_bundle(&rest, agent).unwrap();
+        assert!(!dmg_receipt.succeeded);
+        assert_eq!(dmg_receipt.body_event.sleep_recovery, 0.0);
+        assert!(!dmg_receipt.biology_after.body.sleeping);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -386,6 +719,7 @@ pub(super) const LANTERN_WARMTH_RADIUS: f32 = 6.0;
 pub(super) struct IslandIntervalOutcome {
     pub body_event: BodyEventDelta,
     pub thermal_passive_relief: f32,
+    pub passive_organ_repair: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -690,6 +1024,7 @@ impl HeadlessWorld {
                         object.grounded_physical = spoiled.physical(object.grounded_physical);
                         object.nutrition = spoiled.nutrition();
                         object.hazard_pain = spoiled.recipe().discomfort;
+                        object.ingested_repair_v1 = spoiled.recipe().recovery;
                         entry.bites_left = 1;
                     }
                     FoodStage::Composted => {
@@ -739,9 +1074,6 @@ impl HeadlessWorld {
         food.bites_left = food.bites_left.saturating_sub(1);
         if let Some(body) = life.bodies.get_mut(&organism.raw()) {
             body.warmth_bonus = (body.warmth_bonus + recipe.warmth * fraction).clamp(-0.18, 0.24);
-            if recipe.recovery > 0. {
-                body.recovery_until = Tick::new(self.tick.raw().saturating_add(400));
-            }
         }
         Some((fraction, food.bites_left == 0))
     }
@@ -823,13 +1155,13 @@ impl HeadlessWorld {
         organism: OrganismId,
         position: Vec3f,
         mut event: BodyEventDelta,
+        stationary_and_quiet: bool,
     ) -> IslandIntervalOutcome {
         let (Some(life), Some(site)) = (self.island_life.as_ref(), self.island_thermal_site(position)) else {
-            return IslandIntervalOutcome { body_event: event, thermal_passive_relief: 0.0 };
+            return IslandIntervalOutcome { body_event: event, thermal_passive_relief: 0.0, passive_organ_repair: 0.0 };
         };
         let mut body =
             life.bodies.get(&organism.raw()).copied().unwrap_or_else(|| self.initial_island_vitals(position));
-        let speed = (body.last_position.x - position.x).hypot(body.last_position.z - position.z);
         body.last_position = position;
         // Boar/hive warning bumps and direct hazard contact represent the same
         // wildlife hazard; take the maximum rather than double-charging on contact.
@@ -877,10 +1209,21 @@ impl HeadlessWorld {
         } else {
             0.0
         };
-        if site.hot_spring || site.cozy_nest && speed < 0.03 || self.tick.raw() < body.recovery_until.raw() {
-            event.sleep_recovery = (event.sleep_recovery + 0.025).min(1.);
-        }
+        // Soothing warmth/shelter assists reserve-paid organ repair only while
+        // stationary, quiet, thermally comfortable, and undamaged. It never
+        // manufactures sleep_recovery, sleep metabolism, or free energy.
+        let passive_organ_repair = if stationary_and_quiet && event.damage == 0.0 && cold == 0.0 && heat == 0.0 {
+            if site.hot_spring {
+                0.015
+            } else if site.cozy_nest {
+                0.01
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         self.island_life.as_mut().unwrap().bodies.insert(organism.raw(), body);
-        IslandIntervalOutcome { body_event: event, thermal_passive_relief }
+        IslandIntervalOutcome { body_event: event, thermal_passive_relief, passive_organ_repair }
     }
 }

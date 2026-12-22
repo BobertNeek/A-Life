@@ -127,7 +127,14 @@ impl HeadlessWorld {
             event.temperature_stress = (event.temperature_stress + exposure).clamp(0.0, 1.0);
         }
         let relief = if severity == 0.0 { parameters.relief_per_second * seconds } else { 0.0 };
-        (event, ThermalBalanceCandidate { passive_relief: relief, suppress_sleep_thermal_relief: exposure > 0.0 })
+        (
+            event,
+            ThermalBalanceCandidate {
+                passive_relief: relief,
+                suppress_sleep_thermal_relief: exposure > 0.0,
+                passive_organ_repair: 0.0,
+            },
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance_biology_with_thermal_candidate(
@@ -165,6 +172,7 @@ impl HeadlessWorld {
             )
         } else if self.thermal_contact_candidate.is_some()
             || relief.passive_relief > 0.0
+            || relief.passive_organ_repair > 0.0
             || relief.suppress_sleep_thermal_relief
         {
             self.organism_registry.advance_biology_thermal_candidate(organism, tick, event, neural, relief)

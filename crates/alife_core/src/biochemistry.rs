@@ -253,6 +253,11 @@ impl BodyState {
                 } else {
                     repair
                 };
+                let repair = if thermal_balance.passive_organ_repair > 0.0 {
+                    repair + thermal_balance.passive_organ_repair * organ.repair_capacity * turnover
+                } else {
+                    repair
+                };
                 let repair = repair.min(organ.damage.max(1.0 - organ.integrity)).min(organ.energy);
                 organ.damage = clamp01(organ.damage - repair);
                 organ.integrity = clamp01(organ.integrity + repair);
@@ -395,6 +400,10 @@ pub struct ThermalBalanceCandidate {
     /// Set only for positive explicitly configured external contact exposure.
     /// Does not suppress sleep's fatigue, ATP, repair, or metabolic effects.
     pub suppress_sleep_thermal_relief: bool,
+    /// Nonpersistent reserve-paid soothing tissue-repair assist for stationary,
+    /// thermally comfortable, undamaged intervals. Never manufactures sleep,
+    /// sleep metabolism, or free energy.
+    pub passive_organ_repair: f32,
 }
 
 /// Ephemeral V1 research body event, deliberately outside the legacy wire ABI.
@@ -838,7 +847,11 @@ impl BiochemistryState {
             event,
             neural,
             phenotype,
-            ThermalBalanceCandidate { passive_relief: thermal_relief, suppress_sleep_thermal_relief: false },
+            ThermalBalanceCandidate {
+                passive_relief: thermal_relief,
+                suppress_sleep_thermal_relief: false,
+                passive_organ_repair: 0.0,
+            },
         )
     }
 
@@ -891,7 +904,7 @@ impl BiochemistryState {
         age_organs: bool,
     ) -> Result<Self, ScaffoldContractError> {
         awake_rest.validate_for(event, &phenotype.chemistry.biochemical)?;
-        validate_unit_values(&[thermal_balance.passive_relief])?;
+        validate_unit_values(&[thermal_balance.passive_relief, thermal_balance.passive_organ_repair])?;
         self.validate_against(phenotype)?;
         event.validate_contract()?;
         phenotype.brain_genome.validate_contract()?;

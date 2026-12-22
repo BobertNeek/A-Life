@@ -49,7 +49,9 @@ fn rest_executed(patch: &ExperiencePatch) -> bool {
                 && cmd.primitive == rest_id
                 && outcome.joint.as_ref().is_some_and(|j| {
                     j.channel_outcomes.iter().any(|ch| {
-                        ch.channel == MotorChannel::Posture && ch.physical.contact != PhysicalContactKind::Blocked
+                        ch.channel == MotorChannel::Posture
+                            && ch.physical.contact != PhysicalContactKind::Blocked
+                            && ch.execution_evidence.is_none_or(|e| e.succeeded)
                     })
                 })
         })

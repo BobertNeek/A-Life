@@ -225,7 +225,7 @@ impl GpuSleepScheduler {
         if !before.lifecycle.is_alive() {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let recovering = self.controller.state().phase != SleepPhase::Awake || before.body_sleeping;
+        let recovering = self.controller.state().phase != SleepPhase::Awake;
         organism.advance_biology_once(
             tick,
             BodyEventDelta { sleep_recovery: if recovering { 1.0 } else { 0.0 }, ..BodyEventDelta::zero() },

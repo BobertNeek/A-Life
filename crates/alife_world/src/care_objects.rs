@@ -199,6 +199,7 @@ impl HeadlessWorld {
         let physical = variety.physical(object.grounded_physical);
         self.set_grounded_physical_properties(id, physical)?;
         self.set_food_recipe_nutrition(id, variety.nutrition())?;
+        self.editor_set_food_repair(id, variety.recipe().recovery)?;
         self.record_island_food(id, variety);
         Ok(())
     }

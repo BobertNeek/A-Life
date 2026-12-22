@@ -1908,6 +1908,7 @@ impl HeadlessWorld {
                     let mut body_event = hazard_contact
                         .map_or(body_event, |(_, pain)| merge_hazard_contact_body_event(body_event, pain));
                     let mut contact_response = None;
+                    let mut withdrew = false;
                     if contact_responses.is_some()
                         && contact_organisms.is_none_or(|ids| ids.contains(&organism_id.raw()))
                     {
@@ -1918,6 +1919,10 @@ impl HeadlessWorld {
                             body_event,
                             unlocalized_damage,
                         )?;
+                        withdrew = response
+                            .as_ref()
+                            .and_then(|r| r.withdrawal.as_ref())
+                            .is_some_and(|w| w.displacement != Vec3f::ZERO);
                         body_event = event;
                         contact_response = response;
                     }
@@ -1930,13 +1935,47 @@ impl HeadlessWorld {
                     // Match voluntary intervals: sample both endpoints and dose
                     // at most once, without erasing a contact just left behind.
                     let final_position = candidate.objects[&entity.raw()].position;
-                    let island = candidate.island_body_interval_with_sync(organism_id, final_position, body_event);
+                    let stationary_and_quiet = !withdrew && body_event.damage == 0.0;
+                    let island = candidate.island_body_interval_with_sync(
+                        organism_id,
+                        final_position,
+                        body_event,
+                        stationary_and_quiet,
+                    );
+                    let mut island_event = island.body_event;
+                    // Fresh Island wildlife/bramble damage interrupts scheduled
+                    // sleeping recovery on the selected body-contact path too.
+                    if contact_responses.is_some()
+                        && contact_organisms.is_none_or(|ids| ids.contains(&organism_id.raw()))
+                        && island_event.damage > 0.0
+                        && island_event.sleep_recovery > 0.0
+                    {
+                        let requested = island_event.sleep_recovery;
+                        island_event.sleep_recovery = 0.0;
+                        if let Some(response) = contact_response.as_mut() {
+                            response.sleep_recovery_interrupted = true;
+                        } else {
+                            contact_response = Some(BodyOnlyContactResponse {
+                                schema_version: 1,
+                                organism_id,
+                                outcome_tick: next_tick,
+                                withdrawal: None,
+                                requested_sleep_recovery: requested,
+                                sleep_recovery_interrupted: true,
+                                applied_body_event: island_event,
+                            });
+                        }
+                    }
                     let thermal = candidate
                         .thermal_contact_severity_at(entity, position)
                         .max(candidate.thermal_contact_severity_at(entity, final_position));
-                    let (body_event, mut relief) = candidate.thermal_interval_event(island.body_event, thermal);
+                    let (body_event, mut relief) = candidate.thermal_interval_event(island_event, thermal);
                     if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
                         relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+                    }
+                    if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
+                        relief.passive_organ_repair =
+                            (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
                     }
                     if let (Some(responses), Some(mut response)) = (contact_responses.as_deref_mut(), contact_response)
                     {
@@ -5113,9 +5152,11 @@ impl HeadlessWorld {
         let has_non_vocal_channel = channels.iter().any(|command| command.channel != MotorChannel::Vocal);
         let mut same_tick_consumed: Vec<WorldEntityId> = Vec::new();
         let mut executed = Vec::with_capacity(channels.len());
+        let mut channel_turned = Vec::with_capacity(channels.len());
         for channel in &mut channels {
+            let yaw_before = self.objects[&world_entity_id.raw()].body_yaw;
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
-                let used = signed_turn(initial_yaw, self.objects[&world_entity_id.raw()].body_yaw).abs();
+                let used = signed_turn(initial_yaw, yaw_before).abs();
                 let remaining = (1.0 - used / BODY_TURN_STEP).max(0.0);
                 channel.intensity = Intensity::new(channel.intensity.raw().min(remaining))?;
             }
@@ -5214,6 +5255,8 @@ impl HeadlessWorld {
             if let Some(state) = translation.as_deref_mut() {
                 state.observe_voluntary(&command, &result)?;
             }
+            let yaw_after = self.objects[&world_entity_id.raw()].body_yaw;
+            channel_turned.push(signed_turn(yaw_before, yaw_after).abs() > 1e-6);
             executed.push((channel.clone(), result, ancillary_unavailable_vocal));
         }
         let action_body_event = executed
@@ -5263,10 +5306,17 @@ impl HeadlessWorld {
         if let Some((novelty, _)) = novelty {
             body_event.perceived_novelty = novelty;
         }
-        let ordinary_body_event = normalize_sleep_recovery_for_motion(
+        let ordinary_incompatible_active = executed
+            .iter()
+            .zip(&channel_turned)
+            .any(|((channel, result, _), &turned)| is_incompatible_active_channel_for_rest(channel, result, turned));
+        let mut ordinary_body_event = normalize_sleep_recovery_for_motion(
             body_event,
             executed.iter().map(|(_, result, _)| result.execution.physical.displacement),
         );
+        if ordinary_incompatible_active || ordinary_body_event.damage > 0.0 {
+            ordinary_body_event.sleep_recovery = 0.0;
+        }
         if let Some(state) = translation.as_ref() {
             if let Some(reflex) = &state.withdrawal {
                 body_event.energy = (body_event.energy - reflex.energy_cost).clamp(-1.0, 1.0);
@@ -5274,10 +5324,13 @@ impl HeadlessWorld {
                     body_event.damage = body_event.damage.max(self.objects[&source.raw()].hazard_pain);
                 }
             }
-            if body_event.damage > 0.0 {
-                body_event.sleep_recovery = 0.0;
-            }
         }
+        let withdrawal_moved = translation
+            .as_ref()
+            .and_then(|state| state.withdrawal.as_ref())
+            .is_some_and(|r| r.displacement != Vec3f::ZERO);
+        let pre_island_rest_incompatible =
+            ordinary_incompatible_active || withdrawal_moved || body_event.damage > 0.0;
         body_event = normalize_sleep_recovery_for_motion(
             body_event,
             executed
@@ -5285,17 +5338,43 @@ impl HeadlessWorld {
                 .map(|(_, result, _)| result.execution.physical.displacement)
                 .chain(translation.as_ref().and_then(|state| state.withdrawal.as_ref()).map(|r| r.displacement)),
         );
+        if pre_island_rest_incompatible {
+            body_event.sleep_recovery = 0.0;
+        }
         if let Some(state) = translation.as_deref_mut() {
             state.bind_ordinary_body_equivalence(ordinary_body_event, body_event);
         }
         let final_thermal = self
             .thermal_contact_severity_at_cached(world_entity_id, final_position, motor_cache.as_deref())
             .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
-        let island = self.island_body_interval_with_sync(bundle.organism_id, final_position, body_event);
+        let stationary_and_quiet = !pre_island_rest_incompatible
+            && executed
+                .iter()
+                .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
+                .all(|(_, result, _)| result.execution.succeeded);
+        let island = self.island_body_interval_with_sync(
+            bundle.organism_id,
+            final_position,
+            body_event,
+            stationary_and_quiet,
+        );
+        let mut body_event = island.body_event;
+        let rest_suppressed = pre_island_rest_incompatible || body_event.damage > 0.0;
+        if rest_suppressed {
+            body_event.sleep_recovery = 0.0;
+            for (_, result, _) in &mut executed {
+                if classify_action(&result.command) == HeadlessAction::Rest {
+                    suppress_rest_result(result)?;
+                }
+            }
+        }
         let (body_event, mut relief) =
-            self.thermal_interval_event(island.body_event, initial_thermal.max(final_thermal));
+            self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
             relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+        }
+        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
+            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
         }
         body_event.validate_contract()?;
         let care_biology_before =
@@ -5409,10 +5488,21 @@ impl HeadlessWorld {
         self.commit_carried_interval_velocity(bundle.organism_id, &carried_positions);
         let joint =
             JointPhysicalOutcome::new(physical, channel_observations)?.with_channel_outcomes(channel_outcomes)?;
+        let has_incompatible_active_succeeded = executed
+            .iter()
+            .zip(&channel_turned)
+            .any(|((channel, result, _), &turned)| {
+                classify_action(&result.command) != HeadlessAction::Rest
+                    && result.execution.succeeded
+                    && is_incompatible_active_channel_for_rest(channel, result, turned)
+            });
         let succeeded = executed
             .iter()
             .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
-            .all(|(_, result, _)| result.execution.succeeded);
+            .all(|(_, result, _)| {
+                result.execution.succeeded
+                    || (classify_action(&result.command) == HeadlessAction::Rest && has_incompatible_active_succeeded)
+            });
         #[cfg(test)]
         if self.injected_post_action_failure {
             return Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
@@ -5532,7 +5622,8 @@ impl HeadlessWorld {
     ) -> Result<HeadlessActionBiologyReceipt, ScaffoldContractError> {
         let biology_before = self.validate_registered_action(command, world_entity_id, outcome_tick)?;
         let initial_position = self.objects[&world_entity_id.raw()].position;
-        let (_, initial_peer_touch) = self.body_contacts_at(world_entity_id, initial_position);
+        let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
+        let (initial_hazard_contact, initial_peer_touch) = self.body_contacts_at(world_entity_id, initial_position);
         let initial_thermal = self.thermal_contact_severity_at(world_entity_id, initial_position);
         let mut action_result = match mode {
             RegisteredCommandMode::Legacy => self.apply_command(command)?,
@@ -5541,21 +5632,51 @@ impl HeadlessWorld {
             }
         };
         let final_position = self.objects[&world_entity_id.raw()].position;
-        let final_peer_touch = if final_position == initial_position {
-            initial_peer_touch
+        let final_yaw = self.objects[&world_entity_id.raw()].body_yaw;
+        let (final_hazard_contact, final_peer_touch) = if final_position == initial_position {
+            (initial_hazard_contact, initial_peer_touch)
         } else {
-            self.body_contacts_at(world_entity_id, final_position).1
+            self.body_contacts_at(world_entity_id, final_position)
         };
+        if let Some((hazard_id, pain)) = initial_hazard_contact.or(final_hazard_contact) {
+            action_result.body_event = merge_hazard_contact_body_event(action_result.body_event, pain);
+            if !action_result.touched_entities.contains(&hazard_id) {
+                action_result.touched_entities.push(hazard_id);
+            }
+        }
         action_result.body_event.social_contact = peer_touch_dose(initial_peer_touch || final_peer_touch);
         let applied_care =
             self.pending_player_care.remove(&command.organism_id.raw()).unwrap_or_else(BodyEventDelta::zero);
         action_result.body_event = combine_body_event(action_result.body_event, applied_care);
-        let island = self.island_body_interval_with_sync(command.organism_id, final_position, action_result.body_event);
+        let turned = signed_turn(initial_yaw, final_yaw).abs() > 1e-6;
+        let active_command = action_result.execution.physical.displacement != Vec3f::ZERO
+            || turned
+            || (action_result.execution.succeeded
+                && matches!(
+                    classify_action(command),
+                    HeadlessAction::Eat | HeadlessAction::Grab | HeadlessAction::Play
+                ));
+        let stationary_and_quiet =
+            !active_command && action_result.execution.succeeded && action_result.body_event.damage == 0.0;
+        let island = self.island_body_interval_with_sync(
+            command.organism_id,
+            final_position,
+            action_result.body_event,
+            stationary_and_quiet,
+        );
+        let mut body_event = island.body_event;
+        if classify_action(command) == HeadlessAction::Rest && (active_command || body_event.damage > 0.0) {
+            body_event.sleep_recovery = 0.0;
+            suppress_rest_result(&mut action_result)?;
+        }
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
         let (body_event, mut relief) =
-            self.thermal_interval_event(island.body_event, initial_thermal.max(final_thermal));
+            self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
             relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+        }
+        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
+            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
         }
         action_result.body_event = body_event;
         self.last_action_result = Some(action_result.clone());
@@ -8247,6 +8368,48 @@ fn normalize_sleep_recovery_for_motion(
     event
 }
 
+fn is_incompatible_active_channel_for_rest(
+    channel: &ChannelCommand,
+    result: &HeadlessActionResult,
+    turned: bool,
+) -> bool {
+    if result.execution.physical.displacement != Vec3f::ZERO {
+        return true;
+    }
+    if !result.execution.succeeded {
+        return false;
+    }
+    match classify_action(&result.command) {
+        HeadlessAction::Eat | HeadlessAction::Grab | HeadlessAction::Play => true,
+        HeadlessAction::TurnLeft | HeadlessAction::TurnRight => turned || channel.intensity.raw() > 0.0,
+        HeadlessAction::StepForward
+        | HeadlessAction::Move
+        | HeadlessAction::Approach
+        | HeadlessAction::Flee => turned,
+        _ => false,
+    }
+}
+
+fn suppress_rest_result(result: &mut HeadlessActionResult) -> Result<(), ScaffoldContractError> {
+    result.phase = ActionPhase::Attempt;
+    result.execution = ReferenceActionExecution::failed(
+        ReferenceActionFailure::ActionRejected,
+        physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
+    )?;
+    result.body_event.sleep_recovery = 0.0;
+    result.observation = ReferenceOutcomeObservation::new(
+        false,
+        HomeostaticDelta::zero(),
+        SignedValence::ZERO,
+        NormalizedScalar::ZERO,
+        NormalizedScalar::ZERO,
+        SignedValence::ZERO,
+        NormalizedScalar::new(0.05)?,
+    )?;
+    result.observation.contradiction_observed = true;
+    Ok(())
+}
+
 fn combine_body_event(total: BodyEventDelta, event: BodyEventDelta) -> BodyEventDelta {
     BodyEventDelta {
         energy: (total.energy + event.energy).clamp(-1.0, 1.0),
@@ -9043,6 +9206,239 @@ mod task_6_factorized_motor_tests {
         assert_eq!(world.canonical_signature_digest().unwrap(), before);
         assert_eq!(world.object_snapshots(), objects);
         assert_eq!(world.organism_registry().get(ORGANISM_ID), Some(&organism));
+    }
+
+    #[test]
+    fn rest_motion_incompatible_active_pairs_suppress_sleep_truthfully_without_bundle_frustration() {
+        let make_cmd = |channel, primitive, target, direction| {
+            ChannelCommand::new(
+                channel,
+                primitive,
+                target,
+                direction,
+                Intensity::new(1.0).unwrap(),
+                alife_core::DurationTicks::new(1),
+                0.0,
+                Confidence::new(0.9).unwrap(),
+                0,
+            )
+            .unwrap()
+        };
+        let assert_rest_suppressed_with_active_success = |receipt: &HeadlessMotorTransactionReceipt, label: &str| {
+            assert!(receipt.succeeded, "{label}: physically successful joint action must not get bundle frustration");
+            assert_eq!(receipt.body_event.sleep_recovery, 0.0, "{label}");
+            assert!(!receipt.biology_after.body.sleeping, "{label}");
+            let posture_outcome = receipt
+                .joint
+                .channel_outcomes
+                .iter()
+                .find(|ch| ch.channel == MotorChannel::Posture)
+                .expect("posture outcome present");
+            assert_eq!(posture_outcome.physical.contact, PhysicalContactKind::None, "{label}");
+            let evidence = posture_outcome.execution_evidence.expect("posture evidence present");
+            assert!(!evidence.succeeded, "{label}: suppressed Rest channel must not claim success");
+            assert_eq!(evidence.body_inputs.sleep_recovery, 0.0, "{label}");
+            let posture_receipt = receipt
+                .channel_receipts
+                .iter()
+                .find(|ch| ch.command.channel == MotorChannel::Posture)
+                .expect("posture receipt present");
+            assert_eq!(posture_receipt.phase, ActionPhase::Attempt, "{label}");
+        };
+
+        // 1. Movement + Rest
+        let (mut world, agent, bundle) = rest_motion_fixture(false, false);
+        let moved = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_ne!(moved.joint.execution.displacement, Vec3f::ZERO);
+        assert_eq!(moved.joint.execution.contact, PhysicalContactKind::Moved);
+        assert_rest_suppressed_with_active_success(&moved, "move+rest");
+
+        // 2. Body turn (TurnLeft) + Rest
+        let (mut world, agent, _, _) = prepared_world();
+        let yaw_before = world.entity(agent).unwrap().body_yaw;
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(MotorChannel::Orientation, HeadlessActionIds::TURN_LEFT, None, Vec3f::ZERO));
+        let turned = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_ne!(world.entity(agent).unwrap().body_yaw, yaw_before);
+        assert_rest_suppressed_with_active_success(&turned, "turn+rest");
+
+        // 3. In-place locomotion turn (Move toward rear with zero translation) + Rest
+        let (mut world, agent, _, _) = prepared_world();
+        let yaw_before = world.entity(agent).unwrap().body_yaw;
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(
+            MotorChannel::Locomotion,
+            ActionKind::Move.canonical_id(),
+            Some(alife_core::ActionTarget::new(None, Some(Vec3f::new(-1.0, 0.0, 0.0)))),
+            Vec3f::ZERO,
+        ));
+        let pivot = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_eq!(pivot.joint.execution.displacement, Vec3f::ZERO);
+        assert_ne!(world.entity(agent).unwrap().body_yaw, yaw_before);
+        assert_rest_suppressed_with_active_success(&pivot, "pivot+rest");
+
+        // 4. Eat (unheld pickup) + Rest
+        let (mut world, agent, food, _) = prepared_world();
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::EAT,
+            Some(alife_core::ActionTarget::new(Some(food), None)),
+            Vec3f::ZERO,
+        ));
+        let eat_pickup = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM_ID));
+        assert_rest_suppressed_with_active_success(&eat_pickup, "eat-pickup+rest");
+
+        // 5. Eat (held bite/consume) + Rest
+        let (mut world, agent, food, _) = prepared_world();
+        hold_food_for_meal(&mut world, food);
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::EAT,
+            Some(alife_core::ActionTarget::new(Some(food), None)),
+            Vec3f::ZERO,
+        ));
+        let eat_bite = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert!(world.entity(food).unwrap().is_consumed());
+        assert_eq!(eat_bite.joint.execution.contact, PhysicalContactKind::Consumed);
+        assert_rest_suppressed_with_active_success(&eat_bite, "eat-bite+rest");
+
+        // 6. Grab (acquire & release) + Rest
+        let (mut world, agent, food, _) = prepared_world();
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::GRAB,
+            Some(alife_core::ActionTarget::new(Some(food), None)),
+            Vec3f::ZERO,
+        ));
+        let grab_acquire = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM_ID));
+        assert_rest_suppressed_with_active_success(&grab_acquire, "grab-acquire+rest");
+        world.try_advance_tick().unwrap();
+        bundle.tick = world.tick();
+        bundle.sequence_id = alife_core::ExperienceSequenceId::new(2).unwrap();
+        let grab_release = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert_eq!(world.entity(food).unwrap().carried_by, None);
+        assert_rest_suppressed_with_active_success(&grab_release, "grab-release+rest");
+
+        // 7. Play (toy) + Rest
+        let (mut world, agent, _, _) = prepared_world();
+        let toy = world.spawn_toy("rest-pair-toy", Vec3f::new(0.4, 0.0, 0.0), false).unwrap();
+        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        bundle.channels.push(make_cmd(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::PLAY,
+            Some(alife_core::ActionTarget::new(Some(toy), None)),
+            Vec3f::ZERO,
+        ));
+        let play = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        assert!(play.body_event.play_stimulation > 0.0);
+        assert_rest_suppressed_with_active_success(&play, "play+rest");
+    }
+
+    #[test]
+    fn rest_motion_damage_suppresses_rest_in_joint_and_legacy_paths_while_preserving_clean_rest() {
+        let make_noop = |channel, primitive| {
+            ChannelCommand::new(
+                channel,
+                primitive,
+                None,
+                Vec3f::ZERO,
+                Intensity::new(1.0).unwrap(),
+                alife_core::DurationTicks::new(1),
+                0.0,
+                Confidence::new(0.9).unwrap(),
+                0,
+            )
+            .unwrap()
+        };
+
+        // Clean stationary Rest paired with passive no-ops succeeds and sleeps.
+        let (mut clean_world, clean_agent, _, _) = prepared_world();
+        let mut clean_bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        clean_bundle.channels.push(make_noop(MotorChannel::Locomotion, HeadlessActionIds::NO_LOCOMOTION));
+        clean_bundle.channels.push(make_noop(MotorChannel::Manipulation, HeadlessActionIds::NO_MANIPULATION));
+        clean_bundle.channels.push(make_noop(MotorChannel::Orientation, HeadlessActionIds::HOLD_GAZE));
+        let clean = clean_world.apply_registered_motor_bundle(&clean_bundle, clean_agent).unwrap();
+        assert!(clean.succeeded);
+        assert_eq!(clean.body_event.sleep_recovery, 1.0);
+        assert!(clean.biology_after.body.sleeping);
+
+        // Damaged stationary Rest (hazard contact) fails truthfully in BOTH joint and legacy paths.
+        let (mut hazard_world, hazard_agent) = withdrawal_world(Vec3f::new(0.2, 0.0, 0.0), 0.4);
+        let mut legacy_hazard_world = hazard_world.clone();
+        let mut damaged_bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
+        damaged_bundle.channels.push(make_noop(MotorChannel::Locomotion, HeadlessActionIds::NO_LOCOMOTION));
+        let joint_damaged = hazard_world.apply_registered_motor_bundle(&damaged_bundle, hazard_agent).unwrap();
+        assert!(!joint_damaged.succeeded);
+        assert!(joint_damaged.body_event.damage > 0.0);
+        assert_eq!(joint_damaged.body_event.sleep_recovery, 0.0);
+        assert!(!joint_damaged.biology_after.body.sleeping);
+        let posture_ev = joint_damaged
+            .joint
+            .channel_outcomes
+            .iter()
+            .find(|c| c.channel == MotorChannel::Posture)
+            .unwrap()
+            .execution_evidence
+            .unwrap();
+        assert!(!posture_ev.succeeded);
+        assert_eq!(posture_ev.body_inputs.sleep_recovery, 0.0);
+
+        let legacy_rest = HeadlessWorldCommand::rest(ORGANISM_ID).unwrap();
+        let legacy_damaged =
+            legacy_hazard_world.apply_registered_command(&legacy_rest, hazard_agent, Tick(1)).unwrap();
+        assert!(!legacy_damaged.action_result.execution.succeeded);
+        assert_eq!(legacy_damaged.action_result.phase, ActionPhase::Attempt);
+        assert!(legacy_damaged.action_result.body_event.damage > 0.0);
+        assert_eq!(legacy_damaged.action_result.body_event.sleep_recovery, 0.0);
+        assert!(!legacy_damaged.biology_after.body.sleeping);
+
+        // Clean legacy Rest succeeds and sleeps.
+        let (mut clean_legacy_world, clean_legacy_agent, _, _) = prepared_world();
+        let clean_legacy =
+            clean_legacy_world.apply_registered_command(&legacy_rest, clean_legacy_agent, Tick(1)).unwrap();
+        assert!(clean_legacy.action_result.execution.succeeded);
+        assert_eq!(clean_legacy.action_result.phase, ActionPhase::Completed);
+        assert_eq!(clean_legacy.action_result.body_event.sleep_recovery, 1.0);
+        assert!(clean_legacy.biology_after.body.sleeping);
+
+        // Genuine scheduled sleep on Island bramble contact interrupts recovery truthfully.
+        let foundation =
+            alife_core::FoundationWeightAsset::builtin_nano512_v1(alife_core::SensorProfile::GroundedObjectSlotsV1)
+                .unwrap();
+        let mut island = crate::create_canonical_new_game(
+            &crate::CanonicalNewGameConfig::phase3(2026120804, 1).unwrap(),
+            &foundation,
+        )
+        .unwrap()
+        .world;
+        island.enable_island_v2_for_new_game().unwrap();
+        let founder = OrganismId(1);
+        let entity = island.organism_registry().get(founder).unwrap().world_entity_id();
+        let bramble_pos = island
+            .objects
+            .values()
+            .find(|o| o.label.starts_with("island-landmark-bramble_thicket-"))
+            .expect("island has bramble thicket")
+            .position;
+        let bramble_y = island.terrain.as_ref().unwrap().surface().height(bramble_pos.x, bramble_pos.z).unwrap();
+        let grounded_bramble = Vec3f::new(bramble_pos.x, bramble_y, bramble_pos.z);
+        island.editor_move_object(entity, grounded_bramble).unwrap();
+        let sleep_events =
+            BTreeMap::from([(founder.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
+        let selected = BTreeSet::from([founder.raw()]);
+        let receipt = island
+            .try_advance_tick_with_selected_body_contacts_in_staged_tick(&sleep_events, &selected)
+            .unwrap();
+        assert_eq!(receipt.responses.len(), 1);
+        assert!(receipt.responses[0].sleep_recovery_interrupted);
+        assert_eq!(receipt.responses[0].applied_body_event.sleep_recovery, 0.0);
+        assert!(receipt.responses[0].applied_body_event.damage > 0.0);
+        assert!(!island.organism_registry().get(founder).unwrap().biochemistry().body.sleeping);
     }
 
     #[test]

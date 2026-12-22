@@ -282,6 +282,12 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
         assert!(organism.authoritative_sleep_input().unwrap().energy < 0.20);
         if event.phase == SleepPhase::Awake {
             awake_ticks += 1;
+            if awake_ticks >= 2 {
+                assert!(
+                    !organism.authoritative_sleep_input().unwrap().body_sleeping,
+                    "waking to Awake must clear body.sleeping on subsequent awake ticks"
+                );
+            }
         } else {
             assert_eq!(awake_ticks, 0, "hunger must not immediately force sleep again");
         }
