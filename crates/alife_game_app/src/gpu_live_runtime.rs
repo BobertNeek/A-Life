@@ -7559,7 +7559,10 @@ impl GpuLiveBrainRuntime {
         kind: alife_world::PlayerInteractionV1,
     ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
         if !kind.is_damaging()
-            && self.evidence_sleep_state(organism).is_ok_and(|state| state.phase != SleepPhase::Awake)
+            && self
+                .residents
+                .get(&organism.raw())
+                .is_some_and(|resident| resident.sleep_scheduler.state().phase != SleepPhase::Awake)
         {
             // Validate target and source reachability first so invalid or
             // out-of-range calls still reject cleanly.

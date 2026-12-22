@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     f32::consts::{PI, TAU},
     io::{BufWriter, Read, Write},
     ops::Range,
