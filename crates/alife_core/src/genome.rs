@@ -117,7 +117,11 @@ pub struct CognitiveArchitectureGenomeParameters {
     active_concept_limit: u16,
     active_gap_limit: u8,
     predictor_capacity: u16,
+    /// Standard2048 adjusts prediction by a fraction of the rate, so a
+    /// routine change cannot jump from 0.01 to 0.11.
     predictor_learning_rate: f32,
+    /// Each added head enables another channel. No extra mutation cap while
+    /// the effects of silent speech and simultaneous actions are unresolved.
     motor_head_count: u8,
     /// Standard2048 mutations stop at 8. Narrowing to 4 or 1 removed trained
     /// inputs and broke feeding or reproduction. A narrow legacy copy can grow.
@@ -132,6 +136,8 @@ pub struct CognitiveArchitectureGenomeParameters {
     sleep_trigger_threshold: f32,
     sleep_replay_rate: f32,
     sleep_consolidation_rate: f32,
+    /// Small Standard2048 rates mutate relative to their magnitude, using
+    /// 0.001 for the step scale when smaller so inactive routes can recover.
     attention_learning_rate: f32,
     concept_learning_rate: f32,
     motor_learning_rate: f32,
@@ -1378,7 +1384,10 @@ validated_record! {
     pub struct PlasticityGenomeParameters {
         schema_version: u16,
         eligibility_decay: f32,
+        /// Standard2048 scales each step to the inherited learning rate.
         base_learning_rate: f32,
+        /// Step scale is at least 0.001 on Standard2048 so a zero rate can
+        /// recover. The rate itself can still be zero.
         normalization_rate: f32,
         sleep_replay_rate: f32,
         receptor_profile: crate::PlasticityReceptorProfile,

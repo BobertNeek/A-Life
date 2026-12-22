@@ -814,3 +814,34 @@ fn n2048_structural_mutations_scale_with_the_inherited_budget() {
         }
     }
 }
+
+#[test]
+fn n2048_small_rate_mutations_take_local_steps_in_both_directions() {
+    use std::collections::BTreeSet;
+    let rates = BTreeSet::from([73, 77, 78, 79, 80, 82, 83]);
+    let mut parent = n2048_parent(304);
+    parent.reproduction.mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+    parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.1, 0.1).unwrap();
+    let mut increased = BTreeSet::new();
+    let mut decreased = BTreeSet::new();
+    for seed in 1..=12 {
+        let child = CreatureGenome::reproduce(&parent, &parent, seed).unwrap();
+        for record in child.provenance.mutations {
+            if let MutationRecord::Continuous {
+                chromosome: ChromosomeKind::Brain, locus_index, before, after, ..
+            } = record
+            {
+                if rates.contains(&locus_index) {
+                    assert!((after - before).abs() <= 0.10 * before.abs().max(0.001) + 1e-7);
+                    if after > before {
+                        increased.insert(locus_index);
+                    } else {
+                        decreased.insert(locus_index);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(increased, rates);
+    assert_eq!(decreased, rates);
+}

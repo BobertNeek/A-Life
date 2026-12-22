@@ -2213,12 +2213,19 @@ fn mutate_continuous_value(
     }
     let before = *value;
     let signed = context.rng.next_unit().mul_add(2.0, -1.0);
-    // Per-tick chemical rates can be far smaller than an ordinary trait.
-    // Mutate their magnitude proportionally and let silent loci evolve too.
-    let scale = zero_flow.map_or(1.0, |origin| (before - origin).abs().max(1e-5));
+    // A 0.10 absolute step overwhelms a 0.001 learning rate. Let a low
+    // or dormant rate recover gradually, using the same random draw.
+    let learning_rate = context.brain_class == BrainCapacityClass::N2048_ID
+        && chromosome == ChromosomeKind::Brain
+        && matches!(locus_index, 73 | 77..=80 | 82..=83);
+    let scale = if learning_rate {
+        before.abs().max(0.001)
+    } else {
+        zero_flow.map_or(1.0, |origin| (before - origin).abs().max(1e-5))
+    };
     let candidate = before + signed * context.settings.max_mutation_delta * scale;
     validate_finite(candidate)?;
-    let after = if zero_flow.is_some() && (lower..=upper).contains(&candidate) {
+    let after = if (learning_rate || zero_flow.is_some()) && (lower..=upper).contains(&candidate) {
         candidate
     } else {
         reflect_into_bounds(candidate, lower, upper)?
