@@ -328,9 +328,10 @@ def verify_or_calibrate_worker(
         else:
             cal = json.loads(cal_file.read_text(encoding="utf-8"))
 
-    # For additional VMs (slot > 0) sharing an already-calibrated adapter type, run a fast 1-trial W=1
-    # cross-session determinism check against the calibrated baseline so device/driver equivalence is verified!
-    if not need_full_cal and slot.slot_id > 0:
+    # For any newly allocated VM session sharing an already-calibrated adapter type
+    # (either extra workers slot > 0 OR a recovered slot 0 with a new session ID),
+    # run a fast 1-trial W=1 cross-session determinism check against the calibrated baseline!
+    if not need_full_cal and (slot.slot_id > 0 or info.get("session") != cal.get("session")):
         verify_path = cal_dir / f"verify_{slug}_v{slot.slot_id}_{info['session']}.json"
         if not verify_path.exists():
             by_id, _ = load_audited_variants(audit_path)
@@ -413,7 +414,14 @@ def compute_pipeline_budget(
     target_s3_variants: int = 14,
     target_s3_seeds: int = 8,
 ) -> dict[str, Any]:
-    """Compute realistic, honest stage budgets without forcing impossible minimum seed counts."""
+    """Compute realistic, honest stage budgets without forcing impossible minimum seed counts.
+
+    Preserves 100% full breadth in Stage 2B whenever >= 4 fresh seeds fit across all targets.
+    If a real external compute/concurrency limit makes >= 4 fresh seeds on full breadth
+    physically impossible before the deadline, switches transparently to a stratified 6-seed
+    (or 4-seed) confirmation panel so every confirmed variant retains real out-of-sample
+    paired statistical power instead of running a powerless n=1 seed.
+    """
     n_vms = max(1, n_active_vms)
     rate_18k = max(aggregate_18k_jobs_hr, 20.0)
     w1_s = max(w1_18k_s, 120.0)
@@ -424,37 +432,50 @@ def compute_pipeline_budget(
     s2c_s = target_s2c_seeds
 
     def est_s3_hours(nv: int, ns: int) -> float:
-        # Stage 3 runs strictly W=1 per VM, partitioned by seed across active VMs.
         seeds_per_vm = math.ceil(ns / n_vms)
-        return ((nv + 1) * seeds_per_vm * (w1_s / 3600.0)) * 1.15
+        return ((nv + 1) * seeds_per_vm * (w1_s / 3600.0)) * 1.12
 
     def est_s2c_hours(nv: int, ns: int) -> float:
-        return ((nv + 1) * ns * 1.75 / rate_18k) * 1.15
+        return ((nv + 1) * ns * 1.75 / rate_18k) * 1.12
 
-    # Reserve time for Stage 2C and Stage 3 while leaving as much room as possible for full-breadth Stage 2B.
-    # If remaining wall time is tight, step down Stage 3 / 2C seeds first (keeping >= 6 if possible)
-    # so we can fit balanced confirmation seeds rather than running out mid-seed.
-    buffer_hrs = 0.50
+    buffer_hrs = 0.35
     est_s3 = est_s3_hours(s3_v, s3_s)
     est_s2c = est_s2c_hours(s2c_v, s2c_s)
 
-    while (est_s3 + est_s2c + buffer_hrs) > max(hrs_left * 0.55, 0.0) and s3_s > 4:
+    # Step down Stage 3 / 2C conservatively when wall time is tight so Stage 2B retains >= 40% of remaining time.
+    while (est_s3 + est_s2c + buffer_hrs) > max(hrs_left * 0.56, 0.0) and s3_s > 4:
         s3_s -= 2
-        s2c_s = max(6, s2c_s - 2) if s2c_s > 6 else s2c_s
+        if s2c_s > 6:
+            s2c_s -= 2
         est_s3 = est_s3_hours(s3_v, s3_s)
         est_s2c = est_s2c_hours(s2c_v, s2c_s)
-    while (est_s3 + est_s2c + buffer_hrs) > max(hrs_left * 0.65, 0.0) and s3_v > 8:
-        s3_v -= 2
-        s2c_v = max(10, s2c_v - 2)
+    while (est_s3 + est_s2c + buffer_hrs) > max(hrs_left * 0.58, 0.0) and s3_v > 8:
+        s3_v -= 1
+        s2c_v = max(10, s2c_v - 1)
         est_s3 = est_s3_hours(s3_v, s3_s)
         est_s2c = est_s2c_hours(s2c_v, s2c_s)
 
     hrs_for_2b = max(hrs_left - est_s3 - est_s2c - buffer_hrs, 0.0)
     max_2b_jobs = int(hrs_for_2b * rate_18k)
-    # HONEST budget: never force max(4, ...) when time cannot support 4 complete seeds!
-    n_extra_seeds_2b = min(10, max(0, max_2b_jobs // max(n_2b_targets, 1)))
 
-    # If we can't even fit Stage 2C + Stage 3 cleanly in hrs_left, trim them honestly to fit.
+    full_breadth_seeds = min(10, max(0, max_2b_jobs // max(n_2b_targets, 1)))
+    if full_breadth_seeds >= 4:
+        s2b_scope = "full_breadth"
+        s2b_variants = n_2b_targets
+        n_extra_seeds_2b = full_breadth_seeds
+    elif max_2b_jobs >= 24 * 6:
+        s2b_scope = "stratified_6seed_confirmation"
+        n_extra_seeds_2b = 6
+        s2b_variants = min(n_2b_targets, max_2b_jobs // 6)
+    elif max_2b_jobs >= 16 * 4:
+        s2b_scope = "stratified_4seed_confirmation"
+        n_extra_seeds_2b = 4
+        s2b_variants = min(n_2b_targets, max_2b_jobs // 4)
+    else:
+        s2b_scope = "insufficient_time"
+        n_extra_seeds_2b = 0
+        s2b_variants = 0
+
     if est_s3 + est_s2c > max(hrs_left - 0.25, 0.0):
         s2c_s = min(s2c_s, 4) if hrs_left >= 2.0 else 0
         s3_s = min(s3_s, 4) if hrs_left >= 3.0 else 0
@@ -467,10 +488,12 @@ def compute_pipeline_budget(
         "active_vms": n_vms,
         "aggregate_18k_jobs_per_hr": round(rate_18k, 1),
         "est_w1_18k_seconds": round(w1_s, 1),
-        "stage2b_full_breadth_variants": n_2b_targets,
+        "stage2b_scope": s2b_scope,
+        "stage2b_full_breadth_candidates": n_2b_targets,
+        "stage2b_full_breadth_variants": s2b_variants,
         "stage2b_fresh_seeds": n_extra_seeds_2b,
-        "stage2b_total_jobs": n_2b_targets * n_extra_seeds_2b,
-        "stage2b_est_hrs": round(n_2b_targets * n_extra_seeds_2b / rate_18k, 2),
+        "stage2b_total_jobs": s2b_variants * n_extra_seeds_2b,
+        "stage2b_est_hrs": round(s2b_variants * n_extra_seeds_2b / rate_18k, 2),
         "stage2c_variants_plus_ctrl": s2c_v + 1 if s2c_s > 0 else 0,
         "stage2c_seeds": s2c_s,
         "stage2c_est_hrs": round(est_s2c, 2),
@@ -479,6 +502,121 @@ def compute_pipeline_budget(
         "stage3_est_hrs": round(est_s3, 2),
         "stage3_max_seeds_per_vm": math.ceil(s3_s / n_vms) if s3_s > 0 else 0,
     }
+
+
+def select_stage2b_targets(
+    by_id: dict[str, Any],
+    s2a: dict[str, Any],
+    sel: dict[str, Any],
+    *,
+    max_variants_plus_ctrl: int,
+    audit_seed: int = 20261222,
+) -> tuple[list[str], dict[str, str]]:
+    """Select Stage 2B confirmation targets and record each variant's exact selection reason.
+
+    When `max_variants_plus_ctrl` covers all retained + audited early rejections, returns 100%
+    full breadth. Otherwise builds a transparent stratified confirmation panel preserving:
+      1. control_r83
+      2. ALL randomly audited early rejections (>=20% of flagged harmful)
+      3. Key architectural/metabolic stress panel
+      4. Top Stage 2A signal variants (explicitly testing winner's curse out-of-sample)
+      5. At least 2 representatives from every functional domain
+      6. Deterministic random sample of remaining retained variants (neutral/mid-rank audit)
+    """
+    full_targets = ["control_r83"] + sorted(set(sel["retained_variants"]) | set(sel["audited_early_rejections"]))
+    if max_variants_plus_ctrl <= 0 or max_variants_plus_ctrl >= len(full_targets):
+        reasons = {"control_r83": "matched_control"}
+        for v in sel["audited_early_rejections"]:
+            reasons[v] = "audited_early_rejection"
+        for v in sel["retained_variants"]:
+            reasons[v] = "full_breadth_retained"
+        return full_targets, reasons
+
+    chosen: list[str] = ["control_r83"]
+    reasons: dict[str, str] = {"control_r83": "matched_control"}
+    retained_set = set(sel["retained_variants"])
+    vmap = s2a.get("variants", {})
+
+    def add(vid: str, reason: str) -> None:
+        if vid not in reasons and len(chosen) < max_variants_plus_ctrl and vid in by_id:
+            chosen.append(vid)
+            reasons[vid] = reason
+
+    # 1. All randomly audited early rejections
+    for vid in sorted(sel["audited_early_rejections"]):
+        add(vid, "audited_early_rejection")
+
+    # 2. Key mechanistic / architectural stress panel (only among non-eliminated)
+    stress_panel = [
+        "dend_4096",
+        "int_dend4096_ponder8",
+        "motor_heads_4",
+        "int_motor_4h_w56",
+        "int_cognitive_maximal",
+        "lr_base_010",
+        "int_lr_high_compensated",
+        "plast_0",
+        "sleep_consol_0",
+        "recep_sens_1",
+        "vnext_rollout_on",
+        "int_reg_all_expand",
+    ]
+    for vid in stress_panel:
+        if vid in retained_set:
+            add(vid, "key_stress_panel")
+
+    def composite_pos(vid: str) -> float:
+        ms = vmap[vid]["metrics"]
+        return (
+            ms["graduation_passed"]["mean_diff"] * 4.0
+            + ms["gen3_born"]["mean_diff"] * 1.2
+            + ms["gen2_born"]["mean_diff"] * 0.5
+            + ms["alive_at_end"]["mean_diff"] * 0.4
+            + ((ms["meals_eaten"]["rel_pct"] or 0.0) * 0.05)
+        )
+
+    def effect_mag(vid: str) -> float:
+        ms = vmap[vid]["metrics"]
+        return max(
+            abs(ms["alive_at_end"]["mean_diff"]),
+            abs(ms["gen2_born"]["mean_diff"]) * 1.5,
+            abs(ms["gen3_born"]["mean_diff"]) * 2.5,
+            abs(ms["meals_eaten"]["rel_pct"] or 0.0) / 10.0,
+        )
+
+    retained_scored = [v for v in sorted(retained_set) if v in vmap]
+    # 3. Top 8 Stage 2A positive/highest composite variants (winner's curse test)
+    for vid in sorted(retained_scored, key=composite_pos, reverse=True)[:8]:
+        add(vid, "top_stage2a_signal")
+    # Also include 4 lowest-ranked retained (borderline harm audit)
+    for vid in sorted(retained_scored, key=composite_pos)[:4]:
+        add(vid, "borderline_harm_retained")
+
+    # 4. At least 2 representatives from every functional domain
+    by_dom: dict[str, list[str]] = {}
+    for vid in retained_scored:
+        by_dom.setdefault(by_id[vid]["domain"], []).append(vid)
+    for dom in sorted(by_dom.keys()):
+        dom_vids = sorted(by_dom[dom], key=effect_mag, reverse=True)
+        dom_present = sum(1 for v in chosen if v != "control_r83" and by_id[v]["domain"] == dom)
+        for vid in dom_vids:
+            if dom_present >= 2:
+                break
+            if vid not in reasons:
+                add(vid, f"domain_representative:{dom}")
+                dom_present += 1
+
+    # 5. Deterministic random audit of remaining retained variants
+    remaining_pool = [v for v in sorted(retained_set) if v not in reasons]
+    rng = __import__("random").Random(audit_seed)
+    rng.shuffle(remaining_pool)
+    for vid in remaining_pool:
+        if len(chosen) >= max_variants_plus_ctrl:
+            break
+        add(vid, "random_retained_audit")
+
+    ordered = ["control_r83"] + sorted(v for v in chosen if v != "control_r83")
+    return ordered, reasons
 
 
 def allocate_extra_workers(
@@ -1720,19 +1858,20 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
         # Step 4: Honest dynamic budget for Stage 2B, Stage 2C, and Stage 3.
         hrs_left = max((deadline_ts - time.time()) / 3600.0, 0.0)
         w1_18k_s = min(s.w1_18k_s for s in pool if s.alive and not s.released)
-        target_ids_2b = ["control_r83"] + sorted(set(sel["retained_variants"]) | set(sel["audited_early_rejections"]))
+        full_2b_candidates = ["control_r83"] + sorted(set(sel["retained_variants"]) | set(sel["audited_early_rejections"]))
         budget_plan = compute_pipeline_budget(
             hrs_left=hrs_left,
             n_active_vms=active_vms_now,
             aggregate_18k_jobs_hr=measured_pool_18k_hr,
             w1_18k_s=w1_18k_s,
-            n_2b_targets=len(target_ids_2b),
+            n_2b_targets=len(full_2b_candidates),
         )
         colab_ops._atomic_write_json(EXP_DIR / "pipeline_budget_plan.json", budget_plan)
         print("[pipeline] Dynamic budget plan:", json.dumps(budget_plan, indent=2), flush=True)
 
-        # Step 5: Stage 2B fresh-seed confirmation (disjoint seeds, full breadth)
+        # Step 5: Stage 2B fresh-seed confirmation (disjoint seeds; full breadth if feasible, else stratified 6/4-seed)
         n_extra_seeds_2b = int(budget_plan["stage2b_fresh_seeds"])
+        n_target_2b = int(budget_plan["stage2b_full_breadth_variants"])
         s2c_n_variants = max(int(budget_plan["stage2c_variants_plus_ctrl"]) - 1, 0)
         s2c_n_seeds = int(budget_plan["stage2c_seeds"])
         s3_n_variants = max(int(budget_plan["stage3_variants_plus_ctrl"]) - 1, 0)
@@ -1742,22 +1881,27 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
 
         s2b_fresh: dict[str, Any] = {}
         comb: dict[str, Any] = res_s2a
-        if n_extra_seeds_2b > 0:
+        if n_extra_seeds_2b > 0 and n_target_2b > 1:
+            target_ids_2b, target_2b_reasons = select_stage2b_targets(
+                by_id, res_s2a, sel, max_variants_plus_ctrl=n_target_2b
+            )
             s2b_seeds = STAGE2B_EXTRA_SEEDS[:n_extra_seeds_2b]
             colab_ops._atomic_write_json(
                 EXP_DIR / "stage2b_plan.json",
                 {
                     "created_utc": utc_now_iso(),
+                    "stage2b_scope": budget_plan["stage2b_scope"],
+                    "full_breadth_candidates": len(full_2b_candidates),
                     "n_target_variants": len(target_ids_2b),
-                    "max_retained_cap": 0,
                     "target_ids": target_ids_2b,
+                    "selection_reasons": target_2b_reasons,
                     "extra_seeds": s2b_seeds,
                     "audited_early_rejections": sel["audited_early_rejections"],
                     "eliminated_variants": sel["eliminated_variants"],
                     "excluded_phenotype_duplicates": sel.get("excluded_phenotype_duplicates", []),
                 },
             )
-            s2b_soft_deadline = deadline_ts - (est_s3_hrs + est_s2c_hrs + 0.35) * 3600.0
+            s2b_soft_deadline = deadline_ts - (est_s3_hrs + est_s2c_hrs + 0.30) * 3600.0
             left_2b, cov_2b = run_stage_pool(
                 pool,
                 "stage2b",
@@ -1778,6 +1922,9 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 s2b_fresh, _, comb = analyze_stage2b_and_combined(ticks=18000)
             stage_outcomes["stage2b"] = {
                 "status": "complete" if (left_2b == 0 and cov_2b["complete"]) else "incomplete",
+                "scope": budget_plan["stage2b_scope"],
+                "planned_variants": len(target_ids_2b),
+                "full_breadth_candidates": len(full_2b_candidates),
                 "remaining": left_2b,
                 "planned_seeds": len(s2b_seeds),
                 "coverage": cov_2b,

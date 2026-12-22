@@ -421,6 +421,21 @@ class TestExperimentScripts(unittest.TestCase):
             self.assertIn("`1` unique changed phenotypes (`2` nominal)", md)
             self.assertIn("pipeline_incomplete_or_partial", md)
 
+    def test_stratified_stage2b_budget_and_selection(self) -> None:
+        # 1 VM with 10.5h left cannot fit 4+ seeds across 135 variants -> switches cleanly to stratified 6-seed confirmation
+        b = run_experiment.compute_pipeline_budget(
+            hrs_left=10.5,
+            n_active_vms=1,
+            aggregate_18k_jobs_hr=62.0,
+            w1_18k_s=360.0,
+            n_2b_targets=135,
+        )
+        self.assertEqual(b["stage2b_scope"], "stratified_6seed_confirmation")
+        self.assertEqual(b["stage2b_fresh_seeds"], 6)
+        self.assertGreaterEqual(b["stage2b_full_breadth_variants"], 35)
+        self.assertEqual(b["stage2c_seeds"], 6)
+        self.assertEqual(b["stage3_seeds"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
