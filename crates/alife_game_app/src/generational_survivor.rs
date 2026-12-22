@@ -1486,7 +1486,8 @@ fn run_cpu_cohort(
     };
     use alife_training::{
         cpu::{
-            apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame, sample_cpu_joint_action,
+            apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame, omit_silent_ancillary_vocal,
+            sample_cpu_joint_action,
             CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt, CpuOrganismState, CpuReplayEvent,
             CpuSleepCycle,
         },
@@ -1762,7 +1763,7 @@ fn run_cpu_cohort(
                 Some(&mut resident.vnext),
             )?;
             sampling_counter = sampling_counter.wrapping_add(1);
-            let action = sample_cpu_joint_action(
+            let mut action = sample_cpu_joint_action(
                 &resident.phenotype,
                 &frame,
                 &output.candidate_logits,
@@ -1774,8 +1775,12 @@ fn run_cpu_cohort(
             let confidence = Confidence::new((candidate.sensor_confidence.raw() * 65535.0).round() / 65535.0)?;
             let selected_command = candidate.to_command(organism_id, confidence)?;
             let offsets = resident.neural.effective_offsets(&resident.phenotype)?;
-            let speech_payload =
-                decode_cpu_speech(&resident.trainer, &resident.neural.neural_state().activations, &offsets)?;
+            let speech_payload = if action.motor_candidates[3].is_some() {
+                decode_cpu_speech(&resident.trainer, &resident.neural.neural_state().activations, &offsets)?
+            } else {
+                None
+            };
+            omit_silent_ancillary_vocal(&mut action, speech_payload.as_ref())?;
             let slots: [u16; 6] = action.motor_candidates.map(|c| c.map_or(0, |i| i + 1));
             let channels = resident.phenotype.candidate_decoder().factorized_motor_channels(&resident.phenotype)?;
             let bundle = factorized_motor_bundle_for_candidates(

@@ -2413,7 +2413,7 @@ impl CpuCanonicalHost {
                 - terminal_context2135.as_ref().map_or(0, |r| r.reserved_atp_q16);
             r.activity.source_frame_digest = frame.frame_digest().0;
             let sampling_counter = self.sampling_counter;
-            let action = sample_cpu_joint_action(
+            let mut action = sample_cpu_joint_action(
                 p,
                 &frame,
                 &output.candidate_logits,
@@ -2432,6 +2432,7 @@ impl CpuCanonicalHost {
             } else {
                 None
             };
+            omit_silent_ancillary_vocal(&mut action, speech.as_ref())?;
             let index = action.representative;
             let candidate = &frame.candidates()[index as usize];
             let confidence = Confidence::new((candidate.sensor_confidence.raw() * 65535.).round() / 65535.)?;

@@ -90,7 +90,8 @@ pub use cognitive_channel::{
 pub use factorized_selection::{
     arbitrate_gpu_selected_command_into_factorized_bundle, channel_command_for_action,
     factorized_motor_bundle_for_candidates, factorized_motor_channel_order, normalized_motor_bundle_digest,
-    JointActionSelectionV1, VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
+    JointActionSelectionV1, VOCAL_CHANNEL_FLAG_ANCILLARY_V1, VOCAL_CHANNEL_FLAG_PROMPTED_V1,
+    VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
 };
 pub use genome::ActionCandidateCreditProfileV1;
 pub use n2048_experimental_graph::N2048ExperimentalGraphV1;

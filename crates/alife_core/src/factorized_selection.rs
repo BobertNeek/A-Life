@@ -5,6 +5,8 @@ use crate::{
 };
 
 pub const VOCAL_CHANNEL_PAYLOAD_MAGIC_V1: u32 = 0x5348_5031;
+pub const VOCAL_CHANNEL_FLAG_PROMPTED_V1: u32 = 1 << 0;
+pub const VOCAL_CHANNEL_FLAG_ANCILLARY_V1: u32 = 1 << 1;
 
 /// Exact selected command contents, independent of the experience sequence
 /// assigned after neural dispatch. The enclosing transaction binds sequence.
@@ -135,6 +137,10 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
     } else {
         channel_commands.push(selected);
     }
+    let vocal_ancillary = selected_channel != MotorChannel::Vocal;
+    if vocal_ancillary && speech_payload.is_none() {
+        channel_commands.retain(|command| command.channel != MotorChannel::Vocal);
+    }
     // The speech receipt belongs to the selected Vocal channel, including
     // when a different channel owns the compatibility/global winner.
     if let Some(payload) = speech_payload {
@@ -142,10 +148,14 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
             .iter_mut()
             .find(|command| command.channel == MotorChannel::Vocal)
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let mut flags = u32::from(speech_prompted) * VOCAL_CHANNEL_FLAG_PROMPTED_V1;
+        if vocal_ancillary {
+            flags |= VOCAL_CHANNEL_FLAG_ANCILLARY_V1;
+        }
         let mut values = Vec::with_capacity(payload.tokens.len() + 4);
         values.push(VOCAL_CHANNEL_PAYLOAD_MAGIC_V1);
         values.push(u32::from(payload.speech_act.raw()));
-        values.push(u32::from(speech_prompted));
+        values.push(flags);
         values.push((payload.confidence.raw() * 65_535.0).round() as u32);
         values.extend(payload.tokens.iter().map(|token| u32::from(token.raw())));
         vocal.payload = BoundedMotorPayload::new(values)?;
@@ -214,6 +224,9 @@ pub fn factorized_motor_bundle_for_candidates(
         if channel != *head_channel {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
+        if channel == MotorChannel::Vocal && speech_payload.is_none() {
+            continue;
+        }
         let channel_command = channel_command_for_action(channel, &command)?;
         channel_commands.push(channel_command);
     }
@@ -226,4 +239,213 @@ pub fn factorized_motor_bundle_for_candidates(
         speech_payload,
         speech_prompted,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ActionCandidate, ActionId, BodySnapshot, CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef,
+        Confidence, DurationTicks, HomeostaticSnapshot, LanguageTokenId, NormalizedScalar, PerceptionContextBlock,
+        PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels,
+        SensorySnapshot, SpeechActKind, Velocity,
+    };
+
+    fn test_frame() -> PerceptionFrame {
+        let organism = OrganismId(7);
+        let tick = Tick::new(3);
+        let candidates = vec![
+            ActionCandidate::new(
+                0,
+                ActionId(201),
+                ActionKind::Move,
+                CandidateActionFamily::Approach,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Move),
+                Confidence::new(0.9).unwrap(),
+                NormalizedScalar::new(0.0).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+            ActionCandidate::new(
+                1,
+                ActionId(203),
+                ActionKind::Interact,
+                CandidateActionFamily::Contact,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Interact),
+                Confidence::new(0.95).unwrap(),
+                NormalizedScalar::new(0.0).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+            ActionCandidate::new(
+                2,
+                ActionKind::Vocalize.canonical_id(),
+                ActionKind::Vocalize,
+                CandidateActionFamily::Other,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Vocalize),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(0.05).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+            ActionCandidate::new(
+                3,
+                ActionKind::Rest.canonical_id(),
+                ActionKind::Rest,
+                CandidateActionFamily::Rest,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Rest),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(0.05).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap(),
+        ];
+        PerceptionFrameDraft::new(
+            organism,
+            tick,
+            SensorProfile::GroundedObjectSlotsV1,
+            SensorySnapshot::new(organism, tick, Vec3f::ZERO, SensoryChannels::ZERO, Default::default()).unwrap(),
+            BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
+            HomeostaticSnapshot::baseline(tick),
+            candidates,
+            SensorProfileProvenance::new(SensorProfile::GroundedObjectSlotsV1, SensoryAbiVersion::CURRENT, tick)
+                .unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
+        .finalize(PerceptionContextBlock::empty())
+        .unwrap()
+    }
+
+    fn speech_payload() -> SpeechMotorPayload {
+        SpeechMotorPayload::try_new(
+            SpeechActKind::Declare,
+            vec![LanguageTokenId::new(3).unwrap(), LanguageTokenId::new(33).unwrap()],
+            Confidence::new(0.8).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn silent_ancillary_vocal_is_omitted_while_active_ancillary_and_primary_preserve_semantics() {
+        let frame = test_frame();
+        let organism = frame.organism_id();
+        let seq = ExperienceSequenceId(1);
+        let tick = frame.tick();
+        let v1_four = [MotorChannel::Locomotion, MotorChannel::Manipulation, MotorChannel::Vocal, MotorChannel::Posture];
+        let v2_five = [
+            MotorChannel::Locomotion,
+            MotorChannel::Orientation,
+            MotorChannel::Manipulation,
+            MotorChannel::Vocal,
+            MotorChannel::Posture,
+        ];
+        let eat_cmd = frame.candidates()[1].to_command(organism, Confidence::new(0.95).unwrap()).unwrap();
+        let vocal_cmd = frame.candidates()[2].to_command(organism, Confidence::new(1.0).unwrap()).unwrap();
+        let payload = speech_payload();
+
+        // Ancillary Vocal with zero emitted tokens (None) is omitted for both V1 >=3 and V2 >=4,
+        // whether slot 3 was already cleared (GPU/CPU decode) or still populated.
+        for channels in [&v1_four[..], &v2_five[..]] {
+            for vocal_slot in [0_u16, 3_u16] {
+                let slots = [1, 0, 2, vocal_slot, 4, 0];
+                let bundle = factorized_motor_bundle_for_candidates(
+                    organism, seq, tick, &frame, slots, channels, &eat_cmd, 1, None, false,
+                )
+                .unwrap();
+                assert!(bundle.channels.iter().all(|c| c.channel != MotorChannel::Vocal));
+                assert_eq!(bundle.channels.len(), 3);
+            }
+
+            // Ancillary Vocal with valid emitted tokens is retained and tagged ancillary (+ prompted bit).
+            for prompted in [false, true] {
+                let slots = [1, 0, 2, 3, 4, 0];
+                let bundle = factorized_motor_bundle_for_candidates(
+                    organism,
+                    seq,
+                    tick,
+                    &frame,
+                    slots,
+                    channels,
+                    &eat_cmd,
+                    1,
+                    Some(&payload),
+                    prompted,
+                )
+                .unwrap();
+                let vocal = bundle.channels.iter().find(|c| c.channel == MotorChannel::Vocal).unwrap();
+                assert_eq!(vocal.payload.values[0], VOCAL_CHANNEL_PAYLOAD_MAGIC_V1);
+                let expected_flags =
+                    VOCAL_CHANNEL_FLAG_ANCILLARY_V1 | (u32::from(prompted) * VOCAL_CHANNEL_FLAG_PROMPTED_V1);
+                assert_eq!(vocal.payload.values[2], expected_flags);
+                let selection = JointActionSelectionV1::new(slots, &bundle).unwrap();
+                selection.validate_bundle(&bundle).unwrap();
+            }
+        }
+
+        // Explicit primary Vocalize keeps MotorChannel::Vocal even with empty payload (None)
+        // and keeps legacy primary flags (0 or 1, never ancillary) with a payload.
+        let primary_empty = factorized_motor_bundle_for_candidates(
+            organism,
+            seq,
+            tick,
+            &frame,
+            [1, 0, 2, 3, 4, 0],
+            &v1_four,
+            &vocal_cmd,
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        let vocal_empty = primary_empty.channels.iter().find(|c| c.channel == MotorChannel::Vocal).unwrap();
+        assert!(vocal_empty.payload.values.is_empty());
+
+        for prompted in [false, true] {
+            let primary_active = factorized_motor_bundle_for_candidates(
+                organism,
+                seq,
+                tick,
+                &frame,
+                [0, 0, 0, 3, 0, 0],
+                &[MotorChannel::Locomotion],
+                &vocal_cmd,
+                2,
+                Some(&payload),
+                prompted,
+            )
+            .unwrap();
+            let vocal = primary_active.channels.iter().find(|c| c.channel == MotorChannel::Vocal).unwrap();
+            assert_eq!(vocal.payload.values[2], u32::from(prompted));
+        }
+
+        // Baseline 1/2-head non-Vocal selection rejects a forged speech payload.
+        assert_eq!(
+            factorized_motor_bundle_for_candidates(
+                organism,
+                seq,
+                tick,
+                &frame,
+                [1, 0, 2, 0, 0, 0],
+                &[MotorChannel::Locomotion, MotorChannel::Manipulation],
+                &eat_cmd,
+                1,
+                Some(&payload),
+                false,
+            ),
+            Err(ScaffoldContractError::InvalidDecisionEvidence)
+        );
+    }
 }

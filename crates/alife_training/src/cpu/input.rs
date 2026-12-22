@@ -244,6 +244,24 @@ pub fn sample_cpu_joint_action(
     Ok(action)
 }
 
+/// Drops an ancillary Vocal selection when the speech head emitted no tokens,
+/// matching `closed_loop_decode.wgsl` so natural silence neither constructs an
+/// empty ancillary Vocal command nor credits ancillary Vocalize eligibility.
+pub fn omit_silent_ancillary_vocal(
+    action: &mut PpoJointAction,
+    speech_payload: Option<&SpeechMotorPayload>,
+) -> Result<(), TrainingError> {
+    if speech_payload.is_none()
+        && action.forced_slots.get(usize::from(action.representative)).copied().flatten() != Some(3)
+        && action.motor_candidates[3].is_some()
+        && action.motor_masks[3].count_ones() == 1
+    {
+        action.motor_candidates[3] = None;
+        action.motor_masks[3] = 0;
+    }
+    action.validate(action.temperature)
+}
+
 pub fn decode_cpu_speech(
     founder: &CpuFoundationTrainer,
     activations: &[f32],
