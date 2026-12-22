@@ -260,13 +260,15 @@ fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing
         assert_eq!(vision.sensory().channels.tactile_contact[0], expected_contact, "tactile at x={x}");
     }
 
-    // Solid obstacles use body-surface clearance (radius + body_radius = 0.70m) so
-    // walking past a doorway post at 0.72m never triggers phantom contact.
+    // Solid obstacles keep visible-slot contact tight (radius + body_radius = 0.70m)
+    // so passing a doorway post at 0.72m never triggers phantom wall grabs, while
+    // body tactile_contact[0] keeps whisker reach (0.75m) so bodies stopped just
+    // outside a wall by swept-sphere collision still feel the wall ahead.
     let mut wall_world = base_world();
     spawn_small(&mut wall_world, "post", WorldObjectKind::Obstacle, Vec3f::new(0.72, 0.0, 0.0), 0.35, [0.0; 3], 0.0);
     let wall_vision = wall_world
         .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
         .unwrap();
     assert_eq!(wall_vision.grounded_object_slots()[0].contact, 0.0);
-    assert_eq!(wall_vision.sensory().channels.tactile_contact[0], 0.0);
+    assert_eq!(wall_vision.sensory().channels.tactile_contact[0], 1.0);
 }
