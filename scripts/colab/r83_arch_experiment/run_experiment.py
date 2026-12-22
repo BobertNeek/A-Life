@@ -1808,9 +1808,10 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
 
         # Step 3: Complete Stage 2A (all 144 nominal runnable variants x 6 seeds, 18k ticks)
         by_id, runnable = load_audited_variants(args.audit)
+        audit_idx = analyze.load_variant_audit_index(args.audit)
         runnable_ids = [spec["id"] for spec in runnable]
         t_s2a_start = time.time()
-        rows_before_s2a, _ = analyze.load_trials_with_diagnostics([EXP_DIR / "stage2a"])
+        rows_before_s2a, _ = analyze.load_trials_with_diagnostics([EXP_DIR / "stage2a"], expected_audit_by_id=audit_idx)
         n_before_s2a = len(rows_before_s2a)
 
         attached_map = {0: (attach_stage_name, args.attach_expected_total)} if attach_stage_name else None
@@ -1829,6 +1830,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
             deadline_ts=deadline_ts,
             status_context={**status_ctx, "phase": "stage2a"},
             attached_stages=attached_map,
+            expected_audit_by_id=audit_idx,
         )
         res_s2a, _ = analyze_stage2a(EXP_DIR / "stage2a", ticks=18000)
         rows_after_s2a, _ = analyze.load_trials_with_diagnostics([EXP_DIR / "stage2a"])
@@ -1925,6 +1927,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 binary_gz=binary_gz,
                 deadline_ts=min(deadline_ts, s2b_soft_deadline),
                 status_context={**status_ctx, "phase": "stage2b"},
+                expected_audit_by_id=audit_idx,
             )
             rows_2b_now, _ = analyze.load_trials_with_diagnostics([EXP_DIR / "stage2b"])
             if rows_2b_now:
@@ -1968,6 +1971,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 binary_gz=binary_gz,
                 deadline_ts=min(deadline_ts, s2c_soft_deadline),
                 status_context={**status_ctx, "phase": "stage2c_30k"},
+                expected_audit_by_id=audit_idx,
             )
             rows_2c, diag_2c = analyze.load_trials_with_diagnostics([EXP_DIR / "stage2c_30k"])
             if rows_2c:
@@ -2031,6 +2035,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 status_context={**status_ctx, "phase": "stage3_normal_gpu"},
                 seed_partitioned=True,
                 release_idle_after_partition=args.release_on_done,
+                expected_audit_by_id=audit_idx,
             )
             rows_3, diag_3 = analyze.load_trials_with_diagnostics([EXP_DIR / "stage3_normal_gpu"])
             if rows_3:
