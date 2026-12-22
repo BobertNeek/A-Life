@@ -142,8 +142,11 @@ fn canonical_new_game_binds_exact_populations_deterministically_and_checks_found
 
 #[test]
 fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_mismatch() {
-    use alife_core::{ActionCommand, ActionKind, OrganismId, Vec3f};
-    use alife_world::{HeadlessActionIds, PhysicalContactKind, WorldEditorSpawnSpec, WorldObjectKind};
+    use alife_core::{
+        ActionCommand, ActionKind, ActionTarget, CandidateObservationRef, Confidence, DurationTicks, Intensity,
+        PhysicalContactKind, Vec3f,
+    };
+    use alife_world::{HeadlessActionIds, HeadlessWorldCommand, WorldEditorSpawnSpec, WorldObjectKind};
 
     let mut cfg = CanonicalNewGameConfig::phase3(240_831, 1).unwrap();
     cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
@@ -226,21 +229,24 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     // 1) Under GroundedObjectSlotsV1:
     //    - 360-degree & behind-wall objects leak into grounded_object_slots WITH per-object chemical[2].
     //    - visual_affordance, smell_chemistry, and tactile_contact stay all zero.
-    let (slots_draft, slots_binding) = game
+    let slots_draft = game
         .world
-        .perception_frame_draft_profiled(organism, tick, SensorProfile::GroundedObjectSlotsV1, homeostasis)
+        .perception_frame_draft(organism, tick, SensorProfile::GroundedObjectSlotsV1, homeostasis)
         .unwrap();
-    let slots_binding = slots_binding.unwrap();
-    let slots_entities: Vec<_> = slots_binding.grounded().transports().iter().map(|t| t.transport_entity).collect();
+    let slot_for = |draft: &alife_core::PerceptionFrameDraft, entity| {
+        draft.candidates().iter().find_map(|c| match c.observation {
+            CandidateObservationRef::ObjectSlot(slot_idx) if c.target.entity == Some(entity) => {
+                Some(usize::from(slot_idx))
+            }
+            _ => None,
+        })
+    };
+    let occluded_slot_idx = slot_for(&slots_draft, occluded_food)
+        .expect("GroundedObjectSlotsV1 leaks food behind an opaque wall into object slots");
     assert!(
-        slots_entities.contains(&occluded_food),
-        "GroundedObjectSlotsV1 leaks food behind an opaque wall into object slots"
-    );
-    assert!(
-        slots_entities.contains(&behind_food),
+        slot_for(&slots_draft, behind_food).is_some(),
         "GroundedObjectSlotsV1 leaks food behind facing direction in 360 degrees"
     );
-    let occluded_slot_idx = slots_entities.iter().position(|e| *e == occluded_food).unwrap();
     assert!(
         slots_draft.grounded_object_slots()[occluded_slot_idx].chemical[2] > 0.0,
         "GroundedObjectSlotsV1 leaks per-object gustatory chemical[2] behind walls and out of reach"
@@ -263,31 +269,44 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     );
 
     // Meanwhile physical execution across the wall fails/has no contact.
-    let occluded_eat = ActionCommand::structured(organism, HeadlessActionIds::EAT, ActionKind::Interact, Some(occluded_food), None);
-    let eat_result = game.world.execute_action(&occluded_eat).unwrap();
+    let occluded_eat = HeadlessWorldCommand::eat(organism, occluded_food).unwrap();
+    let eat_result = game.world.apply_command(&occluded_eat).unwrap();
     assert!(!eat_result.execution.succeeded, "eating behind wall must fail execution");
-    let occluded_inspect =
-        ActionCommand::structured(organism, ActionKind::Inspect.canonical_id(), ActionKind::Inspect, Some(occluded_food), None);
-    let inspect_result = game.world.execute_action(&occluded_inspect).unwrap();
-    assert_eq!(inspect_result.physical_contact.kind, PhysicalContactKind::None);
+    let occluded_inspect = ActionCommand::structured(
+        organism,
+        ActionKind::Inspect.canonical_id(),
+        ActionKind::Inspect,
+        ActionTarget::new(Some(occluded_food), None),
+        Intensity::new(1.0).unwrap(),
+        DurationTicks::new(1),
+        Confidence::new(1.0).unwrap(),
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let inspect_result = game.world.apply_command(&occluded_inspect).unwrap();
+    assert_eq!(inspect_result.execution.physical.contact, PhysicalContactKind::None);
 
     // 2) Under GroundedTerrainVisionV1:
     //    - Behind-wall and behind-facing objects are excluded by directional terrain LOS.
     //    - Visible out-of-reach food has chemical[2] reach-gated to 0.0.
     //    - Terrain vision fan, bilateral smell, and radiant warmth / tactile channels arrive.
     //    - Directional step/turn/look candidates are enumerated.
-    let (terrain_draft, terrain_binding) = game
+    let terrain_draft = game
         .world
-        .perception_frame_draft_profiled(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        .perception_frame_draft(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
         .unwrap();
-    let terrain_binding = terrain_binding.unwrap();
-    let terrain_entities: Vec<_> =
-        terrain_binding.grounded().transports().iter().map(|t| t.transport_entity).collect();
-    assert!(!terrain_entities.contains(&occluded_food), "GroundedTerrainVisionV1 hides food occluded by a wall");
-    assert!(!terrain_entities.contains(&behind_food), "GroundedTerrainVisionV1 hides food outside directional FOV");
-    let visible_idx = terrain_entities
-        .iter()
-        .position(|e| *e == visible_far_food)
+    assert!(
+        slot_for(&terrain_draft, occluded_food).is_none(),
+        "GroundedTerrainVisionV1 hides food occluded by a wall"
+    );
+    assert!(
+        slot_for(&terrain_draft, behind_food).is_none(),
+        "GroundedTerrainVisionV1 hides food outside directional FOV"
+    );
+    let visible_idx = slot_for(&terrain_draft, visible_far_food)
         .expect("visible clear-LOS food in front should be observed");
     assert_eq!(
         terrain_draft.grounded_object_slots()[visible_idx].chemical[2],
@@ -321,7 +340,6 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
             "GroundedTerrainVisionV1 should enumerate directional action {expected_action:?}"
         );
     }
-    let _ = OrganismId(1);
 }
 
 #[test]

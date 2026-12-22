@@ -506,10 +506,10 @@ mod tests {
             .island_dressing_state()
             .expect("island dressing active")
             .care
-            .values()
-            .find(|prop| prop.kind == crate::island_dressing::IslandCareKind::Nest)
-            .map(|prop| {
-                let pos = prop.position;
+            .iter()
+            .find(|(_, prop)| prop.kind == crate::island_dressing::IslandCareKind::Nest)
+            .map(|(&id, _)| {
+                let pos = base.objects[&id].position;
                 terrain_pos(&base, pos.x, pos.z)
             })
             .expect("island must have a cozy nest");

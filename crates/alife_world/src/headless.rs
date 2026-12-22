@@ -2019,6 +2019,23 @@ impl HeadlessWorld {
                     if body_events.get(&organism_id.raw()).is_some_and(|event| *event != BodyEventDelta::zero()) {
                         return Err(ScaffoldContractError::NonMonotonicTick);
                     }
+                    if let Some(mate_event) = mate_events.get(&organism_id.raw()) {
+                        if mate_event.mating_opportunity > 0.0 {
+                            let phenotype = candidate
+                                .organism_registry
+                                .get(organism_id)
+                                .ok_or(ScaffoldContractError::InvalidId)?
+                                .phenotype()
+                                .clone();
+                            candidate
+                                .organism_registry
+                                .with_biology_mut(organism_id, |bio| {
+                                    bio.observe_same_tick_mating_opportunity(mate_event.mating_opportunity, &phenotype)
+                                        .map_err(OrganismRegistryError::InvalidRecord)
+                                })
+                                .map_err(map_organism_registry_error)?;
+                        }
+                    }
                 }
                 _ => return Err(ScaffoldContractError::NonMonotonicTick),
             }
@@ -2047,9 +2064,13 @@ impl HeadlessWorld {
         // Only a creature's directed push this tick can initiate courtship.
         // A pair gets one fertility trial per press, even when both push.
         candidate.peer_pushes.retain(|_, push| push.tick == current_tick);
-        let mut conception_pair = None;
+        let mut conception_pairs = Vec::new();
+        let mut used_parents = BTreeSet::new();
         if alive_count < living_capacity {
             for pair in eligible_pairs {
+                if used_parents.contains(&pair.maternal_id.raw()) || used_parents.contains(&pair.paternal_id.raw()) {
+                    continue;
+                }
                 let directions = [(pair.maternal_id, pair.paternal_id), (pair.paternal_id, pair.maternal_id)];
                 if !directions.iter().any(|(actor, target)| {
                     candidate.peer_pushes.get(&actor.raw()).is_some_and(|p| p.target == *target && !p.attempted)
@@ -2081,8 +2102,9 @@ impl HeadlessWorld {
                     if trial >= fertility {
                         continue;
                     }
-                    conception_pair = Some(pair);
-                    break;
+                    used_parents.insert(pair.maternal_id.raw());
+                    used_parents.insert(pair.paternal_id.raw());
+                    conception_pairs.push(pair);
                 }
             }
         }
@@ -2095,7 +2117,7 @@ impl HeadlessWorld {
             candidate.advance_island_food()?;
         }
         candidate.prune_ingestion_observations();
-        if let Some(pair) = conception_pair {
+        for pair in conception_pairs {
             match candidate.conceive(pair.maternal_id, pair.paternal_id) {
                 Ok(())
                 | Err(

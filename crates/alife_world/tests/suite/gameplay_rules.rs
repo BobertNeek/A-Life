@@ -5,21 +5,21 @@
 use alife_core::{
     channel_command_for_action, ActionCommand, ActionId, ActionKind, ActionTarget, BiochemistryState, Confidence,
     CreatureGenome, DurationTicks, ExperienceSequenceId, FoundationGeneticIdentity, HomeostaticSnapshot, Intensity,
-    LanguageTokenId, MotorChannel, MotorCommandBundle, OrganismId, PlayerUtterance, SensorProfile, SpeechActKind,
-    SpeechMotorPayload, Tick, UtteranceId, UtteranceSourceKind, Vec3f, WorldEntityId,
-    VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1, VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
+    LanguageTokenId, MotorChannel, MotorCommandBundle, NeuralEmissionFrame, OrganismId, PlayerUtterance, SensorProfile,
+    SpeechActKind, SpeechMotorPayload, Tick, UtteranceId, Vec3f, WorldEntityId, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1,
+    VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
 };
 use alife_world::{
-    ActionPhase, CanonicalNewGameConfig, HeadlessActionIds, HeadlessScenarioBuilder, HeadlessWorld,
-    HeadlessWorldCommand, IslandCareKind, LocomotionLimits, SpatialSpeechBus, TerrainData, WildlifeKind,
-    WorldObjectKind, WorldOrganismRecord, WorldTerrain,
+    island_dressing::IslandCareKind, ActionPhase, AudibleUtterance, CanonicalNewGameConfig, HeadlessActionIds,
+    HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldCommand, LocomotionLimits, SpatialSpeechBus, TerrainData,
+    WildlifeKind, WorldObjectKind, WorldOrganismRecord, WorldTerrain,
 };
 
 const ACTOR: OrganismId = OrganismId(1);
 const PEER: OrganismId = OrganismId(2);
 
-fn register_organism(world: &mut HeadlessWorld, id: OrganismId, seed: u64) -> WorldEntityId {
-    let entity = world.agent_entity_id(id).unwrap();
+fn register_organism(world: &mut HeadlessWorld, label: &str, id: OrganismId, seed: u64) -> WorldEntityId {
+    let entity = world.entity_id(label).unwrap();
     let genome = CreatureGenome::early_mammal_founder(
         seed,
         FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
@@ -60,8 +60,8 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
         .hazard("thorn", Vec3f::new(-0.7, 0.0, 0.0), 0.25)
         .build()
         .unwrap();
-    let actor = register_organism(&mut world, ACTOR, 0xA101);
-    let peer = register_organism(&mut world, PEER, 0xA102);
+    let actor = register_organism(&mut world, "actor", ACTOR, 0xA101);
+    let peer = register_organism(&mut world, "peer", PEER, 0xA102);
     let thorn = world.entity_id("thorn").unwrap();
     let ball = world.spawn_toy("ball", Vec3f::new(0.7, 0.0, 0.0), true).unwrap();
     let chime = world.spawn_toy("chime", Vec3f::new(0.0, 0.0, -0.7), false).unwrap();
@@ -75,8 +75,9 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
         vec![channel_command_for_action(MotorChannel::Manipulation, &play_ball).unwrap()],
     )
     .unwrap();
+    let silent = NeuralEmissionFrame::new(world.tick(), 0, Vec::new()).unwrap();
     let receipt = world
-        .apply_with_perceived_novelty(&bundle, actor, &alife_core::NeuralEmission::silent(), 1.0, &[(ball, 1.0)])
+        .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(&bundle, actor, &silent, 1.0, &[(ball, 1.0)])
         .unwrap();
     assert!(receipt.succeeded);
     assert_eq!(receipt.channel_receipts[0].phase, ActionPhase::Completed);
@@ -119,7 +120,7 @@ fn same_tick_eat_consumption_does_not_invalidate_sibling_inspect() {
         .food("berry", Vec3f::new(0.7, 0.0, 0.0), 0.5)
         .build()
         .unwrap();
-    let actor = register_organism(&mut world, ACTOR, 0xA201);
+    let actor = register_organism(&mut world, "actor", ACTOR, 0xA201);
     let berry = world.entity_id("berry").unwrap();
 
     let eat = HeadlessWorldCommand::eat(ACTOR, berry).unwrap();
@@ -146,7 +147,7 @@ fn same_tick_eat_consumption_does_not_invalidate_sibling_inspect() {
 #[test]
 fn turning_blocked_while_player_held_and_sleep_clears_stale_velocity() {
     let mut world = HeadlessScenarioBuilder::new(88_003).agent("actor", ACTOR, Vec3f::ZERO).build().unwrap();
-    let actor = register_organism(&mut world, ACTOR, 0xA301);
+    let actor = register_organism(&mut world, "actor", ACTOR, 0xA301);
 
     // Move to build non-zero velocity.
     let step = structured(ACTOR, HeadlessActionIds::STEP_FORWARD, ActionKind::Move, None);
@@ -182,16 +183,15 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
     for i in 1..=6_u64 {
         let utt = PlayerUtterance::try_new(
             UtteranceId::new(i).unwrap(),
-            UtteranceSourceKind::Player,
             None,
             Vec3f::new(1.0, 0.0, 0.0),
-            vec![LanguageTokenId::new((i as u32) + 10).unwrap()],
+            vec![LanguageTokenId::new((i as u16) + 10).unwrap()],
         )
         .unwrap();
-        bus.emit_player(utt, Tick::new(i)).unwrap();
+        bus.emit(AudibleUtterance::from_player(utt, Tick::new(i)).unwrap()).unwrap();
     }
-    let heard = bus.heard_tokens(ACTOR, Vec3f::ZERO, Tick::new(6));
-    let ids: Vec<u64> = heard.iter().flatten().map(|t| t.utterance_id.raw()).collect();
+    let heard = bus.heard_tokens(ACTOR, Vec3f::ZERO, Tick::new(6)).unwrap();
+    let ids: Vec<u64> = heard.iter().map(|t| t.utterance_id.raw()).collect();
     assert!(ids.contains(&6), "newest utterance must be retained: {ids:?}");
 
     // 2. Cross-tick deduplication + peer reply cooldown.
@@ -200,12 +200,11 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
         .agent("peer", PEER, Vec3f::new(1.0, 0.0, 0.0))
         .build()
         .unwrap();
-    let actor = register_organism(&mut world, ACTOR, 0xA401);
-    let _peer = register_organism(&mut world, PEER, 0xA402);
+    let actor = register_organism(&mut world, "actor", ACTOR, 0xA401);
+    let _peer = register_organism(&mut world, "peer", PEER, 0xA402);
 
     let player_utt = PlayerUtterance::try_new(
         UtteranceId::new(100).unwrap(),
-        UtteranceSourceKind::Player,
         None,
         Vec3f::new(0.5, 0.0, 0.0),
         vec![LanguageTokenId::new(7).unwrap()],
@@ -246,7 +245,7 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
         )
         .unwrap();
         let payload = SpeechMotorPayload::try_new(
-            SpeechActKind::SocialCall,
+            SpeechActKind::Declare,
             vec![LanguageTokenId::new(12).unwrap()],
             Confidence::new(0.9).unwrap(),
         )
@@ -257,7 +256,7 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
             flags,
             payload.confidence.raw().to_bits(),
             payload.tokens.len() as u32,
-            payload.tokens[0].raw(),
+            u32::from(payload.tokens[0].raw()),
         ];
         MotorCommandBundle::new(ACTOR, ExperienceSequenceId(seq), tick, vec![ch]).unwrap()
     };
@@ -290,7 +289,7 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
         .food("right1", Vec3f::new(0.2, 0.0, 0.9), 1.0)
         .build()
         .unwrap();
-    let _ = register_organism(&mut world, ACTOR, 0xA501);
+    let _ = register_organism(&mut world, "actor", ACTOR, 0xA501);
     let tick = world.tick();
     let draft = world
         .perception_frame_draft(ACTOR, tick, SensorProfile::GroundedObjectSlotsV1, HomeostaticSnapshot::baseline(tick))
@@ -328,7 +327,7 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
     )
     .unwrap();
     w.enable_terrain_for_new_game(terrain, Vec3f::ZERO).unwrap();
-    let _ = register_organism(&mut w, ACTOR, 0xA502);
+    let _ = register_organism(&mut w, "actor", ACTOR, 0xA502);
     let tv = w
         .perception_frame_draft(
             ACTOR,

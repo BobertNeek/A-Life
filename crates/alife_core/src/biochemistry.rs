@@ -1085,6 +1085,25 @@ impl BiochemistryState {
             && hormone_ready
             && phenotype.reproduction.fertility > 0.0
     }
+    pub fn observe_same_tick_mating_opportunity(
+        &mut self,
+        mating_opportunity: f32,
+        phenotype: &CreaturePhenotype,
+    ) -> Result<(), ScaffoldContractError> {
+        validate_unit_values(&[mating_opportunity])?;
+        if !self.development.puberty_reached || mating_opportunity <= self.reproduction.mating_opportunity {
+            return Ok(());
+        }
+        self.reproduction = ReproductionReadiness::derive(
+            self.reproduction.last_update_tick,
+            self.body,
+            &self.homeostasis,
+            self.development,
+            mating_opportunity,
+            phenotype,
+        )?;
+        Ok(())
+    }
     pub fn validate_against(&self, phenotype: &CreaturePhenotype) -> Result<(), ScaffoldContractError> {
         self.validate_contract()?;
         if self.source_genome_id != phenotype.source_genome_id
