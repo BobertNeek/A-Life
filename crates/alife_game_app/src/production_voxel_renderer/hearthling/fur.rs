@@ -256,6 +256,12 @@ pub(super) fn update_wetness(world: &mut World) {
         .map(|(e, m, p)| (e, m.stable_id, p.translation.xz()))
         .collect();
     let mut changed = Vec::new();
+    #[cfg(feature = "gpu-runtime")]
+    let pavilion = world
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
+        .map_or(alife_world::sanctuary::PAVILION_XZ, |r| r.runtime.world().pavilion_xz());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let pavilion = alife_world::sanctuary::PAVILION_XZ;
     for (entity, stable_id, xz) in roots {
         let Some((tick, vitals)) = world
             .get_resource::<LiveBrainPresentationFrameResource>()
@@ -263,7 +269,7 @@ pub(super) fn update_wetness(world: &mut World) {
         else {
             continue;
         };
-        let heat = xz.distance(Vec2::from_array(alife_world::sanctuary::PAVILION_XZ) - Vec2::Y * 2.01) < 5.5
+        let heat = xz.distance(Vec2::from_array(pavilion) - Vec2::Y * 2.01) < 5.5
             || xz.distance(Vec2::from_array(alife_world::sanctuary::EMBERSTONE_XZ)) < 4.;
         let dry = if heat {
             1.25

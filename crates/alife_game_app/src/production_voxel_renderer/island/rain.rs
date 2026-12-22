@@ -107,6 +107,13 @@ pub(super) fn spawn(world: &mut World, surface: &alife_world::TerrainSurface) {
     ));
 }
 
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn move_pavilion(world: &mut World, p: Vec3) {
+    for (_, rain) in world.resource_mut::<Assets<Shower>>().iter_mut() {
+        rain.cover.pavilion = Vec4::new(p.x, p.z, p.y + 3.26, p.y + 5.71);
+    }
+}
+
 pub(super) fn sync(
     world: &mut World,
     focus: Vec3,

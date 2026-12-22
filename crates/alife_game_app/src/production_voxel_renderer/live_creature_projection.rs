@@ -143,6 +143,22 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
     let Ok(prepared) = prepare_fvr04_creature_batch(&newborns, tile_summaries, context) else { return };
     let added = spawn_fvr04_prepared_creature_batch(world, prepared);
     let added_count = added.rendered_creature_count;
+    #[cfg(feature = "production-voxel-frontend")]
+    for n in newborns.iter().take(added_count) {
+        let id = n.visual.organism_id;
+        let just_born = world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|r| {
+            let w = r.runtime.world();
+            w.island_dressing_state().is_some()
+                && w.organism_registry().get(id).is_some_and(|o| {
+                    o.birth_tick() != Tick::ZERO && w.tick().raw().saturating_sub(o.birth_tick().raw()) < 20
+                })
+        });
+        if just_born {
+            if let Some(root) = world.resource::<BevyEntityMap>().bevy_entity(n.visual.stable_id) {
+                hearthling::ferracotta::birth::start(world, root);
+            }
+        }
+    }
     if let Some(mut s) = world.get_resource_mut::<Fvr04ProductionCreatureSceneResource>() {
         append_fvr04_creature_scene_resource(&mut s, added);
     }

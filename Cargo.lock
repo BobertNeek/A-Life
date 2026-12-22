@@ -260,6 +260,7 @@ version = "0.1.0"
 dependencies = [
  "alife_core",
  "alife_storage",
+ "ferracotta_core",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

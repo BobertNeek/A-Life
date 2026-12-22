@@ -6,7 +6,7 @@ mod roof;
 mod roots;
 mod shrine;
 use alife_world::island_dressing::island_dressing;
-use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
+use alife_world::sanctuary::{sanctuary_placements, Building, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
 use bevy::gltf::GltfAssetLabel;
 use bevy::shape::{Aabb3d, RayCast3d};
@@ -98,6 +98,7 @@ pub(super) struct Dressing {
     focus: Vec2,
     pending: Vec<DressingRequest>,
     settled_rain: Option<bool>,
+    buildings: BTreeMap<Building, Vec3f>,
 }
 impl Dressing {
     pub(super) fn initial_scenes_attached(&self) -> bool {
@@ -156,6 +157,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             focus: Vec2::ZERO,
             pending: Vec::new(),
             settled_rain: None,
+            buildings: default(),
         });
     } else {
         world.remove_resource::<Dressing>();
@@ -369,6 +371,10 @@ fn configure_scene(
 }
 
 pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining: bool) {
+    #[cfg(feature = "gpu-runtime")]
+    if world.contains_resource::<Dressing>() {
+        world.resource_scope(|world, mut d: Mut<Dressing>| d.sync_buildings(world));
+    }
     let following = world
         .get_resource::<Fvr04ProductionCreatureFollowResource>()
         .filter(|f| f.enabled)
@@ -518,6 +524,56 @@ fn canopy_blocks_view(pose: &GlobalTransform, bounds: &Aabb, eye: Vec3, creature
 }
 
 impl Dressing {
+    fn site(buildings: &BTreeMap<Building, Vec3f>, row: &alife_world::island_dressing::IslandPlacement) -> Vec3 {
+        buildings
+            .iter()
+            .find(|(building, _)| building.asset() == row.kind)
+            .map_or_else(|| Vec3::from_array(row.position), |(_, p)| Vec3::new(p.x, p.y, p.z))
+    }
+    #[cfg(feature = "gpu-runtime")]
+    fn sync_buildings(&mut self, world: &mut World) {
+        let Some(state) = world
+            .get_non_send::<ProductionGpuBrainRuntimeResource>()
+            .and_then(|r| r.runtime.world().island_dressing_state())
+        else {
+            return;
+        };
+        if state.buildings == self.buildings {
+            return;
+        }
+        let old = Self::site(&self.buildings, Building::Pavilion.site());
+        self.buildings.clone_from(&state.buildings);
+        self.next_update = 0.;
+        self.settled_rain = None;
+        for (&index, &(e, _)) in &self.active {
+            let row = &island_dressing()[index];
+            if Building::ALL.iter().any(|b| b.asset() == row.kind) {
+                if let Some(mut tf) = world.get_mut::<Transform>(e) {
+                    tf.translation = Self::site(&self.buildings, row)
+                }
+            }
+        }
+        let now = Self::site(&self.buildings, Building::Pavilion.site());
+        let delta = now - old;
+        if delta == Vec3::ZERO {
+            return;
+        }
+        for (light, mut tf) in world.query::<(&HearthLight, &mut Transform)>().iter_mut(world) {
+            if !light.emberstone {
+                tf.translation += delta
+            }
+        }
+        for mut tf in world.query_filtered::<&mut Transform, With<PavilionBounce>>().iter_mut(world) {
+            tf.translation += delta
+        }
+        for mut mote in world.query::<&mut EmberMote>().iter_mut(world) {
+            if !mote.emberstone {
+                mote.source += delta
+            }
+        }
+        rain::move_pavilion(world, now);
+    }
+
     fn needs_refresh(&self, elapsed: f32, focus: Vec2) -> bool {
         self.next_update == 0.
             || focus.distance_squared(self.focus) > VIEW_JUMP_SQUARED
@@ -532,8 +588,8 @@ impl Dressing {
             if row.care().is_some() || row.food().is_some() || row.garden() {
                 continue;
             }
-            let (pos, dist) =
-                (Vec3::from_array(row.position), Vec3::from_array(row.position).xz().distance(focus.xz()));
+            let pos = Self::site(&self.buildings, row);
+            let dist = pos.xz().distance(focus.xz());
             let tree = row.asset.contains("/sanctuary/")
                 && (row.kind.contains("tree")
                     || matches!(
@@ -623,7 +679,7 @@ impl Dressing {
                 e
             } else {
                 let row = &island_dressing()[req.index];
-                let mut pose = Transform::from_translation(Vec3::from_array(row.position))
+                let mut pose = Transform::from_translation(Self::site(&self.buildings, row))
                     .with_rotation(Quat::from_rotation_y(row.yaw))
                     .with_scale(Vec3::splat(row.scale));
                 if let Some(island) = world.get_resource::<IslandAssets>() {
@@ -691,6 +747,7 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
         focus: Vec2::ZERO,
         pending: Vec::new(),
         settled_rain: None,
+        buildings: default(),
     };
     for i in 0..SCENES_PER_FRAME + 2 {
         if i % 2 == 0 {

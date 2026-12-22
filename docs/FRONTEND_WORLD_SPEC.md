@@ -63,7 +63,7 @@ Do **not** treat earlier prototype art or UI decisions in the repo as sacred. Fo
 Inspired by the tactile magic of ***Black & White*** + ***Creatures 3***:
 1. **Observe & Read Body Language:** Glide across the island or jump between creatures (`Tab`/`Shift+Tab`, `N` most urgent, `Home` return to Nursery). Read what a Hearthling needs from its **ears, posture, gait, coat, and voice**—confirmed by a clean compact inspector card when clicked.
 2. **Direct Tactile Hand Interaction (World-First, Not Menu-First):**
-   - **Pick Up & Carry (`Left-Click + Hold`):** Grab any loose fruit, root, nut, mushroom, toy, stick, reed bundle, salve-moss, nest cushion, lantern, or egg directly off the world or pick ripe fruit straight from trees/bushes/garden beds! Move it smoothly through 3D space (with a soft drop shadow + valid green / blocked red placement ring on the ground) and release to set down, or flick slightly while releasing to **gently roll/toss** a ball or fruit!
+   - **Pick Up & Carry (`Left-Click + Hold`):** Grab any loose fruit, root, nut, mushroom, toy, stick, reed bundle, salve-moss, nest cushion, lantern, or clay ball directly off the world or pick ripe fruit straight from trees/bushes/garden beds! Move it smoothly through 3D space (with a soft drop shadow + valid green / blocked red placement ring on the ground) and release to set down, or flick slightly while releasing to **gently roll/toss** a ball or fruit!
    - **Carry a Hearthling (`Left-Click + Hold` on creature for `0.4 s`):** Gently scoop a creature up in the Hand (cute dangling/tucked carry pose) to rescue it from trouble or introduce it to a new meadow, then set it down only on valid flat ground.
    - **Pet & Comfort (`Right-Click + Stroke` on creature, or `C`):** Physically rub/stroke the Hand gently over the Hearthling's head/back—soft purr, happy ear wiggle, warm comfort glow. Also acts as gentle affection/reassurance!
    - **Praise (`K`) & Scold (`V`):** Expressive Hand gestures (warm encouraging beckon/pat with soft chime vs. firm finger-wag with low tone) paired with clear hover tooltips in the compact bottom action bar.
@@ -94,7 +94,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Outpost Stewardship:** Players can turn any scenic clearing on the island into a lived-in mini-sanctuary by placing a **Cozy Nest Bed**, a **Hearth Lantern**, a **Toy / Chime**, and planting **Garden Beds**—naturally drawing Hearthling families outward across generations.
 
 ### 1.5 Generational Lifecycle & Legacy Loop
-1. **Courtship & Physical Egg:** Adult Hearthlings who meet within physical reach can produce a warm, speckled **Hearthling Egg** on the ground. Players or parents can gently carry it to a **Woven Nest** or the warm **Nursery Incubator Hearth**. Gentle wobbling, warm pulse, and hairline shell cracks telegraph hatching.
+1. **Clay balls and the kiln.** A clay ball develops into a Kilnkin. The hand can carry it to a nest or set it down at the Studio kiln. The player can edit the blended parental artwork before birth. The child passes those forms to its descendants. Unattended balls hatch on their own.
 2. **Baby → Child → Adolescent → Adult → Elder:**
    - **Baby/Child:** ~60% scale, oversized floppy ears, rounder face, bouncy trot, high playful chirps, stays close to warmth/parents.
    - **Adolescent:** ~85% scale, lanky energetic stride, bold curiosity.
@@ -118,8 +118,8 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 | **5. Cleanliness & Coat Comfort** | Drying by fire/sun, rinsing in clean freshwater shallows, cute self-grooming paw-wipe animation, gentle Hand brushing/petting (`C`). | Rain soak, mud/marsh wading. | Darker glossy wet fur + vigorous full-body dog-shake sending water droplets flying; brown mud specks on paws/belly after marsh play. |
 | **6. Play & Enrichment** | Stitched Ball, Wooden Bell-Wheel, Woven Doll, Toy Drum, Wind-Chimes, Balance Logs, Rope Swing, Floating Leaf-Boat, Stepping-Stone Music Plates, chasing critters. | Bare empty terrain with nothing to interact with. | Playful pounce-bow, hopping chase, tail flicks, joyful trills, resonant chimes/bounces on contact. |
 | **7. Social Affection & Companionship** | Hand petting/praise, talking (`Enter`), peer nuzzling/huddling/mutual grooming, playing together, staying near family. | Prolonged isolation, harsh scolds/slaps. | Leaning warmly into the Hand, soft contented purr/trill, cozy curled huddle with peers, warm hearth-tint aura when resting near trusted caregiver; ears pinned back & step away on scold/slap. |
-| **8. Physical Carrying & Handling** | Picking up and carrying foods, toys, sticks, nesting reeds, salve-moss, eggs (single-item physical hold + clean compound swap). | Attempting to grab fixed rocks, out-of-reach targets, or player-held items. | Clear mouth/two-paw carry pose, visible weight lean on melons/eggs, gentle set-down animation. |
-| **9. Growth & Aging Dignity** | Continuous visual growth (`Egg → Baby → Child → Adolescent → Adult → Elder → Memorial`). | Passage of simulated life & environmental wear. | Distinct size/ear/face proportions per stage, silvering coat tips in elderhood, peaceful passing into a Memorial Blossom Stone. |
+| **8. Physical Carrying & Handling** | Picking up and carrying foods, toys, sticks, nesting reeds, salve-moss, clay balls (single-item physical hold + clean compound swap). | Attempting to grab fixed rocks, out-of-reach targets, or player-held items. | Clear mouth/two-paw carry pose, visible weight lean on melons/clay balls, gentle set-down animation. |
+| **9. Growth & Aging Dignity** | Continuous visual growth (`Clay ball → Baby → Child → Adolescent → Adult → Elder → Memorial`). | Passage of simulated life & environmental wear. | Distinct size/ear/face proportions per stage, silvering coat tips in elderhood, peaceful passing into a Memorial Blossom Stone. |
 
 ---
 
@@ -174,7 +174,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Coords / Elev:** `(95, 185)`, `Y ≈ 10 m` (cozy sun-dappled sheltered amphitheater, radius `~42 m`).
 - **Look & Feel:** Soft warm clover-and-grass turf, dappled Hearth-Oak shade around the rim, worn dirt footpaths, warm stone accents—inviting the second the game loads!
 - **Signature Landmarks:**
-  - **The Hearth Pavilion** (open-sided timber-and-thatch rain shelter with a softly crackling **Warm Stone Hearth**, 2 cozy **Woven Nest Beds**, and the glowing **Egg Incubator Cradle**).
+  - **The Hearth Pavilion** (open-sided timber-and-thatch rain shelter with a softly crackling **Warm Stone Hearth**, 2 cozy **Woven Nest Beds**, and the glowing **Studio kiln**).
   - **The Nursery Toy Ring** (smooth flat play patch with a **Stitched Ball**, **Wooden Bell-Wheel**, and **Toy Drum**).
   - **The Lineage Shrine** (mossy carved stone arch serving as the physical world anchor for the **Kinship Family Tree** & **Breed Promotion**).
   - **Shallow Pebble Brook** branching from the Silver-Run River right along the west edge of the clearing (safe wading & splashing!).
@@ -402,7 +402,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
 10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
 11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — Shallow mossy carved stone basin decorating the sanctuary (ordinary decorative prop; thirst/drinking mechanics have been removed).
-12. **Egg Incubator Hearth** *(Nursery Pavilion Anchor)* — Warm lined stone cradle keeping Hearthling eggs cozy, dry, and safe until hatching.
+12. **Studio kiln** *(independently movable)* — Warm lined stone cradle keeping clay balls cozy, dry, and safe until hatching.
 13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).
 15. **Trail Cairn / Wooden Signpost** *(Player Navigation Markers)* — Placeable mossy stacked-stone cairns so players can mark favorite groves, crossings, or outposts.
@@ -435,7 +435,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 ### 9.3 The Interactive Illustrated Island Map (`M`)
 - Opens a full, gorgeous **hand-illustrated parchment topographic map** of the `900 m × 900 m` island showing:
   - Elevation contours, beaches, Emerald Lake, Silver-Run River, Wooden Bridge, trails, and all **14 named location labels**.
-  - Live pins for every **Hearthling** (with tiny portrait + gentle pulse if urgent), **Eggs**, **Garden Beds** (showing ripe glow!), **Placed Shelters/Lanterns**, and **Memorial Stones**.
+  - Live pins for every **Hearthling** (with tiny portrait + gentle pulse if urgent), **Clay balls**, **Garden Beds** (showing ripe glow!), **Placed Shelters/Lanterns**, and **Memorial Stones**.
   - Filter toggles (Creatures / Gardens / Landmarks / Shelters).
   - **Click anywhere on the map** to smoothly glide the camera there; **click any Hearthling pin** to select and frame them!
 
@@ -470,7 +470,7 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 ### Phase 2 — Full Food Catalog, Bodily-Need World Interface & Tactile Props
 - [ ] Implement all **14 physical foods** with natural recognizable meshes, grounded sensory properties, spoilage→compost→regrowth cycles, and multi-bite Honey-Melon support.
 - [ ] Wire Hot Springs warmth/healing pools, wading/rain coat wetting & drying, and shelter/shade/windbreak microclimates.
-- [ ] Build all **16 persisted interactive objects** (Stitched Ball, Bell-Wheel, Woven Doll, Toy Drum, Wind-Chime Arch, Rope Swing, Floating Leaf-Boat, Singing Stepping-Stones, Woven Nest Bed, Hearth/Camp Lantern, Dew-Bowl, Egg Incubator Hearth, Garden Beds, Glowing Volcanic Emberstones, Trail Cairns, Lineage Shrine / Memorial Stones).
+- [ ] Build all **16 persisted interactive objects** (Stitched Ball, Bell-Wheel, Woven Doll, Toy Drum, Wind-Chime Arch, Rope Swing, Floating Leaf-Boat, Singing Stepping-Stones, Woven Nest Bed, Hearth/Camp Lantern, Dew-Bowl, Studio kiln, Garden Beds, Glowing Volcanic Emberstones, Trail Cairns, Lineage Shrine / Memorial Stones).
 
 ### Phase 3 — Diurnal Cycle, Weather & 12-Species Living Ecosystem
 - [ ] Implement the 16-minute **Day/Night cycle** (dynamic sun/moon lighting, golden hour, auto-lit lanterns & dusk fireflies, night cooling) and **4 save-persisted weather states** (Clear, Breeze, Soft Rain auto-watering gardens + wetting coats + post-rain mushrooms, Valley Mist).
@@ -479,8 +479,8 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 ### Phase 4 — Warm Human-Readable UI, Direct Hand, Illustrated Map & Lifecycle Polish
 - [ ] Replace the cryptic dark-teal wordless HUD with the **warm parchment/wood UI** (slim bottom Care/Tool bar with hover tooltips, compact collapsible Selected Creature Card with 5 clear labeled meters, subtle Top-Left Urgent Pill, Top-Right Time/Weather/Instruments strip, and upgraded World Slot Shelf & New World setup).
 - [ ] Polish **Direct Tactile Hand** (click-hold-carry/roll loose objects, pick ripe fruit straight from trees/beds, gentle creature scooping, stroke-to-pet, clear green/red ground placement ring, spatial speech audible radius ring).
-- [ ] Build the **Illustrated Island Map (`M`)** with all 14 zones, live creature/egg/garden/shelter pins, filters, and click-to-glide navigation.
-- [ ] Polish Hearthling bodily-state animations & life-stage visuals (hunger/sleep/shiver/pant/wet-shake/mud-paws/limp, Egg rocking/hatching, Baby→Elder proportions & silvering, Memorial Blossom Stones, and in-world **Breed Promotion** via Kinship Family Tree `Y`).
+- [ ] Build the **Illustrated Island Map (`M`)** with all 14 zones, live creature/clay ball/garden/shelter pins, filters, and click-to-glide navigation.
+- [ ] Polish Hearthling bodily-state animations & life-stage visuals (hunger/sleep/shiver/pant/wet-shake/mud-paws/limp, clay ball transformation, Baby→Elder proportions & silvering, Memorial Blossom Stones, and in-world **Breed Promotion** via Kinship Family Tree `Y`).
 
 ### Phase 5 — Cozy Spatial Audio, `50 @ 20 FPS` Performance & Accessibility Hardening
 - [ ] Add layered spatial biome ambience, procedural age-pitched creature vocalizations, and surface-matched foley across all 16 ground materials.

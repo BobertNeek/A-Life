@@ -4167,7 +4167,7 @@ impl HeadlessWorld {
             // Fallback radiant warmth for pre-hook Island saves lacking the hearth landmark.
             if let Some(terrain) = &self.terrain {
                 if self.entity_id("island-landmark-pavilion_hearth").is_none() {
-                    let [hx, hz] = island_life::PAVILION_HEARTH_XZ;
+                    let [hx, hz] = self.hearth_xz();
                     let hearth_pos =
                         Vec3f::new(hx, terrain.surface().height(hx, hz).unwrap_or(observer.position.y), hz);
                     let dist = distance(observer.position, hearth_pos);
@@ -5944,6 +5944,7 @@ impl HeadlessWorld {
             && target_is_mobile
             && !target_is_self
             && !owned_by_other
+            && self.island_dressing_state().is_none_or(|s| s.editing_ball != Some(target))
             && self.player_held_object() != Some(target)
             && within_reach
     }

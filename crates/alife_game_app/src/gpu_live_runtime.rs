@@ -7413,6 +7413,38 @@ impl GpuLiveBrainRuntime {
         self.world.set_island_hatch_limit(limit);
     }
 
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn seed_clay_forms(
+        &mut self,
+        forms: &[std::sync::Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>],
+    ) {
+        self.world.seed_clay_forms(forms);
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn move_building(
+        &mut self,
+        building: alife_world::sanctuary::Building,
+        x: f32,
+        z: f32,
+    ) -> Result<(), ScaffoldContractError> {
+        self.world.move_building(building, x, z)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn reserve_clay_ball(&mut self, id: Option<WorldEntityId>) -> bool {
+        self.world.reserve_clay_ball(id)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn accept_clay_form(
+        &mut self,
+        ball: WorldEntityId,
+        form: bevy_ferracotta::ferracotta_core::CreatureBlueprint,
+    ) -> Result<(), ScaffoldContractError> {
+        self.world.accept_clay_form(ball, form)
+    }
+
     pub fn world_seed(&self) -> u64 {
         self.world.seed()
     }

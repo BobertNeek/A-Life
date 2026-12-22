@@ -6,7 +6,7 @@ All three local manifests set `publish = false`. Use the standalone repository
 for registry releases and for regenerating the sample assets. Audit both the
 root and export lockfiles when changing dependencies.
 
-Ferracotta is optional. The world still chooses what a creature sees, learns and does. A different skin changes none of its senses, abilities, needs, hit detection or saved brain state.
+Normal Island play uses the bundled [Kilnkin](../../crates/alife_game_app/assets/creatures/kilnkin.json) in four clay colors. The world still chooses what a creature sees, learns and does. A different skin changes none of its senses, abilities, needs, hit detection or saved brain state.
 
 ## Try the editor
 
@@ -20,7 +20,7 @@ Hover over icons to see the controls. The [Studio guide](README.md) covers editi
 
 ## Dress a creature
 
-Use a PowerShell session variable. The launcher adds Cargo's `ferracotta-creatures` feature when it sees the variable. The first command below just prints the launch command. To play, leave off `-PreviewCommand`.
+Use a PowerShell session variable. The first command below just prints the launch command. To play, leave off `-PreviewCommand`.
 
 ```powershell
 $env:ALIFE_FERRACOTTA_SKIN = 'biped'
@@ -34,7 +34,7 @@ $env:ALIFE_FERRACOTTA_SKIN = (Resolve-Path -LiteralPath .\crates\ferracotta\asse
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1
 ```
 
-A folder is sorted by path, then each creature's existing appearance archetype selects a family. Changing the folder contents may change which family is shown. Ferracotta selects the matching form and follows the game root, stride clock, expression, carrying and pause state. The mapping is read once at startup. An invalid collection leaves the usual A-Life renderer active. To go back to that renderer, remove the session variable before launching again.
+A sorted folder assigns founder artwork by appearance archetype. Each island stores its own forms. Later folder changes do not replace an established family. Invalid libraries fall back to Kilnkin. To return to the default for a fresh island, clear the session variable.
 
 ```powershell
 Remove-Item Env:ALIFE_FERRACOTTA_SKIN -ErrorAction SilentlyContinue

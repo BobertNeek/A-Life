@@ -319,8 +319,7 @@ fn footstep_sound(world: &alife_world::HeadlessWorld, pos: Vec3) -> (Sound, f32)
     let xz = pos.xz();
     let on_bridge = (xz.x - alife_world::sanctuary::BRIDGE_XZ[0]).abs() <= 11.0
         && (xz.y - alife_world::sanctuary::BRIDGE_XZ[1]).abs() <= 1.2;
-    let on_pavilion = (xz.x - alife_world::sanctuary::PAVILION_XZ[0]).abs() < 3.4
-        && (xz.y - alife_world::sanctuary::PAVILION_XZ[1]).abs() < 2.8;
+    let on_pavilion = (xz.x - world.pavilion_xz()[0]).abs() < 3.4 && (xz.y - world.pavilion_xz()[1]).abs() < 2.8;
     if on_bridge || on_pavilion {
         return (Sound::StepWood, if on_bridge { 0.96 } else { 1.06 });
     }

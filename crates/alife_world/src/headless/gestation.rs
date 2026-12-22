@@ -133,7 +133,8 @@ impl HeadlessWorld {
             self.replace_organism_record_exact(mother)?;
             let genome = std::sync::Arc::unwrap_or_clone(child.genome);
             if island {
-                self.lay_island_egg(position, habitat, genome, Some(child.appearance), child.provision)?;
+                let ball = self.lay_island_egg(position, habitat, genome, Some(child.appearance), child.provision)?;
+                self.inherit_clay_form(ball, id, child.father);
             } else {
                 // Gardens have live births. Only a delivered child needs a brain.
                 remaining -= 1;

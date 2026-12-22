@@ -296,7 +296,7 @@ pub struct IslandVitals {
     pub wetness: f32,
     pub shelter: Option<IslandShelter>,
     bramble_touch: bool,
-    last_position: Vec3f,
+    pub(super) last_position: Vec3f,
     pub(super) warmth_bonus: f32,
     recovery_until: Tick,
     play: f32,
@@ -406,7 +406,11 @@ fn within_rectangle(position: Vec3f, [x, z]: [f32; 2], half: [f32; 2]) -> bool {
 }
 
 pub fn island_shelter_at(position: Vec3f) -> Option<IslandShelter> {
-    if within_rectangle(position, sanctuary::PAVILION_XZ, [3.8, 3.1]) {
+    shelter_at(position, sanctuary::PAVILION_XZ)
+}
+
+pub(super) fn shelter_at(position: Vec3f, pavilion: [f32; 2]) -> Option<IslandShelter> {
+    if within_rectangle(position, pavilion, [3.8, 3.1]) {
         Some(IslandShelter::Pavilion)
     } else if within_rectangle(position, sanctuary::MOTHER_TREE_XZ, [2.5, 2.6]) {
         Some(IslandShelter::TreeDen)
@@ -711,7 +715,7 @@ impl HeadlessWorld {
             warmth: 0.88,
             mood: 0.72,
             wetness: 0.,
-            shelter: island_shelter_at(position),
+            shelter: shelter_at(position, self.pavilion_xz()),
             bramble_touch: false,
             last_position: position,
             warmth_bonus: 0.,
@@ -726,7 +730,7 @@ impl HeadlessWorld {
         use crate::island_dressing::IslandCareKind;
         let x = position.x;
         let z = position.z;
-        let shelter = island_shelter_at(position);
+        let shelter = shelter_at(position, self.pavilion_xz());
         let outside = shelter.is_none();
         let rainy = climate.weather == IslandWeather::Rain;
         let zone = self.island_microclimate_at(x, z);
@@ -748,7 +752,7 @@ impl HeadlessWorld {
         let water = (grounded && !under_bridge && outside).then(|| self.island_water_at(x, z)).flatten();
         let hot_spring =
             water == Some(IslandWater::Fresh) && (96. ..=193.).contains(&x) && (-249. ..=-163.).contains(&z);
-        let near_hearth = sanctuary::within(position, PAVILION_HEARTH_XZ, PAVILION_HEARTH_WARMTH_RADIUS);
+        let near_hearth = sanctuary::within(position, self.hearth_xz(), PAVILION_HEARTH_WARMTH_RADIUS);
         let near_ember = self.objects.values().any(|object| {
             object.label.starts_with("island-landmark-volcanic_emberstone-")
                 && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS

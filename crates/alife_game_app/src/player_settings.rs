@@ -1122,6 +1122,7 @@ impl CameraDistancePreset {
 #[serde(default)]
 pub struct GameplaySettings {
     pub pause_on_focus_loss: bool,
+    pub pause_in_studio: bool,
     pub default_speed: DefaultPlaybackSpeed,
     pub island_hatch_limit: u8,
     pub auto_save: AutoSaveFrequency,
@@ -1138,6 +1139,7 @@ impl Default for GameplaySettings {
     fn default() -> Self {
         Self {
             pause_on_focus_loss: true,
+            pause_in_studio: true,
             default_speed: DefaultPlaybackSpeed::OneX,
             island_hatch_limit: alife_world::DEFAULT_ISLAND_HATCH_LIMIT,
             auto_save: AutoSaveFrequency::Every10Min,

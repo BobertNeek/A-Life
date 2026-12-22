@@ -174,3 +174,41 @@ pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
 pub(crate) fn within(at: Vec3f, center: [f32; 2], radius: f32) -> bool {
     (at.x - center[0]).powi(2) + (at.z - center[1]).powi(2) <= radius * radius
 }
+
+/// Movable structures, each identified independently of its current site.
+/// The river crossing belongs to the terrain collision surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Building {
+    Pavilion,
+    Shrine,
+    Kiln,
+    Sundial,
+    Chimes,
+    Swing,
+}
+
+impl Building {
+    pub const ALL: [Self; 6] = [Self::Pavilion, Self::Shrine, Self::Kiln, Self::Sundial, Self::Chimes, Self::Swing];
+    pub fn asset(self) -> &'static str {
+        match self {
+            Self::Pavilion => "hearth_pavilion",
+            Self::Shrine => "lineage_shrine",
+            Self::Kiln => "egg_incubator_cradle",
+            Self::Sundial => "celestial_sundial_ring",
+            Self::Chimes => "wind_chime_arch",
+            Self::Swing => "rope_swing",
+        }
+    }
+    pub fn radius(self) -> f32 {
+        match self {
+            Self::Pavilion => 3.8,
+            Self::Shrine => 1.65,
+            Self::Kiln => 0.65,
+            Self::Sundial => 1.45,
+            Self::Chimes | Self::Swing => 1.0,
+        }
+    }
+    pub fn site(self) -> &'static crate::island_dressing::IslandPlacement {
+        crate::island_dressing::island_dressing().iter().find(|r| r.kind == self.asset()).expect("island building")
+    }
+}

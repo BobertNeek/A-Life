@@ -95,6 +95,7 @@ pub(super) fn sync_care_objects(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     server: Option<Res<AssetServer>>,
     harvest: Option<botany::HarvestAssets>,
+    #[cfg(feature = "production-voxel-frontend")] clay: Option<Res<hearthling::ferracotta::birth::Clay>>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
     mut art_entities: Query<(&mut CareArt, &mut WorldAssetRoot, &mut Transform), Without<LiveCareObject>>,
@@ -239,6 +240,22 @@ pub(super) fn sync_care_objects(
             ))
             .with_children(|parent| {
                 let Some(server) = server.as_ref() else { return };
+                #[cfg(feature = "production-voxel-frontend")]
+                if let Some(clay) = clay.as_ref().filter(|_| care(o.id).is_some_and(|c| c.kind == IslandCareKind::Egg))
+                {
+                    parent
+                        .spawn((
+                            Mesh3d(clay.ball.clone()),
+                            MeshMaterial3d(clay.surface.clone()),
+                            Transform::from_xyz(0., -0.03, 0.),
+                        ))
+                        .with_child((
+                            EggLight(WorldEntityId(id)),
+                            care_point_light(0., 2., Color::srgb(1., 0.74, 0.48), 0.12),
+                            Transform::default(),
+                        ));
+                    return;
+                }
                 let art =
                     parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), art_pose(o, a, scale))).id();
                 if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Lantern) {

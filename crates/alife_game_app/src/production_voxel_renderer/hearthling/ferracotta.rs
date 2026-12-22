@@ -1,10 +1,12 @@
-//! Opt-in visual projection. This module reads the existing presentation
-//! marker and movement state. It never writes an organism, save or action.
+//! Saved visual families follow the authoritative organism and movement state.
+use std::sync::Arc;
+pub(in crate::production_voxel_renderer) mod birth;
+pub(in crate::production_voxel_renderer) mod kiln;
 use super::*;
 use bevy_ferracotta::{
     ferracotta_core::{AnimationActivity, CreatureBlueprint, CreatureFormId as Form, SpineSdf},
     CreatureAnimationDriver as Driver, CreatureBlueprintComponent as Skin, CreatureExpression as Expression,
-    FerracottaPresentation, FerracottaRuntimePlugin, RenderTier,
+    FerracottaPresentation, RenderTier,
 };
 use std::{io::Read, path::Path};
 
@@ -12,13 +14,14 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Resource)]
 struct Wardrobe(Vec<Family>);
+#[derive(Clone)]
 struct Family {
-    adult: CreatureBlueprint,
+    adult: Arc<CreatureBlueprint>,
     scale: f32,
 }
 #[derive(Component)]
 struct Dressed {
-    family: usize,
+    family: Family,
     form: Form,
 }
 
@@ -29,16 +32,20 @@ impl Family {
             adult.auto_generate_variants();
         }
         adult.validate().map_err(|e| e.to_string())?;
+        Ok(Self::from_forms(Arc::new(adult)))
+    }
+    fn from_forms(adult: Arc<CreatureBlueprint>) -> Self {
         // Fit the adult once. Keep the proportions the artist chose for the
         // other forms, including creatures with imported geometry.
         let sdf = SpineSdf::from_blueprint(&adult);
         let height = sdf.nodes().iter().map(|n| n.position[1] + n.radius * n.stretch[1]).fold(0.0_f32, f32::max);
-        Ok(Self { adult, scale: (1.05 / height.max(0.1)).clamp(0.40, 1.45) })
+        let relative = if adult.name == "Kilnkin" { 0.70 } else { 1.0 };
+        Self { adult, scale: (1.05 / height.max(0.1)).clamp(0.40, 1.45) * relative }
     }
     fn form(&self, id: Form) -> CreatureBlueprint {
         let variants = self.adult.variants.as_ref().expect("five validated forms");
         let mut bp = match id {
-            Form::AdultFemale => self.adult.clone(),
+            Form::AdultFemale => (*self.adult).clone(),
             Form::Baby => (*variants.baby).clone(),
             Form::AdultMale => (*variants.male).clone(),
             Form::Pregnant => (*variants.pregnant).clone(),
@@ -96,44 +103,59 @@ fn load(path: &Path) -> Result<Wardrobe, String> {
         let mut bytes = Vec::new();
         f.take(left + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         left = left.checked_sub(bytes.len() as u64).ok_or("Ferracotta skins exceed 128 MiB")?;
-        let skin = Skin::from_bytes(&bytes).map_err(|e| format!("{} • {e}", file.display()))?;
+        let skin = Skin::from_bytes(&bytes).map_err(|e| format!("{} â€¢ {e}", file.display()))?;
         families.push(Family::new(skin.blueprint)?);
     }
     Ok(Wardrobe(families))
 }
 pub(super) fn install(app: &mut App) {
-    let Some(source) = std::env::var_os("ALIFE_FERRACOTTA_SKIN")
+    let source = std::env::var_os("ALIFE_FERRACOTTA_SKIN")
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("ALIFE_FORGE_SKIN").filter(|v| !v.is_empty()))
-    else {
-        return;
-    };
-    let library = match load(Path::new(&source)) {
-        Ok(skins) => skins,
-        Err(e) => {
-            warn!("Could not load Ferracotta skins. Using the standard character. {e}");
-            return;
-        }
-    };
-    if !app.is_plugin_added::<FerracottaRuntimePlugin>() {
-        app.add_plugins(FerracottaRuntimePlugin::default());
-    }
-    app.insert_resource(library).add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation));
+        .or_else(|| std::env::var_os("ALIFE_FORGE_SKIN").filter(|v| !v.is_empty()));
+    let library = source.and_then(|source| load(Path::new(&source)).map_err(|e| warn!("{e}")).ok());
+    app.insert_resource(library.unwrap_or_else(|| {
+        let bp = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        Wardrobe(
+            [
+                ([202, 99, 53], [156, 73, 45], [255, 227, 179]),
+                ([220, 182, 138], [155, 104, 75], [255, 240, 210]),
+                ([143, 91, 73], [99, 61, 52], [243, 193, 146]),
+                ([157, 151, 142], [96, 91, 91], [244, 226, 199]),
+            ]
+            .map(|(base, tips, belly)| {
+                let mut variant = bp.clone();
+                variant.coat.primary_rgb = base;
+                variant.coat.secondary_rgb = tips;
+                variant.coat.accent_rgb = belly;
+                Family::new(variant).expect("bundled Kilnkin")
+            })
+            .into(),
+        )
+    }));
+    kiln::install(app);
+    birth::install(app);
+    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation));
 }
+
+fn saved_family(world: &World, root: Entity) -> Option<Family> {
+    let id = world.get::<Fvr04ProductionCreatureVisualMarker>(root)?.organism_id;
+    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?.runtime.world();
+    let form = live.island_dressing_state()?.clay_forms.get(&id.raw())?;
+    form.variants.as_ref().map(|_| Family::from_forms(form.clone()))
+}
+
 pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppearanceGenome) -> bool {
-    let Some(library) = world.get_resource::<Wardrobe>() else { return false };
-    // The saved appearance genome already has a heritable family identifier.
-    // Mapping it to the same sorted library also survives a save/reload.
-    let family = usize::from(appearance.species_archetype) % library.0.len();
-    let form = choose("Adult", false, appearance.sex() == alife_world::AppearanceSex::Male);
-    let bp = library.0[family].form(form);
-    let phase = world.get::<Fvr04ProductionCreatureVisualMarker>(root).map_or(0., |v| v.phase);
-    let driver = Driver {
-        time_sec: phase,
-        visual_scale: library.0[family].scale,
-        turntable_yaw: std::f32::consts::PI,
-        ..default()
+    let Some(family) = saved_family(world, root).or_else(|| {
+        let library = world.get_resource::<Wardrobe>()?;
+        Some(library.0[usize::from(appearance.species_archetype) % library.0.len()].clone())
+    }) else {
+        return false;
     };
+    let form = choose("Adult", false, appearance.sex() == alife_world::AppearanceSex::Male);
+    let bp = family.form(form);
+    let phase = world.get::<Fvr04ProductionCreatureVisualMarker>(root).map_or(0., |v| v.phase);
+    let driver =
+        Driver { time_sec: phase, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() };
     world.entity_mut(root).insert((
         HearthlingVisual::new(appearance),
         fur::CoatWetness::new(appearance),
@@ -172,7 +194,8 @@ fn activity(value: CreatureAnimationState) -> AnimationActivity {
 }
 #[allow(clippy::type_complexity)]
 fn project(
-    library: Res<Wardrobe>,
+    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
     mut actors: Query<(
         &Fvr04ProductionCreatureVisualMarker,
@@ -184,9 +207,19 @@ fn project(
     )>,
 ) {
     for (marker, v, mut selection, mut skin, mut driver, mut tier) in &mut actors {
-        let family = &library.0[selection.family];
+        // A loaded scene can be prepared before the new runtime is installed.
+        // Resolve its visual identity again against the committed world.
+        let saved = runtime
+            .as_ref()
+            .and_then(|r| r.runtime.world().island_dressing_state())
+            .and_then(|s| s.clay_forms.get(&marker.organism_id.raw()));
+        let changed = saved.is_some_and(|bp| bp.variants.is_some() && !Arc::ptr_eq(bp, &selection.family.adult));
+        if changed {
+            selection.family = Family::from_forms(saved.unwrap().clone());
+        }
+        let family = selection.family.clone();
         let form = choose(v.stage, v.gestation > 0., v.appearance.sex() == alife_world::AppearanceSex::Male);
-        if selection.form != form {
+        if changed || selection.form != form {
             selection.form = form;
             *skin = Skin::new(family.form(form));
         }
@@ -243,12 +276,12 @@ mod tests {
         let original = Skin::from_file(&card).unwrap().blueprint;
         assert!(original.variants.is_some());
         let cards = load(&dir).unwrap();
-        assert_eq!(cards.0[0].adult, original);
+        assert_eq!(*cards.0[0].adult, original);
         std::fs::write(&json, original.to_json_pretty().unwrap()).unwrap();
         std::fs::write(&card, b"\x89PNG\r\n\x1a\n").unwrap();
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.0.len(), 1);
-        assert_eq!(loaded.0[0].adult, original);
+        assert_eq!(*loaded.0[0].adult, original);
         std::fs::remove_file(json).unwrap();
         assert!(load(&dir).is_err());
         std::fs::remove_file(card).unwrap();

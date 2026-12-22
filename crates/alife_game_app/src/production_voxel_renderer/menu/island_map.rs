@@ -313,7 +313,7 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
                 let (pin, acc) = match care.kind {
                     IslandCareKind::Nest => (Pin::Shelter(id), "Woven nest bed"),
                     IslandCareKind::Lantern => (Pin::Shelter(id), "Camp lantern"),
-                    IslandCareKind::Incubator => (Pin::Shelter(id), "Egg incubator hearth"),
+                    IslandCareKind::Incubator => (Pin::Shelter(id), "Studio kiln • Drop a clay ball here to sculpt it"),
                     IslandCareKind::Memorial => (Pin::Memorial(id), "Memorial blossom stone"),
                     _ => continue,
                 };
@@ -337,7 +337,7 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
                 out.push(Marker {
                     pin: Pin::Egg(id),
                     label: String::new(),
-                    accessible: if hatching { "Hearthling egg, hatching" } else { "Hearthling egg" }.into(),
+                    accessible: if hatching { "Clay ball, awakening" } else { "Clay ball" }.into(),
                     uv: project(surface, Vec2::new(obj.position.x, obj.position.z)),
                     urgent: hatching,
                     ripe: true,

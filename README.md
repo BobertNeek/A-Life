@@ -25,6 +25,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 
 Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is the graphics floor; cognition always requires GPU).
 
+## Clay families and buildings
+
+Each clay ball holds a mix of its parents' Ferracotta forms. Leave it alone to hatch naturally, or carry it to the cradle in the nursery pavilion and set it down within reach of the kiln. Studio opens inside the game. Select the baby form to see the hatchling. Each life stage can be edited separately. Accept to keep your artwork for this child and its future offspring, or cancel to keep the original. Neither changes its biology.
+
+**Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
+
+Point at the pavilion, kiln, shrine, sundial, chime arch or swing and press **F9**. Point at clear, level ground and press **F9** again to place it. **Esc** cancels. The pavilion and kiln move independently. Save the island to keep the layout.
+
 ## Live shader editing on Windows
 
 Run `./scripts/dev_hot.ps1 -NewGame` from PowerShell for a separate development game.

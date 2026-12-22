@@ -8,8 +8,8 @@ use bevy::{
 };
 
 mod details;
-#[cfg(feature = "ferracotta-creatures")]
-mod ferracotta;
+#[cfg(feature = "production-voxel-frontend")]
+pub(super) mod ferracotta;
 mod fur;
 mod motion;
 mod pregnancy;
@@ -17,7 +17,7 @@ mod shells;
 mod spring_fur;
 
 pub(super) fn install_fur(app: &mut App) {
-    #[cfg(feature = "ferracotta-creatures")]
+    #[cfg(feature = "production-voxel-frontend")]
     ferracotta::install(app);
     fur::install(app);
     spring_fur::install(app);
@@ -483,7 +483,7 @@ impl HearthlingModel {
 }
 
 pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppearanceGenome) {
-    #[cfg(feature = "ferracotta-creatures")]
+    #[cfg(feature = "production-voxel-frontend")]
     if ferracotta::attach(world, root, appearance) {
         return;
     }
@@ -548,7 +548,7 @@ pub(super) fn update_models(
     else {
         return;
     };
-    #[cfg(feature = "ferracotta-creatures")]
+    #[cfg(feature = "production-voxel-frontend")]
     if models.is_empty() {
         return;
     }

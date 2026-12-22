@@ -685,6 +685,7 @@ pub(super) fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    #[cfg(feature = "production-voxel-frontend")] mut kiln: Option<ResMut<hearthling::ferracotta::kiln::Kiln>>,
     mut hand: ResMut<HandInteraction>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
@@ -900,6 +901,12 @@ pub(super) fn input(
                 }
                 if let Some(released) = released {
                     let w = runtime.runtime.world();
+                    #[cfg(feature = "production-voxel-frontend")]
+                    if natural_drop && w.ball_at_kiln(released) {
+                        if let Some(kiln) = kiln.as_mut() {
+                            kiln.request = Some(released);
+                        }
+                    }
                     let landed = w
                         .entity(released)
                         .filter(|o| o.kind == WorldObjectKind::Agent && o.organism_id.is_some())

@@ -1,4 +1,6 @@
 //! The persistent, interactive subset of the authored island dressing.
+mod buildings;
+mod clay;
 mod generation_capture;
 
 use super::*;
@@ -46,6 +48,10 @@ pub struct IslandCare {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandDressingState {
+    #[serde(skip)]
+    pub editing_ball: Option<WorldEntityId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buildings: BTreeMap<crate::sanctuary::Building, Vec3f>,
     pub care: BTreeMap<u64, IslandCare>,
     pub wildlife: Vec<Wildlife>,
     #[serde(default)]
@@ -56,6 +62,9 @@ pub struct IslandDressingState {
     pub offspring_mutations_disabled: bool,
     #[serde(default)]
     pub memorials: BTreeSet<u64>,
+    /// Visual forms only. Empty in simulations without player artwork.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clay_forms: BTreeMap<u64, std::sync::Arc<ferracotta_core::CreatureBlueprint>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +76,8 @@ pub struct IslandEgg {
     /// Combined energy spent by the parents at conception.
     pub provision: f32,
     pub hatch_at: Tick,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<std::sync::Arc<ferracotta_core::CreatureBlueprint>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -373,6 +384,16 @@ impl HeadlessWorld {
         let Some(state) = self.island_dressing_state() else {
             return true;
         };
+        if state
+            .buildings
+            .values()
+            .any(|p| p.validate().is_err() || self.terrain.as_ref().is_none_or(|t| !t.walkable(p.x, p.z)))
+        {
+            return false;
+        }
+        if state.clay_forms.values().any(|bp| bp.validate().is_err()) {
+            return false;
+        }
         let mut ids = BTreeSet::new();
         let mut caps = BTreeMap::<_, usize>::new();
         state.care.iter().all(|(&key, care)| {
@@ -385,6 +406,7 @@ impl HeadlessWorld {
             state.care.get(&key).is_some_and(|care| care.kind == IslandCareKind::Egg)
                 && (0. ..=1.).contains(&egg.provision)
                 && egg.genome.express().is_ok()
+                && egg.form.as_ref().is_none_or(|bp| bp.validate().is_ok())
                 && egg.hatch_at.raw() <= self.tick.raw().saturating_add(1200)
         }) && state.wildlife.iter().all(|animal| {
             let count = caps.entry((animal.zone, animal.kind)).or_default();
@@ -805,12 +827,14 @@ impl HeadlessWorld {
         genome: alife_core::CreatureGenome,
         appearance: Option<crate::CreatureAppearanceGenome>,
         provision: f32,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> Result<WorldEntityId, ScaffoldContractError> {
         let label = format!("hearthling-egg-{}", self.next_entity_id);
         let id = self.spawn_island_care(label, IslandCareKind::Egg, position, 0., 1., 0)?;
         let hatch_at = Tick::new(self.tick.raw().saturating_add(1200));
-        self.dressing_mut().eggs.insert(id.raw(), IslandEgg { genome, appearance, habitat, provision, hatch_at });
-        Ok(())
+        self.dressing_mut()
+            .eggs
+            .insert(id.raw(), IslandEgg { genome, appearance, habitat, provision, hatch_at, form: None });
+        Ok(id)
     }
 
     /// Keep sexual recombination and suppress new mutations for this Island only.
@@ -842,7 +866,8 @@ impl HeadlessWorld {
     fn ready_egg_position(&self, id: WorldEntityId, egg: &IslandEgg) -> Option<Vec3f> {
         let body = self.entity(id)?;
         let cozy = self.egg_is_sheltered(body.position);
-        (self.player_held_object() != Some(id)
+        (self.island_dressing_state()?.editing_ball != Some(id)
+            && self.player_held_object() != Some(id)
             && body.carried_by.is_none()
             && self.tick.raw().saturating_add(if cozy { 200 } else { 0 }) >= egg.hatch_at.raw())
         .then_some(body.position)
@@ -881,6 +906,9 @@ impl HeadlessWorld {
             record.birth_appearance = egg.appearance;
             record.fill_birth_reserves().map_err(map_organism_registry_error)?;
             self.register_organism_record(record)?;
+            if let Some(form) = egg.form {
+                self.dressing_mut().clay_forms.insert(child.raw(), form);
+            }
             self.init_island_organism_vitals(child, position);
             let mut habitats = self.habitats.clone();
             habitats.register_creature(child, egg.habitat, self.tick).map_err(|_| ScaffoldContractError::InvalidId)?;

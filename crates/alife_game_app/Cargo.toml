@@ -169,9 +169,10 @@ gpu-tests = [
     "alife_runtime/gpu-tests",
 ]
 vfx-hanabi = ["bevy-app", "dep:bevy_hanabi", "bevy_hanabi/3d"]
-ferracotta-creatures = ["production-voxel-frontend", "dep:bevy_ferracotta"]
+ferracotta-creatures = ["production-voxel-frontend"]
 forge-creatures = ["ferracotta-creatures"] # Existing local launch configurations
 production-voxel-frontend = [
+    "bevy_ferracotta/editor",
     "bevy-app",
     "bevy/jpeg",
     "gpu-runtime",
