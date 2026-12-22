@@ -71,6 +71,20 @@ pub struct CpuFoundationTrainer {
     graph: replay::SparseGraph,
 }
 
+impl crate::VNextReplayContext {
+    pub fn from_causal_state(state: &alife_gpu_backend::GpuV11CausalState) -> Self {
+        Self {
+            config: *state.vnext_config(),
+            sparse_edges: state
+                .vnext_sparse_edges()
+                .iter()
+                .map(|edge| (edge.source, edge.target, edge.weight))
+                .collect(),
+            initial_kv_scratchpad: state.vnext_kv_scratchpad().to_vec(),
+        }
+    }
+}
+
 impl CpuFoundationTrainer {
     pub fn new(
         phenotype: BrainPhenotype,

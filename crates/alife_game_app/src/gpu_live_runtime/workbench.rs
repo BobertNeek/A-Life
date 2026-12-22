@@ -322,6 +322,7 @@ impl WorkbenchRoom {
                 homeostasis: res.homeostasis,
                 hysteresis: res.attention_hysteresis,
                 policy: attention_selection_policy_for(&res.phenotype),
+                context_limits: alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(&res.phenotype),
                 neural_receptors,
                 receptor_effects,
             },

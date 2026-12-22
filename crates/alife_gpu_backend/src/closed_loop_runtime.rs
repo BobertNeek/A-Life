@@ -1507,7 +1507,7 @@ impl ResidentBrainSlot {
     ) -> Self {
         let cached_factorized_motor_channels = phenotype.candidate_decoder().factorized_motor_channels(&phenotype).ok();
         Self {
-            developmental_plasticity: Default::default(),
+            developmental_plasticity: crate::GpuDevelopmentalPlasticity::for_phenotype(&phenotype),
             ownership: GpuBrainSlotOwnership {
                 organism_id: handle.organism_id,
                 phenotype_hash: handle.phenotype_hash,
@@ -2570,6 +2570,11 @@ impl GpuLiveTopologyCheckpointV1 {
     }
 }
 
+enum V11TopologyUpdate<'a> {
+    Rewire,
+    Restore(Option<&'a GpuLiveTopologyCheckpointV1>),
+}
+
 pub struct GpuClosedLoopBackend {
     #[cfg(feature = "hot-weight-workbench")]
     workbench: Option<WorkbenchResidency>,
@@ -3157,26 +3162,15 @@ impl GpuClosedLoopBackend {
         branches: DendriticBranchSet,
     ) -> Result<(), ScaffoldContractError> {
         self.require_production()?;
-        self.ensure_ready()?;
-        self.validate_handle_backend(handle)?;
-        let pool =
-            self.class_buckets.get_mut(&handle.class_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let resident = pool.resident(handle)?;
-        let capacity = resident.phenotype.cognitive_architecture().dendritic_branch_capacity();
-        if branches.branches().len() > usize::from(capacity) {
-            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-        }
-        let mut next = resident.v11.clone();
-        next.set_dendritic_branches(branches)?;
-        let bucket = pool.bucket_for_handle(handle)?;
-        let upload = compile_v11_slot_upload(&bucket.plan, &resident.brain_slot, &resident.phenotype, &next)
-            .map_err(map_gpu_contract_error)?;
-        bucket.buffers.write_slot_upload(&self.queue, &upload).map_err(map_gpu_contract_error)?;
-        let resident = pool.resident_mut(handle)?;
-        resident.brain_slot = upload.brain_slot().clone();
-        resident.ranges = upload.ranges().clone();
-        resident.v11 = next;
-        Ok(())
+        self.update_v11_topology(handle, V11TopologyUpdate::Rewire, |resident| {
+            let capacity = resident.phenotype.cognitive_architecture().dendritic_branch_capacity();
+            if branches.branches().len() > usize::from(capacity) {
+                return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+            }
+            let mut next = resident.v11.clone();
+            next.set_dendritic_branches(branches)?;
+            Ok((next, ()))
+        })
     }
 
     /// Applies bounded local structural evidence and atomically rebuilds the
@@ -3187,7 +3181,7 @@ impl GpuClosedLoopBackend {
         evidence: &[CoactivationEvidence],
     ) -> Result<GpuV11WorkReceipt, ScaffoldContractError> {
         self.require_production()?;
-        self.update_v11_topology(handle, None, |resident| {
+        self.update_v11_topology(handle, V11TopologyUpdate::Rewire, |resident| {
             let mut next = resident.v11.clone();
             let work = next.apply_structural_phase(evidence)?;
             if let Some(pending) = next.pending_lifetime_synapse() {
@@ -3199,11 +3193,28 @@ impl GpuClosedLoopBackend {
 
     pub fn checkpoint_v11(&self, handle: GpuBrainHandle) -> Result<GpuV11Checkpoint, ScaffoldContractError> {
         self.validate_handle_backend(handle)?;
-        self.class_buckets
-            .get(&handle.class_id.raw())
-            .and_then(|pool| pool.resident(handle).ok())
-            .map(|resident| resident.v11.checkpoint())
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)
+        let pool =
+            self.class_buckets.get(&handle.class_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = pool.resident(handle)?;
+        let mut checkpoint = resident.v11.checkpoint();
+        // Mutable K/V entries are written by the shader, never mirrored on
+        // every tick. Read only those entries when this feature is active.
+        if checkpoint.vnext_config.kv_scratchpad_enabled {
+            let raw = crate::closed_loop_sleep::read_gpu_words(
+                &self.device,
+                &self.queue,
+                pool.bucket_for_handle(handle)?.buffers.neural_buffers()[6],
+                resident.ranges.kv_words().map_err(map_gpu_contract_error)?,
+                "closed-loop-v11-kv-readback",
+                Some(&self.mutable_slot_readback_counters),
+                &self.readback_staging_pool,
+            )?;
+            checkpoint.vnext_kv_scratchpad = raw.into_iter().map(f32::from_bits).collect();
+            if checkpoint.vnext_kv_scratchpad.iter().any(|v| !v.is_finite()) {
+                return Err(ScaffoldContractError::NonFiniteFloat);
+            }
+        }
+        Ok(checkpoint)
     }
 
     /// Captures the exact semantic fixed-slot topology plan. The V11 host
@@ -3227,14 +3238,17 @@ impl GpuClosedLoopBackend {
         }
         let (actual_upload, readback_bytes, poll_wait_ns, map_receive_wait_ns) = bucket
             .buffers
-            .snapshot_fixed_slot_upload(&self.device, &self.queue, resident.brain_slot.clone(), resident.ranges.clone())
+            .snapshot_fixed_slot_upload(
+                &self.device,
+                &self.queue,
+                resident.brain_slot.clone(),
+                resident.ranges.clone(),
+                resident.v11.vnext_config().kv_scratchpad_enabled,
+            )
             .map_err(map_gpu_contract_error)?;
         self.mutable_slot_readback_counters.record_many(1, readback_bytes, poll_wait_ns, map_receive_wait_ns);
         let mut v11_checkpoint = resident.v11.checkpoint();
-        if resident.v11.vnext_config().kv_scratchpad_enabled {
-            v11_checkpoint.vnext_kv_scratchpad =
-                actual_upload.read_vnext_kv_scratchpad().map_err(map_gpu_contract_error)?;
-        }
+        actual_upload.capture_vnext_kv(&mut v11_checkpoint).map_err(map_gpu_contract_error)?;
         let expected = expected_upload
             .live_topology_checkpoint(resident.phenotype.phenotype_hash(), v11_checkpoint.clone())
             .map_err(map_gpu_contract_error)?;
@@ -3255,7 +3269,7 @@ impl GpuClosedLoopBackend {
         checkpoint: GpuV11Checkpoint,
     ) -> Result<(), ScaffoldContractError> {
         self.require_production()?;
-        self.update_v11_topology(handle, None, |resident| {
+        self.update_v11_topology(handle, V11TopologyUpdate::Restore(None), |resident| {
             let phenotype = &resident.phenotype;
             if checkpoint.neuron_count != phenotype.neuron_count()
                 || checkpoint.dendritic_branches.branches().len()
@@ -3281,7 +3295,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         checkpoint: &GpuLiveTopologyCheckpointV1,
     ) -> Result<(), ScaffoldContractError> {
-        self.update_v11_topology(handle, Some(checkpoint), |resident| {
+        self.update_v11_topology(handle, V11TopologyUpdate::Restore(Some(checkpoint)), |resident| {
             if checkpoint.phenotype_hash != resident.phenotype.phenotype_hash()
                 || checkpoint.neuron_count != resident.phenotype.neuron_count()
             {
@@ -3296,11 +3310,15 @@ impl GpuClosedLoopBackend {
     fn update_v11_topology<R>(
         &mut self,
         handle: GpuBrainHandle,
-        expected: Option<&GpuLiveTopologyCheckpointV1>,
+        mode: V11TopologyUpdate<'_>,
         update: impl FnOnce(&ResidentBrainSlot) -> Result<(GpuV11CausalState, R), ScaffoldContractError>,
     ) -> Result<R, ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
+        let expected = match mode {
+            V11TopologyUpdate::Rewire => None,
+            V11TopologyUpdate::Restore(checkpoint) => checkpoint,
+        };
         if let Some(checkpoint) = expected {
             checkpoint.validate_for_capacity(&capacity_for_gpu_class(handle.class_id)?)?;
         }
@@ -3328,6 +3346,11 @@ impl GpuClosedLoopBackend {
             .read_live_mutable_slot(&self.device, &self.queue, compiled.ranges())
             .map_err(map_gpu_contract_error)?;
         let mut upload = compiled.with_remapped_live_mutable_state(&previous, live).map_err(map_gpu_contract_error)?;
+        // Rewiring keeps the running device's memory. Restoring a checkpoint
+        // must instead replace it, even on a newly admitted blank slot.
+        if matches!(mode, V11TopologyUpdate::Restore(_)) {
+            upload = upload.with_restored_vnext_kv(next.vnext_kv_scratchpad()).map_err(map_gpu_contract_error)?;
+        }
         if let Some(checkpoint) = expected {
             upload = upload.with_live_topology_checkpoint(checkpoint).map_err(map_gpu_contract_error)?;
         }

@@ -323,6 +323,19 @@ impl GroundedCandidateBinding {
         draft: &PerceptionFrameDraft,
         focal_object: Option<TrackedObjectId>,
     ) -> Result<Vec<ActionCandidate>, ScaffoldContractError> {
+        self.candidates_for_foci(draft, focal_object.as_slice())
+    }
+
+    /// Reserve contact first, then admit as many ranked identities as the
+    /// existing action ABI can represent. Never fabricate an observed slot.
+    pub fn candidates_for_foci(
+        &self,
+        draft: &PerceptionFrameDraft,
+        focal_objects: &[TrackedObjectId],
+    ) -> Result<Vec<ActionCandidate>, ScaffoldContractError> {
+        if focal_objects.len() > alife_core::attention::MAX_FOCAL_TARGETS {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
         if self.coverage_plan.is_some() {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
@@ -347,12 +360,13 @@ impl GroundedCandidateBinding {
         {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
-        enumerate_grounded_candidates_impl_heading(
+        enumerate_grounded_candidates_selected(
             &self.grounded,
             self.profile,
             self.active_contact,
-            focal_object,
+            focal_objects,
             self.grounded_orientation_v3,
+            None,
             self.maze_heading2346,
         )
     }
@@ -528,7 +542,7 @@ fn enumerate_grounded_candidates_with_coverage_impl(
         grounded,
         profile,
         active_contact,
-        focal_object,
+        focal_object.as_slice(),
         grounded_orientation_v3,
         Some(selected),
         heading_only,
@@ -767,7 +781,7 @@ fn enumerate_grounded_candidates_impl_heading(
         grounded,
         profile,
         active_contact,
-        focal_object,
+        focal_object.as_slice(),
         grounded_orientation_v3,
         None,
         heading_only,
@@ -778,7 +792,7 @@ fn enumerate_grounded_candidates_selected(
     grounded: &GroundedSensingFrame,
     profile: SensorProfile,
     active_contact: Option<WorldEntityId>,
-    focal_object: Option<TrackedObjectId>,
+    focal_objects: &[TrackedObjectId],
     grounded_orientation_v3: bool,
     selected_override: Option<Vec<usize>>,
     heading_only: bool,
@@ -882,10 +896,15 @@ fn enumerate_grounded_candidates_selected(
                 }
             }
         }
-        if let Some(index) = grounded.slots().iter().position(|slot| Some(slot.tracked_object_id) == focal_object) {
+        for (rank, focal) in focal_objects.iter().enumerate() {
+            let Some(index) = grounded.slots().iter().position(|slot| slot.tracked_object_id == *focal) else {
+                continue;
+            };
             if !selected.contains(&index) {
-                // Contact retains its reservation when focus competes for capacity.
-                if let Some(replaced) = selected.iter_mut().rev().find(|i| Some(**i) != contact_index) {
+                if let Some(replaced) = selected.iter_mut().rev().find(|i| {
+                    Some(**i) != contact_index
+                        && !focal_objects[..rank].contains(&grounded.slots()[**i].tracked_object_id)
+                }) {
                     *replaced = index;
                 }
             }
@@ -1149,6 +1168,38 @@ mod opportunity_coverage_tests {
         }
         GroundedSensorExtractor::extract(&snapshot, &mut TrackedObjectRegistry::new(2313, 16).unwrap()).unwrap()
     }
+    #[test]
+    fn expression_reserves_multiple_ranked_targets_but_never_evicts_contact() {
+        let g = fixture(8, false);
+        let foci = [6, 5, 4, 3].map(|i| g.slots()[i].tracked_object_id);
+        for (profile, contact, expected) in [
+            (SensorProfile::GroundedObjectSlotsV1, false, vec![3, 4, 5, 6]),
+            (SensorProfile::GroundedObjectSlotsV1, true, vec![4, 5, 6, 7]),
+            (SensorProfile::GroundedTerrainVisionV1, false, vec![4, 5, 6]),
+            (SensorProfile::GroundedTerrainVisionV1, true, vec![5, 6, 7]),
+        ] {
+            let candidates = enumerate_grounded_candidates_selected(
+                &g,
+                profile,
+                contact.then_some(g.transports()[7].transport_entity),
+                &foci,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+            let observed = candidates
+                .iter()
+                .filter_map(|c| match c.observation {
+                    CandidateObservationRef::ObjectSlot(slot) => Some(slot),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(observed, expected.into_iter().collect());
+            assert!(candidates.len() <= 32);
+        }
+    }
+
     #[test]
     fn crowded_stable_roster_covers_every_object_without_overwriting_protection() {
         let g = fixture(8, false);

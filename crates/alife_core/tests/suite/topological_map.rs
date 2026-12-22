@@ -471,3 +471,38 @@ fn v11_active_concepts_and_gaps_change_context_and_reconcile() {
     assert!(sidecar.map().edges().iter().all(|edge| edge.from != edge.to));
     assert!(sidecar.map().concepts().iter().all(|concept| !concept.bindings.semantic_refs.contains(&split)));
 }
+
+#[test]
+fn expression_limits_concepts_and_gaps_without_deleting_acquired_knowledge() {
+    use alife_core::{
+        topology::{active_topology, ActiveContextLimits},
+        BrainCapacityClass, PhenotypeCompiler,
+    };
+    let mut sidecar = map();
+    for id in 2..=7 {
+        observe(&mut sidecar, &patch(id, 10 * id, WorldEntityId(id), false, -0.6, 0.9, false));
+    }
+    let original = sidecar.clone();
+    let capacity = BrainCapacityClass::n2048();
+    let view = |n, gaps| {
+        let architecture = alife_core::genome::CognitiveArchitectureGenomeParameters::try_new_v1(
+            1, n, gaps, 16, 0.01, 1, 8, 512, 32, 1, 0.6, 0.25, 0.5, 0.01, 0.01, 0.01, 0.01,
+        )
+        .unwrap();
+        let genome = BrainGenome::scaffold(44, capacity.id()).with_cognitive_architecture(architecture).unwrap();
+        let brain = PhenotypeCompiler::compile(
+            &genome,
+            &capacity,
+            &DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap()),
+            SensorProfile::GroundedTerrainVisionV1,
+        )
+        .unwrap();
+        active_topology(&sidecar, ActiveContextLimits::for_brain(&brain)).unwrap()
+    };
+    let small = view(2, 1);
+    let large = view(16, 8);
+    assert!(large.0.active_concepts.len() > 2 && large.1.active_gaps.len() > 1);
+    assert_eq!(small.0.active_concepts, large.0.active_concepts[..2]);
+    assert_eq!(small.1.active_gaps, large.1.active_gaps[..1]);
+    assert_eq!(sidecar, original);
+}

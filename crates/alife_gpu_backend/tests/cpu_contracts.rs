@@ -8,3 +8,6 @@ mod abi_wgsl;
 mod activity_memory_api;
 #[path = "cpu_contracts/buffers_perception.rs"]
 mod buffers_perception;
+
+#[path = "cpu_contracts/expression.rs"]
+mod expression;

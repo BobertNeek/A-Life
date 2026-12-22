@@ -770,6 +770,18 @@ pub struct MemoryBankConfig {
 }
 
 impl MemoryBankConfig {
+    /// Only used for a new life. Restores retain their populated bank and
+    /// recorded capacity even if a newer default changes.
+    pub fn for_newborn(brain: &crate::BrainPhenotype) -> Result<Self, ScaffoldContractError> {
+        Self::new(
+            brain.cognitive_architecture().allocation().episodic_capacity as usize,
+            64,
+            MEMORY_RECALL_TOP_K,
+            0.72,
+            Confidence::new(0.0)?,
+        )
+    }
+
     pub fn new(
         capacity: usize,
         max_feature_len: usize,

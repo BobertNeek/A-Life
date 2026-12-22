@@ -736,3 +736,42 @@ fn perceptual_category_fallback_preserves_individual_poison_and_does_not_equate_
 
 #[path = "candidate_memory_retrieval/executed_actions.rs"]
 mod executed_actions;
+
+#[test]
+fn expression_capacity_retains_distinct_episodes_without_changing_recall_gain() {
+    use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, PhenotypeCompiler};
+    let class = BrainCapacityClass::n2048();
+    let identity = FoundationGeneticIdentity::new(5, 1, 9, class.id()).unwrap();
+    let mut a = CreatureGenome::early_mammal_founder(61, identity).unwrap();
+    let mut b = CreatureGenome::early_mammal_founder(62, identity).unwrap();
+    for capacity in [4_u32, 16, 256, 512] {
+        for parent in [&mut a, &mut b] {
+            parent.brain.construction.set_episodic_capacity(capacity).unwrap();
+        }
+        let child = CreatureGenome::reproduce_with_mutation(&a, &b, 63, false).unwrap();
+        let genome = child.express().unwrap().brain_genome;
+        let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar(1.0));
+        let brain = PhenotypeCompiler::compile(&genome, &class, &dev, SensorProfile::GroundedTerrainVisionV1).unwrap();
+        assert_eq!(brain.cognitive_architecture().memory_candidate_bound(), 0.5);
+        let config = MemoryBankConfig::for_newborn(&brain).unwrap();
+        assert_eq!(config.capacity, capacity as usize);
+        let mut sidecar = grounded_sidecar(config);
+        for i in 1..=513_u64 {
+            sidecar.observe_sealed_patch(&sequenced_patch(i, 2 * i, 10_000 + i, 0.2, -1.0, 1.0)).unwrap();
+        }
+        assert_eq!(sidecar.bank().len(), capacity as usize);
+        let compact = sidecar.prepare_compaction(1, capacity, 1).unwrap();
+        sidecar.commit_compaction(compact).unwrap();
+        assert_eq!(sidecar.bank().len(), capacity as usize);
+        let active = sidecar.export_active_bank().unwrap();
+        let saved = serde_json::to_vec(&active).unwrap();
+        let restored = MemorySidecarState::restore_portable(
+            sidecar.profile(),
+            *sidecar.compaction_checkpoint(),
+            serde_json::from_slice(&saved).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(restored.bank().len(), capacity as usize);
+    }
+}

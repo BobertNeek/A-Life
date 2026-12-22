@@ -73,6 +73,12 @@ impl BoundedReplayBatch {
         allow_fallback: bool,
         resolve: impl Fn(usize) -> Option<(u32, u32)>,
     ) -> Vec<CoactivationEvidence> {
+        let plan = phenotype.cognitive_architecture();
+        let gain = plan.structural_learning_gain();
+        if gain == 0.0 {
+            return Vec::new();
+        }
+        let budget = usize::from(plan.structural_candidate_budget());
         let active = self
             .synapse_spans
             .iter()
@@ -82,19 +88,27 @@ impl BoundedReplayBatch {
                 let samples = self.eligibility_samples.get(start..start.checked_add(count)?)?;
                 let eligibility =
                     samples.iter().map(|sample| u32::from(sample.eligibility_q15.unsigned_abs())).max().unwrap_or(0);
+                let eligibility = (eligibility as f32 * gain).round() as u32;
                 if eligibility == 0 {
                     return None;
                 }
                 let (source, target) = resolve(usize::try_from(span.local_synapse_id).ok()?)?;
                 Some((source, target, eligibility))
             })
-            .take(32)
+            .take(budget.max(2))
             .collect::<smallvec::SmallVec<[_; 32]>>();
 
         let Some(&(source, target, eligibility)) = active.first() else { return Vec::new() };
         // Only the proposed pairs need a membership test. Keep their replay order and
         // multiplicity, even if two successive proposals target the same synapse.
-        let proposals = active.array_windows::<2>().map(|[a, b]| (a.0, b.1, a.2));
+        // Only budgets exceeding the full capture window explore more
+        // distant pairs. A short or sparse replay must not multiply
+        // evidence at the ancestral budget.
+        let reach = if budget > crate::MAX_REPLAY_CAPTURE_SYNAPSES as usize { active.len() } else { 2 };
+        let proposals = (1..reach)
+            .flat_map(|distance| active.iter().zip(active.iter().skip(distance)))
+            .take(budget)
+            .map(|(a, b)| (a.0, b.1, a.2));
         let offsets = if allow_fallback { 8_u32 } else { 0 };
         let fallback = (1..=offsets).map(|offset| {
             let count = phenotype.neuron_count();

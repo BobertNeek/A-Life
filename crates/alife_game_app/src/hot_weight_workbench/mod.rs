@@ -396,6 +396,10 @@ struct ActivationTrace {
     active_weight_bank: u8,
     active_weight_generation: DecimalU64,
     transport_dispatch_generation: DecimalU64,
+    // Exact pre-action homeostasis from the sealed frame, in physical
+    // channel order. Only exported with an explicit activation capture.
+    observed_drives: [f32; alife_core::DriveSnapshot::CHANNEL_COUNT],
+    observed_hormones: [f32; alife_core::EndocrineSnapshot::CHANNEL_COUNT],
     activations: Vec<f32>,
 }
 

@@ -254,7 +254,7 @@ fn evaluate_fast_plasticity_synapse(
   let effective = genetic + lifetime + alpha*fast;
   let delta = fast_plasticity_delta(learning_rate,normalization_rate,alpha,
     local_third_factor,credited_eligibility,post,effective);
-  let next_fast = clamp(fast+delta,fast_min,fast_max);
+  let next_fast = select(clamp(fast+delta,fast_min,fast_max), fast, learning_rate == 0.0 && normalization_rate == 0.0);
   let guard =
       plasticity_guard_bit(0u, !finite_plasticity(staging_eligibility))
     | plasticity_guard_bit(1u, !finite_plasticity(post))

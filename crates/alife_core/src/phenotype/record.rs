@@ -21,18 +21,33 @@ use super::{
 const PHENOTYPE_SCHEMA_VERSION: u16 = 5;
 const PHENOTYPE_DOMAIN: &[u8] = b"alife.brain.phenotype.v5";
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveArchitecturePlan {
     parameters: CognitiveArchitectureGenomeParameters,
+    #[serde(default, skip_serializing_if = "crate::NeuralAllocationV1::is_default")]
+    allocation: crate::NeuralAllocationV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
 }
 
 impl CognitiveArchitecturePlan {
     pub(super) fn compile(
-        parameters: &CognitiveArchitectureGenomeParameters,
+        genome: &crate::BrainGenome,
         capacity: &BrainCapacityClass,
     ) -> Result<Self, ScaffoldContractError> {
-        parameters.validate_for_brain_class(capacity.id())?;
-        Ok(Self { parameters: *parameters })
+        let plan = Self {
+            parameters: *genome.cognitive_architecture(),
+            allocation: genome.neural_allocation,
+            inherited_wiring: genome.inherited_wiring.clone(),
+        };
+        plan.validate_against(capacity)?;
+        Ok(plan)
+    }
+    pub fn inherited_wiring(&self) -> Option<&crate::dendritic::InheritedNeuralWiring> {
+        self.inherited_wiring.as_deref()
+    }
+    pub const fn allocation(&self) -> crate::NeuralAllocationV1 {
+        self.allocation
     }
     pub const fn schema_version(&self) -> u16 {
         self.parameters.schema_version()
@@ -88,10 +103,65 @@ impl CognitiveArchitecturePlan {
     pub const fn sleep_consolidation_rate(&self) -> f32 {
         self.parameters.sleep_consolidation_rate()
     }
+    pub const fn attention_learning_rate(&self) -> f32 {
+        self.parameters.attention_learning_rate()
+    }
+    pub const fn concept_learning_rate(&self) -> f32 {
+        self.parameters.concept_learning_rate()
+    }
+    pub const fn motor_learning_rate(&self) -> f32 {
+        self.parameters.motor_learning_rate()
+    }
+    pub const fn structural_learning_rate(&self) -> f32 {
+        self.parameters.structural_learning_rate()
+    }
+
+    /// Architecture rates are relative to the ancestral setting. Apply them
+    /// after the inherited receptor and critical period policy. A fixed
+    /// connection therefore stays fixed, including under elevated regional gain.
+    pub fn regional_learning_gain(&self, source: crate::LobeKind, target: crate::LobeKind) -> f32 {
+        use crate::LobeKind::*;
+        let defaults = CognitiveArchitectureGenomeParameters::canonical_default();
+        // N2048 sensory afferents originate in the perceptual lobe. It has
+        // no incoming recurrent projection. Motor readouts share the gain
+        // of the action-planning lobe.
+        match (source, target) {
+            (_, ActionPlanning) => self.motor_learning_rate() / defaults.motor_learning_rate(),
+            (PerceptualIntegration, _) | (_, PerceptualIntegration) => {
+                self.attention_learning_rate() / defaults.attention_learning_rate()
+            }
+            (MultimodalAssociation, _) | (_, MultimodalAssociation) => {
+                self.concept_learning_rate() / defaults.concept_learning_rate()
+            }
+            _ => 1.0,
+        }
+    }
+
+    pub fn replay_learning_gain(&self) -> f32 {
+        self.sleep_replay_rate() / CognitiveArchitectureGenomeParameters::canonical_default().sleep_replay_rate()
+    }
+
+    pub fn consolidation_gain(&self) -> f32 {
+        self.sleep_consolidation_rate()
+            / CognitiveArchitectureGenomeParameters::canonical_default().sleep_consolidation_rate()
+    }
+
+    pub fn structural_learning_gain(&self) -> f32 {
+        self.structural_learning_rate()
+            / CognitiveArchitectureGenomeParameters::canonical_default().structural_learning_rate()
+    }
     pub(crate) fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+        self.allocation.validate_for_class(capacity.id())?;
+        if let Some(wiring) = self.inherited_wiring() {
+            wiring.validate(capacity.id(), self.dendritic_branch_capacity())?;
+        }
         self.parameters.validate_for_brain_class(capacity.id())
     }
     fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) -> Result<(), ScaffoldContractError> {
+        self.allocation.write_canonical(digest);
+        if let Some(wiring) = self.inherited_wiring() {
+            wiring.write_canonical(digest)?;
+        }
         self.parameters.write_canonical(digest)
     }
 }
@@ -228,6 +298,21 @@ impl BrainPhenotype {
     pub const fn lobe_layout(&self) -> &LobeLayout {
         &self.lobe_layout
     }
+
+    /// Effective neural resources after reserve transfers. Projection indices
+    /// and trained addresses continue to refer to the immutable lobe_layout.
+    pub fn functional_region_len(&self, kind: crate::LobeKind) -> u32 {
+        use crate::LobeKind::*;
+        let allocation = self.cognitive_architecture().allocation();
+        let delta = match kind {
+            PerceptualIntegration => allocation.sensory,
+            MultimodalAssociation => allocation.association,
+            WorkingContextExecutive => allocation.working_context,
+            FlexibleReserve => -(allocation.sensory + allocation.association + allocation.working_context),
+            _ => 0,
+        };
+        self.lobe_layout.region(kind).map_or(0, |region| region.len.saturating_add_signed(i32::from(delta)))
+    }
     pub const fn foundation_abi_selection(&self) -> &FoundationAbiSelection {
         &self.foundation_abi_selection
     }
@@ -281,6 +366,9 @@ impl BrainPhenotype {
     }
     pub const fn replay_capture_plan(&self) -> &ReplayCapturePlan {
         &self.replay_capture_plan
+    }
+    pub fn effective_sleep_staging_rate(&self) -> f32 {
+        (self.sleep_consolidation_plan().staging_rate() * self.cognitive_architecture().consolidation_gain()).min(1.0)
     }
     pub const fn sleep_consolidation_plan(&self) -> &SleepConsolidationPlan {
         &self.sleep_consolidation_plan
@@ -353,8 +441,7 @@ impl BrainPhenotype {
             })
             .transpose()?;
         let language_codebook = foundation_abi_selection.language_codebook();
-        let cognitive_architecture =
-            CognitiveArchitecturePlan::compile(inputs.genome().cognitive_architecture(), capacity)?;
+        let cognitive_architecture = CognitiveArchitecturePlan::compile(inputs.genome(), capacity)?;
         let mut value = Self {
             schema_version: PHENOTYPE_SCHEMA_VERSION,
             compiler_inputs_digest: inputs.canonical_digest(),

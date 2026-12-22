@@ -33,11 +33,22 @@ impl GpuLiveBrainRuntime {
                 source,
             }
         };
-        let mut causal =
-            alife_gpu_backend::GpuV11CausalState::for_phenotype(phenotype).map_err(context("construction"))?;
-        causal.set_dendritic_branches(dendritic_branches).map_err(context("dendritic validation"))?;
-        causal.set_vnext_config(vnext_config).map_err(context("configuration"))?;
-        causal.set_vnext_sparse_edges(vnext_sparse_edges).map_err(context("sparse edge validation"))?;
+        if branches > usize::from(phenotype.cognitive_architecture().dendritic_branch_capacity()) {
+            return Err(context("dendritic capacity")(ScaffoldContractError::InvalidSparseProjectionSchema));
+        }
+        dendritic_branches
+            .validate_for_neuron_count(phenotype.neuron_count())
+            .map_err(context("dendritic validation"))?;
+        vnext_config.validate_for_neuron_count(phenotype.neuron_count()).map_err(context("configuration"))?;
+        alife_gpu_backend::GpuV11CausalState::validate_germline_edges(phenotype.neuron_count(), &vnext_sparse_edges)
+            .map_err(context("sparse edge validation"))?;
+        let causal = alife_gpu_backend::GpuV11CausalState::from_germline(
+            phenotype,
+            dendritic_branches,
+            vnext_config,
+            vnext_sparse_edges,
+        )
+        .map_err(context("inherited topology construction"))?;
         self.backend.restore_v11(handle, causal.checkpoint()).map_err(context("GPU restore"))?;
         Ok(())
     }

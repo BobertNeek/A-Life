@@ -879,7 +879,7 @@ fn validate_learning_slot_layout(
             || usize::try_from(row.receptor_index).ok().is_none_or(|value| value >= receptors.len())
             || row.eligibility_local_index != expected_eligibility
             || row.decoder_metadata_local_or_max != expected_decoder_metadata
-            || row.reserved != 0
+            || (row.reserved != 0 && !(recurrent && row.reserved == 1 && row.receptor_index == 0))
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
@@ -967,7 +967,6 @@ fn validate_learning_slot_layout(
     if sleep.schema_version != crate::GPU_SLEEP_PARAMETER_SCHEMA_VERSION
         || ![sleep.staging_rate, sleep.weight_limit, sleep.fast_decay_rate].into_iter().all(f32::is_finite)
         || !(0.0..=1.0).contains(&sleep.staging_rate)
-        || sleep.staging_rate == 0.0
         || !(0.0..=8.0).contains(&sleep.weight_limit)
         || sleep.weight_limit == 0.0
         || !(0.0..=1.0).contains(&sleep.fast_decay_rate)
@@ -1164,6 +1163,43 @@ pub(crate) struct GpuFixedSlotRanges {
 }
 
 impl GpuFixedSlotRanges {
+    /// The following 16 scratch words are used during a tick. They are
+    /// neither checkpoint data nor zero padding in a full mutable capture.
+    pub(crate) fn kv_words(&self) -> Result<Range<u32>, GpuClosedLoopError> {
+        let all = &self.layout.vnext_state_words;
+        if all.start < self.mutable_state_words.start
+            || all.end > self.mutable_state_words.end
+            || all.len() < GPU_VNEXT_KV_WORDS as usize
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        Ok(all.start..all.start + GPU_VNEXT_KV_WORDS)
+    }
+
+    /// Decode the persistent matrix from the same device cut as the weights.
+    /// The resident host topology only describes the initial matrix.
+    pub(crate) fn capture_vnext_kv(
+        &self,
+        mutable_words: &[u32],
+        checkpoint: &mut crate::GpuV11Checkpoint,
+    ) -> Result<(), GpuClosedLoopError> {
+        if checkpoint.vnext_config.kv_scratchpad_enabled {
+            let bits = validate_active_range(
+                mutable_words,
+                self.mutable_state_words.start,
+                &self.kv_words()?,
+                GPU_VNEXT_KV_WORDS as usize,
+            )?;
+            let values: &[f32] = bytemuck::cast_slice(bits);
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(GpuClosedLoopError::MalformedUpload);
+            }
+            checkpoint.vnext_kv_scratchpad.clear();
+            checkpoint.vnext_kv_scratchpad.extend_from_slice(values);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) const fn slot(&self) -> u32 {
         self.slot
@@ -1420,12 +1456,16 @@ impl GpuFixedClassArenaPlan {
                 )
             })
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        // Perception and outcome learning reuse the frame buffer. Budget
+        // for the larger row, including all route gains at full occupancy.
+        let developmental_words = crate::GpuDevelopmentalPlasticity::payload_words(tiles as usize) as u64;
+        let frame_words_per_row = frame_words_per_row.max(crate::GPU_OUTCOME_CREDIT_WORDS as u64 + developmental_words);
         let active_frame_payload_words = checked_mul_bytes(
             slot_count,
             frame_words_per_row.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
         )?;
         let sleep_frame_words = 44_u64
-            .checked_add(4 + u64::from(execution.max_active_tiles()))
+            .checked_add(developmental_words)
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
             .checked_add(
                 u64::from(execution.max_replay_events())
@@ -2201,6 +2241,24 @@ impl GpuFixedSlotUpload {
         let plan_base = self.ranges.immutable_plan_words.start;
         let weight_base = self.ranges.immutable_weight_words.start;
         let mut plan = std::mem::take(&mut self.immutable_plan_words);
+        // A portable checkpoint may carry acquired weights and structural
+        // additions. It cannot switch inherited connections on or off.
+        let expected = validate_active_range(
+            &plan,
+            plan_base,
+            &self.ranges.layout.synapse_learning_metadata_words,
+            self.brain_slot.counts.synapse_learning_metadata * 8,
+        )?;
+        if checkpoint.synapse_learning_metadata_words.len() != expected.len()
+            || expected
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(checkpoint.synapse_learning_metadata_words.as_chunks::<8>().0.iter())
+                .any(|(original, stored)| original[7] != stored[7] || (original[7] != 0 && original != stored))
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
         for (range, words) in [
             (&self.ranges.layout.target_offset_words, &checkpoint.target_offsets),
             (&self.ranges.layout.source_index_words, &checkpoint.source_indices),
@@ -2273,14 +2331,8 @@ impl GpuFixedSlotUpload {
         Ok(self)
     }
 
-    pub(crate) fn read_vnext_kv_scratchpad(&self) -> Result<Vec<f32>, GpuClosedLoopError> {
-        let words = active_words_copy(
-            &self.mutable_state_words,
-            self.ranges.mutable_state_words.start,
-            &self.ranges.layout.vnext_state_words,
-            GPU_VNEXT_KV_WORDS as usize,
-        )?;
-        Ok(words.into_iter().map(f32::from_bits).collect())
+    pub(crate) fn capture_vnext_kv(&self, checkpoint: &mut crate::GpuV11Checkpoint) -> Result<(), GpuClosedLoopError> {
+        self.ranges.capture_vnext_kv(&self.mutable_state_words, checkpoint)
     }
 
     pub(crate) fn with_vnext_state(
@@ -2302,19 +2354,24 @@ impl GpuFixedSlotUpload {
         self.immutable_plan_words = immutable_plan_words;
 
         if !kv_scratchpad.is_empty() {
-            if kv_scratchpad.len() != GPU_VNEXT_KV_WORDS as usize || kv_scratchpad.iter().any(|v| !v.is_finite()) {
-                return Err(GpuClosedLoopError::MalformedUpload);
-            }
-            let kv_words: Vec<u32> = kv_scratchpad.iter().map(|v| v.to_bits()).collect();
-            let mut mutable_state_words = std::mem::take(&mut self.mutable_state_words);
-            store_words_at(
-                &mut mutable_state_words,
-                self.ranges.mutable_state_words.start,
-                self.ranges.layout.vnext_state_words.start,
-                &kv_words,
-            )?;
-            self.mutable_state_words = mutable_state_words;
+            self = self.with_restored_vnext_kv(kv_scratchpad)?;
         }
+        Ok(self)
+    }
+
+    /// Only the persistent K/V matrix is checkpoint state. Transient
+    /// per-tick scratch uses the remaining words of the same allocation.
+    pub(crate) fn with_restored_vnext_kv(mut self, kv: &[f32]) -> Result<Self, GpuClosedLoopError> {
+        let kv = if kv.is_empty() { &[0.0; alife_core::VNEXT_KV_LEN] } else { kv };
+        if kv.len() != GPU_VNEXT_KV_WORDS as usize || kv.iter().any(|v| !v.is_finite()) {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        store_words_at(
+            &mut self.mutable_state_words,
+            self.ranges.mutable_state_words.start,
+            self.ranges.layout.vnext_state_words.start,
+            bytemuck::cast_slice(kv),
+        )?;
         Ok(self)
     }
 
@@ -3311,6 +3368,7 @@ impl GpuFixedClassArenaBuffers {
         queue: &wgpu::Queue,
         brain_slot: GpuBrainSlot,
         ranges: GpuFixedSlotRanges,
+        include_kv: bool,
     ) -> Result<(GpuFixedSlotUpload, u64, u64, u64), GpuClosedLoopError> {
         self.validate_ranges(&ranges)?;
         let plan_byte_count = u64::from(ranges.immutable_plan_words.end - ranges.immutable_plan_words.start)
@@ -3319,8 +3377,10 @@ impl GpuFixedClassArenaBuffers {
         let weight_byte_count = u64::from(ranges.immutable_weight_words.end - ranges.immutable_weight_words.start)
             .checked_mul(4)
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let byte_count =
+        let immutable_bytes =
             plan_byte_count.checked_add(weight_byte_count).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let kv_bytes = if include_kv { u64::from(GPU_VNEXT_KV_WORDS) * 4 } else { 0 };
+        let byte_count = immutable_bytes.checked_add(kv_bytes).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
         let readback = self.readback_pool.take(device, byte_count, "closed-loop-live-topology-readback");
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("closed-loop-live-topology-readback-encoder"),
@@ -3339,6 +3399,16 @@ impl GpuFixedClassArenaBuffers {
             plan_byte_count,
             weight_byte_count,
         );
+        if include_kv {
+            let span = ranges.kv_words()?;
+            encoder.copy_buffer_to_buffer(
+                &self.mutable_state_words,
+                u64::from(span.start) * 4,
+                &readback,
+                immutable_bytes,
+                kv_bytes,
+            );
+        }
         queue.submit(Some(encoder.finish()));
         let (sender, receiver) = mpsc::channel();
         readback.slice(..byte_count).map_async(wgpu::MapMode::Read, move |result| {
@@ -3360,21 +3430,24 @@ impl GpuFixedClassArenaBuffers {
         let words = bytemuck::cast_slice::<u8, u32>(&mapped);
         let plan_word_count =
             usize::try_from(plan_byte_count / 4).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let (immutable_plan_words, immutable_weight_words) = words.split_at(plan_word_count);
+        let (immutable, kv) = words.split_at(words.len() - (kv_bytes / 4) as usize);
+        let (immutable_plan_words, immutable_weight_words) = immutable.split_at(plan_word_count);
         let immutable_plan_words = immutable_plan_words.to_vec();
         let immutable_weight_words = immutable_weight_words.to_vec();
+        let mut mutable = vec![0; ranges.mutable_state_words.len()];
+        if include_kv {
+            store_words_at(&mut mutable, ranges.mutable_state_words.start, ranges.layout.vnext_state_words.start, kv)?;
+        }
         drop(mapped);
         readback.unmap();
         self.readback_pool.put(readback);
-        let mutable_word_count = usize::try_from(ranges.mutable_state_words.end - ranges.mutable_state_words.start)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
         Ok((
             GpuFixedSlotUpload::from_existing_slot(
                 brain_slot,
                 ranges,
                 immutable_plan_words,
                 immutable_weight_words,
-                vec![0; mutable_word_count],
+                mutable,
             ),
             byte_count,
             poll_wait_ns,

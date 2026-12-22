@@ -51,6 +51,7 @@ pub(crate) struct SparseGraph {
 }
 
 pub(crate) struct Tape {
+    pub dendritic_work: u64,
     pub evaluation: TrainingReplayEvaluation,
     pub a: Vec<Vec<f32>>,
     pub m: Vec<Vec<f32>>,
@@ -64,7 +65,11 @@ impl SparseGraph {
         let mut incoming = vec![Vec::new(); p.neuron_count() as usize];
         let mut decoders: [Vec<usize>; 8] = Default::default();
         let mut speech_ids = Vec::new();
+        let expression = alife_core::phenotype::RecurrentExpression::for_brain(p);
         for (i, s) in p.synapses().iter().enumerate() {
+            if expression.withdrawn(i) {
+                continue;
+            }
             match s.kind() {
                 CompiledSynapseKind::Recurrent => incoming[s.target() as usize].push(i),
                 CompiledSynapseKind::Decoder(c) if c.head() == DecoderHeadKind::SpeechPayload => speech_ids.push(i),
@@ -117,6 +122,7 @@ impl SparseGraph {
             q.initial.activity_ema.clone(),
         );
         let (mut activated, mut memory, mut cognitive) = (Vec::new(), Vec::new(), Vec::new());
+        let mut dendritic_work = 0_u64;
         let mut evaluation = TrainingReplayEvaluation {
             candidate_logits: Vec::new(),
             final_activations: Vec::new(),
@@ -209,7 +215,11 @@ impl SparseGraph {
                     let mut dend = 0.;
                     for b in &q.initial.dendrites.branches()[q.initial.dendrites.target_span(target as u32)] {
                         let bs: f32 = b.inputs.iter().map(|i| prev[i.source as usize] * i.weight).sum();
-                        dend += (bs - b.threshold).max(0.).tanh() * b.output_gain;
+                        let excess = (bs - b.threshold).max(0.);
+                        if !vnext_cfg.gated_only_dendritic_atp || excess > 0. {
+                            dendritic_work += 1 + b.inputs.len() as u64;
+                        }
+                        dend += excess.tanh() * b.output_gain;
                     }
                     let d = &p.neuron_dynamics()[target];
                     act[target] = activate(
@@ -307,19 +317,24 @@ impl SparseGraph {
                         top1 = Some((ci, l));
                     }
                 }
-                for (cand, _) in [top0, top1].into_iter().flatten() {
-                    let feats = &tick.candidates[cand].decoder_inputs;
-                    let (mut db, mut dp, mut dv) = (0.0_f32, 0.0_f32, 0.0_f32);
-                    for lane in 0..24.min(feats.len()) {
-                        let f = feats[lane];
-                        db += last[896 + lane] * f;
-                        dp += last[920 + lane] * f;
-                        dv += last[944 + lane] * f;
+                let threshold = vnext_cfg.ponder_conflict_margin;
+                let conflict = threshold == 0.
+                    || top0.zip(top1).is_some_and(|((_, first), (_, second))| first - second < threshold);
+                if conflict {
+                    for (cand, _) in [top0, top1].into_iter().flatten() {
+                        let feats = &tick.candidates[cand].decoder_inputs;
+                        let (mut db, mut dp, mut dv) = (0.0_f32, 0.0_f32, 0.0_f32);
+                        for lane in 0..24.min(feats.len()) {
+                            let f = feats[lane];
+                            db += last[896 + lane] * f;
+                            dp += last[920 + lane] * f;
+                            dv += last[944 + lane] * f;
+                        }
+                        logits[cand] += vnext_cfg.consequence_rollout_gain
+                            * ((dv * 0.25).tanh() - (dp * 0.25).tanh() - (db * 0.25).tanh());
                     }
-                    logits[cand] += vnext_cfg.consequence_rollout_gain
-                        * ((dv * 0.25).tanh() - (dp * 0.25).tanh() - (db * 0.25).tanh());
+                    finite(&logits)?;
                 }
-                finite(&logits)?;
             }
             evaluation.candidate_logits.push(logits);
             evaluation.final_activations.push(last.clone());
@@ -328,7 +343,7 @@ impl SparseGraph {
             memory.push(mem);
             cognitive.push(cog);
         }
-        Ok(Tape { evaluation, a, m, activated, memory, cognitive })
+        Ok(Tape { evaluation, a, m, activated, memory, cognitive, dendritic_work })
     }
 
     pub fn backward(

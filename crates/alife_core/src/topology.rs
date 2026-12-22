@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod working_set;
+pub use working_set::{active_topology, ActiveContextLimits};
+
 use crate::{
     validate_finite, ActionId, ActionKind, AffordanceBits, CandidateActionFamily, CanonicalDigestBuilder,
     CognitiveConceptActivation, CognitiveGapActivation, ConceptCellId, Confidence, DriveSnapshot, ExperiencePatch,

@@ -229,3 +229,48 @@ fn grounded_action_conditioned_prediction_rejects_constant_successor_collapse() 
     assert!(update.error.iter().any(|error| *error != 0.0));
     assert_eq!(predictor.last_update(), Some(&update));
 }
+
+#[test]
+fn expression_wide_forecast_keeps_decoder_addresses_and_uses_the_last_target() {
+    use alife_core::cognitive_context::{CognitiveCandidateInput, CognitiveContinuationV1};
+    use alife_core::{CandidateFeatureDigest, NormalizedScalar, Validate};
+    let unit = |v| NormalizedScalar::new(v).unwrap();
+    let predictor = GroundedSuccessorPredictor::default();
+    let state = SemanticStateVector::new(vec![0.5; 29]).unwrap();
+    let mut first = predictor.predict(&state, &motor_condition(5)).unwrap();
+    first.source_digest = state.canonical_digest().unwrap();
+    first.predicted_successor.fill(0.5);
+    let mut next = predictor.predict(&state, &motor_condition(8)).unwrap();
+    next.source_digest = state.canonical_digest().unwrap();
+    next.predicted_successor.fill(0.5);
+    next.predicted_successor[28] = 1.;
+    let mut input = CognitiveCandidateInput {
+        candidate_index: 0,
+        candidate_feature_digest: CandidateFeatureDigest([1, 2]),
+        tracked_object_id: None,
+        forecast_available: true,
+        prediction: first,
+        continuation: Some(CognitiveContinuationV1 {
+            candidate_index: 1,
+            candidate_feature_digest: CandidateFeatureDigest([3, 4]),
+            prediction: next,
+            uncertainty: unit(0.25),
+        }),
+        concept_match: unit(0.8),
+        gap_match: unit(0.4),
+        prior_residual: unit(0.1),
+    };
+    input.validate_contract().unwrap();
+    let decoder = input.decoder_values(true).unwrap();
+    assert_eq!(&decoder[..13], &[0.5; 13]);
+    assert_eq!(&decoder[13..17], &[0.8, 0.4, 0.1, 1.]);
+    assert!((decoder[17] - 0.375 / 29.).abs() < 1e-7);
+    let disabled = input.decoder_values(false).unwrap();
+    assert_eq!(&disabled[..13], &[0.; 13]);
+    assert_eq!(&disabled[13..], &[0.8, 0.4, 0.1, 0., 0.]);
+    input.continuation = None;
+    input.prediction.predicted_successor[28] = f32::NAN;
+    assert!(input.decoder_values(true).is_err());
+    input.prediction.predicted_successor.pop();
+    assert!(input.decoder_values(true).is_err());
+}

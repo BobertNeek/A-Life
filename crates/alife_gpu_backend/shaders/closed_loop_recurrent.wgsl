@@ -176,7 +176,9 @@ fn recurrent_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
   let end = immutable_plan_words[brain.target_offsets_offset + target_index + 1u];
   var recurrent_sum = 0.0;
   var structural_edges_evaluated = 0u;
+  let synapse_metadata_base = load_state_u32(brain.extension_record_offset + 7u);
   for (var cursor = begin; cursor < end; cursor++) {
+    if (immutable_plan_words[synapse_metadata_base + cursor * 8u + 7u] != 0u) { continue; }
     let source = immutable_plan_words[brain.source_indices_offset + cursor];
     let route_index = immutable_plan_words[brain.route_indices_offset + cursor];
     if (!route_enabled_at(route_mask_base, route_index)) { continue; }

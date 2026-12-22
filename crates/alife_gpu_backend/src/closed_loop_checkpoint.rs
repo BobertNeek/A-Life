@@ -191,9 +191,12 @@ pub fn decode_exact_population_capture_row(
         return Err(ScaffoldContractError::BrainOwnershipMismatch);
     }
     let upload = row.fixed_slot_upload()?;
-    let topology = upload
-        .live_topology_checkpoint(identity.phenotype_hash, identity.v11.clone())
-        .map_err(map_gpu_contract_error)?;
+    // Keep the row's host identity intact for compact authority checks.
+    // Mutable K/V content comes from the captured tick, even if the resident
+    // was changed while the bulk readback was in flight.
+    let mut v11 = identity.v11.clone();
+    upload.capture_vnext_kv(&mut v11).map_err(map_gpu_contract_error)?;
+    let topology = upload.live_topology_checkpoint(identity.phenotype_hash, v11).map_err(map_gpu_contract_error)?;
     topology.validate_for_capacity(capacity)?;
     let words = bytemuck::try_cast_slice::<u8, u32>(row.mutable_state_bytes())
         .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)?;
@@ -378,6 +381,19 @@ pub struct GpuCompactCheckpointAuthorityV1 {
 }
 
 impl GpuCompactCheckpointAuthorityV1 {
+    /// Compare an authenticated asset against its host transaction. The
+    /// published matrix is mutable shader output, like the activation banks.
+    /// Its asset digest and dispatch generation bind it to the captured tick.
+    /// The host record has only the seed installed on admission or restore.
+    /// Keep full equality for live-to-live comparisons, so an explicit
+    /// restore to a different matrix also invalidates a pending journal.
+    pub fn matches_published_cut(&self, mut published: Self) -> bool {
+        if published.v11.vnext_config.kv_scratchpad_enabled {
+            published.v11.vnext_kv_scratchpad.clone_from(&self.v11.vnext_kv_scratchpad);
+        }
+        self == &published
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         active_activation_side: u8,

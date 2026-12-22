@@ -21,9 +21,11 @@ pub const VNEXT_MAX_MICROSTEPS: u8 = 8;
 pub struct VNextNeuralConfig {
     /// Charge dendritic cognitive work only for active/gated branches (`excess > 0.0`).
     pub gated_only_dendritic_atp: bool,
-    /// Adaptive conflict-gated ponder ceiling (`4` = legacy fixed, `5..=8` = ponder).
+    /// Adaptive cue-gated ponder ceiling (`4` = legacy fixed, `5..=8` = ponder).
     pub max_ponder_microsteps: u8,
-    /// Top-2 candidate logit margin threshold below which adaptive pondering triggers.
+    /// Reconsider the top two candidates via consequence rollout only when
+    /// their logit gap is below this margin. Zero retains unconditional rollout.
+    /// The logits become available after pre-decision recurrent microsteps.
     pub ponder_conflict_margin: f32,
     /// Enable silent pre-vocal inner-speech recurrence on internal microsteps `1..microsteps-1`.
     pub silent_inner_speech: bool,
@@ -80,6 +82,19 @@ impl Default for VNextNeuralConfig {
 }
 
 impl VNextNeuralConfig {
+    /// Pre-decision cues are available on both hosts before the neural dispatch.
+    /// The activity policy may still lower this request when resources are scarce.
+    pub fn requested_ponder_microsteps(&self, frame: &crate::PerceptionFrame) -> Option<u8> {
+        let drives = &frame.homeostasis().drives;
+        let sensory = frame.sensory();
+        (self.max_ponder_microsteps > 4
+            && (drives.pain > 0.05
+                || drives.fear > 0.25
+                || sensory.language_context.heard_tokens.iter().any(Option::is_some)
+                || sensory.channels.tactile_contact[7] > 0.05))
+            .then_some(self.max_ponder_microsteps)
+    }
+
     pub const FLAG_GATED_ONLY_DENDRITIC_ATP: u32 = 1 << 0;
     pub const FLAG_SILENT_INNER_SPEECH: u32 = 1 << 1;
     pub const FLAG_KV_SCRATCHPAD: u32 = 1 << 2;
@@ -419,5 +434,90 @@ mod tests {
             "branches": [{ "target": 0, "threshold": 0.0, "output_gain": 1.0, "inputs": [] }]
         });
         assert!(serde_json::from_value::<DendriticBranchSet>(malformed).is_err());
+    }
+}
+
+/// One address-stable sparse connection in a foundation or live topology.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SparseNeuralEdge {
+    pub source: u32,
+    pub target: u32,
+    #[serde(default)]
+    pub route: u32,
+    pub weight: f32,
+}
+
+pub fn validate_sparse_edges(neuron_count: u32, edges: &[SparseNeuralEdge]) -> Result<(), ScaffoldContractError> {
+    if edges.len() > MAX_VNEXT_SPARSE_EDGES
+        || edges.iter().any(|e| {
+            e.source >= neuron_count || e.target >= neuron_count || e.route > u16::MAX as u32 || !e.weight.is_finite()
+        })
+    {
+        return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+    }
+    Ok(())
+}
+
+/// Immutable neural wiring of an imported N2048 lineage. Only the initial
+/// template is inheritable. Experience, KV, structural edits and the expanded
+/// result of regional expression are absent by construction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InheritedNeuralWiring {
+    pub dendritic_branches: DendriticBranchSet,
+    pub vnext_config: VNextNeuralConfig,
+    pub vnext_sparse_edges: Vec<SparseNeuralEdge>,
+}
+
+impl InheritedNeuralWiring {
+    pub fn validate(&self, class: crate::BrainClassId, capacity: u16) -> Result<(), ScaffoldContractError> {
+        if class != crate::BrainCapacityClass::N2048_ID
+            || self.dendritic_branches.branches().len() > usize::from(capacity)
+        {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        self.dendritic_branches.validate_for_neuron_count(2048)?;
+        self.vnext_config.validate_for_neuron_count(2048)?;
+        validate_sparse_edges(2048, &self.vnext_sparse_edges)
+    }
+
+    pub(crate) fn write_canonical(&self, d: &mut crate::CanonicalDigestBuilder) -> Result<(), ScaffoldContractError> {
+        d.write_utf8("alife.inherited-neural-wiring.v1");
+        let c = self.vnext_config;
+        d.write_u32(c.flags_u32(!self.vnext_sparse_edges.is_empty()));
+        d.write_u8(c.max_ponder_microsteps);
+        d.write_u32(c.kv_write_gate_neuron);
+        d.write_u32(c.kv_reset_gate_neuron);
+        for n in [
+            c.ponder_conflict_margin,
+            c.inner_speech_gain,
+            c.kv_decay,
+            c.kv_write_gain,
+            c.kv_read_gain,
+            c.consequence_rollout_gain,
+            c.semantic_role_gain,
+            c.lexical_mirror_gain,
+        ] {
+            d.write_f32(n)?;
+        }
+        d.write_u32(self.dendritic_branches.branches().len() as u32);
+        for b in self.dendritic_branches.branches() {
+            d.write_u32(b.target);
+            d.write_f32(b.threshold)?;
+            d.write_f32(b.output_gain)?;
+            d.write_u32(b.inputs.len() as u32);
+            for i in &b.inputs {
+                d.write_u32(i.source);
+                d.write_f32(i.weight)?;
+            }
+        }
+        d.write_u32(self.vnext_sparse_edges.len() as u32);
+        for e in &self.vnext_sparse_edges {
+            d.write_u32(e.source);
+            d.write_u32(e.target);
+            d.write_u32(e.route);
+            d.write_f32(e.weight)?;
+        }
+        Ok(())
     }
 }

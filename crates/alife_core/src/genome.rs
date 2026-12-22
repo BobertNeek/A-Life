@@ -25,6 +25,10 @@ pub struct BrainGenome {
     pub procedural_distance_gain: f32,
     pub seeds: GenomeSeedSet,
     pub lobe_ratios: LobeRatioPlan,
+    #[serde(default, skip_serializing_if = "NeuralAllocationV1::is_default")]
+    pub neural_allocation: NeuralAllocationV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
     pub macro_connectome_masks: Vec<MacroConnectomeMask>,
     pub sparse_density_priors: Vec<SparseDensityPrior>,
     pub alpha_mask: AlphaMask,
@@ -213,7 +217,7 @@ impl CognitiveArchitectureGenomeParameters {
         ) {
             5
         } else {
-            crate::motor::MAX_MOTOR_CHANNELS
+            crate::phenotype::FACTORIZED_MOTOR_CHANNEL_COUNT
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -324,8 +328,10 @@ impl CognitiveArchitectureGenomeParameters {
         count!(active_concept_limit, 1, crate::cognitive_context::MAX_ACTIVE_CONCEPTS, u16);
         count!(active_gap_limit, 1, crate::cognitive_context::MAX_ACTIVE_GAPS, u8);
         count!(predictor_capacity, 8, capacity.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32), u16);
-        // The receiving parent determines the persisted channel layout.
-        count!(motor_head_count, 1, self.motor_head_bound(), u8);
+        // Count is homologous across layouts. Both alleles must fit the
+        // crossover interval, then the selected layout limits expression.
+        count!(motor_head_count, 1, self.motor_head_bound().max(other.motor_head_bound()), u8);
+        child.motor_head_count = child.motor_head_count.min(child.motor_head_bound() as u8);
         count!(motor_head_width, 1, 256, u16);
         count!(dendritic_branch_capacity, 1, (capacity * 2).min(crate::dendritic::MAX_DENDRITIC_BRANCHES as u32), u16);
         count!(
@@ -377,6 +383,72 @@ impl CognitiveArchitectureGenomeParameters {
         child.validate_for_brain_class(class)?;
         Ok(child)
     }
+    /// A trained coordinate set is a construction requirement. Keep the
+    /// requested alleles in the chromosome so a floor is visible to auditors.
+    pub(crate) fn fit_n2048_germline(
+        mut self,
+        required_branches: u16,
+        inherited_edges: usize,
+        allocation: &mut NeuralAllocationV1,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.dendritic_branch_capacity = self.dendritic_branch_capacity.max(required_branches);
+        let motor = crate::N2048FoundationLayoutV1::lobe_layout()
+            .region(crate::LobeKind::ActionPlanning)
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?
+            .len;
+        self.motor_head_width = self.motor_head_width.min((motor / u32::from(self.motor_head_count)) as u16);
+        // A custom template can already occupy the expansion buffer.
+        // Inherited pairs stay intact. Divide the remaining capacity in
+        // proportion to concrete connection costs, in whole units. This
+        // changes expression only; no requested allele is overwritten.
+        let slots = crate::MAX_VNEXT_SPARSE_EDGES
+            .checked_sub(inherited_edges)
+            .ok_or(ScaffoldContractError::InvalidSparseProjectionSchema)?;
+        let regional_cost = |sites: i16| if sites > 0 { 2 } else { 1 };
+        let costs = [
+            regional_cost(allocation.sensory),
+            regional_cost(allocation.association),
+            regional_cost(allocation.working_context),
+            1,
+            2 * usize::from(self.motor_head_count),
+        ];
+        let requested = [
+            usize::from(allocation.sensory.unsigned_abs()),
+            usize::from(allocation.association.unsigned_abs()),
+            usize::from(allocation.working_context.unsigned_abs()),
+            allocation.recurrent_edges.max(0) as usize,
+            usize::from(self.motor_head_width.saturating_sub(8)),
+        ];
+        let total: usize = requested.iter().zip(costs).map(|(n, c)| n * c).sum();
+        if total > slots {
+            let mut realized = requested.map(|n| n * slots / total);
+            let mut remaining = slots - realized.iter().zip(costs).map(|(n, c)| n * c).sum::<usize>();
+            // Give the next whole unit to the largest unfilled fraction.
+            // The tie order is stable on every architecture.
+            while let Some(index) = (0..costs.len())
+                .filter(|&i| realized[i] < requested[i] && costs[i] <= remaining)
+                .max_by_key(|&i| (requested[i] * slots).saturating_sub(realized[i] * total))
+            {
+                realized[index] += 1;
+                remaining -= costs[index];
+            }
+            allocation.sensory = allocation.sensory.signum() * realized[0] as i16;
+            allocation.association = allocation.association.signum() * realized[1] as i16;
+            allocation.working_context = allocation.working_context.signum() * realized[2] as i16;
+            if allocation.recurrent_edges > 0 {
+                allocation.recurrent_edges = realized[3] as i16;
+            }
+            if self.motor_head_width > 8 {
+                self.motor_head_width = 8 + realized[4] as u16;
+            }
+        }
+        self.validate_for_brain_class(crate::BrainCapacityClass::N2048_ID)?;
+        Ok(self)
+    }
+    pub(crate) fn has_explicit_memory_bound(&self) -> bool {
+        self.memory_candidate_bound.is_some()
+    }
+
     pub(crate) fn with_sleep_trigger(mut self, threshold: f32) -> Result<Self, ScaffoldContractError> {
         self.sleep_trigger_threshold = threshold;
         self.validate_contract()?;
@@ -639,6 +711,8 @@ impl BrainGenome {
             procedural_distance_gain: legacy_distance_gain(),
             seeds,
             lobe_ratios: LobeRatioPlan::ClassDefault,
+            neural_allocation: NeuralAllocationV1::default(),
+            inherited_wiring: None,
             macro_connectome_masks: if brain_class_id == crate::BrainCapacityClass::N2048_ID {
                 MacroConnectomeMask::n2048_foundation_defaults()
             } else {
@@ -713,6 +787,10 @@ impl Validate for BrainGenome {
             return Err(ScaffoldContractError::InvalidId);
         }
         self.lobe_ratios.validate_contract()?;
+        self.neural_allocation.validate_for_class(self.brain_class_id)?;
+        if let Some(wiring) = &self.inherited_wiring {
+            wiring.validate(self.brain_class_id, self.cognitive_architecture.dendritic_branch_capacity())?;
+        }
         validate_all(&self.macro_connectome_masks)?;
         validate_all(&self.sparse_density_priors)?;
         validate_connectome_density_contract(&self.macro_connectome_masks, &self.sparse_density_priors)?;
@@ -770,6 +848,65 @@ impl Validate for GenomeSeedSet {
             }
         }
         Ok(())
+    }
+}
+
+/// Functional allocation relative to the trained coordinate system. Positive
+/// counts recruit relay neurons in the flexible reserve. Negative counts
+/// return regional output sites to reserve service. Storage is independent
+/// of the number of matches recalled or their influence on action ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeuralAllocationV1 {
+    pub sensory: i16,
+    pub association: i16,
+    pub working_context: i16,
+    pub recurrent_edges: i16,
+    pub episodic_capacity: u32,
+}
+
+impl Default for NeuralAllocationV1 {
+    fn default() -> Self {
+        Self { sensory: 0, association: 0, working_context: 0, recurrent_edges: 0, episodic_capacity: 256 }
+    }
+}
+
+impl NeuralAllocationV1 {
+    /// Three disjoint pools. Keep the last 32 reserve neurons for the semantic
+    /// summary and leave the remaining 16 available for ordinary reserve work.
+    pub const SITES_PER_REGION: i16 = 16;
+    pub const DENSITY_EDGES: i16 = 192;
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn has_regional_changes(&self) -> bool {
+        self.sensory != 0 || self.association != 0 || self.working_context != 0 || self.recurrent_edges != 0
+    }
+
+    pub(crate) fn validate_for_class(&self, class: BrainClassId) -> Result<(), ScaffoldContractError> {
+        if (class != crate::BrainCapacityClass::N2048_ID && self.has_regional_changes())
+            || [self.sensory, self.association, self.working_context]
+                .iter()
+                .any(|n| n.unsigned_abs() > Self::SITES_PER_REGION as u16)
+            || self.recurrent_edges.unsigned_abs() > Self::DENSITY_EDGES as u16
+            || !(crate::MEMORY_RECALL_TOP_K..=crate::MEMORY_BANK_MAX_CAPACITY)
+                .contains(&(self.episodic_capacity as usize))
+        {
+            return Err(ScaffoldContractError::InvalidGeneticBounds);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_canonical(&self, digest: &mut crate::CanonicalDigestBuilder) {
+        // The identity setting is also the legacy wire representation.
+        if !self.is_default() {
+            digest.write_utf8("alife.neural-allocation.v1");
+            for count in [self.sensory, self.association, self.working_context, self.recurrent_edges] {
+                digest.write_i16(count);
+            }
+            digest.write_u32(self.episodic_capacity);
+        }
     }
 }
 
@@ -1262,15 +1399,26 @@ impl PlasticityGenomeParameters {
             };
         }
         rate!(eligibility_decay, 0.0, 1.0);
-        rate!(base_learning_rate, 0.000001, 1.0);
+        // The mutation scale has a conventional floor, while legal existing
+        // alleles can be smaller. Segregation must accept either parent's value.
+        let floor = |a: f32, b: f32| 0.000001_f32.min(a).min(b);
+        rate!(base_learning_rate, floor(self.base_learning_rate, other.base_learning_rate), 1.0);
         rate!(normalization_rate, 0.0, 1.0);
         rate!(sleep_replay_rate, 0.0, 1.0);
         rate!(fast_min, -8.0, 8.0);
         rate!(fast_max, -8.0, 8.0);
-        child.fast_min = child.fast_min.min(7.999);
-        child.fast_max = child.fast_max.max(child.fast_min + 0.001).min(8.0);
-        rate!(sleep_staging_rate, 0.000001, 1.0);
-        rate!(sleep_weight_limit, 0.000001, 8.0);
+        // Preserve legal narrow intervals exactly, even at the endpoints.
+        if child.fast_min > child.fast_max {
+            std::mem::swap(&mut child.fast_min, &mut child.fast_max);
+        } else if child.fast_min == child.fast_max {
+            if child.fast_max < 8.0 {
+                child.fast_max = (child.fast_max + 0.001).min(8.0);
+            } else {
+                child.fast_min = 7.999;
+            }
+        }
+        rate!(sleep_staging_rate, 0.0, 1.0);
+        rate!(sleep_weight_limit, floor(self.sleep_weight_limit, other.sleep_weight_limit), 8.0);
         rate!(sleep_fast_decay_rate, 0.0, 1.0);
         let mut weights = *self.receptor_profile.weights();
         for (weight, other) in weights.iter_mut().zip(other.receptor_profile.weights()) {
@@ -1440,7 +1588,6 @@ impl Validate for PlasticityGenomeParameters {
             || !(-8.0..=8.0).contains(&self.fast_max)
             || self.fast_min >= self.fast_max
             || !(0.0..=1.0).contains(&self.sleep_staging_rate)
-            || self.sleep_staging_rate == 0.0
             || !(0.0..=8.0).contains(&self.sleep_weight_limit)
             || self.sleep_weight_limit == 0.0
             || !(0.0..=1.0).contains(&self.sleep_fast_decay_rate)

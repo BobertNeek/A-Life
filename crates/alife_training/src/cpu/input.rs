@@ -70,10 +70,7 @@ pub fn encode_cpu_frame(
         .enumerate()
         .map(|(i, c)| {
             let (m, cog) = (recall.context().candidates.get(i).ok_or_else(invalid)?, &proj.candidates[i]);
-            if m.candidate_index as usize != i
-                || cog.candidate_index as usize != i
-                || cog.prediction.predicted_successor.len() > 13
-            {
+            if m.candidate_index as usize != i || cog.candidate_index as usize != i {
                 return Err(invalid());
             }
             let mut inputs = [0.; 54];
@@ -85,13 +82,7 @@ pub fn encode_cpu_frame(
             for (dst, src) in inputs[32..36].iter_mut().zip(m.family_value) {
                 *dst = src * fc;
             }
-            for (dst, &src) in inputs[36..49].iter_mut().zip(&cog.prediction.predicted_successor) {
-                *dst = src;
-            }
-            inputs[49] = cog.concept_match.raw();
-            inputs[50] = cog.gap_match.raw();
-            inputs[51] = cog.prior_residual.raw();
-            inputs[52] = f32::from(cog.forecast_available);
+            inputs[36..54].copy_from_slice(&cog.decoder_values(true).map_err(|_| invalid())?);
             finite(&inputs)?;
             let fam = p.candidate_decoder().families().iter().find(|f| f.family() == c.family).ok_or_else(invalid)?;
             Ok(TrainingReplayCandidate {

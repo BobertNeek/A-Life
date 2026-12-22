@@ -389,3 +389,360 @@ fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetric
         assert_eq!(restored_bio, state);
     }
 }
+
+fn n2048_parent(seed: u64) -> CreatureGenome {
+    CreatureGenome::early_mammal_founder(seed, foundation(10, 7, BrainCapacityClass::N2048_ID)).unwrap()
+}
+
+#[test]
+fn expression_preserves_branch_requirements_and_bounds_motor_geometry_after_crossover() {
+    use alife_core::genome::CognitiveArchitectureGenomeParameters;
+    let mut a = n2048_parent(211);
+    let mut b = n2048_parent(212);
+    let legacy = CognitiveArchitectureGenomeParameters::try_new_v1(
+        4, 16, 4, 32, 0.0, 4, 256, 14, 64, 4, 0.6, 0.25, 0.5, 0.01, 0.01, 0.01, 0.01,
+    )
+    .unwrap();
+    let orientation = legacy.with_grounded_orientation_v3(5).unwrap().with_grip_proprioception_v5().unwrap();
+    for parent in [&mut a, &mut b] {
+        parent.brain.construction.n2048_germline_branches = Some(579);
+        parent.brain.construction.maternal_architecture = legacy;
+        parent.brain.construction.paternal_architecture = orientation;
+    }
+    let mut layouts = std::collections::BTreeSet::new();
+    for seed in 51..91 {
+        let child = CreatureGenome::reproduce_with_mutation(&a, &b, seed, false).unwrap();
+        let expressed = child.express().unwrap();
+        let arch = expressed.brain_genome.cognitive_architecture();
+        layouts.insert(arch.motor_layout_schema_version());
+        assert_eq!(arch.dendritic_branch_capacity(), 579);
+        assert_eq!(child.brain.construction.maternal_architecture.dendritic_branch_capacity(), 14);
+        assert_eq!(child.brain.construction.paternal_architecture.dendritic_branch_capacity(), 14);
+        assert!(arch.grip_proprioception());
+        assert!(arch.motor_head_width() * u16::from(arch.motor_head_count()) <= 224);
+        assert_eq!(arch.predictor_learning_rate(), 0.0);
+        let saved = serde_json::to_vec(&child).unwrap();
+        let restored: CreatureGenome = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.express().unwrap(), expressed);
+    }
+    assert_eq!(layouts, [1, 3].into_iter().collect());
+    a.brain.construction.n2048_germline_branches = Some(4097);
+    assert!(a.express().is_err());
+}
+
+#[test]
+fn expression_assigns_stable_learning_loci_with_optional_memory_extensions() {
+    let mut a = n2048_parent(201);
+    let mut b = n2048_parent(202);
+    for parent in [&mut a, &mut b] {
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.25, 0.25).unwrap();
+    }
+    let legacy = CreatureGenome::reproduce(&a, &b, 331).unwrap();
+    for parent in [&mut a, &mut b] {
+        let c = &mut parent.brain.construction;
+        c.maternal_architecture = c.maternal_architecture.with_memory_candidate_bound_v4(0.3).unwrap();
+        c.set_episodic_capacity(128).unwrap();
+    }
+    let extended = CreatureGenome::reproduce(&a, &b, 331).unwrap();
+    let before = |child: &CreatureGenome, index| {
+        child.provenance.mutations.iter().find_map(|record| match record {
+            MutationRecord::Continuous { chromosome: ChromosomeKind::Brain, locus_index, before, .. }
+                if *locus_index == index =>
+            {
+                Some(*before)
+            }
+            _ => None,
+        })
+    };
+    for (index, expected) in
+        [(81, 0.95), (82, 0.01), (83, 0.001), (84, 0.25), (85, -2.0), (86, 2.0), (89, 0.5), (90, 0.2), (97, -0.5)]
+    {
+        assert_eq!(before(&legacy, index), Some(expected), "legacy locus {index}");
+        assert_eq!(before(&extended, index), Some(expected), "extended locus {index}");
+    }
+    for index in [98, 99] {
+        assert!(before(&legacy, index).is_none());
+        assert!(before(&extended, index).is_some());
+    }
+}
+
+#[test]
+fn expression_reconstructs_signed_regional_allocations_and_retains_legacy_genomes() {
+    use alife_core::NeuralAllocationV1;
+    let original = n2048_parent(101);
+    for offset in [-16_i16, -1, 1, 16] {
+        let mut child = original.clone();
+        let allocation = NeuralAllocationV1 {
+            sensory: offset,
+            association: -offset,
+            working_context: offset,
+            recurrent_edges: offset * 12,
+            episodic_capacity: 512,
+        };
+        child.brain.inherit_allocation(allocation).unwrap();
+        assert_eq!(child.express().unwrap().brain_genome.neural_allocation, allocation);
+        let restored: CreatureGenome = serde_json::from_slice(&serde_json::to_vec(&child).unwrap()).unwrap();
+        assert_eq!(restored.brain.neural_allocation().unwrap(), allocation);
+    }
+    for seed in 11..43 {
+        let child = CreatureGenome::reproduce_with_mutation(&original, &n2048_parent(102), seed, false).unwrap();
+        assert_eq!(child.brain.neural_allocation().unwrap(), NeuralAllocationV1::default());
+    }
+    let mut legacy = original;
+    legacy.brain.construction.n2048_germline_branches = None;
+    legacy.brain.association_lobe_ratio = ContinuousLocus::mean(1.0, 1.0).unwrap();
+    assert_eq!(legacy.brain.neural_allocation().unwrap(), NeuralAllocationV1::default());
+    assert!(!serde_json::to_string(&legacy.express().unwrap().brain_genome).unwrap().contains("neural_allocation"));
+}
+
+#[test]
+fn expression_keeps_all_chemical_lanes_at_both_sensory_extremes() {
+    let mut parent = n2048_parent(2048);
+    use alife_core::{DevelopmentState, NormalizedScalar, PhenotypeCompiler, SensorEncoderSourceGroup, SensorProfile};
+    let mut vision = Vec::new();
+    let mut reference = None;
+    for (sensitivity, expected) in [(0., 16), (0.5, 16), (1., 24)] {
+        parent.brain.receptor_sensitivity = ContinuousLocus::mean(sensitivity, sensitivity).unwrap();
+        parent.body.sensory_acuity = ContinuousLocus::mean(sensitivity, sensitivity).unwrap();
+        let genome = parent.express().unwrap().brain_genome;
+        let channels = &genome.sensor_layout.channels;
+        assert_eq!(channels[0].receptor_count, expected);
+        vision.push(channels[1].receptor_count);
+        let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+        let brain = PhenotypeCompiler::compile(
+            &genome,
+            &BrainCapacityClass::n2048(),
+            &dev,
+            SensorProfile::GroundedTerrainVisionV1,
+        )
+        .unwrap();
+        let mut routes = brain
+            .sensor_encoder()
+            .assignments()
+            .iter()
+            .filter(|a| a.source_group() == SensorEncoderSourceGroup::Homeostasis)
+            .map(|a| (a.source_index(), a.target_neuron()))
+            .collect::<Vec<_>>();
+        routes.sort_unstable();
+        assert_eq!(routes.len(), usize::from(expected));
+        for i in 0..expected.min(22) {
+            assert!(routes.iter().any(|(lane, _)| *lane == i));
+        }
+        let inherited = reference.get_or_insert_with(|| routes.clone());
+        assert!(inherited.iter().all(|point| routes.contains(point)));
+    }
+    assert_eq!(vision, [32, 64, 96]);
+}
+
+#[test]
+fn expression_reconstructs_sensory_counts_without_chemical_gene_changes() {
+    let parent = n2048_parent(224);
+    // Sweep all 65 external vision widths, including combined high and low
+    // acuity. The other channels have different rounding boundaries.
+    for index in 0..=128 {
+        let dose = index as f32 / 128.;
+        for acuity in [0., 0.515, dose, 1.] {
+            let mut donor = parent.clone();
+            donor.body.sensory_acuity = ContinuousLocus::mean(acuity, acuity).unwrap();
+            donor.brain.receptor_sensitivity = ContinuousLocus::mean(dose, dose).unwrap();
+            let expected = donor.express().unwrap().brain_genome.sensor_layout;
+            let mut imported = parent.clone();
+            imported.inherit_receptor_counts(&expected).unwrap();
+            assert_eq!(imported.express().unwrap().brain_genome.sensor_layout, expected, "dose {dose}");
+            assert_eq!(imported.chemistry, parent.chemistry);
+            if dose == 1. {
+                assert!(expected.channels[0].receptor_count >= 22);
+            }
+        }
+    }
+    let mut copy = parent.clone();
+    let mut layout = parent.express().unwrap().brain_genome.sensor_layout;
+    copy.inherit_receptor_counts(&layout).unwrap();
+    assert_eq!(copy, parent);
+    layout.channels[2].receptor_count = 1;
+    assert!(copy.inherit_receptor_counts(&layout).is_err());
+    assert_eq!(copy, parent);
+}
+
+#[test]
+fn expression_keeps_legal_narrow_bounds_and_zero_sleep_transfer() {
+    let mut parent = n2048_parent(230);
+    let mut wire = serde_json::to_value(parent.brain.construction.maternal_learning).unwrap();
+    wire["fast_min"] = serde_json::json!(7.9999);
+    wire["fast_max"] = serde_json::json!(8.);
+    wire["sleep_staging_rate"] = serde_json::json!(0.);
+    wire["base_learning_rate"] = serde_json::json!(1e-8);
+    wire["sleep_weight_limit"] = serde_json::json!(1e-8);
+    parent.brain.construction.maternal_learning = serde_json::from_value(wire).unwrap();
+    parent.brain.construction.paternal_learning = parent.brain.construction.maternal_learning;
+    let expressed = parent.express().unwrap();
+    assert_eq!(expressed.brain_genome.plasticity_parameters().fast_bounds(), (7.9999, 8.));
+    assert_eq!(expressed.brain_genome.plasticity_parameters().sleep_staging_rate(), 0.);
+    let mut other = n2048_parent(231);
+    other.brain.construction = parent.brain.construction.clone();
+    let offspring = CreatureGenome::reproduce_with_mutation(&parent, &other, 237, false).unwrap();
+    let child = offspring.express().unwrap();
+    assert_eq!(child.brain_genome.plasticity_parameters(), expressed.brain_genome.plasticity_parameters());
+}
+
+#[test]
+fn expression_keeps_a_whole_wiring_template_and_rejects_invalid_addresses() {
+    use alife_core::dendritic::{InheritedNeuralWiring, SparseNeuralEdge};
+    let mut a = n2048_parent(234);
+    let mut b = n2048_parent(235);
+    for (parent, site) in [(&mut a, 2), (&mut b, 4)] {
+        let c = &mut parent.brain.construction;
+        c.n2048_germline_branches = Some(1);
+        c.inherited_wiring = Some(Box::new(InheritedNeuralWiring {
+            dendritic_branches: alife_core::DendriticBranchSet::new(vec![alife_core::DendriticBranch::new(
+                site,
+                0.,
+                1.,
+                vec![
+                    alife_core::DendriticInputRef::new(1, 0.5).unwrap(),
+                    alife_core::DendriticInputRef::new(2, 0.5).unwrap(),
+                ],
+            )
+            .unwrap()])
+            .unwrap(),
+            vnext_config: Default::default(),
+            vnext_sparse_edges: vec![SparseNeuralEdge { source: site, target: 3, route: 0, weight: 0.5 }],
+        }));
+    }
+    let mut sites = std::collections::BTreeSet::new();
+    for seed in 100..125 {
+        let child = CreatureGenome::reproduce_with_mutation(&a, &b, seed, false).unwrap();
+        let genome = child.express().unwrap().brain_genome;
+        let wiring = genome.inherited_wiring.as_deref().unwrap();
+        let site = wiring.dendritic_branches.branches()[0].target;
+        assert_eq!(site, wiring.vnext_sparse_edges[0].source);
+        sites.insert(site);
+        let saved = serde_json::to_vec(&child).unwrap();
+        let restored: CreatureGenome = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.express().unwrap().brain_genome, genome);
+    }
+    assert_eq!(sites, [2, 4].into_iter().collect());
+    a.brain.construction.inherited_wiring.as_mut().unwrap().vnext_sparse_edges[0].source = 2048;
+    assert!(a.validate_contract().is_err());
+    b.brain.construction.n2048_germline_branches = Some(2);
+    assert!(b.validate_contract().is_err());
+}
+
+#[test]
+fn expression_procedural_priors_change_weights_without_touching_coordinates_for_distance() {
+    use alife_core::{DevelopmentState, NormalizedScalar, PhenotypeCompiler, SensorProfile};
+    let capacity = BrainCapacityClass::n2048();
+    let compile = |parent: &CreatureGenome| {
+        let g = parent.express().unwrap().brain_genome;
+        let d = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap());
+        PhenotypeCompiler::compile(&g, &capacity, &d, SensorProfile::GroundedTerrainVisionV1).unwrap()
+    };
+    let parent = n2048_parent(199);
+    let reference = compile(&parent);
+    let mut distance = parent.clone();
+    distance.brain.construction.maternal_distance_gain = 3.;
+    distance.brain.construction.paternal_distance_gain = 3.;
+    let changed = compile(&distance);
+    assert!(reference
+        .synapses()
+        .iter()
+        .zip(changed.synapses())
+        .all(|(a, b)| (a.source(), a.target(), a.kind()) == (b.source(), b.target(), b.kind())));
+    assert!(reference.synapses().iter().zip(changed.synapses()).any(|(a, b)| a.genetic_weight() != b.genetic_weight()
+        && matches!(a.kind(), alife_core::CompiledSynapseKind::Decoder(_))));
+    let mut variation = parent;
+    variation.brain.genetic_weight_variation = ContinuousLocus::mean(1., 1.).unwrap();
+    let changed = compile(&variation);
+    assert!(reference.synapses().iter().zip(changed.synapses()).any(|(a, b)| a.genetic_weight() != b.genetic_weight()
+        && matches!(a.kind(), alife_core::CompiledSynapseKind::Recurrent)));
+}
+
+#[test]
+fn expression_journals_stored_alleles_after_mixed_layout_and_weight_bound_repairs() {
+    use alife_core::AlleleSide;
+    let mut a = n2048_parent(141);
+    let mut b = n2048_parent(142);
+    for parent in [&mut a, &mut b] {
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.25, 0.25).unwrap();
+        let c = &mut parent.brain.construction;
+        c.paternal_architecture = c.maternal_architecture.with_grounded_orientation_v3(5).unwrap();
+    }
+    let mut checked = std::collections::BTreeSet::new();
+    for seed in 100..132 {
+        let child = CreatureGenome::reproduce(&a, &b, seed).unwrap();
+        let c = &child.brain.construction;
+        for event in child.provenance.mutations {
+            let MutationRecord::Continuous {
+                chromosome: ChromosomeKind::Brain,
+                locus_index,
+                allele,
+                before,
+                after,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let (arch, learning) = match allele {
+                AlleleSide::Maternal => (c.maternal_architecture, c.maternal_learning),
+                AlleleSide::Paternal => (c.paternal_architecture, c.paternal_learning),
+            };
+            let stored = match locus_index {
+                68 => f32::from(arch.motor_head_count()),
+                85 => learning.fast_bounds().0,
+                86 => learning.fast_bounds().1,
+                _ => continue,
+            };
+            assert_eq!(after, stored);
+            assert_ne!(before, after);
+            checked.insert(locus_index);
+        }
+    }
+    assert_eq!(checked, [68, 85, 86].into_iter().collect());
+}
+
+#[test]
+fn expression_custom_template_competes_for_slots_without_losing_requested_alleles() {
+    use alife_core::dendritic::{InheritedNeuralWiring, SparseNeuralEdge};
+    let mut parent = n2048_parent(907);
+    parent
+        .brain
+        .inherit_allocation(alife_core::NeuralAllocationV1 {
+            sensory: 16,
+            association: -16,
+            working_context: 16,
+            recurrent_edges: 192,
+            ..Default::default()
+        })
+        .unwrap();
+    let requested = parent.brain.neural_allocation().unwrap();
+    let mut raw = serde_json::to_value(parent.brain.construction.maternal_architecture).unwrap();
+    raw["motor_head_width"] = serde_json::json!(224);
+    let c = &mut parent.brain.construction;
+    c.maternal_architecture = serde_json::from_value(raw).unwrap();
+    c.paternal_architecture = c.maternal_architecture;
+    for slots in [1024, 900, 400, 53, 4, 1, 0] {
+        let count = alife_core::MAX_VNEXT_SPARSE_EDGES - slots;
+        parent.brain.construction.inherited_wiring = Some(Box::new(InheritedNeuralWiring {
+            dendritic_branches: Default::default(),
+            vnext_config: Default::default(),
+            vnext_sparse_edges: (0..count as u32)
+                .map(|source| SparseNeuralEdge { source, target: 1500, route: 1, weight: 0.25 })
+                .collect(),
+        }));
+        let child = CreatureGenome::reproduce_with_mutation(&parent, &parent, 146, false).unwrap();
+        assert_eq!(child.brain.neural_allocation().unwrap(), requested);
+        assert_eq!(child.brain.construction.maternal_architecture.motor_head_width(), 224);
+        let expressed = child.express().unwrap().brain_genome;
+        let a = expressed.neural_allocation;
+        let width = expressed.cognitive_architecture().motor_head_width();
+        let used = (a.sensory * 2 - a.association + a.working_context * 2 + a.recurrent_edges) as usize
+            + 2 * usize::from(width - 8);
+        assert_eq!(used, slots.min(704));
+        assert_eq!(expressed.inherited_wiring.unwrap().vnext_sparse_edges.len(), count);
+    }
+}

@@ -19,6 +19,47 @@ impl Default for GpuDevelopmentalPlasticity {
 }
 
 impl GpuDevelopmentalPlasticity {
+    // Count, three rate ceilings, age and architecture per route, two global gains.
+    pub(crate) const fn payload_words(routes: usize) -> usize {
+        6 + 2 * routes
+    }
+
+    /// Architecturally determined gains apply even before a host has supplied
+    /// its first age update. Keep them out of the saved receptor ABI.
+    pub(crate) fn for_phenotype(phenotype: &BrainPhenotype) -> Self {
+        let count = phenotype.projections().len();
+        let mut words = vec![1.0_f32.to_bits(); Self::payload_words(count)];
+        words[0] = count as u32;
+        let plan = phenotype.cognitive_architecture();
+        for (index, projection) in phenotype.projections().iter().enumerate() {
+            words[4 + count + index] =
+                plan.regional_learning_gain(projection.source_lobe(), projection.target_lobe()).to_bits();
+        }
+        words[4 + count * 2] = plan
+            .regional_learning_gain(alife_core::LobeKind::ActionPlanning, alife_core::LobeKind::ActionPlanning)
+            .to_bits();
+        words[5 + count * 2] = plan.replay_learning_gain().to_bits();
+        Self { periods: None, phenotype_hash: Some(phenotype.phenotype_hash()), words }
+    }
+
+    /// CPU counterpart of developmental_plasticity_rate in closed_loop_abi.
+    /// Lanes 1, 2, and 3 hold waking, replay, and normalization ceilings.
+    pub fn effective_rate(&self, rate: f32, recurrent_route: Option<u16>, lane: usize) -> f32 {
+        let count = self.words[0] as usize;
+        if count == 0 {
+            return rate;
+        }
+        let value = |index: usize| f32::from_bits(self.words[index]);
+        let (capped, gain) = if let Some(route) = recurrent_route {
+            let route = usize::from(route);
+            ((rate * value(4 + route)).min(value(lane)), value(4 + count + route))
+        } else {
+            (rate, value(4 + count * 2))
+        };
+        let replay = if lane == 2 { value(5 + count * 2) } else { 1.0 };
+        (capped * gain * replay).min(1.0)
+    }
+
     /// Refresh only when open periods or inherited ceilings change, not when age increments.
     pub fn update(
         &mut self,
@@ -39,9 +80,7 @@ impl GpuDevelopmentalPlasticity {
         {
             return Ok(false);
         }
-        let count = phenotype.projections().len();
-        let mut words = vec![1.0_f32.to_bits(); 4 + count];
-        words[0] = u32::try_from(count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+        let mut words = Self::for_phenotype(phenotype).words;
         words[1..4].copy_from_slice(&ceilings);
         // Route indices are canonical dense identities, unlike packed synapse spans.
         for (index, projection) in phenotype.projections().iter().enumerate() {
@@ -62,7 +101,8 @@ impl GpuDevelopmentalPlasticity {
         Ok(true)
     }
 
-    /// Exact transient GPU payload: route count, three ceilings, then route multipliers.
+    /// Route count, three ceilings, one age multiplier per route, one
+    /// architectural gain per route, decoder gain, then replay gain.
     pub fn words(&self) -> &[u32] {
         &self.words
     }

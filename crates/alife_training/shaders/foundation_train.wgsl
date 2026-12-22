@@ -24,6 +24,7 @@ const DECODER_ACTION_CANDIDATE:u32 = 1u;
 const DECODER_SPEECH_PAYLOAD:u32 = 3u;
 const VNEXT_FLAG_SILENT_INNER_SPEECH:u32 = 2u;
 const VNEXT_FLAG_KV_SCRATCHPAD:u32 = 4u;
+const VNEXT_FLAG_CONSEQUENCE_ROLLOUT:u32 = 8u;
 const VNEXT_FLAG_SPARSE_EDGES:u32 = 16u;
 const VNEXT_FLAG_LEXICAL_MIRROR:u32 = 64u;
 const VNEXT_KV_LEN:u32 = 256u;
@@ -438,6 +439,63 @@ fn forward_candidate_logits(@builtin(global_invocation_id) gid:vec3<u32>) {
   }
 }
 
+// Two four-word records per tick after the room's cognitive readouts.
+// Zero is the empty candidate sentinel. The output buffer starts cleared.
+fn consequence_base(b:u32, tick:u32) -> u32 {
+  return b * h(85u) + h(59u) + h(5u) * h(51u) + tick * 8u;
+}
+
+@compute @workgroup_size(1)
+fn forward_consequence_rollout(@builtin(global_invocation_id) gid:vec3<u32>) {
+  let tick = gid.x;
+  let b = gid.y;
+  let gain = bitcast<f32>(h(88u));
+  if (b >= batch_size() || tick >= room_ticks(b) || gain == 0.0 || h(1u) < 968u) { return; }
+  let logits = b * h(85u) + h(28u) + tick * h(51u);
+  var best = 0xffffffffu;
+  var second = 0xffffffffu;
+  var first_score = 0.0;
+  var second_score = 0.0;
+  for (var c = 0u; c < h(51u); c++) {
+    if (candidate_field(b, tick, c, 0u) == 0u) { continue; }
+    let score = load_output_f32(logits + c);
+    if (!finite(score)) { return; }
+    if (best == 0xffffffffu || score > first_score) {
+      second = best;
+      second_score = first_score;
+      best = c;
+      first_score = score;
+    } else if (second == 0xffffffffu || score > second_score) {
+      second = c;
+      second_score = score;
+    }
+  }
+  let threshold = bitcast<f32>(h(89u));
+  if (threshold > 0.0 && (second == 0xffffffffu || first_score - second_score >= threshold)) { return; }
+  let act = b * h(83u) + h(22u) + (tick + 1u) * h(4u) * h(1u);
+  for (var k = 0u; k < 2u; k++) {
+    let c = select(best, second, k == 1u);
+    if (c == 0xffffffffu) { continue; }
+    var dots = vec3<f32>(0.0);
+    for (var lane = 0u; lane < 24u; lane++) {
+      let f = candidate_input(b, tick, c, lane);
+      dots += vec3<f32>(load_state_f32(act + 896u + lane), load_state_f32(act + 920u + lane),
+                        load_state_f32(act + 944u + lane)) * f;
+    }
+    let predictions = tanh(dots * 0.25);
+    let delta = gain * (predictions.z - predictions.y - predictions.x);
+    let adjusted = load_output_f32(logits + c) + delta;
+    if (!finite(adjusted)) { continue; }
+    store_output_f32(logits + c, adjusted);
+    let base = consequence_base(b, tick) + k * 4u;
+    output_words[base] = c + 1u;
+    let slopes = vec3<f32>(-0.25, -0.25, 0.25) * gain * (vec3<f32>(1.0) - predictions * predictions);
+    for (var group = 0u; group < 3u; group++) {
+      store_output_f32(base + 1u + group, slopes[group]);
+    }
+  }
+}
+
 @compute @workgroup_size(1)
 fn forward_speech_logits(@builtin(global_invocation_id) gid:vec3<u32>) {
   let tick = gid.x;
@@ -552,6 +610,18 @@ fn seed_candidate_activation_gradients(@builtin(global_invocation_id) gid:vec3<u
     for (var candidate = 0u; candidate < h(51u); candidate++) {
       if (candidate_field(b, tick, candidate, 0u) == 0u || candidate_field(b, tick, candidate, 1u) != synapse_word(synapse, 5u)) { continue; }
       gradient += candidate_adjoint(b, tick, candidate) * candidate_input(b, tick, candidate, synapse_word(synapse, 6u)) * effective_weight(b, tick, synapse);
+    }
+  }
+  if ((vnext_flags() & VNEXT_FLAG_CONSEQUENCE_ROLLOUT) != 0u && neuron >= 896u && neuron < 968u) {
+    let group = (neuron - 896u) / 24u;
+    let lane = (neuron - 896u) % 24u;
+    for (var k = 0u; k < 2u; k++) {
+      let base = consequence_base(b, tick) + k * 4u;
+      let stored = output_words[base];
+      if (stored == 0u) { continue; }
+      let candidate = stored - 1u;
+      gradient += candidate_adjoint(b, tick, candidate) * load_output_f32(base + 1u + group)
+          * candidate_input(b, tick, candidate, lane);
     }
   }
   let index = b * h(84u) + h(24u) + (tick + 1u) * h(4u) * h(1u) + neuron;

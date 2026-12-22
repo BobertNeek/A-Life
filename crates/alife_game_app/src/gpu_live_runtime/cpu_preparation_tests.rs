@@ -58,7 +58,7 @@ impl OwnerFixture {
             draft.grounded_object_slots().to_vec(),
         )
         .unwrap();
-        let memory = GpuLiveBrainRuntime::new_memory_sidecar(organism, draft.sensor_profile()).unwrap();
+        let memory = GpuLiveBrainRuntime::new_memory_sidecar(organism, &phenotype).unwrap();
         let topology = TopologySidecar::new_profiled(
             organism,
             draft.profile_provenance().identity(),
@@ -79,7 +79,7 @@ impl OwnerFixture {
             false,
         )
         .unwrap();
-        let source = grounded_semantic_state_from_draft(&draft).unwrap();
+        let source = grounded_semantic_state_from_draft(&draft, &predictor).unwrap();
         let target = SemanticStateVector::new(vec![0.8; source.len()]).unwrap();
         let receipt = PredictionTargetReceipt::for_successor(
             organism,
@@ -110,6 +110,7 @@ impl OwnerFixture {
                         retained_ticks: (owner % 7) as u16 + 2,
                         ..HysteresisState::default()
                     },
+                    context_limits: ActiveContextLimits::for_brain(&phenotype),
                     policy: AttentionSelectionPolicy {
                         focal_capacity: 1,
                         protected_minimum: 1,

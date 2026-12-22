@@ -198,11 +198,103 @@ pub fn create_canonical_new_game_with_n2048_checkpoint(
     config: &CanonicalNewGameConfig,
     inputs: &alife_core::PhenotypeCompilerInputs,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    if foundation.is_n2048_experimental_graph() {
-        return create_canonical_new_game_with_n2048_experimental_candidate(config, foundation);
+    create_canonical_new_game_with_n2048_germline(config, inputs, None, None)
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointBrain<'a> {
+    source: &'a alife_core::BrainGenome,
+    donor: Option<&'a alife_core::CreatureGenome>,
+    wiring: Option<&'a alife_core::dendritic::InheritedNeuralWiring>,
+}
+
+impl CheckpointBrain<'_> {
+    fn bind(
+        self,
+        mut genome: alife_core::CreatureGenome,
+        foundation: &FoundationWeightAsset,
+    ) -> Result<alife_core::CreatureGenome, ScaffoldContractError> {
+        let Self { source, donor, wiring } = self;
+        if source.brain_class_id != BrainCapacityClass::N2048_ID {
+            return Err(ScaffoldContractError::IncompatibleGeneticClass);
+        }
+        if !foundation.is_n2048_experimental_graph() {
+            genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
+        }
+        if let Some(donor) = donor {
+            genome.brain = donor.brain.clone();
+            // Together these loci determine the number of active receptors.
+            genome.body.sensory_acuity = donor.body.sensory_acuity;
+            // These three predispositions feed the neural decoder directly.
+            // Leave the new body's endocrine and social dispositions alone.
+            genome.predisposition.reflex_strength = donor.predisposition.reflex_strength;
+            genome.predisposition.food_attraction = donor.predisposition.food_attraction;
+            genome.predisposition.hazard_aversion = donor.predisposition.hazard_aversion;
+            // Birth seed selects which homolog supplies linked layouts
+            // and decoder policies. Keep the founder's selected copy.
+            if (donor.conception_seed ^ genome.conception_seed) & 1 != 0 {
+                let c = &mut genome.brain.construction;
+                std::mem::swap(&mut c.maternal_architecture, &mut c.paternal_architecture);
+                std::mem::swap(&mut c.maternal_learning, &mut c.paternal_learning);
+            }
+        } else {
+            genome.brain.inherit_allocation(source.neural_allocation)?;
+            genome.inherit_receptor_counts(&source.sensor_layout)?;
+            // Preserve the ordinary two founder copies when they already
+            // express the requested value. An expressed-only handoff
+            // cannot tell us which other allele combinations produced it.
+            let set = |gene: &mut alife_core::ContinuousLocus, value: f32| -> Result<(), ScaffoldContractError> {
+                if gene.expressed()? != value {
+                    *gene = alife_core::ContinuousLocus::mean(value, value)?;
+                }
+                Ok(())
+            };
+            set(&mut genome.predisposition.reflex_strength, source.innate_priority.reflex_strength)?;
+            set(&mut genome.predisposition.food_attraction, source.innate_priority.food_attraction)?;
+            set(&mut genome.predisposition.hazard_aversion, source.innate_priority.hazard_aversion)?;
+            let masks = &source.plasticity_mask.projection_masks;
+            if let Some(first) = masks.first() {
+                if masks.iter().all(|m| {
+                    m.learning_rate_scale == first.learning_rate_scale
+                        && m.plasticity_enabled == (first.learning_rate_scale.raw() > 0.0)
+                }) {
+                    set(&mut genome.brain.plasticity, first.learning_rate_scale.raw())?;
+                }
+            }
+            let inherited = &mut genome.brain.construction;
+            inherited.maternal_architecture = *source.cognitive_architecture();
+            inherited.paternal_architecture = *source.cognitive_architecture();
+            inherited.maternal_learning = *source.plasticity_parameters();
+            inherited.paternal_learning = *source.plasticity_parameters();
+            inherited.maternal_distance_gain = source.procedural_distance_gain;
+            inherited.paternal_distance_gain = source.procedural_distance_gain;
+        }
+        let inherited = &mut genome.brain.construction;
+        let count = wiring.map_or(0, |w| w.dendritic_branches.branches().len());
+        inherited.n2048_germline_branches =
+            Some(u16::try_from(count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?);
+        inherited.inherited_wiring = wiring.cloned().map(Box::new);
+        genome.bind_newborn_foundation()
     }
+}
+
+/// Preserve both homologs when the donor is available. Older checkpoints may
+/// only supply expressed compiler inputs and a separate V11 wiring asset.
+pub fn create_canonical_new_game_with_n2048_germline(
+    config: &CanonicalNewGameConfig,
+    inputs: &alife_core::PhenotypeCompilerInputs,
+    donor: Option<&alife_core::CreatureGenome>,
+    wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    let foundation = inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
     validate_n2048_inputs(config, foundation)?;
+    let source = inputs.genome();
+    let wiring = source.inherited_wiring.as_deref().or(wiring);
+    if let Some(donor) = donor {
+        if donor.express()?.brain_genome != *source {
+            return Err(ScaffoldContractError::IncompatibleGeneticClass);
+        }
+    }
     create_new_game_with_identity_and_research(
         config,
         foundation,
@@ -210,7 +302,7 @@ pub fn create_canonical_new_game_with_n2048_checkpoint(
         false,
         1,
         FreshRecoveryResearch::None,
-        Some(inputs.genome().seeds.sensor_layout_seed),
+        Some(CheckpointBrain { source, donor, wiring }),
         true,
     )
 }
@@ -354,7 +446,7 @@ fn create_new_game_with_identity_and_research(
     training_group: bool,
     first_organism_id: u64,
     recovery_research: FreshRecoveryResearch,
-    sensor_layout_seed: Option<u64>,
+    checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let manifest = foundation.manifest();
@@ -418,7 +510,9 @@ fn create_new_game_with_identity_and_research(
         }
         if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
             genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
-            genome.n2048_sensor_layout_seed = sensor_layout_seed;
+            if let Some(origin) = checkpoint {
+                genome = origin.bind(genome, foundation)?;
+            }
         }
         let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;

@@ -327,6 +327,50 @@ pub struct CognitiveContinuationV1 {
     pub uncertainty: NormalizedScalar,
 }
 
+impl CognitiveCandidateInput {
+    /// The trained readout has thirteen addressed position, velocity and
+    /// drive inputs. Extra targets participate in prediction error, learning,
+    /// and the continuation summary. They must never displace the five
+    /// context fields or be confused with the trained input coordinates.
+    pub fn decoder_values(&self, forecast_enabled: bool) -> Result<[f32; 18], ScaffoldContractError> {
+        let forecast = &self.prediction.predicted_successor;
+        if forecast.len() != self.prediction.source_state.len()
+            || forecast.is_empty()
+            || forecast.len() > MAX_SEMANTIC_STATE_VALUES
+            || forecast.iter().any(|x| !(0.0..=1.0).contains(x))
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let mut values = [0.0; 18];
+        if forecast_enabled {
+            let count = forecast.len().min(13);
+            values[..count].copy_from_slice(&forecast[..count]);
+        }
+        values[13] = self.concept_match.raw();
+        values[14] = self.gap_match.raw();
+        values[15] = self.prior_residual.raw();
+        if forecast_enabled && self.forecast_available {
+            values[16] = 1.;
+            if let Some(next) = self.continuation.as_ref() {
+                let prediction = &next.prediction;
+                if prediction.predicted_successor.len() != forecast.len() || prediction.source_state.values != *forecast
+                {
+                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
+                }
+                let change = prediction
+                    .predicted_successor
+                    .iter()
+                    .zip(forecast)
+                    .map(|(next, previous)| (next - previous).abs())
+                    .sum::<f32>()
+                    / forecast.len() as f32;
+                values[17] = change * (1. - next.uncertainty.raw());
+            }
+        }
+        Ok(values)
+    }
+}
+
 impl Validate for CognitiveCandidateInput {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if usize::from(self.candidate_index) >= MAX_ACTION_CANDIDATES {

@@ -469,6 +469,10 @@ fn encode_genome(d: &mut CanonicalDigestBuilder, g: &BrainGenome) -> Result<(), 
     ] {
         d.write_u64(seed);
     }
+    g.neural_allocation.write_canonical(d);
+    if let Some(wiring) = &g.inherited_wiring {
+        wiring.write_canonical(d)?;
+    }
     match &g.lobe_ratios {
         LobeRatioPlan::ClassDefault => d.write_u8(0),
         LobeRatioPlan::RegistryRef(r) => {

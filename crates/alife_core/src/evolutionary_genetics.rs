@@ -335,6 +335,17 @@ fn is_legacy_turnover_rate(value: &f32) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrainConstructionChromosome {
+    /// Present for fresh N2048 V1 founders and inherited by their descendants.
+    /// This is a size constraint on immutable topology, never acquired state.
+    /// Absent in earlier genomes so they re-express with their original layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n2048_germline_branches: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
+    /// Opt-in independent storage gene. Log2 encoding allows small relative
+    /// changes across the whole bank range. Legacy crosses consume no draw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episodic_capacity_log2: Option<ContinuousLocus>,
     /// Whole, linked birth-prior alleles; absent legacy values are identity gain.
     /// They never contain or rewrite acquired neural weights.
     #[serde(
@@ -356,6 +367,9 @@ pub struct BrainConstructionChromosome {
 impl Default for BrainConstructionChromosome {
     fn default() -> Self {
         Self {
+            n2048_germline_branches: None,
+            inherited_wiring: None,
+            episodic_capacity_log2: None,
             maternal_distance_gain: 1.0,
             paternal_distance_gain: 1.0,
             maternal_architecture: crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
@@ -366,10 +380,40 @@ impl Default for BrainConstructionChromosome {
     }
 }
 impl BrainConstructionChromosome {
+    fn memory_locus(capacity: u32) -> Result<ContinuousLocus, ScaffoldContractError> {
+        let value = (capacity as f32).log2();
+        ContinuousLocus::with_bounds(
+            value,
+            value,
+            (crate::MEMORY_RECALL_TOP_K as f32).log2(),
+            (crate::MEMORY_BANK_MAX_CAPACITY as f32).log2(),
+            0.5,
+        )
+    }
+
+    pub fn set_episodic_capacity(&mut self, capacity: u32) -> Result<(), ScaffoldContractError> {
+        self.episodic_capacity_log2 = Some(Self::memory_locus(capacity)?);
+        Ok(())
+    }
+
+    pub fn episodic_capacity(&self) -> Result<u32, ScaffoldContractError> {
+        match self.episodic_capacity_log2 {
+            None => Ok(crate::NeuralAllocationV1::default().episodic_capacity),
+            Some(locus) => {
+                let reference = Self::memory_locus(256)?;
+                if locus.lower != reference.lower || locus.upper != reference.upper {
+                    return Err(ScaffoldContractError::InvalidGeneticBounds);
+                }
+                Ok((f64::from(locus.expressed()?).exp2().round() as u32).min(crate::MEMORY_BANK_MAX_CAPACITY as u32))
+            }
+        }
+    }
+
     fn is_default(&self) -> bool {
         self == &Self::default()
     }
     fn validate(&self) -> Result<(), ScaffoldContractError> {
+        self.episodic_capacity()?;
         crate::genome::validate_distance_gain(self.maternal_distance_gain)?;
         crate::genome::validate_distance_gain(self.paternal_distance_gain)?;
         self.maternal_architecture.validate_contract()?;
@@ -397,6 +441,49 @@ pub struct BrainChromosome {
 }
 
 impl BrainChromosome {
+    /// Bind a checkpoint's expressed allocation to a fresh diploid genotype.
+    /// Neutral loci retain the ordinary founder heterozygosity.
+    pub fn inherit_allocation(&mut self, plan: crate::NeuralAllocationV1) -> Result<(), ScaffoldContractError> {
+        use crate::NeuralAllocationV1 as A;
+        plan.validate_for_class(self.expressed_brain_class()?)?;
+        if plan.episodic_capacity != A::default().episodic_capacity {
+            self.construction.set_episodic_capacity(plan.episodic_capacity)?;
+        }
+        for (gene, count, low, high, limit) in [
+            (&mut self.sensory_lobe_ratio, plan.sensory, 0.20, 0.23, A::SITES_PER_REGION),
+            (&mut self.association_lobe_ratio, plan.association, 0.26, 0.30, A::SITES_PER_REGION),
+            (&mut self.working_memory_ratio, plan.working_context, 0.10, 0.13, A::SITES_PER_REGION),
+            (&mut self.connectivity_density, plan.recurrent_edges, 0.45, 0.52, A::DENSITY_EDGES),
+        ] {
+            if count != 0 {
+                let fraction = (f32::from(count.unsigned_abs()) - 0.5) / f32::from(limit);
+                let value = if count > 0 { high + fraction * (1.0 - high) } else { low * (1.0 - fraction) };
+                *gene = ContinuousLocus::mean(value, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn neural_allocation(&self) -> Result<crate::NeuralAllocationV1, ScaffoldContractError> {
+        use crate::NeuralAllocationV1 as A;
+        let mut plan = A { episodic_capacity: self.construction.episodic_capacity()?, ..A::default() };
+        if self.construction.n2048_germline_branches.is_some() {
+            // Each ancestral homolog already encodes the trained allocation.
+            // Only the excess on each side is recruitment or withdrawal.
+            let change = |gene: ContinuousLocus, low: f32, high: f32, limit: i16| {
+                let dose = |v: f32| if v < low { (v - low) / low } else { (v - high).max(0.0) / (1.0 - high) };
+                let value = dose(gene.maternal)
+                    .mul_add(gene.maternal_weight, dose(gene.paternal) * (1.0 - gene.maternal_weight));
+                (value * f32::from(limit)).abs().ceil().copysign(value) as i16
+            };
+            plan.sensory = change(self.sensory_lobe_ratio, 0.20, 0.23, A::SITES_PER_REGION);
+            plan.association = change(self.association_lobe_ratio, 0.26, 0.30, A::SITES_PER_REGION);
+            plan.working_context = change(self.working_memory_ratio, 0.10, 0.13, A::SITES_PER_REGION);
+            plan.recurrent_edges = change(self.connectivity_density, 0.45, 0.52, A::DENSITY_EDGES);
+        }
+        plan.validate_for_class(self.expressed_brain_class()?)?;
+        Ok(plan)
+    }
     pub fn expressed_brain_class(&self) -> Result<BrainClassId, ScaffoldContractError> {
         match self.brain_class.expressed() {
             DiscreteExpression::Single(class_id) => {
@@ -411,6 +498,21 @@ impl BrainChromosome {
 impl Validate for BrainChromosome {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.construction.validate()?;
+        if let Some(wiring) = &self.construction.inherited_wiring {
+            let required =
+                self.construction.n2048_germline_branches.ok_or(ScaffoldContractError::IncompatibleGeneticClass)?;
+            wiring.validate(self.expressed_brain_class()?, required)?;
+            if wiring.dendritic_branches.branches().len() != usize::from(required) {
+                return Err(ScaffoldContractError::IncompatibleGeneticClass);
+            }
+        }
+        if let Some(required) = self.construction.n2048_germline_branches {
+            if self.expressed_brain_class()? != BrainCapacityClass::N2048_ID
+                || usize::from(required) > crate::dendritic::MAX_DENDRITIC_BRANCHES
+            {
+                return Err(ScaffoldContractError::IncompatibleGeneticClass);
+            }
+        }
         BrainCapacityClass::production_for_id(self.brain_class.maternal.value)?;
         BrainCapacityClass::production_for_id(self.brain_class.paternal.value)?;
         self.expressed_brain_class()?;
@@ -837,6 +939,9 @@ impl CreatureGenome {
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
+        if asset.manifest().foundation_id() == crate::FoundationId::N2048_V1 {
+            self.brain.construction.n2048_germline_branches.get_or_insert(0);
+        }
         self.n2048_foundation_candidate = Some(asset);
         self.n2048_sensor_layout_seed = None;
         self.validate_contract()?;
@@ -909,6 +1014,7 @@ impl CreatureGenome {
             },
             brain: BrainChromosome {
                 construction: BrainConstructionChromosome {
+                    n2048_germline_branches: (class == BrainCapacityClass::N2048_ID).then_some(0),
                     maternal_distance_gain: 6.0,
                     paternal_distance_gain: 6.0,
                     ..BrainConstructionChromosome::default()
@@ -1216,13 +1322,21 @@ impl CreatureGenome {
             )?);
             genome.validate_contract()?;
         }
-        if let Some(asset) = genome
+        genome.bind_newborn_foundation()
+    }
+
+    /// Rebind a newly conceived or deliberately edited genome to its exact
+    /// N2048 V1 weight coordinates. Never use to reinterpret a living brain.
+    /// An incompatible layout, address map, codebook or weight is an error.
+    pub fn bind_newborn_foundation(mut self) -> Result<Self, ScaffoldContractError> {
+        self.validate_contract()?;
+        if let Some(asset) = self
             .n2048_foundation_candidate
             .as_ref()
             .filter(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
         {
-            let newborn = genome.express()?;
-            let development = crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
+            let newborn = self.express()?;
+            let development = crate::DevelopmentState::new(self.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
             let capacity = BrainCapacityClass::n2048();
             let profile = asset.manifest().sensor_profile();
             if crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
@@ -1247,12 +1361,13 @@ impl CreatureGenome {
                     development,
                     rebound.clone(),
                 )?;
-                genome.n2048_foundation_candidate = Some(rebound);
-                genome.validate_contract()?;
+                self.n2048_foundation_candidate = Some(rebound);
+                self.validate_contract()?;
             }
         }
-        Ok(genome)
+        Ok(self)
     }
+
     pub fn express(&self) -> Result<CreaturePhenotype, ScaffoldContractError> {
         self.validate_contract()?;
         let body = express_body(&self.body)?;
@@ -1552,12 +1667,23 @@ fn express_brain_genome(
         genome.seeds.sensor_layout_seed = seed;
     }
     let construction = &source.brain.construction;
+    genome.neural_allocation = source.brain.neural_allocation()?;
+    genome.inherited_wiring = construction.inherited_wiring.clone();
     genome.procedural_distance_gain = (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
-    let architecture = construction.maternal_architecture.map_inherited_parameters(
-        &construction.paternal_architecture,
-        brain_class_id,
-        |a, b, _, _| Ok((a + b) * 0.5),
-    )?;
+    let (layout, other) = if source.conception_seed & 1 == 0 {
+        (&construction.maternal_architecture, &construction.paternal_architecture)
+    } else {
+        (&construction.paternal_architecture, &construction.maternal_architecture)
+    };
+    let architecture = layout.map_inherited_parameters(other, brain_class_id, |a, b, _, _| Ok((a + b) * 0.5))?;
+    let architecture = match construction.n2048_germline_branches {
+        Some(required) => architecture.fit_n2048_germline(
+            required,
+            construction.inherited_wiring.as_ref().map_or(0, |w| w.vnext_sparse_edges.len()),
+            &mut genome.neural_allocation,
+        )?,
+        None => architecture,
+    };
     // Sleep maturation and the biological sleep-pressure setpoint are distinct.
     let sleep_threshold = (architecture.sleep_trigger_threshold()
         + (chemistry.sleep_threshold - ContinuousLocus::midpoint_value(0.72, 0.80)))
@@ -1624,44 +1750,33 @@ fn express_brain_genome(
     let receptor_sensitivity = source.brain.receptor_sensitivity.expressed()?;
     let sensor_gate = (development.sensor_activation_maturation.raw() * 100.0).round() as u8;
     genome.sensor_layout = SensorLayoutGene {
-        channels: vec![
-            SensorChannelGene {
-                kind: SensorChannelKind::Interoception,
-                receptor_count: scaled_receptor_count(16, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::InteroceptiveMotivational,
-                enabled_at_maturation: 0,
-            },
-            SensorChannelGene {
-                kind: SensorChannelKind::Vision,
-                receptor_count: scaled_receptor_count(64, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::PerceptualIntegration,
-                enabled_at_maturation: sensor_gate,
-            },
-            SensorChannelGene {
-                kind: SensorChannelKind::Hearing,
-                receptor_count: scaled_receptor_count(32, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::PerceptualIntegration,
-                enabled_at_maturation: sensor_gate,
-            },
-            SensorChannelGene {
-                kind: SensorChannelKind::Touch,
-                receptor_count: scaled_receptor_count(24, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::PerceptualIntegration,
-                enabled_at_maturation: sensor_gate,
-            },
-            SensorChannelGene {
-                kind: SensorChannelKind::Smell,
-                receptor_count: scaled_receptor_count(16, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::PerceptualIntegration,
-                enabled_at_maturation: sensor_gate,
-            },
-            SensorChannelGene {
-                kind: SensorChannelKind::Proprioception,
-                receptor_count: scaled_receptor_count(26, body.sensory_acuity, receptor_sensitivity),
-                target_lobe: LobeKind::PerceptualIntegration,
-                enabled_at_maturation: 0,
-            },
-        ],
+        channels: BIRTH_RECEPTORS
+            .iter()
+            .map(|&(kind, base)| {
+                let internal = kind == SensorChannelKind::Interoception;
+                // The body determines general sensory gain. High neural sensitivity
+                // alone can expose all internal signals, even with poor vision.
+                let minimum = if internal && construction.n2048_germline_branches.is_some() {
+                    interoceptive_minimum(receptor_sensitivity)
+                } else {
+                    1
+                };
+                SensorChannelGene {
+                    kind,
+                    receptor_count: scaled_receptor_count(base, body.sensory_acuity, receptor_sensitivity).max(minimum),
+                    target_lobe: if internal {
+                        LobeKind::InteroceptiveMotivational
+                    } else {
+                        LobeKind::PerceptualIntegration
+                    },
+                    enabled_at_maturation: if internal || kind == SensorChannelKind::Proprioception {
+                        0
+                    } else {
+                        sensor_gate
+                    },
+                }
+            })
+            .collect(),
     };
     let lobe_gate = (development.lobe_activation_maturation.raw() * 100.0).round() as u8;
     let puberty_gate = ((development.puberty_tick.raw() as f64 / f64::from(development.maturation_duration_ticks))
@@ -1780,6 +1895,91 @@ fn append_starter_tokens(
         output.push(LanguageTokenId::new(*raw)?);
     }
     Ok(())
+}
+
+const INTERNAL_CHANNELS: usize = crate::DriveSnapshot::CHANNEL_COUNT + EndocrineSnapshot::CHANNEL_COUNT;
+
+fn interoceptive_minimum(sensitivity: f32) -> u16 {
+    // The original sixteen trained addresses remain in place at every dose.
+    16.max((INTERNAL_CHANNELS as f32 * sensitivity).round() as u16)
+}
+
+const BIRTH_RECEPTORS: [(SensorChannelKind, u16); 6] = [
+    (SensorChannelKind::Interoception, 16),
+    (SensorChannelKind::Vision, 64),
+    (SensorChannelKind::Hearing, 32),
+    (SensorChannelKind::Touch, 24),
+    (SensorChannelKind::Smell, 16),
+    (SensorChannelKind::Proprioception, 26),
+];
+
+impl CreatureGenome {
+    /// Recover the shared gain of a six-channel birth from an expressed-only
+    /// handoff. Each rounded count specifies an interval of possible gains.
+    /// A custom encoder or five-channel scaffold has no such inverse.
+    pub fn inherit_receptor_counts(&mut self, layout: &SensorLayoutGene) -> Result<(), ScaffoldContractError> {
+        let channels = &layout.channels;
+        if channels.len() != BIRTH_RECEPTORS.len()
+            || !channels.iter().zip(BIRTH_RECEPTORS).all(|(c, (kind, _))| c.kind == kind)
+        {
+            return Ok(());
+        }
+        let acuity = self.body.sensory_acuity.expressed()?;
+        let sensitivity = self.brain.receptor_sensitivity.expressed()?;
+        let mut low = 0.5_f32;
+        let mut high = 1.5_f32;
+        let matches = |a, s| {
+            channels.iter().zip(BIRTH_RECEPTORS).all(|(c, (kind, base))| {
+                let count = scaled_receptor_count(base, a, s);
+                if kind == SensorChannelKind::Interoception {
+                    count.max(interoceptive_minimum(s)) == c.receptor_count.max(16)
+                } else {
+                    count == c.receptor_count
+                }
+            })
+        };
+        if matches(acuity, sensitivity) {
+            return Ok(());
+        }
+        for (c, (_, base)) in channels.iter().zip(BIRTH_RECEPTORS).skip(1) {
+            let n = f32::from(c.receptor_count);
+            low = low.max((n - 0.5) / f32::from(base));
+            high = high.min((n + 0.5) / f32::from(base));
+        }
+        // Either the shared gain or neural sensitivity supplied the observed
+        // internal count. Intersect both possibilities with the body limits
+        // and verify the result by forward expression before changing DNA.
+        let n = f32::from(channels[0].receptor_count.max(16));
+        let width = INTERNAL_CHANNELS as f32;
+        let shared_floor = if n == 16. { 0.5 } else { (n - 0.5) / 16. };
+        let top_s = ((n + 0.5) / width).min(1.);
+        let top_sum = (2. * high.min((n + 0.5) / 16.) - 1.).min(top_s + 1.);
+        let mut answer = None;
+        for (min_gain, min_s) in [(low.max(shared_floor), 0.), (low, (n - 0.5) / width)] {
+            let min_sum = (2. * min_gain - 1.).max(min_s);
+            if min_sum >= top_sum || min_s >= top_s {
+                continue;
+            }
+            let sum = (min_sum + top_sum) * 0.5;
+            let lo = min_s.max(sum - 1.);
+            let hi = top_s.min(sum);
+            let s = ((min_sum - acuity).max(min_s) + (top_sum - acuity).min(top_s)) * 0.5;
+            if (0.0..=1.0).contains(&s) && matches(acuity, s) {
+                answer = Some((acuity, s));
+                break;
+            }
+            let s = (lo + hi) * 0.5;
+            if matches(sum - s, s) {
+                answer = Some((sum - s, s));
+            }
+        }
+        let (a, s) = answer.ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        if a != acuity {
+            self.body.sensory_acuity = ContinuousLocus::mean(a, a)?;
+        }
+        self.brain.receptor_sensitivity = ContinuousLocus::mean(s, s)?;
+        Ok(())
+    }
 }
 
 fn scaled_receptor_count(base: u16, acuity: f32, receptor_sensitivity: f32) -> u16 {
@@ -2296,8 +2496,43 @@ fn recombine_brain(
         construction_gamete(&maternal.construction, &mut maternal_selector, context, AlleleSide::Maternal, class)?;
     let (paternal_architecture, paternal_learning, paternal_distance_gain) =
         construction_gamete(&paternal.construction, &mut paternal_selector, context, AlleleSide::Paternal, class)?;
+    let episodic_capacity_log2 =
+        match (maternal.construction.episodic_capacity_log2, paternal.construction.episodic_capacity_log2) {
+            (None, None) => None,
+            (left, right) => {
+                let legacy = BrainConstructionChromosome::memory_locus(256)?;
+                Some(child_continuous(
+                    &left.unwrap_or(legacy),
+                    &right.unwrap_or(legacy),
+                    &mut maternal_selector,
+                    &mut paternal_selector,
+                    context,
+                    chromosome,
+                    99,
+                    None,
+                )?)
+            }
+        };
+    // Addressed wiring segregates as one linked unit. Select without
+    // consuming a draw from any of the remaining chromosome streams.
+    let (left, right) = if maternal_selector.select_maternal_homolog {
+        (&maternal.construction, &paternal.construction)
+    } else {
+        (&paternal.construction, &maternal.construction)
+    };
+    let inherited_wiring = left.inherited_wiring.as_ref().or(right.inherited_wiring.as_ref()).cloned();
+    let n2048_germline_branches = match &inherited_wiring {
+        Some(w) => Some(w.dendritic_branches.branches().len() as u16),
+        None => left
+            .n2048_germline_branches
+            .max(right.n2048_germline_branches)
+            .or_else(|| (class == BrainCapacityClass::N2048_ID).then_some(0)),
+    };
     let result = BrainChromosome {
         construction: BrainConstructionChromosome {
+            n2048_germline_branches,
+            inherited_wiring,
+            episodic_capacity_log2,
             maternal_distance_gain,
             paternal_distance_gain,
             maternal_architecture,
@@ -2470,19 +2705,57 @@ fn construction_gamete(
     (crate::genome::CognitiveArchitectureGenomeParameters, crate::PlasticityGenomeParameters, f32),
     ScaffoldContractError,
 > {
-    let mut index = 64_u16;
-    let mut map = |a, b, lower, upper| {
-        let result =
-            inherited_parameter(a, b, lower, upper, None, selector, context, ChromosomeKind::Brain, index, side);
-        index += 1;
-        result
+    // Keep locus identities stable when the optional memory allele is present.
+    // The extra log-space draw is 98, learning always starts at 81.
+    let reverse = !selector.select_maternal_homolog;
+    let (a, b) = if reverse {
+        (&chromosome.paternal_architecture, &chromosome.maternal_architecture)
+    } else {
+        (&chromosome.maternal_architecture, &chromosome.paternal_architecture)
     };
-    let architecture = chromosome.maternal_architecture.map_inherited_parameters(
-        &chromosome.paternal_architecture,
-        class,
-        &mut map,
+    let mut index = 64_u16;
+    let architecture = a.map_inherited_parameters(b, class, |left, right, lower, upper| {
+        let (left, right) = if reverse { (right, left) } else { (left, right) };
+        let locus = if index == 81 { 98 } else { index };
+        index += 1;
+        inherited_parameter(left, right, lower, upper, None, selector, context, ChromosomeKind::Brain, locus, side)
+    })?;
+    debug_assert_eq!(index, 81 + u16::from(a.has_explicit_memory_bound() || b.has_explicit_memory_bound()));
+    let mut index = 81_u16;
+    let learning = chromosome.maternal_learning.map_inherited_parameters(
+        &chromosome.paternal_learning,
+        |left, right, lower, upper| {
+            let locus = index;
+            index += 1;
+            inherited_parameter(left, right, lower, upper, None, selector, context, ChromosomeKind::Brain, locus, side)
+        },
     )?;
-    let learning = chromosome.maternal_learning.map_inherited_parameters(&chromosome.paternal_learning, &mut map)?;
+    debug_assert_eq!(index, 98);
+    // The selected motor layout and crossed fast-weight bounds can repair
+    // an incompatible draw. Journal only the actual stored substitutions.
+    context.mutations.retain_mut(|record| {
+        if let MutationRecord::Continuous {
+            chromosome: ChromosomeKind::Brain,
+            locus_index,
+            allele,
+            before,
+            after,
+            ..
+        } = record
+        {
+            if *allele != side {
+                return true;
+            }
+            match *locus_index {
+                68 => *after = f32::from(architecture.motor_head_count()),
+                85 => *after = learning.fast_bounds().0,
+                86 => *after = learning.fast_bounds().1,
+                _ => return true,
+            }
+            return *before != *after;
+        }
+        true
+    });
     // Named decoder policies are whole alleles, selected at this linked position.
     let credit_source =
         if selector.select_maternal_homolog { &chromosome.maternal_learning } else { &chromosome.paternal_learning };

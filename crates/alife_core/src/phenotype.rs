@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 mod abi_validation;
+mod allocation;
 mod budgets;
 mod capacity;
 mod compiled;
@@ -26,13 +27,16 @@ mod topology_compile;
 mod weight_edits;
 
 pub use crate::evidence_digest::PhenotypeEvidenceManifest;
+pub use allocation::RecurrentExpression;
 pub use budgets::{CompiledBudgets, GlobalPhenotypeBudgetReceipt, RouteBudgetReceipt};
 pub use capacity::{BrainCapacityClass, BrainExecutionBudget, REQUIRED_GPU_FEATURE_MASK};
 pub use compiled::{
     CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate, NeuronDynamics,
 };
 pub use compiler::PhenotypeCompiler;
-pub use decoder::{AuxiliaryDecoderPlan, CandidateDecoderFamilyPlan, CandidateDecoderPlan};
+pub use decoder::{
+    AuxiliaryDecoderPlan, CandidateDecoderFamilyPlan, CandidateDecoderPlan, FACTORIZED_MOTOR_CHANNEL_COUNT,
+};
 pub use encoder::{SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup};
 pub use genetic_sign::GeneticWeightSignPolicy;
 pub use inputs::{FoundationWeightApplication, PhenotypeCompilerInputs};

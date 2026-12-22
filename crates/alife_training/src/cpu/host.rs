@@ -936,11 +936,7 @@ impl CpuCanonicalHost {
                     neural,
                     activity: CpuActivityState::default(),
                     v11,
-                    memory: MemorySidecarState::new_profiled(
-                        id,
-                        profile,
-                        MemoryBankConfig::new(256, 64, 4, 0.72, Confidence::new(0.)?)?,
-                    )?,
+                    memory: MemorySidecarState::new_profiled(id, profile, MemoryBankConfig::for_newborn(p)?)?,
                     topology: TopologySidecar::new_profiled(id, profile, TopologicalMapConfig::default())?,
                     predictor: predictor_for_phenotype(p)?,
                     sleep: SleepController::new(sleep_consolidation_config_for(p)?)?,
@@ -2257,6 +2253,7 @@ impl CpuCanonicalHost {
                     homeostasis: record.biochemistry().homeostasis,
                     hysteresis: r.hysteresis,
                     policy: attention_selection_policy_for(p),
+                    context_limits: alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(p),
                     neural_receptors: receptors.clone(),
                     receptor_effects: effects,
                 },
@@ -2272,12 +2269,13 @@ impl CpuCanonicalHost {
             let active_selection2327 = prepared.active_approach_opportunity;
             let frame = prepared.frame;
             let recall = prepared.memory_recall;
-            let mut activity = cpu_activity_budget(
+            let mut activity = super::activity::cpu_activity_budget_with_ponder(
                 p,
                 CpuActivityAnchor { frame_digest: frame.frame_digest().0, ..activity_anchor },
                 record.biochemistry().homeostasis.drives.brain_atp,
                 frame.candidates().len() as u32,
                 recall.context().candidates.len() as u32,
+                r.v11.vnext_config().requested_ponder_microsteps(&frame),
             )?;
             if !activity.affordable {
                 return Err(CpuHostError::State("CPU neural work exceeds canonical ATP availability"));
@@ -2399,7 +2397,14 @@ impl CpuCanonicalHost {
             } else {
                 None
             };
-            let mut output = r.neural.advance(founder, context, &effects)?;
+            let mut output = if !r.v11.vnext_sparse_edges().is_empty() || r.v11.vnext_config().is_enabled() {
+                let mut vnext = crate::VNextReplayContext::from_causal_state(&r.v11);
+                let output = r.neural.advance_with_vnext(founder, context, &effects, Some(&mut vnext))?;
+                r.v11.set_vnext_kv_scratchpad(vnext.initial_kv_scratchpad)?;
+                output
+            } else {
+                r.neural.advance(founder, context, &effects)?
+            };
             if let Some(receipt) = &terminal_context2135 {
                 apply_terminal2135(receipt, &mut output.candidate_logits).map_err(CpuHostError::Preparation)?;
             }
@@ -2502,7 +2507,7 @@ impl CpuCanonicalHost {
                 .cloned()
                 .ok_or(CpuHostError::State("missing canonical cognitive context"))?;
             let pre_context = cognitive.clone();
-            let source = grounded_semantic_state_from_frame(&frame)?;
+            let source = grounded_semantic_state_from_frame(&frame, &r.predictor)?;
             let motor_condition = JointMotorCondition::from_bundle(&bundle)?;
             let mut forecast = r.predictor.predict(&source, &motor_condition)?;
             forecast.source_digest = frame.frame_digest().0;
@@ -2557,6 +2562,7 @@ impl CpuCanonicalHost {
                 record.world_entity_id(),
                 &receipt.biology_after,
                 p.sensor_profile(),
+                &r.predictor,
             )?;
             let target = PredictionTargetReceipt::for_successor(
                 id,
@@ -2576,9 +2582,7 @@ impl CpuCanonicalHost {
                 prediction.prediction.category_coverage,
             )?;
             let memory = recall.receipt();
-            let dendritic_work =
-                r.v11.dendritic_branches().branches().iter().map(|b| 1 + b.inputs.len() as u64).sum::<u64>()
-                    * u64::from(activity.microsteps);
+            let dendritic_work = output.dendritic_work;
             let structural_work = r
                 .v11
                 .sparse_spans()

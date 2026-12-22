@@ -128,6 +128,7 @@ impl GpuClosedLoopBackend {
         let mut result = Vec::with_capacity(rows.len());
         for (mut snapshot, ranges, mutable, structural) in rows {
             snapshot.mutable_words = words[mutable].take().ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+            ranges.capture_vnext_kv(&snapshot.mutable_words, &mut snapshot.v11).map_err(map_gpu_contract_error)?;
             if let Some(index) = structural {
                 self.attach_training_structural(
                     &mut snapshot,
@@ -153,6 +154,7 @@ impl GpuClosedLoopBackend {
         self.require_production()?;
         let (mut snapshot, ranges) = self.training_snapshot_metadata(handle, tick)?;
         snapshot.mutable_words = self.read_slot_mutable_words(handle, &ranges)?;
+        ranges.capture_vnext_kv(&snapshot.mutable_words, &mut snapshot.v11).map_err(map_gpu_contract_error)?;
         if self.training_structural_needed(&mut snapshot) {
             let bucket = self
                 .class_buckets

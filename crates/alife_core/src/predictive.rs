@@ -594,6 +594,10 @@ pub struct GroundedSuccessorPredictor {
     semantic_state_count: usize,
     motor_condition_abi: u16,
     learning_rate: f32,
+    /// Absent on legacy records. Do not reinterpret an acquired coefficient
+    /// table when the organism is restored with a larger nominal budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inherited_capacity: Option<u8>,
     rows: Vec<PredictorWeightRow>,
     last_update: Option<PredictionUpdate>,
 }
@@ -618,6 +622,8 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
             motor_condition_abi: u16,
             input_feature_count: Option<usize>,
             learning_rate: f32,
+            #[serde(default)]
+            inherited_capacity: Option<u8>,
             rows: Option<BoundedPredictorRows>,
             weights: Option<EmptyLegacyWeights>,
             #[serde(deserialize_with = "deserialize_optional_prediction_update")]
@@ -636,11 +642,13 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
                     semantic_state_count: wire.semantic_state_count,
                     motor_condition_abi: wire.motor_condition_abi,
                     learning_rate: wire.learning_rate,
+                    inherited_capacity: wire.inherited_capacity,
                     rows: wire.rows.ok_or_else(|| serde::de::Error::custom("missing predictor rows"))?.0,
                     last_update: wire.last_update,
                 }
             }
-            None if wire.semantic_state_abi == 0
+            None if wire.inherited_capacity.is_none()
+                && wire.semantic_state_abi == 0
                 && wire.semantic_state_count == 0
                 && wire.motor_condition_abi == 0
                 && wire.input_feature_count == Some(0)
@@ -675,6 +683,7 @@ impl Default for GroundedSuccessorPredictor {
             semantic_state_count: 0,
             motor_condition_abi: JOINT_MOTOR_CONDITION_ABI_V2,
             learning_rate: DEFAULT_PREDICTOR_LEARNING_RATE,
+            inherited_capacity: None,
             rows: Vec::new(),
             last_update: None,
         }
@@ -694,6 +703,22 @@ pub struct PreparedSuccessorSource {
 }
 
 impl GroundedSuccessorPredictor {
+    pub fn for_newborn(brain: &crate::BrainPhenotype) -> Result<Self, ScaffoldContractError> {
+        let plan = brain.cognitive_architecture();
+        let mut value = Self::with_learning_rate(plan.predictor_learning_rate())?;
+        let capacity = plan.predictor_capacity();
+        value.inherited_capacity = (capacity != 16).then_some(capacity as u8);
+        value.validate_contract()?;
+        Ok(value)
+    }
+
+    pub const fn extra_components(&self) -> u8 {
+        match self.inherited_capacity {
+            Some(n) => n.saturating_sub(16),
+            None => 0,
+        }
+    }
+
     pub fn with_learning_rate(learning_rate: f32) -> Result<Self, ScaffoldContractError> {
         let value = Self { learning_rate, ..Self::default() };
         value.validate_contract()?;
@@ -705,6 +730,7 @@ impl GroundedSuccessorPredictor {
     ) -> Result<PreparedSuccessorSource, ScaffoldContractError> {
         source_state.validate_contract()?;
         if self.schema_version != GROUNDED_PREDICTOR_ABI_VERSION
+            || (self.extra_components() > 0 && source_state.len() != 13 + usize::from(self.extra_components()))
             || (self.semantic_state_abi != 0
                 && (self.semantic_state_abi != source_state.abi_version
                     || self.semantic_state_count != source_state.len()))
@@ -878,8 +904,20 @@ impl GroundedSuccessorPredictor {
         receipt: &PredictionTargetReceipt,
         frozen: &SuccessorPrediction,
     ) -> Result<PredictionUpdate, ScaffoldContractError> {
+        // Bound waking updates and sleep replay identically. Keep the full
+        // forecast. Smaller brains spend each update on the largest errors.
+        let capacity = self.inherited_capacity.map_or(MAX_SUCCESSOR_FEATURES, usize::from);
+        self.observe_bounded(receipt, frozen, capacity)
+    }
+
+    fn observe_bounded(
+        &mut self,
+        receipt: &PredictionTargetReceipt,
+        frozen: &SuccessorPrediction,
+        capacity: usize,
+    ) -> Result<PredictionUpdate, ScaffoldContractError> {
         receipt.validate_contract()?;
-        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) || self.learning_rate == 0.0 {
+        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         self.validate_runtime_shape(&receipt.source_state, &receipt.motor_condition)?;
@@ -899,6 +937,34 @@ impl GroundedSuccessorPredictor {
         let features = predictor_inputs(&receipt.source_state, &receipt.motor_condition);
         let semantic_state_count =
             if self.semantic_state_abi == 0 { receipt.source_state.len() } else { self.semantic_state_count };
+        let mut error = Vec::with_capacity(receipt.target_state.len());
+        let mut squared_error = 0.0;
+        let mut absolute_error = 0.0;
+        for (predicted, target) in prediction.predicted_successor.iter().zip(&receipt.target_state.values) {
+            let difference = *target - *predicted;
+            error.push(difference);
+            squared_error += difference * difference;
+            absolute_error += difference.abs();
+        }
+        let count = receipt.target_state.len() as f32;
+        let update = PredictionUpdate {
+            prediction,
+            target_digest: receipt.target_digest,
+            error,
+            mean_squared_error: squared_error / count,
+            mean_absolute_error: absolute_error / count,
+        };
+        validate_prediction_update(&update, semantic_state_count)?;
+        if self.learning_rate == 0.0 {
+            // A disabled learner still reports the error of its frozen forecast.
+            // It does not acquire rows, consume category slots or overwrite memory.
+            return Ok(update);
+        }
+        let mut outputs = std::array::from_fn::<_, MAX_SUCCESSOR_FEATURES, _>(|i| i);
+        let outputs = &mut outputs[..semantic_state_count];
+        if outputs.len() > capacity {
+            outputs.sort_unstable_by(|&a, &b| update.error[b].abs().total_cmp(&update.error[a].abs()).then(a.cmp(&b)));
+        }
         // Stage only touched and newly admitted weight rows so invalid input or
         // overflow cannot partly allocate categories, change coefficients, or
         // replace the last forecast — without cloning untouched predictor rows.
@@ -940,16 +1006,8 @@ impl GroundedSuccessorPredictor {
         }
         let input_energy = active.iter().map(|(_, value)| value * value).sum::<f32>();
         let normalized_step = self.learning_rate / input_energy.max(f32::EPSILON);
-        let mut error = Vec::with_capacity(receipt.target_state.len());
-        let mut squared_error = 0.0;
-        let mut absolute_error = 0.0;
-        for (output, (predicted, target)) in
-            prediction.predicted_successor.iter().zip(&receipt.target_state.values).enumerate()
-        {
-            let difference = *target - *predicted;
-            error.push(difference);
-            squared_error += difference * difference;
-            absolute_error += difference.abs();
+        for &output in outputs.iter().take(capacity) {
+            let difference = update.error[output];
             for &(ref target_row, input) in &active {
                 let weight = match *target_row {
                     ActiveRow::Existing(slot) => &mut staged_existing[slot].1[output],
@@ -961,15 +1019,6 @@ impl GroundedSuccessorPredictor {
                 }
             }
         }
-        let count = receipt.target_state.len() as f32;
-        let update = PredictionUpdate {
-            prediction,
-            target_digest: receipt.target_digest,
-            error,
-            mean_squared_error: squared_error / count,
-            mean_absolute_error: absolute_error / count,
-        };
-        validate_prediction_update(&update, semantic_state_count)?;
         if usize::from(update.prediction.category_coverage.stored_categorical_keys) > categories {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -1003,6 +1052,7 @@ impl GroundedSuccessorPredictor {
         motor_condition: &JointMotorCondition,
     ) -> Result<(), ScaffoldContractError> {
         if self.schema_version != GROUNDED_PREDICTOR_ABI_VERSION
+            || (self.extra_components() > 0 && source_state.len() != 13 + usize::from(self.extra_components()))
             || self.motor_condition_abi != motor_condition.abi_version
             || (self.semantic_state_abi != 0
                 && (self.semantic_state_abi != source_state.abi_version
@@ -1019,12 +1069,16 @@ impl Validate for GroundedSuccessorPredictor {
         let category_count = self.rows.iter().filter(|row| row.key.is_category()).count();
         if self.schema_version != GROUNDED_PREDICTOR_ABI_VERSION
             || self.motor_condition_abi != JOINT_MOTOR_CONDITION_ABI_V2
+            || self.inherited_capacity.is_some_and(|n| !(8..=MAX_SUCCESSOR_FEATURES).contains(&usize::from(n)))
+            || (self.extra_components() > 0
+                && self.semantic_state_abi != 0
+                && self.semantic_state_count != 13 + usize::from(self.extra_components()))
             || self.rows.len() > MAX_PREDICTOR_ROWS
             || category_count > MAX_PREDICTOR_CATEGORIES
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) || self.learning_rate == 0.0 {
+        if !self.learning_rate.is_finite() || !(0.0..=1.0).contains(&self.learning_rate) {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         if self.semantic_state_abi == 0 {
@@ -1410,7 +1464,47 @@ mod tests {
         let prepared = predictor.prepare_source_state(&source).unwrap();
         let mut forecast = predictor.predict_prepared(&prepared, &source, &condition).unwrap();
         forecast.source_digest = receipt.source_digest;
+        let mut disabled = GroundedSuccessorPredictor::with_learning_rate(0.0).unwrap();
+        let mut limited = predictor.clone();
         let first = predictor.observe_frozen(&receipt, &forecast).unwrap();
+        assert_eq!(first, disabled.observe_bounded(&receipt, &forecast, 2).unwrap());
+        assert!(!disabled.has_acquired_state());
+        assert!(disabled.rows.is_empty());
+        assert_eq!(first, limited.observe_bounded(&receipt, &forecast, 2).unwrap());
+        let limited_forecast = limited.predict(&source, &condition).unwrap();
+        let full_forecast = predictor.predict(&source, &condition).unwrap();
+        assert_eq!(&limited_forecast.predicted_successor[0..2], &[0.0, full_forecast.predicted_successor[1]]);
+        assert_eq!(limited_forecast.predicted_successor[2], 0.0);
+        assert_eq!(limited_forecast.predicted_successor[3], full_forecast.predicted_successor[3]);
+        assert!(limited_forecast.predicted_successor[3] > 0.0);
+        let recovered: GroundedSuccessorPredictor =
+            serde_json::from_str(&serde_json::to_string(&limited).unwrap()).unwrap();
+        assert_eq!(limited, recovered);
+        // Sleep calls observe, while waking decisions use observe_frozen.
+        // The capacity must survive both paths and a save in between.
+        let wide = SemanticStateVector::new(vec![0.5; 13]).unwrap();
+        let wide_receipt = PredictionTargetReceipt::for_successor(
+            OrganismId(1),
+            ExperienceSequenceId(2),
+            ActionId(2),
+            Tick(2),
+            [1, 2, 3, 4],
+            wide.clone(),
+            condition.clone(),
+            SemanticStateVector::new(vec![0.75; 13]).unwrap(),
+        )
+        .unwrap();
+        let mut waking = GroundedSuccessorPredictor { inherited_capacity: Some(8), ..Default::default() };
+        let mut alternative: GroundedSuccessorPredictor =
+            serde_json::from_slice(&serde_json::to_vec(&waking).unwrap()).unwrap();
+        let mut prior = waking.predict(&wide, &condition).unwrap();
+        prior.source_digest = wide_receipt.source_digest;
+        waking.observe_frozen(&wide_receipt, &prior).unwrap();
+        alternative.observe(&wide_receipt).unwrap();
+        assert_eq!(waking, alternative);
+        let predicted = alternative.predict(&wide, &condition).unwrap().predicted_successor;
+        assert!(predicted[..8].iter().all(|v| *v > 0.0));
+        assert_eq!(predicted[8..], [0.0; 5]);
         assert!(predictor.has_acquired_state());
         assert_eq!(predictor.last_update(), Some(&first));
         // Corrupted frozen forecast must leave predictor state completely unchanged.

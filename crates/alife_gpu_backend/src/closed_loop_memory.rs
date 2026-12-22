@@ -375,37 +375,13 @@ impl GpuMemoryContextUpload {
                     .map(|(index, candidate)| {
                         let expected_index =
                             u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-                        if u32::from(candidate.candidate_index) != expected_index
-                            || candidate.prediction.predicted_successor.len() > 13
-                        {
+                        if u32::from(candidate.candidate_index) != expected_index {
                             return Err(GpuClosedLoopError::MalformedUpload);
                         }
-                        let mut values = [0.0_f32; 18];
-                        if forecast_enabled {
-                            for (dst, value) in
-                                values.iter_mut().take(13).zip(candidate.prediction.predicted_successor.iter().copied())
-                            {
-                                *dst = value;
-                            }
-                        }
-                        values[13] = candidate.concept_match.raw();
-                        values[14] = candidate.gap_match.raw();
-                        values[15] = candidate.prior_residual.raw();
+                        let values = candidate
+                            .decoder_values(forecast_enabled)
+                            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
                         let forecast_available = forecast_enabled && candidate.forecast_available;
-                        values[16] = if forecast_available { 1.0 } else { 0.0 };
-                        if forecast_available {
-                            if let Some(next) = candidate.continuation.as_ref() {
-                                let second_step_change = next
-                                    .prediction
-                                    .predicted_successor
-                                    .iter()
-                                    .zip(&next.prediction.source_state.values)
-                                    .map(|(next, previous)| (next - previous).abs())
-                                    .sum::<f32>()
-                                    / next.prediction.source_state.len() as f32;
-                                values[17] = second_step_change * (1.0 - next.uncertainty.raw());
-                            }
-                        }
                         if values.iter().any(|value| !value.is_finite()) {
                             return Err(GpuClosedLoopError::NonFinitePayload);
                         }

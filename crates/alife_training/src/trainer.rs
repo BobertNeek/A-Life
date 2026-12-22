@@ -186,6 +186,7 @@ struct TrainerPipelines {
     forward: wgpu::ComputePipeline,
     forward_kv: wgpu::ComputePipeline,
     candidate_forward: wgpu::ComputePipeline,
+    consequence_forward: wgpu::ComputePipeline,
     speech_forward: wgpu::ComputePipeline,
     seed_candidate: wgpu::ComputePipeline,
     seed_speech: wgpu::ComputePipeline,
@@ -756,6 +757,16 @@ impl FoundationTrainer {
             [1, l.ticks, batch],
             "replay-all-candidate-logits",
         );
+        if l.vnext_flags & VNextNeuralConfig::FLAG_CONSEQUENCE_ROLLOUT != 0 {
+            gpu_util::dispatch_compute(
+                encoder,
+                &self.gpu.pipelines.consequence_forward,
+                &self.gpu.bind_group,
+                &[0],
+                [l.ticks, batch, 1],
+                "replay-consequence-rollout",
+            );
+        }
         Ok(())
     }
 
@@ -1311,6 +1322,7 @@ impl TrainerGpuState {
                 forward: p("forward_microstep"),
                 forward_kv: p("forward_kv_tick_update"),
                 candidate_forward: p("forward_candidate_logits"),
+                consequence_forward: p("forward_consequence_rollout"),
                 speech_forward: p("forward_speech_logits"),
                 seed_candidate: p("seed_candidate_activation_gradients"),
                 seed_speech: p("seed_speech_activation_gradients"),
@@ -1391,16 +1403,25 @@ fn cached_phenotype_metadata(phenotype: &BrainPhenotype) -> Result<CachedPhenoty
         }
     }
     let n = phenotype.neuron_count() as usize;
+    // Keep canonical weight indices stable. Omit inactive edges in both
+    // traversals and mark them as neither recurrent nor decoder so the
+    // direct per-weight derivative kernel cannot write gradients for them.
+    let expression = alife_core::phenotype::RecurrentExpression::for_brain(phenotype);
     let mut incoming: Vec<_> = phenotype
         .synapses()
         .iter()
         .enumerate()
-        .filter(|(_, s)| matches!(s.kind(), CompiledSynapseKind::Recurrent))
+        .filter(|(i, s)| matches!(s.kind(), CompiledSynapseKind::Recurrent) && !expression.withdrawn(*i))
         .map(|(i, s)| (s.target(), s.source(), i as u32))
         .collect();
     incoming.sort_unstable();
-    let mut outgoing: Vec<_> =
-        phenotype.synapses().iter().enumerate().map(|(i, s)| (s.source(), s.target(), i as u32)).collect();
+    let mut outgoing: Vec<_> = phenotype
+        .synapses()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !expression.withdrawn(*i))
+        .map(|(i, s)| (s.source(), s.target(), i as u32))
+        .collect();
     outgoing.sort_unstable();
     let mut prefix_meta = Vec::new();
     let target_offsets = push_offsets(&mut prefix_meta, n, incoming.iter().map(|e| e.0))?;
@@ -1410,11 +1431,11 @@ fn cached_phenotype_metadata(phenotype: &BrainPhenotype) -> Result<CachedPhenoty
     let outgoing_ids = as_u32(prefix_meta.len())?;
     prefix_meta.extend(outgoing.iter().map(|e| e.2));
     let synapse_records = as_u32(prefix_meta.len())?;
-    for s in phenotype.synapses() {
+    for (id, s) in phenotype.synapses().iter().enumerate() {
         let proj =
             phenotype.projections().get(usize::from(s.route_index())).ok_or(ScaffoldContractError::PhenotypeCompile)?;
         let (kind, head, fam, lane) = match s.kind() {
-            CompiledSynapseKind::Recurrent => (1, 0, 0, 0),
+            CompiledSynapseKind::Recurrent => (u32::from(!expression.withdrawn(id)), 0, 0, 0),
             CompiledSynapseKind::Decoder(c) => {
                 (2, c.head().raw(), u32::from(c.family().raw()), u32::from(c.input_lane()))
             }
@@ -1569,7 +1590,11 @@ fn compute_replay_buffer_layout(
     let speech_logits = as_u32(ticks * cand_cap)?;
     let memory_raw = as_u32(u64::from(speech_logits) + ticks * 192)?;
     let cognitive_raw = as_u32(u64::from(memory_raw) + ticks * cand_cap)?;
-    let output_room_stride = as_u32(u64::from(cognitive_raw) + ticks * cand_cap)?;
+    // Save the pre-reconsideration top two choices and local derivatives
+    // for backpropagation. Re-ranking the adjusted logits would pick the
+    // wrong candidates when predicted consequences reversed a decision.
+    let rollout_words = if vnext_flags & VNextNeuralConfig::FLAG_CONSEQUENCE_ROLLOUT != 0 { ticks * 8 } else { 0 };
+    let output_room_stride = as_u32(u64::from(cognitive_raw) + ticks * cand_cap + rollout_words)?;
     let metrics = as_u32(batch_size.checked_mul(u64::from(output_room_stride)).ok_or_else(err)?)?;
     let output_words = u64::from(metrics) + 4;
     as_u32(output_words)?;
@@ -1870,7 +1895,7 @@ fn build_single_step_header_with_vnext(
         TRAINER_SCHEMA_VERSION
     };
     let mut h = [0_u32; HEADER_WORDS];
-    h[..88].copy_from_slice(&[
+    h[..90].copy_from_slice(&[
         schema,
         phenotype.neuron_count(),
         phenotype.synapses().len() as u32,
@@ -1959,6 +1984,8 @@ fn build_single_step_header_with_vnext(
         l.output_room_stride,
         l.training_room_stride,
         l.speech_deltas,
+        vcfg.consequence_rollout_gain.to_bits(),
+        vcfg.ponder_conflict_margin.to_bits(),
     ]);
     Ok(h)
 }
@@ -2235,5 +2262,85 @@ mod tests {
         let gpu_kv = trainer.read_final_kv_scratchpad().unwrap();
         let kv_err = gpu_kv.iter().zip(&kv).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(kv_err < 1.0e-4, "vNext GPU/CPU KV mismatch: {kv_err}");
+        // Force a nonzero consequence residual and keep three well
+        // separated choices so the top-two membership is locally constant.
+        let mut trial = seq;
+        for t in &mut trial.ticks {
+            t.encoded_inputs.fill(0.2);
+            t.encoded_inputs[944..968].fill(0.65);
+            let mut lower = t.candidates[0].clone();
+            lower.innate_bias = -3.;
+            let mut third = lower.clone();
+            third.innate_bias = -6.;
+            t.candidates.extend([lower, third]);
+        }
+        let mut context = vnext;
+        context.config.consequence_rollout_enabled = true;
+        context.config.consequence_rollout_gain = 3.;
+        let adjoints = vec![vec![1., 0., 0.]; 2];
+        let evaluate = |trainer: &mut FoundationTrainer, ctx: &VNextReplayContext| {
+            trainer.set_vnext_context(Some(ctx.clone())).unwrap();
+            let gpu = trainer.evaluate_replay(&trial).unwrap();
+            let cpu = graph
+                .forward_with_vnext(
+                    &p,
+                    &weights,
+                    &trial,
+                    &ctx.config,
+                    &ctx.sparse_edges,
+                    &mut ctx.initial_kv_scratchpad.clone(),
+                )
+                .unwrap();
+            for (left, right) in
+                gpu.candidate_logits.iter().flatten().zip(cpu.evaluation.candidate_logits.iter().flatten())
+            {
+                assert!((left - right).abs() < 2e-4, "replay logits {left} and {right}");
+            }
+            (gpu, trainer.probe_replay_gradients(&trial, &adjoints).unwrap())
+        };
+        context.config.ponder_conflict_margin = 0.01;
+        let (quiet, without) = evaluate(&mut trainer, &context);
+        context.config.ponder_conflict_margin = 5.;
+        let (active, with) = evaluate(&mut trainer, &context);
+        for (a, b) in active.candidate_logits.iter().zip(&quiet.candidate_logits) {
+            assert!((a[0] - b[0]).abs() > 0.0001 && (a[1] - b[1]).abs() > 0.0001);
+            assert_eq!(a[2], b[2]);
+        }
+        // Check the actual derivative against the change in replayed
+        // logits when a single temporal afferent is nudged either way.
+        let (id, delta) = p
+            .synapses()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.kind(), CompiledSynapseKind::Recurrent) && (896..968).contains(&s.target()))
+            .map(|(i, _)| (i, (with.gradients[i] - without.gradients[i]).abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(delta > 1e-5, "consequence derivative never reached afferents");
+        let objective = |offset| {
+            let mut perturbed = weights.clone();
+            perturbed[id] += offset;
+            graph
+                .forward_with_vnext(
+                    &p,
+                    &perturbed,
+                    &trial,
+                    &context.config,
+                    &context.sparse_edges,
+                    &mut context.initial_kv_scratchpad.clone(),
+                )
+                .unwrap()
+                .evaluation
+                .candidate_logits
+                .iter()
+                .map(|row| row[0])
+                .sum::<f32>()
+        };
+        let numerical = (objective(0.005) - objective(-0.005)) / 0.01;
+        let analytic = with.gradients[id];
+        assert!(
+            (numerical - analytic).abs() < 0.001 + analytic.abs() * 0.01,
+            "afferent {id}: {numerical} vs {analytic}"
+        );
     }
 }

@@ -279,10 +279,11 @@ impl GpuPhenotypeUpload {
                 }
             })
             .collect::<Vec<_>>();
+        let expression = alife_core::phenotype::RecurrentExpression::for_brain(phenotype);
         let synapse_learning_metadata = ordered
             .iter()
             .enumerate()
-            .map(|(local_id, (_, row))| {
+            .map(|(local_id, (canonical_id, row))| {
                 let (eligibility_local_index, decoder_metadata_local_or_max) = match row.kind() {
                     CompiledSynapseKind::Recurrent => (local_id as u32, u32::MAX),
                     CompiledSynapseKind::Decoder(_) => {
@@ -300,7 +301,9 @@ impl GpuPhenotypeUpload {
                     receptor_index: u32::from(row.receptor_index()),
                     eligibility_local_index,
                     decoder_metadata_local_or_max,
-                    reserved: 0,
+                    // Low bit is the birth-only disconnection mask. All older
+                    // uploads and every decoder retain their zero word.
+                    reserved: u32::from(expression.withdrawn(*canonical_id)),
                 })
             })
             .collect::<Result<Vec<_>, GpuClosedLoopError>>()?;
@@ -331,7 +334,7 @@ impl GpuPhenotypeUpload {
         sleep.validate_contract().map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         let sleep_parameter = GpuSleepParameterRecord {
             schema_version: crate::GPU_SLEEP_PARAMETER_SCHEMA_VERSION,
-            staging_rate: sleep.staging_rate(),
+            staging_rate: phenotype.effective_sleep_staging_rate(),
             weight_limit: sleep.weight_limit(),
             fast_decay_rate: sleep.fast_decay_rate(),
             eligibility_reset_policy: u32::from(sleep.eligibility_reset_policy_raw()),

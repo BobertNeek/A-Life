@@ -169,7 +169,7 @@ fn accumulate_recurrent_eligibility(@builtin(global_invocation_id) gid:vec3<u32>
   let receptor_base = load_state_u32(extension_base + 4u) + metadata.receptor_index * 16u;
   let reference_decay = bitcast<f32>(immutable_plan_words[receptor_base]);
   let eligibility_decay = eligibility_decay_for_ticks(reference_decay, trace_elapsed_ticks(brain, header));
-  if (!route_enabled_at(route_mask_base, route_index)) {
+  if (metadata.reserved != 0u || !route_enabled_at(route_mask_base, route_index)) {
     let previous = load_state_f32(active_bases.recurrent + local_synapse);
     let next = eligibility_decay * previous;
     if (!finite_eligibility(previous) || !finite_eligibility(next)

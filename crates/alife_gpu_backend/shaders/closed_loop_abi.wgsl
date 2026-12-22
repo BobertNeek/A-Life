@@ -660,9 +660,17 @@ fn validate_slice_a_slot(slot_index:u32, header:GpuPerceptionHeader) -> bool {
 fn developmental_plasticity_rate(brain:GpuBrainSlotRecord, local_synapse:u32,
     rate:f32, ceiling_lane:u32, payload_base:u32) -> f32 {
   let route_count = frame_payload_words[payload_base];
-  if (route_count == 0u || local_synapse >= brain.recurrent_synapse_count) { return rate; }
-  let route = immutable_plan_words[brain.route_indices_offset + local_synapse];
-  let multiplier = bitcast<f32>(frame_payload_words[payload_base + 4u + route]);
-  let ceiling = bitcast<f32>(frame_payload_words[payload_base + ceiling_lane]);
-  return min(rate * multiplier, ceiling);
+  if (route_count == 0u) { return rate; }
+  let gains = payload_base + 4u + route_count;
+  var capped = rate;
+  var gain = bitcast<f32>(frame_payload_words[gains + route_count]);
+  if (local_synapse < brain.recurrent_synapse_count) {
+    let route = immutable_plan_words[brain.route_indices_offset + local_synapse];
+    let multiplier = bitcast<f32>(frame_payload_words[payload_base + 4u + route]);
+    let ceiling = bitcast<f32>(frame_payload_words[payload_base + ceiling_lane]);
+    capped = min(rate * multiplier, ceiling);
+    gain = bitcast<f32>(frame_payload_words[gains + route]);
+  }
+  let replay = select(1.0, bitcast<f32>(frame_payload_words[gains + route_count + 1u]), ceiling_lane == 2u);
+  return min(capped * gain * replay, 1.0);
 }

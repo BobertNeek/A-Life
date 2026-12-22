@@ -1228,6 +1228,8 @@ impl RoomRun {
                 active_weight_bank: act.weight_bank,
                 active_weight_generation: DecimalU64(act.weight_generation),
                 transport_dispatch_generation: DecimalU64(act.dispatch_generation),
+                observed_drives: evidence.patch.pre_action().homeostasis().drives.to_array(),
+                observed_hormones: evidence.patch.pre_action().homeostasis().hormones.to_array(),
                 activations: act.values,
             });
         }

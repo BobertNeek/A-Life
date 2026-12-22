@@ -308,7 +308,6 @@ impl SleepConsolidationPlan {
             return Err(ScaffoldContractError::NonFiniteFloat);
         }
         if !(0.0..=1.0).contains(&self.staging_rate)
-            || self.staging_rate == 0.0
             || !(0.0..=8.0).contains(&self.weight_limit)
             || self.weight_limit == 0.0
             || !(0.0..=1.0).contains(&self.fast_decay_rate)
@@ -357,6 +356,14 @@ pub(super) fn compile_learning_plans(
         fast_min,
         fast_max,
     )?;
+    let architecture = genome.cognitive_architecture();
+    let expression = super::RecurrentExpression::compile(
+        capacity.id(),
+        genome.neural_allocation,
+        architecture.motor_head_count(),
+        architecture.motor_head_width(),
+        synapses,
+    );
     let mut receptors = vec![disabled];
     let mut replay_candidates = Vec::new();
     for projection in projections {
@@ -381,7 +388,7 @@ pub(super) fn compile_learning_plans(
                 }
                 _ => parameters.receptor_profile(),
             };
-            let receptor = if effective_scale == 0.0 {
+            let receptor = if effective_scale == 0.0 || expression.withdrawn(start as usize + local) {
                 disabled
             } else {
                 PlasticityReceptorPlan::try_new(
@@ -538,8 +545,7 @@ fn projection_mask_scale(genome: &BrainGenome, projection: &CompiledProjection) 
             row.projection.source_lobe == projection.source_lobe()
                 && row.projection.target_lobe == projection.target_lobe()
         })
-        .filter(|row| row.plasticity_enabled)
-        .map(|row| row.learning_rate_scale.raw())
+        .map(|row| if row.plasticity_enabled { row.learning_rate_scale.raw() } else { 0.0 })
 }
 
 fn critical_period_multiplier(development: &DevelopmentState, projection: &CompiledProjection) -> f32 {

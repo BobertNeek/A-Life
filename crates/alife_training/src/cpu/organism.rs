@@ -47,11 +47,13 @@ struct Pending {
 
 #[derive(Clone)]
 pub struct CpuOrganismState {
+    expression: alife_core::phenotype::RecurrentExpression,
     checkpoint: CpuOrganismCheckpoint,
     pending: Option<Pending>,
 }
 
 pub struct CpuDecisionOutput {
+    pub dendritic_work: u64,
     pub candidate_logits: Vec<f32>,
     pub initial: TrainingInitialState,
     pub replay_tick: TrainingReplayTick,
@@ -114,7 +116,7 @@ impl CpuOrganismState {
             finite(xs)?;
         }
         cp.neural.dendrites.validate_for_neuron_count(p.neuron_count())?;
-        Ok(Self { checkpoint: cp, pending: None })
+        Ok(Self { expression: alife_core::phenotype::RecurrentExpression::for_brain(p), checkpoint: cp, pending: None })
     }
 
     pub fn checkpoint(&self) -> Result<CpuOrganismCheckpoint, TrainingError> {
@@ -201,6 +203,7 @@ impl CpuOrganismState {
         self.pending =
             Some(Pending { tick, context: context.clone(), pre, staged: None, representative: None, binding: None });
         Ok(CpuDecisionOutput {
+            dendritic_work: tape.dendritic_work,
             candidate_logits: logits,
             initial,
             replay_tick: context,
@@ -241,7 +244,9 @@ impl CpuOrganismState {
         for (i, s) in p.synapses().iter().enumerate() {
             let rec = &p.plasticity_receptors()[s.receptor_index() as usize];
             let local = match s.kind() {
-                CompiledSynapseKind::Recurrent if pending.context.enabled_routes[s.route_index() as usize] => {
+                CompiledSynapseKind::Recurrent
+                    if !self.expression.withdrawn(i) && pending.context.enabled_routes[s.route_index() as usize] =>
+                {
                     pending.pre[s.source() as usize] * acts[s.target() as usize]
                 }
                 CompiledSynapseKind::Recurrent => 0.,
@@ -322,7 +327,7 @@ impl CpuOrganismState {
         let credit = credit.with_biochemical_receptors(receptors)?;
         let mut dev = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
         dev.update(p, development, parameters)?;
-        let (words, frame) = (dev.words(), credit.modulator().frame());
+        let frame = credit.modulator().frame();
         let mut next = self.checkpoint.clone();
         next.weight_generation = next.weight_generation.checked_add(1).ok_or_else(invalid)?;
         let dt = credit.outcome_tick().raw() - pending.tick;
@@ -330,13 +335,7 @@ impl CpuOrganismState {
             let r = &p.plasticity_receptors()[s.receptor_index() as usize];
             let factor = r.receptor_profile().project(&frame)?;
             let recurrent = matches!(s.kind(), CompiledSynapseKind::Recurrent);
-            let rate = |base: f32, lane: usize| {
-                if recurrent && words[0] != 0 {
-                    (base * f32::from_bits(words[4 + s.route_index() as usize])).min(f32::from_bits(words[lane]))
-                } else {
-                    base
-                }
-            };
+            let rate = |base: f32, lane: usize| dev.effective_rate(base, recurrent.then(|| s.route_index()), lane);
             let (min, max) = r.fast_weight_bounds();
             next.fast[i] = waking_fast_update(
                 founder.weights()[i],
@@ -388,7 +387,6 @@ impl CpuOrganismState {
         }
         let mut dev = alife_gpu_backend::GpuDevelopmentalPlasticity::default();
         dev.update(p, development, parameters)?;
-        let words = dev.words();
         let mut next = self.checkpoint.clone();
         for span in &evidence.batch.synapse_spans {
             let i = span.local_synapse_id as usize;
@@ -402,19 +400,17 @@ impl CpuOrganismState {
                     * r.receptor_profile()
                         .project(&evidence.batch.events[sample.event_index as usize].modulator.frame())?;
             }
-            let rate = if matches!(s.kind(), CompiledSynapseKind::Recurrent) && words[0] != 0 {
-                (r.sleep_replay_rate() * f32::from_bits(words[4 + s.route_index() as usize]))
-                    .min(f32::from_bits(words[2]))
-            } else {
-                r.sleep_replay_rate()
-            };
+            let route = matches!(s.kind(), CompiledSynapseKind::Recurrent).then(|| s.route_index());
+            let rate = dev.effective_rate(r.sleep_replay_rate(), route, 2);
             let (min, max) = r.fast_weight_bounds();
-            next.fast[i] = (next.fast[i] + rate * s.alpha() * credit).clamp(min, max);
+            if rate != 0.0 {
+                next.fast[i] = (next.fast[i] + rate * s.alpha() * credit).clamp(min, max);
+            }
         }
         let plan = p.sleep_consolidation_plan();
         for (i, s) in p.synapses().iter().enumerate() {
             if p.plasticity_receptors()[s.receptor_index() as usize].is_delta_enabled() {
-                next.lifetime[i] = (next.lifetime[i] + plan.staging_rate() * next.fast[i])
+                next.lifetime[i] = (next.lifetime[i] + p.effective_sleep_staging_rate() * next.fast[i])
                     .clamp(-plan.weight_limit(), plan.weight_limit());
                 next.fast[i] *= 1. - plan.fast_decay_rate();
             }
@@ -448,7 +444,7 @@ fn waking_fast_update(
         learning_rate * alpha * signed_credit - normalization_rate * signed_credit.abs() * post * post * effective;
     let next = fast + delta;
     finite(&[effective, delta, next])?;
-    Ok(next.clamp(min, max))
+    Ok(if learning_rate == 0.0 && normalization_rate == 0.0 { fast } else { next.clamp(min, max) })
 }
 
 fn decay(reference: f32, elapsed: u64) -> f32 {
@@ -535,6 +531,43 @@ mod tests {
                 },
             ],
         };
+        // The same sensory evidence and elapsed microsteps must be charged
+        // differently when only one of two branches actually fired. Check
+        // both sides of the consequence rollout's conflict threshold too.
+        let evaluate = |gated_only_dendritic_atp, margin, gain| {
+            let mut test_initial = initial.clone();
+            test_initial.dendrites = DendriticBranchSet::new(
+                [(-1., 944), (2., 945)]
+                    .into_iter()
+                    .map(|(threshold, target)| {
+                        DendriticBranch::new(target, threshold, 2., vec![DendriticInputRef::new(12, 0.5).unwrap()])
+                            .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let mut state = CpuOrganismState::new(&p, OrganismId(7), test_initial).unwrap();
+            let mut v = crate::VNextReplayContext {
+                config: VNextNeuralConfig {
+                    gated_only_dendritic_atp,
+                    consequence_rollout_enabled: true,
+                    ponder_conflict_margin: margin,
+                    consequence_rollout_gain: gain,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut cue = context.clone();
+            cue.candidates[0].innate_bias = 10.;
+            state.advance_with_vnext(&founder, cue, &effects, Some(&mut v)).unwrap()
+        };
+        let active = evaluate(true, 0., 1.);
+        let all = evaluate(false, 10000., 1.);
+        assert_eq!((active.dendritic_work, all.dendritic_work), (2, 4));
+        assert_eq!(active.candidate_logits, all.candidate_logits);
+        let quiet = evaluate(true, 0.01, 1.);
+        assert_eq!(quiet.candidate_logits, evaluate(true, 0., 0.).candidate_logits);
+        assert_ne!(quiet.candidate_logits, active.candidate_logits);
         let mut ordinary = CpuOrganismState::new(&p, OrganismId(7), initial.clone()).unwrap();
         let mut routed = ordinary.clone();
         let init_kv = vec![0.25; alife_core::VNEXT_KV_LEN];

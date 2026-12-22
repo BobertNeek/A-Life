@@ -29,51 +29,7 @@ pub fn cognitive_memory_context_for_recall(
     Ok(ctx)
 }
 
-pub fn cognitive_context_for_recall(
-    organism_id: OrganismId,
-    sequence_id: ExperienceSequenceId,
-    recall: &PreparedMemoryRecall,
-    topology: &TopologySidecar,
-) -> Result<CognitiveContextFrame, ScaffoldContractError> {
-    let mut ctx = cognitive_memory_context_for_recall(organism_id, sequence_id, recall)?;
-    let mut concepts: Vec<_> = topology.map().concepts().iter().collect();
-    concepts.sort_by(|l, r| {
-        (r.salience.raw() * r.confidence.raw())
-            .total_cmp(&(l.salience.raw() * l.confidence.raw()))
-            .then_with(|| l.id.raw().cmp(&r.id.raw()))
-    });
-    ctx.concept.active_concepts = concepts
-        .into_iter()
-        .take(MAX_ACTIVE_CONCEPTS)
-        .map(|c| {
-            Ok(CognitiveConceptActivation {
-                concept_id: c.id,
-                activation: c.salience,
-                utility: NormalizedScalar::new(c.confidence.raw())?,
-            })
-        })
-        .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-    ctx.concept.topology_digest = topology.diagnostics().canonical_digest;
-
-    let mut gaps = topology.map().curiosity_biases();
-    gaps.sort_by(|l, r| {
-        r.salience.raw().total_cmp(&l.salience.raw()).then_with(|| l.gap_id.raw().cmp(&r.gap_id.raw()))
-    });
-    ctx.gap.gap_voltage = NormalizedScalar::new(gaps.iter().map(|g| g.salience.raw()).fold(0.0, f32::max))?;
-    ctx.gap.active_gaps = gaps
-        .into_iter()
-        .take(MAX_ACTIVE_GAPS)
-        .map(|g| {
-            Ok(CognitiveGapActivation {
-                gap_id: g.gap_id,
-                voltage: g.salience,
-                uncertainty: NormalizedScalar::new((1.0 - g.confidence.raw()).clamp(0.0, 1.0))?,
-            })
-        })
-        .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-    ctx.validate_contract()?;
-    Ok(ctx)
-}
+pub use alife_core::topology::{active_topology, ActiveContextLimits};
 
 pub fn apply_predecision_attention_evidence(
     summaries: &mut [PeripheralSummary],
@@ -124,22 +80,22 @@ fn route_focal_owned(
         Some(n) => d.with_remembered_novelty(n),
         None => Ok(d),
     };
-    let Some(focal_slot) = focal_tracked_id(attention).and_then(|id| {
-        draft.grounded_object_slots().iter().position(|s| s.tracked_object_id == id).and_then(|i| u16::try_from(i).ok())
-    }) else {
-        return apply_novelty(draft);
+    let rank = |c: &ActionCandidate| {
+        let identity = match c.observation {
+            CandidateObservationRef::ObjectSlot(slot) => draft
+                .grounded_object_slots()
+                .get(usize::from(slot))
+                .map(|s| StableFocusIdentity::TrackedObject(s.tracked_object_id)),
+            _ => None,
+        };
+        let position = identity.and_then(|id| attention.focal_targets.iter().position(|f| *f == id));
+        (position.unwrap_or(usize::MAX), c.candidate_index)
     };
-    let is_non_focal =
-        |c: &ActionCandidate| !matches!(c.observation, CandidateObservationRef::ObjectSlot(slot) if slot == focal_slot);
-    if draft
-        .candidates()
-        .windows(2)
-        .all(|p| (is_non_focal(&p[0]), p[0].candidate_index) <= (is_non_focal(&p[1]), p[1].candidate_index))
-    {
+    if draft.candidates().windows(2).all(|p| rank(&p[0]) <= rank(&p[1])) {
         return apply_novelty(draft);
     }
     let mut candidates = draft.candidates().to_vec();
-    candidates.sort_by_key(|c| (is_non_focal(c), c.candidate_index));
+    candidates.sort_by_key(rank);
     for (i, c) in candidates.iter_mut().enumerate() {
         c.candidate_index = u16::try_from(i).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
     }
@@ -169,13 +125,21 @@ fn route_observed_focal_inner(
         };
         return route_focal_owned(observed, attention, novelty);
     }
-    let needs_focus = focal.is_some_and(|obj| {
+    let foci = attention
+        .focal_targets
+        .iter()
+        .filter_map(|id| match id {
+            StableFocusIdentity::TrackedObject(id) => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let needs_focus = foci.iter().copied().any(|obj| {
         draft.grounded_object_slots().iter().find(|s| s.tracked_object_id == obj).is_some_and(|s| {
             !draft.candidates().iter().any(|c| c.observation == CandidateObservationRef::ObjectSlot(s.slot_index))
         })
     });
     let observed = match binding.filter(|_| needs_focus) {
-        Some(b) => draft.clone().with_candidates(b.candidates_for_focus(draft, focal)?)?,
+        Some(b) => draft.clone().with_candidates(b.candidates_for_foci(draft, &foci)?)?,
         None => draft.clone(),
     };
     route_focal_owned(observed, attention, novelty)
@@ -317,12 +281,14 @@ pub fn bound_alias_evidence(
 pub fn topology_evidence_for_draft(
     draft: &PerceptionFrameDraft,
     topology: &TopologySidecar,
+    active: &CognitiveConceptView,
+    gaps: &CognitiveGapView,
 ) -> Result<ObjectTopologyEvidence, ScaffoldContractError> {
     draft.validate_contract()?;
     let mut evidence = BTreeMap::new();
     for slot in draft.grounded_object_slots() {
         if let std::collections::btree_map::Entry::Vacant(e) = evidence.entry(slot.tracked_object_id) {
-            e.insert(target_bound_topology_scores(slot.tracked_object_id, topology)?);
+            e.insert(target_bound_topology_scores(slot.tracked_object_id, topology, active, gaps)?);
         }
     }
     Ok(evidence)
@@ -331,32 +297,25 @@ pub fn topology_evidence_for_draft(
 fn target_bound_topology_scores(
     id: TrackedObjectId,
     topology: &TopologySidecar,
+    active: &CognitiveConceptView,
+    gaps: &CognitiveGapView,
 ) -> Result<(NormalizedScalar, NormalizedScalar), ScaffoldContractError> {
     id.validate()?;
-    let concepts = topology.map().concepts();
-    let (mut any_concept, mut concept_match) = (false, 0.0_f32);
-    for c in concepts {
+    let mut matched = Vec::new();
+    let mut concept_match = 0.0_f32;
+    for c in active.active_concepts.iter().filter_map(|c| topology.map().concept(c.concept_id)) {
         if c.bindings.objects.contains(&id) {
-            any_concept = true;
+            matched.push(c.id);
             concept_match = concept_match.max(c.confidence.raw() * c.salience.raw());
         }
     }
-    let gap_match = if !any_concept {
-        0.0
-    } else {
-        topology
-            .map()
-            .unresolved_gaps()
-            .iter()
-            .filter(|g| matches!(g.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity))
-            .filter(|g| {
-                g.source_concepts
-                    .iter()
-                    .any(|cid| concepts.iter().any(|c| c.id == *cid && c.bindings.objects.contains(&id)))
-            })
-            .map(|g| g.curiosity_voltage.raw() * g.salience.raw())
-            .fold(0.0, f32::max)
-    };
+    let gap_match = gaps
+        .active_gaps
+        .iter()
+        .filter_map(|g| topology.map().gap(g.gap_id))
+        .filter(|g| g.source_concepts.iter().any(|cid| matched.contains(cid)))
+        .map(|g| g.curiosity_voltage.raw() * g.salience.raw())
+        .fold(0.0, f32::max);
     Ok((NormalizedScalar::new(concept_match.clamp(0.0, 1.0))?, NormalizedScalar::new(gap_match.clamp(0.0, 1.0))?))
 }
 
@@ -370,7 +329,7 @@ pub fn cognitive_projection_for_draft(
     draft.validate_contract()?;
     recall.validate_for_draft(draft)?;
     sequence_id.validate()?;
-    let source_state = grounded_semantic_state_from_draft(draft)?;
+    let source_state = grounded_semantic_state_from_draft(draft, predictor)?;
     let source_digest = draft.base_digest().0;
     let memory_candidates = &recall.context().candidates;
     if memory_candidates.len() != draft.candidates().len() {
@@ -506,25 +465,38 @@ fn unit_scalar(v: f32) -> Result<f32, ScaffoldContractError> {
 
 pub fn grounded_semantic_state_from_frame(
     frame: &PerceptionFrame,
+    predictor: &GroundedSuccessorPredictor,
 ) -> Result<SemanticStateVector, ScaffoldContractError> {
     let body = frame.body().neural_projection(frame.sensor_profile());
-    grounded_semantic_state(body.pose.translation, body.velocity.linear, frame.homeostasis())
+    grounded_semantic_state(
+        body.pose.translation,
+        body.velocity.linear,
+        frame.homeostasis(),
+        predictor.extra_components(),
+    )
 }
 
 pub fn grounded_semantic_state_from_draft(
     draft: &PerceptionFrameDraft,
+    predictor: &GroundedSuccessorPredictor,
 ) -> Result<SemanticStateVector, ScaffoldContractError> {
     let body = draft.body().neural_projection(draft.sensor_profile());
-    grounded_semantic_state(body.pose.translation, body.velocity.linear, draft.homeostasis())
+    grounded_semantic_state(
+        body.pose.translation,
+        body.velocity.linear,
+        draft.homeostasis(),
+        predictor.extra_components(),
+    )
 }
 
 fn grounded_semantic_state(
     pos: Vec3f,
     vel: Vec3f,
     homeostasis: &HomeostaticSnapshot,
+    extra: u8,
 ) -> Result<SemanticStateVector, ScaffoldContractError> {
     let d = homeostasis.drives.to_array();
-    SemanticStateVector::new(vec![
+    let mut values = vec![
         bounded_scalar(pos.x)?,
         bounded_scalar(pos.y)?,
         bounded_scalar(pos.z)?,
@@ -538,7 +510,18 @@ fn grounded_semantic_state(
         unit_scalar(d[4])?,
         unit_scalar(d[5])?,
         unit_scalar(d[6])?,
-    ])
+    ];
+    if extra > 0 {
+        // Larger brains can predict the other active interoceptive channels
+        // and the second moments of drive intensities. Exclude retired lane
+        // ten, internal-only hormones, and every privileged world signal.
+        let hormones = homeostasis.hormones.to_array();
+        let additional = d[7..10].iter().chain(&hormones[..5]).copied().chain(d[..8].iter().map(|v| v * v));
+        for value in additional.take(usize::from(extra)) {
+            values.push(unit_scalar(value)?);
+        }
+    }
+    SemanticStateVector::new(values)
 }
 
 pub fn grounded_successor_state(
@@ -546,6 +529,7 @@ pub fn grounded_successor_state(
     world_entity_id: WorldEntityId,
     biology_after: &BiochemistryState,
     profile: SensorProfile,
+    predictor: &GroundedSuccessorPredictor,
 ) -> Result<SemanticStateVector, ScaffoldContractError> {
     let object = world.entity(world_entity_id).ok_or(ScaffoldContractError::InvalidId)?;
     let velocity = match profile {
@@ -555,7 +539,7 @@ pub fn grounded_successor_state(
         SensorProfile::PrivilegedAffordanceV1 => Vec3f::ZERO,
     };
     let position = if profile.has_terrain_vision() { Vec3f::ZERO } else { object.position };
-    grounded_semantic_state(position, velocity, &biology_after.homeostasis)
+    grounded_semantic_state(position, velocity, &biology_after.homeostasis, predictor.extra_components())
 }
 
 pub fn apply_prediction_evidence(
@@ -603,13 +587,17 @@ pub fn attention_selection_policy_for(phenotype: &BrainPhenotype) -> AttentionSe
 pub fn predictor_for_phenotype(
     phenotype: &BrainPhenotype,
 ) -> Result<GroundedSuccessorPredictor, ScaffoldContractError> {
-    GroundedSuccessorPredictor::with_learning_rate(phenotype.cognitive_architecture().predictor_learning_rate())
+    GroundedSuccessorPredictor::for_newborn(phenotype)
 }
 
 pub fn sleep_consolidation_config_for(
     phenotype: &BrainPhenotype,
 ) -> Result<SleepConsolidationConfig, ScaffoldContractError> {
     let mut config = SleepConsolidationConfig::reference();
+    // The legacy promotion limit cannot exceed the inherited bank. Candidate
+    // replay already joins only retained records, even when its journal is longer.
+    config.memory_max_records_after =
+        config.memory_max_records_after.min(phenotype.cognitive_architecture().allocation().episodic_capacity as usize);
     config.sleep_pressure_threshold =
         NormalizedScalar::new(phenotype.cognitive_architecture().sleep_trigger_threshold())?;
     config.validate_contract()?;
@@ -626,6 +614,7 @@ pub struct CanonicalPreparationInput {
     pub homeostasis: HomeostaticSnapshot,
     pub hysteresis: HysteresisState,
     pub policy: AttentionSelectionPolicy,
+    pub context_limits: ActiveContextLimits,
     pub neural_receptors: NeuralReceptorFrame,
     pub receptor_effects: NeuralReceptorEffects,
 }
@@ -688,12 +677,22 @@ impl CanonicalPreparationTiming {
 }
 
 pub fn selected_focal_novelty(attention: &AttentionFrame) -> f32 {
-    attention
-        .focal_targets
-        .first()
-        .zip(attention.salience_components.first())
-        .and_then(|(id, s)| matches!(id, StableFocusIdentity::TrackedObject(_)).then_some(s.novelty.raw()))
-        .unwrap_or(0.0)
+    focal_novelty(attention, |_, s| s.novelty.raw())
+}
+
+pub fn focal_novelty(
+    attention: &AttentionFrame,
+    value: impl Fn(TrackedObjectId, &alife_core::SalienceComponents) -> f32,
+) -> f32 {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for (identity, salience) in attention.focal_targets.iter().zip(&attention.salience_components) {
+        if let StableFocusIdentity::TrackedObject(id) = identity {
+            sum += value(*id, salience);
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f32
 }
 
 macro_rules! def_prepare_frame {
@@ -759,7 +758,7 @@ fn prepare_canonical_frame_impl(
         let prepared_recall = memory.recall_frame(draft)?;
         let baseline_recall_ns = t.map_or(0, elapsed_ns);
         let t = now();
-        let baseline_ctx = cognitive_context_for_recall(draft.organism_id(), seq, &prepared_recall, topology)?;
+        let (concept, gap) = active_topology(topology, input.context_limits)?;
         let baseline_context_ns = t.map_or(0, elapsed_ns);
         stage = "baseline attention evidence";
         let t = now();
@@ -774,7 +773,7 @@ fn prepare_canonical_frame_impl(
 
         let t_attn = now();
         let mut summaries = grounded_peripheral_summaries(draft.grounded_object_slots())?;
-        let mut topo_ev = topology_evidence_for_draft(draft, topology)?;
+        let mut topo_ev = topology_evidence_for_draft(draft, topology, &concept, &gap)?;
         for (obj, &conf) in &input.alias_evidence {
             NormalizedScalar::new(conf.raw())?;
             let (concept, _) = topo_ev.get_mut(obj).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
@@ -862,8 +861,8 @@ fn prepare_canonical_frame_impl(
         let routed_recall_ns = t.map_or(0, elapsed_ns);
         let t = now();
         let mut ctx = cognitive_memory_context_for_recall(draft.organism_id(), seq, &routed_recall)?;
-        ctx.concept = baseline_ctx.concept;
-        ctx.gap = baseline_ctx.gap;
+        ctx.concept = concept;
+        ctx.gap = gap;
         let ctx = cognitive_context_with_attention(ctx, attention)?;
         let routed_context_ns = t.map_or(0, elapsed_ns);
         stage = "cognitive projection";

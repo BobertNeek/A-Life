@@ -19,8 +19,7 @@ impl NeuralReceptorPhenotype {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         let neurons = phenotype.neuron_count().max(1) as f32;
-        let share =
-            |kind: LobeKind| phenotype.lobe_layout().region(kind).map_or(0.0, |region| region.len as f32 / neurons);
+        let share = |kind: LobeKind| phenotype.functional_region_len(kind) as f32 / neurons;
         let receptor_count = phenotype.plasticity_receptors().len().max(1) as f32;
         let appetitive = phenotype
             .plasticity_receptors()

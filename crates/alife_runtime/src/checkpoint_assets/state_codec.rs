@@ -559,7 +559,7 @@ impl GpuCheckpointAssetStore {
             source.pending_eligibility.map(pending_restore_parts).transpose()?,
             live_topology.v11_checkpoint,
         )?;
-        fail_if!(compact != &expected, ScaffoldContractError::ConsolidationGenerationMismatch);
+        fail_if!(!compact.matches_published_cut(expected), ScaffoldContractError::ConsolidationGenerationMismatch);
         let throttle_seq = portable_activity_checkpoint_from_snapshot(activity)?;
         let saved_seq: Vec<PortableThrottleCheckpoint> =
             self.read_val(manifest, &source.throttle_replay.sequence_asset)?;

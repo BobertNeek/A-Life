@@ -135,7 +135,7 @@ fn sleep_transaction_valid(
     && sleep_parameter_finite_bits(staging_bits)
     && sleep_parameter_finite_bits(limit_bits)
     && sleep_parameter_finite_bits(decay_bits)
-    && sleep_parameter_gt_zero_bits(staging_bits) && sleep_parameter_le_positive_bits(staging_bits,0x3f800000u)
+    && sleep_parameter_ge_zero_bits(staging_bits) && sleep_parameter_le_positive_bits(staging_bits,0x3f800000u)
     && sleep_parameter_gt_zero_bits(limit_bits) && sleep_parameter_le_positive_bits(limit_bits,0x41000000u)
     && sleep_parameter_ge_zero_bits(decay_bits) && sleep_parameter_le_positive_bits(decay_bits,0x3f800000u)
     && reset_policy == 1u
@@ -465,7 +465,7 @@ fn initialize_sleep_transaction(@builtin(global_invocation_id) gid:vec3<u32>) {
     if (!(sleep_parameter_finite_bits(p_fast_decay_rate_bits))) { consolidate_reject(completion); valid = false; }
   }
   if (valid) {
-    if (!(sleep_parameter_gt_zero_bits(p_staging_rate_bits))) { consolidate_reject(completion); valid = false; }
+    if (!(sleep_parameter_ge_zero_bits(p_staging_rate_bits))) { consolidate_reject(completion); valid = false; }
   }
   if (valid) {
     if (!(sleep_parameter_le_positive_bits(p_staging_rate_bits,0x3f800000u))) { consolidate_reject(completion); valid = false; }

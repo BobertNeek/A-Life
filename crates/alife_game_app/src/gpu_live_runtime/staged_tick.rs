@@ -477,6 +477,9 @@ impl GpuLiveBrainRuntime {
                             homeostasis: resident.homeostasis,
                             hysteresis: resident.attention_hysteresis,
                             policy: attention_selection_policy_for(&resident.phenotype),
+                            context_limits: alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(
+                                &resident.phenotype,
+                            ),
                             neural_receptors,
                             receptor_effects,
                         },

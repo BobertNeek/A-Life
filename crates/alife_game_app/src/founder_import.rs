@@ -161,11 +161,8 @@ fn capture_genetic_founder(
         profile_schema_version: 1,
         sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
     };
-    let memory = MemorySidecarState::new_profiled(
-        target_id,
-        sensor_profile,
-        MemoryBankConfig::new(256, 64, 4, 0.72, alife_core::Confidence::new(0.0)?)?,
-    )?;
+    let memory =
+        MemorySidecarState::new_profiled(target_id, sensor_profile, MemoryBankConfig::for_newborn(&phenotype)?)?;
     let topology = TopologySidecar::new_profiled(target_id, sensor_profile, TopologicalMapConfig::default())?;
     let tracked_objects =
         TrackedObjectRegistry::new(world_seed, DEFAULT_TRACKED_OBJECT_CAPACITY_PER_ORGANISM)?.save_state(target_id)?;

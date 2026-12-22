@@ -73,20 +73,19 @@ use alife_core::{
     factorized_motor_bundle_for_candidates, select_focal_targets, ArchiveCheckpointRetention,
     ArchiveLearnedCapturePolicy, ArchiveRetirementReceipt, BiochemistryState, Blake3Digest, BodyEventDelta,
     BoundedReplayBatch, BrainCapacityClass, BrainGenome, BrainScaleTier, BrainTickStatus, BrainWorkCounters,
-    BrainWorkReceipt, CanonicalDigestBuilder, CognitiveConceptActivation, CognitiveContextFrame,
-    CognitiveGapActivation, CognitiveWorkReceipt, Confidence, ConsolidationDriverEvent, ConsolidationIntent,
-    ConsolidationState, DecisionSnapshot, DevelopmentState, EnvironmentalRegime, ExperiencePatch, ExperienceSequenceId,
-    FinalizedMemoryRecall, FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId, FoundationVersion,
-    FoundationWeightApplication, FoundationWeightAsset, HomeostaticParameters, HomeostaticSnapshot,
-    JointMotorCondition, LanguageGroundingLedger, LegacyNano512CompatibilityReceipt, LineageId, MemoryBankConfig,
-    MemoryCompactionCheckpoint, MemoryCompactionReceipt, MemoryRecallReceipt, MemorySidecarState, MemoryUpdateReceipt,
-    MotorCommandBundle, N512FounderFoundationProjection, NeuralActionSelection, NeuralEmission, NeuralEmissionClass,
-    NeuralEmissionFrame, NeuralReceptorEffects, NeuralReceptorFrame, NormalizedScalar, OrganismId, PassiveLifeEvent,
-    PassiveLifeStatistics, PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs, PostActionOutcome,
-    PreActionSnapshot, PredictionTargetReceipt, PreparedMemoryRecall, ScaffoldContractError, SensorProfile,
+    BrainWorkReceipt, CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConsolidationDriverEvent,
+    ConsolidationIntent, ConsolidationState, DecisionSnapshot, DevelopmentState, EnvironmentalRegime, ExperiencePatch,
+    ExperienceSequenceId, FinalizedMemoryRecall, FoundationCompatibilityFamilyId, FoundationGeneticIdentity,
+    FoundationId, FoundationVersion, FoundationWeightApplication, FoundationWeightAsset, HomeostaticParameters,
+    HomeostaticSnapshot, JointMotorCondition, LanguageGroundingLedger, LegacyNano512CompatibilityReceipt, LineageId,
+    MemoryBankConfig, MemoryCompactionCheckpoint, MemoryCompactionReceipt, MemoryRecallReceipt, MemorySidecarState,
+    MemoryUpdateReceipt, MotorCommandBundle, N512FounderFoundationProjection, NeuralActionSelection, NeuralEmission,
+    NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorEffects, NeuralReceptorFrame, NormalizedScalar, OrganismId,
+    PassiveLifeEvent, PassiveLifeStatistics, PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs,
+    PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt, ScaffoldContractError, SensorProfile,
     SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase,
     SleepState, SleepTransition, Tick, TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar,
-    UtteranceSourceKind, Validate, Vec3f, WorldEntityId, MAX_ACTIVE_CONCEPTS, MAX_ACTIVE_GAPS,
+    UtteranceSourceKind, Validate, Vec3f, WorldEntityId,
 };
 #[cfg(test)]
 use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
@@ -2657,10 +2656,6 @@ struct PreparedGpuBrainFrame {
 
 // The bank must exceed each 64-record target/family shortlist so production
 // recall can remain compute-bounded while reporting genuine capacity pressure.
-const LIVE_MEMORY_CAPACITY: usize = 256;
-const LIVE_MEMORY_MAX_FEATURE_LEN: usize = 64;
-const LIVE_MEMORY_MAX_MATCH_COUNT: usize = 4;
-const LIVE_MEMORY_MIN_MATCH_SCORE: f32 = 0.72;
 const MAX_RETAINED_LEARNING_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4207,7 +4202,7 @@ fn seal_selection_in_world(
     if resident.next_sequence != sequence_id.raw() {
         return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
     }
-    let source_state = grounded_semantic_state_from_frame(&frame)?;
+    let source_state = grounded_semantic_state_from_frame(&frame, &resident.predictor)?;
     let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
     let neural_evidence = decision.neural_evidence()?;
     // Regional arousal requires a regional activity sample. A winning action
@@ -4285,8 +4280,13 @@ fn seal_selection_in_world(
         requested_channels: motor_receipt.bundle.channels.clone(),
         channel_receipts: motor_receipt.channel_receipts,
     };
-    let target_state =
-        grounded_successor_state(world, world_entity_id, &motor_receipt.biology_after, frame.sensor_profile())?;
+    let target_state = grounded_successor_state(
+        world,
+        world_entity_id,
+        &motor_receipt.biology_after,
+        frame.sensor_profile(),
+        &resident.predictor,
+    )?;
     let prediction_target = PredictionTargetReceipt::for_successor(
         organism_id,
         sequence_id,
@@ -5001,7 +5001,7 @@ impl GpuLiveBrainRuntime {
             candidate_handle_keys.push(raw);
             candidate_memories.insert(
                 raw,
-                Self::new_memory_sidecar(entry.organism_id, self.sensor_profile)
+                Self::new_memory_sidecar(entry.organism_id, &candidate_residents[&raw].phenotype)
                     .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
             );
             candidate_topologies.insert(
@@ -6113,7 +6113,7 @@ impl GpuLiveBrainRuntime {
                 }
             } else {
                 let (_, resident) = Self::compile_birth(&runtime.world, brain_class, sensor_profile, organism_id)?;
-                let memory = Self::new_memory_sidecar(organism_id, sensor_profile)?;
+                let memory = Self::new_memory_sidecar(organism_id, &resident.phenotype)?;
                 let topology =
                     TopologySidecar::new_profiled(organism_id, saved_profile, TopologicalMapConfig::default())?;
                 let handle = runtime.backend.insert_brain(organism_id, (*resident.phenotype).clone())?;
@@ -6554,7 +6554,7 @@ impl GpuLiveBrainRuntime {
                 candidate_world.link_birth_manifest(organism_id, digest)?;
             }
             validate_candidate_newborn(&candidate_world, organism_id)?;
-            let memory = Self::new_memory_sidecar(organism_id, self.sensor_profile)?;
+            let memory = Self::new_memory_sidecar(organism_id, &phenotype)?;
             let topology = TopologySidecar::new_profiled(
                 organism_id,
                 SensorProfileIdentity {
@@ -6824,22 +6824,16 @@ impl GpuLiveBrainRuntime {
 
     fn new_memory_sidecar(
         organism_id: OrganismId,
-        sensor_profile: SensorProfile,
+        phenotype: &alife_core::BrainPhenotype,
     ) -> Result<MemorySidecarState, ScaffoldContractError> {
         MemorySidecarState::new_profiled(
             organism_id,
             SensorProfileIdentity {
-                profile_id: sensor_profile.into(),
+                profile_id: phenotype.sensor_profile().into(),
                 profile_schema_version: 1,
                 sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
             },
-            MemoryBankConfig::new(
-                LIVE_MEMORY_CAPACITY,
-                LIVE_MEMORY_MAX_FEATURE_LEN,
-                LIVE_MEMORY_MAX_MATCH_COUNT,
-                LIVE_MEMORY_MIN_MATCH_SCORE,
-                Confidence::new(0.0)?,
-            )?,
+            MemoryBankConfig::for_newborn(phenotype)?,
         )
     }
 
@@ -8442,6 +8436,7 @@ impl GpuLiveBrainRuntime {
                         world_entity_id,
                         &motor_receipt.biology_after,
                         frame.sensor_profile(),
+                        &resident.predictor,
                     )?;
                     let record = batch
                         .organism_registry()
@@ -8492,7 +8487,7 @@ impl GpuLiveBrainRuntime {
                             item.pending_eligibility.take().ok_or(ScaffoldContractError::MissingPhaseData)?;
                         let neural_receptors =
                             item.neural_receptors.take().ok_or(ScaffoldContractError::MissingPhaseData)?;
-                        let source_state = grounded_semantic_state_from_frame(&item.frame)?;
+                        let source_state = grounded_semantic_state_from_frame(&item.frame, &item.resident.predictor)?;
                         let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
                         let physical = motor_receipt.joint.execution;
                         let succeeded = motor_receipt.succeeded;
@@ -8815,9 +8810,9 @@ impl GpuLiveBrainRuntime {
             command,
         )?
         .with_finalized_memory_recall(&frame, &memory_recall, gpu_tick.selection.candidate_index)?;
-        let source_state = grounded_semantic_state_from_frame(&frame)?;
-        let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
         let resident = residents.get(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let source_state = grounded_semantic_state_from_frame(&frame, &resident.predictor)?;
+        let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
         let mut prediction = resident.predictor.predict(&source_state, &motor_condition)?;
         prediction.source_digest = frame.frame_digest().0;
         let frozen_prediction = Some(prediction);
@@ -10785,13 +10780,11 @@ mod tests {
         )
         .unwrap();
         let prepared_recall = runtime.memories[&1].recall_frame(&draft).unwrap();
-        let context = cognitive_context_for_recall(
-            OrganismId(1),
-            ExperienceSequenceId(1),
-            &prepared_recall,
-            &runtime.topologies[&1],
-        )
-        .unwrap();
+        let mut context =
+            cognitive_memory_context_for_recall(OrganismId(1), ExperienceSequenceId(1), &prepared_recall).unwrap();
+        (context.concept, context.gap) =
+            active_topology(&runtime.topologies[&1], ActiveContextLimits::for_brain(&runtime.residents[&1].phenotype))
+                .unwrap();
         let (frame, memory_recall) = prepared_recall.with_cognitive_context(context).unwrap().finalize(draft).unwrap();
         let canonical = runtime.world.organism_registry().get(OrganismId(1)).unwrap();
         let neural_receptors = canonical.biochemistry().neural_receptor_frame(canonical.phenotype()).unwrap();

@@ -32,72 +32,6 @@ pub(super) fn important_outcome(o: &PostActionOutcome) -> bool {
         || o.teacher_feedback.is_some()
 }
 
-fn bounded_best<'a, T>(
-    items: impl Iterator<Item = &'a T>,
-    cap: usize,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) -> Vec<&'a T> {
-    let mut sel: Vec<&T> = Vec::with_capacity(cap);
-    for item in items {
-        let at = sel.partition_point(|old| cmp(old, item).is_le());
-        if at < cap {
-            if sel.len() == cap {
-                sel.pop();
-            }
-            sel.insert(at, item);
-        }
-    }
-    sel
-}
-
-pub(super) fn summary_for_recall(
-    owner: OrganismId,
-    sequence: ExperienceSequenceId,
-    recall: &PreparedMemoryRecall,
-    topology: &TopologySidecar,
-) -> Result<CognitiveContextFrame, ScaffoldContractError> {
-    let mut ctx = cognitive_memory_context_for_recall(owner, sequence, recall)?;
-    let concepts = bounded_best(topology.map().concepts().iter(), MAX_ACTIVE_CONCEPTS, |l, r| {
-        (r.salience.raw() * r.confidence.raw())
-            .total_cmp(&(l.salience.raw() * l.confidence.raw()))
-            .then_with(|| l.id.raw().cmp(&r.id.raw()))
-    });
-    ctx.concept.active_concepts = concepts
-        .into_iter()
-        .map(|c| {
-            Ok(CognitiveConceptActivation {
-                concept_id: c.id,
-                activation: c.salience,
-                utility: NormalizedScalar::new(c.confidence.raw())?,
-            })
-        })
-        .collect::<Result<_, ScaffoldContractError>>()?;
-    ctx.concept.topology_digest = topology.diagnostics().canonical_digest;
-    let sal = |g: &alife_core::UnresolvedGap| g.salience.raw().max(g.curiosity_voltage.raw());
-    let gaps = bounded_best(
-        topology.map().unresolved_gaps().iter().filter(|g| {
-            matches!(
-                g.status,
-                alife_core::GapResolutionStatus::Open | alife_core::GapResolutionStatus::BiasingCuriosity
-            )
-        }),
-        MAX_ACTIVE_GAPS,
-        |l, r| sal(r).total_cmp(&sal(l)).then_with(|| l.id.raw().cmp(&r.id.raw())),
-    );
-    ctx.gap.gap_voltage = NormalizedScalar::new(gaps.first().map_or(0.0, |g| sal(g)))?;
-    ctx.gap.active_gaps = gaps
-        .into_iter()
-        .map(|g| {
-            Ok(CognitiveGapActivation {
-                gap_id: g.id,
-                voltage: NormalizedScalar::new(sal(g))?,
-                uncertainty: NormalizedScalar::new((1.0 - g.confidence.raw()).clamp(0.0, 1.0))?,
-            })
-        })
-        .collect::<Result<_, ScaffoldContractError>>()?;
-    Ok(ctx)
-}
-
 pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparationOutcome {
     let input = &job.input.canonical;
     let old = job.input.approximate_cache.as_ref().expect("approximate row");
@@ -118,9 +52,13 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         let refresh_recall = urgent || due(old.last_full_recall_tick, tick, RECALL_INTERVAL);
         let refresh_summary = urgent || due(old.last_summary_tick, tick, CONCEPT_INTERVAL);
         let t0 = measure.then(Instant::now);
-        if refresh_summary {
-            next.object_evidence = Arc::new(topology_evidence_for_draft(draft, topology)?);
-        }
+        let active = if refresh_summary {
+            let (concept, gap) = active_topology(topology, input.context_limits)?;
+            next.object_evidence = Arc::new(topology_evidence_for_draft(draft, topology, &concept, &gap)?);
+            Some((concept, gap))
+        } else {
+            None
+        };
         let mut summaries = grounded_peripheral_summaries(slots)?;
         let body_need = drives.iter().copied().fold(0.0, f32::max);
         apply_predecision_attention_evidence(
@@ -139,16 +77,9 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         let attention =
             select_focal_targets(owner, input.sequence_id, tick, &summaries, input.hysteresis, input.policy)?;
         hysteresis = Some(attention.hysteresis);
-        let novelty = attention
-            .focal_targets
-            .first()
-            .and_then(|id| match id {
-                alife_core::StableFocusIdentity::TrackedObject(id) => {
-                    Some(1.0 - memory.bank().object_familiarity(owner, *id, memory.profile()))
-                }
-                _ => None,
-            })
-            .unwrap_or(0.0);
+        let novelty = alife_runtime::canonical_preparation::focal_novelty(&attention, |id, _| {
+            1.0 - memory.bank().object_familiarity(owner, id, memory.profile())
+        });
         let routed = alife_runtime::canonical_preparation::route_observed_focal_candidates_with_novelty(
             draft,
             &attention,
@@ -171,17 +102,15 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         timing.routed_recall_wall_ns = timing.episodic_retrieval_wall_ns;
 
         let t0 = measure.then(Instant::now);
-        let mut ctx = if refresh_summary {
+        let mut ctx = cognitive_memory_context_for_recall(owner, input.sequence_id, &recall)?;
+        if let Some((concept, gap)) = active {
             next.last_summary_tick = Some(tick);
-            summary_for_recall(owner, input.sequence_id, &recall, topology)?
-        } else {
-            let mut fresh = cognitive_memory_context_for_recall(owner, input.sequence_id, &recall)?;
-            if let Some(s) = &old.summary {
-                fresh.concept = s.concept.clone();
-                fresh.gap = s.gap.clone();
-            }
-            fresh
-        };
+            ctx.concept = concept;
+            ctx.gap = gap;
+        } else if let Some(s) = &old.summary {
+            ctx.concept = s.concept.clone();
+            ctx.gap = s.gap.clone();
+        }
         if refresh_summary || recall_changed {
             next.summary = Some(Arc::new(ctx.clone()));
         }

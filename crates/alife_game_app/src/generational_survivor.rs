@@ -21,13 +21,13 @@ use std::{
 #[cfg(test)]
 use alife_core::FoundationWeightAsset;
 use alife_core::{
-    ActionKind, BrainScaleTier, CreaturePhenotype, DendriticBranchSet, GenomeId, PassiveBodyUpkeepPolicy,
-    PhenotypeCompilerInputs, SensorProfile, SleepPhase, VNextNeuralConfig,
+    dendritic::InheritedNeuralWiring, ActionKind, BrainScaleTier, CreaturePhenotype, GenomeId, PassiveBodyUpkeepPolicy,
+    PhenotypeCompilerInputs, SensorProfile, SleepPhase,
 };
-use alife_gpu_backend::{GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile, GpuV11SparseEdge};
+use alife_gpu_backend::{GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile};
 use alife_training::CurrentTrainingCheckpointV1;
 use alife_world::{
-    create_canonical_new_game_with_n2048_checkpoint, persistence::PortableSaveFile, ActionPhase, CanonicalNewGame,
+    create_canonical_new_game_with_n2048_germline, persistence::PortableSaveFile, ActionPhase, CanonicalNewGame,
     CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessActionIds, HeadlessWorld, OrganismLifecycle, WorldObject,
     WorldObjectKind,
 };
@@ -355,20 +355,14 @@ pub struct GenerationalSurvivorReport {
     pub criteria: Vec<GraduationCriterionResult>,
 }
 
-#[derive(Clone)]
-struct GermlineV11 {
-    dendritic_branches: DendriticBranchSet,
-    vnext_config: VNextNeuralConfig,
-    vnext_sparse_edges: Vec<GpuV11SparseEdge>,
-    source: &'static str,
-}
-
 struct LoadedCheckpointGermline {
     sha256: String,
     policy_version: u64,
     compiler_inputs: PhenotypeCompilerInputs,
     sensor_profile: SensorProfile,
-    germline_v11: Option<GermlineV11>,
+    germline_v11: Option<InheritedNeuralWiring>,
+    germline_source: &'static str,
+    donor: Option<alife_core::CreatureGenome>,
     #[cfg(feature = "cpu-training")]
     actor_config: alife_training::AdamWConfig,
 }
@@ -1028,7 +1022,7 @@ impl CohortTracker {
         let germline_v11 = match &loaded.germline_v11 {
             Some(v11) => GermlineV11Summary {
                 restored: true,
-                source: v11.source.to_string(),
+                source: loaded.germline_source.to_string(),
                 dendritic_branch_count: v11.dendritic_branches.branches().len(),
                 vnext_sparse_edge_count: v11.vnext_sparse_edges.len(),
                 vnext_flags: v11.vnext_config.flags_u32(!v11.vnext_sparse_edges.is_empty()),
@@ -1189,11 +1183,36 @@ fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box
     #[cfg(feature = "cpu-training")]
     let actor_config = checkpoint.handoff.actor.config;
 
+    let mut donor = None;
+    let mut germline_source = "checkpoint_live_structural_topology";
+    let inherited = checkpoint.handoff.compiler_inputs.genome().inherited_wiring.as_deref();
     let germline_v11 = if let Some(life) = &checkpoint.life {
         let save = PortableSaveFile::from_json_str(&life.world_json)?;
-        let maybe_ref =
-            save.creatures.first().and_then(|c| c.gpu_brain.as_ref()).and_then(|g| g.live_structural_topology.as_ref());
-        if let Some(asset_ref) = maybe_ref {
+        let creature = save.creatures.first();
+        donor = creature.and_then(|c| {
+            save.world
+                .organism_records
+                .as_deref()?
+                .iter()
+                .find(|r| {
+                    r.organism_id() == c.organism_id
+                        && &r.phenotype().brain_genome == checkpoint.handoff.compiler_inputs.genome()
+                })
+                .map(|r| r.genome().clone())
+        });
+        let maybe_ref = creature.and_then(|c| c.gpu_brain.as_ref()).and_then(|g| g.live_structural_topology.as_ref());
+        if let Some(wiring) = inherited {
+            // An already expressed descendant has a fresh birth template.
+            // Never inherit its subsequent edits or add its relays twice.
+            germline_source = "inherited_neural_wiring";
+            Some(wiring.clone())
+        } else if donor.as_ref().is_some_and(|d| d.brain.construction.n2048_germline_branches.is_some())
+            || !checkpoint.handoff.compiler_inputs.genome().neural_allocation.is_default()
+        {
+            // A modern procedural template is intentionally empty. Rebuild
+            // the inherited circuits once, excluding later structural edits.
+            None
+        } else if let Some(asset_ref) = maybe_ref {
             let entry = save
                 .assets
                 .entries
@@ -1205,20 +1224,22 @@ fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box
             }
             let topology_bytes = life.asset_bytes(&entry.relative_path)?;
             let topology: GpuLiveTopologyCheckpointV1 = serde_json::from_slice(&topology_bytes)?;
-            Some(GermlineV11 {
+            Some(InheritedNeuralWiring {
                 dendritic_branches: topology.v11_checkpoint.dendritic_branches,
                 vnext_config: topology.v11_checkpoint.vnext_config,
                 vnext_sparse_edges: topology.v11_checkpoint.vnext_sparse_edges,
-                source: "checkpoint_live_structural_topology",
             })
         } else {
             None
         }
     } else {
-        None
+        germline_source = "inherited_neural_wiring";
+        inherited.cloned()
     };
 
     Ok(LoadedCheckpointGermline {
+        donor,
+        germline_source,
         sha256,
         policy_version,
         compiler_inputs: checkpoint.handoff.compiler_inputs,
@@ -1239,7 +1260,12 @@ fn build_cohort_world(
     let mut world_config = CanonicalNewGameConfig::phase3(config.seed, config.founders)?;
     world_config.brain_class = BrainScaleTier::Standard2048;
     world_config.sensor_profile = loaded.sensor_profile;
-    let mut game = create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
+    let mut game = create_canonical_new_game_with_n2048_germline(
+        &world_config,
+        &loaded.compiler_inputs,
+        loaded.donor.as_ref(),
+        loaded.germline_v11.as_ref(),
+    )?;
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
         if let Some(limit) = config.hatch_limit {
@@ -1298,19 +1324,6 @@ fn run_gpu_cohort(
         runtime.disable_semantic_prior();
     }
     let hardware = serde_json::to_value(runtime.live_hardware_receipt())?;
-
-    let mut v11_applied: BTreeSet<u64> = BTreeSet::new();
-    if let Some(v11) = &loaded.germline_v11 {
-        for organism_id in runtime.resident_organism_ids() {
-            runtime.apply_germline_v11_topology(
-                organism_id,
-                v11.dendritic_branches.clone(),
-                v11.vnext_config,
-                v11.vnext_sparse_edges.clone(),
-            )?;
-            v11_applied.insert(organism_id.raw());
-        }
-    }
 
     // Sleep transitions need a journal publisher even in a disposable evaluation.
     // Bind the exact founder brains after their inherited topology is installed.
@@ -1399,35 +1412,8 @@ fn run_gpu_cohort(
             }
         }
 
-        // Admit newly born / hatched Gen 2+ organisms immediately and install germline v11
-        // before their first GPU dispatch.
-        if let Some(v11) = &loaded.germline_v11 {
-            let needs_admission = runtime
-                .live_world()
-                .organism_registry()
-                .iter()
-                .any(|r| r.lifecycle().is_alive() && !v11_applied.contains(&r.organism_id().raw()));
-            if needs_admission {
-                if let Err(error) = runtime.reconcile_population() {
-                    tracker.runtime_errors.push(format!("population reconciliation failed: {error}"));
-                    break;
-                }
-                for organism_id in runtime.resident_organism_ids() {
-                    if v11_applied.insert(organism_id.raw()) {
-                        if let Err(error) = runtime.apply_germline_v11_topology(
-                            organism_id,
-                            v11.dendritic_branches.clone(),
-                            v11.vnext_config,
-                            v11.vnext_sparse_edges.clone(),
-                        ) {
-                            tracker.runtime_errors.push(format!("newborn install at tick {ticks_executed}: {error}"));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
+        // Newborn wiring is installed by normal admission before the
+        // first dispatch, exactly as in an unevaluated game.
         if tracker.is_extinct() || !tracker.runtime_errors.is_empty() {
             break;
         }
@@ -1544,17 +1530,9 @@ fn run_cpu_cohort(
         let trainer = CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)
             .map_err(|error| format!("CPU founder weights for {organism_id:?}: {error}"))?;
         let n = phenotype.neuron_count() as usize;
-        let (dendrites, vnext) = match &loaded.germline_v11 {
-            Some(v11) => (
-                v11.dendritic_branches.clone(),
-                VNextReplayContext {
-                    config: v11.vnext_config,
-                    sparse_edges: v11.vnext_sparse_edges.iter().map(|e| (e.source, e.target, e.weight)).collect(),
-                    initial_kv_scratchpad: Vec::new(),
-                },
-            ),
-            None => (DendriticBranchSet::default(), VNextReplayContext::default()),
-        };
+        let structural = alife_gpu_backend::GpuV11CausalState::for_phenotype(&phenotype)?;
+        let dendrites = structural.dendritic_branches().clone();
+        let vnext = VNextReplayContext::from_causal_state(&structural);
         let neural = CpuOrganismState::new(
             &phenotype,
             organism_id,
@@ -1570,16 +1548,12 @@ fn run_cpu_cohort(
             profile_schema_version: 1,
             sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
         };
-        let memory = MemorySidecarState::new_profiled(
-            organism_id,
-            profile_id,
-            MemoryBankConfig::new(256, 64, 4, 0.72, Confidence::new(0.0)?)?,
-        )?;
+        let memory =
+            MemorySidecarState::new_profiled(organism_id, profile_id, MemoryBankConfig::for_newborn(&phenotype)?)?;
         let topology = TopologySidecar::new_profiled(organism_id, profile_id, TopologicalMapConfig::default())?;
         let sleep = SleepController::new(sleep_consolidation_config_for(&phenotype)?)?;
         let predictor = predictor_for_phenotype(&phenotype)?;
         let policy = attention_selection_policy_for(&phenotype);
-        let structural = alife_gpu_backend::GpuV11CausalState::for_phenotype(&phenotype)?;
         Ok(CpuResident {
             structural,
             phenotype,
@@ -1712,7 +1686,7 @@ fn run_cpu_cohort(
                 continue;
             }
 
-            let draft = game.world.perception_frame_draft(
+            let (draft, candidate_binding) = game.world.perception_frame_draft_with_bindings(
                 organism_id,
                 tick_before,
                 resident.phenotype.sensor_profile(),
@@ -1727,11 +1701,14 @@ fn run_cpu_cohort(
                     lookahead_enabled: false,
                     alias_evidence: bound_alias_evidence(&draft, &resident.language_grounding),
                     draft,
-                    candidate_binding: None,
+                    candidate_binding,
                     sequence_id: seq_id,
                     homeostasis: bio.homeostasis,
                     hysteresis: resident.hysteresis,
                     policy: attention_selection_policy_for(&resident.phenotype),
+                    context_limits: alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(
+                        &resident.phenotype,
+                    ),
                     neural_receptors: receptor_frame.clone(),
                     receptor_effects: effects,
                 },
@@ -1756,6 +1733,9 @@ fn run_cpu_cohort(
                 enabled_routes,
                 alife_training::cpu::cpu_structural_synapses(&resident.phenotype, &resident.structural).collect(),
             )?;
+            if let Some(steps) = resident.vnext.config.requested_ponder_microsteps(&frame) {
+                replay_tick.microstep_count = replay_tick.microstep_count.max(u32::from(steps));
+            }
             apply_vnext_semantic_role_summary_cpu(
                 &mut replay_tick.encoded_inputs,
                 &frame,
@@ -1839,7 +1819,7 @@ fn run_cpu_cohort(
 
             let pre_context =
                 finalized_recall.cognitive_context().cloned().ok_or(ScaffoldContractError::MissingPhaseData)?;
-            let source_state = grounded_semantic_state_from_frame(&frame)?;
+            let source_state = grounded_semantic_state_from_frame(&frame, &resident.predictor)?;
             let motor_condition = JointMotorCondition::from_bundle(&bundle)?;
             let mut forecast = resident.predictor.predict(&source_state, &motor_condition)?;
             forecast.source_digest = frame.frame_digest().0;
@@ -1853,6 +1833,7 @@ fn run_cpu_cohort(
                 entity_id,
                 &motor_receipt.biology_after,
                 resident.phenotype.sensor_profile(),
+                &resident.predictor,
             )?;
             let target_receipt = PredictionTargetReceipt::for_successor(
                 organism_id,
@@ -2011,6 +1992,9 @@ pub fn run_generational_survivor_eval(
         }
     }
 }
+
+#[cfg(test)]
+mod expression;
 
 #[cfg(test)]
 mod tests {

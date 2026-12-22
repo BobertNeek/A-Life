@@ -786,6 +786,10 @@ fn consequence_rollout_top2(@builtin(global_invocation_id) gid:vec3<u32>) {
   if ((vnext_cfg.flags & VNEXT_FLAG_CONSEQUENCE_ROLLOUT) == 0u || brain.neuron_count < 968u) {
     return;
   }
+  // A zero threshold preserves legacy unconditional rollout. If enabled,
+  // compare the two actual logits, before either one has been adjusted.
+  let threshold = bitcast<f32>(vnext_cfg.ponder_conflict_margin_bits);
+  if (threshold > 0.0 && (top1 == 0xffffffffu || margin >= threshold)) { return; }
   let gain = bitcast<f32>(vnext_cfg.consequence_rollout_gain_bits);
   if (gain == 0.0 || !finite_decode(gain)) { return; }
   let final_side = atomicLoad(&mutable_state_words[brain.diagnostic_offset + 3u]);

@@ -149,19 +149,7 @@ impl GpuClosedLoopBackend {
                 };
                 let capacity = capacity_for_gpu_class(handle.class_id)?;
                 let vnext_cfg = resident.v11.vnext_config();
-                let ponder_microsteps = if vnext_cfg.max_ponder_microsteps > 4 {
-                    let fresh_pain = input.frame.homeostasis().drives.pain > 0.05;
-                    let heard_cue = input.frame.sensory().language_context.heard_tokens.iter().any(Option::is_some);
-                    let blocked_move = input.frame.sensory().channels.tactile_contact[7] > 0.05;
-                    let high_fear = input.frame.homeostasis().drives.fear > 0.25;
-                    if fresh_pain || heard_cue || blocked_move || high_fear {
-                        Some(vnext_cfg.max_ponder_microsteps)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let ponder_microsteps = vnext_cfg.requested_ponder_microsteps(input.frame);
                 NeuralThrottleDecision::derive_with_ponder(
                     &self.activity_policy,
                     &resident.phenotype,

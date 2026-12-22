@@ -41,8 +41,14 @@ fn near(a: f32, b: f32, abs: f32, rel: f32) {
 }
 
 fn n2048_fixture() -> (BrainPhenotype, FoundationWeightAsset) {
+    n2048_fixture_with_allocation(Default::default())
+}
+fn n2048_fixture_with_allocation(
+    allocation: alife_core::NeuralAllocationV1,
+) -> (BrainPhenotype, FoundationWeightAsset) {
     let cap = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0x7A11, cap.id());
+    let mut genome = BrainGenome::scaffold(0x7A11, cap.id());
+    genome.neural_allocation = allocation;
     let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
     let source = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
     let p = PhenotypeCompiler::compile_from_foundation_asset(
@@ -898,22 +904,32 @@ fn cpu_cooperative_round_two_collectors_and_tamper_rejection() {
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn cpu_gpu_differential_replay_and_gradients_match() {
-    let (p, s) = n2048_fixture();
-    let cpu = full_trainer(&p, &s);
-    let mask = StageTrainableMask::all(&p).unwrap();
-    let mut gpu = FoundationTrainer::new_required(p.clone(), s, mask, AdamWConfig::default()).unwrap();
-    let q = sample_sequence(&p, 3, 1);
-    let adj = vec![vec![0.3, -0.2, 0.1], vec![-0.1, 0.25, 0.05]];
-    let ce = cpu.evaluate_replay(&q).unwrap();
-    let ge = gpu.evaluate_replay(&q).unwrap();
-    for (cr, gr) in ce.candidate_logits.iter().zip(&ge.candidate_logits) {
-        for (&a, &b) in cr.iter().zip(gr) {
-            near(a, b, 2e-5, 2e-4);
+    for allocation in
+        [Default::default(), alife_core::NeuralAllocationV1 { recurrent_edges: -192, ..Default::default() }]
+    {
+        let (p, s) = n2048_fixture_with_allocation(allocation);
+        let cpu = full_trainer(&p, &s);
+        let mask = StageTrainableMask::all(&p).unwrap();
+        let mut gpu = FoundationTrainer::new_required(p.clone(), s, mask, AdamWConfig::default()).unwrap();
+        let q = sample_sequence(&p, 3, 1);
+        let adj = vec![vec![0.3, -0.2, 0.1], vec![-0.1, 0.25, 0.05]];
+        let ce = cpu.evaluate_replay(&q).unwrap();
+        let ge = gpu.evaluate_replay(&q).unwrap();
+        for (cr, gr) in ce.candidate_logits.iter().zip(&ge.candidate_logits) {
+            for (&a, &b) in cr.iter().zip(gr) {
+                near(a, b, 2e-5, 2e-4);
+            }
+        }
+        let cg = cpu.probe_replay_gradients(&q, &adj).unwrap();
+        let gg = gpu.probe_replay_gradients(&q, &adj).unwrap();
+        near(cg.objective as f32, gg.objective as f32, 1e-4, 1e-3);
+        let max_g = cg.gradients.iter().zip(&gg.gradients).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_g < 1e-3, "CPU/GPU gradient max diff {max_g}");
+        let expression = alife_core::phenotype::RecurrentExpression::for_brain(&p);
+        let retired: Vec<_> = (0..p.synapses().len()).filter(|&id| expression.withdrawn(id)).collect();
+        assert_eq!(retired.len(), usize::from(allocation.recurrent_edges.unsigned_abs()));
+        for id in retired {
+            assert_eq!((cg.gradients[id], gg.gradients[id]), (0., 0.));
         }
     }
-    let cg = cpu.probe_replay_gradients(&q, &adj).unwrap();
-    let gg = gpu.probe_replay_gradients(&q, &adj).unwrap();
-    near(cg.objective as f32, gg.objective as f32, 1e-4, 1e-3);
-    let max_g = cg.gradients.iter().zip(&gg.gradients).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-    assert!(max_g < 1e-3, "CPU/GPU gradient max diff {max_g}");
 }

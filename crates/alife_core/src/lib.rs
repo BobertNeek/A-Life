@@ -231,10 +231,10 @@ pub use genome::{
     EffectiveWeightSample, EndocrineConstantKind, GenomeSeedSet, HOperational, HShadow, InheritancePolicy,
     InnatePriorityGenes, LifetimeConsolidationDelta, LobeAlphaOverride, LobeRatioOverride, LobeRatioPlan,
     LobeRatioRegistryRef, MacroConnectomeMask, MotorAffordanceGene, MotorAffordanceKind, MutationRates,
-    PlasticityGenomeParameters, PlasticityMask, ProjectionAlphaOverride, ProjectionKey, ProjectionPlasticityMask,
-    SensorChannelGene, SensorChannelKind, SensorLayoutGene, SparseDensityPrior, SynapseAddress, SynapseAlphaOverride,
-    TileAddress, TileAlphaOverride, WEffective, WGeneticFixed, WLifetimeConsolidated, WeightLayerDescriptor,
-    WeightLayerKind, WeightSplitContract, WeightStorageSemantics,
+    NeuralAllocationV1, PlasticityGenomeParameters, PlasticityMask, ProjectionAlphaOverride, ProjectionKey,
+    ProjectionPlasticityMask, SensorChannelGene, SensorChannelKind, SensorLayoutGene, SparseDensityPrior,
+    SynapseAddress, SynapseAlphaOverride, TileAddress, TileAlphaOverride, WEffective, WGeneticFixed,
+    WLifetimeConsolidated, WeightLayerDescriptor, WeightLayerKind, WeightSplitContract, WeightStorageSemantics,
 };
 pub use grounding::{
     GroundedObjectSlotV1, SensorProfileId, SensorProfileIdentity, SensorProfileProvenance,

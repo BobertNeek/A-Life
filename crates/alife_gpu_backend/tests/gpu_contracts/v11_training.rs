@@ -30,6 +30,83 @@ mod v11 {
     }
 
     #[test]
+    fn checkpoint_restores_live_kv_while_rewiring_preserves_learning() {
+        let phenotype = support::phenotype_for_capacity_at_maturation(
+            BrainCapacityClass::n2048(),
+            83,
+            0.35,
+            SensorProfile::PrivilegedAffordanceV1,
+        );
+        let mut backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()).unwrap();
+        let handle = backend.insert_brain(OrganismId(1), phenotype.clone()).unwrap();
+        let mut seeded = backend.checkpoint_v11(handle).unwrap();
+        seeded.vnext_config.kv_scratchpad_enabled = true;
+        seeded.vnext_config.kv_decay = 0.5;
+        seeded.vnext_kv_scratchpad = vec![0.125; alife_core::VNEXT_KV_LEN];
+        backend.restore_v11(handle, seeded.clone()).unwrap();
+        assert_eq!(backend.checkpoint_live_topology(handle).unwrap().v11_checkpoint, seeded);
+        let physiology = support::test_physiology(83, &phenotype).unwrap();
+        let frame =
+            support::perception_frame_for_profile_at_tick(1, 77, SensorProfile::PrivilegedAffordanceV1, true, 2);
+        let (_, tick) = support::tick_chemistry_batch(&mut backend, &[(handle, &phenotype, &physiology, &frame)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        discard(&mut backend, &tick).unwrap();
+        let after = backend.checkpoint_live_topology(handle).unwrap();
+        assert_ne!(after.v11_checkpoint.vnext_kv_scratchpad, seeded.vnext_kv_scratchpad);
+        assert_eq!(backend.checkpoint_v11(handle).unwrap(), after.v11_checkpoint);
+        assert!(after.v11_checkpoint.vnext_kv_scratchpad.iter().any(|&v| v != 0.));
+        let time = alife_core::Tick::new(78);
+        #[cfg(feature = "training-rollout")]
+        {
+            let single = backend.capture_training_state(handle, time).unwrap();
+            let batch = backend.capture_training_states(&[(handle, time)]).unwrap();
+            assert_eq!(single.v11, after.v11_checkpoint);
+            assert_eq!(batch[0].v11, after.v11_checkpoint);
+        }
+        let original_authority = backend.compact_checkpoint_authority(handle).unwrap();
+        let mut pending = backend.submit_exact_population_capture(time, 1, &[handle]).unwrap();
+        backend.set_v11_dendritic_branches(handle, DendriticBranchSet::default()).unwrap();
+        backend.apply_v11_structural_phase(handle, &[]).unwrap();
+        assert_eq!(
+            backend.checkpoint_v11(handle).unwrap().vnext_kv_scratchpad,
+            after.v11_checkpoint.vnext_kv_scratchpad
+        );
+        seeded.vnext_kv_scratchpad.clear();
+        backend.restore_v11(handle, seeded).unwrap();
+        assert_eq!(backend.checkpoint_v11(handle).unwrap().vnext_kv_scratchpad, vec![0.; alife_core::VNEXT_KV_LEN]);
+        // The bulk snapshot must retain the original matrix and wiring even
+        // after a rewire and a restore have changed the current resident.
+        use alife_gpu_backend::GpuExactPopulationCapturePollV1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let capture = loop {
+            match backend.poll_exact_population_capture(&mut pending).unwrap() {
+                GpuExactPopulationCapturePollV1::Ready(cut) => break cut,
+                GpuExactPopulationCapturePollV1::Pending if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                _ => panic!("could not recover the captured K/V matrix"),
+            }
+        };
+        let (from_save, _) = alife_gpu_backend::decode_exact_population_capture_row(
+            &capture.rows()[0],
+            time,
+            &BrainCapacityClass::n2048(),
+        )
+        .unwrap();
+        assert_eq!(from_save, after);
+        assert_eq!(capture.rows()[0].compact_checkpoint_authority().unwrap(), original_authority);
+        assert!(backend.validate_compact_checkpoint_authority(handle, &original_authority).is_err());
+        backend.restore_live_topology_checkpoint(handle, &from_save).unwrap();
+        assert_eq!(backend.checkpoint_live_topology(handle).unwrap(), after);
+        let restored_authority = backend.compact_checkpoint_authority(handle).unwrap();
+        assert_ne!(restored_authority, original_authority);
+        assert!(original_authority.matches_published_cut(restored_authority));
+        assert!(backend.validate_compact_checkpoint_authority(handle, &original_authority).is_err());
+    }
+
+    #[test]
     fn normal_tick_joins_dendrites_growth_pruning_and_bounded_work() {
         let phenotype = support::controlled_sensory_n512_phenotype();
         let motor_start = phenotype.candidate_decoder().motor_start();

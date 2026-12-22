@@ -39,6 +39,17 @@ pub fn cpu_activity_budget(
     candidates: u32,
     memory_records: u32,
 ) -> Result<CpuActivityBudget, ScaffoldContractError> {
+    cpu_activity_budget_with_ponder(p, anchor, canonical_atp, candidates, memory_records, None)
+}
+
+pub(super) fn cpu_activity_budget_with_ponder(
+    p: &BrainPhenotype,
+    anchor: CpuActivityAnchor,
+    canonical_atp: f32,
+    candidates: u32,
+    memory_records: u32,
+    ponder: Option<u8>,
+) -> Result<CpuActivityBudget, ScaffoldContractError> {
     if !canonical_atp.is_finite() || !(0.0..=1.0).contains(&canonical_atp) {
         return Err(ScaffoldContractError::ScalarOutOfRange);
     }
@@ -79,7 +90,8 @@ pub fn cpu_activity_budget(
             brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
         },
     )?;
-    let decision = NeuralThrottleDecision::derive(&policy, p, capacity.execution(), identity, pressure)?;
+    let decision =
+        NeuralThrottleDecision::derive_with_ponder(&policy, p, capacity.execution(), identity, pressure, ponder)?;
     let work = alife_gpu_backend::derive_executed_work(
         p,
         decision.microsteps,

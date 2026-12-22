@@ -1,5 +1,7 @@
 //! Bounded dendritic and structural state for the WGSL recurrent dispatch.
 
+mod inherited;
+
 use alife_core::cognitive_work::CognitiveWorkCounters;
 use alife_core::{
     BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder, CoactivationEvidence, CognitiveWorkReceipt,
@@ -109,14 +111,8 @@ impl GpuLiveTopologyCheckpointV1 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct GpuV11SparseEdge {
-    pub source: u32,
-    pub target: u32,
-    #[serde(default)]
-    pub route: u32,
-    pub weight: f32,
-}
+use alife_core::dendritic::validate_sparse_edges as validate_vnext_sparse_edges;
+pub use alife_core::dendritic::SparseNeuralEdge as GpuV11SparseEdge;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddLifetimeSynapse {
@@ -263,6 +259,14 @@ pub struct GpuV11CausalState {
 
 impl GpuV11CausalState {
     pub fn for_phenotype(phenotype: &BrainPhenotype) -> Result<Self, ScaffoldContractError> {
+        if let Some(wiring) = phenotype.cognitive_architecture().inherited_wiring() {
+            return Self::from_germline(
+                phenotype,
+                wiring.dendritic_branches.clone(),
+                wiring.vnext_config,
+                wiring.vnext_sparse_edges.clone(),
+            );
+        }
         let neuron_count = phenotype.neuron_count();
         let motor_start = phenotype.candidate_decoder().motor_start();
         let motor_width = phenotype.candidate_decoder().motor_width();
@@ -284,17 +288,37 @@ impl GpuV11CausalState {
                 vec![DendriticInputRef::new(target, 1.0)?, DendriticInputRef::new(second_source, 1.0)?],
             )?);
         }
+        Self::from_germline(phenotype, DendriticBranchSet::new(branches)?, VNextNeuralConfig::default(), Vec::new())
+    }
+
+    /// Compile a fresh life once from inherited wiring. Restore always takes
+    /// the exact serialized topology and must never run this constructor.
+    pub fn from_germline(
+        phenotype: &BrainPhenotype,
+        branches: DendriticBranchSet,
+        config: VNextNeuralConfig,
+        mut edges: Vec<GpuV11SparseEdge>,
+    ) -> Result<Self, ScaffoldContractError> {
         let architecture = phenotype.cognitive_architecture_plan();
-        let structural_edit_budget = u16::from(architecture.structural_edit_budget().max(1));
+        let structural_edit_budget = u16::from(architecture.structural_edit_budget());
         let structural_config = StructuralPlasticityConfig {
-            max_candidates_per_region: architecture.structural_candidate_budget().clamp(1, 8),
+            // A bounded shortlist is retained across phases. The full
+            // inherited search budget applies to replay proposals.
+            max_candidates_per_region: architecture
+                .structural_candidate_budget()
+                .min(alife_core::MAX_CANDIDATES_PER_REGION as u16),
             max_regions: 1,
-            max_accepted_per_phase: structural_edit_budget.min(4),
-            max_structural_edges: structural_edit_budget.saturating_mul(4).clamp(1, 64),
+            max_accepted_per_phase: structural_edit_budget,
+            max_structural_edges: structural_edit_budget * 4,
             min_candidate_score: 2,
             prune_score_below: 1,
         };
-        Self::new(neuron_count, DendriticBranchSet::new(branches)?, structural_config)
+        let branches = inherited::build_branches(phenotype, branches)?;
+        inherited::append_regional_connections(phenotype, &mut edges)?;
+        let mut state = Self::new(phenotype.neuron_count(), branches, structural_config)?;
+        state.set_vnext_config(config)?;
+        state.set_vnext_sparse_edges(edges)?;
+        Ok(state)
     }
 
     pub fn new(
@@ -350,6 +374,10 @@ impl GpuV11CausalState {
             self.vnext_kv_scratchpad.clear();
         }
         Ok(())
+    }
+
+    pub fn validate_germline_edges(neuron_count: u32, edges: &[GpuV11SparseEdge]) -> Result<(), ScaffoldContractError> {
+        validate_vnext_sparse_edges(neuron_count, edges)
     }
 
     pub fn set_vnext_sparse_edges(&mut self, mut edges: Vec<GpuV11SparseEdge>) -> Result<(), ScaffoldContractError> {
@@ -629,21 +657,6 @@ fn validate_dendritic_branches(neuron_count: u32, branches: &DendriticBranchSet)
         if branches_for_target > MAX_DENDRITIC_BRANCHES_PER_NEURON {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
-    }
-    Ok(())
-}
-
-fn validate_vnext_sparse_edges(neuron_count: u32, edges: &[GpuV11SparseEdge]) -> Result<(), ScaffoldContractError> {
-    if edges.len() > MAX_VNEXT_SPARSE_EDGES {
-        return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-    }
-    if edges.iter().any(|edge| {
-        edge.source >= neuron_count
-            || edge.target >= neuron_count
-            || edge.route > u16::MAX as u32
-            || !edge.weight.is_finite()
-    }) {
-        return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
     }
     Ok(())
 }

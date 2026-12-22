@@ -256,7 +256,7 @@ fn newborn_germline_rejection_identifies_stage_and_inherited_capacity() {
             error,
             GameAppShellError::GermlineTopology {
                 organism: CHILD,
-                stage: "GPU restore",
+                stage: "dendritic capacity",
                 branches,
                 capacity: inherited,
                 source: ScaffoldContractError::InvalidSparseProjectionSchema,
