@@ -14,6 +14,7 @@ sys.path.insert(0, str(HERE))
 
 import analyze  # noqa: E402
 import catalog  # noqa: E402
+import generate_report  # noqa: E402
 import run_experiment  # noqa: E402
 
 
@@ -400,6 +401,25 @@ class TestExperimentScripts(unittest.TestCase):
                 [p], expected_variant_ids=["control_r83", "v1", "v2"], expected_seeds=[1], expected_ticks=18000, expected_controlled_gpu_time_ns=0
             )
             self.assertTrue(cov_ok["complete"])
+
+    def test_generate_report_renders_without_inflating_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            rows = [
+                analyze.extract_trial_metrics(_fake_report("control_r83", 1, alive=10, phenotype_hash="h_ctrl", audit_status="control")),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w56", 1, edits={"motor_head_width": 56}, alive=12, phenotype_hash="h_m", audit_status="expressed_changed")),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w224_clamped", 1, edits={"motor_head_width": 224}, alive=12, phenotype_hash="h_m", audit_status="clamped_expressed")),
+            ]
+            res = analyze.analyze_paired_cohort(rows)
+            (lab / "stage2a_analysis.json").write_text(json.dumps(res), encoding="utf-8")
+            (lab / "pipeline_summary.json").write_text(
+                json.dumps({"phase": "pipeline_incomplete_or_partial", "all_stages_complete_and_validated": False}),
+                encoding="utf-8",
+            )
+            md = generate_report.render_markdown_report(lab, repo_commit="abc12345")
+            self.assertIn("Clamp-equivalence check", md)
+            self.assertIn("`1` unique changed phenotypes (`2` nominal)", md)
+            self.assertIn("pipeline_incomplete_or_partial", md)
 
 
 if __name__ == "__main__":
