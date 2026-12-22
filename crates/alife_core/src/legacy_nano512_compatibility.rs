@@ -525,10 +525,12 @@ fn canonical_n2048_runtime_address_digest(
 ) -> Result<Blake3Digest, ScaffoldContractError> {
     static PRIVILEGED: OnceLock<Option<Blake3Digest>> = OnceLock::new();
     static GROUNDED: OnceLock<Option<Blake3Digest>> = OnceLock::new();
+    static TERRAIN_VISION: OnceLock<Option<Blake3Digest>> = OnceLock::new();
     let cache = match sensor_profile {
         SensorProfile::PrivilegedAffordanceV1 => &PRIVILEGED,
         SensorProfile::GroundedObjectSlotsV1 => &GROUNDED,
-        SensorProfile::GroundedTerrainVisionV1 | SensorProfile::GroundedTerrainObjectPortsV2 => {
+        SensorProfile::GroundedTerrainVisionV1 => &TERRAIN_VISION,
+        SensorProfile::GroundedTerrainObjectPortsV2 => {
             return Err(ScaffoldContractError::SensorProfileMismatch);
         }
     };

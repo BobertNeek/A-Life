@@ -145,12 +145,7 @@ pub fn create_canonical_new_game_builtin_n2048(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    validate_n2048_inputs(config, foundation)?;
-    if foundation.is_n2048_experimental_graph()
-        || foundation != &FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?
-    {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+    validate_builtin_n2048_inputs(config, foundation)?;
     create_new_game_with_identity_and_research(
         config,
         foundation,
@@ -315,6 +310,27 @@ fn create_n2048_candidate_inner(
     create_new_game_inner(config, foundation, None, false)
 }
 
+fn validate_builtin_n2048_inputs(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+) -> Result<(), ScaffoldContractError> {
+    let mut expected = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
+    expected.brain_class = BrainScaleTier::Standard2048;
+    expected.founder_seed_base = config.founder_seed_base;
+    expected.sensor_profile = config.sensor_profile;
+    let builtin = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
+    if config.founder_seed_base == 0
+        || *config != expected
+        || foundation.is_n2048_experimental_graph()
+        || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
+        || foundation != &builtin
+    {
+        return Err(ScaffoldContractError::PhenotypeCompile);
+    }
+    foundation.encode_canonical()?;
+    Ok(())
+}
+
 fn validate_n2048_inputs(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
@@ -343,19 +359,35 @@ pub fn create_canonical_rendered_performance_cohort(
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
     let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
-    match config.brain_class {
+    let attach_n2048_candidate = match config.brain_class {
         BrainScaleTier::Nano512 => {
             validate_phase3_inputs(&single, foundation)?;
             if candidate.is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile) {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
+            false
         }
         BrainScaleTier::Standard2048 if candidate.is_none() => {
-            validate_n2048_inputs(&single, foundation)?;
+            if foundation.manifest().sensor_profile() != config.sensor_profile {
+                validate_builtin_n2048_inputs(&single, foundation)?;
+                false
+            } else {
+                validate_n2048_inputs(&single, foundation)?;
+                true
+            }
         }
         _ => return Err(ScaffoldContractError::PhenotypeCompile),
-    }
-    create_new_game_inner(config, foundation, candidate, false)
+    };
+    create_new_game_with_identity_and_research(
+        config,
+        foundation,
+        candidate,
+        false,
+        1,
+        FreshRecoveryResearch::None,
+        None,
+        attach_n2048_candidate,
+    )
 }
 
 /// Explicit offline group of fifty newborns sharing one inherited neural policy.
@@ -735,10 +767,15 @@ fn validate_phase3_inputs(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
 ) -> Result<(), ScaffoldContractError> {
-    let canonical = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
-    if *config != canonical
-        || foundation != &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?
-    {
+    let mut canonical = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
+    if !matches!(
+        config.sensor_profile,
+        SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1
+    ) {
+        return Err(ScaffoldContractError::PhenotypeCompile);
+    }
+    canonical.sensor_profile = config.sensor_profile;
+    if *config != canonical || foundation != &FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)? {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     Ok(())

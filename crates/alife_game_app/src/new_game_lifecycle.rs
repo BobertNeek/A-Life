@@ -6,9 +6,7 @@ use std::{fs, path::PathBuf};
 use alife_archive::LineageLibraryConfig;
 #[cfg(feature = "gpu-runtime")]
 use alife_core::ArchiveLearnedCapturePolicy;
-#[cfg(feature = "gpu-runtime")]
-use alife_core::SensorProfile;
-use alife_core::{BrainScaleTier, FoundationWeightAsset, PolicyBackend};
+use alife_core::{BrainScaleTier, FoundationWeightAsset, PolicyBackend, SensorProfile};
 #[cfg(feature = "gpu-runtime")]
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::{
@@ -137,6 +135,8 @@ pub fn stage_phase3_new_game_with_founder(
 
 struct NewGameStage {
     game: StagedCanonicalNewGame,
+    #[cfg_attr(not(feature = "gpu-runtime"), allow(dead_code))]
+    sensor_profile: SensorProfile,
     #[cfg(feature = "gpu-runtime")]
     promotion: Option<(PathBuf, crate::founder_promotion::Breed)>,
 }
@@ -157,25 +157,36 @@ fn stage_new_game(
     };
     #[cfg(feature = "gpu-runtime")]
     let mut promotion = None;
+    let mut sensor_profile = config.sensor_profile;
     let mut game = match founder {
-        NewGameFounderSelection::BuiltinNano512 | NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
-            let candidate = matches!(founder, NewGameFounderSelection::ScaledChoiceNociceptiveV1)
-                .then(scaled_choice_candidate)
-                .transpose()?;
+        NewGameFounderSelection::BuiltinNano512 => {
+            config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+            sensor_profile = config.sensor_profile;
+            let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
+            if rendered_cohort {
+                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)?
+            } else {
+                create_canonical_new_game(&config, &foundation)?
+            }
+        }
+        NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
+            let candidate = scaled_choice_candidate()?;
+            config.sensor_profile = candidate.source().sensor_profile();
+            sensor_profile = config.sensor_profile;
             if rendered_cohort {
                 alife_world::create_canonical_rendered_performance_cohort(
                     &config,
                     &FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?,
-                    candidate.as_ref(),
+                    Some(&candidate),
                 )?
-            } else if let Some(candidate) = &candidate {
-                alife_world::create_canonical_new_game_with_nociceptive_candidate(&config, candidate)?
             } else {
-                create_canonical_new_game(&config, &FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?)?
+                alife_world::create_canonical_new_game_with_nociceptive_candidate(&config, &candidate)?
             }
         }
         NewGameFounderSelection::BuiltinStandard2048 => {
             config.brain_class = BrainScaleTier::Standard2048;
+            config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+            sensor_profile = config.sensor_profile;
             let foundation = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
             if rendered_cohort {
                 alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)?
@@ -187,6 +198,7 @@ fn stage_new_game(
         NewGameFounderSelection::DurableLearnedFounder { manifest_path } => {
             let breed = crate::founder_promotion::read(&manifest_path)?;
             let tier = breed.brain_scale_tier()?;
+            sensor_profile = breed.sensor_profile()?;
             promotion = Some((manifest_path, breed));
             config.brain_class = tier;
             match tier {
@@ -202,6 +214,7 @@ fn stage_new_game(
             }
         }
         NewGameFounderSelection::RenderBenchmarkNano512 => {
+            sensor_profile = SensorProfile::GroundedObjectSlotsV1;
             alife_world::create_canonical_render_benchmark(request.world_seed)?
         }
         NewGameFounderSelection::N2048Candidate { ref asset_path }
@@ -209,6 +222,7 @@ fn stage_new_game(
             config.brain_class = BrainScaleTier::Standard2048;
             let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
             config.sensor_profile = asset.manifest().sensor_profile();
+            sensor_profile = config.sensor_profile;
             let experimental = matches!(founder, NewGameFounderSelection::N2048ExperimentalCandidate { .. });
             if rendered_cohort {
                 if experimental != asset.is_n2048_experimental_graph() {
@@ -292,6 +306,7 @@ fn stage_new_game(
     }
     Ok(NewGameStage {
         game: staged,
+        sensor_profile,
         #[cfg(feature = "gpu-runtime")]
         promotion,
     })
@@ -406,15 +421,8 @@ fn create_canonical_new_game_runtime_using_backend(
     create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     // Use the same validated founder manifest for staging and GPU restoration.
-    let NewGameStage { game: staged, promotion } = stage_new_game(request, founder, rendered_cohort)?;
+    let NewGameStage { game: staged, sensor_profile, promotion } = stage_new_game(request, founder, rendered_cohort)?;
     let brain_class = staged.save.config.brain_class;
-    let sensor_profile = staged
-        .world
-        .organism_registry()
-        .iter()
-        .next()
-        .and_then(|r| r.genome().n2048_foundation_candidate.as_ref())
-        .map_or(SensorProfile::GroundedObjectSlotsV1, |a| a.manifest().sensor_profile());
     let staging_path = staging_save_path(&staged.save_path)?;
     let archive_root = lineage_archive_root(&staged.save_path)?;
     validate_new_game_destination(&staged.save_path)?;
@@ -749,5 +757,149 @@ mod tests {
         crate::gpu_live_runtime::experimental_software_roundtrip_smoke(&mut runtime, &root, seed).unwrap();
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cpu_sensory_profile_tests {
+    use super::*;
+    use alife_core::{
+        BrainCapacityClass, DevelopmentState, N512FounderFoundationProjection, NormalizedScalar, PhenotypeCompiler,
+        PhenotypeCompilerInputs, SensorEncoderSourceGroup, Tick,
+    };
+
+    fn request_for(seed: u64, population: u16, tier: BrainScaleTier) -> CanonicalNewGameLaunchRequest {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("alife-cpu-profile-{}-{seed}-{nonce}", std::process::id()));
+        let mut config = RuntimeConfig::deterministic_default(seed, tier);
+        config.features.gpu_backend_enabled = true;
+        CanonicalNewGameLaunchRequest {
+            world_seed: seed,
+            population,
+            disable_age_death: false,
+            save_path: root.join("world.json"),
+            asset_root: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            config,
+            assets: AssetManifest::empty(),
+        }
+    }
+
+    #[test]
+    fn fresh_builtin_island_founders_select_grounded_terrain_vision_and_compile_restorably() {
+        // 1) BuiltinNano512 ordinary New Game (menu slot 0 / CLI default)
+        let n512_stage =
+            stage_new_game(request_for(240_901, 2, BrainScaleTier::Nano512), NewGameFounderSelection::BuiltinNano512, false)
+                .unwrap();
+        assert_eq!(n512_stage.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
+        assert_eq!(n512_stage.game.save.config.brain_class, BrainScaleTier::Nano512);
+        let n512_restored = PortableSaveFile::from_json_str(&serde_json::to_string(&n512_stage.game.save).unwrap())
+            .unwrap()
+            .restore_headless_world()
+            .unwrap();
+        let n512_foundation = FoundationWeightAsset::builtin_nano512_v1(n512_stage.sensor_profile).unwrap();
+        for record in n512_restored.organism_registry().iter() {
+            let proj = N512FounderFoundationProjection::compile(
+                record.phenotype(),
+                n512_stage.sensor_profile,
+                &n512_foundation,
+            )
+            .unwrap();
+            let inputs = proj.compiler_inputs().unwrap();
+            let recompiled = PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n512()).unwrap();
+            assert_eq!(recompiled, *proj.compiled_phenotype());
+            assert_eq!(recompiled.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+            assert!(recompiled
+                .sensor_encoder()
+                .assignments()
+                .iter()
+                .any(|a| a.source_group() == SensorEncoderSourceGroup::SensoryChannel && a.source_index() == 0));
+        }
+
+        // 2) BuiltinStandard2048 ordinary New Game (menu slot 1 / CLI --founder builtin-standard2048)
+        let n2048_stage = stage_new_game(
+            request_for(240_902, 2, BrainScaleTier::Standard2048),
+            NewGameFounderSelection::BuiltinStandard2048,
+            false,
+        )
+        .unwrap();
+        assert_eq!(n2048_stage.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
+        assert_eq!(n2048_stage.game.save.config.brain_class, BrainScaleTier::Standard2048);
+        let n2048_restored = PortableSaveFile::from_json_str(&serde_json::to_string(&n2048_stage.game.save).unwrap())
+            .unwrap()
+            .restore_headless_world()
+            .unwrap();
+        let n2048_foundation = FoundationWeightAsset::builtin_n2048_v1(n2048_stage.sensor_profile).unwrap();
+        for record in n2048_restored.organism_registry().iter() {
+            assert!(record.genome().n2048_foundation_candidate.is_none());
+            let genome = record.phenotype().brain_genome.clone();
+            let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+            let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
+                &genome,
+                &BrainCapacityClass::n2048(),
+                &dev,
+                n2048_stage.sensor_profile,
+                &n2048_foundation,
+            )
+            .unwrap();
+            let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
+                genome,
+                &BrainCapacityClass::n2048(),
+                dev,
+                n2048_stage.sensor_profile,
+                phenotype.foundation_abi().clone(),
+            )
+            .unwrap();
+            assert_eq!(PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048()).unwrap(), phenotype);
+            assert_eq!(phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+            assert!(phenotype
+                .sensor_encoder()
+                .assignments()
+                .iter()
+                .any(|a| a.source_group() == SensorEncoderSourceGroup::HeardLanguage));
+        }
+
+        // 3) Rendered performance cohorts for built-ins also select GroundedTerrainVisionV1 without candidate blobs.
+        let n2048_cohort = stage_new_game(
+            request_for(240_903, 10, BrainScaleTier::Standard2048),
+            NewGameFounderSelection::BuiltinStandard2048,
+            true,
+        )
+        .unwrap();
+        assert_eq!(n2048_cohort.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
+        assert!(n2048_cohort.game.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
+    }
+
+    #[test]
+    fn render_benchmark_scaled_choice_and_external_candidates_preserve_their_explicit_profiles() {
+        let benchmark = stage_new_game(
+            request_for(240_904, 50, BrainScaleTier::Nano512),
+            NewGameFounderSelection::RenderBenchmarkNano512,
+            false,
+        )
+        .unwrap();
+        assert_eq!(benchmark.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
+
+        let scaled = stage_new_game(
+            request_for(240_905, 1, BrainScaleTier::Nano512),
+            NewGameFounderSelection::ScaledChoiceNociceptiveV1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(scaled.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("alife-candidate-profile-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let legacy_path = tmp.join("legacy-n2048.alife-foundation");
+        let legacy_asset = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+        fs::write(&legacy_path, legacy_asset.encode_canonical().unwrap()).unwrap();
+        let legacy_stage = stage_new_game(
+            request_for(240_906, 1, BrainScaleTier::Standard2048),
+            NewGameFounderSelection::N2048Candidate { asset_path: legacy_path },
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy_stage.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
+        fs::remove_dir_all(&tmp).unwrap();
     }
 }

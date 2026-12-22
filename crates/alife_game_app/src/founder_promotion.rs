@@ -58,6 +58,10 @@ impl Breed {
         }
         Ok(cp)
     }
+
+    pub(crate) fn sensor_profile(&self) -> Result<alife_core::SensorProfile, GameAppShellError> {
+        Ok(self.checkpoint.sensor_profile.profile()?)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> GameAppShellError {

@@ -139,3 +139,226 @@ fn canonical_new_game_binds_exact_populations_deterministically_and_checks_found
     let config = CanonicalNewGameConfig::phase3(240_824, 6).unwrap();
     assert!(create_canonical_new_game(&config, &privileged).is_err());
 }
+
+#[test]
+fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_mismatch() {
+    use alife_core::{ActionCommand, ActionKind, OrganismId, Vec3f};
+    use alife_world::{HeadlessActionIds, PhysicalContactKind, WorldEditorSpawnSpec, WorldObjectKind};
+
+    let mut cfg = CanonicalNewGameConfig::phase3(240_831, 1).unwrap();
+    cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(cfg.sensor_profile).unwrap();
+    let mut game = create_canonical_new_game(&cfg, &foundation).unwrap();
+    game.world.enable_island_v2_for_new_game().unwrap();
+
+    let (organism, agent_entity) = game.world.organism_entity_ids()[0];
+    let agent_pos = game.world.entity(agent_entity).unwrap().position;
+    let body_yaw = game.world.entity(agent_entity).unwrap().body_yaw;
+    let forward = Vec3f::new(body_yaw.cos(), 0.0, body_yaw.sin());
+    let backward = Vec3f::new(-body_yaw.cos(), 0.0, -body_yaw.sin());
+
+    // Place an opaque wall directly ahead and food right behind it (within 3.2m, > EAT_RADIUS, occluded),
+    // plus a second food directly behind the creature's facing direction (outside directional FOV).
+    let wall_pos = Vec3f::new(agent_pos.x + forward.x * 1.4, agent_pos.y, agent_pos.z + forward.z * 1.4);
+    let occluded_food_pos = Vec3f::new(agent_pos.x + forward.x * 2.8, agent_pos.y, agent_pos.z + forward.z * 2.8);
+    let behind_food_pos = Vec3f::new(agent_pos.x + backward.x * 2.2, agent_pos.y, agent_pos.z + backward.z * 2.2);
+    // Also place a visible, out-of-reach food slightly off-axis in front of the creature (clear LOS, > EAT_RADIUS).
+    let side_yaw = body_yaw + 0.55;
+    let visible_far_food_pos =
+        Vec3f::new(agent_pos.x + side_yaw.cos() * 3.0, agent_pos.y, agent_pos.z + side_yaw.sin() * 3.0);
+
+    let _wall = game
+        .world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "test-wall".to_string(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position: wall_pos,
+            nutrition: 0.0,
+            hazard_pain: 0.0,
+            radius: 0.9,
+            token_id: None,
+        })
+        .unwrap();
+    let occluded_food = game
+        .world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "test-occluded-food".to_string(),
+            kind: WorldObjectKind::Food,
+            organism_id: None,
+            position: occluded_food_pos,
+            nutrition: 0.65,
+            hazard_pain: 0.0,
+            radius: 0.45,
+            token_id: None,
+        })
+        .unwrap();
+    let behind_food = game
+        .world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "test-behind-food".to_string(),
+            kind: WorldObjectKind::Food,
+            organism_id: None,
+            position: behind_food_pos,
+            nutrition: 0.65,
+            hazard_pain: 0.0,
+            radius: 0.45,
+            token_id: None,
+        })
+        .unwrap();
+    let visible_far_food = game
+        .world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "test-visible-far-food".to_string(),
+            kind: WorldObjectKind::Food,
+            organism_id: None,
+            position: visible_far_food_pos,
+            nutrition: 0.65,
+            hazard_pain: 0.0,
+            radius: 0.45,
+            token_id: None,
+        })
+        .unwrap();
+    // Place a touching-but-reachable warmth cue or inspect hearth warmth near the founder.
+    let homeostasis = game.world.organism_registry().get(organism).unwrap().biochemistry().homeostasis;
+    let tick = game.world.tick();
+
+    // 1) Under GroundedObjectSlotsV1:
+    //    - 360-degree & behind-wall objects leak into grounded_object_slots WITH per-object chemical[2].
+    //    - visual_affordance, smell_chemistry, and tactile_contact stay all zero.
+    let (slots_draft, slots_binding) = game
+        .world
+        .perception_frame_draft_profiled(organism, tick, SensorProfile::GroundedObjectSlotsV1, homeostasis)
+        .unwrap();
+    let slots_binding = slots_binding.unwrap();
+    let slots_entities: Vec<_> = slots_binding.grounded().transports().iter().map(|t| t.transport_entity).collect();
+    assert!(
+        slots_entities.contains(&occluded_food),
+        "GroundedObjectSlotsV1 leaks food behind an opaque wall into object slots"
+    );
+    assert!(
+        slots_entities.contains(&behind_food),
+        "GroundedObjectSlotsV1 leaks food behind facing direction in 360 degrees"
+    );
+    let occluded_slot_idx = slots_entities.iter().position(|e| *e == occluded_food).unwrap();
+    assert!(
+        slots_draft.grounded_object_slots()[occluded_slot_idx].chemical[2] > 0.0,
+        "GroundedObjectSlotsV1 leaks per-object gustatory chemical[2] behind walls and out of reach"
+    );
+    assert!(
+        slots_draft.sensory().channels.visual_affordance.iter().all(|&v| v == 0.0),
+        "GroundedObjectSlotsV1 provides no terrain/obstacle vision fan"
+    );
+    assert!(
+        slots_draft.sensory().channels.smell_chemistry.iter().all(|&v| v == 0.0),
+        "GroundedObjectSlotsV1 provides no smell cues"
+    );
+    assert!(
+        slots_draft.sensory().channels.tactile_contact.iter().all(|&v| v == 0.0),
+        "GroundedObjectSlotsV1 provides no tactile/thermal cues"
+    );
+    assert!(
+        !slots_draft.candidates().iter().any(|c| c.action_id == HeadlessActionIds::STEP_FORWARD),
+        "GroundedObjectSlotsV1 lacks directional step/turn/look candidates"
+    );
+
+    // Meanwhile physical execution across the wall fails/has no contact.
+    let occluded_eat = ActionCommand::structured(organism, HeadlessActionIds::EAT, ActionKind::Interact, Some(occluded_food), None);
+    let eat_result = game.world.execute_action(&occluded_eat).unwrap();
+    assert!(!eat_result.execution.succeeded, "eating behind wall must fail execution");
+    let occluded_inspect =
+        ActionCommand::structured(organism, ActionKind::Inspect.canonical_id(), ActionKind::Inspect, Some(occluded_food), None);
+    let inspect_result = game.world.execute_action(&occluded_inspect).unwrap();
+    assert_eq!(inspect_result.physical_contact.kind, PhysicalContactKind::None);
+
+    // 2) Under GroundedTerrainVisionV1:
+    //    - Behind-wall and behind-facing objects are excluded by directional terrain LOS.
+    //    - Visible out-of-reach food has chemical[2] reach-gated to 0.0.
+    //    - Terrain vision fan, bilateral smell, and radiant warmth / tactile channels arrive.
+    //    - Directional step/turn/look candidates are enumerated.
+    let (terrain_draft, terrain_binding) = game
+        .world
+        .perception_frame_draft_profiled(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        .unwrap();
+    let terrain_binding = terrain_binding.unwrap();
+    let terrain_entities: Vec<_> =
+        terrain_binding.grounded().transports().iter().map(|t| t.transport_entity).collect();
+    assert!(!terrain_entities.contains(&occluded_food), "GroundedTerrainVisionV1 hides food occluded by a wall");
+    assert!(!terrain_entities.contains(&behind_food), "GroundedTerrainVisionV1 hides food outside directional FOV");
+    let visible_idx = terrain_entities
+        .iter()
+        .position(|e| *e == visible_far_food)
+        .expect("visible clear-LOS food in front should be observed");
+    assert_eq!(
+        terrain_draft.grounded_object_slots()[visible_idx].chemical[2],
+        0.0,
+        "GroundedTerrainVisionV1 reach-gates per-object chemical[2]"
+    );
+    assert!(
+        terrain_draft.sensory().channels.visual_affordance.iter().any(|&r| r > 0.0 && r < 1.0),
+        "GroundedTerrainVisionV1 delivers solid-surface range readings for the wall ahead"
+    );
+    assert!(
+        terrain_draft.sensory().channels.smell_chemistry.iter().any(|&v| v > 0.0),
+        "GroundedTerrainVisionV1 delivers bilateral smell cues"
+    );
+    assert!(
+        terrain_draft.sensory().channels.tactile_contact[3] > 0.0
+            || terrain_draft.sensory().channels.tactile_contact[4] > 0.0,
+        "GroundedTerrainVisionV1 delivers Island thermal cues (hearth warmth or ambient cold/hot)"
+    );
+    for expected_action in [
+        HeadlessActionIds::STEP_FORWARD,
+        HeadlessActionIds::TURN_LEFT,
+        HeadlessActionIds::TURN_RIGHT,
+        HeadlessActionIds::LOOK_LEFT,
+        HeadlessActionIds::LOOK_RIGHT,
+        HeadlessActionIds::LOOK_CENTER,
+        HeadlessActionIds::HOLD_GAZE,
+    ] {
+        assert!(
+            terrain_draft.candidates().iter().any(|c| c.action_id == expected_action),
+            "GroundedTerrainVisionV1 should enumerate directional action {expected_action:?}"
+        );
+    }
+    let _ = OrganismId(1);
+}
+
+#[test]
+fn builtin_n512_n2048_and_rendered_cohort_support_grounded_terrain_vision_while_keeping_legacy_defaults() {
+    use alife_core::BrainScaleTier;
+    use alife_world::{
+        create_canonical_new_game_builtin_n2048, create_canonical_render_benchmark,
+        create_canonical_rendered_performance_cohort,
+    };
+
+    // Legacy default stays GroundedObjectSlotsV1 for existing callers and render benchmark.
+    let default_cfg = CanonicalNewGameConfig::phase3(240_832, 2).unwrap();
+    assert_eq!(default_cfg.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
+    let benchmark = create_canonical_render_benchmark(240_832).unwrap();
+    assert_eq!(benchmark.creatures.len(), 50);
+
+    // Built-in Nano512 accepts GroundedTerrainVisionV1.
+    let mut n512_cfg = CanonicalNewGameConfig::phase3(240_832, 2).unwrap();
+    n512_cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    let n512_foundation = FoundationWeightAsset::builtin_nano512_v1(n512_cfg.sensor_profile).unwrap();
+    let n512_game = create_canonical_new_game(&n512_cfg, &n512_foundation).unwrap();
+    assert_eq!(n512_game.creatures.len(), 2);
+
+    // Built-in Standard2048 accepts GroundedTerrainVisionV1 without attaching external candidate blobs.
+    let mut n2048_cfg = CanonicalNewGameConfig::phase3(240_832, 2).unwrap();
+    n2048_cfg.brain_class = BrainScaleTier::Standard2048;
+    n2048_cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    let n2048_foundation = FoundationWeightAsset::builtin_n2048_v1(n2048_cfg.sensor_profile).unwrap();
+    let n2048_game = create_canonical_new_game_builtin_n2048(&n2048_cfg, &n2048_foundation).unwrap();
+    assert_eq!(n2048_game.creatures.len(), 2);
+    assert!(n2048_game.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
+
+    // Rendered performance cohort with BuiltinStandard2048 + GroundedTerrainVisionV1 stays native builtin.
+    let mut cohort_cfg = CanonicalNewGameConfig::rendered_performance(240_832, 10).unwrap();
+    cohort_cfg.brain_class = BrainScaleTier::Standard2048;
+    cohort_cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    let cohort = create_canonical_rendered_performance_cohort(&cohort_cfg, &n2048_foundation, None).unwrap();
+    assert_eq!(cohort.creatures.len(), 10);
+    assert!(cohort.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
+}

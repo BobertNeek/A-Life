@@ -833,6 +833,7 @@ impl FoundationWeightAsset {
             provenance.write_u64(word);
         }
         let mut manifest = source.manifest.clone();
+        manifest.sensor_profile = phenotype.sensor_profile();
         manifest.foundation_id = FoundationId::N512_READOUT_CANDIDATE_V1;
         manifest.layout_digest = layout_digest(baseline.lobe_layout());
         manifest.route_abi_digest = baseline.route_abi_digest();
@@ -852,11 +853,11 @@ impl FoundationWeightAsset {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n512-v1-privileged.alife-foundation"
             )),
-            SensorProfile::GroundedObjectSlotsV1 => include_bytes!(concat!(
+            SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1 => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n512-v1-grounded.alife-foundation"
             )),
-            SensorProfile::GroundedTerrainVisionV1 | SensorProfile::GroundedTerrainObjectPortsV2 => {
+            SensorProfile::GroundedTerrainObjectPortsV2 => {
                 return Err(ScaffoldContractError::SensorProfileMismatch);
             }
         };
@@ -868,11 +869,11 @@ impl FoundationWeightAsset {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n2048-v1-privileged.alife-foundation"
             )),
-            SensorProfile::GroundedObjectSlotsV1 => include_bytes!(concat!(
+            SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1 => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n2048-v1-grounded.alife-foundation"
             )),
-            SensorProfile::GroundedTerrainVisionV1 | SensorProfile::GroundedTerrainObjectPortsV2 => {
+            SensorProfile::GroundedTerrainObjectPortsV2 => {
                 return Err(ScaffoldContractError::SensorProfileMismatch);
             }
         };

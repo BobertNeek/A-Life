@@ -364,3 +364,157 @@ fn foundation_asset_rejects_every_bound_abi_mismatch() {
         );
     }
 }
+
+#[test]
+fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_foundation_identity() {
+    use alife_core::{
+        CreatureGenome, FoundationGeneticIdentity, N512FounderFoundationProjection, ScaffoldContractError,
+        SensorEncoderSourceGroup,
+    };
+
+    let n512_slots = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let n512_terrain = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedTerrainVisionV1).unwrap();
+    assert_eq!(n512_terrain, n512_slots);
+    assert_eq!(n512_terrain.digest(), n512_slots.digest());
+    assert_eq!(n512_terrain.manifest().sensor_profile(), SensorProfile::GroundedObjectSlotsV1);
+    assert_eq!(
+        FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedTerrainObjectPortsV2),
+        Err(ScaffoldContractError::SensorProfileMismatch)
+    );
+
+    let n2048_slots = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let n2048_terrain = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedTerrainVisionV1).unwrap();
+    assert_eq!(n2048_terrain, n2048_slots);
+    assert_eq!(n2048_terrain.digest(), n2048_slots.digest());
+    assert_eq!(n2048_terrain.manifest().sensor_profile(), SensorProfile::GroundedObjectSlotsV1);
+    assert_eq!(
+        FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedTerrainObjectPortsV2),
+        Err(ScaffoldContractError::SensorProfileMismatch)
+    );
+
+    // Nano512 founder projection + exact compatibility receipt + JSON restore round-trip.
+    let n512_cap = BrainCapacityClass::n512();
+    let n512_manifest = n512_terrain.manifest();
+    let n512_identity = FoundationGeneticIdentity::new(
+        n512_manifest.foundation_id().raw(),
+        n512_manifest.foundation_version().raw() as u16,
+        n512_manifest.compatibility_family_id().raw(),
+        BrainCapacityClass::N512_ID,
+    )
+    .unwrap();
+    let n512_expressed = CreatureGenome::early_mammal_founder(0x5120_7E57, n512_identity).unwrap().express().unwrap();
+    let n512_proj =
+        N512FounderFoundationProjection::compile(&n512_expressed, SensorProfile::GroundedTerrainVisionV1, &n512_terrain)
+            .unwrap();
+    n512_proj.validate().unwrap();
+    let n512_phenotype = n512_proj.compiled_phenotype();
+    assert_eq!(n512_phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+    n512_terrain.validate_against(n512_phenotype).unwrap();
+    let n512_inputs = n512_proj.compiler_inputs().unwrap();
+    let n512_inputs_restored: PhenotypeCompilerInputs =
+        serde_json::from_slice(&serde_json::to_vec(&n512_inputs).unwrap()).unwrap();
+    assert_eq!(PhenotypeCompiler::compile_validated(&n512_inputs_restored, &n512_cap).unwrap(), *n512_phenotype);
+
+    // Exact fixed legacy compatibility admission also round-trips on GroundedTerrainVisionV1.
+    let (legacy_phen, legacy_inputs, legacy_receipt) =
+        PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
+            SensorProfile::GroundedTerrainVisionV1,
+            &n512_terrain,
+        )
+        .unwrap()
+        .into_runtime_parts();
+    assert_eq!(legacy_phen.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+    legacy_receipt.validate_against(&legacy_phen, &n512_terrain).unwrap();
+    let legacy_inputs_restored: PhenotypeCompilerInputs =
+        serde_json::from_slice(&serde_json::to_vec(&legacy_inputs).unwrap()).unwrap();
+    assert_eq!(PhenotypeCompiler::compile_validated(&legacy_inputs_restored, &n512_cap).unwrap(), legacy_phen);
+    // Cross-profile validation is still rejected.
+    let n512_slots_proj =
+        N512FounderFoundationProjection::compile(&n512_expressed, SensorProfile::GroundedObjectSlotsV1, &n512_slots)
+            .unwrap();
+    assert_ne!(n512_proj.compiled_phenotype().phenotype_hash(), n512_slots_proj.compiled_phenotype().phenotype_hash());
+    assert!(legacy_receipt.validate_against(n512_slots_proj.compiled_phenotype(), &n512_slots).is_err());
+
+    // Standard2048 migrated V1 admission + JSON restore round-trip.
+    let n2048_cap = BrainCapacityClass::n2048();
+    let n2048_manifest = n2048_terrain.manifest();
+    let n2048_identity = FoundationGeneticIdentity::new(
+        n2048_manifest.foundation_id().raw(),
+        n2048_manifest.foundation_version().raw() as u16,
+        n2048_manifest.compatibility_family_id().raw(),
+        BrainCapacityClass::N2048_ID,
+    )
+    .unwrap();
+    let n2048_expressed =
+        CreatureGenome::early_mammal_founder(0x2048_7E57, n2048_identity).unwrap().express().unwrap();
+    let n2048_dev = DevelopmentState::new(n2048_expressed.brain_genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let n2048_phenotype = PhenotypeCompiler::compile_from_foundation_asset(
+        &n2048_expressed.brain_genome,
+        &n2048_cap,
+        &n2048_dev,
+        SensorProfile::GroundedTerrainVisionV1,
+        &n2048_terrain,
+    )
+    .unwrap();
+    assert_eq!(n2048_phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+    assert!(n2048_phenotype.migrated_n2048_foundation_v1().is_some());
+    n2048_terrain.validate_against(&n2048_phenotype).unwrap();
+    let n2048_inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
+        n2048_expressed.brain_genome.clone(),
+        &n2048_cap,
+        n2048_dev.clone(),
+        SensorProfile::GroundedTerrainVisionV1,
+        n2048_phenotype.foundation_abi().clone(),
+    )
+    .unwrap();
+    let n2048_inputs_restored: PhenotypeCompilerInputs =
+        serde_json::from_slice(&serde_json::to_vec(&n2048_inputs).unwrap()).unwrap();
+    assert_eq!(PhenotypeCompiler::compile_validated(&n2048_inputs_restored, &n2048_cap).unwrap(), n2048_phenotype);
+    let n2048_slots_phenotype = PhenotypeCompiler::compile_from_foundation_asset(
+        &n2048_expressed.brain_genome,
+        &n2048_cap,
+        &n2048_dev,
+        SensorProfile::GroundedObjectSlotsV1,
+        &n2048_slots,
+    )
+    .unwrap();
+    assert_ne!(n2048_phenotype.phenotype_hash(), n2048_slots_phenotype.phenotype_hash());
+    assert!(PhenotypeCompilerInputs::try_new_with_foundation_selection(
+        n2048_expressed.brain_genome.clone(),
+        &n2048_cap,
+        n2048_dev,
+        SensorProfile::GroundedObjectSlotsV1,
+        n2048_phenotype.foundation_abi().clone(),
+    )
+    .is_err());
+
+    // Both built-in classes bind real physical sensors (terrain vision, bilateral smell, touch/thermal, body, drives).
+    for (label, phenotype) in [("n512", n512_phenotype), ("n2048", &n2048_phenotype)] {
+        let assignments = phenotype.sensor_encoder().assignments();
+        for (group, lanes) in [
+            (SensorEncoderSourceGroup::SensoryChannel, 0..16),
+            (SensorEncoderSourceGroup::SensoryChannel, 24..32),
+            (SensorEncoderSourceGroup::SensoryChannel, 32..40),
+            (SensorEncoderSourceGroup::Body, 0..13),
+            (SensorEncoderSourceGroup::Homeostasis, 0..9),
+        ] {
+            for lane in lanes {
+                assert!(
+                    assignments.iter().any(|a| a.source_group() == group && a.source_index() == lane),
+                    "{label} missing real sensor binding for {group:?} lane {lane}"
+                );
+            }
+        }
+    }
+    // Standard2048 founders also receive HeardLanguage and SemanticPrior ports under GroundedTerrainVisionV1.
+    assert!(n2048_phenotype
+        .sensor_encoder()
+        .assignments()
+        .iter()
+        .any(|a| a.source_group() == SensorEncoderSourceGroup::HeardLanguage));
+    assert!(n2048_phenotype
+        .sensor_encoder()
+        .assignments()
+        .iter()
+        .any(|a| a.source_group() == SensorEncoderSourceGroup::SemanticPrior));
+}
