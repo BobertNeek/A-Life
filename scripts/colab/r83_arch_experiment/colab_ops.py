@@ -54,7 +54,7 @@ SOURCE_PATHS = [
 REMOTE_SETUP_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-mkdir -p /dev/shm/alife-tmp /content/work/out /content/work/jobs /content/work/logs
+mkdir -p /content/work/alife-tmp /content/work/out /content/work/jobs /content/work/logs
 
 case "$1" in
 build)
@@ -528,7 +528,7 @@ def start_gpu_session(
             run_ssh(
                 name,
                 key,
-                "set -e; mkdir -p /content/work /dev/shm/alife-tmp; "
+                "set -e; mkdir -p /content/work/alife-tmp; "
                 "tar xf - -C /content; "
                 "gzip -dc /content/r83_arch_experiment.gz > /content/work/r83_arch_experiment; "
                 "mv /content/r83.alife-checkpoint /dev/shm/r83.alife-checkpoint; "
@@ -933,7 +933,7 @@ def run_remote_stage(
 
     remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
-mkdir -p /content/work/jobs/{stage_name} /content/work/out/{stage_name} /content/work/logs/{stage_name} /dev/shm/alife-tmp
+mkdir -p /content/work/jobs/{stage_name} /content/work/out/{stage_name} /content/work/logs/{stage_name} /content/work/alife-tmp
 
 if [ -f /content/work/vulkan_env.sh ]; then
     source /content/work/vulkan_env.sh
@@ -948,7 +948,9 @@ export ALIFE_NO_AUDIO=1
 export ALIFE_SLM_PRIOR=off
 export ALIFE_SLM_PRIOR_BACKEND=off
 export ALIFE_WORKBENCH_DISABLE_SLM=1
-export TMPDIR=/dev/shm/alife-tmp
+# Parallel lineage archives can exhaust the RAM disk. Only the shared
+# read-only donor belongs there. Trial scratch uses the VM's local disk.
+export TMPDIR=/content/work/alife-tmp
 export RUST_MIN_STACK=33554432
 
 MON_LOG=/content/work/logs/{stage_name}/gpu_monitor.csv
@@ -1000,7 +1002,7 @@ exit $FAIL
 
         launch_cmd = (
             f"set -euo pipefail; "
-            f"mkdir -p /content/work/jobs/{stage_name} /content/work/out/{stage_name} /content/work/logs/{stage_name} /dev/shm/alife-tmp; "
+            f"mkdir -p /content/work/jobs/{stage_name} /content/work/out/{stage_name} /content/work/logs/{stage_name} /content/work/alife-tmp; "
             f"rm -f /content/work/jobs/{stage_name}/shard_*.json /content/work/logs/{stage_name}/exit_code.txt; "
             f"tar xf - -C /content/work/jobs/{stage_name}; "
             f"chmod +x /content/work/jobs/{stage_name}/run_stage.sh; "
