@@ -845,3 +845,191 @@ fn n2048_small_rate_mutations_take_local_steps_in_both_directions() {
     assert_eq!(increased, rates);
     assert_eq!(decreased, rates);
 }
+
+fn assert_n2048_protected_bounds(child: &CreatureGenome, check_optional: bool) {
+    let brain = &child.brain;
+    for (name, locus, floor) in [
+        ("sensory_lobe_ratio", brain.sensory_lobe_ratio, 0.20_f32),
+        ("association_lobe_ratio", brain.association_lobe_ratio, 0.26),
+        ("working_memory_ratio", brain.working_memory_ratio, 0.10),
+        ("connectivity_density", brain.connectivity_density, 0.45),
+        ("plasticity", brain.plasticity, 0.10),
+        ("receptor_sensitivity", brain.receptor_sensitivity, 0.50),
+    ] {
+        assert!(locus.maternal >= floor, "{name} maternal {} < {floor}", locus.maternal);
+        assert!(locus.paternal >= floor, "{name} paternal {} < {floor}", locus.paternal);
+    }
+    let c = &brain.construction;
+    for (side, arch) in [("maternal", c.maternal_architecture), ("paternal", c.paternal_architecture)] {
+        assert!(arch.motor_head_width() >= 8);
+        assert!(arch.attention_capacity() <= 2, "{side} attention_capacity {} > 2", arch.attention_capacity());
+        assert!(arch.active_concept_limit() >= 16, "{side} active_concept_limit {} < 16", arch.active_concept_limit());
+        assert!(arch.active_gap_limit() >= 4, "{side} active_gap_limit {} < 4", arch.active_gap_limit());
+        assert!(arch.predictor_capacity() >= 16, "{side} predictor_capacity {} < 16", arch.predictor_capacity());
+        assert!(
+            (0.001..=0.05).contains(&arch.predictor_learning_rate()),
+            "{side} predictor_learning_rate {} outside 0.001..=0.05",
+            arch.predictor_learning_rate()
+        );
+        assert!(arch.sleep_replay_rate() >= 0.05, "{side} arch.sleep_replay_rate {}", arch.sleep_replay_rate());
+        assert!(
+            arch.sleep_consolidation_rate() >= 0.05,
+            "{side} arch.sleep_consolidation_rate {}",
+            arch.sleep_consolidation_rate()
+        );
+        assert!(arch.attention_learning_rate() >= 0.001);
+        assert!(arch.concept_learning_rate() >= 0.001);
+        assert!(arch.motor_learning_rate() >= 0.001);
+        assert!(arch.structural_learning_rate() >= 0.001);
+        if check_optional {
+            assert!(
+                arch.memory_candidate_bound() >= 0.125,
+                "{side} memory_candidate_bound {} < 0.125",
+                arch.memory_candidate_bound()
+            );
+        }
+    }
+    for (side, learn) in [("maternal", c.maternal_learning), ("paternal", c.paternal_learning)] {
+        assert!(learn.eligibility_decay() >= 0.5, "{side} eligibility_decay {}", learn.eligibility_decay());
+        assert!(
+            (0.001..=0.03).contains(&learn.base_learning_rate()),
+            "{side} base_learning_rate {} outside 0.001..=0.03",
+            learn.base_learning_rate()
+        );
+        assert!(learn.sleep_replay_rate() >= 0.05, "{side} learning.sleep_replay_rate {}", learn.sleep_replay_rate());
+        assert!(learn.sleep_staging_rate() >= 0.05, "{side} sleep_staging_rate {}", learn.sleep_staging_rate());
+    }
+    if check_optional {
+        let ep = c.episodic_capacity_log2.expect("explicit episodic_capacity_log2 should stay present");
+        assert!(ep.maternal >= 8.0, "episodic_capacity_log2 maternal {} < 8.0", ep.maternal);
+        assert!(ep.paternal >= 8.0, "episodic_capacity_log2 paternal {} < 8.0", ep.paternal);
+        assert!(c.episodic_capacity().unwrap() >= 256);
+    } else {
+        assert!(c.episodic_capacity_log2.is_none());
+    }
+}
+
+#[test]
+fn n2048_spontaneous_mutations_protect_all_guarded_loci_and_stay_reachable() {
+    // Ordinary crosses keep the optional memory genes absent.
+    let mut ord_a = n2048_parent(3101);
+    let mut ord_b = n2048_parent(3102);
+    for generation in 0..8_u64 {
+        let child_a = CreatureGenome::reproduce(&ord_a, &ord_b, 4001 + generation * 2).unwrap();
+        let child_b = CreatureGenome::reproduce(&ord_b, &ord_a, 4002 + generation * 2).unwrap();
+        for child in [&child_a, &child_b] {
+            child.validate_contract().unwrap();
+            assert_n2048_protected_bounds(child, false);
+            assert!(child.provenance.mutations.iter().all(|m| !matches!(
+                m,
+                MutationRecord::Continuous { chromosome: ChromosomeKind::Brain, locus_index: 98 | 99, .. }
+            )));
+            let expressed = child.express().unwrap().brain_genome;
+            assert!(expressed.plasticity_mask.hebbian_enabled);
+            assert!(expressed.plasticity_mask.oja_enabled);
+            let alloc = expressed.neural_allocation;
+            assert!(alloc.sensory >= 0 && alloc.association >= 0 && alloc.working_context >= 0);
+            assert!(alloc.recurrent_edges >= 0 && alloc.episodic_capacity >= 256);
+        }
+        ord_a = child_a;
+        ord_b = child_b;
+    }
+
+    // Force every mutation with both optional memory genes present.
+    let mut ext_a = n2048_parent(3201);
+    let mut ext_b = n2048_parent(3202);
+    for parent in [&mut ext_a, &mut ext_b] {
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.25, 0.25).unwrap();
+        let c = &mut parent.brain.construction;
+        c.maternal_architecture = c.maternal_architecture.with_memory_candidate_bound_v4(0.30).unwrap();
+        c.paternal_architecture = c.paternal_architecture.with_memory_candidate_bound_v4(0.30).unwrap();
+        c.set_episodic_capacity(256).unwrap();
+    }
+
+    let mut attention = std::collections::BTreeSet::new();
+    let mut memory_grew = false;
+    for seed in 1..=32 {
+        let child = CreatureGenome::reproduce(&ext_a, &ext_b, seed).unwrap();
+        child.validate_contract().unwrap();
+        assert_n2048_protected_bounds(&child, true);
+        let c = &child.brain.construction;
+        memory_grew |= c.episodic_capacity().unwrap() > 256;
+        attention.insert(c.maternal_architecture.attention_capacity());
+        attention.insert(c.paternal_architecture.attention_capacity());
+        ext_a = ext_b;
+        ext_b = child;
+        // Keep the stress test at full mutation even as reproduction genes change.
+        ext_b.reproduction.mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        ext_b.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        ext_b.reproduction.max_mutation_delta = ContinuousLocus::mean(0.25, 0.25).unwrap();
+    }
+    assert_eq!(attention, [1, 2].into());
+    assert!(memory_grew);
+}
+
+#[test]
+fn legacy_limits_allow_recovery_without_changing_chemistry_or_random_draws() {
+    let mut ordinary = n2048_parent(3420);
+    ordinary.reproduction.mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+    ordinary.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+    let mut older = ordinary.clone();
+    older.brain.plasticity = ContinuousLocus::mean(0., 0.).unwrap();
+    let c = &mut older.brain.construction;
+    let mut a = serde_json::to_value(c.maternal_architecture).unwrap();
+    a["attention_capacity"] = serde_json::json!(4);
+    a["predictor_learning_rate"] = serde_json::json!(0.20);
+    c.maternal_architecture = serde_json::from_value(a).unwrap();
+    c.paternal_architecture = c.maternal_architecture;
+    c.set_episodic_capacity(128).unwrap();
+    let restored: CreatureGenome = serde_json::from_slice(&serde_json::to_vec(&older).unwrap()).unwrap();
+    let unmutated = CreatureGenome::reproduce_with_mutation(&restored, &older, 12, false).unwrap();
+    let arch = unmutated.brain.construction.maternal_architecture;
+    assert_eq!(arch.attention_capacity(), 4);
+    assert_eq!(arch.predictor_learning_rate(), 0.20);
+    assert_eq!(unmutated.brain.plasticity.expressed().unwrap(), 0.);
+    assert_eq!(unmutated.brain.construction.episodic_capacity().unwrap(), 128);
+    // Both families must have the same set of optional loci to consume identical draws.
+    ordinary.brain.construction.set_episodic_capacity(256).unwrap();
+    let mut observed = std::collections::BTreeSet::new();
+    let mut blocked = false;
+    let mut recovering = false;
+    for seed in 7120..7136 {
+        let free = CreatureGenome::reproduce(&ordinary, &ordinary, seed).unwrap();
+        let guarded = CreatureGenome::reproduce(&older, &older, seed).unwrap();
+        assert_eq!(free.chemistry, guarded.chemistry);
+        assert_eq!(free.development, guarded.development);
+        assert_eq!(free.reproduction, guarded.reproduction);
+        assert_eq!(free.predisposition, guarded.predisposition);
+        assert_eq!(free.id, guarded.id);
+        let c = &guarded.brain.construction;
+        assert!(c.episodic_capacity().unwrap() >= 128);
+        for a in [c.maternal_architecture, c.paternal_architecture] {
+            observed.insert(a.attention_capacity());
+            assert!(a.predictor_learning_rate() <= 0.20);
+            blocked |= a.predictor_learning_rate() == 0.20;
+            recovering |= a.predictor_learning_rate() < 0.20;
+        }
+    }
+    assert_eq!(observed, [3, 4].into());
+    assert!(blocked && recovering);
+}
+
+#[test]
+fn smaller_brains_keep_their_existing_mutation_ranges() {
+    for class in [BrainCapacityClass::N512_ID, BrainCapacityClass::N1024_ID] {
+        let mut parent = CreatureGenome::early_mammal_founder(3501, foundation(10, 7, class)).unwrap();
+        parent.brain.plasticity = ContinuousLocus::mean(0.10, 0.10).unwrap();
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1., 1.).unwrap();
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.10, 0.10).unwrap();
+        let mut low = false;
+        for seed in 1..=12 {
+            let child = CreatureGenome::reproduce(&parent, &parent, seed).unwrap();
+            low |= child.brain.plasticity.maternal < 0.10;
+            assert!([20, 34].contains(&child.brain.construction.maternal_architecture.motor_head_width()));
+        }
+        assert!(low);
+    }
+}

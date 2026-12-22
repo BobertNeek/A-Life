@@ -108,17 +108,23 @@ impl Validate for InnatePriorityGenes {
 pub struct CognitiveArchitectureGenomeParameters {
     schema_version: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// If present, keep at least 0.125 so recalled evidence can affect choices.
     memory_candidate_bound: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inherited_motor_layout: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grip_proprioception: Option<bool>,
+    /// Provisional maximum 2 foci. Four reduced feeding in the first paired worlds.
     attention_capacity: u8,
+    /// Keep at least 16 concepts active to preserve the founder's working context.
     active_concept_limit: u16,
+    /// Keep the founder's capacity for at least 4 unresolved questions.
     active_gap_limit: u8,
+    /// At least 16 slots preserve all of the founder's prediction targets.
     predictor_capacity: u16,
     /// Standard2048 adjusts prediction by a fraction of the rate, so a
-    /// routine change cannot jump from 0.01 to 0.11.
+    /// routine change cannot jump from 0.01 to 0.11. Keep 0.001 through
+    /// 0.05 to preserve learning and avoid the poorer outcomes seen at 0.20.
     predictor_learning_rate: f32,
     /// Each added head enables another channel. No extra mutation cap while
     /// the effects of silent speech and simultaneous actions are unresolved.
@@ -133,14 +139,21 @@ pub struct CognitiveArchitectureGenomeParameters {
     structural_candidate_budget: u16,
     /// One edit is the smallest nonzero change in the per-phase allowance.
     structural_edit_budget: u8,
+    /// No additional limit. The body also contributes to sleep timing.
     sleep_trigger_threshold: f32,
+    /// Keep at least 0.05 so sleep can still replay recent experience.
     sleep_replay_rate: f32,
+    /// Keep at least 0.05 so sleep can transfer learning to longer-lived weights.
     sleep_consolidation_rate: f32,
     /// Small Standard2048 rates mutate relative to their magnitude, using
     /// 0.001 for the step scale when smaller so inactive routes can recover.
+    /// A minimum of 0.001 keeps perceptual learning active.
     attention_learning_rate: f32,
+    /// Minimum 0.001 keeps association learning active.
     concept_learning_rate: f32,
+    /// Minimum 0.001 preserves learning from the results of actions.
     motor_learning_rate: f32,
+    /// Minimum 0.001 lets experience continue to guide changes in wiring.
     structural_learning_rate: f32,
 }
 
@@ -1383,12 +1396,15 @@ validated_record! {
     #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
     pub struct PlasticityGenomeParameters {
         schema_version: u16,
+        /// Standard2048 minimum 0.5 retains credit for earlier decisions.
         eligibility_decay: f32,
         /// Standard2048 scales each step to the inherited learning rate.
+        /// Keep 0.001 through 0.03 as a precaution. Feeding fell at 0.10.
         base_learning_rate: f32,
         /// Step scale is at least 0.001 on Standard2048 so a zero rate can
         /// recover. The rate itself can still be zero.
         normalization_rate: f32,
+        /// Standard2048 minimum 0.05 protects replay at individual connections.
         sleep_replay_rate: f32,
         receptor_profile: crate::PlasticityReceptorProfile,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,6 +1413,7 @@ validated_record! {
         decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
         fast_min: f32,
         fast_max: f32,
+        /// Standard2048 minimum 0.05 keeps the transfer to lifetime weights active.
         sleep_staging_rate: f32,
         sleep_weight_limit: f32,
         sleep_fast_decay_rate: f32,
