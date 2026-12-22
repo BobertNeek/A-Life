@@ -61,6 +61,12 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         };
         let mut summaries = grounded_peripheral_summaries(slots)?;
         let body_need = drives.iter().copied().fold(0.0, f32::max);
+        for s in &mut summaries {
+            if let alife_core::StableFocusIdentity::TrackedObject(id) = s.identity {
+                s.salience.novelty =
+                    NormalizedScalar::new(1.0 - memory.bank().object_familiarity(owner, id, memory.profile()))?;
+            }
+        }
         apply_predecision_attention_evidence(
             &mut summaries,
             body_need,
@@ -68,18 +74,10 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
             &next.object_evidence,
             input.receptor_effects,
         )?;
-        for s in &mut summaries {
-            if let alife_core::StableFocusIdentity::TrackedObject(id) = s.identity {
-                s.salience.novelty =
-                    NormalizedScalar::new(1.0 - memory.bank().object_familiarity(owner, id, memory.profile()))?;
-            }
-        }
         let attention =
             select_focal_targets(owner, input.sequence_id, tick, &summaries, input.hysteresis, input.policy)?;
         hysteresis = Some(attention.hysteresis);
-        let novelty = alife_runtime::canonical_preparation::focal_novelty(&attention, |id, _| {
-            1.0 - memory.bank().object_familiarity(owner, id, memory.profile())
-        });
+        let novelty = alife_runtime::canonical_preparation::selected_focal_novelty(&attention);
         let routed = alife_runtime::canonical_preparation::route_observed_focal_candidates_with_novelty(
             draft,
             &attention,

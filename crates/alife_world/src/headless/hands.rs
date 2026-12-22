@@ -125,6 +125,19 @@ impl HeadlessWorld {
         placement: Option<(WorldEntityId, Vec3f)>,
         acquire: bool,
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+        self.commit_hand_transition_with_play(command, agent, target, placement, acquire, 0.0, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_hand_transition_with_play(
+        &mut self,
+        command: ActionCommand,
+        agent: WorldEntityId,
+        target: WorldEntityId,
+        placement: Option<(WorldEntityId, Vec3f)>,
+        acquire: bool,
+        play_stimulation: f32,
+        activity_hold: bool,
+    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
         let actor = self.objects.get(&agent.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         if actor.organism_id != Some(command.organism_id) {
             return Err(ScaffoldContractError::InvalidId);
@@ -163,18 +176,20 @@ impl HeadlessWorld {
             object.grounded_physical.velocity = subtract(grip, object.position);
             object.position = grip;
             object.carried_by = Some(command.organism_id);
-            object.activity_hold = false;
+            object.activity_hold = activity_hold;
             staged.push(object);
         }
         let touched = staged.iter().map(|object| object.id).collect();
         let contact_target =
             if acquire { target } else { placement.map(|(held, _)| held).ok_or(ScaffoldContractError::InvalidId)? };
+        let mut profile = OutcomeProfile::grab();
+        profile.body_event.play_stimulation = play_stimulation;
         let mut result = self.finish_action(
             command,
             true,
             None,
             physical(PhysicalContactKind::Touch, Some(contact_target), Vec3f::ZERO, 0.06)?,
-            OutcomeProfile::grab(),
+            profile,
             touched,
         )?;
         // No fallible work after finish_action's final velocity commit.
@@ -407,8 +422,8 @@ mod tests {
         failed.injected_post_action_failure = false;
         assert_eq!(failed.canonical_signature_digest().unwrap(), before);
         let pickup = world.apply_registered_motor_bundle(&play, agent).unwrap();
-        assert_eq!(pickup.channel_receipts[0].phase, ActionPhase::Preparation);
-        assert_eq!(pickup.channel_receipts[0].play_stimulation, 0.0);
+        assert_eq!(pickup.channel_receipts[0].phase, ActionPhase::Completed);
+        assert!(pickup.channel_receipts[0].play_stimulation > 0.0);
         assert_eq!(pickup.grip_transfers[0].kind, GripTransferKind::Acquired);
         assert_eq!(pickup.grip_transfers, pickup.channel_receipts[0].grip_transfers);
         assert_eq!(pickup.body_event.investigation, 0.0);

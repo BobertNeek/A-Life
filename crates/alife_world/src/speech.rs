@@ -179,22 +179,58 @@ impl SpatialSpeechBus {
         listener_position: Vec3f,
         tick: Tick,
     ) -> Result<Vec<HeardToken>, ScaffoldContractError> {
+        self.heard_tokens_filtered(listener, listener_position, tick, |_| false)
+    }
+    pub fn heard_tokens_filtered(
+        &self,
+        listener: OrganismId,
+        listener_position: Vec3f,
+        tick: Tick,
+        skip_utterance: impl Fn(UtteranceId) -> bool,
+    ) -> Result<Vec<HeardToken>, ScaffoldContractError> {
+        let mut eligible: Vec<(&AudibleUtterance, f32)> = self
+            .utterances
+            .values()
+            .filter_map(|utterance| {
+                if tick.raw() < utterance.emitted_tick.raw()
+                    || tick.raw() > utterance.expires_after_tick.raw()
+                    || utterance.speaker_id == Some(listener)
+                    || utterance.addressee.is_some_and(|value| value != listener)
+                    || skip_utterance(utterance.utterance_id)
+                {
+                    return None;
+                }
+                let dist = distance(listener_position, utterance.source_position);
+                if dist >= DEFAULT_SPEECH_HEARING_RADIUS {
+                    return None;
+                }
+                Some((utterance, dist))
+            })
+            .collect();
+        // Prefer newest speech first so bounded hearing slots never drop fresh
+        // utterances in favor of older lingering ones.
+        eligible.sort_by(|(left, _), (right, _)| {
+            right
+                .emitted_tick
+                .raw()
+                .cmp(&left.emitted_tick.raw())
+                .then_with(|| right.utterance_id.raw().cmp(&left.utterance_id.raw()))
+        });
+        let limit = usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS);
         let mut heard = Vec::new();
-        for utterance in self.utterances.values() {
-            if tick.raw() < utterance.emitted_tick.raw()
-                || tick.raw() > utterance.expires_after_tick.raw()
-                || utterance.speaker_id == Some(listener)
-                || utterance.addressee.is_some_and(|value| value != listener)
-            {
-                continue;
+        for (utterance, dist) in eligible {
+            if heard.len() >= limit {
+                break;
             }
-            let distance = distance(listener_position, utterance.source_position);
-            if distance > DEFAULT_SPEECH_HEARING_RADIUS {
-                continue;
-            }
-            let distance_gain = (1.0 - distance / DEFAULT_SPEECH_HEARING_RADIUS).clamp(0.0, 1.0);
+            let distance_gain = (1.0 - dist / DEFAULT_SPEECH_HEARING_RADIUS).clamp(0.0, 1.0);
             let confidence = Confidence::new((utterance.confidence.raw() * distance_gain).clamp(0.0, 1.0))?;
+            if confidence.raw() <= 0.0 {
+                continue;
+            }
             for (sequence_position, token) in utterance.tokens.iter().copied().enumerate() {
+                if heard.len() >= limit {
+                    break;
+                }
                 heard.push(HeardToken {
                     utterance_id: utterance.utterance_id,
                     sequence_position: u8::try_from(sequence_position)
@@ -210,8 +246,10 @@ impl SpatialSpeechBus {
                 });
             }
         }
-        heard.truncate(usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS));
         Ok(heard)
+    }
+    pub fn contains_utterance(&self, id: UtteranceId) -> bool {
+        self.utterances.contains_key(&id.raw())
     }
 }
 

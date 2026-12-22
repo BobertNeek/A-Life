@@ -776,14 +776,8 @@ impl GpuClosedLoopBackend {
                                 }
                             };
                         let command = candidate.to_command(handle.organism_id, candidate.sensor_confidence)?;
-                        let prompted = frame
-                            .sensory()
-                            .language_context
-                            .heard_tokens
-                            .iter()
-                            .flatten()
-                            .any(|token| token.source_kind == alife_core::UtteranceSourceKind::Player);
-                        let bundle = alife_core::factorized_motor_bundle_for_candidates(
+                        let speech_flags = alife_core::speech_prompt_flags_for_frame(handle.organism_id, frame);
+                        let bundle = alife_core::factorized_motor_bundle_for_candidates_with_speech_flags(
                             handle.organism_id,
                             alife_core::ExperienceSequenceId(1),
                             frame.tick(),
@@ -793,7 +787,7 @@ impl GpuClosedLoopBackend {
                             &command,
                             candidate_index,
                             speech_payload.as_ref(),
-                            prompted,
+                            speech_flags,
                         )?;
                         // Reject any packed candidate that the shared builder did not execute.
                         if motor_candidates.iter().filter(|v| **v != 0).count() != bundle.channels.len() {

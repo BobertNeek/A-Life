@@ -100,6 +100,14 @@ impl HeadlessWorld {
                 .filter(|&id| self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::ActivityToy))
             {
                 self.last_chime_strike = Some((self.tick, hit));
+                if let Some(care) = self
+                    .island_life
+                    .as_mut()
+                    .and_then(|life| life.dressing.as_mut())
+                    .and_then(|dressing| dressing.care.get_mut(&hit.raw()))
+                {
+                    care.struck_at = Some(self.tick);
+                }
             }
             let ball = self.objects.get_mut(&raw).expect("loose ball was validated");
             let (end, hit) = motion.unwrap_or((start, None));

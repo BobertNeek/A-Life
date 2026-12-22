@@ -70,7 +70,8 @@ use alife_core::cognitive_work::{CognitiveWorkCostPolicy, CognitiveWorkCounters}
 use alife_core::predictive::{GroundedSuccessorPredictor, SuccessorPrediction};
 use alife_core::sleep::{SleepReplayEvidence, SleepWorkReceipt};
 use alife_core::{
-    factorized_motor_bundle_for_candidates, select_focal_targets, ArchiveCheckpointRetention,
+    factorized_motor_bundle_for_candidates_with_speech_flags, select_focal_targets, speech_prompt_flags_for_frame,
+    ArchiveCheckpointRetention,
     ArchiveLearnedCapturePolicy, ArchiveRetirementReceipt, BiochemistryState, Blake3Digest, BodyEventDelta,
     BoundedReplayBatch, BrainCapacityClass, BrainGenome, BrainScaleTier, BrainTickStatus, BrainWorkCounters,
     BrainWorkReceipt, CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConsolidationDriverEvent,
@@ -4274,7 +4275,11 @@ fn seal_selection_in_world(
         }
     })?;
     let physical = motor_receipt.joint.execution;
-    let succeeded = motor_receipt.succeeded;
+    let succeeded = alife_core::experience::representative_joint_succeeded(
+        &decision.selected_action,
+        &motor_receipt.joint,
+        motor_receipt.succeeded,
+    );
     // Both collections are bounded by the validated MAX_MOTOR_CHANNELS contract.
     // Capture existing CPU-side receipts only; this never adds a GPU readback.
     let motor_execution = crate::LiveMotorExecutionTrace {
@@ -8481,7 +8486,11 @@ impl GpuLiveBrainRuntime {
                         let source_state = grounded_semantic_state_from_frame(&item.frame, &item.resident.predictor)?;
                         let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
                         let physical = motor_receipt.joint.execution;
-                        let succeeded = motor_receipt.succeeded;
+                        let succeeded = alife_core::experience::representative_joint_succeeded(
+                            &decision.selected_action,
+                            &motor_receipt.joint,
+                            motor_receipt.succeeded,
+                        );
                         let motor_execution = crate::LiveMotorExecutionTrace {
                             requested_channels: motor_receipt.bundle.channels,
                             channel_receipts: motor_receipt.channel_receipts,
@@ -8757,14 +8766,8 @@ impl GpuLiveBrainRuntime {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
         let command = candidate.to_command(organism_id, gpu_tick.selection.confidence)?;
-        let speech_prompted = frame
-            .sensory()
-            .language_context
-            .heard_tokens
-            .iter()
-            .flatten()
-            .any(|token| token.source_kind == UtteranceSourceKind::Player);
-        let motor_bundle = factorized_motor_bundle_for_candidates(
+        let speech_flags = speech_prompt_flags_for_frame(organism_id, &frame);
+        let motor_bundle = factorized_motor_bundle_for_candidates_with_speech_flags(
             organism_id,
             sequence_id,
             frame.tick(),
@@ -8774,7 +8777,7 @@ impl GpuLiveBrainRuntime {
             &command,
             gpu_tick.selection.candidate_index,
             gpu_tick.speech_payload.as_ref(),
-            speech_prompted,
+            speech_flags,
         )?;
         let pre_action = PreActionSnapshot::from_neural_frame(
             sequence_id,

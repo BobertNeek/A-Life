@@ -782,6 +782,13 @@ fn prepare_canonical_frame_impl(
             }
         }
         let body_need = input.homeostasis.drives.to_array().into_iter().fold(0.0, f32::max);
+        for s in &mut summaries {
+            if let StableFocusIdentity::TrackedObject(id) = s.identity {
+                s.salience.novelty = NormalizedScalar::new(
+                    1.0 - memory.bank().object_familiarity(draft.organism_id(), id, memory.profile()),
+                )?;
+            }
+        }
         apply_predecision_attention_evidence(
             &mut summaries,
             body_need,
@@ -790,13 +797,6 @@ fn prepare_canonical_frame_impl(
             input.receptor_effects,
         )?;
         stage = "attention selection";
-        for s in &mut summaries {
-            if let StableFocusIdentity::TrackedObject(id) = s.identity {
-                s.salience.novelty = NormalizedScalar::new(
-                    1.0 - memory.bank().object_familiarity(draft.organism_id(), id, memory.profile()),
-                )?;
-            }
-        }
         let attention =
             select_focal_targets(draft.organism_id(), seq, tick_before, &summaries, input.hysteresis, input.policy)?;
         hysteresis = Some(attention.hysteresis);

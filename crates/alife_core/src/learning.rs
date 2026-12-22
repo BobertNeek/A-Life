@@ -262,10 +262,18 @@ impl OutcomeCreditPacket {
         }
         let outcome = patch.outcome();
         let physiology = outcome.measured_physiology.as_ref().ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+        let homeostatic_improvement = if crate::experience::failed_representative_with_sibling_benefit(
+            patch.decision(),
+            outcome,
+        ) {
+            physiology.homeostatic_improvement().min(0.0)
+        } else {
+            physiology.homeostatic_improvement()
+        };
         let modulator = NeuromodulatorSample::from_components(
             outcome.prediction_error.raw(),
             physiology.aversive_value(),
-            physiology.homeostatic_improvement(),
+            homeostatic_improvement,
             (outcome.frustration_delta.raw() * physiology.before.value_profile().disappointment).clamp(0.0, 1.0),
             0.0,
         )?;

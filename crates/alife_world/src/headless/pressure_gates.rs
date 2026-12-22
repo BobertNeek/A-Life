@@ -159,25 +159,35 @@ impl HeadlessWorld {
         // when several plates actuate during the same tick.
         let links = self.pressure_gates.values().filter(|link| link.activation.is_none()).copied().collect::<Vec<_>>();
         for link in links {
-            let plate = &self.objects[&link.plate.raw()];
-            let load = link.armed_at.or_else(|| {
+            let plate_position = self.objects[&link.plate.raw()].position;
+            let plate_reach = self.objects[&link.plate.raw()].radius.min(LOAD_SNAP_DISTANCE);
+            let player_held = self.player_held_object();
+            let is_valid_load = |o: &WorldObject| -> bool {
+                matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy | WorldObjectKind::Food)
+                    && !o.consumed
+                    && o.carried_by.is_none()
+                    && player_held != Some(o.id)
+                    && o.radius >= link.minimum_load_radius
+                    && distance(o.position, plate_position) <= plate_reach
+            };
+            // Verify an armed delayed latch still has its load resting on the plate.
+            let armed = link.armed_at.filter(|armed| {
+                self.objects.get(&armed.load.raw()).is_some_and(|o| is_valid_load(o) && o.position == armed.load_position)
+            });
+            if link.armed_at.is_some() && armed.is_none() {
+                self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").armed_at = None;
+            }
+            let load = armed.or_else(|| {
                 self.objects
                     .values()
-                    .filter(|o| {
-                        matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy | WorldObjectKind::Food)
-                            && !o.consumed
-                            && o.carried_by.is_none()
-                            && self.player_held_object() != Some(o.id)
-                            && o.radius >= link.minimum_load_radius
-                            && distance(o.position, plate.position) <= plate.radius.min(LOAD_SNAP_DISTANCE)
-                    })
+                    .filter(|o| is_valid_load(o))
                     .min_by(|a, b| {
-                        distance(a.position, plate.position).total_cmp(&distance(b.position, plate.position))
+                        distance(a.position, plate_position).total_cmp(&distance(b.position, plate_position))
                     })
                     .map(|o| PressureGateActivation { tick: self.tick, load: o.id, load_position: o.position })
             });
             let Some(activation) = load else { continue };
-            if link.delay_ticks != 0 && link.armed_at.is_none() {
+            if link.delay_ticks != 0 && armed.is_none() {
                 self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").armed_at = Some(activation);
                 continue;
             }
@@ -185,13 +195,19 @@ impl HeadlessWorld {
                 continue;
             }
             let gate_radius = self.objects[&link.gate.raw()].radius;
-            // Never slide solid geometry through a living body or a held prop.
+            // Never slide solid geometry through or onto a living body or a held prop.
             if self.objects.values().any(|o| {
                 o.id != link.gate
                     && !o.consumed
                     && o.kind != WorldObjectKind::PressurePlate
-                    && motion_sphere_entry(link.closed_position, link.open_position, o.position, gate_radius + o.radius)
-                        .is_some()
+                    && (distance(o.position, link.open_position) <= gate_radius + o.radius
+                        || motion_sphere_entry(
+                            link.closed_position,
+                            link.open_position,
+                            o.position,
+                            gate_radius + o.radius,
+                        )
+                        .is_some())
             }) {
                 continue;
             }

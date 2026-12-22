@@ -2,7 +2,8 @@
 //! Each run starts from the same unplayed island and empty lifetime state.
 use super::*;
 use alife_core::{
-    factorized_motor_bundle_for_candidates, CognitiveWorkReceipt, DecisionSnapshot, ExperiencePatch,
+    factorized_motor_bundle_for_candidates_with_speech_flags, speech_prompt_flags_for_frame, CognitiveWorkReceipt,
+    DecisionSnapshot, ExperiencePatch,
     ExperienceSequenceId, HysteresisState, JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition,
     MemorySidecarState, NeuralReceptorEffects, NeuralReceptorPhenotype, NormalizedScalar, PostActionOutcome,
     PreActionSnapshot, PredictionTargetReceipt, SensorProfileIdentity, SensoryAbiVersion, SignedValence,
@@ -141,7 +142,8 @@ fn observe_conditioned(
     let action = tick.selection.candidate_index;
     let candidate = &frame.candidates()[usize::from(action)];
     let command = candidate.to_command(id, tick.selection.confidence)?;
-    let bundle = factorized_motor_bundle_for_candidates(
+    let speech_flags = speech_prompt_flags_for_frame(id, frame);
+    let bundle = factorized_motor_bundle_for_candidates_with_speech_flags(
         id,
         sequence,
         start,
@@ -151,7 +153,7 @@ fn observe_conditioned(
         &command,
         action,
         tick.speech_payload.as_ref(),
-        false,
+        speech_flags,
     )?;
     tick.pending_eligibility.identity().joint_selection().unwrap().validate_bundle(&bundle)?;
     let pre = PreActionSnapshot::from_neural_frame(
@@ -206,21 +208,26 @@ fn observe_conditioned(
     ];
     let measured = MeasuredPhysiologyTransition::new(receipt.biology_before, receipt.biology_after)?;
     let work = CognitiveWorkReceipt::zero();
+    let succeeded = alife_core::experience::representative_joint_succeeded(
+        &decision.selected_action,
+        &receipt.joint,
+        receipt.succeeded,
+    );
     let mut outcome = PostActionOutcome::new(
         id,
         sequence,
         receipt.outcome_tick,
-        receipt.succeeded,
+        succeeded,
         receipt.joint.execution,
         measured.homeostatic_delta,
         SignedValence::ZERO,
-        NormalizedScalar::new(if receipt.succeeded { 0. } else { 1. })?,
+        NormalizedScalar::new(if succeeded { 0. } else { 1. })?,
         NormalizedScalar::new(measured.aversive_harm())?,
         measured.energy_delta,
         NormalizedScalar::new(error)?,
     )?
     .with_measured_physiology(measured)?;
-    outcome.contradiction_observed = !receipt.succeeded;
+    outcome.contradiction_observed = !succeeded;
     let patch = ExperiencePatch::new_v12_with_decision(
         pre,
         decision,

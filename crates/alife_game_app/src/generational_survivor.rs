@@ -1470,8 +1470,9 @@ fn run_cpu_cohort(
     mut game: CanonicalNewGame,
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
     use alife_core::{
-        cognitive_work::CognitiveWorkCounters, factorized_motor_bundle_for_candidates,
-        predictive::GroundedSuccessorPredictor, sleep::SleepController, BrainPhenotype, BrainTickStatus, Confidence,
+        cognitive_work::CognitiveWorkCounters, factorized_motor_bundle_for_candidates_with_speech_flags,
+        predictive::GroundedSuccessorPredictor, sleep::SleepController, speech_prompt_flags_for_frame, BrainPhenotype,
+        BrainTickStatus, Confidence,
         DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState, JointActionSelectionV1,
         JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition, MemoryBankConfig,
         MemorySidecarState, NeuralActionSelection, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype,
@@ -1783,7 +1784,8 @@ fn run_cpu_cohort(
             omit_silent_ancillary_vocal(&mut action, speech_payload.as_ref())?;
             let slots: [u16; 6] = action.motor_candidates.map(|c| c.map_or(0, |i| i + 1));
             let channels = resident.phenotype.candidate_decoder().factorized_motor_channels(&resident.phenotype)?;
-            let bundle = factorized_motor_bundle_for_candidates(
+            let speech_flags = speech_prompt_flags_for_frame(organism_id, &frame);
+            let bundle = factorized_motor_bundle_for_candidates_with_speech_flags(
                 organism_id,
                 seq_id,
                 tick_before,
@@ -1793,7 +1795,7 @@ fn run_cpu_cohort(
                 &selected_command,
                 action.representative,
                 speech_payload.as_ref(),
-                false,
+                speech_flags,
             )?;
             let joint_selection = JointActionSelectionV1::new(slots, &bundle)?;
             let age_before = record.age_at(tick_before)?;
@@ -1888,21 +1890,26 @@ fn run_cpu_cohort(
                 0,
             )?
             .into_receipt()?;
+            let succeeded = alife_core::experience::representative_joint_succeeded(
+                &decision.selected_action,
+                &motor_receipt.joint,
+                motor_receipt.succeeded,
+            );
             let mut outcome = PostActionOutcome::new(
                 organism_id,
                 seq_id,
                 motor_receipt.outcome_tick,
-                motor_receipt.succeeded,
+                succeeded,
                 motor_receipt.joint.execution,
                 physiology.homeostatic_delta,
                 SignedValence::ZERO,
-                NormalizedScalar::new(if motor_receipt.succeeded { 0.0 } else { 1.0 })?,
+                NormalizedScalar::new(if succeeded { 0.0 } else { 1.0 })?,
                 NormalizedScalar::new(physiology.aversive_harm())?,
                 physiology.energy_delta,
                 NormalizedScalar::new(pred_err)?,
             )?
             .with_measured_physiology(physiology)?;
-            outcome.contradiction_observed = !motor_receipt.succeeded;
+            outcome.contradiction_observed = !succeeded;
             outcome = outcome.with_v12_joint(motor_receipt.joint.clone(), work)?;
             let patch = ExperiencePatch::new_v12_with_decision(
                 pre,

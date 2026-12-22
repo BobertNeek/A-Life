@@ -199,6 +199,7 @@ pub(super) fn validate_arbitration(receipt: &GpuSelectorDiagnosticReceipt) -> Re
     let mut gap = 0.;
     if evidence.blockage_support.iter().any(|&p| p > 0.) {
         let mut top = [f32::NEG_INFINITY; 2];
+        let mut best_unblocked = f32::NEG_INFINITY;
         for c in &receipt.candidates {
             if let Some(raw) = c.final_logit {
                 let score = evidence.score(c, raw);
@@ -207,10 +208,16 @@ pub(super) fn validate_arbitration(receipt: &GpuSelectorDiagnosticReceipt) -> Re
                 } else {
                     top[1] = top[1].max(score);
                 }
+                if support(c.candidate_index) == 0.0 {
+                    best_unblocked = best_unblocked.max(score);
+                }
             }
         }
         if top[1].is_finite() {
             gap = top[0] - top[1];
+            if gap == 0.0 && best_unblocked.is_finite() && top[0] > best_unblocked {
+                gap = top[0] - best_unblocked;
+            }
         }
     }
     let mut best = None::<(u16, f32)>;
@@ -228,7 +235,7 @@ pub(super) fn validate_arbitration(receipt: &GpuSelectorDiagnosticReceipt) -> Re
             chosen_score = Some(score);
         }
         if best.is_none_or(|(index, maximum)| {
-            let precedes = if gap == 0. && support(candidate.candidate_index) != support(index) {
+            let precedes = if support(candidate.candidate_index) != support(index) {
                 support(candidate.candidate_index) < support(index)
             } else {
                 candidate.candidate_index < index

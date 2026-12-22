@@ -2439,14 +2439,8 @@ impl CpuCanonicalHost {
             let command = candidate.to_command(id, confidence)?;
             let channels = p.candidate_decoder().factorized_motor_channels(p)?;
             let slots = action.motor_candidates.map(|i| i.map_or(0, |i| i + 1));
-            let prompted = frame
-                .sensory()
-                .language_context
-                .heard_tokens
-                .iter()
-                .flatten()
-                .any(|t| t.source_kind == UtteranceSourceKind::Player);
-            let bundle = factorized_motor_bundle_for_candidates(
+            let speech_flags = speech_prompt_flags_for_frame(id, &frame);
+            let bundle = factorized_motor_bundle_for_candidates_with_speech_flags(
                 id,
                 sequence,
                 tick,
@@ -2456,7 +2450,7 @@ impl CpuCanonicalHost {
                 &command,
                 index,
                 speech.as_ref(),
-                prompted,
+                speech_flags,
             )?;
             let joint = JointActionSelectionV1::new(slots, &bundle)?;
             let development = record.phenotype().development_state_at(tick)?;
@@ -2715,21 +2709,26 @@ impl CpuCanonicalHost {
             after.stage_prediction_residual_pulse(sequence, output.dispatch_generation, error, 1.)?;
             self.world.replace_organism_record_exact(after.clone())?;
             let physiology = MeasuredPhysiologyTransition::new(receipt.biology_before, *after.biochemistry())?;
+            let succeeded = alife_core::experience::representative_joint_succeeded(
+                &decision.selected_action,
+                &receipt.joint,
+                receipt.succeeded,
+            );
             let mut outcome = PostActionOutcome::new(
                 id,
                 sequence,
                 receipt.outcome_tick,
-                receipt.succeeded,
+                succeeded,
                 receipt.joint.execution,
                 physiology.homeostatic_delta,
                 SignedValence::ZERO,
-                NormalizedScalar::new(if receipt.succeeded { 0. } else { 1. })?,
+                NormalizedScalar::new(if succeeded { 0. } else { 1. })?,
                 NormalizedScalar::new(physiology.aversive_harm())?,
                 physiology.energy_delta,
                 NormalizedScalar::new(error)?,
             )?
             .with_measured_physiology(physiology)?;
-            outcome.contradiction_observed = !receipt.succeeded;
+            outcome.contradiction_observed = !succeeded;
             outcome = outcome.with_v12_joint(receipt.joint, work)?;
             let patch = ExperiencePatch::new_v12_with_decision(
                 pre,

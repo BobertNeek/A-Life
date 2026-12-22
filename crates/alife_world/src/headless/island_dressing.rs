@@ -418,9 +418,10 @@ impl HeadlessWorld {
                 && animal.yaw.is_finite()
                 && animal.position.validate().is_ok()
                 && animal.prey.is_none_or(|id| self.autonomous_critter(id).is_some())
-                && animal
-                    .blocker
-                    .is_none_or(|id| self.entity(id).is_some_and(|object| object.kind == WorldObjectKind::Obstacle))
+                && animal.blocker.is_none_or(|id| {
+                    self.entity(id)
+                        .is_some_and(|object| matches!(object.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard))
+                })
         })
     }
     fn seed_island_wildlife(&mut self) -> Result<(), ScaffoldContractError> {
@@ -488,6 +489,11 @@ impl HeadlessWorld {
             } else {
                 None
             };
+            let blocker = if matches!(kind, BristleBoar | WildWaspHive) {
+                Some(self.spawn_wildlife_hazard(kind, id, at)?)
+            } else {
+                None
+            };
             let until = self.tick;
             self.dressing_mut().wildlife.push(Wildlife {
                 id,
@@ -499,7 +505,7 @@ impl HeadlessWorld {
                 mode: WildlifeMode::Roam,
                 until,
                 prey,
-                blocker: None,
+                blocker,
                 victim: None,
             });
         }
@@ -604,9 +610,48 @@ impl HeadlessWorld {
         animal.mode = WildlifeMode::Roam;
         Ok(())
     }
+    fn spawn_wildlife_hazard(
+        &mut self,
+        kind: WildlifeKind,
+        animal_id: u16,
+        position: Vec3f,
+    ) -> Result<WorldEntityId, ScaffoldContractError> {
+        let (radius, color) = match kind {
+            WildlifeKind::BristleBoar => (0.70, [0.42, 0.24, 0.16]),
+            WildlifeKind::WildWaspHive => (0.55, [0.85, 0.68, 0.14]),
+            _ => return Err(ScaffoldContractError::InvalidId),
+        };
+        let label = format!("wildlife-hazard-{}-{animal_id}", kind.asset());
+        let id = if let Some(existing) = self.entity_id(&label) {
+            existing
+        } else {
+            self.editor_spawn_object(WorldEditorSpawnSpec {
+                label,
+                kind: WorldObjectKind::Hazard,
+                organism_id: None,
+                position,
+                radius,
+                nutrition: 0.,
+                hazard_pain: 0.022,
+                token_id: None,
+            })?
+        };
+        if let Some(object) = self.objects.get_mut(&id.raw()) {
+            object.position = position;
+            object.grounded_physical.color = color;
+            object.grounded_physical.chemical = [-0.80, 0.0, 0.0];
+            object.grounded_physical.surface_temperature = 0.0;
+        }
+        Ok(id)
+    }
     fn advance_wildlife(&mut self, animal: &mut Wildlife) -> Result<(), ScaffoldContractError> {
         use WildlifeKind::*;
         use WildlifeMode::*;
+        if matches!(animal.kind, BristleBoar | WildWaspHive)
+            && animal.blocker.is_none_or(|id| self.entity(id).is_none())
+        {
+            animal.blocker = Some(self.spawn_wildlife_hazard(animal.kind, animal.id, animal.position)?);
+        }
         let tick = self.tick;
         let t = tick.raw() as f32 * 0.05;
         let had_mode = animal.mode;
@@ -622,13 +667,18 @@ impl HeadlessWorld {
             BristleBoar | WildWaspHive => match animal.mode {
                 Warning if tick >= animal.until => {
                     let reach = if animal.kind == WildWaspHive { 1.8 } else { 5.5 };
-                    animal.victim = nearest.filter(|(d, _, _)| *d < reach).and_then(|(_, _, id)| id);
+                    animal.victim = nearest
+                        .filter(|(d, pos, _)| *d < reach && self.solid_segment_clear(animal.position, *pos))
+                        .and_then(|(_, _, id)| id);
                     animal.mode = if animal.victim.is_some() { Bump } else { Cooldown };
                     animal.until = Tick::new(tick.raw() + 140);
                 }
                 Bump => animal.mode = Cooldown,
                 Cooldown if tick >= animal.until => animal.mode = Roam,
-                Roam if nearest.is_some_and(|(d, _, _)| d < animal.kind.warning_range()) => {
+                Roam if nearest.is_some_and(|(d, pos, _)| {
+                    d < animal.kind.warning_range() && self.solid_segment_clear(animal.position, pos)
+                }) =>
+                {
                     animal.mode = Warning;
                     animal.until = Tick::new(tick.raw() + 50);
                 }
@@ -666,6 +716,11 @@ impl HeadlessWorld {
         if matches!(animal.mode, Tucked | Warning | Bump) {
             if let Some((_, target, _)) = nearest.filter(|_| animal.kind == BristleBoar) {
                 animal.yaw = (target.x - animal.position.x).atan2(target.z - animal.position.z);
+            }
+            if matches!(animal.kind, BristleBoar | WildWaspHive) {
+                if let Some(hazard) = animal.blocker.and_then(|id| self.objects.get_mut(&id.raw())) {
+                    hazard.grounded_physical.velocity = Vec3f::ZERO;
+                }
             }
             return Ok(());
         }
@@ -706,6 +761,12 @@ impl HeadlessWorld {
                 animal.yaw = step.x.atan2(step.z);
             }
             animal.position = next;
+            if matches!(animal.kind, BristleBoar | WildWaspHive) {
+                if let Some(hazard) = animal.blocker.and_then(|id| self.objects.get_mut(&id.raw())) {
+                    hazard.position = next;
+                    hazard.grounded_physical.velocity = step;
+                }
+            }
         }
         Ok(())
     }

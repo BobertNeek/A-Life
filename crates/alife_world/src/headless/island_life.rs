@@ -796,7 +796,9 @@ impl HeadlessWorld {
             life.bodies.get(&organism.raw()).copied().unwrap_or_else(|| self.initial_island_vitals(position));
         let speed = (body.last_position.x - position.x).hypot(body.last_position.z - position.z);
         body.last_position = position;
-        event.damage = (event.damage + self.wildlife_contact(organism)).min(1.);
+        // Boar/hive warning bumps and direct hazard contact represent the same
+        // wildlife hazard; take the maximum rather than double-charging on contact.
+        event.damage = event.damage.max(self.wildlife_contact(organism)).min(1.);
         body.shelter = site.shelter;
         let brambles = site.grounded
             && self.objects.values().any(|object| {

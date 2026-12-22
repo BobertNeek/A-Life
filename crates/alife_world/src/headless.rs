@@ -88,6 +88,7 @@ const NONVISUAL_SMALL_WORLD_OBJECTS: usize = 16;
 const NONVISUAL_CANDIDATE_DENSITY_DIVISOR: usize = 16;
 const VOCAL_TOKEN_ID_BASE: u32 = 400_000;
 pub const SPONTANEOUS_SPEECH_COOLDOWN_TICKS: u64 = 32;
+pub const PEER_REPLY_SPEECH_COOLDOWN_TICKS: u64 = 16;
 const PROMPTED_SPEECH_COOLDOWN_TICKS: u64 = 8;
 const HEADLESS_WORLD_SIGNATURE_DOMAIN: &[u8] = b"alife.headless-world.signature.v8";
 /// Current schema required by every fresh headless-world signature receipt.
@@ -688,7 +689,9 @@ pub struct HeadlessWorld {
     ingestion_observations: BTreeMap<u64, IngestionObservation>,
     ecology: EcologyState,
     speech: SpatialSpeechBus,
+    delivered_utterance_ticks: BTreeMap<(u64, u64), Tick>,
     last_creature_utterance_ticks: BTreeMap<u64, Tick>,
+    last_peer_reply_ticks: BTreeMap<u64, Tick>,
     peer_pushes: BTreeMap<u64, PeerPush>,
     pending_player_care: BTreeMap<u64, BodyEventDelta>,
     /// Last applied player-care receipt per organism. Last-only history, not
@@ -723,6 +726,7 @@ struct SingleOrganismRollback {
     last_chime_strike: Option<(Tick, WorldEntityId)>,
     ingestion_observation: Option<IngestionObservation>,
     last_utterance_tick: Option<Tick>,
+    last_peer_reply_tick: Option<Tick>,
     peer_push: Option<PeerPush>,
     pending_player_care: Option<BodyEventDelta>,
     last_player_care: Option<PlayerCareReceipt>,
@@ -779,6 +783,7 @@ impl SingleOrganismRollback {
             last_chime_strike: world.last_chime_strike,
             ingestion_observation: world.ingestion_observations.get(&org).copied(),
             last_utterance_tick: world.last_creature_utterance_ticks.get(&org).copied(),
+            last_peer_reply_tick: world.last_peer_reply_ticks.get(&org).copied(),
             peer_push: world.peer_pushes.get(&org).copied(),
             pending_player_care: world.pending_player_care.get(&org).copied(),
             last_player_care: world.last_player_care.get(&org).copied(),
@@ -805,6 +810,7 @@ impl SingleOrganismRollback {
         let org = self.organism_id.raw();
         restore_opt(&mut world.ingestion_observations, org, self.ingestion_observation);
         restore_opt(&mut world.last_creature_utterance_ticks, org, self.last_utterance_tick);
+        restore_opt(&mut world.last_peer_reply_ticks, org, self.last_peer_reply_tick);
         restore_opt(&mut world.peer_pushes, org, self.peer_push);
         restore_opt(&mut world.pending_player_care, org, self.pending_player_care);
         restore_opt(&mut world.last_player_care, org, self.last_player_care);
@@ -1454,7 +1460,9 @@ impl HeadlessWorld {
             ingestion_observations: BTreeMap::new(),
             ecology: EcologyState::default(),
             speech: SpatialSpeechBus::default(),
+            delivered_utterance_ticks: BTreeMap::new(),
             last_creature_utterance_ticks: BTreeMap::new(),
+            last_peer_reply_ticks: BTreeMap::new(),
             peer_pushes: BTreeMap::new(),
             pending_player_care: BTreeMap::new(),
             last_player_care: BTreeMap::new(),
@@ -1913,6 +1921,11 @@ impl HeadlessWorld {
                         body_event = event;
                         contact_response = response;
                     }
+                    // Clear stale awake velocity on stationary/sleeping body-only ticks
+                    // when no physical contact withdrawal moved the organism.
+                    if contact_response.is_none() {
+                        candidate.commit_current_interval_velocity(organism_id, Vec3f::ZERO)?;
+                    }
                     // The physical-only response can translate this body too.
                     // Match voluntary intervals: sample both endpoints and dose
                     // at most once, without erasing a contact just left behind.
@@ -2062,6 +2075,9 @@ impl HeadlessWorld {
             candidate.advance_island_dressing()?;
         }
         candidate.speech.retire_expired(candidate.tick);
+        candidate
+            .delivered_utterance_ticks
+            .retain(|&(_, uid), _| UtteranceId::new(uid).is_ok_and(|id| candidate.speech.contains_utterance(id)));
         let _ = candidate.advance_ecology();
         if let (Some(started), Some(total)) = (ecology_started, ecology_ns) {
             *total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2842,6 +2858,8 @@ impl HeadlessWorld {
         }
         candidate.peer_pushes.retain(|actor, push| *actor != organism_id.raw() && push.target != organism_id);
         candidate.last_creature_utterance_ticks.remove(&organism_id.raw());
+        candidate.last_peer_reply_ticks.remove(&organism_id.raw());
+        candidate.delivered_utterance_ticks.retain(|&(listener, _), _| listener != organism_id.raw());
         candidate.validate_organism_bindings()?;
         *self = candidate;
         Ok((final_record, final_object))
@@ -3487,6 +3505,7 @@ impl HeadlessWorld {
             ingestion_observations: state.ingestion_observations.clone(),
             ecology: state.ecology.clone(),
             speech: SpatialSpeechBus::restore(state.audible_utterances.clone(), state.tick)?,
+            delivered_utterance_ticks: BTreeMap::new(),
             peer_pushes: state.peer_pushes.clone(),
             pending_player_care: state.pending_player_care.clone(),
             last_player_care: state.last_player_care.clone(),
@@ -3500,6 +3519,7 @@ impl HeadlessWorld {
                 .iter()
                 .map(|(organism, tick)| (organism.raw(), *tick))
                 .collect(),
+            last_peer_reply_ticks: BTreeMap::new(),
             tracked_objects: TrackedObjectRegistry::new(state.seed, DEFAULT_TRACKED_OBJECT_CAPACITY_PER_ORGANISM)?,
             habitats: state.habitats.clone(),
             organism_registry,
@@ -3926,12 +3946,19 @@ impl HeadlessWorld {
                 }
                 let hearing_gain = embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Hearing));
                 let heard = if hearing_gain > 0.0 {
-                    self.speech.heard_tokens(organism_id, body.pose.translation, tick)?
+                    self.speech.heard_tokens_filtered(organism_id, body.pose.translation, tick, |utterance_id| {
+                        self.delivered_utterance_ticks
+                            .get(&(organism_id.raw(), utterance_id.raw()))
+                            .is_some_and(|heard_tick| heard_tick.raw() < tick.raw())
+                    })?
                 } else {
                     Vec::new()
                 };
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
+                    self.delivered_utterance_ticks
+                        .entry((organism_id.raw(), token.utterance_id.raw()))
+                        .or_insert(tick);
                     if terrain_vision {
                         token.confidence = Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
                     }
@@ -4302,8 +4329,15 @@ impl HeadlessWorld {
                 }
             })?;
         }
-        for value in &mut sensory.channels.smell_chemistry {
-            *value = (*value * gain(SensorCapability::Chemical)).clamp(0.0, 1.0);
+        let chem_gain = gain(SensorCapability::Chemical);
+        // Smoothly saturate summed odor bands [0..6] so multiple nearby sources
+        // cannot hard-clamp both nostrils to 1.0 and erase the left/right gradient.
+        for value in &mut sensory.channels.smell_chemistry[..6] {
+            let scaled = (*value * chem_gain).max(0.0);
+            *value = (scaled / (1.0 + scaled)).clamp(0.0, 1.0);
+        }
+        for value in &mut sensory.channels.smell_chemistry[6..] {
+            *value = (*value * chem_gain).clamp(0.0, 1.0);
         }
         for value in &mut sensory.channels.tactile_contact {
             *value = (*value * gain(SensorCapability::Touch)).clamp(0.0, 1.0);
@@ -4388,6 +4422,29 @@ impl HeadlessWorld {
                     index,
                 ) {
                     *range = range.min((hit / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
+                }
+            }
+            if let Some(terrain) = self.terrain.as_ref() {
+                let surface = terrain.surface();
+                let limits = terrain.limits();
+                let max_d = *range * HEADLESS_VISION_RADIUS;
+                let (dx, dz) = (yaw.cos(), yaw.sin());
+                let mut d = 0.25_f32;
+                while d <= max_d {
+                    let px = observer.position.x + dx * d;
+                    let pz = observer.position.z + dz * d;
+                    let impassable = match surface.sample(px, pz) {
+                        None => true,
+                        Some((h, g)) => {
+                            surface.water_level.is_some_and(|w| h < w - limits.max_wading_depth)
+                                || g[0].hypot(g[1]) > limits.max_slope
+                        }
+                    };
+                    if impassable {
+                        *range = range.min((d / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
+                        break;
+                    }
+                    d += 0.25;
                 }
             }
         }
@@ -5028,6 +5085,7 @@ impl HeadlessWorld {
         // across the compass seam. Head swivel has its own independent allowance.
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let has_non_vocal_channel = channels.iter().any(|command| command.channel != MotorChannel::Vocal);
+        let mut same_tick_consumed: Vec<WorldEntityId> = Vec::new();
         let mut executed = Vec::with_capacity(channels.len());
         for channel in &mut channels {
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
@@ -5063,7 +5121,13 @@ impl HeadlessWorld {
                         if decoded.ancillary && !has_non_vocal_channel {
                             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                         }
-                        if decoded.ancillary && self.is_speech_on_cooldown(command.organism_id, decoded.prompted) {
+                        if decoded.ancillary
+                            && self.is_speech_on_cooldown_with_peer(
+                                command.organism_id,
+                                decoded.prompted,
+                                decoded.peer_prompted,
+                            )
+                        {
                             ancillary_unavailable_vocal = true;
                             self.finish_action(
                                 command,
@@ -5074,14 +5138,27 @@ impl HeadlessWorld {
                                 Vec::new(),
                             )?
                         } else {
-                            self.apply_neural_command(&command, Some(decoded.payload), decoded.prompted)?
+                            self.apply_neural_command_with_peer_prompt(
+                                &command,
+                                Some(decoded.payload),
+                                decoded.prompted,
+                                decoded.peer_prompted,
+                            )?
                         }
                     }
                     None => self.apply_neural_command(&command, None, false)?,
                 }
             } else {
-                self.execute_command_cached(&command, motor_cache.as_deref())?
+                self.execute_command_cached_with_consumed(&command, motor_cache.as_deref(), &same_tick_consumed)?
             };
+            if action_kind == HeadlessAction::Eat
+                && result.execution.succeeded
+                && result.execution.physical.contact == PhysicalContactKind::Consumed
+            {
+                if let Some(target) = result.execution.physical.target_entity {
+                    same_tick_consumed.push(target);
+                }
+            }
             if let Some(cache) = motor_cache.as_deref_mut() {
                 if !result.grip_transfers.is_empty()
                     || matches!(action_kind, HeadlessAction::Grab | HeadlessAction::Eat)
@@ -5096,17 +5173,16 @@ impl HeadlessWorld {
                     .map_or(0.0, |(_, value)| *value);
                 if result.execution.succeeded
                     && result.phase == ActionPhase::Completed
-                    && !result
-                        .grip_transfers
-                        .iter()
-                        .any(|transfer| matches!(transfer.kind, GripTransferKind::Released | GripTransferKind::Placed))
+                    && !result.grip_transfers.iter().any(|transfer| {
+                        Some(transfer.object) == result.command.target_entity
+                            && matches!(transfer.kind, GripTransferKind::Released | GripTransferKind::Placed)
+                    })
                     && matches!(
                         classify_action(&result.command),
                         HeadlessAction::Inspect | HeadlessAction::Play | HeadlessAction::Grab | HeadlessAction::Eat
                     )
                 {
                     result.body_event.investigation = interaction_novelty;
-                    result.body_event.play_stimulation *= 1.0 - interaction_novelty;
                 }
             }
             if let Some(state) = translation.as_deref_mut() {
@@ -5543,6 +5619,15 @@ impl HeadlessWorld {
         speech_payload: Option<SpeechMotorPayload>,
         prompted: bool,
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+        self.apply_neural_command_with_peer_prompt(command, speech_payload, prompted, false)
+    }
+    pub fn apply_neural_command_with_peer_prompt(
+        &mut self,
+        command: &ActionCommand,
+        speech_payload: Option<SpeechMotorPayload>,
+        prompted: bool,
+        peer_prompted: bool,
+    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
         command.validate_contract()?;
         if command.kind != ActionKind::Vocalize {
             if speech_payload.is_some() {
@@ -5563,7 +5648,7 @@ impl HeadlessWorld {
             self.last_action_result = Some(result.clone());
             return Ok(result);
         };
-        if self.is_speech_on_cooldown(command.organism_id, prompted) {
+        if self.is_speech_on_cooldown_with_peer(command.organism_id, prompted, peer_prompted) {
             let result = self.finish_action(
                 *command,
                 false,
@@ -5576,6 +5661,12 @@ impl HeadlessWorld {
             self.last_action_result = Some(result.clone());
             return Ok(result);
         }
+        let used_peer_fast_reply = !prompted
+            && peer_prompted
+            && self
+                .last_creature_utterance_ticks
+                .get(&command.organism_id.raw())
+                .is_some_and(|last| self.tick.raw().saturating_sub(last.raw()) < SPONTANEOUS_SPEECH_COOLDOWN_TICKS);
         let utterance_id = UtteranceId::new(self.next_utterance_id)?;
         let addressee = command
             .target_entity
@@ -5588,6 +5679,9 @@ impl HeadlessWorld {
             .or_else(|| self.directed_speech_receiver(command.organism_id, payload.speech_act));
         let utterance = self.emit_creature_utterance(utterance_id, command.organism_id, addressee, payload)?;
         self.last_creature_utterance_ticks.insert(command.organism_id.raw(), self.tick);
+        if used_peer_fast_reply {
+            self.last_peer_reply_ticks.insert(command.organism_id.raw(), self.tick);
+        }
         let mut result = self.finish_action(
             *command,
             true,
@@ -5601,11 +5695,27 @@ impl HeadlessWorld {
         self.last_action_result = Some(result.clone());
         Ok(result)
     }
-    fn is_speech_on_cooldown(&self, organism_id: OrganismId, prompted: bool) -> bool {
-        let cooldown = if prompted { PROMPTED_SPEECH_COOLDOWN_TICKS } else { SPONTANEOUS_SPEECH_COOLDOWN_TICKS };
-        self.last_creature_utterance_ticks
-            .get(&organism_id.raw())
-            .is_some_and(|last| self.tick.raw().saturating_sub(last.raw()) < cooldown)
+    fn is_speech_on_cooldown_with_peer(&self, organism_id: OrganismId, prompted: bool, peer_prompted: bool) -> bool {
+        let Some(&last) = self.last_creature_utterance_ticks.get(&organism_id.raw()) else {
+            return false;
+        };
+        let elapsed = self.tick.raw().saturating_sub(last.raw());
+        if prompted {
+            return elapsed < PROMPTED_SPEECH_COOLDOWN_TICKS;
+        }
+        if elapsed >= SPONTANEOUS_SPEECH_COOLDOWN_TICKS {
+            return false;
+        }
+        if peer_prompted && elapsed >= PEER_REPLY_SPEECH_COOLDOWN_TICKS {
+            // Allow at most one prompt peer reply per spontaneous cooldown window
+            // to prevent rapid ping-pong chatter feedback loops between peers.
+            let recently_peer_replied = self
+                .last_peer_reply_ticks
+                .get(&organism_id.raw())
+                .is_some_and(|reply_tick| self.tick.raw().saturating_sub(reply_tick.raw()) < SPONTANEOUS_SPEECH_COOLDOWN_TICKS);
+            return recently_peer_replied;
+        }
+        true
     }
     fn directed_speech_receiver(&self, speaker: OrganismId, act: SpeechActKind) -> Option<OrganismId> {
         if !matches!(
@@ -5713,12 +5823,13 @@ impl HeadlessWorld {
         Ok(id)
     }
     fn execute_command(&mut self, command: &ActionCommand) -> Result<HeadlessActionResult, ScaffoldContractError> {
-        self.execute_command_cached(command, None)
+        self.execute_command_cached_with_consumed(command, None, &[])
     }
-    fn execute_command_cached(
+    fn execute_command_cached_with_consumed(
         &mut self,
         command: &ActionCommand,
         motor_cache: Option<&HeadlessMotorCache>,
+        same_tick_consumed: &[WorldEntityId],
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
         let positions = self.carried_interval_positions_cached(
             command.organism_id,
@@ -5727,7 +5838,7 @@ impl HeadlessWorld {
                 .flatten(),
             motor_cache,
         );
-        let result = self.execute_command_inner(command, motor_cache)?;
+        let result = self.execute_command_inner(command, motor_cache, same_tick_consumed)?;
         self.commit_carried_interval_velocity(command.organism_id, &positions);
         Ok(result)
     }
@@ -5735,6 +5846,7 @@ impl HeadlessWorld {
         &mut self,
         command: &ActionCommand,
         motor_cache: Option<&HeadlessMotorCache>,
+        same_tick_consumed: &[WorldEntityId],
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
         let agent_id = self.agent_entity_id(command.organism_id)?;
         let action = classify_action(command);
@@ -5801,6 +5913,16 @@ impl HeadlessWorld {
                 )
             }
             HeadlessAction::TurnLeft | HeadlessAction::TurnRight => {
+                if self.player_held_object() == Some(agent_id) {
+                    return self.finish_action(
+                        *command,
+                        false,
+                        Some(ReferenceActionFailure::Blocked),
+                        physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.0)?,
+                        OutcomeProfile::blocked(),
+                        Vec::new(),
+                    );
+                }
                 let agent = self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
                 let sign = if matches!(action, HeadlessAction::TurnLeft) { 1.0 } else { -1.0 };
                 let yaw = (agent.body_yaw + sign * BODY_TURN_STEP * command.intensity.raw() + std::f32::consts::PI)
@@ -5845,20 +5967,25 @@ impl HeadlessWorld {
                 };
                 let agent_position =
                     self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.position;
+                let consumed_by_sibling_bite = same_tick_consumed.contains(&target);
                 let (in_reach, target_is_live, hazard_pain) = self
                     .objects
                     .get(&target.raw())
                     .map(|object| {
-                        (
-                            self.physical_contact_reachable_cached(agent_position, object.position, motor_cache),
-                            !object.consumed
-                                && object.organism_id.is_none_or(|organism_id| {
-                                    self.organism_registry
-                                        .get(organism_id)
-                                        .is_none_or(|record| record.lifecycle().is_alive())
-                                }),
-                            (object.kind == WorldObjectKind::Hazard).then_some(object.hazard_pain),
-                        )
+                        if consumed_by_sibling_bite {
+                            (true, true, None)
+                        } else {
+                            (
+                                self.physical_contact_reachable_cached(agent_position, object.position, motor_cache),
+                                !object.consumed
+                                    && object.organism_id.is_none_or(|organism_id| {
+                                        self.organism_registry
+                                            .get(organism_id)
+                                            .is_none_or(|record| record.lifecycle().is_alive())
+                                    }),
+                                (object.kind == WorldObjectKind::Hazard).then_some(object.hazard_pain),
+                            )
+                        }
                     })
                     .ok_or(ScaffoldContractError::InvalidId)?;
                 if !target_is_live {
@@ -5925,24 +6052,47 @@ impl HeadlessWorld {
             Ok(target) => target,
             Err(_) => return self.invalid_target(command, command.target_entity),
         };
-        if let Some(preparation) = self.prepare_hands_on(command, agent_id, target, false)? {
-            return Ok(preparation);
-        }
         let agent = self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         let toy = self.objects.get(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let agent_pos = agent.position;
+        let actor_is_live = !agent.consumed
+            && self
+                .organism_registry
+                .get(command.organism_id)
+                .is_none_or(|record| record.lifecycle().is_alive());
         let effector = self
             .organism_registry
             .get(command.organism_id)
             .is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0);
-        // The existing activation motor pushes a peer or operates a toy.
-        // An untargeted step, mere proximity or player touch cannot push.
-        if let Some(peer) = toy.organism_id {
+        let toy_kind = toy.kind;
+        let toy_pos = toy.position;
+        let toy_consumed = toy.consumed;
+        let toy_hazard_pain = toy.hazard_pain;
+        let toy_carried_by = toy.carried_by;
+        let toy_organism = toy.organism_id;
+        let reachable = self.physical_contact_reachable(agent_pos, toy_pos);
+        // Reaching out to play with a live hazard still incurs ordinary contact pain.
+        if toy_kind == WorldObjectKind::Hazard && !toy_consumed && reachable && actor_is_live {
+            return self.finish_action(
+                command,
+                false,
+                Some(ReferenceActionFailure::MissingAffordance),
+                physical(PhysicalContactKind::Touch, Some(target), Vec3f::ZERO, 0.06)?,
+                OutcomeProfile::hazard(toy_hazard_pain),
+                vec![target],
+            );
+        }
+        // The existing activation motor pushes a peer or operates a fixed toy
+        // directly in one action, without requiring a redundant drop tick.
+        if let Some(peer) = toy_organism {
             let actor = command.organism_id;
             if !effector
+                || !actor_is_live
                 || command.intensity.raw() <= 0.0
                 || actor == peer
-                || toy.consumed
-                || !self.physical_contact_reachable(agent.position, toy.position)
+                || toy_consumed
+                || self.player_held_object() == Some(target)
+                || !reachable
                 || [actor, peer]
                     .iter()
                     .any(|id| self.organism_registry.get(*id).is_none_or(|r| !r.lifecycle().is_alive()))
@@ -5964,10 +6114,12 @@ impl HeadlessWorld {
             return Ok(result);
         }
         if !effector
-            || toy.consumed
-            || !matches!(toy.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
-            || toy.carried_by.is_some_and(|id| id != command.organism_id)
-            || !self.physical_contact_reachable(agent.position, toy.position)
+            || !actor_is_live
+            || toy_consumed
+            || !matches!(toy_kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
+            || self.player_held_object() == Some(target)
+            || toy_carried_by.is_some_and(|id| id != command.organism_id)
+            || !reachable
         {
             return self.finish_action(
                 command,
@@ -5978,18 +6130,82 @@ impl HeadlessWorld {
                 Vec::new(),
             );
         }
+        // Play on a reachable unheld Ball acquires it (atomically placing any
+        // previous hold) and plays immediately on first pickup.
+        if toy_kind == WorldObjectKind::Ball && toy_carried_by != Some(command.organism_id) {
+            if !self.grasp_target_is_reachable(command.organism_id, agent_id, target) {
+                return self.finish_action(
+                    command,
+                    false,
+                    Some(ReferenceActionFailure::MissingAffordance),
+                    physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
+                    OutcomeProfile::missing_affordance(),
+                    Vec::new(),
+                );
+            }
+            let mut held_iter =
+                self.objects.values().filter(|object| !object.consumed && object.carried_by == Some(command.organism_id));
+            let first_held = held_iter.next().map(|object| object.id);
+            let multiple_held = held_iter.next().is_some();
+            if multiple_held {
+                return self.finish_action(
+                    command,
+                    false,
+                    Some(ReferenceActionFailure::MissingAffordance),
+                    physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
+                    OutcomeProfile::missing_affordance(),
+                    Vec::new(),
+                );
+            }
+            let placement = if let Some(held) = first_held {
+                let Some(position) = self.hand_placement(command.organism_id, held, Some(target)) else {
+                    return self.finish_action(
+                        command,
+                        false,
+                        Some(ReferenceActionFailure::MissingAffordance),
+                        physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
+                        OutcomeProfile::missing_affordance(),
+                        Vec::new(),
+                    );
+                };
+                Some((held, position))
+            } else {
+                None
+            };
+            return self.commit_hand_transition_with_play(
+                command,
+                agent_id,
+                target,
+                placement,
+                true,
+                command.intensity.raw(),
+                true,
+            );
+        }
         // A voluntary physical activation. Stimulation is a measured event;
         // the inherited emitter/receptor/value circuit determines its effect.
         let mut profile = OutcomeProfile::grab();
         profile.body_event.play_stimulation = command.intensity.raw();
-        self.finish_action(
+        let result = self.finish_action(
             command,
             true,
             None,
             physical(PhysicalContactKind::Touch, Some(target), Vec3f::ZERO, 0.06)?,
             profile,
             vec![target],
-        )
+        )?;
+        if toy_kind == WorldObjectKind::ActivityToy {
+            self.last_chime_strike = Some((self.tick, target));
+            if let Some(care) = self
+                .island_life
+                .as_mut()
+                .and_then(|life| life.dressing.as_mut())
+                .and_then(|dressing| dressing.care.get_mut(&target.raw()))
+            {
+                care.struck_at = Some(self.tick);
+            }
+        }
+        Ok(result)
     }
     fn grasp_target_is_reachable(
         &self,
@@ -7886,6 +8102,7 @@ fn adapt_motor_channel_to_embodiment(
 struct DecodedVocalChannelPayload {
     payload: SpeechMotorPayload,
     prompted: bool,
+    peer_prompted: bool,
     ancillary: bool,
 }
 
@@ -7903,11 +8120,14 @@ fn decode_vocal_channel_payload(
         u8::try_from(values[1]).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
     )?;
     let flags = values[2];
-    let known_flags = alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1 | alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1;
+    let known_flags = alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1
+        | alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1
+        | alife_core::VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1;
     if flags & !known_flags != 0 {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
     let prompted = flags & alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1 != 0;
+    let peer_prompted = flags & alife_core::VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1 != 0;
     let ancillary = flags & alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1 != 0;
     let confidence = Confidence::new(values[3] as f32 / 65_535.0)?;
     let tokens = values[4..]
@@ -7917,7 +8137,7 @@ fn decode_vocal_channel_payload(
         })
         .collect::<Result<Vec<_>, _>>()?;
     SpeechMotorPayload::try_new(speech_act, tokens, confidence)
-        .map(|payload| Some(DecodedVocalChannelPayload { payload, prompted, ancillary }))
+        .map(|payload| Some(DecodedVocalChannelPayload { payload, prompted, peer_prompted, ancillary }))
 }
 
 fn legacy_action_for_motor_channel(

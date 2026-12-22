@@ -38,18 +38,35 @@ fn innate_family_contribution(
   let mask = family.reserved0 & 0x1ffu;
   let gain = bitcast<f32>(family.reserved1);
   if (mask == 0u || gain == 0.0) { return 0.0; }
+  // Targetless NO_POSTURE is the neutral Posture choice; emergency drives must
+  // not penalize it below Rest.
+  let bearing_sin = bitcast<f32>(frame_payload_words[candidate_record.feature_offset]);
+  let bearing_cos = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 1u]);
+  if (family.family_raw == 7u
+      && bearing_sin == 0.0
+      && bearing_cos == 0.0
+      && bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 21u]) == 1.0
+      && bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 22u]) == 0.0
+      && bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 23u]) == 1.0) {
+    return 0.0;
+  }
+  let cue_code = (family.reserved0 >> 16u) & 0xffu;
+  let contact = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 18u]);
+  let noncontact_avoid = family.family_raw == 4u && cue_code == 16u
+    && (family.reserved0 & 0x02000000u) != 0u
+    && (family.reserved0 & 0x01000000u) == 0u
+    && contact == 0.0;
+  // Non-contact Avoid responds to fear/pain threats only, never bare ambient
+  // temperature stress (e.g. fleeing a safe hearth when cold).
+  let effective_mask = select(mask, mask & 0x0cu, noncontact_avoid);
   var urgency = 0.0;
   for (var lane=0u; lane<9u; lane++) {
-    if ((mask & (1u << lane)) != 0u) {
+    if ((effective_mask & (1u << lane)) != 0u) {
       urgency = max(urgency, bitcast<f32>(frame_payload_words[header.sensory_offset + 55u + lane]));
     }
   }
   var cue = 1.0;
-  let cue_code = (family.reserved0 >> 16u) & 0xffu;
   if (cue_code != 0u) {
-    let contact = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 18u]);
-    let bearing_sin = bitcast<f32>(frame_payload_words[candidate_record.feature_offset]);
-    let bearing_cos = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 1u]);
     let noncontact_bearing = (1.0 - contact) * clamp(abs(bearing_sin) + abs(bearing_cos), 0.0, 1.0);
     var signal = 0.0;
     if (cue_code == 25u) {
@@ -68,13 +85,8 @@ fn innate_family_contribution(
       signal = select(feature, -feature, inverted);
     }
     // Bound contact chemistry keeps its original meaning. Before contact,
-    // danger urgency can instead withdraw from actually observed geometry.
-    if (family.family_raw == 4u && cue_code == 16u
-        && (family.reserved0 & 0x02000000u) != 0u
-        && (family.reserved0 & 0x01000000u) == 0u
-        && bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 18u]) == 0.0) {
-      let bearing_sin = bitcast<f32>(frame_payload_words[candidate_record.feature_offset]);
-      let bearing_cos = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 1u]);
+    // fear/pain urgency can instead withdraw from actually observed geometry.
+    if (noncontact_avoid) {
       signal = clamp(abs(bearing_sin) + abs(bearing_cos), 0.0, 1.0);
     }
     cue = clamp((signal - 0.4) / 0.6, 0.0, 1.0);
@@ -82,7 +94,7 @@ fn innate_family_contribution(
   var reach = 1.0;
   if ((family.reserved0 & 0x01000000u) != 0u) {
     let distance = bitcast<f32>(frame_payload_words[candidate_record.feature_offset + 2u]);
-    reach = clamp((0.25 - distance) / 0.15, 0.0, 1.0);
+    reach = clamp((0.15625 - distance) / 0.10, 0.0, 1.0);
   }
   return max(0.0, urgency - 0.55) * gain * cue * reach;
 }
@@ -369,8 +381,10 @@ fn blockage_support(tail:u32, candidate:u32) -> f32 {
 struct ChoiceMargin {
   best:f32,
   second:f32,
+  best_unblocked:f32,
   count:u32,
   has_blockage:bool,
+  has_unblocked:bool,
 }
 
 fn extend_choice_margin(previous:ChoiceMargin, score:f32, p:f32) -> ChoiceMargin {
@@ -381,9 +395,21 @@ fn extend_choice_margin(previous:ChoiceMargin, score:f32, p:f32) -> ChoiceMargin
   } else if (margin.count == 1u || score > margin.second) {
     margin.second = score;
   }
+  if (p == 0.0 && (!margin.has_unblocked || score > margin.best_unblocked)) {
+    margin.best_unblocked = score;
+    margin.has_unblocked = true;
+  }
   margin.count += 1u;
   margin.has_blockage = margin.has_blockage || p > 0.0;
   return margin;
+}
+
+fn choice_margin_gap(margin:ChoiceMargin) -> f32 {
+  let raw = margin.best - margin.second;
+  if (raw == 0.0 && margin.has_unblocked && margin.best > margin.best_unblocked) {
+    return margin.best - margin.best_unblocked;
+  }
+  return raw;
 }
 
 fn adjusted_choice_score(score:f32, p:f32, gap:f32) -> f32 {
@@ -391,7 +417,7 @@ fn adjusted_choice_score(score:f32, p:f32, gap:f32) -> f32 {
 }
 
 fn tied_choice_precedes(candidate:u32, p:f32, winner:u32, winner_p:f32, gap:f32) -> bool {
-  if (gap == 0.0 && p != winner_p) { return p < winner_p; }
+  if (p != winner_p) { return p < winner_p; }
   return candidate < winner;
 }
 
@@ -445,7 +471,7 @@ fn select_candidate(@builtin(global_invocation_id) gid:vec3<u32>) {
     }
   }
   if (margin.count > 1u && margin.has_blockage) {
-    let gap = margin.best - margin.second;
+    let gap = choice_margin_gap(margin);
     found = false;
     var selected_p = 0.0;
     for (var candidate = 0u; candidate < header.candidate_count; candidate++) {
@@ -713,7 +739,7 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
       if (bits == INVALID_LOGIT_BITS || !finite_decode(logit)) { continue; }
       let raw_score = game_candidate_arbitration_score(exploration, stride, identity_base, record, logit);
       let p = blockage_support(blockage_tail, candidate);
-      let gap = margins[slot].best - margins[slot].second;
+      let gap = choice_margin_gap(margins[slot]);
       let score = adjusted_choice_score(raw_score, p, gap);
       if (!finite_decode(score)) {
         atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);

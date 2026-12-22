@@ -116,7 +116,6 @@ impl HeadlessWorld {
     fn can_lift_original_chime(&self, o: &WorldObject) -> bool {
         CHIME_PLACEMENT_REVIEW
             && self.original_player_chime(o)
-            && self.toy_rolls.is_empty()
             && self.chime_clear_foot(o.id, o.position).is_some_and(|p| (p.y - o.position.y).abs() <= 0.012)
     }
 
@@ -167,10 +166,38 @@ impl HeadlessWorld {
     pub fn move_player_hold(&mut self, ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
         self.move_player_hold_to(ground, false)
     }
-    fn canonical_player_hold_ground(&self, mut ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
+    fn is_leaf_boat(&self, id: WorldEntityId) -> bool {
+        self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::LeafBoat)
+    }
+    fn canonical_player_hold_ground_for(
+        &self,
+        id: WorldEntityId,
+        mut ground: Vec3f,
+    ) -> Result<Vec3f, ScaffoldContractError> {
         if let Some(terrain) = &self.terrain {
+            // Portable floating leaf boats may be picked up from or placed onto
+            // island water as well as walkable land.
+            if self.is_leaf_boat(id) && self.island_water_at(ground.x, ground.z).is_some() {
+                ground.y = terrain.surface().water_level.unwrap_or(ground.y);
+                return Ok(ground);
+            }
             // A release location must support the object. Moving through the air
             // may cross rocks/rivers, but dropping into them is not silently allowed.
+            if !terrain.walkable(ground.x, ground.z) {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+            ground.y = terrain.surface().height(ground.x, ground.z).ok_or(ScaffoldContractError::InvalidId)?;
+        } else {
+            ground.z = 0.0;
+        }
+        Ok(ground)
+    }
+    fn canonical_player_hold_ground(&self, ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
+        if let Some(hold) = &self.player_hold {
+            return self.canonical_player_hold_ground_for(hold.object_id, ground);
+        }
+        let mut ground = ground;
+        if let Some(terrain) = &self.terrain {
             if !terrain.walkable(ground.x, ground.z) {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -306,8 +333,12 @@ impl HeadlessWorld {
         // does not invalidate the recorded, geometrically supported hold.
         let mut expected = ground;
         if let Some(terrain) = &self.terrain {
-            if !terrain.walkable(ground.x, ground.z)
-                || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001)
+            let valid_leaf_boat_water = self.is_leaf_boat(hold.object_id)
+                && self.island_water_at(ground.x, ground.z).is_some()
+                && terrain.surface().water_level.is_none_or(|level| (level - ground.y).abs() <= 0.001);
+            if !valid_leaf_boat_water
+                && (!terrain.walkable(ground.x, ground.z)
+                    || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001))
             {
                 return Err(ScaffoldContractError::InvalidId);
             }

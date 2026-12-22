@@ -7,6 +7,7 @@ use crate::{
 pub const VOCAL_CHANNEL_PAYLOAD_MAGIC_V1: u32 = 0x5348_5031;
 pub const VOCAL_CHANNEL_FLAG_PROMPTED_V1: u32 = 1 << 0;
 pub const VOCAL_CHANNEL_FLAG_ANCILLARY_V1: u32 = 1 << 1;
+pub const VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1: u32 = 1 << 2;
 
 /// Exact selected command contents, independent of the experience sequence
 /// assigned after neural dispatch. The enclosing transaction binds sequence.
@@ -117,10 +118,31 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
     organism_id: OrganismId,
     sequence_id: ExperienceSequenceId,
     tick: Tick,
-    mut channel_commands: Vec<ChannelCommand>,
+    channel_commands: Vec<ChannelCommand>,
     selected_action: &ActionCommand,
     speech_payload: Option<&SpeechMotorPayload>,
     speech_prompted: bool,
+) -> Result<MotorCommandBundle, ScaffoldContractError> {
+    arbitrate_gpu_selected_command_into_factorized_bundle_with_flags(
+        organism_id,
+        sequence_id,
+        tick,
+        channel_commands,
+        selected_action,
+        speech_payload,
+        u32::from(speech_prompted) * VOCAL_CHANNEL_FLAG_PROMPTED_V1,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared motor ABI keeps neural evidence and speech flags explicit")]
+fn arbitrate_gpu_selected_command_into_factorized_bundle_with_flags(
+    organism_id: OrganismId,
+    sequence_id: ExperienceSequenceId,
+    tick: Tick,
+    mut channel_commands: Vec<ChannelCommand>,
+    selected_action: &ActionCommand,
+    speech_payload: Option<&SpeechMotorPayload>,
+    speech_prompt_flags: u32,
 ) -> Result<MotorCommandBundle, ScaffoldContractError> {
     let selected_channel = match selected_action.kind {
         ActionKind::Idle | ActionKind::Hold | ActionKind::Rest | ActionKind::Inspect | ActionKind::Gesture => {
@@ -148,7 +170,11 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
             .iter_mut()
             .find(|command| command.channel == MotorChannel::Vocal)
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        let mut flags = u32::from(speech_prompted) * VOCAL_CHANNEL_FLAG_PROMPTED_V1;
+        let allowed_prompt = VOCAL_CHANNEL_FLAG_PROMPTED_V1 | VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1;
+        if speech_prompt_flags & !allowed_prompt != 0 {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let mut flags = speech_prompt_flags;
         if vocal_ancillary {
             flags |= VOCAL_CHANNEL_FLAG_ANCILLARY_V1;
         }
@@ -186,6 +212,23 @@ fn factorized_motor_channel_for_action(kind: ActionKind) -> Option<MotorChannel>
     }
 }
 
+#[must_use]
+pub fn speech_prompt_flags_for_frame(organism_id: OrganismId, frame: &PerceptionFrame) -> u32 {
+    let mut flags = 0_u32;
+    for token in frame.sensory().language_context.heard_tokens.iter().flatten() {
+        match token.source_kind {
+            crate::UtteranceSourceKind::Player => {
+                flags |= VOCAL_CHANNEL_FLAG_PROMPTED_V1;
+            }
+            crate::UtteranceSourceKind::Creature if token.speaker_id != Some(organism_id) => {
+                flags |= VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1;
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
 #[expect(clippy::too_many_arguments, reason = "shared motor ABI keeps neural evidence and world candidates explicit")]
 pub fn factorized_motor_bundle_for_candidates(
     organism_id: OrganismId,
@@ -198,6 +241,33 @@ pub fn factorized_motor_bundle_for_candidates(
     selected_candidate_index: u16,
     speech_payload: Option<&crate::SpeechMotorPayload>,
     speech_prompted: bool,
+) -> Result<MotorCommandBundle, ScaffoldContractError> {
+    factorized_motor_bundle_for_candidates_with_speech_flags(
+        organism_id,
+        sequence_id,
+        tick,
+        frame,
+        candidate_slots,
+        channels,
+        compatibility_command,
+        selected_candidate_index,
+        speech_payload,
+        u32::from(speech_prompted) * VOCAL_CHANNEL_FLAG_PROMPTED_V1,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared motor ABI keeps neural evidence and world candidates explicit")]
+pub fn factorized_motor_bundle_for_candidates_with_speech_flags(
+    organism_id: OrganismId,
+    sequence_id: ExperienceSequenceId,
+    tick: Tick,
+    frame: &PerceptionFrame,
+    candidate_slots: [u16; 6],
+    channels: &[MotorChannel],
+    compatibility_command: &crate::ActionCommand,
+    selected_candidate_index: u16,
+    speech_payload: Option<&crate::SpeechMotorPayload>,
+    speech_prompt_flags: u32,
 ) -> Result<MotorCommandBundle, ScaffoldContractError> {
     let mut channel_commands = Vec::with_capacity(channels.len());
     for head_channel in channels {
@@ -230,14 +300,14 @@ pub fn factorized_motor_bundle_for_candidates(
         let channel_command = channel_command_for_action(channel, &command)?;
         channel_commands.push(channel_command);
     }
-    arbitrate_gpu_selected_command_into_factorized_bundle(
+    arbitrate_gpu_selected_command_into_factorized_bundle_with_flags(
         organism_id,
         sequence_id,
         tick,
         channel_commands,
         compatibility_command,
         speech_payload,
-        speech_prompted,
+        speech_prompt_flags,
     )
 }
 

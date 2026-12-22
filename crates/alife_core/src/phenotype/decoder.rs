@@ -73,11 +73,31 @@ impl CandidateDecoderFamilyPlan {
     }
     /// Innate salience is a gene-compiled part of this decoder, not a world score.
     pub fn innate_contribution(&self, drives: DriveSnapshot, features: CandidateFeatureVector) -> f32 {
+        // Targetless NO_POSTURE is the neutral Posture choice; emergency drives
+        // must not penalize it below Rest.
+        if self.family == CandidateActionFamily::Other
+            && features.0[0] == 0.0
+            && features.0[1] == 0.0
+            && features.0[21] == 1.0
+            && features.0[22] == 0.0
+            && features.0[23] == 1.0
+        {
+            return 0.0;
+        }
+        let noncontact_avoid = self.family == CandidateActionFamily::Avoid
+            && self.innate_cue_lane == Some(15)
+            && self.innate_cue_inverted
+            && !self.innate_requires_reach
+            && features.0[18] == 0.0;
+        // Non-contact Avoid responds to fear/pain threats only, never bare
+        // ambient temperature stress (e.g. fleeing a safe hearth when cold).
+        let effective_mask =
+            if noncontact_avoid { self.innate_drive_mask & ((1 << 2) | (1 << 3)) } else { self.innate_drive_mask };
         let urgency = drives
             .to_array()
             .iter()
             .enumerate()
-            .filter(|(lane, _)| self.innate_drive_mask & (1 << lane) != 0)
+            .filter(|(lane, _)| effective_mask & (1 << lane) != 0)
             .map(|(_, value)| *value)
             .fold(0.0_f32, f32::max);
         let cue = self.innate_cue_lane.map_or(1.0, |lane| {
@@ -98,12 +118,7 @@ impl CandidateDecoderFamilyPlan {
             };
             // Before contact chemistry is unavailable; reviewed avoidance uses
             // observed geometry while preserving the original cue metadata.
-            let signal = if self.family == CandidateActionFamily::Avoid
-                && lane == 15
-                && self.innate_cue_inverted
-                && !self.innate_requires_reach
-                && features.0[18] == 0.0
-            {
+            let signal = if noncontact_avoid {
                 noncontact_bearing
             } else if self.innate_cue_inverted {
                 -signal
@@ -112,7 +127,9 @@ impl CandidateDecoderFamilyPlan {
             };
             ((signal - 0.4) / 0.6).clamp(0.0, 1.0)
         });
-        let reach = if self.innate_requires_reach { ((0.25 - features.0[2]) / 0.15).clamp(0.0, 1.0) } else { 1.0 };
+        // Match physical EAT_RADIUS (1.25 m / 8.0 m = 0.15625) so innate Ingest
+        // never fires beyond reachable distance.
+        let reach = if self.innate_requires_reach { ((0.15625 - features.0[2]) / 0.10).clamp(0.0, 1.0) } else { 1.0 };
         (urgency - 0.55).max(0.0) * self.innate_gain * cue * reach
     }
     pub(super) const fn with_innate_priority(

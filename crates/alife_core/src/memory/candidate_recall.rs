@@ -20,7 +20,10 @@ pub(super) fn candidate_record_from_patch_runtime(
     let key = decision.episodic_key().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
     let query = key.query();
     let outcome = patch.outcome();
-    let (valence, pain, disappointment) = memory_consequence(outcome);
+    let (mut valence, pain, disappointment) = memory_consequence(outcome);
+    if crate::experience::failed_representative_with_sibling_benefit(decision, outcome) {
+        valence = valence.min(0.0);
+    }
     let drives = outcome.homeostatic_delta.drives;
     let contact = if outcome.physical.contact == PhysicalContactKind::None { 0.0 } else { 1.0 };
     let target_latent = [

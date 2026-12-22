@@ -6,7 +6,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
     ensure_current_version, validate_finite, validate_optional_target, ActionArbitrationTrace,
-    ActionArbitrationTraceRef, ActionCandidate, ActionCommand, ActionDecision, ActionDecisionStatus, ActionProposal,
+    ActionArbitrationTraceRef, ActionCandidate, ActionCommand, ActionDecision, ActionDecisionStatus, ActionKind,
+    ActionProposal,
     ActionWtaResult, BiochemistryState, BodySnapshot, BrainClassId, BrainClassSpec, BrainGenome, BrainScaleTier,
     CandidateActionFamily, CandidateFeatureDigest, CandidateFeatureVector, CandidateObservationRef,
     CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConceptCellId, Confidence, DevelopmentState,
@@ -1583,6 +1584,71 @@ impl PostActionOutcome {
             None => self.reward_valence,
         }
     }
+}
+
+/// Match the selected representative action against its own channel receipt in
+/// a joint motor outcome so sibling failures or sibling meals do not misattribute.
+pub fn representative_joint_channel_outcome<'a>(
+    selected: &ActionCommand,
+    joint: &'a JointPhysicalOutcome,
+) -> Option<&'a ChannelPhysicalOutcome> {
+    let channel = match selected.kind {
+        ActionKind::Idle | ActionKind::Hold | ActionKind::Rest | ActionKind::Inspect | ActionKind::Gesture => {
+            MotorChannel::Posture
+        }
+        ActionKind::Move => MotorChannel::Locomotion,
+        ActionKind::Look => MotorChannel::Orientation,
+        ActionKind::Interact | ActionKind::Write => MotorChannel::Manipulation,
+        ActionKind::Vocalize => MotorChannel::Vocal,
+    };
+    joint.channel_outcomes.iter().find(|entry| {
+        entry.channel == channel
+            && entry.execution_evidence.is_some_and(|ev| {
+                ev.primitive == selected.action_id && ev.command_target == selected.target_entity
+            })
+    })
+}
+
+/// Whether the representative action itself succeeded in a joint motor bundle.
+/// Falls back to the aggregate bundle flag when per-channel evidence is absent.
+pub fn representative_joint_succeeded(
+    selected: &ActionCommand,
+    joint: &JointPhysicalOutcome,
+    fallback_bundle_succeeded: bool,
+) -> bool {
+    representative_joint_channel_outcome(selected, joint)
+        .and_then(|entry| entry.execution_evidence)
+        .map_or(fallback_bundle_succeeded, |ev| ev.succeeded)
+}
+
+/// True when the representative channel failed with no appetitive body benefit
+/// of its own, while a different channel in the same joint bundle succeeded
+/// with an appetitive benefit (such as consuming a meal).
+pub fn failed_representative_with_sibling_benefit(decision: &DecisionSnapshot, outcome: &PostActionOutcome) -> bool {
+    let Some(joint) = outcome.joint.as_ref() else {
+        return false;
+    };
+    let Some(rep) = representative_joint_channel_outcome(&decision.selected_action, joint) else {
+        return false;
+    };
+    let Some(rep_ev) = rep.execution_evidence else {
+        return false;
+    };
+    let has_appetitive = |body: &crate::BodyEventDelta| {
+        body.nutrition > 0.0
+            || body.play_stimulation > 0.0
+            || body.sleep_recovery > 0.0
+            || body.ingested_repair_v1 > 0.0
+    };
+    if rep_ev.succeeded || has_appetitive(&rep_ev.body_inputs) {
+        return false;
+    }
+    joint.channel_outcomes.iter().any(|entry| {
+        entry.channel != rep.channel
+            && entry
+                .execution_evidence
+                .is_some_and(|ev| ev.succeeded && has_appetitive(&ev.body_inputs))
+    })
 }
 
 impl Validate for PostActionOutcome {
