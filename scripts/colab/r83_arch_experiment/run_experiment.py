@@ -196,6 +196,7 @@ def filter_pending_jobs_within_device(
     control_id: str = "control_r83",
     in_flight_non_controls: set[tuple[Any, ...]] | None = None,
     in_flight_controls: set[tuple[int, int, int | None, str]] | None = None,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Filter jobs that are already validly completed AND paired within-device (or currently in flight).
 
@@ -208,7 +209,11 @@ def filter_pending_jobs_within_device(
       OR if currently in flight on another worker.
     - Also prevents duplicate job identities within the returned pending list!
     """
-    valid_rows, _ = analyze.load_trials_with_diagnostics([out_dir])
+    valid_rows, _ = analyze.load_trials_with_diagnostics(
+        [out_dir],
+        expected_audit_by_id=expected_audit_by_id,
+        control_id=control_id,
+    )
     valid_controls: set[tuple[int, int, int | None, str]] = set()
     valid_trials_by_spec: dict[tuple[str, str, int, int, int | None], set[str]] = {}
     inflight_nc = in_flight_non_controls or set()
@@ -647,7 +652,7 @@ def allocate_extra_workers(
                 continue
             except Exception as exc:
                 print(f"[pool] Existing worker-{slot_id} failed calibration/verify ({exc}); stopping it.", flush=True)
-                colab_ops.stop_gpu_session(state_path)
+                colab_ops.stop_gpu_session(state_path, raise_on_failure=False)
 
         usage_before = colab_ops.get_colab_usage()
         cur_rate = float(usage_before.get("usage_rate_cu_hr", 0.0) or 0.0)
@@ -670,7 +675,7 @@ def allocate_extra_workers(
                         f"[pool] Total CU/hr {new_rate:.2f} exceeds cap {max_cu_rate:.2f} after adding {gpu}; stopping worker-{slot_id}.",
                         flush=True,
                     )
-                    colab_ops.stop_gpu_session(state_path)
+                    colab_ops.stop_gpu_session(state_path, raise_on_failure=False)
                     time.sleep(5)
                     continue
                 allocated = True
@@ -691,7 +696,7 @@ def allocate_extra_workers(
             pool.append(slot)
         except Exception as exc:
             print(f"[pool] worker-{slot_id} verification failed ({exc}); releasing it cleanly.", flush=True)
-            colab_ops.stop_gpu_session(state_path)
+            colab_ops.stop_gpu_session(state_path, raise_on_failure=False)
 
 
 def run_stage_pool(
@@ -713,6 +718,7 @@ def run_stage_pool(
     attached_stages: dict[int, tuple[str, int]] | None = None,
     seed_partitioned: bool = False,
     release_idle_after_partition: bool = False,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run a stage across 1..N owned Colab GPU VMs with zero duplicate compute and strict within-device pairing.
 
@@ -727,6 +733,7 @@ def run_stage_pool(
             expected_seeds=expected_seeds,
             expected_ticks=expected_ticks,
             expected_controlled_gpu_time_ns=expected_controlled_gpu_time_ns,
+            expected_audit_by_id=expected_audit_by_id,
         )
         return cov["missing_pair_count"] + cov["unpaired_pair_count"], cov
 
@@ -820,7 +827,7 @@ def run_stage_pool(
                         worker_errors.append(msg)
                     break
                 print(f"[{stage_name}][worker-{slot.slot_id}] Recovering lost VM session (attempt {recovery_attempts}/4)...", flush=True)
-                colab_ops.stop_gpu_session(slot.state_file)
+                colab_ops.stop_gpu_session(slot.state_file, raise_on_failure=False)
                 recovered = False
                 for gpu in preferred_gpus:
                     try:
@@ -861,6 +868,7 @@ def run_stage_pool(
                     adapter,
                     in_flight_non_controls=in_flight_nc,
                     in_flight_controls=in_flight_ctrl,
+                    expected_audit_by_id=expected_audit_by_id,
                 )
                 total_jobs = len(all_jobs)
                 write_status_heartbeat(
@@ -910,9 +918,9 @@ def run_stage_pool(
                         f"[{stage_name}][worker-{slot.slot_id}] Seed partition verified complete; releasing idle VM early to save CU.",
                         flush=True,
                     )
-                    colab_ops.stop_gpu_session(slot.state_file)
-                    slot.alive = False
-                    slot.released = True
+                    if colab_ops.stop_gpu_session(slot.state_file, raise_on_failure=False):
+                        slot.alive = False
+                        slot.released = True
                 break
 
             print(
@@ -957,6 +965,7 @@ def run_stage_pool(
         expected_seeds=expected_seeds,
         expected_ticks=expected_ticks,
         expected_controlled_gpu_time_ns=expected_controlled_gpu_time_ns,
+        expected_audit_by_id=expected_audit_by_id,
     )
     remaining = cov["missing_pair_count"] + cov["unpaired_pair_count"] + len(cov["missing_control_seeds"])
     print(
@@ -1011,7 +1020,7 @@ def run_chunked(
             if recovery_attempts > 6:
                 raise RuntimeError(f"[{stage_name}] Exceeded max session recovery attempts (6).")
             print(f"[{stage_name}] Session unavailable; recovering with preferred GPUs {preferred_gpus}...", flush=True)
-            colab_ops.stop_gpu_session(state_file)
+            colab_ops.stop_gpu_session(state_file, raise_on_failure=False)
             allocated = False
             last_err: Exception | None = None
             bin_path = binary_gz if binary_gz is not None else colab_ops.build_linux_binary()
@@ -2065,6 +2074,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
             )
         )
         released_sessions: list[str] = []
+        unreleased_sessions: list[str] = []
         if args.release_on_done:
             for slot in pool:
                 if slot.state_file.exists() and not slot.released:
@@ -2073,10 +2083,12 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                         sess_name = info_rel.get("session", "unknown")
                     except Exception:
                         sess_name = "unknown"
-                    colab_ops.stop_gpu_session(slot.state_file)
-                    slot.released = True
-                    slot.alive = False
-                    released_sessions.append(sess_name)
+                    if colab_ops.stop_gpu_session(slot.state_file, raise_on_failure=False):
+                        slot.released = True
+                        slot.alive = False
+                        released_sessions.append(sess_name)
+                    else:
+                        unreleased_sessions.append(sess_name)
 
         final_phase = (
             "pipeline_complete"
@@ -2090,6 +2102,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
             "fatal_error": fatal_error,
             "stages": stage_outcomes,
             "released_sessions": released_sessions,
+            "unreleased_sessions": unreleased_sessions,
             "finished_utc": utc_now_iso(),
         }
         colab_ops._atomic_write_json(EXP_DIR / "pipeline_summary.json", summary_payload)

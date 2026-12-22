@@ -550,22 +550,87 @@ def start_gpu_session(
         )
     except Exception:
         print(f"Setup failed; stopping {name}...", flush=True)
-        sp.run(["colab", "stop", "-s", name], check=False)
-        if state_file.exists():
-            state_file.unlink()
+        stop_gpu_session(state_file, raise_on_failure=False)
         raise
     return info
 
 
-def stop_gpu_session(state_file: Path) -> None:
+def list_active_colab_sessions(*, timeout: int = 30) -> list[str] | None:
+    """Return active Colab session names from `colab sessions`, or None if the query failed."""
+    try:
+        res = sp.run(["colab", "sessions"], capture_output=True, text=True, check=False, timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    txt = (res.stdout or "") + "\n" + (res.stderr or "")
+    return re.findall(r"^\s*\[([^\]]+)\]", txt, flags=re.MULTILINE)
+
+
+def stop_gpu_session(
+    state_file: Path,
+    *,
+    retries: int = 2,
+    retry_delay_s: float = 3.0,
+    raise_on_failure: bool = True,
+) -> bool:
+    """Stop our tracked Colab session and remove `state_file` ONLY after confirming it is stopped.
+
+    Never drops the session record if `colab stop` fails and the session cannot be confirmed absent.
+    Returns True if confirmed stopped (or no state file existed), False if stop could not be verified
+    when `raise_on_failure=False`.
+    """
     if not state_file.exists():
         print("No active session state file found.", flush=True)
-        return
+        return True
     info = json.loads(state_file.read_text(encoding="utf-8"))
     name = info["session"]
-    print(f"Stopping our Colab session {name}...", flush=True)
-    sp.run(["colab", "stop", "-s", name], check=False)
-    state_file.unlink(missing_ok=True)
+    last_err = ""
+
+    for attempt in range(max(1, retries)):
+        print(
+            f"Stopping our Colab session {name} (attempt {attempt + 1}/{max(1, retries)})...",
+            flush=True,
+        )
+        try:
+            res = sp.run(
+                ["colab", "stop", "-s", name],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            stop_rc = res.returncode
+            stop_out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        except Exception as exc:
+            stop_rc = -1
+            stop_out = str(exc)
+
+        active = list_active_colab_sessions()
+        if active is not None and name not in active:
+            state_file.unlink(missing_ok=True)
+            print(f"Confirmed Colab session {name} is stopped; removed {state_file}.", flush=True)
+            return True
+
+        if stop_rc == 0 and active is None:
+            # Stop reported exit 0 but `colab sessions` verification failed; do NOT drop blindly.
+            last_err = f"colab stop exited 0 but `colab sessions` verification failed (output={stop_out!r})"
+        elif active is not None and name in active:
+            last_err = f"session {name} is still listed in `colab sessions` (stop_rc={stop_rc}, output={stop_out!r})"
+        else:
+            last_err = f"colab stop failed (rc={stop_rc}, output={stop_out!r}) and `colab sessions` unavailable"
+
+        print(f"WARNING: stop verification failed for {name}: {last_err}", flush=True)
+        if attempt + 1 < max(1, retries) and retry_delay_s > 0:
+            time.sleep(retry_delay_s)
+
+    print(
+        f"ERROR: Preserving session record {state_file} because stop of {name} could not be verified: {last_err}",
+        flush=True,
+    )
+    if raise_on_failure:
+        raise RuntimeError(f"Failed to verify stop of Colab session {name}: {last_err}")
+    return False
 
 
 def sync_remote_stage_outputs(
@@ -625,6 +690,7 @@ def job_is_valid_locally(
     local_out_dir: Path,
     *,
     expected_adapter: str | None = None,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     local_file = local_out_dir / Path(job["out_path"]).name
     if not local_file.exists():
@@ -638,6 +704,7 @@ def job_is_valid_locally(
         expected_job=job,
         expected_checkpoint_sha256=EXPECTED_R83_SHA256,
         expected_adapter=expected_adapter,
+        expected_audit_by_id=expected_audit_by_id,
     )
 
 

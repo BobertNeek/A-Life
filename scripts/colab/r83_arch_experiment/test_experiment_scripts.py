@@ -1,21 +1,30 @@
-"""Unit tests verifying validation, resume identity checks, condition/device pairing,
-partial/error tallying, statistics, and selection logic for the R83 experiment."""
+"""Unit tests verifying strict protocol validation, resume identity checks, condition/device
+pairing, genuine key conflicts vs repeats/duplicates, stop_gpu_session safety, truthful
+reporting, partial/failed-birth/error tallying, statistics, and selection logic for the R83
+experiment."""
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import analyze  # noqa: E402
 import catalog  # noqa: E402
+import colab_ops  # noqa: E402
 import generate_report  # noqa: E402
 import run_experiment  # noqa: E402
+import verify_and_reanalyze  # noqa: E402
 
 
 def _fake_report(
@@ -31,6 +40,7 @@ def _fake_report(
     failed_eat: int = 5,
     regrown: int = 40,
     final_foods: int = 380,
+    initial_foods: int = 476,
     lifespan: float = 12000.0,
     ticks_requested: int = 18000,
     ticks_executed: int | None = None,
@@ -46,23 +56,132 @@ def _fake_report(
     phenotype_hash: str | None = None,
     audit_status: str | None = None,
     starved_after_meal: bool = False,
+    founders_requested: int = 4,
+    gen1_founders: int | None = None,
+    mutations_disabled: bool = True,
+    foundation_weights_preserved: bool = True,
+    non_brain_chromosomes_preserved: bool = True,
+    inherited_template_preserved: bool = True,
 ) -> dict:
     if ticks_executed is None:
         ticks_executed = extinct_at if extinct_at is not None else ticks_requested
-    audit_obj = None
-    if phenotype_hash is not None or audit_status is not None:
-        audit_obj = {
-            "status": audit_status or "expressed_changed",
-            "clamps": ["motor_head_width clamped"] if audit_status == "clamped_expressed" else [],
-            "realized": {"phenotype_hash": phenotype_hash} if phenotype_hash is not None else None,
+    is_ctrl = vid == "control_r83"
+    if edits is None:
+        edits = {} if is_ctrl else {"plasticity": 0.0}
+    if audit_status is None:
+        audit_status = "control" if is_ctrl else "expressed_changed"
+    if phenotype_hash is None:
+        phenotype_hash = (
+            analyze.EXPECTED_CONTROL_PHENOTYPE_HASH
+            if is_ctrl
+            else f"PhenotypeHash([{vid}_{analyze.canonical_edits_json(edits)}])"
+        )
+    eff_gen1 = founders_requested if gen1_founders is None else gen1_founders
+    eff_alive = 0 if extinct_at is not None else alive
+    eff_starved = max(starved, founders_requested) if extinct_at is not None else (
+        max(starved, 1) if starved_after_meal else starved
+    )
+    eff_dead = eff_starved
+    if extinct_at is None and eff_alive + eff_dead < eff_gen1:
+        eff_alive = max(eff_gen1 - eff_dead, 1)
+    eff_grad = False if extinct_at is not None else grad
+
+    # Build coherent individuals matching exact alive/dead & gen1 founder counts.
+    individuals: dict[str, dict] = {}
+    dead_remaining = eff_dead
+    alive_remaining = eff_alive
+    ind_idx = 1
+
+    for i in range(eff_gen1):
+        is_dead = dead_remaining > 0 and (extinct_at is not None or (i == 0 and starved_after_meal) or alive_remaining == 0)
+        if not is_dead and dead_remaining > 0 and (eff_gen1 - i) <= dead_remaining and (eff_alive + eff_dead) == eff_gen1:
+            is_dead = True
+        if is_dead:
+            dead_remaining -= 1
+        else:
+            alive_remaining = max(alive_remaining - 1, 0)
+        ind_meals = max(meals // max(eff_gen1, 1), 1) if (starved_after_meal or meals > 0) else 0
+        individuals[str(ind_idx)] = {
+            "generation": 1,
+            "birth_tick": 0,
+            "death_tick": (extinct_at or max(ticks_executed - 500, 1)) if is_dead else None,
+            "alive": not is_dead,
+            "starved": is_dead,
+            "meals": ind_meals,
+            "first_meal_tick": 100 if ind_meals > 0 else None,
+            "last_meal_tick": (1000 if is_dead else max(ticks_executed - 500, 100)) if ind_meals > 0 else None,
+            "failed_eat_attempts": failed_eat if i == 0 else 0,
+            "hungry_ticks": 1000,
+            "hungry_ticks_with_reachable_food": 200,
+            "slept_after_meal": True,
+            "ate_after_sleep": True,
+            "matured": True,
+            "premature_reproductive_drive": premature if i == 0 else False,
         }
+        ind_idx += 1
+
+    # Add offspring individuals to match exact alive_at_end + dead_at_end
+    extra_needed = (eff_alive + eff_dead) - len(individuals)
+    g2_left = gen2
+    for _ in range(max(extra_needed, 0)):
+        is_dead = dead_remaining > 0
+        if is_dead:
+            dead_remaining -= 1
+        gen_num = 2 if g2_left > 0 else 3
+        if g2_left > 0:
+            g2_left -= 1
+        individuals[str(ind_idx)] = {
+            "generation": gen_num,
+            "birth_tick": 3000 if gen_num == 2 else 7000,
+            "death_tick": max(ticks_executed - 300, 3100) if is_dead else None,
+            "alive": not is_dead,
+            "starved": is_dead,
+            "meals": 5 if meals > 0 else 0,
+            "first_meal_tick": 3200 if meals > 0 else None,
+            "last_meal_tick": (max(ticks_executed - 400, 3200) if not is_dead else 4000) if meals > 0 else None,
+            "failed_eat_attempts": 0,
+            "hungry_ticks": 500,
+            "hungry_ticks_with_reachable_food": 100,
+            "slept_after_meal": True,
+            "ate_after_sleep": True,
+            "matured": True,
+            "premature_reproductive_drive": False,
+        }
+        ind_idx += 1
+
+    elapsed_s = max(ticks_executed / 30.0, 1.0)
+    tps = ticks_executed / elapsed_s
+
+    audit_obj = {
+        "id": vid,
+        "domain": "control" if is_ctrl else "test",
+        "group": "control" if is_ctrl else "single_locus",
+        "notes": "",
+        "edits": edits,
+        "status": audit_status,
+        "build_error": None,
+        "clamps": ["motor_head_width clamped"] if audit_status == "clamped_expressed" else [],
+        "changed_fields": [] if is_ctrl else ["plasticity_enabled_recurrent_count"],
+        "foundation_weights_preserved": foundation_weights_preserved,
+        "non_brain_chromosomes_preserved": non_brain_chromosomes_preserved,
+        "inherited_template_preserved": inherited_template_preserved,
+        "realized": {
+            "phenotype_hash": phenotype_hash,
+            "foundation_weight_count": 32768,
+            "inherited_dendritic_branches_template": 512,
+            "inherited_sparse_edges_template": 12,
+            "realized_dendritic_branches": 512,
+            "realized_sparse_edges": 12,
+            "vnext_flags": 119,
+        },
+    }
     return {
         "schema": "alife.r83_arch_mutation_experiment.v1",
         "schema_version": 1,
         "variant_id": vid,
-        "domain": "test",
-        "group": "single_locus",
-        "edits": edits if edits is not None else {},
+        "domain": "control" if is_ctrl else "test",
+        "group": "control" if is_ctrl else "single_locus",
+        "edits": edits,
         "audit": audit_obj,
         "gpu_telemetry": {
             "controlled_gpu_time_ns": controlled_gpu_time_ns,
@@ -77,48 +196,72 @@ def _fake_report(
             "mean_reported_gpu_time_ns": 0.0 if controlled_gpu_time_ns == 0 else 2500000.0,
             "max_reported_gpu_time_ns": 0 if controlled_gpu_time_ns == 0 else 5000000,
             "mean_microsteps": 3.0,
+            "microstep_histogram": {"3": 1000},
             "mean_atp_before": 0.9,
             "min_atp_before": 0.5,
             "mean_atp_debit": 0.002,
             "total_learning_updates": 1000,
+            "total_memory_updates": 1000,
             "total_topology_updates": 100,
-            "ticks_per_second": 30.0,
+            "total_rejected_actions": 0,
+            "peak_logical_heap_bytes": 50000000,
+            "ticks_per_second": tps,
         },
-        "milestones": [
-            {
-                "tick": 6000,
-                "alive_total": max(alive // 2, 0),
-                "gen2_born": gen2 // 2,
-                "gen3_born": 0,
-                "meals_eaten": meals // 2,
-                "starvation_deaths": starved,
-                "final_edible_foods": final_foods + 30,
-            }
-        ],
+        "milestones": (
+            [
+                {
+                    "tick": 6000,
+                    "alive_total": max(eff_alive // 2, 0),
+                    "gen2_born": gen2 // 2,
+                    "gen3_born": 0,
+                    "meals_eaten": meals // 2,
+                    "starvation_deaths": eff_starved,
+                    "final_edible_foods": final_foods + 30,
+                }
+            ]
+            if ticks_executed >= 6000
+            else []
+        ),
         "survivor": {
+            "execution_backend": "gpu_authoritative",
             "checkpoint_sha256": checkpoint_sha256,
+            "policy_version": 11973,
+            "sensor_profile": "GroundedTerrainVisionV1",
             "hardware": {"adapter_name": adapter_name},
             "habitat": "island",
-            "founders_requested": 4,
+            "founders_requested": founders_requested,
             "adult_founders": False,
             "natural_supplies": True,
-            "mutations_disabled": True,
+            "mutations_disabled": mutations_disabled,
             "effective_hatch_limit": 24,
             "seed": seed,
             "ticks_requested": ticks_requested,
             "ticks_executed": ticks_executed,
             "extinct_at_tick": extinct_at,
-            "elapsed_seconds": 300.0,
+            "elapsed_seconds": elapsed_s,
+            "germline_v11": {
+                "restored": True,
+                "source": "checkpoint_live_structural_topology",
+                "dendritic_branch_count": 512,
+                "vnext_sparse_edge_count": 12,
+                "vnext_flags": 119,
+                "kv_scratchpad_enabled": True,
+            },
             "runtime_errors": runtime_errors or [],
-            "graduation_passed": grad,
+            "graduation_passed": eff_grad,
             "ticks_at_hatch_limit": 0,
             "generations": {
-                "alive_at_end": alive if extinct_at is None else 0,
-                "dead_at_end": starved,
+                "gen1_founders": eff_gen1,
+                "alive_at_end": eff_alive,
+                "dead_at_end": eff_dead,
                 "gen2_born": gen2,
                 "gen2_matured": max(gen2 - 1, 0),
                 "gen3_born": gen3,
                 "max_generation_reached": 3 if gen3 > 0 else (2 if gen2 > 0 else 1),
+                "by_generation": [
+                    {"generation": 1, "born": eff_gen1, "total_mutations": 0},
+                    {"generation": 2, "born": gen2, "total_mutations": offspring_mutations},
+                ],
             },
             "survival_and_physiology": {
                 "meals_eaten": meals,
@@ -128,10 +271,14 @@ def _fake_report(
                 "sleep_ticks": 500,
                 "mean_lifespan_ticks": lifespan,
                 "median_lifespan_ticks": lifespan,
-                "cause_of_death": {"starvation": starved, "old_age": 0, "injury": 0},
+                "cause_of_death": {"starvation": eff_starved, "old_age": 0, "injury": 0, "unknown": 0},
             },
             "ecology": {
-                "initial_edible_foods": 476,
+                "island_supplies": {
+                    "food_replenishments": 0,
+                    "toy_replenishments": 0,
+                },
+                "initial_edible_foods": initial_foods,
                 "final_edible_foods": final_foods,
                 "resources_regrown": regrown,
                 "world_objects_at_end": final_foods + 20,
@@ -141,22 +288,7 @@ def _fake_report(
                 {"generation": 1, "total_mutations": 0},
                 {"generation": 2, "total_mutations": offspring_mutations},
             ],
-            "individuals": {
-                "1": {
-                    "generation": 1,
-                    "alive": alive > 0 and extinct_at is None and not starved_after_meal,
-                    "starved": starved_after_meal or (starved > 0),
-                    "meals": max(meals // 4, 1) if (starved_after_meal or meals > 0) else 0,
-                    "first_meal_tick": 100,
-                    "last_meal_tick": 17500 if (alive > 0 and extinct_at is None) else 1000,
-                    "failed_eat_attempts": failed_eat,
-                    "hungry_ticks": 1000,
-                    "hungry_ticks_with_reachable_food": 200,
-                    "ate_after_sleep": True,
-                    "matured": True,
-                    "premature_reproductive_drive": premature,
-                }
-            },
+            "individuals": individuals,
         },
     }
 
@@ -170,7 +302,7 @@ class TestExperimentScripts(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(ids[0], "control_r83")
 
-    def test_validate_trial_report_rejects_mismatches_partials_and_errors(self) -> None:
+    def test_validate_trial_report_rejects_mismatches_partials_errors_and_protocol_violations(self) -> None:
         job = {
             "variant": {"id": "v1", "edits": {"plasticity": 0.0}},
             "seed": 101,
@@ -212,6 +344,205 @@ class TestExperimentScripts(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("checkpoint_mismatch", reason)
 
+        # Protocol violations WITHOUT expected_job (reproduces root findings!)
+        for label, mutator, expected_substr in [
+            ("mutations_disabled=False", lambda d: d["survivor"].__setitem__("mutations_disabled", False), "profile_mismatch"),
+            ("founders_requested=8", lambda d: d["survivor"].__setitem__("founders_requested", 8), "profile_mismatch"),
+            ("foundation_weights_preserved=False", lambda d: d["audit"].__setitem__("foundation_weights_preserved", False), "audit_violation"),
+            ("non_brain_chromosomes_preserved=False", lambda d: d["audit"].__setitem__("non_brain_chromosomes_preserved", False), "audit_violation"),
+            ("inherited_template_preserved=False", lambda d: d["audit"].__setitem__("inherited_template_preserved", False), "audit_violation"),
+            ("initial_edible_foods=500", lambda d: d["survivor"]["ecology"].__setitem__("initial_edible_foods", 500), "profile_mismatch"),
+            ("food_replenishments=1", lambda d: d["survivor"]["ecology"]["island_supplies"].__setitem__("food_replenishments", 1), "profile_mismatch"),
+            ("offspring_mutations=1", lambda d: d["survivor"]["genetic_diversity_by_generation"][1].__setitem__("total_mutations", 1), "mutation_violation"),
+            ("failed_birth_gen1=3", lambda d: d["survivor"]["generations"].__setitem__("gen1_founders", 3), "failed_birth"),
+            ("incoherent_throttle", lambda d: d["gpu_telemetry"].__setitem__("throttle_full_count", 999), "timing_mismatch"),
+            ("incoherent_tps", lambda d: d["gpu_telemetry"].__setitem__("ticks_per_second", 9999.0), "timing_mismatch"),
+            ("germline_not_restored", lambda d: d["survivor"]["germline_v11"].__setitem__("restored", False), "wiring_mismatch"),
+            ("adult_founders=True", lambda d: d["survivor"].__setitem__("adult_founders", True), "profile_mismatch"),
+        ]:
+            tampered = copy.deepcopy(good)
+            mutator(tampered)
+            ok, reason = analyze.validate_trial_report(tampered)
+            self.assertFalse(ok, f"Expected failure for {label}, got ok")
+            self.assertIn(expected_substr, reason, f"Unexpected reason for {label}: {reason}")
+
+        # Fixed unmodified genotype control check
+        bad_ctrl = _fake_report("control_r83", 101)
+        bad_ctrl["edits"] = {"plasticity": 0.5}
+        bad_ctrl["audit"]["edits"] = {"plasticity": 0.5}
+        ok, reason = analyze.validate_trial_report(bad_ctrl)
+        self.assertFalse(ok)
+        self.assertIn("control_violation", reason)
+
+    def test_validate_stage_coverage_rejects_protocol_tampering_and_conflicting_duplicates(self) -> None:
+        """Directly reproduces the supervisor's root findings on real-schema control + variant files."""
+        ctrl_base = _fake_report("control_r83", 104729)
+        var_base = _fake_report("motor_width_1", 104729, edits={"motor_head_width": 1}, alive=0, gen2=0, gen3=0, meals=0, starved=4, extinct_at=7943, grad=False)
+
+        # Baseline clean directory passes
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "ctrl.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(var_base), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertTrue(cov["complete"])
+
+        # 1. mutations_disabled=False -> MUST NOT be complete
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            t = copy.deepcopy(var_base)
+            t["survivor"]["mutations_disabled"] = False
+            (p / "ctrl.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(t), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertFalse(cov["complete"])
+            self.assertEqual(cov["invalid_file_count"], 1)
+
+        # 2. founders_requested=8 -> MUST NOT be complete
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            t = copy.deepcopy(ctrl_base)
+            t["survivor"]["founders_requested"] = 8
+            (p / "ctrl.json").write_text(json.dumps(t), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(var_base), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertFalse(cov["complete"])
+            self.assertEqual(cov["invalid_file_count"], 1)
+
+        # 3. audit.foundation_weights_preserved=False -> MUST NOT be complete
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            t = copy.deepcopy(var_base)
+            t["audit"]["foundation_weights_preserved"] = False
+            (p / "ctrl.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(t), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertFalse(cov["complete"])
+            self.assertEqual(cov["invalid_file_count"], 1)
+
+        # 4. Conflicting duplicate with meals changed -> complete MUST be False & analyze_paired_cohort MUST raise!
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            dup = copy.deepcopy(ctrl_base)
+            dup["survivor"]["survival_and_physiology"]["meals_eaten"] += 7
+            (p / "ctrl.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "ctrl_conflict.json").write_text(json.dumps(dup), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(var_base), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertFalse(cov["complete"])
+            self.assertEqual(cov["conflicting_duplicate_count"], 1)
+            self.assertEqual(cov["key_conflict_count"], 1)
+            rows, diag = analyze.load_trials_with_diagnostics([p])
+            with self.assertRaises(ValueError):
+                analyze.analyze_paired_cohort(rows, diagnostics=diag)
+
+        # 5. Exact duplicate (identical deterministic outcomes) -> distinguished from conflict!
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "ctrl.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "ctrl_exact_copy.json").write_text(json.dumps(ctrl_base), encoding="utf-8")
+            (p / "var.json").write_text(json.dumps(var_base), encoding="utf-8")
+            cov = analyze.validate_stage_coverage(
+                [p], expected_variant_ids=["control_r83", "motor_width_1"], expected_seeds=[104729],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
+            )
+            self.assertTrue(cov["complete"])
+            self.assertEqual(cov["exact_duplicate_count"], 1)
+            self.assertEqual(cov["key_conflict_count"], 0)
+
+    def test_failed_birth_and_runtime_error_never_count_as_deaths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "ctrl.json").write_text(json.dumps(_fake_report("control_r83", 1)), encoding="utf-8")
+            (p / "fb.json").write_text(
+                json.dumps(_fake_report("v_fb", 1, gen1_founders=2, alive=0, starved=2, extinct_at=500, grad=False)),
+                encoding="utf-8",
+            )
+            (p / "err.json").write_text(
+                json.dumps(_fake_report("v_err", 1, alive=0, starved=4, extinct_at=500, grad=False, runtime_errors=["GPU lost"])),
+                encoding="utf-8",
+            )
+            rows, diag = analyze.load_trials_with_diagnostics([p])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(diag["failed_birth_count"], 1)
+            self.assertEqual(diag["runtime_error_count"], 1)
+            res = analyze.analyze_paired_cohort(rows, diagnostics=diag)
+            self.assertNotIn("v_fb", res["variants"])
+            self.assertNotIn("v_err", res["variants"])
+            self.assertEqual(res["failed_birth_count"], 1)
+            self.assertEqual(res["runtime_error_count"], 1)
+
+    def test_stop_gpu_session_preserves_state_on_failure_and_verifies_stop(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            # 1. Stop fails AND session still listed -> state file PRESERVED
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "active_session.json"
+                sf.write_text(json.dumps({"session": "alife-exp-deadbeef"}), encoding="utf-8")
+                fake_stop_fail = subprocess.CompletedProcess(["colab", "stop"], 1, "", "network error")
+                fake_sessions_still = subprocess.CompletedProcess(
+                    ["colab", "sessions"], 0, "[alife-exp-deadbeef] gpu-l4 | Hardware: L4\n", ""
+                )
+                with mock.patch.object(colab_ops.sp, "run", side_effect=[fake_stop_fail, fake_sessions_still]):
+                    ok = colab_ops.stop_gpu_session(sf, retries=1, retry_delay_s=0.0, raise_on_failure=False)
+                self.assertFalse(ok)
+                self.assertTrue(sf.exists())
+
+                with mock.patch.object(colab_ops.sp, "run", side_effect=[fake_stop_fail, fake_sessions_still]):
+                    with self.assertRaises(RuntimeError):
+                        colab_ops.stop_gpu_session(sf, retries=1, retry_delay_s=0.0, raise_on_failure=True)
+                self.assertTrue(sf.exists())
+
+            # 2. Stop returns 0 BUT `colab sessions` fails -> state file PRESERVED
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "active_session.json"
+                sf.write_text(json.dumps({"session": "alife-exp-deadbeef"}), encoding="utf-8")
+                fake_stop_ok = subprocess.CompletedProcess(["colab", "stop"], 0, "stopped", "")
+                fake_sessions_err = subprocess.CompletedProcess(["colab", "sessions"], 1, "", "auth error")
+                with mock.patch.object(colab_ops.sp, "run", side_effect=[fake_stop_ok, fake_sessions_err]):
+                    ok = colab_ops.stop_gpu_session(sf, retries=1, retry_delay_s=0.0, raise_on_failure=False)
+                self.assertFalse(ok)
+                self.assertTrue(sf.exists())
+
+            # 3. Stop returns 0 AND `colab sessions` confirms session absent -> state file REMOVED
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "active_session.json"
+                sf.write_text(json.dumps({"session": "alife-exp-deadbeef"}), encoding="utf-8")
+                fake_stop_ok = subprocess.CompletedProcess(["colab", "stop"], 0, "stopped", "")
+                fake_sessions_empty = subprocess.CompletedProcess(["colab", "sessions"], 0, "No active sessions.\n", "")
+                with mock.patch.object(colab_ops.sp, "run", side_effect=[fake_stop_ok, fake_sessions_empty]):
+                    ok = colab_ops.stop_gpu_session(sf, retries=1, retry_delay_s=0.0, raise_on_failure=True)
+                self.assertTrue(ok)
+                self.assertFalse(sf.exists())
+
+            # 4. Stop fails (already expired) BUT `colab sessions` succeeds and confirms absent -> REMOVED
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "active_session.json"
+                sf.write_text(json.dumps({"session": "alife-exp-deadbeef"}), encoding="utf-8")
+                fake_stop_gone = subprocess.CompletedProcess(["colab", "stop"], 1, "", "session not found")
+                fake_sessions_other = subprocess.CompletedProcess(
+                    ["colab", "sessions"], 0, "[other-session] gpu-t4\n", ""
+                )
+                with mock.patch.object(colab_ops.sp, "run", side_effect=[fake_stop_gone, fake_sessions_other]):
+                    ok = colab_ops.stop_gpu_session(sf, retries=1, retry_delay_s=0.0, raise_on_failure=True)
+                self.assertTrue(ok)
+                self.assertFalse(sf.exists())
+
     def test_refuses_pairing_across_mixed_ticks_or_pressure_or_devices(self) -> None:
         # Mixed ticks -> ValueError
         r1 = analyze.extract_trial_metrics(_fake_report("control_r83", 1, ticks_requested=18000))
@@ -248,6 +579,8 @@ class TestExperimentScripts(unittest.TestCase):
             rows, diag = analyze.load_trials_with_diagnostics([p])
             self.assertEqual(len(rows), 1)
             self.assertEqual(diag["duplicate_count"], 1)
+            self.assertEqual(diag["exact_duplicate_count"], 1)
+            self.assertEqual(diag["key_conflict_count"], 0)
             self.assertEqual(diag["partial_truncated_count"], 1)
             self.assertEqual(diag["runtime_error_count"], 1)
             self.assertEqual(diag["invalid_file_count"], 1)
@@ -255,12 +588,8 @@ class TestExperimentScripts(unittest.TestCase):
     def test_within_device_resume_filter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            # T4 has control + v1 on seed 1
             (p / "c_t4.json").write_text(json.dumps(_fake_report("control_r83", 1, adapter_name="Tesla T4")), encoding="utf-8")
             (p / "v1_t4.json").write_text(json.dumps(_fake_report("v1", 1, edits={"plasticity": 0.0}, adapter_name="Tesla T4")), encoding="utf-8")
-            # Now running on NVIDIA L4 with v1 and v2 on seed 1:
-            # v1 is already paired on T4 -> skipped!
-            # v2 is NOT done -> needs L4 control + L4 v2!
             jobs = [
                 run_experiment.make_job({"id": "control_r83", "domain": "control", "group": "control", "notes": "", "edits": {}}, 1, 18000, 0, [18000], "s2a_l4"),
                 run_experiment.make_job({"id": "v1", "domain": "test", "group": "g", "notes": "", "edits": {"plasticity": 0.0}}, 1, 18000, 0, [18000], "s2a_l4"),
@@ -322,7 +651,7 @@ class TestExperimentScripts(unittest.TestCase):
         for s in [1, 2, 3, 4]:
             rows.append(
                 analyze.extract_trial_metrics(
-                    _fake_report("control_r83", s, alive=10, phenotype_hash="PhenotypeHash([ctrl])", audit_status="control")
+                    _fake_report("control_r83", s, alive=10, phenotype_hash=analyze.EXPECTED_CONTROL_PHENOTYPE_HASH, audit_status="control")
                 )
             )
             rows.append(
@@ -353,7 +682,6 @@ class TestExperimentScripts(unittest.TestCase):
                 rows.append(analyze.extract_trial_metrics(_fake_report("control_r83", s, alive=10, adapter_name=dev)))
                 rows.append(analyze.extract_trial_metrics(_fake_report("v1", s, alive=12, adapter_name=dev, starved_after_meal=True)))
         res = analyze.analyze_paired_cohort(rows, require_within_device=True)
-        # 2 independent seeds, NOT 4!
         self.assertEqual(res["control_n_seeds"], 2)
         self.assertEqual(res["control_stats"]["alive_at_end"]["n"], 2)
         self.assertEqual(res["variants"]["v1"]["n_pairs"], 2)
@@ -364,54 +692,64 @@ class TestExperimentScripts(unittest.TestCase):
         self.assertAlmostEqual(res["variants"]["v1"]["raw_totals"]["starved_reachable_food_tick_rate"], 0.2, places=4)
 
     def test_honest_budget_and_coverage_validation(self) -> None:
-        # When time is tiny (1.5h), budget MUST NOT force 4 seeds on 140 variants!
         b = run_experiment.compute_pipeline_budget(
-            hrs_left=1.5,
-            n_active_vms=1,
-            aggregate_18k_jobs_hr=55.0,
-            w1_18k_s=360.0,
-            n_2b_targets=140,
+            hrs_left=1.5, n_active_vms=1, aggregate_18k_jobs_hr=55.0, w1_18k_s=360.0, n_2b_targets=140,
         )
         self.assertEqual(b["stage2b_fresh_seeds"], 0)
 
-        # With 3 L4s (~170 jobs/hr) and 18h left, budget cleanly fits full-breadth Stage 2B + 2C + 3!
         b3 = run_experiment.compute_pipeline_budget(
-            hrs_left=18.0,
-            n_active_vms=3,
-            aggregate_18k_jobs_hr=170.0,
-            w1_18k_s=360.0,
-            n_2b_targets=135,
+            hrs_left=18.0, n_active_vms=3, aggregate_18k_jobs_hr=170.0, w1_18k_s=360.0, n_2b_targets=135,
         )
         self.assertGreaterEqual(b3["stage2b_fresh_seeds"], 8)
         self.assertEqual(b3["stage2c_seeds"], 8)
         self.assertEqual(b3["stage3_seeds"], 8)
 
-        # Stage coverage validation catches missing pairs and runtime errors honestly
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "c1.json").write_text(json.dumps(_fake_report("control_r83", 1)), encoding="utf-8")
             (p / "v1.json").write_text(json.dumps(_fake_report("v1", 1)), encoding="utf-8")
             cov_inc = analyze.validate_stage_coverage(
-                [p], expected_variant_ids=["control_r83", "v1", "v2"], expected_seeds=[1], expected_ticks=18000, expected_controlled_gpu_time_ns=0
+                [p], expected_variant_ids=["control_r83", "v1", "v2"], expected_seeds=[1],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
             )
             self.assertFalse(cov_inc["complete"])
             self.assertEqual(cov_inc["missing_pair_count"], 1)
             (p / "v2.json").write_text(json.dumps(_fake_report("v2", 1)), encoding="utf-8")
             cov_ok = analyze.validate_stage_coverage(
-                [p], expected_variant_ids=["control_r83", "v1", "v2"], expected_seeds=[1], expected_ticks=18000, expected_controlled_gpu_time_ns=0
+                [p], expected_variant_ids=["control_r83", "v1", "v2"], expected_seeds=[1],
+                expected_ticks=18000, expected_controlled_gpu_time_ns=0,
             )
             self.assertTrue(cov_ok["complete"])
 
-    def test_generate_report_renders_without_inflating_duplicates(self) -> None:
+    def test_generate_report_truthful_scope_shared_seeds_and_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lab = Path(td)
-            rows = [
-                analyze.extract_trial_metrics(_fake_report("control_r83", 1, alive=10, phenotype_hash="h_ctrl", audit_status="control")),
-                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w56", 1, edits={"motor_head_width": 56}, alive=12, phenotype_hash="h_m", audit_status="expressed_changed")),
-                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w224_clamped", 1, edits={"motor_head_width": 224}, alive=12, phenotype_hash="h_m", audit_status="clamped_expressed")),
+            s2a_rows = [
+                analyze.extract_trial_metrics(_fake_report("control_r83", 101, alive=10)),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w56", 101, edits={"motor_head_width": 56}, alive=12, phenotype_hash="h_m", audit_status="expressed_changed")),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w224_clamped", 101, edits={"motor_head_width": 224}, alive=12, phenotype_hash="h_m", audit_status="clamped_expressed")),
             ]
-            res = analyze.analyze_paired_cohort(rows)
-            (lab / "stage2a_analysis.json").write_text(json.dumps(res), encoding="utf-8")
+            s2b_rows = [
+                analyze.extract_trial_metrics(_fake_report("control_r83", 701, alive=10)),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w56", 701, edits={"motor_head_width": 56}, alive=13, phenotype_hash="h_m", audit_status="expressed_changed")),
+            ]
+            s2c_rows = [
+                analyze.extract_trial_metrics(_fake_report("control_r83", 701, alive=9, ticks_requested=30000)),
+                analyze.extract_trial_metrics(_fake_report("int_motor_4h_w56", 701, edits={"motor_head_width": 56}, alive=11, ticks_requested=30000, phenotype_hash="h_m", audit_status="expressed_changed")),
+            ]
+            (lab / "stage2a_analysis.json").write_text(json.dumps(analyze.analyze_paired_cohort(s2a_rows)), encoding="utf-8")
+            (lab / "stage2b_fresh_confirmation_analysis.json").write_text(json.dumps(analyze.analyze_paired_cohort(s2b_rows)), encoding="utf-8")
+            (lab / "stage2c_30k_analysis.json").write_text(json.dumps(analyze.analyze_paired_cohort(s2c_rows)), encoding="utf-8")
+            (lab / "stage2b_plan.json").write_text(
+                json.dumps({
+                    "stage2b_scope": "stratified_6seed_confirmation",
+                    "full_breadth_candidates": 135,
+                    "n_target_variants": 50,
+                    "extra_seeds": [701],
+                    "selection_reasons": {"control_r83": "matched_control", "int_motor_4h_w56": "key_stress_panel"},
+                }),
+                encoding="utf-8",
+            )
             (lab / "pipeline_summary.json").write_text(
                 json.dumps({"phase": "pipeline_incomplete_or_partial", "all_stages_complete_and_validated": False}),
                 encoding="utf-8",
@@ -420,15 +758,40 @@ class TestExperimentScripts(unittest.TestCase):
             self.assertIn("Clamp-equivalence check", md)
             self.assertIn("`1` unique changed phenotypes (`2` nominal)", md)
             self.assertIn("pipeline_incomplete_or_partial", md)
+            # Must NOT claim all retained variants when stratified!
+            self.assertIn("stratified_6seed_confirmation", md)
+            self.assertNotIn("keeping full breadth across all retained", md)
+            # Must explicitly disclose shared Stage 2B/2C seeds!
+            self.assertIn("NOT an independent fresh-seed replication of Stage 2B", md)
+            # Must not imply bitwise neural identity
+            self.assertIn("does not prove bitwise floating-point neural state identity", md)
+            self.assertIn("## Starvation after prior feeding", md)
+
+    def test_verify_and_reanalyze_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lab = Path(td)
+            (lab / "stage2a").mkdir()
+            ctrl = _fake_report("control_r83", 104729)
+            var = _fake_report("v1", 104729, edits={"plasticity": 0.0}, alive=12)
+            audit_payload = {
+                "checkpoint_sha256": analyze.EXPECTED_R83_SHA256,
+                "total": 2,
+                "variants": [ctrl["audit"], var["audit"]],
+            }
+            (lab / "variant_audit.json").write_text(json.dumps(audit_payload), encoding="utf-8")
+            (lab / "stage2a" / "ctrl.json").write_text(json.dumps(ctrl), encoding="utf-8")
+            (lab / "stage2a" / "v1.json").write_text(json.dumps(var), encoding="utf-8")
+
+            summary = verify_and_reanalyze.verify_and_reanalyze_lab(lab, write_outputs=True)
+            self.assertTrue(summary["all_present_stages_valid"])
+            self.assertEqual(summary["total_valid_trials"], 2)
+            self.assertEqual(summary["total_key_conflicts"], 0)
+            self.assertTrue((lab / "independent_verification.json").exists())
+            self.assertTrue((lab / "verified_trial_hashes.json").exists())
 
     def test_stratified_stage2b_budget_and_selection(self) -> None:
-        # 1 VM with 10.5h left cannot fit 4+ seeds across 135 variants -> switches cleanly to stratified 6-seed confirmation
         b = run_experiment.compute_pipeline_budget(
-            hrs_left=10.5,
-            n_active_vms=1,
-            aggregate_18k_jobs_hr=62.0,
-            w1_18k_s=360.0,
-            n_2b_targets=135,
+            hrs_left=10.5, n_active_vms=1, aggregate_18k_jobs_hr=62.0, w1_18k_s=360.0, n_2b_targets=135,
         )
         self.assertEqual(b["stage2b_scope"], "stratified_6seed_confirmation")
         self.assertEqual(b["stage2b_fresh_seeds"], 6)

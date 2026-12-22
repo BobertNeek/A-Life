@@ -24,8 +24,20 @@ from pathlib import Path
 from typing import Any
 
 EXPECTED_R83_SHA256 = "1871203b747df2f4fe891c55c27fbf51d87dbb3f13afd50768e14440f98011d4"
+EXPECTED_CONTROL_PHENOTYPE_HASH = (
+    "PhenotypeHash([8cd104eca27364b1, 0eabe2fb0b712310, 6b1b32bd30c95afb, 46cadaa8e7693363])"
+)
 EXPECTED_SCHEMA = "alife.r83_arch_mutation_experiment.v1"
 EXPECTED_SCHEMA_VERSION = 1
+EXPECTED_POLICY_VERSION = 11973
+EXPECTED_SENSOR_PROFILE = "GroundedTerrainVisionV1"
+EXPECTED_FOUNDERS = 4
+EXPECTED_INITIAL_EDIBLE_FOODS = 476
+EXPECTED_FOUNDATION_WEIGHT_COUNT = 32768
+EXPECTED_INHERITED_DENDRITIC_TEMPLATE = 512
+EXPECTED_INHERITED_SPARSE_EDGES_TEMPLATE = 12
+EXPECTED_GERMLINE_SOURCE = "checkpoint_live_structural_topology"
+EXPECTED_BASELINE_VNEXT_FLAGS = 119
 
 _UNSET = object()
 
@@ -97,8 +109,64 @@ def _normalize_json_value(val: Any) -> Any:
     return val
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _values_match_float_tol(a: Any, b: Any, *, tol: float = 1e-5) -> bool:
+    """Compare nested JSON values with float32-safe numeric tolerance while keeping bools distinct."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(float(a), float(b), rel_tol=tol, abs_tol=tol)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_values_match_float_tol(x, y, tol=tol) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_values_match_float_tol(a[k], b[k], tol=tol) for k in a)
+    return a == b
+
+
+def load_variant_audit_index(audit_path: Path) -> dict[str, dict[str, Any]]:
+    """Load variant_audit.json into a {variant_id: audit_row} mapping."""
+    data = json.loads(audit_path.read_text(encoding="utf-8"))
+    out: dict[str, dict[str, Any]] = {}
+    for row in data.get("variants", []):
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            out[row["id"]] = row
+    return out
+
+
 def canonical_edits_json(edits: dict[str, Any] | None) -> str:
     return json.dumps(_normalize_json_value(edits or {}), sort_keys=True, separators=(",", ":"))
+
+
+def trial_slot_key(report: dict[str, Any]) -> tuple[Any, ...]:
+    """Key identifying a unique logical trial slot on a single adapter.
+
+    Two files sharing `trial_slot_key` represent the SAME (variant, seed, ticks, pressure, adapter)
+    experimental cell; any difference in edits, checkpoint, protocol settings, phenotype_hash, or
+    outcomes is therefore a genuine key conflict rather than a distinct experimental cell.
+    """
+    surv = report.get("survivor", {})
+    tele = report.get("gpu_telemetry", {})
+    hw = surv.get("hardware", {})
+    return (
+        report.get("variant_id"),
+        surv.get("seed"),
+        surv.get("ticks_requested"),
+        tele.get("controlled_gpu_time_ns"),
+        hw.get("adapter_name"),
+    )
 
 
 def trial_identity_key(report: dict[str, Any]) -> tuple[Any, ...]:
@@ -118,33 +186,217 @@ def trial_identity_key(report: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def deterministic_outcome_signature(report: dict[str, Any]) -> dict[str, Any]:
+    """Extract all deterministic simulation outcome fields (excluding wall-clock time,
+    paths, and hardware-receipt metadata) for exact duplicate vs conflict checking."""
+    surv = report.get("survivor") or {}
+    tele = report.get("gpu_telemetry") or {}
+    audit = report.get("audit") or {}
+    realized = audit.get("realized") or {}
+    return {
+        "checkpoint_sha256": surv.get("checkpoint_sha256"),
+        "variant_id": report.get("variant_id"),
+        "edits": _normalize_json_value(report.get("edits") or {}),
+        "audit_status": audit.get("status"),
+        "phenotype_hash": realized.get("phenotype_hash"),
+        "founders_requested": surv.get("founders_requested"),
+        "mutations_disabled": surv.get("mutations_disabled"),
+        "ticks_requested": surv.get("ticks_requested"),
+        "ticks_executed": surv.get("ticks_executed"),
+        "extinct_at_tick": surv.get("extinct_at_tick"),
+        "graduation_passed": surv.get("graduation_passed"),
+        "generations": _normalize_json_value(surv.get("generations")),
+        "survival_and_physiology": _normalize_json_value(surv.get("survival_and_physiology")),
+        "ecology": _normalize_json_value(surv.get("ecology")),
+        "individuals": _normalize_json_value(surv.get("individuals")),
+        "milestones": _normalize_json_value(report.get("milestones")),
+        "genetic_diversity_by_generation": _normalize_json_value(surv.get("genetic_diversity_by_generation")),
+        "germline_v11": _normalize_json_value(surv.get("germline_v11")),
+        "controlled_gpu_time_ns": tele.get("controlled_gpu_time_ns"),
+        "normal_gpu_timing": tele.get("normal_gpu_timing"),
+        "organism_decision_ticks": tele.get("organism_decision_ticks"),
+        "throttle_full_count": tele.get("throttle_full_count"),
+        "throttle_reduced_count": tele.get("throttle_reduced_count"),
+        "throttle_essential_only_count": tele.get("throttle_essential_only_count"),
+        "total_learning_updates": tele.get("total_learning_updates"),
+        "total_memory_updates": tele.get("total_memory_updates"),
+        "total_topology_updates": tele.get("total_topology_updates"),
+        "total_rejected_actions": tele.get("total_rejected_actions"),
+    }
+
+
 def validate_trial_report(
     report: dict[str, Any],
     *,
     expected_job: dict[str, Any] | None = None,
     expected_checkpoint_sha256: str | None = EXPECTED_R83_SHA256,
     expected_adapter: str | None = None,
+    expected_founders: int | None = EXPECTED_FOUNDERS,
+    expected_mutations_disabled: bool | None = True,
+    expected_initial_edible_foods: int | None = EXPECTED_INITIAL_EDIBLE_FOODS,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
+    control_id: str = "control_r83",
 ) -> tuple[bool, str]:
     """Strictly validate a single trial report for resume safety and analysis eligibility.
 
-    Returns (is_valid_completed, status_reason).
-    Runtime errors and partial/truncated runs are explicitly classified and NEVER
-    returned as valid completed trials.
+    Enforces the full R83 Island experiment protocol:
+      - Canonical verified checkpoint, policy version, sensor profile, GPU-authoritative backend
+      - Intact inherited germline template, foundation weights, non-brain chromosomes, and audit/realized phenotype
+      - Fixed unmodified genotype control (`control_r83`) vs expressed changed non-controls
+      - Four juvenile founders (no failed births), mutations disabled (zero spontaneous mutations)
+      - Natural Island supplies (476 initial edible foods, zero food/toy replenishments, hatch limit 24)
+      - Coherent GPU timing/load telemetry, zero runtime errors (never counted as biological deaths),
+        and coherent full-horizon or genuine-extinction termination.
     """
     if not isinstance(report, dict):
         return False, "invalid_schema: root is not a JSON object"
     if report.get("schema") != EXPECTED_SCHEMA or report.get("schema_version") != EXPECTED_SCHEMA_VERSION:
         return False, f"invalid_schema: {report.get('schema')} v{report.get('schema_version')}"
+
+    variant_id = report.get("variant_id")
+    if not isinstance(variant_id, str) or not variant_id.strip():
+        return False, "invalid_schema: missing or empty variant_id"
+    edits = report.get("edits")
+    if not isinstance(edits, dict):
+        return False, "invalid_schema: edits must be a JSON object"
+
     surv = report.get("survivor")
     tele = report.get("gpu_telemetry")
+    audit = report.get("audit")
     if not isinstance(surv, dict) or not isinstance(tele, dict):
         return False, "invalid_schema: missing survivor or gpu_telemetry"
+    if not isinstance(audit, dict):
+        return False, "audit_violation: missing audit object"
 
+    # 1. Runtime errors must be caught FIRST so they are NEVER misclassified as deaths or partial runs.
+    runtime_errors = surv.get("runtime_errors")
+    if not isinstance(runtime_errors, list):
+        return False, "invalid_schema: runtime_errors is not a list"
+    if len(runtime_errors) > 0:
+        return False, f"runtime_error: {len(runtime_errors)} error(s): {runtime_errors[0]}"
+
+    # 2. Canonical verified checkpoint, backend, sensor profile, and inherited germline template.
     ckpt = surv.get("checkpoint_sha256")
+    if not isinstance(ckpt, str) or not ckpt.strip():
+        return False, "checkpoint_mismatch: missing checkpoint_sha256"
     if expected_checkpoint_sha256 is not None and ckpt != expected_checkpoint_sha256:
         return False, f"checkpoint_mismatch: got {ckpt}"
 
-    # Verify Island unassisted natural gameplay profile contract.
+    if surv.get("execution_backend") != "gpu_authoritative":
+        return False, f"profile_mismatch: execution_backend={surv.get('execution_backend')}"
+    if expected_checkpoint_sha256 == EXPECTED_R83_SHA256:
+        if surv.get("policy_version") != EXPECTED_POLICY_VERSION:
+            return False, f"checkpoint_mismatch: policy_version={surv.get('policy_version')}"
+        if surv.get("sensor_profile") != EXPECTED_SENSOR_PROFILE:
+            return False, f"profile_mismatch: sensor_profile={surv.get('sensor_profile')}"
+
+    gv = surv.get("germline_v11")
+    if not isinstance(gv, dict):
+        return False, "wiring_mismatch: missing survivor.germline_v11"
+    if gv.get("restored") is not True:
+        return False, f"wiring_mismatch: germline_v11.restored={gv.get('restored')}"
+    if gv.get("source") != EXPECTED_GERMLINE_SOURCE:
+        return False, f"wiring_mismatch: germline_v11.source={gv.get('source')}"
+    if gv.get("dendritic_branch_count") != EXPECTED_INHERITED_DENDRITIC_TEMPLATE:
+        return False, f"wiring_mismatch: germline_v11.dendritic_branch_count={gv.get('dendritic_branch_count')}"
+    if gv.get("vnext_sparse_edge_count") != EXPECTED_INHERITED_SPARSE_EDGES_TEMPLATE:
+        return False, f"wiring_mismatch: germline_v11.vnext_sparse_edge_count={gv.get('vnext_sparse_edge_count')}"
+    if expected_checkpoint_sha256 == EXPECTED_R83_SHA256:
+        if gv.get("vnext_flags") != EXPECTED_BASELINE_VNEXT_FLAGS:
+            return False, f"wiring_mismatch: germline_v11.vnext_flags={gv.get('vnext_flags')}"
+        if gv.get("kv_scratchpad_enabled") is not True:
+            return False, f"wiring_mismatch: germline_v11.kv_scratchpad_enabled={gv.get('kv_scratchpad_enabled')}"
+
+    # 3. Audit, realized phenotype, foundation weights, non-brain chromosomes, and control genotype contract.
+    if audit.get("id") != variant_id:
+        return False, f"audit_violation: audit.id={audit.get('id')} != variant_id={variant_id}"
+    if canonical_edits_json(audit.get("edits")) != canonical_edits_json(edits):
+        return False, "audit_violation: audit.edits differs from report.edits"
+    if audit.get("build_error") is not None:
+        return False, f"audit_violation: build_error={audit.get('build_error')}"
+    if audit.get("foundation_weights_preserved") is not True:
+        return False, f"audit_violation: foundation_weights_preserved={audit.get('foundation_weights_preserved')}"
+    if audit.get("non_brain_chromosomes_preserved") is not True:
+        return False, f"audit_violation: non_brain_chromosomes_preserved={audit.get('non_brain_chromosomes_preserved')}"
+    if audit.get("inherited_template_preserved") is not True:
+        return False, f"audit_violation: inherited_template_preserved={audit.get('inherited_template_preserved')}"
+
+    audit_status = audit.get("status")
+    if audit_status not in ("control", "expressed_changed", "clamped_expressed"):
+        return False, f"audit_violation: invalid runnable audit.status={audit_status}"
+
+    realized = audit.get("realized")
+    if not isinstance(realized, dict):
+        return False, "audit_violation: missing audit.realized"
+    phash = realized.get("phenotype_hash")
+    if not isinstance(phash, str) or not phash.strip():
+        return False, "audit_violation: missing audit.realized.phenotype_hash"
+    if realized.get("foundation_weight_count") != EXPECTED_FOUNDATION_WEIGHT_COUNT:
+        return False, f"audit_violation: foundation_weight_count={realized.get('foundation_weight_count')}"
+    if realized.get("inherited_dendritic_branches_template") != EXPECTED_INHERITED_DENDRITIC_TEMPLATE:
+        return False, (
+            "wiring_mismatch: inherited_dendritic_branches_template="
+            f"{realized.get('inherited_dendritic_branches_template')}"
+        )
+    if realized.get("inherited_sparse_edges_template") != EXPECTED_INHERITED_SPARSE_EDGES_TEMPLATE:
+        return False, (
+            "wiring_mismatch: inherited_sparse_edges_template="
+            f"{realized.get('inherited_sparse_edges_template')}"
+        )
+    real_dend = realized.get("realized_dendritic_branches")
+    real_edges = realized.get("realized_sparse_edges")
+    if not _is_strict_int(real_dend) or real_dend < EXPECTED_INHERITED_DENDRITIC_TEMPLATE:
+        return False, f"wiring_mismatch: realized_dendritic_branches={real_dend}"
+    if not _is_strict_int(real_edges) or real_edges < EXPECTED_INHERITED_SPARSE_EDGES_TEMPLATE:
+        return False, f"wiring_mismatch: realized_sparse_edges={real_edges}"
+
+    changed_fields = audit.get("changed_fields")
+    clamps = audit.get("clamps")
+    if not isinstance(changed_fields, list) or not isinstance(clamps, list):
+        return False, "audit_violation: changed_fields and clamps must be lists"
+
+    if variant_id == control_id:
+        if len(edits) != 0:
+            return False, f"control_violation: control_r83 has non-empty edits={edits}"
+        if audit_status != "control":
+            return False, f"control_violation: control_r83 audit.status={audit_status}"
+        if len(changed_fields) != 0:
+            return False, f"control_violation: control_r83 changed_fields={changed_fields}"
+        if len(clamps) != 0:
+            return False, f"control_violation: control_r83 clamps={clamps}"
+        if expected_checkpoint_sha256 == EXPECTED_R83_SHA256 and phash != EXPECTED_CONTROL_PHENOTYPE_HASH:
+            return False, f"control_violation: control phenotype_hash={phash}"
+    else:
+        if len(edits) == 0:
+            return False, f"audit_violation: non-control variant '{variant_id}' has empty edits"
+        if audit_status not in ("expressed_changed", "clamped_expressed"):
+            return False, f"audit_violation: non-control variant '{variant_id}' has status={audit_status}"
+        if len(changed_fields) == 0:
+            return False, f"audit_violation: non-control variant '{variant_id}' has empty changed_fields"
+        if expected_checkpoint_sha256 == EXPECTED_R83_SHA256 and phash == EXPECTED_CONTROL_PHENOTYPE_HASH:
+            return False, f"audit_violation: non-control variant '{variant_id}' collapsed to control phenotype_hash"
+
+    if expected_audit_by_id is not None:
+        exp_a = expected_audit_by_id.get(variant_id)
+        if exp_a is None:
+            return False, f"audit_mismatch: unknown variant_id '{variant_id}' not in variant_audit"
+        if canonical_edits_json(edits) != canonical_edits_json(exp_a.get("edits")):
+            return False, f"edits_mismatch: '{variant_id}' edits differ from variant_audit"
+        if report.get("domain") != exp_a.get("domain") or report.get("group") != exp_a.get("group"):
+            return False, f"audit_mismatch: '{variant_id}' domain/group differs from variant_audit"
+        if audit_status != exp_a.get("status"):
+            return False, f"audit_mismatch: '{variant_id}' status={audit_status} != {exp_a.get('status')}"
+        if changed_fields != exp_a.get("changed_fields"):
+            return False, f"audit_mismatch: '{variant_id}' changed_fields differ from variant_audit"
+        if clamps != exp_a.get("clamps"):
+            return False, f"audit_mismatch: '{variant_id}' clamps differ from variant_audit"
+        exp_real = exp_a.get("realized")
+        if not isinstance(exp_real, dict) or phash != exp_real.get("phenotype_hash"):
+            return False, f"phenotype_mismatch: '{variant_id}' phenotype_hash differs from variant_audit"
+        if not _values_match_float_tol(realized, exp_real, tol=1e-5):
+            return False, f"phenotype_mismatch: '{variant_id}' realized phenotype fields differ from variant_audit"
+
+    # 4. Island unassisted natural gameplay profile contract (always enforced, even when expected_job is None).
     if surv.get("habitat") != "island":
         return False, f"profile_mismatch: habitat={surv.get('habitat')}"
     if surv.get("natural_supplies") is not True:
@@ -154,61 +406,220 @@ def validate_trial_report(
     if surv.get("effective_hatch_limit") != 24:
         return False, f"profile_mismatch: effective_hatch_limit={surv.get('effective_hatch_limit')}"
 
+    founders_req = surv.get("founders_requested")
+    if not _is_strict_int(founders_req) or founders_req <= 0:
+        return False, f"profile_mismatch: invalid founders_requested={founders_req}"
+    eff_expected_founders = (
+        expected_job.get("founders", EXPECTED_FOUNDERS) if expected_job is not None else expected_founders
+    )
+    if eff_expected_founders is not None and founders_req != eff_expected_founders:
+        return False, f"profile_mismatch: founders_requested={founders_req}, expected {eff_expected_founders}"
+
+    mut_disabled = surv.get("mutations_disabled")
+    if not isinstance(mut_disabled, bool):
+        return False, f"profile_mismatch: mutations_disabled={mut_disabled}"
+    eff_expected_mut = (
+        expected_job.get("mutations_disabled", True) if expected_job is not None else expected_mutations_disabled
+    )
+    if eff_expected_mut is not None and mut_disabled is not eff_expected_mut:
+        return False, f"profile_mismatch: mutations_disabled={mut_disabled}, expected {eff_expected_mut}"
+
+    eco = surv.get("ecology")
+    if not isinstance(eco, dict):
+        return False, "invalid_schema: missing survivor.ecology"
+    init_foods = eco.get("initial_edible_foods")
+    if not _is_strict_int(init_foods):
+        return False, f"profile_mismatch: invalid initial_edible_foods={init_foods}"
+    if expected_initial_edible_foods is not None and init_foods != expected_initial_edible_foods:
+        return False, f"profile_mismatch: initial_edible_foods={init_foods}, expected {expected_initial_edible_foods}"
+    island_sup = eco.get("island_supplies")
+    if not isinstance(island_sup, dict):
+        return False, "profile_mismatch: missing ecology.island_supplies"
+    if island_sup.get("food_replenishments") != 0 or island_sup.get("toy_replenishments") != 0:
+        return False, (
+            f"profile_mismatch: non-zero replenishments food={island_sup.get('food_replenishments')} "
+            f"toy={island_sup.get('toy_replenishments')}"
+        )
+
+    # 5. Hardware & coherent GPU timing / throttle load telemetry.
     hw = surv.get("hardware", {})
     adapter = hw.get("adapter_name") if isinstance(hw, dict) else None
-    if not adapter:
+    if not isinstance(adapter, str) or not adapter.strip():
         return False, "profile_mismatch: missing hardware.adapter_name"
     if expected_adapter is not None and adapter != expected_adapter:
         return False, f"adapter_mismatch: got {adapter}, expected {expected_adapter}"
 
-    # GPU pressure mode consistency.
     ctrl_ns = tele.get("controlled_gpu_time_ns")
     normal_timing = tele.get("normal_gpu_timing")
-    if normal_timing is not (ctrl_ns is None):
+    if ctrl_ns is not None and (not _is_strict_int(ctrl_ns) or ctrl_ns < 0):
+        return False, f"pressure_mismatch: invalid controlled_gpu_time_ns={ctrl_ns}"
+    if not isinstance(normal_timing, bool) or normal_timing is not (ctrl_ns is None):
         return False, f"pressure_mismatch: controlled_gpu_time_ns={ctrl_ns} vs normal_gpu_timing={normal_timing}"
-    if ctrl_ns == 0 and int(tele.get("gpu_time_bucket_nonzero_count", 0)) > 0:
-        return False, f"pressure_mismatch: controlled=0 had nonzero gpu_time_bucket={tele.get('gpu_time_bucket_nonzero_count')}"
 
+    dec_ticks = tele.get("organism_decision_ticks")
+    tf = tele.get("throttle_full_count")
+    tr = tele.get("throttle_reduced_count")
+    te = tele.get("throttle_essential_only_count")
+    if not all(_is_strict_int(x) and x >= 0 for x in (dec_ticks, tf, tr, te)):
+        return False, "timing_mismatch: invalid throttle or organism_decision_ticks counts"
+    if tf + tr + te != dec_ticks:
+        return False, f"timing_mismatch: throttle counts ({tf}+{tr}+{te}) != organism_decision_ticks ({dec_ticks})"
+    mhist = tele.get("microstep_histogram")
+    if mhist is not None:
+        if not isinstance(mhist, dict) or not all(_is_strict_int(v) and v >= 0 for v in mhist.values()):
+            return False, "timing_mismatch: invalid microstep_histogram"
+        if sum(mhist.values()) != dec_ticks:
+            return False, f"timing_mismatch: microstep_histogram sum ({sum(mhist.values())}) != {dec_ticks}"
+
+    gpu_nz = tele.get("gpu_time_bucket_nonzero_count")
+    mean_gpu_ns = tele.get("mean_reported_gpu_time_ns")
+    max_gpu_ns = tele.get("max_reported_gpu_time_ns")
+    if not _is_strict_int(gpu_nz) or gpu_nz < 0 or not _is_finite_number(mean_gpu_ns) or not _is_strict_int(max_gpu_ns):
+        return False, "timing_mismatch: invalid GPU time telemetry fields"
+    if ctrl_ns == 0:
+        if gpu_nz > 0 or float(mean_gpu_ns) != 0.0 or max_gpu_ns != 0:
+            return False, (
+                f"pressure_mismatch: controlled=0 had nonzero gpu timing "
+                f"(bucket_nz={gpu_nz}, mean_ns={mean_gpu_ns}, max_ns={max_gpu_ns})"
+            )
+    elif ctrl_ns is None and dec_ticks > 0:
+        if max_gpu_ns <= 0 or float(mean_gpu_ns) <= 0.0:
+            return False, (
+                f"pressure_mismatch: normal_gpu_timing had zero reported GPU time "
+                f"(mean_ns={mean_gpu_ns}, max_ns={max_gpu_ns})"
+            )
+
+    # 6. Expected job contract (for resume safety).
     if expected_job is not None:
         exp_var = expected_job.get("variant", {})
-        if report.get("variant_id") != exp_var.get("id"):
-            return False, f"variant_mismatch: got {report.get('variant_id')}, expected {exp_var.get('id')}"
-        if canonical_edits_json(report.get("edits")) != canonical_edits_json(exp_var.get("edits")):
+        if variant_id != exp_var.get("id"):
+            return False, f"variant_mismatch: got {variant_id}, expected {exp_var.get('id')}"
+        if canonical_edits_json(edits) != canonical_edits_json(exp_var.get("edits")):
             return False, "edits_mismatch: edits differ from expected job"
         if surv.get("seed") != expected_job.get("seed"):
             return False, f"seed_mismatch: got {surv.get('seed')}, expected {expected_job.get('seed')}"
         if surv.get("ticks_requested") != expected_job.get("ticks"):
             return False, f"ticks_mismatch: got {surv.get('ticks_requested')}, expected {expected_job.get('ticks')}"
-        if surv.get("founders_requested") != expected_job.get("founders", 4):
-            return False, f"profile_mismatch: founders={surv.get('founders_requested')}"
-        if surv.get("mutations_disabled") != expected_job.get("mutations_disabled", True):
-            return False, f"profile_mismatch: mutations_disabled={surv.get('mutations_disabled')}"
         if ctrl_ns != expected_job.get("controlled_gpu_time_ns"):
             return False, f"pressure_mismatch: got {ctrl_ns}, expected {expected_job.get('controlled_gpu_time_ns')}"
 
-    # Runtime errors must never be treated as valid or as biological deaths.
-    runtime_errors = surv.get("runtime_errors")
-    if not isinstance(runtime_errors, list):
-        return False, "invalid_schema: runtime_errors is not a list"
-    if len(runtime_errors) > 0:
-        return False, f"runtime_error: {len(runtime_errors)} error(s): {runtime_errors[0]}"
+    # 7. Spontaneous mutation check (when mutations_disabled is True, zero mutations allowed).
+    if mut_disabled:
+        for g in surv.get("genetic_diversity_by_generation", []):
+            if isinstance(g, dict) and int(g.get("total_mutations", 0)) != 0:
+                return False, (
+                    f"mutation_violation: gen {g.get('generation')} had "
+                    f"total_mutations={g.get('total_mutations')} with mutations_disabled=True"
+                )
+        for g in (surv.get("generations") or {}).get("by_generation", []):
+            if isinstance(g, dict) and int(g.get("total_mutations", 0)) != 0:
+                return False, (
+                    f"mutation_violation: generations.by_generation gen {g.get('generation')} had "
+                    f"total_mutations={g.get('total_mutations')} with mutations_disabled=True"
+                )
 
-    # Valid termination check: either reached full requested ticks OR genuine extinction.
+    # 8. Valid termination, timing coherence, and failed-birth / death accounting checks.
     ticks_req = surv.get("ticks_requested")
     ticks_exec = surv.get("ticks_executed")
     extinct_at = surv.get("extinct_at_tick")
-    gens = surv.get("generations", {})
-    alive_at_end = gens.get("alive_at_end")
-    if not isinstance(ticks_req, int) or not isinstance(ticks_exec, int) or ticks_req <= 0:
+    gens = surv.get("generations")
+    phys = surv.get("survival_and_physiology")
+    inds = surv.get("individuals")
+    if not isinstance(gens, dict) or not isinstance(phys, dict) or not isinstance(inds, dict):
+        return False, "invalid_schema: missing generations, survival_and_physiology, or individuals"
+
+    if not _is_strict_int(ticks_req) or not _is_strict_int(ticks_exec) or ticks_req <= 0 or ticks_exec <= 0:
         return False, f"invalid_schema: bad ticks {ticks_exec}/{ticks_req}"
+    if dec_ticks <= 0:
+        return False, f"timing_mismatch: organism_decision_ticks={dec_ticks} with ticks_executed={ticks_exec}"
+
+    elapsed_s = surv.get("elapsed_seconds")
+    tps = tele.get("ticks_per_second")
+    if not _is_finite_number(elapsed_s) or float(elapsed_s) <= 0.0:
+        return False, f"timing_mismatch: invalid elapsed_seconds={elapsed_s}"
+    if not _is_finite_number(tps) or float(tps) <= 0.0:
+        return False, f"timing_mismatch: invalid ticks_per_second={tps}"
+    est_tps = float(ticks_exec) / float(elapsed_s)
+    if abs(float(tps) - est_tps) > max(1.0, 0.05 * est_tps):
+        return False, f"timing_mismatch: ticks_per_second={tps} incoherent with {ticks_exec}/{elapsed_s}={est_tps:.2f}"
+
+    alive_at_end = gens.get("alive_at_end")
+    dead_at_end = gens.get("dead_at_end")
+    gen1_founders = gens.get("gen1_founders")
+    if not all(_is_strict_int(x) and x >= 0 for x in (alive_at_end, dead_at_end, gen1_founders)):
+        return False, "invalid_schema: bad alive_at_end, dead_at_end, or gen1_founders"
+
+    # Failed founder births must NEVER count as biological deaths or valid trials!
+    if gen1_founders != founders_req:
+        return False, f"failed_birth: gen1_founders={gen1_founders} != founders_requested={founders_req}"
+    gen1_inds = [p for p in inds.values() if isinstance(p, dict) and p.get("generation") == 1]
+    if len(gen1_inds) != founders_req:
+        return False, f"failed_birth: found {len(gen1_inds)} gen1 individuals != founders_requested={founders_req}"
+    for p in gen1_inds:
+        if p.get("birth_tick") is not None and p.get("birth_tick") != 0:
+            return False, f"failed_birth: gen1 founder has non-zero birth_tick={p.get('birth_tick')}"
+
+    if len(inds) != alive_at_end + dead_at_end:
+        return False, f"accounting_mismatch: len(individuals)={len(inds)} != alive({alive_at_end})+dead({dead_at_end})"
+    alive_ind_count = sum(1 for p in inds.values() if isinstance(p, dict) and p.get("alive") is True)
+    dead_ind_count = sum(1 for p in inds.values() if isinstance(p, dict) and p.get("alive") is False)
+    if alive_ind_count != alive_at_end or dead_ind_count != dead_at_end:
+        return False, (
+            f"accounting_mismatch: individuals alive/dead ({alive_ind_count}/{dead_ind_count}) "
+            f"!= generations ({alive_at_end}/{dead_at_end})"
+        )
+    cod = phys.get("cause_of_death")
+    if not isinstance(cod, dict):
+        return False, "invalid_schema: missing cause_of_death"
+    cod_total = sum(int(v) for v in cod.values() if _is_strict_int(v))
+    if cod_total != dead_at_end:
+        return False, f"accounting_mismatch: cause_of_death sum ({cod_total}) != dead_at_end ({dead_at_end})"
+    for ind_id, p in inds.items():
+        if not isinstance(p, dict):
+            return False, f"invalid_schema: individual {ind_id} is not an object"
+        if p.get("starved") is True and (p.get("alive") is not False or p.get("death_tick") is None):
+            return False, f"accounting_mismatch: individual {ind_id} starved=True but alive/death_tick incoherent"
+
     if extinct_at is not None:
+        if not _is_strict_int(extinct_at) or extinct_at <= 0 or extinct_at > ticks_req:
+            return False, f"partial_truncated: invalid extinct_at_tick={extinct_at}/{ticks_req}"
         if alive_at_end != 0:
             return False, f"partial_truncated: extinct_at_tick={extinct_at} but alive_at_end={alive_at_end}"
-        if ticks_exec > ticks_req or ticks_exec <= 0:
-            return False, f"partial_truncated: invalid extinct ticks_executed={ticks_exec}/{ticks_req}"
+        if dead_at_end < founders_req:
+            return False, f"failed_birth: extinct with dead_at_end={dead_at_end} < founders_requested={founders_req}"
+        if ticks_exec != extinct_at:
+            return False, f"partial_truncated: ticks_executed={ticks_exec} != extinct_at_tick={extinct_at}"
+        if surv.get("graduation_passed") is not False:
+            return False, "accounting_mismatch: extinct trial has graduation_passed=True"
     else:
         if ticks_exec != ticks_req:
             return False, f"partial_truncated: ticks_executed={ticks_exec} < ticks_requested={ticks_req} without extinction"
+        if alive_at_end <= 0:
+            return False, f"partial_truncated: alive_at_end={alive_at_end} without extinct_at_tick"
+
+    milestones = report.get("milestones")
+    if milestones is not None:
+        if not isinstance(milestones, list):
+            return False, "invalid_schema: milestones must be a list"
+        prev_t = 0
+        for ms in milestones:
+            if not isinstance(ms, dict) or not _is_strict_int(ms.get("tick")):
+                return False, "invalid_schema: bad milestone entry"
+            mt = ms["tick"]
+            if mt <= prev_t or mt > ticks_exec:
+                return False, f"timing_mismatch: non-monotonic or out-of-range milestone tick={mt} (exec={ticks_exec})"
+            prev_t = mt
+        if milestones and milestones[-1]["tick"] == ticks_exec:
+            last_ms = milestones[-1]
+            if last_ms.get("alive_total") != alive_at_end:
+                return False, f"accounting_mismatch: final milestone alive_total={last_ms.get('alive_total')} != {alive_at_end}"
+            if last_ms.get("meals_eaten") != phys.get("meals_eaten"):
+                return False, f"accounting_mismatch: final milestone meals={last_ms.get('meals_eaten')} != {phys.get('meals_eaten')}"
+            if last_ms.get("starvation_deaths") != cod.get("starvation"):
+                return False, (
+                    f"accounting_mismatch: final milestone starvation_deaths={last_ms.get('starvation_deaths')} "
+                    f"!= {cod.get('starvation')}"
+                )
 
     return True, "ok"
 
@@ -289,6 +700,7 @@ def extract_trial_metrics(report: dict[str, Any], *, source_file: str | None = N
         "phenotype_hash": realized.get("phenotype_hash"),
         "seed": int(surv["seed"]),
         "founders_requested": int(surv.get("founders_requested", 4)),
+        "gen1_founders": int(gens.get("gen1_founders", len(founders))),
         "mutations_disabled": bool(surv.get("mutations_disabled", True)),
         "effective_hatch_limit": int(surv.get("effective_hatch_limit", 24)),
         "ticks_requested": ticks_req,
@@ -512,17 +924,29 @@ def load_trials_with_diagnostics(
     directories: list[Path],
     *,
     expected_checkpoint_sha256: str | None = EXPECTED_R83_SHA256,
+    expected_founders: int | None = EXPECTED_FOUNDERS,
+    expected_mutations_disabled: bool | None = True,
+    expected_initial_edible_foods: int | None = EXPECTED_INITIAL_EDIBLE_FOODS,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
+    control_id: str = "control_r83",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load all trial JSON files with full integrity diagnostics.
 
-    Never silently skips corrupt, unreadable, partial/truncated, errored, or duplicate files.
+    Never silently skips corrupt, unreadable, partial/truncated, failed-birth, errored,
+    protocol-violating, or conflicting duplicate files. Distinguishes:
+      - exact_duplicate_files: same logical slot + identical deterministic outcome signature
+      - key_conflicts / conflicting_duplicate_count: same logical slot (variant, seed, ticks,
+        pressure, adapter) with differing edits, phenotype, protocol fields, or outcomes
+      - failed_birth_trials / runtime_error_trials: NEVER counted as biological deaths
     """
     valid_rows: list[dict[str, Any]] = []
     runtime_error_rows: list[dict[str, Any]] = []
+    failed_birth_rows: list[dict[str, Any]] = []
     partial_truncated_rows: list[dict[str, Any]] = []
     invalid_files: list[dict[str, Any]] = []
     duplicate_files: list[dict[str, Any]] = []
-    seen_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    key_conflicts: list[dict[str, Any]] = []
+    seen_by_slot: dict[tuple[Any, ...], tuple[dict[str, Any], dict[str, Any]]] = {}
     total_files_scanned = 0
 
     for folder in directories:
@@ -548,6 +972,11 @@ def load_trials_with_diagnostics(
             ok, reason = validate_trial_report(
                 data,
                 expected_checkpoint_sha256=expected_checkpoint_sha256,
+                expected_founders=expected_founders,
+                expected_mutations_disabled=expected_mutations_disabled,
+                expected_initial_edible_foods=expected_initial_edible_foods,
+                expected_audit_by_id=expected_audit_by_id,
+                control_id=control_id,
             )
             if not ok:
                 if reason.startswith("runtime_error:"):
@@ -556,6 +985,13 @@ def load_trials_with_diagnostics(
                         runtime_error_rows.append(m)
                     except Exception as exc:
                         invalid_files.append({"file": str(f), "reason": f"runtime_error_unextractable: {exc}"})
+                elif reason.startswith("failed_birth:"):
+                    failed_birth_rows.append({
+                        "file": str(f),
+                        "variant_id": data.get("variant_id"),
+                        "seed": (data.get("survivor") or {}).get("seed"),
+                        "reason": reason,
+                    })
                 elif reason.startswith("partial_truncated:"):
                     try:
                         m = extract_trial_metrics(data, source_file=str(f))
@@ -572,29 +1008,44 @@ def load_trials_with_diagnostics(
                 invalid_files.append({"file": str(f), "reason": f"extract_error: {exc}"})
                 continue
 
-            key = trial_identity_key(data)
-            if key in seen_by_key:
-                prev = seen_by_key[key]
-                outcomes_match = (
-                    prev["alive_at_end"] == m["alive_at_end"]
-                    and prev["meals_eaten"] == m["meals_eaten"]
-                    and prev["gen2_born"] == m["gen2_born"]
-                    and prev["gen3_born"] == m["gen3_born"]
-                    and prev["ticks_executed"] == m["ticks_executed"]
+            slot = trial_slot_key(data)
+            sig = deterministic_outcome_signature(data)
+            if slot in seen_by_slot:
+                prev_m, prev_sig = seen_by_slot[slot]
+                same_identity = trial_identity_key(data) == (
+                    prev_m["checkpoint_sha256"],
+                    prev_m["variant_id"],
+                    prev_m["edits_sig"],
+                    prev_m["seed"],
+                    prev_m["ticks_requested"],
+                    prev_m["founders_requested"],
+                    prev_m["mutations_disabled"],
+                    prev_m["controlled_gpu_time_ns"],
+                    prev_m["adapter_name"],
                 )
-                duplicate_files.append({
+                outcomes_match = same_identity and _values_match_float_tol(prev_sig, sig, tol=1e-6)
+                diff_fields = sorted(
+                    k for k in set(prev_sig.keys()) | set(sig.keys())
+                    if not _values_match_float_tol(prev_sig.get(k), sig.get(k), tol=1e-6)
+                )
+                dup_rec = {
                     "file": str(f),
-                    "first_file": prev["source_file"],
+                    "first_file": prev_m["source_file"],
                     "variant_id": m["variant_id"],
                     "seed": m["seed"],
                     "ticks_requested": m["ticks_requested"],
                     "controlled_gpu_time_ns": m["controlled_gpu_time_ns"],
                     "adapter_name": m["adapter_name"],
+                    "same_identity": same_identity,
                     "outcomes_match": outcomes_match,
-                })
+                    "diff_fields": diff_fields,
+                }
+                duplicate_files.append(dup_rec)
+                if not outcomes_match:
+                    key_conflicts.append(dup_rec)
                 continue
 
-            seen_by_key[key] = m
+            seen_by_slot[slot] = (m, sig)
             valid_rows.append(m)
 
     diagnostics = {
@@ -616,6 +1067,8 @@ def load_trials_with_diagnostics(
             }
             for r in runtime_error_rows
         ],
+        "failed_birth_count": len(failed_birth_rows),
+        "failed_birth_trials": failed_birth_rows,
         "partial_truncated_count": len(partial_truncated_rows),
         "partial_truncated_trials": [
             {
@@ -634,7 +1087,10 @@ def load_trials_with_diagnostics(
         "invalid_file_count": len(invalid_files),
         "invalid_files": invalid_files,
         "duplicate_count": len(duplicate_files),
-        "conflicting_duplicate_count": sum(1 for d in duplicate_files if not d["outcomes_match"]),
+        "exact_duplicate_count": sum(1 for d in duplicate_files if d["outcomes_match"]),
+        "conflicting_duplicate_count": len(key_conflicts),
+        "key_conflict_count": len(key_conflicts),
+        "key_conflicts": key_conflicts,
         "duplicate_files": duplicate_files,
     }
     return valid_rows, diagnostics
@@ -658,21 +1114,31 @@ def analyze_paired_cohort(
     expected_controlled_gpu_time_ns: Any = _UNSET,
     require_within_device: bool = True,
     seed_subset: set[int] | None = None,
+    fail_on_key_conflicts: bool = True,
 ) -> dict[str, Any]:
     """Analyze paired variant-vs-control outcomes under a single homogeneous condition.
 
     Strictly refuses to pair across differing ticks_requested, differing GPU pressure
     modes (controlled_gpu_time_ns), or (by default) differing GPU devices.
-    Never infers death from runtime errors or partial/truncated runs.
+    Refuses to proceed silently over genuine key conflicts when `fail_on_key_conflicts=True`.
+    Never infers biological death from runtime errors, failed births, or partial/truncated runs.
     """
     runtime_error_trials: list[dict[str, Any]] = []
+    failed_birth_trials: list[dict[str, Any]] = []
     partial_truncated_trials: list[dict[str, Any]] = []
     premature_drive_trials: list[dict[str, Any]] = []
     mutation_violation_trials: list[dict[str, Any]] = []
+    key_conflicts: list[dict[str, Any]] = []
 
     if diagnostics is not None:
         runtime_error_trials.extend(diagnostics.get("runtime_error_trials", []))
+        failed_birth_trials.extend(diagnostics.get("failed_birth_trials", []))
         partial_truncated_trials.extend(diagnostics.get("partial_truncated_trials", []))
+        key_conflicts.extend(diagnostics.get("key_conflicts", []))
+        if fail_on_key_conflicts and diagnostics.get("key_conflict_count", 0) > 0:
+            raise ValueError(
+                f"Refusing to analyze cohort with {diagnostics['key_conflict_count']} genuine key conflict(s)."
+            )
 
     filtered: list[dict[str, Any]] = []
     for r in rows:
@@ -687,6 +1153,14 @@ def analyze_paired_cohort(
                 "adapter_name": r.get("adapter_name", "unknown"),
                 "runtime_errors": r["runtime_errors"],
                 "messages": r.get("runtime_error_messages", []),
+            })
+            continue
+        if r.get("gen1_founders") is not None and r.get("gen1_founders") != r.get("founders_requested", 4):
+            failed_birth_trials.append({
+                "file": r.get("source_file"),
+                "variant_id": r["variant_id"],
+                "seed": r["seed"],
+                "reason": f"failed_birth: gen1_founders={r.get('gen1_founders')} != founders_requested={r.get('founders_requested', 4)}",
             })
             continue
         if not r.get("valid_termination", True):
@@ -767,11 +1241,30 @@ def analyze_paired_cohort(
         adapter = r.get("adapter_name", "unknown") if require_within_device else "ANY"
         pair_key = (r["seed"], r["ticks_requested"], r["controlled_gpu_time_ns"], adapter)
         if pair_key in by_variant[vid]:
-            in_memory_duplicates.append({
+            prev = by_variant[vid][pair_key]
+            same_out = (
+                prev["alive_at_end"] == r["alive_at_end"]
+                and prev["meals_eaten"] == r["meals_eaten"]
+                and prev["gen2_born"] == r["gen2_born"]
+                and prev["gen3_born"] == r["gen3_born"]
+                and prev["starvation_deaths"] == r["starvation_deaths"]
+                and prev["graduation_passed"] == r["graduation_passed"]
+                and prev["ticks_executed"] == r["ticks_executed"]
+            )
+            dup_rec = {
                 "variant_id": vid,
                 "pair_key": list(pair_key),
                 "file": r.get("source_file"),
-            })
+                "first_file": prev.get("source_file"),
+                "outcomes_match": same_out,
+            }
+            in_memory_duplicates.append(dup_rec)
+            if not same_out:
+                key_conflicts.append(dup_rec)
+                if fail_on_key_conflicts:
+                    raise ValueError(
+                        f"Refusing to analyze cohort with conflicting duplicate for {vid} pair_key={pair_key}."
+                    )
             continue
         by_variant[vid][pair_key] = r
 
@@ -1094,12 +1587,18 @@ def analyze_paired_cohort(
         "total_trials_loaded": len(filtered),
         "runtime_error_count": len(runtime_error_trials),
         "runtime_error_trials": runtime_error_trials,
+        "failed_birth_count": len(failed_birth_trials),
+        "failed_birth_trials": failed_birth_trials,
         "partial_truncated_count": len(partial_truncated_trials),
         "partial_truncated_trials": partial_truncated_trials,
         "invalid_file_count": diagnostics.get("invalid_file_count", 0) if diagnostics else 0,
         "invalid_files": diagnostics.get("invalid_files", []) if diagnostics else [],
         "duplicate_count": (diagnostics.get("duplicate_count", 0) if diagnostics else 0) + len(in_memory_duplicates),
-        "conflicting_duplicate_count": diagnostics.get("conflicting_duplicate_count", 0) if diagnostics else 0,
+        "exact_duplicate_count": (diagnostics.get("exact_duplicate_count", 0) if diagnostics else 0)
+        + sum(1 for d in in_memory_duplicates if d.get("outcomes_match")),
+        "conflicting_duplicate_count": len(key_conflicts),
+        "key_conflict_count": len(key_conflicts),
+        "key_conflicts": key_conflicts,
         "unpaired_variant_trial_count": len(unpaired_variant_trials),
         "unpaired_variant_trials": unpaired_variant_trials,
         "premature_reproductive_drive_count": len(premature_drive_trials),
@@ -1210,25 +1709,42 @@ def validate_stage_coverage(
     expected_ticks: int,
     expected_controlled_gpu_time_ns: int | None,
     control_id: str = "control_r83",
+    expected_checkpoint_sha256: str | None = EXPECTED_R83_SHA256,
+    expected_founders: int | None = EXPECTED_FOUNDERS,
+    expected_mutations_disabled: bool | None = True,
+    expected_initial_edible_foods: int | None = EXPECTED_INITIAL_EDIBLE_FOODS,
+    expected_audit_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate that every planned (variant_id, seed) pair exists validly and is paired within-device.
 
     Returns a strict machine-readable coverage audit. `complete` is True ONLY when zero planned
-    pairs are missing, zero runtime errors occurred, zero partial/truncated files exist, and zero
-    invalid files exist.
+    pairs are missing or unpaired, zero runtime errors, zero failed births, zero partial/truncated
+    files, zero invalid/protocol-violating files, and zero key conflicts / conflicting duplicates exist.
     """
-    rows, diag = load_trials_with_diagnostics(directories)
+    rows, diag = load_trials_with_diagnostics(
+        directories,
+        expected_checkpoint_sha256=expected_checkpoint_sha256,
+        expected_founders=expected_founders,
+        expected_mutations_disabled=expected_mutations_disabled,
+        expected_initial_edible_foods=expected_initial_edible_foods,
+        expected_audit_by_id=expected_audit_by_id,
+        control_id=control_id,
+    )
     ctrl_devs: dict[int, set[str]] = defaultdict(set)
     var_devs: dict[tuple[str, int], set[str]] = defaultdict(set)
+    edits_sig_by_var: dict[str, set[str]] = defaultdict(set)
     for r in rows:
         if r["ticks_requested"] != expected_ticks:
             continue
         if r["controlled_gpu_time_ns"] != expected_controlled_gpu_time_ns:
             continue
+        edits_sig_by_var[r["variant_id"]].add(r.get("edits_sig", "{}"))
         if r["variant_id"] == control_id:
             ctrl_devs[r["seed"]].add(r["adapter_name"])
         else:
             var_devs[(r["variant_id"], r["seed"])].add(r["adapter_name"])
+
+    variant_edits_conflicts = [vid for vid, sigs in sorted(edits_sig_by_var.items()) if len(sigs) > 1]
 
     non_ctrl_expected = sorted({v for v in expected_variant_ids if v != control_id})
     seeds_unique = sorted(set(expected_seeds))
@@ -1253,8 +1769,12 @@ def validate_stage_coverage(
         and len(missing_pairs) == 0
         and len(unpaired_pairs) == 0
         and diag["runtime_error_count"] == 0
+        and diag["failed_birth_count"] == 0
         and diag["partial_truncated_count"] == 0
         and diag["invalid_file_count"] == 0
+        and diag["conflicting_duplicate_count"] == 0
+        and diag["key_conflict_count"] == 0
+        and len(variant_edits_conflicts) == 0
         and completed_paired == expected_pairs
     )
     return {
@@ -1269,10 +1789,15 @@ def validate_stage_coverage(
         "unpaired_pair_count": len(unpaired_pairs),
         "unpaired_pairs_sample": unpaired_pairs[:20],
         "runtime_error_count": diag["runtime_error_count"],
+        "failed_birth_count": diag["failed_birth_count"],
         "partial_truncated_count": diag["partial_truncated_count"],
         "invalid_file_count": diag["invalid_file_count"],
         "duplicate_count": diag["duplicate_count"],
+        "exact_duplicate_count": diag["exact_duplicate_count"],
         "conflicting_duplicate_count": diag["conflicting_duplicate_count"],
+        "key_conflict_count": diag["key_conflict_count"],
+        "variant_edits_conflict_count": len(variant_edits_conflicts),
+        "variant_edits_conflicts": variant_edits_conflicts,
     }
 
 
@@ -1454,8 +1979,10 @@ def main() -> None:
     p.add_argument("--milestones-out", type=Path, default=None, help="Optional milestone trajectory JSON")
     p.add_argument("--expected-ticks", type=int, default=None)
     p.add_argument("--expected-pressure", choices=["controlled0", "normal"], default=None)
+    p.add_argument("--audit", type=Path, default=None, help="Optional variant_audit.json for strict realized-phenotype validation")
     args = p.parse_args()
-    rows, diag = load_trials_with_diagnostics(args.dirs)
+    audit_idx = load_variant_audit_index(args.audit) if args.audit is not None else None
+    rows, diag = load_trials_with_diagnostics(args.dirs, expected_audit_by_id=audit_idx)
     exp_pressure = _UNSET
     if args.expected_pressure == "controlled0":
         exp_pressure = 0
