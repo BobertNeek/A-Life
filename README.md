@@ -36,10 +36,10 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 ### Shape the island
 
-Press **F9** or click **Shaper**. All designs are available. Use **More** to turn the page.
+Press **F9** or click **Shaper**. All designs are available. Use the arrows to turn the page. Choose **Studio & Kiln** to place a kiln for editing and firing clay balls.
 
-- **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Dissolve or Repeat to revise the village.
-- **Paths** paints clay, stone, sand or grass. Hold **Shift** to restore the ground.
+- **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Remove or Repeat to revise the village.
+- **Paths** offers Brick, Stone, Sand and Grass. Hold **Shift** to restore the ground.
 - **Grow** sprouts plants immediately. Keep the brush over them to speed up growth, or hold **Shift** to uproot the selected kind. Mature food plants supply the island.
 - **Sculpt** raises, lowers, levels and smooths the terrain. Choose both ends to make a ramp. Scoop stores clay in the hand for Pour. The other sculpting tools work without a clay supply. Water adds a pool, Spring keeps adding water and Drain removes it.
 

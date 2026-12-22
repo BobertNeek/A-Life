@@ -3,6 +3,7 @@ use super::*;
 use alife_world::{shaping::Brush, Piece, Shape, Village, FLORA, STRUCTURES};
 use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use std::sync::Arc;
+mod icons;
 mod models;
 mod tray;
 
@@ -36,6 +37,7 @@ enum Action {
     Undo,
     Redo,
     Page,
+    Previous,
     Erase,
     Repeat,
     Cancel,
@@ -216,6 +218,7 @@ impl Tray {
             Action::Snap => self.snap = !self.snap,
             Action::Erase => self.erase = !self.erase,
             Action::Repeat => self.repeat = !self.repeat,
+            Action::Previous => self.page = (self.page + tray::pages(self.tab) - 1) % tray::pages(self.tab),
             Action::Page => self.page = (self.page + 1) % tray::pages(self.tab),
             Action::Undo | Action::Redo => {
                 self.history = Some(a == Action::Redo);
@@ -275,7 +278,7 @@ impl Tray {
                     self.status = format!(
                         "{}   /   {}",
                         tray::name(&p.kind),
-                        if self.tool == Tool::Remove { "Click to dissolve" } else { "Click to pick up" }
+                        if self.tool == Tool::Remove { "Click to remove" } else { "Click to pick up" }
                     );
                     if press {
                         if self.tool == Tool::Remove {

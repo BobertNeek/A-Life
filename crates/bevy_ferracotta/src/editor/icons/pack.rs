@@ -179,6 +179,11 @@ impl StudioIcons {
         Ok(Self { base: None, replacements })
     }
 
+    /// Return a tintable built-in glyph for a host control.
+    pub fn image(base: IconSet, name: &str) -> Result<Image, String> {
+        Ok(ui::image(128, 128, super::glyph(known(name)?, base)))
+    }
+
     /// Get an editable, transparent white mask at the built-in 128 px size.
     pub fn png(base: IconSet, name: &str) -> Result<Vec<u8>, String> {
         let pixels = super::glyph(known(name)?, base);

@@ -8,9 +8,20 @@ use super::IconSet;
 pub(super) use pack::{Cache, Skin};
 pub use pack::{StudioIcons, ICON_NAMES};
 
-struct Pen(Pixmap, Paint<'static>, Transform);
+/// Draw a host control using Studio's 64-unit silhouette grid. Paths are
+/// trusted, space-separated absolute M, L, Q, C and Z commands.
+pub struct Pen(Pixmap, Paint<'static>, Transform);
+
+impl Default for Pen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Pen {
+    pub fn image(self) -> bevy::prelude::Image {
+        super::ui::image(128, 128, self.output())
+    }
     fn new() -> Self {
         let mut paint = Paint { anti_alias: true, ..Default::default() };
         paint.set_color_rgba8(255, 255, 255, 255);
@@ -30,16 +41,16 @@ impl Pen {
             self.0.fill_path(&path, &self.1, FillRule::EvenOdd, tr, None);
         }
     }
-    fn dot(&mut self, x: f32, y: f32, r: f32) {
+    pub fn dot(&mut self, x: f32, y: f32, r: f32) {
         self.draw(PathBuilder::from_circle(x, y, r).unwrap(), 0.);
     }
-    fn ring(&mut self, x: f32, y: f32, r: f32, width: f32) {
+    pub fn ring(&mut self, x: f32, y: f32, r: f32, width: f32) {
         self.draw(PathBuilder::from_circle(x, y, r).unwrap(), width);
     }
-    fn fill(&mut self, s: &str) {
+    pub fn fill(&mut self, s: &str) {
         self.path(s, 0.);
     }
-    fn line(&mut self, s: &str, w: f32) {
+    pub fn line(&mut self, s: &str, w: f32) {
         self.path(s, w);
     }
     // Only absolute commands in our built-in silhouettes are accepted.

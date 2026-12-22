@@ -364,9 +364,14 @@ mod tests {
         for tab in [Tab::Build, Tab::Grow, Tab::Paths, Tab::Sculpt] {
             t.act(Action::Tab(tab));
             for _ in 0..tray::pages(tab) {
-                let tiles = tray::layout(&t, Vec2::new(1024., 640.));
-                for b in tiles.iter().filter(|b| b.action.is_some()) {
-                    assert!(tiles[0].rect.contains(b.rect.center()));
+                for size in [Vec2::new(1024., 640.), Vec2::new(640., 480.)] {
+                    let tiles = tray::layout(&t, size);
+                    let screen = Rect::from_corners(Vec2::ZERO, size);
+                    for b in tiles.iter().filter(|b| b.action.is_some()) {
+                        assert!(screen.contains(b.rect.min) && screen.contains(b.rect.max));
+                        let hit = tiles.iter().rev().find(|k| k.rect.contains(b.rect.center())).unwrap();
+                        assert_eq!(hit.action, b.action);
+                    }
                 }
                 t.act(Action::Page);
             }
@@ -398,6 +403,8 @@ mod tests {
         )
         .insert_resource(ClearColor(Color::srgb(0.18, 0.28, 0.3)))
         .add_systems(PostUpdate, (tray::draw, project).chain().before(bevy::transform::TransformSystems::Propagate));
+        app.init_resource::<bevy_ferracotta::editor::StudioFonts>()
+            .add_systems(Startup, bevy_ferracotta::editor::install_fonts);
         let world = app.world_mut();
         let terrain = alife_world::island_v2_terrain();
         let row = alife_world::island_dressing::island_dressing().iter().find(|p| p.kind == STRUCTURES[0]).unwrap();
@@ -452,12 +459,31 @@ mod tests {
                     t.act(Action::Tab(Tab::Sculpt));
                     t.pointer = Some(origin + Vec3::X * 4.);
                 }
-                if [30, 42, 55, 65].contains(&*n) {
+                if *n == 70 {
+                    t.act(Action::Tab(Tab::Paths));
+                }
+                if *n == 78 {
+                    t.act(Action::Tab(Tab::Grow));
+                }
+                if *n == 86 {
+                    t.act(Action::Tab(Tab::Build));
+                    t.act(Action::Tool(Tool::Build(2)));
+                }
+                if *n == 102 {
+                    t.act(Action::Tab(Tab::Grow));
+                }
+                if *n == 126 {
+                    t.act(Action::Tab(Tab::Sculpt));
+                }
+                if [94, 102, 110, 118, 126].contains(&*n) {
+                    t.act(Action::Page);
+                }
+                if [30, 42, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130].contains(&*n) {
                     commands
                         .spawn(Screenshot::primary_window())
                         .observe(save_to_disk(dir.join(format!("shaper-{}.png", *n))));
                 }
-                if *n == 77 {
+                if *n == 141 {
                     exit.write(AppExit::Success);
                 }
             },

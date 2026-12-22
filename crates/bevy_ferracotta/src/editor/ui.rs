@@ -17,12 +17,12 @@ use layout::layout;
 use theme::{mix, rgb};
 
 #[derive(Resource, Default, Clone)]
-pub(super) struct StudioFonts {
+pub struct StudioFonts {
     pub regular: Handle<Font>,
     pub bold: Handle<Font>,
 }
 
-pub(super) fn install_fonts(mut library: ResMut<Assets<Font>>, mut fonts: ResMut<StudioFonts>) {
+pub fn install_fonts(mut library: ResMut<Assets<Font>>, mut fonts: ResMut<StudioFonts>) {
     let mut load = |data: &[u8]| library.add(Font::from_bytes(data.to_vec()));
     fonts.regular = load(include_bytes!("fonts/FiraSans-Regular.ttf"));
     fonts.bold = load(include_bytes!("fonts/FiraSans-Bold.ttf"));
