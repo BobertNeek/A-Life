@@ -16,6 +16,19 @@ pub const MAX_CROSSOVER_SEGMENTS: u8 = 8;
 pub const MAX_MUTATION_DELTA: f32 = 0.25;
 pub const MAX_MUTATION_RECORDS: usize = 4096;
 
+// Ancestral neutral bands for Standard2048 allocation loci. Reused by founder
+// construction, signed allocation expression, and Standard2048 new-mutation floors.
+const N2048_SENSORY_NEUTRAL_BAND: (f32, f32) = (0.20, 0.23);
+const N2048_ASSOCIATION_NEUTRAL_BAND: (f32, f32) = (0.26, 0.30);
+const N2048_WORKING_MEMORY_NEUTRAL_BAND: (f32, f32) = (0.10, 0.13);
+const N2048_CONNECTIVITY_NEUTRAL_BAND: (f32, f32) = (0.45, 0.52);
+// Shared Hebbian enable threshold for expression and Standard2048 new mutations.
+const HEBBIAN_PLASTICITY_THRESHOLD: f32 = 0.10;
+// Founder allele band for receptor_sensitivity; its lower allele is the Standard2048 floor.
+const N2048_FOUNDER_RECEPTOR_SENSITIVITY_BAND: (f32, f32) = (0.50, 0.58);
+const BRAIN_MOTOR_HEAD_WIDTH_LOCUS: u16 = 69;
+const N2048_MOTOR_HEAD_WIDTH_MUTATION_FLOOR: f32 = 8.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ContinuousLocus {
     pub maternal: f32,
@@ -344,6 +357,8 @@ pub struct BrainConstructionChromosome {
     pub inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
     /// Opt-in independent storage gene. Log2 encoding allows small relative
     /// changes across the whole bank range. Legacy crosses consume no draw.
+    /// Standard2048 protects the founder bank of 256 episodes (log2 = 8).
+    /// A four-episode bank impaired feeding. Retaining all 256 is a precaution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodic_capacity_log2: Option<ContinuousLocus>,
     /// Whole, linked birth-prior alleles; absent legacy values are identity gain.
@@ -428,12 +443,21 @@ pub struct BrainChromosome {
     /// Optional in old saves; these are construction parameters, never lifetime state.
     #[serde(default, skip_serializing_if = "BrainConstructionChromosome::is_default")]
     pub construction: BrainConstructionChromosome,
+    /// Inherited unchanged so the trained brain retains compatible coordinates.
     pub brain_class: DiscreteLocus<BrainClassId>,
+    /// Standard2048 minimum 0.20 preserves the trained sensory outputs.
     pub sensory_lobe_ratio: ContinuousLocus,
+    /// Standard2048 minimum 0.26 keeps the trained association outputs connected.
     pub association_lobe_ratio: ContinuousLocus,
+    /// Standard2048 minimum 0.10 keeps trained working-memory outputs connected.
     pub working_memory_ratio: ContinuousLocus,
+    /// Standard2048 minimum 0.45 avoids withdrawing trained recurrent connections.
     pub connectivity_density: ContinuousLocus,
+    /// Standard2048 minimum 0.10 keeps Hebbian learning enabled. R83 could
+    /// still survive with all 24,576 recurrent learning sites disabled at zero.
     pub plasticity: ContinuousLocus,
+    /// Standard2048 minimum 0.50 preserves the lower founder allele as a
+    /// precaution. Lower sensitivity can remove sensory inputs.
     pub receptor_sensitivity: ContinuousLocus,
     /// Procedural construction diversity; inactive for exact trained foundations.
     #[serde(rename = "genetic_weight_bias", alias = "genetic_weight_variation")]
@@ -449,11 +473,16 @@ impl BrainChromosome {
         if plan.episodic_capacity != A::default().episodic_capacity {
             self.construction.set_episodic_capacity(plan.episodic_capacity)?;
         }
-        for (gene, count, low, high, limit) in [
-            (&mut self.sensory_lobe_ratio, plan.sensory, 0.20, 0.23, A::SITES_PER_REGION),
-            (&mut self.association_lobe_ratio, plan.association, 0.26, 0.30, A::SITES_PER_REGION),
-            (&mut self.working_memory_ratio, plan.working_context, 0.10, 0.13, A::SITES_PER_REGION),
-            (&mut self.connectivity_density, plan.recurrent_edges, 0.45, 0.52, A::DENSITY_EDGES),
+        for (gene, count, (low, high), limit) in [
+            (&mut self.sensory_lobe_ratio, plan.sensory, N2048_SENSORY_NEUTRAL_BAND, A::SITES_PER_REGION),
+            (&mut self.association_lobe_ratio, plan.association, N2048_ASSOCIATION_NEUTRAL_BAND, A::SITES_PER_REGION),
+            (
+                &mut self.working_memory_ratio,
+                plan.working_context,
+                N2048_WORKING_MEMORY_NEUTRAL_BAND,
+                A::SITES_PER_REGION,
+            ),
+            (&mut self.connectivity_density, plan.recurrent_edges, N2048_CONNECTIVITY_NEUTRAL_BAND, A::DENSITY_EDGES),
         ] {
             if count != 0 {
                 let fraction = (f32::from(count.unsigned_abs()) - 0.5) / f32::from(limit);
@@ -470,16 +499,17 @@ impl BrainChromosome {
         if self.construction.n2048_germline_branches.is_some() {
             // Each ancestral homolog already encodes the trained allocation.
             // Only the excess on each side is recruitment or withdrawal.
-            let change = |gene: ContinuousLocus, low: f32, high: f32, limit: i16| {
+            let change = |gene: ContinuousLocus, (low, high): (f32, f32), limit: i16| {
                 let dose = |v: f32| if v < low { (v - low) / low } else { (v - high).max(0.0) / (1.0 - high) };
                 let value = dose(gene.maternal)
                     .mul_add(gene.maternal_weight, dose(gene.paternal) * (1.0 - gene.maternal_weight));
                 (value * f32::from(limit)).abs().ceil().copysign(value) as i16
             };
-            plan.sensory = change(self.sensory_lobe_ratio, 0.20, 0.23, A::SITES_PER_REGION);
-            plan.association = change(self.association_lobe_ratio, 0.26, 0.30, A::SITES_PER_REGION);
-            plan.working_context = change(self.working_memory_ratio, 0.10, 0.13, A::SITES_PER_REGION);
-            plan.recurrent_edges = change(self.connectivity_density, 0.45, 0.52, A::DENSITY_EDGES);
+            plan.sensory = change(self.sensory_lobe_ratio, N2048_SENSORY_NEUTRAL_BAND, A::SITES_PER_REGION);
+            plan.association = change(self.association_lobe_ratio, N2048_ASSOCIATION_NEUTRAL_BAND, A::SITES_PER_REGION);
+            plan.working_context =
+                change(self.working_memory_ratio, N2048_WORKING_MEMORY_NEUTRAL_BAND, A::SITES_PER_REGION);
+            plan.recurrent_edges = change(self.connectivity_density, N2048_CONNECTIVITY_NEUTRAL_BAND, A::DENSITY_EDGES);
         }
         plan.validate_for_class(self.expressed_brain_class()?)?;
         Ok(plan)
@@ -1023,12 +1053,24 @@ impl CreatureGenome {
                     DiscreteAllele::new(class, dominant),
                     DiscreteAllele::new(class, recessive),
                 ),
-                sensory_lobe_ratio: ContinuousLocus::mean(0.20, 0.23)?,
-                association_lobe_ratio: ContinuousLocus::mean(0.26, 0.30)?,
-                working_memory_ratio: ContinuousLocus::mean(0.10, 0.13)?,
-                connectivity_density: ContinuousLocus::mean(0.45, 0.52)?,
+                sensory_lobe_ratio: ContinuousLocus::mean(N2048_SENSORY_NEUTRAL_BAND.0, N2048_SENSORY_NEUTRAL_BAND.1)?,
+                association_lobe_ratio: ContinuousLocus::mean(
+                    N2048_ASSOCIATION_NEUTRAL_BAND.0,
+                    N2048_ASSOCIATION_NEUTRAL_BAND.1,
+                )?,
+                working_memory_ratio: ContinuousLocus::mean(
+                    N2048_WORKING_MEMORY_NEUTRAL_BAND.0,
+                    N2048_WORKING_MEMORY_NEUTRAL_BAND.1,
+                )?,
+                connectivity_density: ContinuousLocus::mean(
+                    N2048_CONNECTIVITY_NEUTRAL_BAND.0,
+                    N2048_CONNECTIVITY_NEUTRAL_BAND.1,
+                )?,
                 plasticity: ContinuousLocus::mean(0.48, 0.56)?,
-                receptor_sensitivity: ContinuousLocus::mean(0.50, 0.58)?,
+                receptor_sensitivity: ContinuousLocus::mean(
+                    N2048_FOUNDER_RECEPTOR_SENSITIVITY_BAND.0,
+                    N2048_FOUNDER_RECEPTOR_SENSITIVITY_BAND.1,
+                )?,
                 genetic_weight_variation: ContinuousLocus::mean(0.47, 0.53)?,
             },
             chemistry: ChemistryChromosome {
@@ -1160,7 +1202,7 @@ impl CreatureGenome {
             ^ paternal.id.0.rotate_right(11)
             ^ maternal.lineage_id.0.rotate_left(31)
             ^ paternal.lineage_id.0.rotate_right(23);
-        let mut context = ReproductionContext::new(mixed_seed, settings);
+        let mut context = ReproductionContext::new(class, mixed_seed, settings);
         let foundation = choose_child_foundation(maternal, paternal, &mut context.rng);
         let body = recombine_body(&maternal.body, &paternal.body, &mut context)?;
         let brain = recombine_brain(&maternal.brain, &paternal.brain, &mut context)?;
@@ -1736,7 +1778,7 @@ fn express_brain_genome(
     let plasticity = source.brain.plasticity.expressed()?;
     genome.alpha_mask.default_alpha = normalized(0.05 + 0.40 * plasticity)?;
     genome.plasticity_mask.oja_enabled = plasticity > 0.0;
-    genome.plasticity_mask.hebbian_enabled = plasticity >= 0.10;
+    genome.plasticity_mask.hebbian_enabled = plasticity >= HEBBIAN_PLASTICITY_THRESHOLD;
     genome.plasticity_mask.projection_masks = genome
         .macro_connectome_masks
         .iter()
@@ -2032,6 +2074,7 @@ impl ReproductionSettings {
 }
 
 struct ReproductionContext {
+    brain_class: BrainClassId,
     rng: SeededRng,
     settings: ReproductionSettings,
     recombination: Vec<ChromosomeRecombinationRecord>,
@@ -2039,8 +2082,14 @@ struct ReproductionContext {
 }
 
 impl ReproductionContext {
-    fn new(seed: u64, settings: ReproductionSettings) -> Self {
-        Self { rng: SeededRng::new(seed), settings, recombination: Vec::with_capacity(6), mutations: Vec::new() }
+    fn new(brain_class: BrainClassId, seed: u64, settings: ReproductionSettings) -> Self {
+        Self {
+            brain_class,
+            rng: SeededRng::new(seed),
+            settings,
+            recombination: Vec::with_capacity(6),
+            mutations: Vec::new(),
+        }
     }
     fn selectors(&mut self) -> (GameteSelector, GameteSelector) {
         (
@@ -2190,6 +2239,66 @@ fn child_continuous(
     )
 }
 
+/// Only spontaneous Standard2048 brain changes use these limits. In particular
+/// the allowed values for construction, inheritance and saved genomes stay wider.
+enum MutationLimit {
+    Floor(f32),
+    Ceiling(f32),
+    Range(f32, f32),
+}
+
+impl ReproductionContext {
+    fn mutation_limit(&self, chromosome: ChromosomeKind, locus: u16) -> Option<MutationLimit> {
+        use MutationLimit::{Ceiling, Floor, Range};
+        if self.brain_class != BrainCapacityClass::N2048_ID || chromosome != ChromosomeKind::Brain {
+            return None;
+        }
+        let defaults = crate::genome::CognitiveArchitectureGenomeParameters::canonical_default();
+        Some(match locus {
+            1 => Floor(N2048_SENSORY_NEUTRAL_BAND.0),
+            2 => Floor(N2048_ASSOCIATION_NEUTRAL_BAND.0),
+            3 => Floor(N2048_WORKING_MEMORY_NEUTRAL_BAND.0),
+            4 => Floor(N2048_CONNECTIVITY_NEUTRAL_BAND.0),
+            5 => Floor(HEBBIAN_PLASTICITY_THRESHOLD),
+            6 => Floor(N2048_FOUNDER_RECEPTOR_SENSITIVITY_BAND.0),
+            64 => Ceiling(2.0),
+            65 => Floor(f32::from(defaults.active_concept_limit())),
+            66 => Floor(f32::from(defaults.active_gap_limit())),
+            67 => Floor(f32::from(defaults.predictor_capacity())),
+            BRAIN_MOTOR_HEAD_WIDTH_LOCUS => Floor(N2048_MOTOR_HEAD_WIDTH_MUTATION_FLOOR),
+            73 => Range(0.001, 0.05),
+            75 | 76 | 84 | 87 => Floor(0.05),
+            77..=80 => Floor(0.001),
+            81 => Floor(0.5),
+            82 => Range(0.001, 0.03),
+            98 => Floor(0.125_f32.ln_1p()),
+            99 => Floor((crate::NeuralAllocationV1::default().episodic_capacity as f32).log2()),
+            _ => return None,
+        })
+    }
+}
+
+impl MutationLimit {
+    fn apply(self, before: f32, proposal: f32, lower: f32, upper: f32) -> Result<f32, ScaffoldContractError> {
+        validate_finite(proposal)?;
+        // A legacy value outside the new interval can move back toward it
+        // gradually. Reject further damage without forcing a jump on birth.
+        let (lo, hi) = match self {
+            Self::Floor(min) => (min.min(before), upper),
+            Self::Ceiling(max) => (lower, max.max(before)),
+            Self::Range(min, max) => (min.min(before), max.max(before)),
+        };
+        // Clamp at a protected side before reflection can reverse the step.
+        // Keep reflection at ordinary construction boundaries on the other side.
+        let value = match self {
+            Self::Floor(_) if proposal > upper => reflect_into_bounds(proposal, lower, upper)?,
+            Self::Ceiling(_) if proposal < lower => reflect_into_bounds(proposal, lower, upper)?,
+            _ => proposal,
+        };
+        Ok(value.clamp(lo.max(lower), hi.min(upper)))
+    }
+}
+
 fn mutate_continuous_value(
     value: &mut f32,
     (lower, upper): (f32, f32),
@@ -2204,12 +2313,21 @@ fn mutate_continuous_value(
     }
     let before = *value;
     let signed = context.rng.next_unit().mul_add(2.0, -1.0);
-    // Per-tick chemical rates can be far smaller than an ordinary trait.
-    // Mutate their magnitude proportionally and let silent loci evolve too.
-    let scale = zero_flow.map_or(1.0, |origin| (before - origin).abs().max(1e-5));
+    // A 0.10 absolute step overwhelms a 0.001 learning rate. Let a low
+    // or dormant rate recover gradually, using the same random draw.
+    let learning_rate = context.brain_class == BrainCapacityClass::N2048_ID
+        && chromosome == ChromosomeKind::Brain
+        && matches!(locus_index, 73 | 77..=80 | 82..=83);
+    let scale = if learning_rate {
+        before.abs().max(0.001)
+    } else {
+        zero_flow.map_or(1.0, |origin| (before - origin).abs().max(1e-5))
+    };
     let candidate = before + signed * context.settings.max_mutation_delta * scale;
     validate_finite(candidate)?;
-    let after = if zero_flow.is_some() && (lower..=upper).contains(&candidate) {
+    let after = if let Some(limit) = context.mutation_limit(chromosome, locus_index) {
+        limit.apply(before, candidate, lower, upper)?
+    } else if (learning_rate || zero_flow.is_some()) && (lower..=upper).contains(&candidate) {
         candidate
     } else {
         reflect_into_bounds(candidate, lower, upper)?
@@ -2642,9 +2760,22 @@ fn inherited_parameter(
             && context.rng.next_unit() < context.settings.discrete_mutation_rate
         {
             let before = value;
-            let step = (context.settings.max_mutation_delta * (upper - lower)).round().max(1.0);
+            // A percentage of the entire construction range can add hundreds
+            // of branches to a small brain or triple its motor width in one step.
+            let relative = context.brain_class == BrainCapacityClass::N2048_ID;
+            let step = if relative && context.settings.max_mutation_delta == 0.0 {
+                0.0
+            } else {
+                let scale = if relative { before } else { upper - lower };
+                (context.settings.max_mutation_delta * scale).round().max(1.0)
+            };
             let delta = if context.rng.next_bool() { step } else { -step };
-            value = reflect_into_bounds(value + delta, lower, upper)?.round().clamp(lower, upper);
+            value = match context.mutation_limit(chromosome, index) {
+                Some(limit) => limit.apply(before, before + delta, lower, upper)?,
+                None => reflect_into_bounds(before + delta, lower, upper)?,
+            }
+            .round()
+            .clamp(lower, upper);
             if before != value {
                 context.mutations.push(MutationRecord::Continuous {
                     chromosome,

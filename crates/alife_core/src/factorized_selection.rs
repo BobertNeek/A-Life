@@ -315,10 +315,10 @@ pub fn factorized_motor_bundle_for_candidates_with_speech_flags(
 mod tests {
     use super::*;
     use crate::{
-        ActionCandidate, ActionId, BodySnapshot, CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef,
-        Confidence, DurationTicks, HomeostaticSnapshot, LanguageTokenId, NormalizedScalar, PerceptionContextBlock,
-        PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels,
-        SensorySnapshot, SpeechActKind, Velocity,
+        ActionCandidate, ActionId, BodySnapshot, CandidateActionFamily, CandidateFeatureVector,
+        CandidateObservationRef, Confidence, DurationTicks, HomeostaticSnapshot, LanguageTokenId, NormalizedScalar,
+        PerceptionContextBlock, PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
+        SensoryChannels, SensorySnapshot, SpeechActKind, Velocity,
     };
 
     fn test_frame() -> PerceptionFrame {
@@ -414,7 +414,8 @@ mod tests {
         let organism = frame.organism_id();
         let seq = ExperienceSequenceId(1);
         let tick = frame.tick();
-        let v1_four = [MotorChannel::Locomotion, MotorChannel::Manipulation, MotorChannel::Vocal, MotorChannel::Posture];
+        let v1_four =
+            [MotorChannel::Locomotion, MotorChannel::Manipulation, MotorChannel::Vocal, MotorChannel::Posture];
         let v2_five = [
             MotorChannel::Locomotion,
             MotorChannel::Orientation,
