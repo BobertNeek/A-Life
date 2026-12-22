@@ -72,6 +72,7 @@ const MOVE_STEP: f32 = WALK_SPEED_UNITS_PER_SECOND / WORLD_TICKS_PER_SECOND as f
 const PEER_TOUCH_PER_INTERVAL: f32 = 0.25 / WORLD_TICKS_PER_SECOND as f32;
 const HEAD_SWIVEL_LIMIT: f32 = 70.0_f32.to_radians();
 const BODY_TURN_STEP: f32 = 20.0_f32.to_radians();
+const FLEE_RETREAT_MIN_SCALE: f32 = 0.5;
 const HEAD_SWIVEL_STEP: f32 = 20.0_f32.to_radians();
 const VISION_HALF_ANGLE: f32 = 110.0_f32.to_radians();
 const VISION_EYE_HEIGHT: f32 = 1.0;
@@ -5157,7 +5158,7 @@ impl HeadlessWorld {
             let yaw_before = self.objects[&world_entity_id.raw()].body_yaw;
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
                 let used = signed_turn(initial_yaw, yaw_before).abs();
-                let remaining = (1.0 - used / BODY_TURN_STEP).max(0.0);
+                let remaining = if used + 1e-5 >= BODY_TURN_STEP { 0.0 } else { (1.0 - used / BODY_TURN_STEP).max(0.0) };
                 channel.intensity = Intensity::new(channel.intensity.raw().min(remaining))?;
             }
             let command = legacy_action_for_motor_channel(bundle.organism_id, channel)?;
@@ -6040,6 +6041,7 @@ impl HeadlessWorld {
             ),
             HeadlessAction::LookLeft | HeadlessAction::LookRight | HeadlessAction::LookCenter => {
                 let agent = self.objects.get_mut(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+                let previous_head = agent.head_yaw;
                 agent.head_yaw = match action {
                     HeadlessAction::LookLeft => {
                         (agent.head_yaw + HEAD_SWIVEL_STEP * command.intensity.raw()).min(HEAD_SWIVEL_LIMIT)
@@ -6050,12 +6052,13 @@ impl HeadlessWorld {
                     HeadlessAction::LookCenter => 0.0,
                     _ => unreachable!(),
                 };
+                let swivel_effort = ((agent.head_yaw - previous_head).abs() / HEAD_SWIVEL_STEP).clamp(0.0, 1.0);
                 self.finish_action(
                     *command,
                     true,
                     None,
-                    physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.005)?,
-                    OutcomeProfile::look(),
+                    physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.005 * swivel_effort)?,
+                    OutcomeProfile::look_with_effort(swivel_effort),
                     Vec::new(),
                 )
             }
@@ -6070,9 +6073,20 @@ impl HeadlessWorld {
                         Vec::new(),
                     );
                 }
+                let turn_effort = command.intensity.raw();
+                if turn_effort <= 1e-6 {
+                    return self.finish_action(
+                        *command,
+                        true,
+                        None,
+                        physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
+                        OutcomeProfile::no_manipulation(),
+                        Vec::new(),
+                    );
+                }
                 let agent = self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
                 let sign = if matches!(action, HeadlessAction::TurnLeft) { 1.0 } else { -1.0 };
-                let yaw = (agent.body_yaw + sign * BODY_TURN_STEP * command.intensity.raw() + std::f32::consts::PI)
+                let yaw = (agent.body_yaw + sign * BODY_TURN_STEP * turn_effort + std::f32::consts::PI)
                     .rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
                 if !self.carried_pose_reachable_cached(command.organism_id, agent.position, yaw, motor_cache) {
@@ -6080,8 +6094,8 @@ impl HeadlessWorld {
                         *command,
                         false,
                         Some(ReferenceActionFailure::Blocked),
-                        physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.01)?,
-                        OutcomeProfile::blocked(),
+                        physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.01 * turn_effort)?,
+                        OutcomeProfile::blocked_turn(turn_effort),
                         Vec::new(),
                     );
                 }
@@ -6091,8 +6105,8 @@ impl HeadlessWorld {
                     *command,
                     true,
                     None,
-                    physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.01)?,
-                    OutcomeProfile::look(),
+                    physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.01 * turn_effort)?,
+                    OutcomeProfile::look_with_effort(turn_effort),
                     Vec::new(),
                 )
             }
@@ -6625,30 +6639,43 @@ impl HeadlessWorld {
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
         if self.player_held_object() == Some(agent_id) {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::Blocked),
-                physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.0)?,
-                OutcomeProfile::blocked(),
-                vec![],
-            );
+            return self.blocked_local_move_with_effort(command, None, 0.0);
         }
         let start = self.objects.get(&agent_id.raw()).expect("agent exists").position;
         if command.target_entity.is_some_and(|target| !self.objects.contains_key(&target.raw())) {
             return self.invalid_target(command, command.target_entity);
         }
+        let time_metric = if self.terrain.is_some() {
+            awake_translation::TranslationTimeMetric::GroundPlane
+        } else {
+            awake_translation::TranslationTimeMetric::Spatial
+        };
         let mut observed_goal = None;
         let max_step = MOVE_STEP * command.intensity.raw();
         let mut planned_time = awake_translation::PlannedTranslationTime::full(max_step);
+        let step_toward_metric = |from, to, step| {
+            if self.terrain.is_some() {
+                step_toward_planar(from, to, step)
+            } else {
+                step_toward(from, to, step)
+            }
+        };
+        let step_away_metric = |from, to, step| {
+            if self.terrain.is_some() {
+                step_away_planar(from, to, step)
+            } else {
+                step_away(from, to, step)
+            }
+        };
         let destination = match intent {
             MoveIntent::Forward => {
                 let yaw = self.objects.get(&agent_id.raw()).expect("agent exists").body_yaw;
                 Some(add(start, Vec3f::new(yaw.cos() * max_step, 0.0, yaw.sin() * max_step)))
             }
             MoveIntent::Absolute if command.target_position.is_some() => command.target_position.map(|target| {
-                planned_time = awake_translation::PlannedTranslationTime::toward(subtract(target, start), max_step);
-                step_toward(start, target, max_step)
+                planned_time =
+                    awake_translation::PlannedTranslationTime::toward(subtract(target, start), max_step, time_metric);
+                step_toward_metric(start, target, max_step)
             }),
             MoveIntent::Absolute | MoveIntent::Approach => {
                 let Some(target) = command.target_entity else {
@@ -6656,16 +6683,19 @@ impl HeadlessWorld {
                 };
                 if let Some(relative) = self.visible_motion_target_cached(command.organism_id, target, motor_cache)? {
                     observed_goal = Some((target, relative));
-                    planned_time = awake_translation::PlannedTranslationTime::toward(relative, max_step);
-                    Some(step_toward(start, add(start, relative), max_step))
+                    planned_time = awake_translation::PlannedTranslationTime::toward(relative, max_step, time_metric);
+                    Some(step_toward_metric(start, add(start, relative), max_step))
                 } else if let Some(remembered) = command.target_position {
                     // A creature-supplied remembered point permits a straight
                     // movement only. It cannot authorize a local detour.
-                    planned_time =
-                        awake_translation::PlannedTranslationTime::toward(subtract(remembered, start), max_step);
-                    Some(step_toward(start, remembered, max_step))
+                    planned_time = awake_translation::PlannedTranslationTime::toward(
+                        subtract(remembered, start),
+                        max_step,
+                        time_metric,
+                    );
+                    Some(step_toward_metric(start, remembered, max_step))
                 } else {
-                    return self.blocked_local_move(command);
+                    return self.blocked_local_move_with_effort(command, None, command.intensity.raw());
                 }
             }
             MoveIntent::Flee => {
@@ -6676,7 +6706,7 @@ impl HeadlessWorld {
                 observed
                     .map(|relative| add(start, relative))
                     .or(command.target_position)
-                    .map(|target| step_away(start, target, max_step))
+                    .map(|target| step_away_metric(start, target, max_step))
             }
         };
         let Some(mut destination) = destination else {
@@ -6695,7 +6725,11 @@ impl HeadlessWorld {
                 motor_cache,
             )?
             else {
-                return self.blocked_local_move(command);
+                return self.blocked_local_move_with_effort(
+                    command,
+                    None,
+                    max_step / MOVE_STEP * planned_time.duration,
+                );
             };
             destination = selected;
             detour = diverted;
@@ -6719,8 +6753,24 @@ impl HeadlessWorld {
         let taper = ((90.0 - error.to_degrees().abs()) / 60.0).clamp(0.0, 1.0);
         let turn = error.clamp(-BODY_TURN_STEP, BODY_TURN_STEP);
         let yaw = if turn == 0. { initial_yaw } else { signed_turn(0., initial_yaw + turn) };
-        let max_step = max_step * taper;
-        if turn != error {
+        let step_scale = if intent == MoveIntent::Flee && !recoil && planar > f32::EPSILON {
+            taper.max(FLEE_RETREAT_MIN_SCALE)
+        } else {
+            taper
+        };
+        let max_step = max_step * step_scale;
+        if intent == MoveIntent::Flee && !recoil && planar > f32::EPSILON {
+            planned_time = awake_translation::PlannedTranslationTime::full(max_step);
+            if step_scale != 1.0 {
+                let travel = max_step * planned_time.duration;
+                destination = if self.terrain.is_some() {
+                    add(start, Vec3f::new(delta.x / planar * travel, 0.0, delta.z / planar * travel))
+                } else {
+                    let len3 = distance(Vec3f::ZERO, delta);
+                    add(start, scale(delta, travel / len3))
+                };
+            }
+        } else if turn != error {
             let toward = match intent {
                 MoveIntent::Approach | MoveIntent::Absolute => {
                     observed_goal.map(|(_, v)| v).or_else(|| command.target_position.map(|v| subtract(v, start)))
@@ -6729,7 +6779,7 @@ impl HeadlessWorld {
             };
             planned_time = toward.map_or_else(
                 || awake_translation::PlannedTranslationTime::full(max_step),
-                |relative| awake_translation::PlannedTranslationTime::toward(relative, max_step),
+                |relative| awake_translation::PlannedTranslationTime::toward(relative, max_step, time_metric),
             );
             let ratio = if self.terrain.is_some() { 1.0 } else { planar / distance(Vec3f::ZERO, delta) };
             let travel = max_step * planned_time.duration;
@@ -6746,70 +6796,69 @@ impl HeadlessWorld {
         if let Some(state) = translation.as_deref_mut() {
             state.set_planned_time(planned_time, max_step);
         }
-        // If the selected detour is clear but our current tangent isn't,
-        // plant the feet and turn. Never search for a second route.
-        if turn != 0.0
-            && (destination == start
-                || (detour
-                    && turn != error
-                    && (self
-                        .terrain
-                        .as_ref()
-                        .is_some_and(|terrain| terrain.resolve_move(start, destination).is_none())
-                        || self.first_motion_blocker_cached(start, destination, motor_cache).is_some())))
+        let blocked_effort = max_step / MOVE_STEP * planned_time.duration;
+        let can_pivot = turn != 0.0 && (destination == start || turn != error);
+        let resolved_destination = if turn != 0.0 && destination == start {
+            Err(None)
+        } else if let Some(bounded) = self.bounded_translation_endpoint(start, destination, max_step, planned_time.duration)
         {
-            if !self.carried_pose_reachable_cached(command.organism_id, start, yaw, motor_cache) {
-                return self.blocked_local_move(command);
-            }
-            if let Some(state) = translation.as_deref_mut() {
-                state.set_planned_time(awake_translation::PlannedTranslationTime::full(0.), 0.);
-            }
-            self.objects.get_mut(&agent_id.raw()).unwrap().body_yaw = yaw;
-            self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
-            return self.finish_action(
-                command,
-                true,
-                None,
-                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.01)?,
-                OutcomeProfile::look(),
-                Vec::new(),
-            );
-        }
-        // Bound coordinate rounding before terrain's own swept legality checks.
-        // Recheck the resolved endpoint below before body/contact/carry checks.
-        let Some(bounded) = self.bounded_translation_endpoint(start, destination, max_step, planned_time.duration)
-        else {
-            return self.blocked_local_move(command);
-        };
-        destination = bounded;
-        if let Some(terrain) = self.terrain.as_ref() {
-            let Some(grounded) = terrain.resolve_move(start, destination) else {
-                return self.finish_action(
-                    command,
-                    false,
-                    Some(ReferenceActionFailure::Blocked),
-                    physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.08)?,
-                    OutcomeProfile::blocked(),
-                    vec![],
-                );
+            let grounded = match self.terrain.as_ref() {
+                Some(terrain) => terrain.resolve_move(start, bounded),
+                None => Some(bounded),
             };
-            destination = grounded;
-        }
-        let Some(bounded) = self.bounded_translation_endpoint(start, destination, max_step, planned_time.duration)
-        else {
-            return self.blocked_local_move(command);
+            if let Some(grounded) = grounded {
+                if let Some(bounded) = self.bounded_translation_endpoint(start, grounded, max_step, planned_time.duration) {
+                    if let Some(blocker) = self.first_motion_blocker_cached(start, bounded, motor_cache) {
+                        Err(Some(blocker))
+                    } else if !self.carried_pose_reachable_cached(command.organism_id, bounded, yaw, motor_cache) {
+                        Err(None)
+                    } else {
+                        Ok(bounded)
+                    }
+                } else {
+                    Err(None)
+                }
+            } else {
+                Err(None)
+            }
+        } else {
+            Err(None)
         };
-        destination = bounded;
-        if let Some(blocker) = self.first_motion_blocker_cached(start, destination, motor_cache) {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::Blocked),
-                physical(PhysicalContactKind::Blocked, Some(blocker), Vec3f::ZERO, 0.08)?,
-                OutcomeProfile::blocked(),
-                vec![blocker],
-            );
-        }
+        let mut destination = match resolved_destination {
+            Ok(valid_destination) => valid_destination,
+            Err(blocker) => {
+                // If the intended direction needs more than one turn step and our
+                // clamped step is blocked (or tapered to zero), plant the feet and turn.
+                if can_pivot {
+                    let turn_effort = (turn.abs() / BODY_TURN_STEP).clamp(0.0, 1.0);
+                    if !self.carried_pose_reachable_cached(command.organism_id, start, yaw, motor_cache) {
+                        return self.finish_action(
+                            command,
+                            false,
+                            Some(ReferenceActionFailure::Blocked),
+                            physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.01 * turn_effort)?,
+                            OutcomeProfile::blocked_turn(turn_effort),
+                            Vec::new(),
+                        );
+                    }
+                    if let Some(state) = translation.as_deref_mut() {
+                        state.set_planned_time(awake_translation::PlannedTranslationTime::full(0.), 0.);
+                    }
+                    self.objects.get_mut(&agent_id.raw()).unwrap().body_yaw = yaw;
+                    self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
+                    self.commit_local_steering(command.organism_id, observed_goal, Vec3f::ZERO, detour)?;
+                    return self.finish_action(
+                        command,
+                        true,
+                        None,
+                        physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.01 * turn_effort)?,
+                        OutcomeProfile::look_with_effort(turn_effort),
+                        Vec::new(),
+                    );
+                }
+                return self.blocked_local_move_with_effort(command, blocker, blocked_effort);
+            }
+        };
         let contact_plan = match translation.as_ref() {
             Some(state) => state.swept_contact_plan(self, &command, agent_id, start, destination)?,
             None => None,
@@ -6828,7 +6877,7 @@ impl HeadlessWorld {
                     .resolve_move(start, plan.position)
                     .is_none_or(|grounded| distance(grounded, plan.position) > 1e-5)
                 {
-                    return self.blocked_local_move(command);
+                    return self.blocked_local_move_with_effort(command, None, blocked_effort);
                 }
             }
             destination = plan.position;
@@ -6890,22 +6939,17 @@ impl HeadlessWorld {
             })
             .map(|(id, pain, _, _)| (id, pain));
         let displacement = subtract(destination, start);
-        if !self.carried_pose_reachable_cached(command.organism_id, destination, yaw, motor_cache) {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::Blocked),
-                physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.08)?,
-                OutcomeProfile::blocked(),
-                Vec::new(),
-            );
+        if contact_plan.is_some()
+            && !self.carried_pose_reachable_cached(command.organism_id, destination, yaw, motor_cache)
+        {
+            return self.blocked_local_move_with_effort(command, None, blocked_effort);
         }
         if let Some(agent) = self.objects.get_mut(&agent_id.raw()) {
             agent.position = destination;
             agent.body_yaw = yaw;
         }
         self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
-        self.commit_local_steering(command.organism_id, observed_goal, displacement, detour && taper == 1.0)?;
+        self.commit_local_steering(command.organism_id, observed_goal, displacement, detour)?;
         let zone_hazard = self.ecology.zone_at(destination).map_or(0.0, |zone| zone.hazard_pressure);
         let agent_contact = touched
             .iter()
@@ -8566,6 +8610,13 @@ impl OutcomeProfile {
     fn look() -> Self {
         Self::new(DriveDelta::zero(), EndocrineDelta::zero(), 0.0, 0.0, -0.002, 0.0, false)
     }
+    fn look_with_effort(effort: f32) -> Self {
+        let effort = effort.clamp(0.0, 1.0);
+        let mut profile = Self::look();
+        profile.energy *= effort;
+        profile.body_event.energy *= effort;
+        profile
+    }
     fn no_manipulation() -> Self {
         Self::new(DriveDelta::zero(), EndocrineDelta::zero(), 0.0, 0.0, 0.0, 0.0, false)
     }
@@ -8657,6 +8708,22 @@ impl OutcomeProfile {
             0.6,
             true,
         )
+    }
+    fn blocked_with_effort(effort: f32) -> Self {
+        let effort = effort.clamp(0.0, 1.0);
+        let mut profile = Self::blocked();
+        profile.energy *= effort;
+        profile.body_event.energy *= effort;
+        profile.homeostatic_delta.drives.brain_atp *= effort;
+        profile
+    }
+    fn blocked_turn(effort: f32) -> Self {
+        let effort = effort.clamp(0.0, 1.0);
+        let mut profile = Self::blocked();
+        profile.energy = -0.002 * effort;
+        profile.body_event.energy = profile.energy;
+        profile.homeostatic_delta.drives.brain_atp = 0.0;
+        profile
     }
     fn missing_affordance() -> Self {
         Self::new(
@@ -8960,6 +9027,17 @@ fn step_toward(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
     }
 }
 
+fn step_toward_planar(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
+    let dx = target.x - start.x;
+    let dz = target.z - start.z;
+    let length = dx.hypot(dz);
+    if length <= step || length == 0.0 {
+        Vec3f::new(target.x, start.y, target.z)
+    } else {
+        Vec3f::new(start.x + dx / length * step, start.y, start.z + dz / length * step)
+    }
+}
+
 fn step_away(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
     let delta = subtract(start, target);
     let length = distance(start, target);
@@ -8971,6 +9049,17 @@ fn step_away(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
             start.y + delta.y / length * step,
             start.z + delta.z / length * step,
         )
+    }
+}
+
+fn step_away_planar(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
+    let dx = start.x - target.x;
+    let dz = start.z - target.z;
+    let length = dx.hypot(dz);
+    if length == 0.0 {
+        Vec3f::new(start.x + step, start.y, start.z)
+    } else {
+        Vec3f::new(start.x + dx / length * step, start.y, start.z + dz / length * step)
     }
 }
 

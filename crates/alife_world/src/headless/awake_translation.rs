@@ -12,7 +12,7 @@ pub enum TranslationTimeMetric {
 }
 
 impl TranslationTimeMetric {
-    fn path_length(self, displacement: Vec3f) -> f32 {
+    pub(super) fn path_length(self, displacement: Vec3f) -> f32 {
         match self {
             Self::Spatial => distance(Vec3f::ZERO, displacement),
             Self::GroundPlane => displacement.x.hypot(displacement.z),
@@ -47,11 +47,11 @@ impl PlannedTranslationTime {
             Self { duration: 0.0, provenance: VoluntaryTimeProvenance::ZeroSpeed }
         }
     }
-    pub(super) fn toward(relative: Vec3f, speed: f32) -> Self {
+    pub(super) fn toward(relative: Vec3f, speed: f32, metric: TranslationTimeMetric) -> Self {
         if speed <= 0.0 {
             return Self::full(speed);
         }
-        let length = distance(Vec3f::ZERO, relative);
+        let length = metric.path_length(relative);
         if length >= speed {
             Self::full(speed)
         } else {

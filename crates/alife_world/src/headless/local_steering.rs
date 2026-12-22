@@ -5,6 +5,7 @@ use super::*;
 const LOCAL_HORIZON: f32 = 1.5;
 const MAX_NON_PROGRESS_STEPS: u8 = 16;
 const STEERING_ANGLES: [f32; 9] = [0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -105.0, 105.0];
+const TERRAIN_PROBE_DISTANCES: [f32; 4] = [0.35, 0.70, 1.10, LOCAL_HORIZON];
 
 /// A physical-controller safety limit, not a route or cognitive destination.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -119,7 +120,9 @@ impl HeadlessWorld {
         &self,
         observer: &WorldObject,
         bearing: f32,
+        step: f32,
         candidates: &[Vec3f; 9],
+        valid: &[bool; 9],
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> [f32; 9] {
         let body_radius = self.locomotion_body_radius();
@@ -181,13 +184,15 @@ impl HeadlessWorld {
                         bounds[2] >= min_x && bounds[0] <= max_x && bounds[3] >= min_z && bounds[1] <= max_z
                     })
                     .map(|bounds| {
+                        // Match TerrainSurface::obstacle_at's 2D footprint so
+                        // uphill/downhill solid barriers are not missed by flat rays.
                         [
                             bounds[0] - radius,
                             bounds[1] - radius,
                             bounds[2] + radius,
                             bounds[3] + radius,
-                            bounds[4],
-                            bounds[5],
+                            f32::NEG_INFINITY,
+                            f32::INFINITY,
                         ]
                     })
                     .collect()
@@ -195,6 +200,9 @@ impl HeadlessWorld {
             None => Vec::new(),
         };
         for (index, degrees) in STEERING_ANGLES.iter().enumerate() {
+            if !valid[index] {
+                continue;
+            }
             let yaw = bearing + degrees.to_radians();
             let gaze_delta = (yaw - observer.body_yaw - observer.head_yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
@@ -202,18 +210,29 @@ impl HeadlessWorld {
             if gaze_delta.abs() > VISION_HALF_ANGLE {
                 continue; // Unknown/out-of-view directions are not free corridors.
             }
-            let direction = Vec3f::new(yaw.cos(), 0.0, yaw.sin());
+            let flat_direction = Vec3f::new(yaw.cos(), 0.0, yaw.sin());
+            let step_delta = subtract(candidates[index], observer.position);
+            let step_len_3d = distance(Vec3f::ZERO, step_delta);
+            let (ray_direction, cos_pitch) = if step_len_3d > f32::EPSILON {
+                let dir = scale(step_delta, 1.0 / step_len_3d);
+                (dir, dir.x.hypot(dir.z).max(f32::EPSILON))
+            } else {
+                (flat_direction, 1.0)
+            };
             let mut nearest = LOCAL_HORIZON;
             for object in &obstacles {
+                let expanded_radius = object.radius + radius;
+                if let Some(entry) =
+                    motion_sphere_entry(observer.position, candidates[index], object.position, expanded_radius)
+                {
+                    nearest = nearest.min(entry as f32 * step);
+                    continue;
+                }
                 match sphere_start_escape(
                     observer.position,
-                    [
-                        f64::from(candidates[index].x) - f64::from(observer.position.x),
-                        f64::from(candidates[index].y) - f64::from(observer.position.y),
-                        f64::from(candidates[index].z) - f64::from(observer.position.z),
-                    ],
+                    [f64::from(step_delta.x), f64::from(step_delta.y), f64::from(step_delta.z)],
                     object.position,
-                    object.radius + radius,
+                    expanded_radius,
                 ) {
                     Some(true) => continue,
                     Some(false) => {
@@ -222,15 +241,49 @@ impl HeadlessWorld {
                     }
                     None => {}
                 }
-                if let Some(hit) =
-                    sight_sphere_hit(observer.position, direction, object.position, object.radius + radius, nearest)
-                {
-                    nearest = nearest.min(hit);
+                if let Some(hit) = sight_sphere_hit(
+                    observer.position,
+                    ray_direction,
+                    object.position,
+                    expanded_radius,
+                    nearest / cos_pitch,
+                ) {
+                    nearest = nearest.min(hit * cos_pitch);
                 }
             }
             for expanded in &terrain_boxes {
-                if let Some(hit) = sight_box_hit(observer.position, direction, *expanded, nearest) {
+                if let Some(hit) = sight_box_hit(observer.position, flat_direction, *expanded, nearest) {
                     nearest = nearest.min(hit);
+                }
+            }
+            if nearest >= step + 0.005 {
+                if let Some(terrain) = &self.terrain {
+                    match terrain.resolve_move(observer.position, candidates[index]) {
+                        None => nearest = 0.0,
+                        Some(mut probe_prev) => {
+                            let mut prev_d = step;
+                            for &probe_d in &TERRAIN_PROBE_DISTANCES {
+                                if probe_d <= step || probe_d > nearest {
+                                    continue;
+                                }
+                                let probe_target = Vec3f::new(
+                                    observer.position.x + flat_direction.x * probe_d,
+                                    probe_prev.y,
+                                    observer.position.z + flat_direction.z * probe_d,
+                                );
+                                match terrain.resolve_move(probe_prev, probe_target) {
+                                    Some(next_pos) => {
+                                        probe_prev = next_pos;
+                                        prev_d = probe_d;
+                                    }
+                                    None => {
+                                        nearest = nearest.min(prev_d.max(step + 0.005).min(probe_d));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ranges[index] = nearest;
@@ -255,29 +308,25 @@ impl HeadlessWorld {
         }
         let bearing = relative.z.atan2(relative.x);
         let mut candidates = local_step_candidates(observer.position, original, bearing, step);
+        let mut valid = [true; 9];
         if let Some(terrain) = &self.terrain {
-            for candidate in &mut candidates {
-                // Match resolve_move's endpoint projection without searching or
-                // validating nine routes. The sole selected step still receives
-                // full terrain support, slope, water and sweep validation.
-                if let Some(height) = terrain.surface().height(candidate.x, candidate.z) {
-                    candidate.y = height;
+            for (index, candidate) in candidates.iter_mut().enumerate() {
+                match terrain.surface().height(candidate.x, candidate.z) {
+                    Some(height) => candidate.y = height,
+                    None => valid[index] = false,
                 }
             }
         }
-        let mut valid = [true; 9];
         for (index, candidate) in candidates.iter_mut().enumerate() {
+            if !valid[index] {
+                continue;
+            }
             match self.bounded_translation_endpoint(observer.position, *candidate, speed, duration) {
                 Some(endpoint) => *candidate = endpoint,
                 None => valid[index] = false,
             }
         }
-        let mut ranges = self.local_clearance_ranges_cached(observer, bearing, &candidates, motor_cache);
-        for (index, range) in ranges.iter_mut().enumerate() {
-            if !valid[index] {
-                *range = 0.0;
-            }
-        }
+        let ranges = self.local_clearance_ranges_cached(observer, bearing, step, &candidates, &valid, motor_cache);
         let exhausted = observer
             .local_steering
             .is_some_and(|state| state.target == target && state.non_progress_steps >= MAX_NON_PROGRESS_STEPS);
@@ -319,17 +368,21 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    pub(super) fn blocked_local_move(
+    pub(super) fn blocked_local_move_with_effort(
         &mut self,
         command: ActionCommand,
+        blocker: Option<WorldEntityId>,
+        effort: f32,
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+        let effort = effort.clamp(0.0, 1.0);
+        let touched = blocker.into_iter().collect();
         self.finish_action(
             command,
             false,
             Some(ReferenceActionFailure::Blocked),
-            physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.08)?,
-            OutcomeProfile::blocked(),
-            Vec::new(),
+            physical(PhysicalContactKind::Blocked, blocker, Vec3f::ZERO, 0.08 * effort)?,
+            OutcomeProfile::blocked_with_effort(effort),
+            touched,
         )
     }
 }
@@ -353,10 +406,20 @@ fn local_step_candidates(start: Vec3f, original: Vec3f, bearing: f32, step: f32)
 fn select_clearance_step(ranges: [f32; 9], step: f32, exhausted: bool) -> Option<usize> {
     let clear = |index: usize| ranges[index].is_finite() && ranges[index] >= step + 0.005;
     if clear(0) {
-        Some(0)
-    } else if exhausted {
-        None
-    } else {
-        (1..ranges.len()).find(|index| clear(*index))
+        return Some(0);
     }
+    if exhausted {
+        return None;
+    }
+    for pair in [1, 3, 5, 7] {
+        match (clear(pair), clear(pair + 1)) {
+            (true, true) => {
+                return Some(if ranges[pair + 1] > ranges[pair] + 1e-4 { pair + 1 } else { pair });
+            }
+            (true, false) => return Some(pair),
+            (false, true) => return Some(pair + 1),
+            (false, false) => {}
+        }
+    }
+    None
 }
