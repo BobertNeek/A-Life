@@ -518,4 +518,78 @@ mod tests {
             Err(ScaffoldContractError::InvalidDecisionEvidence)
         );
     }
+
+    #[test]
+    fn speech_prompt_flags_distinguish_player_peer_and_self() {
+        use crate::{HeardToken, UtteranceId, UtteranceSourceKind};
+        let self_id = OrganismId(1);
+        let peer_id = OrganismId(2);
+        let tick = Tick::new(5);
+        let make_token = |source_kind, speaker_id| HeardToken {
+            utterance_id: UtteranceId::new(1).unwrap(),
+            sequence_position: 0,
+            source_kind,
+            speaker_id,
+            addressee: None,
+            source_entity: None,
+            token_id: 1,
+            source_position: Vec3f::ZERO,
+            confidence: Confidence::new(1.0).unwrap(),
+            teacher_channel: None,
+        };
+        let build_frame = |tokens: &[Option<HeardToken>]| {
+            let mut sensory =
+                SensorySnapshot::new(self_id, tick, Vec3f::ZERO, SensoryChannels::ZERO, Default::default()).unwrap();
+            for (slot, tok) in sensory.language_context.heard_tokens.iter_mut().zip(tokens.iter().copied()) {
+                *slot = tok;
+            }
+            let cmd = ActionCandidate::new(
+                0,
+                ActionKind::Idle.canonical_id(),
+                ActionKind::Idle,
+                CandidateActionFamily::Idle,
+                CandidateObservationRef::None,
+                ActionTarget::new(None, None),
+                CandidateFeatureVector::zero(),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(0.0).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap();
+            PerceptionFrameDraft::new(
+                self_id,
+                tick,
+                SensorProfile::GroundedObjectSlotsV1,
+                sensory,
+                BodySnapshot { pose: Pose::IDENTITY, velocity: Velocity::ZERO },
+                HomeostaticSnapshot::baseline(tick),
+                vec![cmd],
+                SensorProfileProvenance::new(SensorProfile::GroundedObjectSlotsV1, SensoryAbiVersion::CURRENT, tick)
+                    .unwrap(),
+                Vec::new(),
+            )
+            .unwrap()
+            .finalize(PerceptionContextBlock::empty())
+            .unwrap()
+        };
+
+        // Self speech sets neither flag.
+        let f_self = build_frame(&[Some(make_token(UtteranceSourceKind::Creature, Some(self_id)))]);
+        assert_eq!(speech_prompt_flags_for_frame(self_id, &f_self), 0);
+
+        // Peer speech sets PEER_PROMPTED only.
+        let f_peer = build_frame(&[Some(make_token(UtteranceSourceKind::Creature, Some(peer_id)))]);
+        assert_eq!(speech_prompt_flags_for_frame(self_id, &f_peer), VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1);
+
+        // Player + peer sets both.
+        let f_both = build_frame(&[
+            Some(make_token(UtteranceSourceKind::Creature, Some(peer_id))),
+            Some(make_token(UtteranceSourceKind::Player, None)),
+        ]);
+        assert_eq!(
+            speech_prompt_flags_for_frame(self_id, &f_both),
+            VOCAL_CHANNEL_FLAG_PROMPTED_V1 | VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1
+        );
+    }
 }

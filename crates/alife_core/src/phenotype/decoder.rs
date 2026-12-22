@@ -497,3 +497,59 @@ impl AuxiliaryDecoderPlan {
         d.finish256()
     }
 }
+
+#[cfg(test)]
+mod innate_rule_tests {
+    use super::*;
+    use crate::DriveSnapshot;
+
+    #[test]
+    fn no_posture_neutral_bias_cold_avoid_and_ingest_reach_rules() {
+        let mut emergency = DriveSnapshot::baseline();
+        emergency.hunger = 0.95;
+        emergency.fear = 0.95;
+        emergency.temperature_stress = 0.95;
+
+        // NO_POSTURE (Other family + intrinsic Hold basis) must never be penalized under emergency drives.
+        let other_plan = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Other, 0.0, 0, 0)
+            .with_innate_priority(0x3f, -8.0, None, false, false);
+        let mut no_posture = CandidateFeatureVector::zero();
+        no_posture.0[21] = 1.0;
+        no_posture.0[23] = 1.0;
+        assert_eq!(other_plan.innate_contribution(emergency, no_posture), 0.0);
+
+        // Non-contact Avoid must ignore bare temperature_stress (cold) while firing for fear/pain or contact hazard.
+        let avoid_plan = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Avoid, 0.0, 0, 0)
+            .with_innate_priority((1 << 2) | (1 << 3) | (1 << 7), 6.0, Some(15), true, false);
+        let mut cold_only = DriveSnapshot::baseline();
+        cold_only.fear = 0.0;
+        cold_only.pain = 0.0;
+        cold_only.temperature_stress = 0.95;
+        let mut noncontact_hearth = CandidateFeatureVector::zero();
+        noncontact_hearth.0[1] = 1.0; // ahead, contact (18) == 0.0
+        assert_eq!(avoid_plan.innate_contribution(cold_only, noncontact_hearth), 0.0);
+
+        let mut fear_drive = DriveSnapshot::baseline();
+        fear_drive.fear = 0.95;
+        assert!(avoid_plan.innate_contribution(fear_drive, noncontact_hearth) > 0.0);
+
+        let mut contact_hot_hazard = CandidateFeatureVector::zero();
+        contact_hot_hazard.0[15] = -0.9; // toxic/painful chem
+        contact_hot_hazard.0[18] = 1.0; // in contact
+        assert!(avoid_plan.innate_contribution(cold_only, contact_hot_hazard) > 0.0);
+
+        // Innate Ingest reach matches physical EAT_RADIUS (1.25 m / 8.0 m = 0.15625).
+        let ingest_plan = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Ingest, 0.0, 0, 0)
+            .with_innate_priority(1 << 0, 8.0, Some(15), false, true);
+        let mut hungry = DriveSnapshot::baseline();
+        hungry.hunger = 0.95;
+        let mut food_far = CandidateFeatureVector::zero();
+        food_far.0[2] = 0.175; // 1.4 m > 1.25 m
+        food_far.0[15] = 0.9;
+        assert_eq!(ingest_plan.innate_contribution(hungry, food_far), 0.0);
+
+        let mut food_in_reach = food_far;
+        food_in_reach.0[2] = 0.125; // 1.0 m <= 1.25 m
+        assert!(ingest_plan.innate_contribution(hungry, food_in_reach) > 0.0);
+    }
+}
