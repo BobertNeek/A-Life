@@ -270,6 +270,7 @@ pub(crate) fn resolve_addressed_player_speech(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn named_addressee(text: &str, world: &HeadlessWorld) -> Result<Option<OrganismId>, &'static str> {
     resolve_addressed_player_speech(text, world).map(|(id, _)| id)
 }

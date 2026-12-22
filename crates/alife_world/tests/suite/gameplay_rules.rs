@@ -296,10 +296,14 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
     let draft = world
         .perception_frame_draft(ACTOR, tick, SensorProfile::GroundedTerrainVisionV1, HomeostaticSnapshot::baseline(tick))
         .unwrap();
-    let left_food = draft.sensory().channels.smell_chemistry[0];
-    let right_food = draft.sensory().channels.smell_chemistry[3];
-    assert!(left_food > right_food, "left ({left_food}) must stay strictly above right ({right_food})");
-    assert!(left_food < 1.0, "smooth saturation must not clip flat at 1.0");
+    let left_nostril = draft.sensory().channels.smell_chemistry[0];
+    let right_nostril = draft.sensory().channels.smell_chemistry[1];
+    assert!(
+        right_nostril > left_nostril,
+        "crowded -Z nostril ({right_nostril}) must stay strictly above +Z nostril ({left_nostril})"
+    );
+    assert!(right_nostril < 1.0, "smooth saturation above knee must not clip flat at 1.0");
+    assert!(right_nostril > 0.8, "crowded multi-source sum should cross into smooth knee");
 
     // 2. Terrain vision depth fan reports deep water directly ahead.
     let mut w = HeadlessScenarioBuilder::new(88_006).agent("actor", ACTOR, Vec3f::ZERO).build().unwrap();

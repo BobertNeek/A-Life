@@ -211,13 +211,29 @@ fn occlusion_and_field_of_view_gate_slot_contact_without_leaking_blocked_or_behi
 
 #[test]
 fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing_contract() {
-    for (label, kind, chem, temp) in [
-        ("ball", WorldObjectKind::Ball, [0.0, 0.0, 0.25], -0.2),
-        ("hazard", WorldObjectKind::Hazard, [-0.8, 0.0, -0.5], 0.6),
+    let homeostasis = HomeostaticSnapshot::baseline(Tick::ZERO);
+    // Portable toys and non-painful thermal hazards use the tactile reach envelope.
+    for (label, kind, pain, chem, temp) in [
+        ("ball", WorldObjectKind::Ball, 0.0, [0.0, 0.0, 0.25], -0.2),
+        ("thermal-hazard", WorldObjectKind::Hazard, 0.0, [-0.8, 0.0, -0.5], 0.6),
     ] {
         let mut world = base_world();
-        spawn_small(&mut world, label, kind, Vec3f::new(0.5, 0.0, 0.0), 0.2, chem, temp);
-        let homeostasis = HomeostaticSnapshot::baseline(Tick::ZERO);
+        let id = world
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: label.to_owned(),
+                kind,
+                organism_id: None,
+                position: Vec3f::new(0.5, 0.0, 0.0),
+                nutrition: 0.0,
+                hazard_pain: pain,
+                radius: 0.2,
+                token_id: None,
+            })
+            .unwrap();
+        let mut props = GroundedPhysicalProperties::deterministic_for_kind(kind, 11);
+        props.chemical = chem;
+        props.surface_temperature = temp;
+        world.set_grounded_physical_properties(id, props).unwrap();
         let vision = world
             .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
             .unwrap();
@@ -231,4 +247,26 @@ fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing
             .unwrap();
         assert_eq!(legacy_slots.grounded_object_slots()[0].contact, 0.0, "{label} legacy profile");
     }
+
+    // Painful hazards match their exact physical damage surface (radius): stepping
+    // cleanly clear immediately clears both visible-slot and body tactile contact.
+    for (x, expected_contact) in [(0.30_f32, 1.0_f32), (0.40_f32, 0.0_f32)] {
+        let mut world = base_world();
+        spawn_small(&mut world, "spike", WorldObjectKind::Hazard, Vec3f::new(x, 0.0, 0.0), 0.35, [-0.8, 0.0, -0.5], 0.4);
+        let vision = world
+            .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+            .unwrap();
+        assert_eq!(vision.grounded_object_slots()[0].contact, expected_contact, "painful hazard at x={x}");
+        assert_eq!(vision.sensory().channels.tactile_contact[0], expected_contact, "tactile at x={x}");
+    }
+
+    // Solid obstacles use body-surface clearance (radius + body_radius = 0.70m) so
+    // walking past a doorway post at 0.72m never triggers phantom contact.
+    let mut wall_world = base_world();
+    spawn_small(&mut wall_world, "post", WorldObjectKind::Obstacle, Vec3f::new(0.72, 0.0, 0.0), 0.35, [0.0; 3], 0.0);
+    let wall_vision = wall_world
+        .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        .unwrap();
+    assert_eq!(wall_vision.grounded_object_slots()[0].contact, 0.0);
+    assert_eq!(wall_vision.sensory().channels.tactile_contact[0], 0.0);
 }

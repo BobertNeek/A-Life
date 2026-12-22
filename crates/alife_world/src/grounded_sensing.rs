@@ -13,9 +13,7 @@ use crate::{PhysicalTrackingKey, PhysicalTrackingProvenance, StablePhysicalDescr
 
 pub const GROUNDED_VISION_RADIUS: f32 = 8.0;
 pub(crate) const PRESSURE_PLATE_SHAPE: [f32; 3] = [0.9, 0.08, 0.9];
-// World velocities are stored as per-tick displacements (m/tick at
-// WORLD_TICKS_PER_SECOND). 4.0 m/s corresponds to 4.0 / 20.0 = 0.2 m/tick.
-pub const GROUNDED_VELOCITY_CEILING: f32 = 4.0 / alife_core::WORLD_TICKS_PER_SECOND as f32;
+pub const GROUNDED_VELOCITY_CEILING: f32 = 4.0;
 
 /// Converts only grounded sensory facts into cheap peripheral cues. It never
 /// assigns desirability, reward, legality, or an action score.
@@ -328,11 +326,6 @@ impl GroundedSensorExtractor {
                 [0.0, 1.0]
             };
             let relative_velocity = subtract(tracked.object.properties.velocity, snapshot.observer_velocity.linear);
-            // Rotate planar relative velocity into the observer's gaze frame so
-            // approaching/receding and lateral motion stay consistent with bearing.
-            // At yaw = 0 (identity pose), (forward, y, left) == (x, y, z).
-            let vel_forward = relative_velocity.x * cosine + relative_velocity.z * sine;
-            let vel_left = relative_velocity.z * cosine - relative_velocity.x * sine;
             let slot_index = u16::try_from(slot_index).map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
             let slot = GroundedObjectSlotV1 {
                 slot_index,
@@ -340,9 +333,9 @@ impl GroundedSensorExtractor {
                 bearing,
                 distance: (tracked.distance / GROUNDED_VISION_RADIUS).clamp(0.0, 1.0),
                 relative_velocity: [
-                    (vel_forward / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
+                    (relative_velocity.x / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
                     (relative_velocity.y / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
-                    (vel_left / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
+                    (relative_velocity.z / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
                 ],
                 color: tracked.object.properties.color,
                 material: tracked.object.properties.material,

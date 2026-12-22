@@ -2760,7 +2760,7 @@ impl HeadlessWorld {
             }
             cells.entry(cell).or_default().push(object.id.raw());
             if collect_nonvisual_metadata && !object.consumed {
-                max_contact_radius = max_contact_radius.max(object.radius);
+                max_contact_radius = max_contact_radius.max(self.physical_tactile_contact_radius(object));
                 // Even a remote nonfinite chemical can affect the canonical
                 // sum through NaN * 0 or infinity * 0. Preserve that behavior.
                 nonvisual_requires_full_scan |= !object.radius.is_finite()
@@ -4248,7 +4248,7 @@ impl HeadlessWorld {
                     };
                     let contact = object.carried_by == Some(organism_id)
                         || if terrain_vision {
-                            measured_distance <= object.radius.max(HEADLESS_CONTACT_RADIUS)
+                            measured_distance <= self.physical_tactile_contact_radius(object)
                                 && tactile_clear(object.id, object.position)
                         } else {
                             measured_distance <= object.radius && reachable
@@ -4340,7 +4340,7 @@ impl HeadlessWorld {
                     )
                 })
             };
-            if object_distance <= object.radius.max(HEADLESS_CONTACT_RADIUS) && is_clear() {
+            if object_distance <= self.physical_tactile_contact_radius(object) && is_clear() {
                 sensory.channels.tactile_contact[0] = 1.0;
                 let heat = object.grounded_physical.surface_temperature;
                 sensory.channels.tactile_contact[3] = sensory.channels.tactile_contact[3].max(heat.max(0.0));
@@ -4465,11 +4465,20 @@ impl HeadlessWorld {
             })?;
         }
         let chem_gain = gain(SensorCapability::Chemical);
-        // Smoothly saturate summed odor bands [0..6] so multiple nearby sources
-        // cannot hard-clamp both nostrils to 1.0 and erase the left/right gradient.
+        // Preserve exact linear calibration for ordinary single-source smells
+        // (`<= 0.8`), then smoothly saturate crowded multi-source sums above the
+        // knee so both nostrils never flat-clamp at 1.0 and erase gradients.
+        const SMELL_SATURATION_KNEE: f32 = 0.8;
+        const SMELL_SATURATION_HEADROOM: f32 = 1.0 - SMELL_SATURATION_KNEE;
         for value in &mut sensory.channels.smell_chemistry[..6] {
             let scaled = (*value * chem_gain).max(0.0);
-            *value = (scaled / (1.0 + scaled)).clamp(0.0, 1.0);
+            *value = if scaled <= SMELL_SATURATION_KNEE {
+                scaled
+            } else {
+                let excess = scaled - SMELL_SATURATION_KNEE;
+                (SMELL_SATURATION_KNEE + SMELL_SATURATION_HEADROOM * (excess / (SMELL_SATURATION_HEADROOM + excess)))
+                    .clamp(0.0, 1.0)
+            };
         }
         for value in &mut sensory.channels.smell_chemistry[6..] {
             *value = (*value * chem_gain).clamp(0.0, 1.0);
@@ -7311,6 +7320,17 @@ impl HeadlessWorld {
 
     /// Terrain owns the declared locomotion limits; worlds without a heightfield
     /// use the same default body envelope.
+    fn physical_tactile_contact_radius(&self, object: &WorldObject) -> f32 {
+        match object.kind {
+            // Painful hazards match `consider_hazard`'s exact damage surface so
+            // stepping clear immediately ends both tactile and visible-slot contact.
+            WorldObjectKind::Hazard if object.hazard_pain > 0.0 => object.radius,
+            // Solid obstacles match real body-surface clearance so passing a
+            // doorway or wall without colliding never reports phantom contact.
+            WorldObjectKind::Obstacle => object.radius + self.locomotion_body_radius(),
+            _ => object.radius.max(HEADLESS_CONTACT_RADIUS),
+        }
+    }
     fn locomotion_body_radius(&self) -> f32 {
         self.terrain
             .as_ref()

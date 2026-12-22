@@ -60,6 +60,7 @@ use crate::{
     Fvr05ProductionUxStateResource, GameAppShellError, GpuLiveBrainRuntime, ProductionVoxelLaunchSummary,
 };
 #[cfg(test)]
+#[cfg(test)]
 use crate::speech_presentation::named_addressee;
 
 mod bubbles;
@@ -140,7 +141,6 @@ pub(crate) struct ProductionSpeechTranslationWorker {
     synthetic_translation: Option<SyntheticSpeechTranslation>,
 }
 impl ProductionSpeechTranslationWorker {
-    #[cfg(test)]
     fn active_key(&self) -> Option<SpeechTranslationJobKey> {
         self.player_active.as_ref().or(self.creature_active.as_ref()).map(|j| j.context.key())
     }
