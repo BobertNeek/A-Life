@@ -866,7 +866,7 @@ pub use thermal_contact_candidate::ThermalContactCandidate;
 mod eat_diagnostics;
 pub use eat_diagnostics::EatFailureReason;
 mod hands;
-pub use hands::{ActionPhase, GripTransfer, GripTransferKind};
+pub use hands::{ActionPhase, GripTransfer, GripTransferKind, EAT_INTERACTION_PROTOCOL};
 mod pressure_gates;
 pub use pressure_gates::{PressureGate, PressureGateActivation};
 mod inspection_panel;
@@ -6297,7 +6297,8 @@ impl HeadlessWorld {
     }
 
     /// Read-only eligibility for opt-in offline safe-food supervision. This
-    /// authorizes a real Eat preparation/meal opportunity, never consumption.
+    /// authorizes a real Eat bite/meal opportunity (including single-step
+    /// acquire-and-first-bite on loose reachable food), never free consumption.
     /// Perception and production decoder masks must still ground the label.
     pub fn safe_food_eat_is_available(&self, organism_id: OrganismId, target: WorldEntityId) -> bool {
         let Some(food) = self.objects.get(&target.raw()) else {
@@ -6446,77 +6447,35 @@ impl HeadlessWorld {
         }
         let agent_id = self.agent_entity_id(command.organism_id)?;
         if self.objects[&target.raw()].kind == WorldObjectKind::Food {
-            if let Some(preparation) = self.prepare_hands_on(command, agent_id, target, true)? {
-                return Ok(preparation);
-            }
+            return self.execute_eat_food(command, agent_id, target);
         }
         // Non-food attempts retain their ordinary reachable contact and hazard
         // consequences, without acquiring or releasing any possession.
         let Some(object) = self.objects.get(&target.raw()) else {
             return self.invalid_target(command, Some(target));
         };
-        if object.kind != WorldObjectKind::Food || object.consumed || object.carried_by != Some(command.organism_id) {
-            let consumed = object.consumed;
-            let kind = object.kind;
-            let hazard_pain = object.hazard_pain;
-            let touched = (!consumed).then_some(target).into_iter().collect();
-            let profile = if kind == WorldObjectKind::Hazard && !consumed {
-                OutcomeProfile::hazard(hazard_pain)
-            } else {
-                OutcomeProfile::missing_affordance()
-            };
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::MissingAffordance),
-                physical(
-                    if consumed { PhysicalContactKind::None } else { PhysicalContactKind::Touch },
-                    Some(target),
-                    Vec3f::ZERO,
-                    0.04,
-                )?,
-                profile,
-                touched,
-            );
-        }
-        let (fraction, finished) = self.island_bite(command.organism_id, target).unwrap_or((1., true));
-        let object = self.objects.get_mut(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let nutrition = object.nutrition;
-        let pain = object.hazard_pain;
-        let repair = object.ingested_repair_v1;
-        let taste = object.grounded_physical.chemical[2];
-        if finished {
-            object.consumed = true;
-            object.carried_by = None;
-            object.activity_hold = false;
-        }
-        self.ingestion_observations
-            .insert(command.organism_id.raw(), IngestionObservation { ingested_at: self.tick, taste });
-        if finished {
-            self.ecology.record_consumed(target, self.tick);
-            self.rebuild_ecology_metrics();
-        }
-        let mut profile = OutcomeProfile::food(nutrition * fraction, pain * fraction);
-        profile.body_event.ingested_repair_v1 = repair * fraction;
-        let mut result = self.finish_action(
+        let consumed = object.consumed;
+        let kind = object.kind;
+        let hazard_pain = object.hazard_pain;
+        let touched = (!consumed).then_some(target).into_iter().collect();
+        let profile = if kind == WorldObjectKind::Hazard && !consumed {
+            OutcomeProfile::hazard(hazard_pain)
+        } else {
+            OutcomeProfile::missing_affordance()
+        };
+        self.finish_action(
             command,
-            true,
-            None,
-            physical(PhysicalContactKind::Consumed, Some(target), Vec3f::ZERO, 0.03)?,
+            false,
+            Some(ReferenceActionFailure::MissingAffordance),
+            physical(
+                if consumed { PhysicalContactKind::None } else { PhysicalContactKind::Touch },
+                Some(target),
+                Vec3f::ZERO,
+                0.04,
+            )?,
             profile,
-            vec![target],
-        )?;
-        if finished {
-            result.grip_transfers.push(GripTransfer {
-                object: target,
-                previous_owner: Some(command.organism_id),
-                new_owner: None,
-                previous_position: target_position,
-                new_position: target_position,
-                kind: GripTransferKind::Consumed,
-            });
-        }
-        Ok(result)
+            touched,
+        )
     }
     fn execute_move_cached(
         &mut self,
@@ -7963,9 +7922,15 @@ impl crate::ActionLegalityChecker for HeadlessWorld {
             let Ok(agent) = self.agent_for(action.organism_id) else {
                 return crate::ActionLegality::BlockedByWorldState;
             };
+            let has_ingestion = self
+                .organism_registry
+                .get(action.organism_id)
+                .is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Ingestion) > 0.0);
             if object.kind != WorldObjectKind::Food
                 || object.consumed
+                || !has_ingestion
                 || !self.grab_target_is_legal(action.organism_id, agent.id, target)
+                || !self.activity_grip_available(action.organism_id, target)
                 || (object.carried_by != Some(action.organism_id) && !self.eat_can_pick_up(action.organism_id, target))
                 || !self.physical_contact_reachable(agent.position, object.position)
             {
@@ -9733,43 +9698,68 @@ mod eat_possession_tests {
     }
 
     #[test]
-    fn reachable_loose_food_eat_acquires_only_then_later_eat_consumes_same_target() {
+    fn reachable_loose_food_eat_acquires_and_takes_first_bite_atomically() {
         let (mut world, food) = world();
         let command = HeadlessWorldCommand::eat(ORGANISM, food).unwrap();
         let position_before = world.entity(food).unwrap().position;
-        let ecology_before = world.ecology.clone();
         assert_eq!(world.check_action(&command), ActionLegality::Legal);
-        let pickup = world.apply_command(&command).unwrap();
-        assert_eq!(pickup.command, command);
-        assert!(pickup.execution.succeeded);
-        assert_eq!(pickup.execution.physical.contact, PhysicalContactKind::Touch);
-        assert_eq!(pickup.execution.physical.target_entity, Some(food));
-        assert_eq!(pickup.execution.physical.displacement, Vec3f::ZERO);
-        assert_eq!(pickup.touched_entities, vec![food]);
-        assert_eq!(pickup.body_event.nutrition, 0.0);
-        assert_eq!(pickup.observation.homeostatic_delta.drives.hunger, 0.0);
-        assert_eq!(pickup.observation.frustration_delta.raw(), 0.0);
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM));
-        assert!(!world.entity(food).unwrap().consumed);
-        assert_eq!(world.entity(food).unwrap().nutrition, 0.6);
-        let grip = world.carry_grip(Vec3f::ZERO, 0.0);
-        assert_eq!(world.entity(food).unwrap().position, grip);
-        assert_eq!(world.entity(food).unwrap().grounded_physical.velocity, subtract(grip, position_before));
-        assert_eq!(world.ecology, ecology_before);
-        assert!(!world.ingestion_observations.contains_key(&ORGANISM.raw()));
-        world.advance_tick();
         let meal = world.apply_command(&command).unwrap();
         assert_eq!(meal.command, command);
         assert!(meal.execution.succeeded);
+        assert_eq!(meal.phase, ActionPhase::Completed);
         assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
         assert_eq!(meal.execution.physical.target_entity, Some(food));
+        assert_eq!(meal.execution.physical.displacement, Vec3f::ZERO);
+        assert_eq!(meal.execution.physical.energy_cost.raw(), 0.06);
+        assert_eq!(meal.touched_entities, vec![food]);
         assert_eq!(meal.body_event.nutrition, 0.6);
+        assert_eq!(meal.body_event.energy, 0.6 * 0.5 - 0.03);
+        assert_eq!(meal.observation.homeostatic_delta.drives.hunger, -0.6);
+        assert_eq!(meal.observation.frustration_delta.raw(), 0.0);
         assert!(world.entity(food).unwrap().consumed);
         assert_eq!(world.entity(food).unwrap().carried_by, None);
+        assert!(!world.entity(food).unwrap().activity_hold);
+        let grip = world.carry_grip(Vec3f::ZERO, 0.0);
+        assert_eq!(world.entity(food).unwrap().position, grip);
+        assert_eq!(world.entity(food).unwrap().grounded_physical.velocity, subtract(grip, position_before));
+        assert_eq!(meal.grip_transfers.len(), 2);
+        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
+        assert_eq!(meal.grip_transfers[0].previous_position, position_before);
+        assert_eq!(meal.grip_transfers[0].new_position, grip);
+        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
+        assert_eq!(meal.grip_transfers[1].previous_position, grip);
         assert!(world.ingestion_observations.contains_key(&ORGANISM.raw()));
+        world.advance_tick();
         let stale = world.apply_command(&command).unwrap();
         assert!(!stale.execution.succeeded);
+        assert_eq!(stale.phase, ActionPhase::Attempt);
         assert_eq!(stale.body_event.nutrition, 0.0);
+    }
+
+    #[test]
+    fn eat_rejects_remote_other_possession_and_nonfood_without_free_nutrition() {
+        let mut world = HeadlessScenarioBuilder::new(70_008)
+            .agent("learner", ORGANISM, Vec3f::ZERO)
+            .agent("peer", OrganismId(2), Vec3f::new(0.4, 0.0, 0.0))
+            .food("remote", Vec3f::new(EAT_RADIUS + 0.5, 0.0, 0.0), 0.6)
+            .food("peer-food", Vec3f::new(0.4, 0.0, 0.0), 0.6)
+            .build()
+            .unwrap();
+        let remote = world.entity_id("remote").unwrap();
+        let peer_food = world.entity_id("peer-food").unwrap();
+        let ball = world.spawn_toy("ball", Vec3f::new(0.5, 0.0, 0.0), true).unwrap();
+        assert_rejected(&mut world, remote);
+        // Held by another organism.
+        world.objects.get_mut(&peer_food.raw()).unwrap().carried_by = Some(OrganismId(2));
+        assert_rejected(&mut world, peer_food);
+        assert_eq!(world.entity(peer_food).unwrap().carried_by, Some(OrganismId(2)));
+        // Non-food cannot be eaten or acquired by Eat.
+        let eat_ball = HeadlessWorldCommand::eat(ORGANISM, ball).unwrap();
+        assert_eq!(world.check_action(&eat_ball), ActionLegality::BlockedByWorldState);
+        let nonfood = world.apply_command(&eat_ball).unwrap();
+        assert!(!nonfood.execution.succeeded);
+        assert_eq!(nonfood.body_event.nutrition, 0.0);
+        assert_eq!(world.entity(ball).unwrap().carried_by, None);
     }
 
     #[test]
@@ -9800,7 +9790,8 @@ mod eat_possession_tests {
         world.objects.get_mut(&food.raw()).unwrap().hazard_pain = 0.3;
         assert_rejected(&mut world, food);
         // A genuine body turn to the unobstructed lateral target resolves the
-        // grip path. Contact alone is not evidence of hand clearance.
+        // grip path. Eating then acquires and takes the first normal bite with
+        // ordinary proportional nutrition and harm.
         let turn =
             HeadlessWorldCommand::structured(ORGANISM, HeadlessActionIds::TURN_LEFT, ActionKind::Look, None, None)
                 .unwrap();
@@ -9808,9 +9799,17 @@ mod eat_possession_tests {
             assert!(world.apply_command(&turn).unwrap().execution.succeeded);
             world.advance_tick();
         }
-        let pickup = world.apply_command(&HeadlessWorldCommand::eat(ORGANISM, food).unwrap()).unwrap();
-        assert!(pickup.execution.succeeded);
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM));
+        let meal = world.apply_command(&HeadlessWorldCommand::eat(ORGANISM, food).unwrap()).unwrap();
+        assert!(meal.execution.succeeded);
+        assert_eq!(meal.phase, ActionPhase::Completed);
+        assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
+        assert_eq!(meal.body_event.nutrition, 0.6);
+        assert_eq!(meal.body_event.damage, 0.3);
+        assert!(world.entity(food).unwrap().consumed);
+        assert_eq!(world.entity(food).unwrap().carried_by, None);
+        assert_eq!(meal.grip_transfers.len(), 2);
+        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
+        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
     }
 }
 

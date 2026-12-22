@@ -317,6 +317,8 @@ impl IndividualSurvival {
 pub struct GenerationalSurvivorReport {
     pub schema: String,
     pub schema_version: u16,
+    #[serde(default)]
+    pub eat_interaction_protocol: Option<String>,
     pub execution_backend: String,
     pub hardware: serde_json::Value,
     pub checkpoint_path: String,
@@ -1064,6 +1066,7 @@ impl CohortTracker {
         GenerationalSurvivorReport {
             schema: GENERATIONAL_SURVIVOR_SCHEMA.to_string(),
             schema_version: GENERATIONAL_SURVIVOR_SCHEMA_VERSION,
+            eat_interaction_protocol: Some(alife_world::EAT_INTERACTION_PROTOCOL.to_string()),
             execution_backend: config.backend.as_str().to_string(),
             hardware,
             checkpoint_path: config.checkpoint_path.display().to_string(),

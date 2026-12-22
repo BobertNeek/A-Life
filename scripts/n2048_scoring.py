@@ -2,7 +2,7 @@
 from fractions import Fraction
 import math
 
-from n2048_rooms import MAZES, SWITCH
+from n2048_rooms import EAT_INTERACTION_PROTOCOL, MAZES, SWITCH
 
 # Each row has the same denominator on every run, including short screens.
 REFLEX = dict(eat=4, flinch=4, rest=3, shelter=2, company=2, hunger_signal=2,
@@ -61,7 +61,9 @@ def picked(row, slot):
 
 
 def acquisitions(row):
-    # These single-actor rooms also allow an ordinary pickup during ingestion.
+    # Single-actor custody events: explicit Grab (or Play on a mobile ball)
+    # leaves the item held; single-bite Eat consumes immediately without
+    # awarding Grab/carry custody.
     for i, frame in enumerate(row["interval_observations"]):
         for obj in frame["after"]["objects"]:
             if obj["carrier"] is not None:
@@ -289,6 +291,7 @@ def score(trials, qualify):
         sections[name] = dict(earned=float(sum(points[k] for k in measured)) if measured else None,
                               measured=sum(skills[k] for k in measured), possible=sum(skills.values()))
     return dict(benchmark="n2048-survival-v1", qualification=qualify, deployment_ready=ready,
+                eat_interaction_protocol=EAT_INTERACTION_PROTOCOL,
                 island_revision=ISLAND_REVISION if sections["island"]["measured"] else None,
                 mutations_disabled=True if sections["island"]["measured"] else None,
                 score=100 if ready else min(99.99, round(float(total), 4)),

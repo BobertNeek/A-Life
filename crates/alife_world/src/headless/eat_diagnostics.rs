@@ -99,7 +99,9 @@ impl HeadlessWorld {
         let agent_is_live = !agent.consumed && record.is_none_or(|record| record.lifecycle().is_alive());
         let has_manipulation_effector =
             record.is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0);
-        if !agent_is_live || !has_manipulation_effector {
+        let has_ingestion_effector =
+            record.is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Ingestion) > 0.0);
+        if !agent_is_live || !has_manipulation_effector || !has_ingestion_effector {
             return EatFailureReason::CapabilityUnavailable;
         }
         if self.player_held_object() == Some(target) {

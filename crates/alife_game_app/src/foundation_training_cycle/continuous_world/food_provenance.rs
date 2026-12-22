@@ -124,4 +124,79 @@ impl MealProvenanceSummary {
     }
 }
 
-pub(super) const SCOPE: &str = "Exact-target nourishing meals only; last observed acquisition linked through contiguous captured ownership, including Eat pickup. Cue emission is not hearing; addressed teacher food/eat tokens are not target-grounded. Prior session assistance is temporal association, not causal attribution. History survives PPO windows and same-entity regrowth, but starts unknown before this collector session/restart; no-observed assistance is not independence. Tick ranges end at meal outcome; categories include captured bootstrap unless explicitly trained.";
+pub(super) const SCOPE: &str = "Exact-target nourishing meals only; last observed acquisition linked through contiguous captured ownership, including same-tick Eat acquire-and-first-bite (acquisition_to_meal_ticks is 0 on simultaneous acquire-and-bite; protocol single_eat_acquire_first_bite_v1). Cue emission is not hearing; addressed teacher food/eat tokens are not target-grounded. Prior session assistance is temporal association, not causal attribution. History survives PPO windows and same-entity regrowth, but starts unknown before this collector session/restart; no-observed assistance is not independence. Tick ranges end at meal outcome; categories include captured bootstrap unless explicitly trained.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::foundation_training::food_outcome::FoodOwnershipSnapshot;
+    use alife_core::{OrganismId, Tick, WorldEntityId};
+
+    #[test]
+    fn same_tick_eat_acquire_and_bite_records_zero_tick_eat_provenance_and_preserves_multi_bite_link() {
+        let (org, target) = (OrganismId(1), WorldEntityId(2));
+        let unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: false });
+        let held = Some(FoodOwnershipSnapshot { owner: Some(org), consumed: false });
+        let consumed = Some(FoodOwnershipSnapshot { owner: None, consumed: true });
+
+        // Single-bite simultaneous acquire + consume.
+        let mut single = FoodMealProvenance::default();
+        let link = single
+            .observe(
+                FoodOutcomeObservation {
+                    organism: org,
+                    target,
+                    decision_tick: Tick(10),
+                    outcome_tick: Tick(11),
+                    before: unheld,
+                    after: consumed,
+                },
+                FoodOutcomeEvents { acquisition: Some(FoodAcquisitionKind::Eat), nourished: true },
+                None,
+            )
+            .expect("single-step Eat must produce meal provenance");
+        let mut summary = MealProvenanceSummary::default();
+        summary.observe(link);
+        assert_eq!(summary.eat_acquired.meals, 1);
+        assert_eq!(summary.grab_acquired.meals, 0);
+        assert_eq!(summary.eat_acquired.acquisition_to_meal_ticks.min, Some(0));
+        assert_eq!(summary.eat_acquired.acquisition_to_meal_ticks.max, Some(0));
+
+        // Multi-bite Eat: bite 1 acquires+nourishes at tick 21, bite 2 nourishes at tick 22 linked to tick 21.
+        let mut multi = FoodMealProvenance::default();
+        let m1 = multi
+            .observe(
+                FoodOutcomeObservation {
+                    organism: org,
+                    target,
+                    decision_tick: Tick(20),
+                    outcome_tick: Tick(21),
+                    before: unheld,
+                    after: held,
+                },
+                FoodOutcomeEvents { acquisition: Some(FoodAcquisitionKind::Eat), nourished: true },
+                None,
+            )
+            .unwrap();
+        let m2 = multi
+            .observe(
+                FoodOutcomeObservation {
+                    organism: org,
+                    target,
+                    decision_tick: Tick(21),
+                    outcome_tick: Tick(22),
+                    before: held,
+                    after: consumed,
+                },
+                FoodOutcomeEvents { acquisition: None, nourished: true },
+                None,
+            )
+            .unwrap();
+        let mut multi_sum = MealProvenanceSummary::default();
+        multi_sum.observe(m1);
+        multi_sum.observe(m2);
+        assert_eq!(multi_sum.eat_acquired.meals, 2);
+        assert_eq!(multi_sum.eat_acquired.acquisition_to_meal_ticks.min, Some(0));
+        assert_eq!(multi_sum.eat_acquired.acquisition_to_meal_ticks.max, Some(1));
+    }
+}

@@ -3,7 +3,7 @@ import unittest
 from fractions import Fraction
 
 from compare_island_hatching import summarize
-from n2048_rooms import side_rooms
+from n2048_rooms import EAT_INTERACTION_PROTOCOL, ROOM_REVISION, side_rooms
 from n2048_scoring import (DEV_SEEDS, FULL_TICKS, ISLAND_REVISION, PRIVATE_TRIALS, REFLEX, TRANSFER,
                             SCREEN_TICKS, grade_island, maze, meal, picked, release, score,
                             selective_response, requested, named)
@@ -105,6 +105,27 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(requested(row, "meal", 1))
         food["carrier"], toy["carrier"] = None, 3
         self.assertFalse(requested(row, "meal", 1))
+        # Single-step Eat consumes single-bite food without leaving held custody:
+        # never award Grab/"get" credit for Eat.
+        eaten_food = dict(slot="meal", id=11, carrier=None, consumed=True)
+        untouched_toy = dict(slot="toy", id=12, carrier=None, consumed=False)
+        eaten_row = dict(
+            alive_at_end=True,
+            decision_traces=[dict(heard_player_tokens=[9, 1])],
+            interval_observations=[dict(
+                before=dict(objects=[dict(slot="meal", id=11, carrier=None, consumed=False), untouched_toy]),
+                after=dict(objects=[eaten_food, untouched_toy]),
+                channels=[dict(action=210, succeeded=True, nutrition=0.65, target=11)],
+            )],
+        )
+        self.assertFalse(requested(eaten_row, "meal", 1))
+        self.assertTrue(meal(eaten_row, "meal"))
+
+    def test_eat_protocol_and_room_revision_are_explicit(self):
+        self.assertEqual(ROOM_REVISION, 5)
+        self.assertEqual(EAT_INTERACTION_PROTOCOL, "single_eat_acquire_first_bite_v1")
+        public = score([run(seed) for seed in DEV_SEEDS], False)
+        self.assertEqual(public["eat_interaction_protocol"], EAT_INTERACTION_PROTOCOL)
 
     def test_full_score_requires_complete_and_independent_evidence(self):
         dev = [run(seed, SCREEN_TICKS) for seed in DEV_SEEDS]

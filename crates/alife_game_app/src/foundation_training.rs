@@ -1386,6 +1386,7 @@ fn run_pilot(output: &Path, seed: u64, founder: u64, ticks: usize, o: Opts) -> R
     let started = Instant::now();
     let mut steps = Vec::with_capacity(ticks);
     let mut held_frames = Vec::new();
+    let mut care_before = BTreeMap::new();
     let care_sub = sc.care_food_subject();
     let mut grab_acqs = Vec::new();
     let food_sub = sc.food_subject(sl, learner);
@@ -1404,8 +1405,12 @@ fn run_pilot(output: &Path, seed: u64, founder: u64, ticks: usize, o: Opts) -> R
             }
         }
         let r_before = reloc.as_mut().map(|c| c.before_step(rt.world_mut())).transpose()?;
-        if care_sub.is_some_and(|s| s.is_held(rt.world())) {
-            held_frames.push(rt.world().tick().raw());
+        if let Some(s) = care_sub {
+            let own = s.ownership(rt.world());
+            care_before.insert(rt.world().tick().raw(), own);
+            if s.is_held(rt.world()) {
+                held_frames.push(rt.world().tick().raw());
+            }
         }
         let g_before =
             sc.grab_food_setup.as_ref().and_then(|s| crate::foundation_grab_food::food_ownership(rt.world(), s.target));
@@ -1535,7 +1540,9 @@ fn run_pilot(output: &Path, seed: u64, founder: u64, ticks: usize, o: Opts) -> R
     let cue_frames = steps.iter().filter(|s| heard_foundation_teacher_cue(&s.frame, &sc.teacher_cue_tokens)).count();
     let held_cons = steps
         .iter()
-        .filter(|s| care_sub.is_some_and(|sub| sub.step_consumed(s, held_frames.contains(&s.frame.tick().raw()))))
+        .filter(|s| {
+            care_sub.is_some_and(|sub| sub.step_consumed(s, care_before.get(&s.frame.tick().raw()).copied().flatten()))
+        })
         .count();
     let exp_fam = vocab_family(v_u32);
     let vocab_acts = steps
@@ -1796,14 +1803,13 @@ pub(crate) fn teacher_step_consumed(step: &Step) -> bool {
 pub(crate) fn outcome_consumed(outcome: &PostActionOutcome) -> bool {
     outcome_has_contact(outcome, None, Contact::Consumed)
 }
-fn held_food_action_consumed(
+fn food_eat_action_nourished(
     a: &ActionCommand,
     b: Option<&MotorCommandBundle>,
     o: &PostActionOutcome,
     t: WorldEntityId,
-    held_before: bool,
 ) -> bool {
-    held_before && selected_eat_consumed(a, b, o, t) && o.measured_physiology.is_some_and(held_food_body_benefit)
+    selected_eat_consumed(a, b, o, t) && o.measured_physiology.is_some_and(held_food_body_benefit)
 }
 fn selected_eat_consumed(
     a: &ActionCommand,
@@ -1921,17 +1927,20 @@ pub(crate) struct FoundationScenarioSetup {
 pub(crate) struct FoundationCareFoodSubject {
     organism: OrganismId,
     target: WorldEntityId,
+    require_held_before: bool,
 }
 
 impl FoundationScenarioSetup {
     pub(crate) fn care_food_subject(&self) -> Option<FoundationCareFoodSubject> {
         self.held_food_setup
             .as_ref()
-            .map(|s| FoundationCareFoodSubject { organism: s.organism, target: s.target })
+            .map(|s| FoundationCareFoodSubject { organism: s.organism, target: s.target, require_held_before: true })
             .or_else(|| {
-                self.reachable_food_setup
-                    .as_ref()
-                    .map(|s| FoundationCareFoodSubject { organism: s.organism, target: s.target })
+                self.reachable_food_setup.as_ref().map(|s| FoundationCareFoodSubject {
+                    organism: s.organism,
+                    target: s.target,
+                    require_held_before: false,
+                })
             })
     }
     fn food_setup_org(&self, lesson: Option<Lesson>) -> Option<OrganismId> {
@@ -1953,13 +1962,22 @@ impl FoundationCareFoodSubject {
     pub(crate) fn is_held(self, w: &HeadlessWorld) -> bool {
         w.entity(self.target).is_some_and(|f| f.carried_by == Some(self.organism) && !f.consumed)
     }
-    pub(crate) fn step_consumed(self, s: &Step, held_before: bool) -> bool {
+    pub(crate) fn ownership(self, w: &HeadlessWorld) -> Option<FoodOwnershipSnapshot> {
+        food_outcome::ownership(w, self.target)
+    }
+    pub(crate) fn step_consumed(self, s: &Step, before: Option<FoodOwnershipSnapshot>) -> bool {
         let (a, b, o) = (&s.patch.decision().selected_action, s.patch.selected_bundle(), s.patch.outcome());
-        s.frame.organism_id() == self.organism
+        let eligible_before = if self.require_held_before {
+            before == Some(FoodOwnershipSnapshot { owner: Some(self.organism), consumed: false })
+        } else {
+            before.is_some_and(|f| !f.consumed && f.owner.is_none_or(|owner| owner == self.organism))
+        };
+        eligible_before
+            && s.frame.organism_id() == self.organism
             && a.organism_id == self.organism
             && o.organism_id == self.organism
             && b.is_none_or(|b| b.organism_id == self.organism)
-            && held_food_action_consumed(a, b, o, self.target, held_before)
+            && food_eat_action_nourished(a, b, o, self.target)
     }
 }
 

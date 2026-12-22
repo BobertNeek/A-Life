@@ -94,17 +94,44 @@ mod tests {
         let position = world.agent_for(founder).unwrap().position;
         let fruit = world.spawn_player_food(position, FoodVariety::HoneyMelon).unwrap();
         let eat = HeadlessWorldCommand::eat(founder, fruit).unwrap();
-        assert!(world.apply_command(&eat).unwrap().execution.succeeded);
-        assert_eq!(world.island_food(fruit).unwrap().bites_left, 3);
-        for left in [2, 1, 0] {
+        for (index, left) in [2, 1, 0].into_iter().enumerate() {
             let result = world.apply_command(&eat).unwrap();
             assert!(result.execution.succeeded);
+            assert_eq!(result.phase, ActionPhase::Completed);
+            assert_eq!(result.execution.physical.contact, PhysicalContactKind::Consumed);
+            assert_eq!(result.execution.physical.energy_cost.raw(), if index == 0 { 0.06 } else { 0.03 });
+            assert!((result.body_event.nutrition - FoodVariety::HoneyMelon.nutrition() / 3.0).abs() < 1e-6);
             assert_eq!(world.island_food(fruit).unwrap().bites_left, left);
             let object = world.entity(fruit).unwrap();
             assert_eq!(object.carried_by, (left > 0).then_some(founder));
             assert_eq!(object.consumed, left == 0);
+            if index == 0 {
+                assert_eq!(result.grip_transfers.len(), 1);
+                assert_eq!(result.grip_transfers[0].kind, GripTransferKind::Acquired);
+                assert!(object.activity_hold);
+            } else if left == 0 {
+                assert_eq!(result.grip_transfers.len(), 1);
+                assert_eq!(result.grip_transfers[0].kind, GripTransferKind::Consumed);
+                assert!(!object.activity_hold);
+            } else {
+                assert!(result.grip_transfers.is_empty());
+            }
             world = via_json(&world);
         }
+        let stale = world.apply_command(&eat).unwrap();
+        assert!(!stale.execution.succeeded);
+        assert_eq!(stale.body_event.nutrition, 0.0);
+        // Explicit Grab on a fresh loose HoneyMelon still carries without biting.
+        let second = world.spawn_player_food(position, FoodVariety::HoneyMelon).unwrap();
+        let grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(second), None)
+            .unwrap();
+        let grabbed = world.apply_command(&grab).unwrap();
+        assert!(grabbed.execution.succeeded);
+        assert_eq!(grabbed.execution.physical.contact, PhysicalContactKind::Touch);
+        assert_eq!(grabbed.body_event.nutrition, 0.0);
+        assert_eq!(world.island_food(second).unwrap().bites_left, 3);
+        assert_eq!(world.entity(second).unwrap().carried_by, Some(founder));
+        assert!(!world.entity(second).unwrap().activity_hold);
     }
     fn terrain_pos(world: &HeadlessWorld, x: f32, z: f32) -> Vec3f {
         let y = world.terrain.as_ref().unwrap().surface().height(x, z).unwrap();
@@ -695,6 +722,14 @@ impl HeadlessWorld {
             }
         }
         Ok(())
+    }
+    pub(super) fn island_bite_preview(&self, target: WorldEntityId) -> Option<(f32, bool)> {
+        let life = self.island_life.as_ref()?;
+        let food = life.foods.get(&target.raw())?;
+        let recipe = food.visible_variety().recipe();
+        let fraction = 1.0 / f32::from(recipe.bites);
+        let bites_left = food.bites_left.saturating_sub(1);
+        Some((fraction, bites_left == 0))
     }
     pub(super) fn island_bite(&mut self, organism: OrganismId, target: WorldEntityId) -> Option<(f32, bool)> {
         let life = self.island_life.as_mut()?;

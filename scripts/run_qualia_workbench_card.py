@@ -60,7 +60,7 @@ def case_feedback(case, row):
             if "paid_meal_ticks" not in target:
                 raise ValueError(f"{name} is missing native custody and meal timing")
             acquired = target["first_ownership_tick"]
-            yes = acquired is not None and any(int(acquired) < int(t) for t in target["paid_meal_ticks"])
+            yes = acquired is not None and any(int(acquired) <= int(t) for t in target["paid_meal_ticks"])
         elif atom == "maze:formal":
             yes = nav["first_traversal_tick"] is not None and not nav["maze_route_invalid"]
         elif atom == "care:alive":

@@ -316,7 +316,7 @@ impl RelocatedFoodCollector {
                 .nourished_meal_rows
                 .iter()
                 .filter(in_w)
-                .filter(|m| r.acquisition_rows.iter().any(|a| *a >= ev.row && a < *m))
+                .filter(|m| r.acquisition_rows.iter().any(|a| *a >= ev.row && *a <= **m))
                 .count();
             done = meal > 0 && pre > 0 && post > 0;
         }

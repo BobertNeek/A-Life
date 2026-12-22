@@ -119,7 +119,7 @@ def room_outcome(case, opening, row, variant, budget):
     food = meals.get(target, {})
     ownership = food.get("first_ownership_tick")
     consumed = ownership is not None and any(
-        int(t) > int(ownership) for t in food.get("paid_meal_ticks", ())
+        int(t) >= int(ownership) for t in food.get("paid_meal_ticks", ())
     )
     if case == "nav-flat":
         a, b = nav_milestones(opening, frames, objects["baffle"], observations)

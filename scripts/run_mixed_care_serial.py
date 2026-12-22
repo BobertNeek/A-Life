@@ -471,8 +471,17 @@ def validate_food_relocation(receipt):
         for name in ("ordinary_acquisition", "nourished_meal"):
             require(type(trace.get(name)) is bool, "missing exact food outcome flag")
         if trace["ordinary_acquisition"]:
-            require(before == {"owner": None, "consumed": False} and
-                    after == {"owner": organism, "consumed": False} and selected((210, 211), "Touch"),
+            grab_or_legacy = (
+                before == {"owner": None, "consumed": False} and
+                after == {"owner": organism, "consumed": False} and
+                selected((210, 211), "Touch")
+            )
+            single_step_eat = (
+                before == {"owner": None, "consumed": False} and
+                after in ({"owner": organism, "consumed": False}, {"owner": None, "consumed": True}) and
+                selected((210,), "Consumed")
+            )
+            require(grab_or_legacy or single_step_eat,
                     "acquisition requires the learner's actual food pickup")
             acquisitions.append(index)
         if trace["nourished_meal"]:
@@ -481,7 +490,8 @@ def validate_food_relocation(receipt):
                     for phase in ("before", "after")]
             require(all(type(physiology.get(key)) in (int, float) and math.isfinite(physiology[key]) for key in keys),
                     "nourishment requires measured physiology")
-            require(before == {"owner": organism, "consumed": False} and after is not None and after["consumed"] and
+            require(before in ({"owner": organism, "consumed": False}, {"owner": None, "consumed": False}) and
+                    after in ({"owner": None, "consumed": True}, {"owner": organism, "consumed": False}) and
                     selected((210,), "Consumed") and
                     (physiology["after_energy"] > physiology["before_energy"] or
                      physiology["after_hunger"] < physiology["before_hunger"]) and
@@ -505,7 +515,7 @@ def validate_food_relocation(receipt):
     integer(outcome.get("consumption_events"), len(meals), captured)
     integer(outcome.get("explicit_grab_acquisition_events"), 0, len(acquisitions))
     post_acquisitions = sum(first <= row < trained for row in acquisitions) if event is not None else 0
-    post_meals = sum(first <= row < trained and any(first <= acquisition < row for acquisition in acquisitions)
+    post_meals = sum(first <= row < trained and any(first <= acquisition <= row for acquisition in acquisitions)
                      for row in meals) if event is not None else 0
     require(evidence.get("trained_post_relocation_acquisitions") == post_acquisitions and
             evidence.get("trained_post_relocation_nourished_meals") == post_meals and

@@ -1296,11 +1296,6 @@ impl RoomRun {
         let tick = self.room.world.tick();
         for (&id, (_, _, food)) in &mut self.acc.food {
             let (before, after) = (self.acc.ownership[&id], ownership(&self.room.world, WorldEntityId(id)));
-            if before.is_some_and(|o| o.owner != Some(self.room.actor))
-                && after.is_some_and(|o| o.owner == Some(self.room.actor))
-            {
-                self.acc.first_ownership.entry(id).or_insert(DecimalU64(tick.raw()));
-            }
             let obs = FoodOutcomeObservation {
                 organism: self.room.actor,
                 target: WorldEntityId(id),
@@ -1310,6 +1305,12 @@ impl RoomRun {
                 after,
             };
             let events = food.observe(obs, &ev.patch);
+            if events.acquisition.is_some()
+                || (before.is_some_and(|o| o.owner != Some(self.room.actor))
+                    && after.is_some_and(|o| o.owner == Some(self.room.actor)))
+            {
+                self.acc.first_ownership.entry(id).or_insert(DecimalU64(tick.raw()));
+            }
             if events.nourished
                 && channels.iter().filter_map(|c| c.execution_evidence).any(|e| {
                     e.succeeded

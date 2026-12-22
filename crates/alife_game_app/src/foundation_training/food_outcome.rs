@@ -178,47 +178,303 @@ impl FoundationFoodOutcome {
     ) -> FoodOutcomeEvents {
         let mut ev = FoodOutcomeEvents::default();
         let touch = |p: &PhysicalActionOutcome| p.target_entity == Some(self.target) && p.contact == Ct::Touch;
-        let acq = if let Some(b) = d.selected_bundle.as_ref() {
-            b.channels
-                .iter()
-                .find(|c| {
-                    c.channel == Chan::Manipulation
-                        && matches!(c.primitive, Id::EAT | Id::GRAB)
-                        && c.target.and_then(|t| t.entity) == Some(self.target)
-                        && o.joint.as_ref().is_some_and(|j| {
-                            j.channel_outcomes.iter().any(|ch| ch.channel == c.channel && touch(&ch.physical))
-                        })
-                })
-                .map(|c| c.primitive)
+        let grab_touch = if let Some(b) = d.selected_bundle.as_ref() {
+            b.channels.iter().any(|c| {
+                c.channel == Chan::Manipulation
+                    && c.primitive == Id::GRAB
+                    && c.target.and_then(|t| t.entity) == Some(self.target)
+                    && o.joint
+                        .as_ref()
+                        .is_some_and(|j| j.channel_outcomes.iter().any(|ch| ch.channel == c.channel && touch(&ch.physical)))
+            })
         } else {
-            (matches!(d.selected_action.action_id, Id::EAT | Id::GRAB)
+            d.selected_action.action_id == Id::GRAB
                 && d.selected_action.target_entity == Some(self.target)
-                && touch(&o.physical))
-            .then_some(d.selected_action.action_id)
+                && touch(&o.physical)
         };
+        let bnd = d.selected_bundle.as_ref();
+        let eat_consumed = super::selected_eat_consumed(&d.selected_action, bnd, o, self.target);
         let unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: false });
         let held = Some(FoodOwnershipSnapshot { owner: Some(self.organism), consumed: false });
-        if obs.before == unheld && obs.after == held && acq.is_some() {
+        let consumed_unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: true });
+        if obs.before == unheld && (obs.after == held || obs.after == consumed_unheld) && eat_consumed {
             self.ordinary_acquisition_events += 1;
-            ev.acquisition =
-                Some(if acq == Some(Id::EAT) { FoodAcquisitionKind::Eat } else { FoodAcquisitionKind::Grab });
+            ev.acquisition = Some(FoodAcquisitionKind::Eat);
+        } else if obs.before == unheld && obs.after == held && grab_touch {
+            self.ordinary_acquisition_events += 1;
+            ev.acquisition = Some(FoodAcquisitionKind::Grab);
         }
-        let bnd = d.selected_bundle.as_ref();
-        if obs.after.is_some_and(|f| f.consumed)
-            && super::selected_eat_consumed(&d.selected_action, bnd, o, self.target)
-        {
+        let legal_before = obs.before == unheld || obs.before == held;
+        let legal_after = obs.after == consumed_unheld || obs.after == held;
+        if legal_before && legal_after && eat_consumed {
             self.consumption_events += 1;
-            if super::held_food_action_consumed(
-                &d.selected_action,
-                bnd,
-                o,
-                self.target,
-                obs.held_before() == Some(true),
-            ) {
+            if super::food_eat_action_nourished(&d.selected_action, bnd, o, self.target) {
                 self.nourished_meal_events += 1;
                 ev.nourished = true;
             }
         }
         ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alife_core::{
+        ActionCommand, ActionKind, ActionTarget, BiochemistryState, BodyEventDelta, BrainCapacityClass,
+        ChannelCommand, ChannelPhysicalOutcome, Confidence, CreatureGenome, DecisionSnapshot, DurationTicks,
+        ExperiencePatch, ExperienceSequenceId, FoundationGeneticIdentity, Intensity, JointPhysicalOutcome,
+        MeasuredPhysiologyTransition, MotorCommandBundle, NormalizedScalar, PostActionOutcome,
+        PreActionObservation, ReferenceOutcomeObservation, SensorProfile, SignedValence, Vec3f,
+    };
+    use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
+
+    fn sealed_patch(
+        org: OrganismId,
+        target: WorldEntityId,
+        primitive: alife_core::ActionId,
+        contact: Ct,
+        nutrition: f32,
+        damage: f32,
+        tick: u64,
+    ) -> ExperiencePatch {
+        let mut world = HeadlessScenarioBuilder::new(88_001)
+            .agent("a", org, Vec3f::ZERO)
+            .food("f", Vec3f::new(0.5, 0.0, 0.0), 0.6)
+            .build()
+            .unwrap();
+        let agent = world.entity_id("a").unwrap();
+        let genome = CreatureGenome::early_mammal_founder(
+            88_001,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let mut bio_before = BiochemistryState::new(&phenotype, Tick::new(tick)).unwrap();
+        // Ensure hunger > 0 and energy < 1 so eating produces measurable benefit.
+        let hungry = BodyEventDelta { energy: -0.25, ..BodyEventDelta::zero() };
+        bio_before = bio_before.advance(Tick::new(tick), hungry, &phenotype).unwrap();
+        let record = WorldOrganismRecord::new(org, agent, genome, phenotype.clone(), bio_before, Tick::ZERO).unwrap();
+        world.register_organism_record(record).unwrap();
+        let frame = world
+            .perception_frame(org, Tick::new(tick), SensorProfile::GroundedObjectSlotsV1, bio_before.homeostasis)
+            .unwrap();
+        let action = ActionCommand::structured(
+            org,
+            primitive,
+            if primitive == Id::GRAB { ActionKind::Hold } else { ActionKind::Interact },
+            ActionTarget::new(Some(target), None),
+            Intensity::new(1.0).unwrap(),
+            DurationTicks::new(1),
+            Confidence::new(1.0).unwrap(),
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ch = ChannelCommand::new(
+            Chan::Manipulation,
+            primitive,
+            Some(ActionTarget::new(Some(target), None)),
+            Vec3f::ZERO,
+            Intensity::new(1.0).unwrap(),
+            DurationTicks::new(1),
+            0.0,
+            Confidence::new(1.0).unwrap(),
+            0,
+        )
+        .unwrap();
+        let bundle = MotorCommandBundle::new(org, ExperienceSequenceId(tick + 1), Tick::new(tick), vec![ch]).unwrap();
+        let decision = DecisionSnapshot::new(
+            org,
+            ExperienceSequenceId(tick + 1),
+            Tick::new(tick),
+            frame.frame_digest(),
+            action,
+            alife_core::PolicyBackend::ReferenceHost,
+            0,
+            None,
+        )
+        .unwrap()
+        .with_selected_bundle(bundle)
+        .unwrap();
+        let energy = (nutrition * 0.5 - damage * 0.25 - 0.03).clamp(-1.0, 1.0);
+        let body_event = BodyEventDelta { energy, nutrition, damage, ..BodyEventDelta::zero() };
+        let bio_after = bio_before.advance(Tick::new(tick + 1), body_event, &phenotype).unwrap();
+        let physical = PhysicalActionOutcome {
+            contact,
+            target_entity: Some(target),
+            displacement: Vec3f::ZERO,
+            collision_normal: None,
+            energy_cost: NormalizedScalar::new(0.06).unwrap(),
+        };
+        let joint = JointPhysicalOutcome::new(physical, Vec::new())
+            .unwrap()
+            .with_channel_outcomes(vec![ChannelPhysicalOutcome::new(Chan::Manipulation, physical)
+                .unwrap()
+                .with_execution_evidence(
+                    alife_core::ExecutedChannelEvidenceV1::new(primitive, Some(target), true, body_event).unwrap(),
+                )
+                .unwrap()])
+            .unwrap();
+        let obs = ReferenceOutcomeObservation::new(
+            true,
+            alife_core::HomeostaticDelta::zero(),
+            SignedValence::ZERO,
+            NormalizedScalar::ZERO,
+            NormalizedScalar::new(damage).unwrap(),
+            SignedValence::new(energy).unwrap(),
+            NormalizedScalar::ZERO,
+        )
+        .unwrap();
+        let outcome = PostActionOutcome::new(
+            org,
+            ExperienceSequenceId(tick + 1),
+            Tick::new(tick + 1),
+            true,
+            None,
+            physical,
+            obs,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_joint(joint)
+        .unwrap()
+        .with_measured_physiology(MeasuredPhysiologyTransition::from_biochemistry(&bio_before, &bio_after).unwrap())
+        .unwrap();
+        let pre = PreActionObservation::new(frame).unwrap();
+        let mut patch = ExperiencePatch::new_pending(pre, decision).unwrap();
+        patch.seal(outcome).unwrap();
+        patch
+    }
+
+    #[test]
+    fn single_step_eat_records_simultaneous_eat_acquisition_and_meal_without_grab_credit() {
+        let (org, target) = (OrganismId(1), WorldEntityId(2));
+        let unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: false });
+        let consumed = Some(FoodOwnershipSnapshot { owner: None, consumed: true });
+        let patch = sealed_patch(org, target, Id::EAT, Ct::Consumed, 0.6, 0.0, 0);
+        let mut outcome = FoundationFoodOutcome::new(org, target);
+        let ev = outcome.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(0),
+                outcome_tick: Tick(1),
+                before: unheld,
+                after: consumed,
+            },
+            &patch,
+        );
+        assert_eq!(ev.acquisition, Some(FoodAcquisitionKind::Eat));
+        assert!(ev.nourished);
+        assert_eq!(outcome.explicit_grab_acquisition_events, 0);
+        assert_eq!(outcome.ordinary_acquisition_events, 1);
+        assert_eq!(outcome.consumption_events, 1);
+        assert_eq!(outcome.nourished_meal_events, 1);
+    }
+
+    #[test]
+    fn multi_bite_eat_acquires_once_and_nourishes_on_each_bite() {
+        let (org, target) = (OrganismId(1), WorldEntityId(2));
+        let unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: false });
+        let held = Some(FoodOwnershipSnapshot { owner: Some(org), consumed: false });
+        let consumed = Some(FoodOwnershipSnapshot { owner: None, consumed: true });
+        let mut outcome = FoundationFoodOutcome::new(org, target);
+        // Bite 1: unheld -> held (acquires AND nourishes).
+        let p0 = sealed_patch(org, target, Id::EAT, Ct::Consumed, 0.28, 0.0, 0);
+        let ev0 = outcome.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(0),
+                outcome_tick: Tick(1),
+                before: unheld,
+                after: held,
+            },
+            &p0,
+        );
+        assert_eq!(ev0.acquisition, Some(FoodAcquisitionKind::Eat));
+        assert!(ev0.nourished);
+        // Bite 2: held -> held (no second acquisition, nourishes).
+        let p1 = sealed_patch(org, target, Id::EAT, Ct::Consumed, 0.28, 0.0, 1);
+        let ev1 = outcome.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(1),
+                outcome_tick: Tick(2),
+                before: held,
+                after: held,
+            },
+            &p1,
+        );
+        assert_eq!(ev1.acquisition, None);
+        assert!(ev1.nourished);
+        // Bite 3: held -> consumed (final bite, no second acquisition, nourishes).
+        let p2 = sealed_patch(org, target, Id::EAT, Ct::Consumed, 0.28, 0.0, 2);
+        let ev2 = outcome.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(2),
+                outcome_tick: Tick(3),
+                before: held,
+                after: consumed,
+            },
+            &p2,
+        );
+        assert_eq!(ev2.acquisition, None);
+        assert!(ev2.nourished);
+        assert_eq!(outcome.explicit_grab_acquisition_events, 0);
+        assert_eq!(outcome.ordinary_acquisition_events, 1);
+        assert_eq!(outcome.consumption_events, 3);
+        assert_eq!(outcome.nourished_meal_events, 3);
+    }
+
+    #[test]
+    fn explicit_grab_records_grab_acquisition_only_and_toxic_eat_is_not_nourished() {
+        let (org, target) = (OrganismId(1), WorldEntityId(2));
+        let unheld = Some(FoodOwnershipSnapshot { owner: None, consumed: false });
+        let held = Some(FoodOwnershipSnapshot { owner: Some(org), consumed: false });
+        let consumed = Some(FoodOwnershipSnapshot { owner: None, consumed: true });
+        let mut grab_out = FoundationFoodOutcome::new(org, target);
+        let grab_patch = sealed_patch(org, target, Id::GRAB, Ct::Touch, 0.0, 0.0, 0);
+        let grab_ev = grab_out.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(0),
+                outcome_tick: Tick(1),
+                before: unheld,
+                after: held,
+            },
+            &grab_patch,
+        );
+        assert_eq!(grab_ev.acquisition, Some(FoodAcquisitionKind::Grab));
+        assert!(!grab_ev.nourished);
+        assert_eq!(grab_out.ordinary_acquisition_events, 1);
+        assert_eq!(grab_out.consumption_events, 0);
+        assert_eq!(grab_out.nourished_meal_events, 0);
+
+        let mut toxic_out = FoundationFoodOutcome::new(org, target);
+        let toxic_patch = sealed_patch(org, target, Id::EAT, Ct::Consumed, 0.15, 0.2, 0);
+        let toxic_ev = toxic_out.observe(
+            FoodOutcomeObservation {
+                organism: org,
+                target,
+                decision_tick: Tick(0),
+                outcome_tick: Tick(1),
+                before: unheld,
+                after: consumed,
+            },
+            &toxic_patch,
+        );
+        assert_eq!(toxic_ev.acquisition, Some(FoodAcquisitionKind::Eat));
+        assert!(!toxic_ev.nourished);
+        assert_eq!(toxic_out.ordinary_acquisition_events, 1);
+        assert_eq!(toxic_out.consumption_events, 1);
+        assert_eq!(toxic_out.nourished_meal_events, 0);
     }
 }

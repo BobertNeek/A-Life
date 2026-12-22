@@ -1857,7 +1857,7 @@ fn run_foundation_training_cycle_in_owned_output(
     }
     ft::prime_foundation_lesson_prior(&mut rt, lesson)?;
     let rel_b = food.relocation.as_mut().map(|c| c.before_step(rt.world_mut())).transpose()?;
-    let held_b = care_sub.is_some_and(|s| s.is_held(rt.world()));
+    let care_b = care_sub.and_then(|s| s.ownership(rt.world()));
     let grab_b = grab_setup.and_then(|s| crate::foundation_grab_food::food_ownership(rt.world(), s.target));
     let feed_b = food.feeding.as_ref().map(|f| f.before_step(rt.world()));
     let (ctrl_start, ctrl_cap_b, ctrl_t0, mut no_prog) =
@@ -1878,7 +1878,7 @@ fn run_foundation_training_cycle_in_owned_output(
                             fb,
                             rb,
                             gb,
-                            hb: bool,
+                            cb: Option<crate::FoodOwnershipSnapshot>,
                             hidden: bool|
      -> Result<()> {
         if let (Some(f), Some(b)) = (food.feeding.as_mut(), fb) {
@@ -1896,7 +1896,7 @@ fn run_foundation_training_cycle_in_owned_output(
         let (h, ch) = scenario.as_ref().map_or((false, false), |s| {
             (
                 ft::heard_foundation_teacher_cue(&step.frame, &s.teacher_cue_tokens),
-                care_sub.is_some_and(|sub| sub.step_consumed(step, hb)),
+                care_sub.is_some_and(|sub| sub.step_consumed(step, cb)),
             )
         });
         cue_frames += usize::from(h);
@@ -1913,7 +1913,7 @@ fn run_foundation_training_cycle_in_owned_output(
         }
         Ok(())
     };
-    observe_step(&mut food, rt.world(), &first[0], &summaries, 0, feed_b, rel_b, grab_b, held_b, food_hidden)?;
+    observe_step(&mut food, rt.world(), &first[0], &summaries, 0, feed_b, rel_b, grab_b, care_b, food_hidden)?;
     drop(summaries);
     min_e = min_e.min(
         first[0]
@@ -2014,7 +2014,7 @@ fn run_foundation_training_cycle_in_owned_output(
             ft::prime_foundation_lesson_prior(&mut rt, lesson)?;
         }
         let rel_b = food.relocation.as_mut().map(|c| c.before_step(rt.world_mut())).transpose()?;
-        let held_b = care_sub.is_some_and(|s| s.is_held(rt.world()));
+        let care_b = care_sub.and_then(|s| s.ownership(rt.world()));
         let grab_b = grab_setup.and_then(|s| crate::foundation_grab_food::food_ownership(rt.world(), s.target));
         let feed_b = food.feeding.as_ref().map(|f| f.before_step(rt.world()));
         let tick_out = rt.tick_outcome().map_err(|e| {
@@ -2088,7 +2088,7 @@ fn run_foundation_training_cycle_in_owned_output(
             crate::GpuLiveTickOutcome::Progressed(s) => s.as_slice(),
             crate::GpuLiveTickOutcome::NoProgress(_) => &[],
         };
-        observe_step(&mut food, rt.world(), &cap[0], sums, refs.len(), feed_b, rel_b, grab_b, held_b, was_hidden)?;
+        observe_step(&mut food, rt.world(), &cap[0], sums, refs.len(), feed_b, rel_b, grab_b, care_b, was_hidden)?;
         if gap {
             verify_foundation_replay_step(&mut tr, &cap[0])?;
             writer.start_segment()?;
