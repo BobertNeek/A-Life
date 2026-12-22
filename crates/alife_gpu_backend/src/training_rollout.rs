@@ -453,10 +453,12 @@ mod tests {
 
         // Ancillary silent vocal (slot 3 cleared to 0 by GPU decode) clears singleton motor_masks[3]
         // and preserves the exact joint log-probability of an active singleton vocal slot.
-        let silent = build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
-            .unwrap();
-        let active = build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 2, 0, 0])
-            .unwrap();
+        let silent =
+            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
+                .unwrap();
+        let active =
+            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 2, 0, 0])
+                .unwrap();
         assert_eq!(silent.motor_indices[3], u16::MAX);
         assert_eq!(silent.motor_masks[3], 0);
         assert_eq!(active.motor_indices[3], 1);
@@ -473,9 +475,18 @@ mod tests {
                 motor_indices: [0, u16::MAX, u16::MAX, 1, u16::MAX, u16::MAX],
             }),
         };
-        let demo_silent =
-            build_receipt(&frame, 1, 1, enabled_with_vocal, demo_sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
-                .unwrap();
+        let demo_silent = build_receipt(
+            &frame,
+            1,
+            1,
+            enabled_with_vocal,
+            demo_sampling,
+            &logits,
+            &decoder_inputs,
+            0,
+            [1, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
         assert_eq!(demo_silent.behavior, GpuTrainingBehaviorKind::Demonstrator);
         assert_eq!(demo_silent.motor_indices[3], u16::MAX);
 

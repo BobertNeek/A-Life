@@ -1474,9 +1474,8 @@ fn run_cpu_cohort(
     use alife_training::{
         cpu::{
             apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame, omit_silent_ancillary_vocal,
-            sample_cpu_joint_action,
-            CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt, CpuOrganismState, CpuReplayEvent,
-            CpuSleepCycle,
+            sample_cpu_joint_action, CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt, CpuOrganismState,
+            CpuReplayEvent, CpuSleepCycle,
         },
         StageTrainableMask, TrainingInitialState, VNextReplayContext,
     };

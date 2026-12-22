@@ -685,13 +685,28 @@ mod tests {
         assert_eq!(primary_silent.motor_candidates[3], Some(1), "primary Vocalize must never be omitted");
 
         silent_state
-            .stage_selection(&p, &ancillary_silent, make_binding(&ancillary_silent, silent_out.active_activation_side), false)
+            .stage_selection(
+                &p,
+                &ancillary_silent,
+                make_binding(&ancillary_silent, silent_out.active_activation_side),
+                false,
+            )
             .unwrap();
         active_state
-            .stage_selection(&p, &active_checked, make_binding(&active_checked, active_out.active_activation_side), true)
+            .stage_selection(
+                &p,
+                &active_checked,
+                make_binding(&active_checked, active_out.active_activation_side),
+                true,
+            )
             .unwrap();
         primary_silent_state
-            .stage_selection(&p, &primary_silent, make_binding(&primary_silent, primary_out.active_activation_side), false)
+            .stage_selection(
+                &p,
+                &primary_silent,
+                make_binding(&primary_silent, primary_out.active_activation_side),
+                false,
+            )
             .unwrap();
 
         let silent_elig = silent_state.pending.as_ref().unwrap().staged.as_ref().unwrap();

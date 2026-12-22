@@ -183,10 +183,9 @@ fn active_spatial_speech_and_cooldown_roundtrip_with_the_world_save() {
 
 #[test]
 fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_primary_semantics() {
-    use std::collections::BTreeMap;
     use alife_core::{
         factorized_motor_bundle_for_candidates, ActionCommand, ActionKind, ActionTarget, BiochemistryState,
-        BodyEventDelta, BrainCapacityClass, BoundedMotorPayload, ChannelCommand, CreatureGenome, DurationTicks,
+        BodyEventDelta, BoundedMotorPayload, BrainCapacityClass, ChannelCommand, CreatureGenome, DurationTicks,
         ExperienceSequenceId, FoundationGeneticIdentity, HomeostaticSnapshot, Intensity, MotorChannel,
         MotorCommandBundle, PerceptionContextBlock, ScaffoldContractError, SensorProfile, Tick, WorldEntityId,
         VOCAL_CHANNEL_FLAG_ANCILLARY_V1, VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
@@ -195,6 +194,7 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         HeadlessActionIds, HeadlessMotorTransactionError, HeadlessWorld, WorldOrganismRecord,
         SPONTANEOUS_SPEECH_COOLDOWN_TICKS,
     };
+    use std::collections::BTreeMap;
 
     let speaker = OrganismId(1);
     let listener = OrganismId(2);
@@ -253,12 +253,9 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
             .map(|h| h.token_id)
             .collect()
     };
-    let payload = SpeechMotorPayload::try_new(
-        SpeechActKind::Declare,
-        vec![token(3), token(33)],
-        Confidence::new(0.85).unwrap(),
-    )
-    .unwrap();
+    let payload =
+        SpeechMotorPayload::try_new(SpeechActKind::Declare, vec![token(3), token(33)], Confidence::new(0.85).unwrap())
+            .unwrap();
     let v1_four = [MotorChannel::Locomotion, MotorChannel::Manipulation, MotorChannel::Vocal, MotorChannel::Posture];
 
     // 1. Silent ancillary Vocal (0 emitted tokens -> None) alongside a successful meal:
@@ -284,9 +281,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         frame0.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_LOCOMOTION).unwrap() as u16;
     let no_post_idx =
         frame0.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_POSTURE).unwrap() as u16;
-    let eat_cmd = frame0.candidates()[usize::from(eat_idx)]
-        .to_command(speaker, Confidence::new(0.95).unwrap())
-        .unwrap();
+    let eat_cmd =
+        frame0.candidates()[usize::from(eat_idx)].to_command(speaker, Confidence::new(0.95).unwrap()).unwrap();
     let silent_bundle = factorized_motor_bundle_for_candidates(
         speaker,
         ExperienceSequenceId(1),
@@ -331,9 +327,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         frame1.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_LOCOMOTION).unwrap() as u16;
     let no_post1 =
         frame1.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_POSTURE).unwrap() as u16;
-    let eat2_cmd = frame1.candidates()[usize::from(eat2_idx)]
-        .to_command(speaker, Confidence::new(0.95).unwrap())
-        .unwrap();
+    let eat2_cmd =
+        frame1.candidates()[usize::from(eat2_idx)].to_command(speaker, Confidence::new(0.95).unwrap()).unwrap();
     let active_bundle = factorized_motor_bundle_for_candidates(
         speaker,
         ExperienceSequenceId(2),
@@ -351,12 +346,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
     assert!(active_receipt.succeeded);
     assert!(world.entity(meal_2).unwrap().is_consumed());
     assert_eq!(heard_tokens_for(&world), vec![3, 33]);
-    let vocal_outcome = active_receipt
-        .joint
-        .channel_outcomes
-        .iter()
-        .find(|o| o.channel == MotorChannel::Vocal)
-        .unwrap();
+    let vocal_outcome =
+        active_receipt.joint.channel_outcomes.iter().find(|o| o.channel == MotorChannel::Vocal).unwrap();
     assert!(vocal_outcome.execution_evidence.unwrap().succeeded);
     assert!(vocal_outcome.execution_evidence.unwrap().body_inputs.energy < 0.0);
     world.try_advance_tick_with_body_events(&Default::default()).unwrap();
@@ -386,9 +377,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         frame2.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_LOCOMOTION).unwrap() as u16;
     let no_post2 =
         frame2.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_POSTURE).unwrap() as u16;
-    let eat3_cmd = frame2.candidates()[usize::from(eat3_idx)]
-        .to_command(speaker, Confidence::new(0.95).unwrap())
-        .unwrap();
+    let eat3_cmd =
+        frame2.candidates()[usize::from(eat3_idx)].to_command(speaker, Confidence::new(0.95).unwrap()).unwrap();
     let second_payload = SpeechMotorPayload::try_new(
         SpeechActKind::ExpressState,
         vec![token(91), token(7)],
@@ -427,12 +417,7 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
     assert!(world.entity(meal_3).unwrap().is_consumed());
     // Still only the previous utterance (from tick 1, lifetime 1 tick); second_payload [91, 7] was NOT emitted.
     assert!(!heard_tokens_for(&world).contains(&91));
-    let vocal_cd = cooldown_receipt
-        .joint
-        .channel_outcomes
-        .iter()
-        .find(|o| o.channel == MotorChannel::Vocal)
-        .unwrap();
+    let vocal_cd = cooldown_receipt.joint.channel_outcomes.iter().find(|o| o.channel == MotorChannel::Vocal).unwrap();
     assert!(!vocal_cd.execution_evidence.unwrap().succeeded, "no phantom successful utterance during cooldown");
     assert_eq!(vocal_cd.execution_evidence.unwrap().body_inputs, BodyEventDelta::zero());
     assert_eq!(vocal_cd.physical.energy_cost.raw(), 0.0);
@@ -459,9 +444,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         .position(|c| c.action_id == HeadlessActionIds::EAT && c.target.entity == Some(wall))
         .unwrap() as u16;
     let vocal_b = failed_frame.candidates().iter().position(|c| c.kind == ActionKind::Vocalize).unwrap() as u16;
-    let bad_eat_cmd = failed_frame.candidates()[usize::from(bad_eat_idx)]
-        .to_command(speaker, Confidence::new(1.0).unwrap())
-        .unwrap();
+    let bad_eat_cmd =
+        failed_frame.candidates()[usize::from(bad_eat_idx)].to_command(speaker, Confidence::new(1.0).unwrap()).unwrap();
     let failed_bundle = factorized_motor_bundle_for_candidates(
         speaker,
         ExperienceSequenceId(4),
@@ -494,7 +478,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
             .finalize(PerceptionContextBlock::empty())
             .unwrap();
         let v_idx = pf.candidates().iter().position(|c| c.kind == ActionKind::Vocalize).unwrap() as u16;
-        let nl_idx = pf.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_LOCOMOTION).unwrap() as u16;
+        let nl_idx =
+            pf.candidates().iter().position(|c| c.action_id == HeadlessActionIds::NO_LOCOMOTION).unwrap() as u16;
         let v_cmd = pf.candidates()[usize::from(v_idx)].to_command(speaker, Confidence::new(1.0).unwrap()).unwrap();
         let primary_bundle = factorized_motor_bundle_for_candidates(
             speaker,
@@ -554,7 +539,17 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
     .unwrap();
     let spont_receipt = spont_world.apply_registered_motor_bundle(&spont_bundle, speaker_entity).unwrap();
     assert!(spont_receipt.succeeded);
-    assert!(!spont_receipt.joint.channel_outcomes.iter().find(|o| o.channel == MotorChannel::Vocal).unwrap().execution_evidence.unwrap().succeeded);
+    assert!(
+        !spont_receipt
+            .joint
+            .channel_outcomes
+            .iter()
+            .find(|o| o.channel == MotorChannel::Vocal)
+            .unwrap()
+            .execution_evidence
+            .unwrap()
+            .succeeded
+    );
     assert!(!heard_tokens_for(&spont_world).contains(&91));
 
     let prompted_bundle = factorized_motor_bundle_for_candidates(
@@ -572,7 +567,17 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
     .unwrap();
     let prompted_receipt = world.apply_registered_motor_bundle(&prompted_bundle, speaker_entity).unwrap();
     assert!(prompted_receipt.succeeded);
-    assert!(prompted_receipt.joint.channel_outcomes.iter().find(|o| o.channel == MotorChannel::Vocal).unwrap().execution_evidence.unwrap().succeeded);
+    assert!(
+        prompted_receipt
+            .joint
+            .channel_outcomes
+            .iter()
+            .find(|o| o.channel == MotorChannel::Vocal)
+            .unwrap()
+            .execution_evidence
+            .unwrap()
+            .succeeded
+    );
     assert_eq!(heard_tokens_for(&world), vec![91, 7]);
 
     // 7. Forged standalone vocal-only bundle claiming ancillary flag fails closed.
