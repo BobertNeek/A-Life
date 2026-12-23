@@ -18,7 +18,10 @@ fn expression(
     match part.role {
         PartRole::HearingOrgan => {
             let awake = driver.activity != AnimationActivity::Sleeping;
-            let alert = matches!(driver.expression, CreatureExpression::Afraid | CreatureExpression::Pained);
+            let alert = matches!(
+                driver.expression,
+                CreatureExpression::Afraid | CreatureExpression::Pained | CreatureExpression::Curious
+            );
             let drowsy = if awake && !alert && driver.drowsiness.is_finite() {
                 driver.drowsiness.clamp(0.0, 1.0)
             } else {

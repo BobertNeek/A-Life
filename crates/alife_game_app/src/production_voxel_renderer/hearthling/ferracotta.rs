@@ -159,11 +159,13 @@ pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppear
     };
     let form = choose("Adult", false, appearance.sex() == alife_world::AppearanceSex::Male);
     let bp = family.form(form);
-    let phase = world.get::<Fvr04ProductionCreatureVisualMarker>(root).map_or(0., |v| v.phase);
+    let marker = world.get::<Fvr04ProductionCreatureVisualMarker>(root);
+    let phase = marker.map_or(0., |v| v.phase);
+    let yawn_seed = marker.map_or(u64::from(appearance.palette_family), |v| v.organism_id.raw());
     let driver =
         Driver { time_sec: phase, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() };
     world.entity_mut(root).insert((
-        HearthlingVisual::new(appearance),
+        HearthlingVisual::with_yawn_seed(appearance, yawn_seed),
         fur::CoatWetness::new(appearance),
         Dressed { family, form },
         Skin::new(bp),
@@ -562,5 +564,104 @@ mod tests {
         assert_eq!(sleep_driver.drowsiness, 0.0);
         assert_eq!(sleep_driver.yawn, 0.0);
         assert_eq!(world.get::<Transform>(root).unwrap(), &target, "host transform stays untouched");
+    }
+
+    #[test]
+    fn bundled_kilnkin_solved_feet_stay_grounded_across_slouch_yawn_limp_shiver_and_hop() {
+        use bevy::asset::AssetPlugin;
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use bevy_ferracotta::{
+            ferracotta_core::{MeshConfig, PartRole},
+            CreatureVisualRig, FerracottaRuntimePlugin,
+        };
+
+        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        let family = Family::new(kilnkin).unwrap();
+        let bp = family.form(Form::AdultFemale);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .init_asset::<Shader>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE });
+
+        let actor = app
+            .world_mut()
+            .spawn((
+                Skin::new(bp.clone()),
+                Driver { paused: true, time_sec: 0.0, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() },
+                RenderTier::Near,
+            ))
+            .id();
+        app.update();
+        app.update();
+
+        let lowest_foot_sole_y = |world: &World| -> f32 {
+            let rig = world.get::<CreatureVisualRig>(actor).unwrap();
+            let pose = rig.last_pose.as_ref().expect("solved Kilnkin pose");
+            let root_tf = *world.get::<Transform>(rig.root).unwrap();
+            let scale = root_tf.scale.y;
+            let mut min_sole = f32::INFINITY;
+            for limb in pose.limbs.iter().filter(|l| l.role == PartRole::LocomotionLimb) {
+                let att = bp.attachments.iter().find(|a| a.id == limb.attachment_id).unwrap();
+                let chain = att.limb_chain.as_ref().unwrap();
+                let mean = (att.scale[0] + att.scale[1] + att.scale[2]) / 3.0;
+                for (i, &joint) in limb.joints.iter().skip(1).enumerate() {
+                    let r = chain.segments[i].end_radius * mean.clamp(0.15, 4.0) * scale;
+                    let y = root_tf.transform_point(Vec3::from_array(joint)).y - r;
+                    min_sole = min_sole.min(y);
+                }
+            }
+            min_sole
+        };
+
+        let neutral_sole = lowest_foot_sole_y(app.world());
+        assert!(
+            (-1e-3..=0.02).contains(&neutral_sole),
+            "neutral Kilnkin foot sole should rest on ground plane, got {neutral_sole}"
+        );
+
+        // Representative body-language poses: idle slouch, yawn stretch, cold shiver, moving limp, recoil hop.
+        let mut slouch = BodyLanguage::default();
+        slouch.fatigue_intensity = 0.90;
+        let mut yawn = BodyLanguage::default();
+        yawn.fatigue_intensity = 0.90;
+        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
+        let mut shiver = BodyLanguage::default();
+        shiver.cold_intensity = 1.0;
+        shiver.clock = 0.5;
+        let mut limp = BodyLanguage::default();
+        limp.limp_intensity = 1.0;
+        limp.fatigue_intensity = 0.85;
+        let mut recoil = BodyLanguage::default();
+        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+
+        for (label, body, anim, moving, stride, min_expected_sole) in [
+            ("slouch", slouch, CreatureAnimationState::Idle, false, 0.0, -1e-3),
+            ("yawn", yawn, CreatureAnimationState::Idle, false, 0.0, -1e-3),
+            ("shiver", shiver, CreatureAnimationState::Idle, false, 0.0, -1e-3),
+            ("limp-stride-a", limp, CreatureAnimationState::Moving, true, 0.25, -1e-3),
+            ("limp-stride-b", limp, CreatureAnimationState::Moving, true, 0.75, -1e-3),
+            ("recoil-hop", recoil, CreatureAnimationState::Idle, false, 0.0, 0.15),
+        ] {
+            let (off, rot) = body.terracotta_pose(anim, moving, stride);
+            {
+                let mut d = app.world_mut().get_mut::<Driver>(actor).unwrap();
+                d.activity = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
+                d.time_sec = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
+                d.drowsiness = body.drowsiness_for(anim);
+                d.yawn = body.yawn_arc_for(anim);
+                d.body_offset = off;
+                d.body_rotation = rot;
+            }
+            app.update();
+            let sole = lowest_foot_sole_y(app.world());
+            assert!(
+                sole >= min_expected_sole,
+                "Kilnkin pose '{label}' penetrated ground or lost hop height: lowest sole y = {sole} < {min_expected_sole}"
+            );
+        }
     }
 }

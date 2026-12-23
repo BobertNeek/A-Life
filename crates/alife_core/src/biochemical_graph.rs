@@ -1408,7 +1408,9 @@ pub struct ChemicalFlowEvent {
     pub requested_delta: f32,
     /// Actual signed change applied to `concentrations[index]`.
     pub applied_delta: f32,
-    /// Portion of `requested_delta` lost to concentration bounds or reaction room caps.
+    /// Signed blocked contribution (`requested_delta - applied_delta`):
+    /// positive when capped at a species upper bound, negative when a consumed
+    /// reactant is blocked or a delta is floored at a species lower bound.
     pub clamped_loss: f32,
 }
 
@@ -2601,7 +2603,8 @@ mod provenance_trace_tests {
             );
         }
 
-        // Exact conservation across every species: before + sum(applied_delta) == after.
+        // Per-species accounting verified within floating-point tolerance:
+        // before + sum(applied_delta) == after.
         assert_eq!(trace.species.len(), graph.species().len());
         for accounting in &trace.species {
             let flow_sum: f32 = trace.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
@@ -2628,8 +2631,8 @@ mod provenance_trace_tests {
             && f.species == ids::BRAIN_ATP
             && f.applied_delta > 0.0));
 
-        // Saturation test: saturate BRAIN_ATP at maximum and feed NUTRIENT so the
-        // reaction wants to run but is capped at ceiling (clamped_loss > 0).
+        // Partial-saturation check: start BRAIN_ATP at maximum and feed NUTRIENT so
+        // decay/emitters open slight room and the reaction is partially capped.
         untraced = next_untraced;
         traced = next_traced;
         let atp_idx = graph.species_index(ids::BRAIN_ATP).unwrap();
@@ -2650,5 +2653,86 @@ mod provenance_trace_tests {
             .expect("saturated ATP reaction should still record blocked flow");
         assert!(atp_reaction.requested_delta > 0.0);
         assert!(atp_reaction.clamped_loss > 0.0);
+    }
+
+    #[test]
+    fn traced_graph_records_zero_extent_fully_saturated_reaction() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0x0F10_5A70,
+            FoundationGeneticIdentity::new(
+                FoundationId::N2048_V1.raw(),
+                1,
+                FoundationCompatibilityFamilyId::N2048_FOUNDATION.raw(),
+                BrainCapacityClass::N2048_ID,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let mut graph = phenotype.chemistry.biochemical.clone();
+        let atp_idx = graph.species_index(ids::BRAIN_ATP).unwrap();
+        let nutrient_idx = graph.species_index(ids::NUTRIENT).unwrap();
+        let atp_max = graph.species[atp_idx].maximum;
+        // Disable decay on BRAIN_ATP and supply full body energy + zero event so
+        // BRAIN_ATP enters reaction 0 (NUTRIENT -> BRAIN_ATP) strictly at ceiling (room == 0).
+        graph.species[atp_idx].decay_retention = 1.0;
+        graph.species[atp_idx].baseline = atp_max;
+        graph.validate_contract().unwrap();
+
+        let mut untraced = BiochemicalGraphState::new(&graph, Tick::ZERO, 1.0).unwrap();
+        untraced.concentrations[atp_idx] = atp_max;
+        untraced.concentrations[nutrient_idx] = 0.80;
+        let traced = untraced;
+
+        let mut body = crate::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap().body;
+        body.set_energy(1.0).unwrap();
+        let (next_untraced, receipt_untraced) = untraced
+            .advance_with_awake_rest_event_v1(
+                Tick(1),
+                body,
+                BodyEventDelta::zero(),
+                None,
+                &graph,
+                1.0,
+                crate::AwakeRestEventV1::NONE,
+            )
+            .unwrap();
+        let (next_traced, receipt_traced, trace) = traced
+            .advance_with_trace(Tick(1), body, BodyEventDelta::zero(), None, &graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .unwrap();
+
+        assert_eq!(receipt_traced, receipt_untraced);
+        for index in 0..usize::from(next_untraced.active_species) {
+            assert_eq!(
+                next_traced.concentrations[index].to_bits(),
+                next_untraced.concentrations[index].to_bits(),
+                "zero-extent saturation diverged at species index {index}"
+            );
+        }
+
+        let product_flow = trace
+            .flows_for(ids::BRAIN_ATP)
+            .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
+            .expect("fully blocked product flow must be recorded");
+        assert!(product_flow.requested_delta > 0.0);
+        assert_eq!(product_flow.applied_delta, 0.0, "product must have zero applied delta when fully saturated");
+        assert_eq!(product_flow.clamped_loss.to_bits(), product_flow.requested_delta.to_bits());
+
+        let reactant_flow = trace
+            .flows_for(ids::NUTRIENT)
+            .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
+            .expect("fully blocked reactant flow must be recorded");
+        assert!(reactant_flow.requested_delta < 0.0);
+        assert_eq!(reactant_flow.applied_delta, 0.0, "reactant must have zero applied delta when fully saturated");
+        assert_eq!(
+            reactant_flow.clamped_loss.to_bits(),
+            reactant_flow.requested_delta.to_bits(),
+            "reactant clamped_loss must retain negative signed blocked contribution"
+        );
+
+        for accounting in &trace.species {
+            let flow_sum: f32 = trace.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
+            assert!(((accounting.before + flow_sum) - accounting.after).abs() < 1e-5);
+        }
     }
 }

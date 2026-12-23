@@ -413,11 +413,38 @@ pub(crate) fn visual_transform(
         Quat::IDENTITY
     };
     let [x, y, z] = pose.root_rotation_xyz;
+    let pose_rot = Quat::from_rotation_y(driver.turntable_yaw) * Quat::from_euler(EulerRot::XYZ, x, y, z);
     let base_translation = Vec3::Y * (pose.root_y_offset * s);
-    let translation = if body_rot == Quat::IDENTITY { base_translation } else { body_rot * base_translation } + offset;
+    let translation = if body_rot == Quat::IDENTITY {
+        base_translation + offset
+    } else {
+        // Compensate downward vertical displacement of off-center locomotion joints
+        // (or spine contacts on legless creatures) under body_rotation so feet never
+        // penetrate below their unrotated grounded height while preserving +Y hops.
+        let mut rotated_base = body_rot * base_translation;
+        let mut max_drop = 0.0_f32;
+        let mut has_locomotion = false;
+        for limb in pose.limbs.iter().filter(|l| l.role == PartRole::LocomotionLimb) {
+            has_locomotion = true;
+            for &joint in limb.joints.iter().skip(1) {
+                let p_unrotated = pose_rot * (Vec3::from_array(joint) * s) + base_translation;
+                let p_rotated = body_rot * p_unrotated;
+                max_drop = max_drop.max(p_unrotated.y - p_rotated.y);
+            }
+        }
+        if !has_locomotion {
+            for &pt in &pose.spine_positions {
+                let p_unrotated = pose_rot * (Vec3::from_array(pt) * s) + base_translation;
+                let p_rotated = body_rot * p_unrotated;
+                max_drop = max_drop.max(p_unrotated.y - p_rotated.y);
+            }
+        }
+        rotated_base.y += max_drop;
+        rotated_base + offset
+    };
     Transform {
         translation,
-        rotation: body_rot * Quat::from_rotation_y(driver.turntable_yaw) * Quat::from_euler(EulerRot::XYZ, x, y, z),
+        rotation: body_rot * pose_rot,
         scale: Vec3::splat(s),
     }
 }

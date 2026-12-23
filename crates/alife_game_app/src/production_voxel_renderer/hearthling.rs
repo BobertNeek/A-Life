@@ -145,9 +145,11 @@ struct BodyLanguage {
 }
 
 impl BodyLanguage {
-    fn with_staggered_yawn(appearance: CreatureAppearanceGenome) -> Self {
+    fn with_staggered_yawn(seed: u64) -> Self {
+        let mixed = (seed ^ (seed >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let frac = ((mixed >> 32) % 100) as f32 / 100.0;
         Self {
-            yawn_cooldown: YAWN_RESET_MIN_COOLDOWN_SECONDS + f32::from(appearance.palette_family % 7) * 0.7,
+            yawn_cooldown: YAWN_RESET_MIN_COOLDOWN_SECONDS + frac * 7.0,
             ..Self::default()
         }
     }
@@ -525,12 +527,15 @@ impl HearthlingVisual {
         self.body_language.wet_shake_just_started
     }
     pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
+        Self::with_yawn_seed(appearance, u64::from(appearance.palette_family))
+    }
+    pub(super) fn with_yawn_seed(appearance: CreatureAppearanceGenome, seed: u64) -> Self {
         Self {
             appearance,
             motion: default(),
             carrying: false,
             feedback: default(),
-            body_language: BodyLanguage::with_staggered_yawn(appearance),
+            body_language: BodyLanguage::with_staggered_yawn(seed),
             familiarity: None,
             hungry_ears: default(),
             hungry_ears_eligible: false,
@@ -593,7 +598,12 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     world.init_resource::<SharedHearthlingAssets>();
     let Some(server) = world.get_resource::<AssetServer>() else { return };
     let gltf: Handle<Gltf> = server.load(PATH);
-    world.entity_mut(root).insert((HearthlingVisual::new(appearance), fur::CoatWetness::new(appearance)));
+    let yawn_seed = world
+        .get::<Fvr04ProductionCreatureVisualMarker>(root)
+        .map_or(u64::from(appearance.palette_family), |m| m.organism_id.raw());
+    world
+        .entity_mut(root)
+        .insert((HearthlingVisual::with_yawn_seed(appearance, yawn_seed), fur::CoatWetness::new(appearance)));
     world
         .spawn((
             Name::new("Approved Hearthling skinned scene"),
@@ -1266,7 +1276,10 @@ pub(super) fn animate(
             && visual.body_language.recoil_remaining <= 0.0
             && visual.body_language.wet_shake_remaining <= 0.0
             && matches!(marker.animation, CreatureAnimationState::Idle | CreatureAnimationState::Resting)
-            && !matches!(marker.expression, CreatureExpressionState::Afraid | CreatureExpressionState::Pained);
+            && !matches!(
+                marker.expression,
+                CreatureExpressionState::Afraid | CreatureExpressionState::Pained | CreatureExpressionState::Curious
+            );
         visual.body_language.advance_yawn(dt, paused, yawn_eligible);
         visual.hungry_ears_eligible = HungryEars::eligible(
             marker.expression,
