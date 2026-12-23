@@ -134,7 +134,13 @@ pub(super) fn install(app: &mut App) {
     }));
     kiln::install(app);
     birth::install(app);
-    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation));
+    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation)).add_systems(
+        PostUpdate,
+        hand_contact
+            .after(FerracottaPresentation)
+            .after(creature_grounding::ground_creatures)
+            .before(god_hand::animate),
+    );
 }
 
 fn saved_family(world: &World, root: Entity) -> Option<Family> {
@@ -193,9 +199,83 @@ fn activity(value: CreatureAnimationState) -> AnimationActivity {
     }
 }
 #[allow(clippy::type_complexity)]
+fn raised_wrist(pose: &bevy_ferracotta::ferracotta_core::SolvedCreaturePose) -> Option<Vec3> {
+    use bevy_ferracotta::ferracotta_core::PartRole;
+    let arm = pose
+        .limbs
+        .iter()
+        .filter(|l| l.role == PartRole::ManipulatorLimb && l.joints.len() >= 2)
+        .max_by(|a, b| a.joints[0][0].total_cmp(&b.joints[0][0]))?;
+    let shoulder = Vec3::from_array(arm.joints[0]);
+    let reach: f32 = arm.joints.windows(2).map(|p| Vec3::from_array(p[0]).distance(Vec3::from_array(p[1]))).sum();
+    let side = if shoulder.x < 0. { -1. } else { 1. };
+    Some(shoulder + Vec3::new(side * 0.55, 0.38, -0.63) * reach)
+}
+
+// Follow the posed spine, including a changed studio body and life stage.
+// A wing or horn can extend above the grip without lifting the entire hand.
+fn crown(skin: &Skin, pose: &bevy_ferracotta::ferracotta_core::SolvedCreaturePose) -> Option<Vec3> {
+    use bevy_ferracotta::ferracotta_core::BodyCore;
+    let BodyCore::SdfSpine { nodes, .. } = &skin.blueprint.core else { return None };
+    nodes
+        .iter()
+        .zip(&pose.spine_positions)
+        .map(|(n, p)| Vec3::from(*p) + Vec3::Y * n.radius * n.stretch[1] * 0.93)
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+}
+
+// Run after the walk cycle and surface contact have been solved. A short
+// arm or the next footfall must not break contact with the Shaper.
+fn hand_contact(
+    hand: Option<ResMut<god_hand::HandInteraction>>,
+    mut actors: Query<(
+        &Fvr04ProductionCreatureVisualMarker,
+        &bevy_ferracotta::CreatureVisualRig,
+        &mut Transform,
+        &Driver,
+        &Skin,
+    )>,
+    transforms: Query<&Transform, Without<Fvr04ProductionCreatureVisualMarker>>,
+    cameras: Query<
+        (&Transform, &Projection),
+        (With<Fvr03ProductionVoxelCamera>, Without<Fvr04ProductionCreatureVisualMarker>),
+    >,
+    terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
+) {
+    let Some(mut hand) = hand else { return };
+    let Some(id) = hand.leading.or(hand.held) else { return };
+    let Some((marker, rig, mut body, driver, skin)) = actors.iter_mut().find(|(m, ..)| m.stable_id == id) else {
+        return;
+    };
+    let (Some(pose), Ok(model)) = (rig.last_pose.as_ref(), transforms.get(rig.root)) else { return };
+    let wrist = hand.leading.and(driver.target).and_then(|target| {
+        pose.limbs
+            .iter()
+            .filter(|l| l.role == bevy_ferracotta::ferracotta_core::PartRole::ManipulatorLimb)
+            .filter_map(|l| l.joints.last().copied().map(Vec3::from_array))
+            .min_by(|a, b| a.distance_squared(target).total_cmp(&b.distance_squared(target)))
+    });
+    let Some(local) = wrist.or_else(|| crown(skin, pose)) else { return };
+    let offset = body.rotation * (body.scale * model.transform_point(local));
+    if hand.held == Some(id) {
+        // Keep the grip in the viewport at portrait zoom. Only shorten the
+        // displayed lift. The world still validates the same drop position.
+        if let (Some(floor), Ok((camera, Projection::Perspective(lens)))) =
+            (terrain.as_ref().and_then(|s| s.height(marker.base_translation)), cameras.single())
+        {
+            let feet = marker.base_translation.with_y(floor);
+            let depth = (feet - camera.translation).dot(*camera.forward());
+            let allowance = 0.62 * depth * (0.5 * lens.fov).tan();
+            body.translation.y = marker.base_translation.y.min(floor + (allowance - offset.y).max(0.10));
+        }
+        hand.grip_radius = (offset.y * 0.057).clamp(0.018, 0.088);
+    }
+    hand.position = Some(body.translation + offset);
+}
+
 fn project(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-
+    hand: Option<Res<god_hand::HandInteraction>>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
     mut actors: Query<(
         &Fvr04ProductionCreatureVisualMarker,
@@ -204,9 +284,10 @@ fn project(
         &mut Skin,
         &mut Driver,
         &mut RenderTier,
+        Option<&bevy_ferracotta::CreatureVisualRig>,
     )>,
 ) {
-    for (marker, v, mut selection, mut skin, mut driver, mut tier) in &mut actors {
+    for (marker, v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
         // A loaded scene can be prepared before the new runtime is installed.
         // Resolve its visual identity again against the committed world.
         let saved = runtime
@@ -233,11 +314,15 @@ fn project(
             };
         next.expression = expression(marker.expression);
         next.gaze = Vec2::new(v.motion.head_yaw().clamp(-1., 1.), 0.);
-        next.grip = if v.carrying { 1. } else { 0. };
+        let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
+        next.target = rig.filter(|_| led).and_then(|r| r.last_pose.as_ref()).and_then(raised_wrist);
+        next.grip = if v.carrying || led { 1. } else { 0. };
         next.activity = if v.body_language.carried_by_hand {
             AnimationActivity::Idle
         } else if v.motion.gait.is_some() {
             AnimationActivity::Moving
+        } else if led {
+            AnimationActivity::Idle
         } else if v.feedback.ingestion_remaining > 0. || v.carrying {
             AnimationActivity::Interacting
         } else if v.feedback.speech_remaining > 0. {

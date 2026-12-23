@@ -10,6 +10,9 @@ use bevy::ui::update::propagate_ui_target_cameras;
 use bevy::ui::{ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale};
 use serde_json::json;
 
+#[cfg(feature = "production-voxel-frontend")]
+mod playthrough;
+
 fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
     let mut world = HeadlessScenarioBuilder::new(21)
@@ -268,6 +271,41 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     app.update();
     assert!(!app.world().resource::<State>().captured);
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
+}
+
+#[test]
+fn dragging_across_care_does_not_drop_the_item_and_inventory_owns_escape() {
+    let mut app = input_app();
+    let button = action_entity(app.world_mut(), Action::Pet);
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
+    app.world_mut().entity_mut(button).insert(UiPointer::Hovered);
+    app.update();
+    assert_eq!(app.world().resource::<god_hand::HandInteraction>().held, Some(WorldEntityId(41)));
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = None;
+    app.world_mut().entity_mut(button).insert(UiPointer::None);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+    app.update();
+    assert!(app.world().resource::<State>().drawer.open);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+    app.update();
+    assert!(!app.world().resource::<State>().drawer.open);
+    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
+}
+
+#[test]
+fn ceramic_controls_fit_small_and_large_viewports() {
+    for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
+        let mut app = layout_app(size);
+        app.world_mut().resource_mut::<State>().drawer.open = true;
+        sync(app.world_mut());
+        app.update();
+        let w = app.world_mut();
+        let slots = w.query_filtered::<&ComputedNode, With<ReliefKey>>().iter(w).map(|n| n.size()).collect::<Vec<_>>();
+        assert_eq!(slots.len(), 9);
+        assert!(slots.iter().all(|v| v.x >= 28. && (v.x - v.y).abs() <= 1.));
+        assert!(slots.iter().map(|s| s.x).sum::<f32>() < dock_size(size).x);
+    }
 }
 
 #[test]

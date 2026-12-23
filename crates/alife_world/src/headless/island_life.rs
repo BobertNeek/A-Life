@@ -123,8 +123,9 @@ mod tests {
         assert_eq!(stale.body_event.nutrition, 0.0);
         // Explicit Grab on a fresh loose HoneyMelon still carries without biting.
         let second = world.spawn_player_food(position, FoodVariety::HoneyMelon).unwrap();
-        let grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(second), None)
-            .unwrap();
+        let grab =
+            HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(second), None)
+                .unwrap();
         let grabbed = world.apply_command(&grab).unwrap();
         assert!(grabbed.execution.succeeded);
         assert_eq!(grabbed.execution.physical.contact, PhysicalContactKind::Touch);
@@ -356,7 +357,9 @@ mod tests {
         let pos = world.entity(agent).unwrap().position;
         let moss = world.spawn_player_food(pos, FoodVariety::SalveMoss).unwrap();
         assert!((world.entity(moss).unwrap().ingested_repair_v1 - 0.12).abs() < 1e-6);
-        let grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(moss), None).unwrap();
+        let grab =
+            HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(moss), None)
+                .unwrap();
         assert!(world.apply_command(&grab).unwrap().execution.succeeded);
         injure_organism(&mut world, founder, 0.5, 0.7);
         let mut zero_energy_world = world.clone();
@@ -386,7 +389,9 @@ mod tests {
         let nr_pos = no_repair_world.entity(agent).unwrap().position;
         let nr_moss = no_repair_world.spawn_player_food(nr_pos, FoodVariety::SalveMoss).unwrap();
         no_repair_world.editor_set_food_repair(nr_moss, 0.0).unwrap();
-        let nr_grab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(nr_moss), None).unwrap();
+        let nr_grab =
+            HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(nr_moss), None)
+                .unwrap();
         assert!(no_repair_world.apply_command(&nr_grab).unwrap().execution.succeeded);
         injure_organism(&mut no_repair_world, founder, 0.5, 0.7);
         let nr_bundle = MotorCommandBundle::new(
@@ -456,7 +461,9 @@ mod tests {
         let mut legacy_eat_world = nursery();
         let lpos = legacy_eat_world.entity(agent).unwrap().position;
         let lmoss = legacy_eat_world.spawn_player_food(lpos, FoodVariety::SalveMoss).unwrap();
-        let lgrab = HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(lmoss), None).unwrap();
+        let lgrab =
+            HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(lmoss), None)
+                .unwrap();
         assert!(legacy_eat_world.apply_command(&lgrab).unwrap().execution.succeeded);
         injure_organism(&mut legacy_eat_world, founder, 0.5, 0.7);
         let lreceipt = legacy_eat_world
@@ -493,9 +500,10 @@ mod tests {
                 (base.terrain.as_ref()?.walkable(x, z)
                     && site.hot_spring
                     && (ISLAND_COMFORT_AIR_MIN..=ISLAND_COMFORT_AIR_MAX).contains(&air)
-                    && base.objects.values().all(|o| {
-                        o.id == agent || o.consumed || distance(pos, o.position) > o.radius + 1.0
-                    }))
+                    && base
+                        .objects
+                        .values()
+                        .all(|o| o.id == agent || o.consumed || distance(pos, o.position) > o.radius + 1.0))
                 .then_some(pos)
             })
             .next()
@@ -634,6 +642,34 @@ pub struct IslandFood {
 }
 
 impl IslandFood {
+    pub(super) fn valid_at(&self, now: Tick) -> bool {
+        self.born <= self.changed
+            && self.changed <= now
+            && self.bites_left <= self.visible_variety().recipe().bites
+            && self.source.is_none_or(|source| FoodVariety::ISLAND.get(source as usize) == Some(&self.variety))
+            && self.placement_source.is_none_or(|source| {
+                crate::island_dressing::island_dressing()
+                    .get(usize::from(source))
+                    .is_some_and(|row| row.food().or_else(|| row.growing_food()) == Some(self.variety))
+            })
+            && self.nursery_site.is_none_or(|site| {
+                (1..=NURSERY_SITES).contains(&site)
+                    && matches!(self.variety, FoodVariety::Sunberry | FoodVariety::LanternPear)
+                    && self.source.is_none()
+                    && self.placement_source.is_none()
+            })
+    }
+
+    pub(super) fn resume_after_storage(&mut self, elapsed: u64, detached: bool) {
+        self.born = Tick::new(self.born.raw().saturating_add(elapsed));
+        self.changed = Tick::new(self.changed.raw().saturating_add(elapsed));
+        if detached {
+            self.source = None;
+            self.placement_source = None;
+            self.nursery_site = None;
+        }
+    }
+
     pub fn visible_variety(self) -> FoodVariety {
         if self.stage == FoodStage::Spoiled {
             FoodVariety::SpoiledFood
@@ -794,10 +830,8 @@ impl HeadlessWorld {
             && body.recovery_until.raw() <= tick.raw().saturating_add(400)
     }
     pub(super) fn retire_island_organism(&mut self, organism_id: OrganismId) {
-        let pending_paternal_inheritance = self
-            .organism_registry
-            .iter()
-            .any(|other| other.pregnancy().is_some_and(|p| p.father == organism_id));
+        let pending_paternal_inheritance =
+            self.organism_registry.iter().any(|other| other.pregnancy().is_some_and(|p| p.father == organism_id));
         if let Some(life) = &mut self.island_life {
             life.bodies.remove(&organism_id.raw());
             if let Some(dressing) = &mut life.dressing {
@@ -852,21 +886,7 @@ impl HeadlessWorld {
             return Ok(());
         };
         let valid_food = life.foods.iter().all(|(&id, food)| {
-            food.born.raw() <= food.changed.raw()
-                && food.changed.raw() <= self.tick.raw()
-                && food.bites_left <= food.visible_variety().recipe().bites
-                && food.source.is_none_or(|source| FoodVariety::ISLAND.get(source as usize) == Some(&food.variety))
-                && food.placement_source.is_none_or(|source| {
-                    crate::island_dressing::island_dressing()
-                        .get(usize::from(source))
-                        .is_some_and(|row| row.food().or_else(|| row.growing_food()) == Some(food.variety))
-                })
-                && food.nursery_site.is_none_or(|site| {
-                    (1..=NURSERY_SITES).contains(&site)
-                        && matches!(food.variety, FoodVariety::Sunberry | FoodVariety::LanternPear)
-                        && food.source.is_none()
-                        && food.placement_source.is_none()
-                })
+            food.valid_at(self.tick)
                 && self.objects.get(&id).is_some_and(|object| {
                     object.kind == WorldObjectKind::Food
                         && (food.stage != FoodStage::Composted || object.consumed)

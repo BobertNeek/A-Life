@@ -754,18 +754,58 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    fn safe_spot(&self, v: &Village, ignore: WorldEntityId, origin: Vec3f, r: f32) -> Option<Vec3f> {
+    pub(super) fn safe_spot(&self, v: &Village, ignore: WorldEntityId, origin: Vec3f, r: f32) -> Option<Vec3f> {
+        self.nearby_ground(v, ignore, origin, r, None)
+    }
+
+    /// A station's center can hold a ball but would hide the newborn inside
+    /// the model. Try the opening first, then alternate sides of the door.
+    pub(super) fn station_exit(&self, ball: WorldEntityId, at: Vec3f) -> Option<Vec3f> {
+        let village = self.island_dressing_state()?.village.as_deref()?;
+        let (_, piece) = village.pieces.iter().find(|(id, p)| {
+            matches!(p.kind.as_str(), "egg_incubator_cradle" | "studio")
+                && !village.forming.contains_key(id)
+                && p.distance(at.x, at.z) < 0.38
+        })?;
+        let door = std::f32::consts::FRAC_PI_2 - piece.yaw;
+        self.nearby_ground(village, ball, Vec3f::new(piece.x, at.y, piece.z), 0.38, Some(door))
+    }
+
+    fn nearby_ground(
+        &self,
+        v: &Village,
+        ignore: WorldEntityId,
+        origin: Vec3f,
+        r: f32,
+        door: Option<f32>,
+    ) -> Option<Vec3f> {
         let t = self.terrain()?;
         let carrier = self.entity(ignore).and_then(|o| o.organism_id);
         for ring in 1..=64 {
             for i in 0..ring * 6 {
-                let angle = std::f32::consts::TAU * i as f32 / (ring * 6) as f32;
+                let step = if door.is_none() {
+                    i
+                } else if i % 2 == 0 {
+                    i / 2
+                } else {
+                    -(i + 1) / 2
+                };
+                let angle = door.unwrap_or(0.) + std::f32::consts::TAU * step as f32 / (ring * 6) as f32;
                 let (x, z) = (origin.x + ring as f32 * 0.55 * angle.cos(), origin.z + ring as f32 * 0.55 * angle.sin());
                 if x.abs() >= 448.
                     || z.abs() >= 448.
                     || !t.walkable(x, z)
                     || self.island_water_at(x, z).is_some()
-                    || v.pieces.values().any(|p| (!p.plant() || is_tree(&p.kind)) && p.distance(x, z) < r + 0.15)
+                    || (door.is_some() && t.surface().obstacle_at(x, z, r))
+                    || v.pieces.values().any(|p| {
+                        if door.is_some() && p.kind == "hearth_pavilion" {
+                            // A Kiln can stand under this open roof. Keep
+                            // the baby away from the hearth at its back.
+                            let [hx, hz] = p.hearth();
+                            return (x - hx).hypot(z - hz) < r + 0.83;
+                        }
+                        (!p.plant() || is_tree(&p.kind)) && p.distance(x, z) < r + 0.15
+                    })
                 {
                     continue;
                 }

@@ -1,5 +1,6 @@
 //! Mesh projection of the simulation's fine grid. Preserve the source meshes
 //! for untouched chunks, rebuilding local detail from the original on undo.
+mod paving;
 use super::*;
 use alife_world::{
     shaping::{self as grid, STEP},
@@ -16,7 +17,8 @@ struct Base([Handle<Mesh>; 3]);
 struct State {
     surface: Option<Arc<TerrainSurface>>,
     water: Option<Entity>,
-    paths: Option<Entity>,
+    paths: [Option<Entity>; 4],
+    finishes: [Option<Handle<StandardMaterial>>; 4],
     ready: usize,
 }
 fn relief_mesh(original: &Mesh, s: &TerrainSurface, center: Vec3) -> Option<Mesh> {
@@ -68,59 +70,35 @@ fn relief_mesh(original: &Mesh, s: &TerrainSurface, center: Vec3) -> Option<Mesh
     m.compute_smooth_normals();
     Some(m)
 }
-fn sheet(s: &TerrainSurface, water: bool) -> Option<Mesh> {
+fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
     let mut pts = vec![];
     let mut colors = vec![];
     let mut idx = vec![];
-    let mut quad = |id, depth: f32, finish: u8| {
+    for (&id, &depth) in &s.flood().depth {
+        if depth <= 0.015 {
+            continue;
+        }
         let (i, j) = grid::coords(id);
         let a = pts.len() as u32;
         let [x, z] = grid::point(id);
         for (dx, dz) in [(-1, -1), (-1, 1), (1, 1), (1, -1)] {
             let u = x + dx as f32 * STEP * 0.5;
             let v = z + dz as f32 * STEP * 0.5;
-            let mut h = s.bed_height(u, v).unwrap_or(0.) + 0.025;
-            let grain = 0.95 + 0.05 * (u * 19. + v * 13.).sin();
-            let mut rgb = match finish {
-                1 => [0.45, 0.19, 0.09],
-                2 => [0.32, 0.29, 0.26],
-                3 => [0.76, 0.54, 0.3],
-                _ => [0.24, 0.37, 0.09],
-            };
-            if water {
-                let mut sum = 0.;
-                let mut count = 0.;
-                for (di, dj) in [(0, 0), (dx, 0), (0, dz), (dx, dz)] {
-                    if let Some(y) = s.water_height_at((i + di) as f32 * STEP, (j + dj) as f32 * STEP) {
-                        sum += y;
-                        count += 1.;
-                    }
+            let mut sum = 0.;
+            let mut count = 0.;
+            for (di, dj) in [(0, 0), (dx, 0), (0, dz), (dx, dz)] {
+                if let Some(y) = s.water_height_at((i + di) as f32 * STEP, (j + dj) as f32 * STEP) {
+                    sum += y;
+                    count += 1.;
                 }
-                if count > 0. {
-                    h = sum / count;
-                }
-                rgb = if count < 4. { [0.23, 0.58, 0.54] } else { [0.028, 0.28, 0.34] };
             }
+            let h = if count > 0. { sum / count } else { s.bed_height(u, v).unwrap_or(0.) + 0.025 };
+            let rgb = if count < 4. { [0.23, 0.58, 0.54] } else { [0.028, 0.28, 0.34] };
+            let grain = 0.95 + 0.05 * (u * 19. + v * 13.).sin();
             pts.push([u, h, v]);
-            colors.push([
-                rgb[0] * grain,
-                rgb[1] * grain,
-                rgb[2] * grain,
-                if water { (0.58 + depth * 0.25).min(0.88) } else { 1. },
-            ]);
+            colors.push([rgb[0] * grain, rgb[1] * grain, rgb[2] * grain, (0.58 + depth * 0.25).min(0.88)]);
         }
         idx.extend([a, a + 1, a + 2, a, a + 2, a + 3]);
-    };
-    if water {
-        for (&k, &d) in &s.flood().depth {
-            if d > 0.015 {
-                quad(k, d, 0);
-            }
-        }
-    } else {
-        for (&k, &f) in &s.relief().finish {
-            quad(k, 0., f);
-        }
     }
     if pts.is_empty() {
         return None;
@@ -132,8 +110,13 @@ fn sheet(s: &TerrainSurface, water: bool) -> Option<Mesh> {
     mesh.compute_smooth_normals();
     Some(mesh)
 }
-fn replace(world: &mut World, e: &mut Option<Entity>, s: &TerrainSurface, water: bool) {
-    let Some(mesh) = sheet(s, water) else {
+fn replace(
+    world: &mut World,
+    e: &mut Option<Entity>,
+    mesh: Option<Mesh>,
+    material: impl FnOnce(&mut World) -> Handle<StandardMaterial>,
+) {
+    let Some(mesh) = mesh else {
         if let Some(old) = e.take() {
             let _ = world.despawn(old);
         }
@@ -146,12 +129,7 @@ fn replace(world: &mut World, e: &mut Option<Entity>, s: &TerrainSurface, water:
             return;
         }
     }
-    let mat = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
-        alpha_mode: if water { AlphaMode::Blend } else { AlphaMode::Opaque },
-        perceptual_roughness: if water { 0.23 } else { 0.95 },
-        cull_mode: None,
-        ..default()
-    });
+    let mat = material(world);
     *e = Some(
         world
             .spawn((
@@ -224,27 +202,32 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
                 let [x, z] = grid::point(*k);
                 (x - c.x).abs() <= 45.01 && (z - c.z).abs() <= 45.01
             };
-            let touched = s.relief().heights.keys().any(near);
-            if !touched && !edited {
+            let raised = s.relief().heights.keys().any(near);
+            let paved = s.relief().finish.keys().any(near);
+            if !raised && !paved && !edited {
                 continue;
             }
             if !fresh
                 && edited
                 && state.surface.as_ref().is_some_and(|old| {
-                    old.relief().heights.iter().filter(|(k, _)| near(k)).eq(s
-                        .relief()
-                        .heights
-                        .iter()
-                        .filter(|(k, _)| near(k)))
+                    old.relief().finish.keys().any(near) == paved
+                        && old.relief().heights.iter().filter(|(k, _)| near(k)).eq(s
+                            .relief()
+                            .heights
+                            .iter()
+                            .filter(|(k, _)| near(k)))
                 })
             {
                 continue;
             }
             let mut meshes = world.resource_mut::<Assets<Mesh>>();
-            let next = if touched {
+            let next = if raised {
                 let Some(m) = meshes.get(&base[0]).and_then(|m| relief_mesh(m, &s, c)) else { continue };
                 let h = meshes.add(m);
                 std::array::from_fn(|_| h.clone())
+            } else if paved {
+                // Match the path's triangles when a distant chunk would otherwise simplify.
+                std::array::from_fn(|_| base[0].clone())
             } else {
                 base.clone()
             };
@@ -253,7 +236,11 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
             let mesh = lod.meshes[lod.current].clone();
             world.entity_mut(e).insert((Mesh3d(mesh), Base(base))).remove::<bevy::camera::primitives::Aabb>();
         }
-        replace(world, &mut state.paths, &s, false);
+        for (index, mesh) in paving::meshes(&s).into_iter().enumerate() {
+            replace(world, &mut state.paths[index], mesh, |world| {
+                state.finishes[index].get_or_insert_with(|| paving::material(world, index)).clone()
+            });
+        }
     }
     if changed || wet {
         let items: Vec<_> = world
@@ -268,7 +255,14 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
             world.entity_mut(e).insert(Mesh3d(next));
         }
     }
-    replace(world, &mut state.water, &s, true);
+    replace(world, &mut state.water, water_sheet(&s), |world| {
+        world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.23,
+            cull_mode: None,
+            ..default()
+        })
+    });
     state.ready = count;
     state.surface = Some(s);
     world.insert_resource(state);
@@ -300,10 +294,15 @@ mod tests {
         let mesh = relief_mesh(&source, surface, Vec3::new(center[0], 0., center[1])).unwrap();
         let Some(Attr::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
         assert_eq!(positions[64 * 129 + 64], [center[0], height(&w), center[1]]);
-        assert!(sheet(surface, true).is_some() && sheet(surface, false).is_some());
+        assert!(water_sheet(surface).is_some());
+        let [None, Some(path), None, None] = paving::meshes(surface) else { panic!("expected only flagstone") };
+        assert!(path.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+        let Some(Attr::Float32x4(tint)) = path.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+        assert!(tint.iter().any(|c| c[3] > 0. && c[3] < 1.));
+        assert!(tint.iter().any(|c| c[3] == 1.));
         w.restore_village(original).unwrap();
         assert_eq!(height(&w), before);
         let surface = w.terrain().unwrap().surface();
-        assert!(sheet(surface, true).is_none() && sheet(surface, false).is_none());
+        assert!(water_sheet(surface).is_none() && paving::meshes(surface).iter().all(Option::is_none));
     }
 }

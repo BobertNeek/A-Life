@@ -9,7 +9,8 @@ Wordless player UX and nursery presentation direction for the ordinary game: the
 
 ## Player loops & instruments
 
-- **Hand & 7-control care dock:** Select a creature (`PageUp`/`PageDown`, `Tab`/`Shift+Tab`, `N` urgent, `Home` snap) and zoom into a three-quarter portrait (keeps entry angle so turns stay legible). Care controls: `E` place/offer food, `C` (or right-click) pet, `J` offer orbital rattle / roll selected ball, `K` praise, `V` scold, `B` slap, `Enter` speech composer (`F1` recalls first-touch invitation; `F2` names creature). Holding a button never queues repeated pets; blocked explicit placements are never silently relocated.
+- **Hand** — Hold right on a creature to lead it at its walking pace. Shift + right-click lifts it. Hold left on a loose item to pick it up. Press `X` to store it or open the drawer with an empty hand. Storing a clay ball pauses its awakening.
+- **Care dock** — Select a creature with `Tab` or `Shift+Tab`, then press `Home` for a portrait. Use `E` for food, `C` or a left-button stroke to pet, `J` for a toy, `K` to praise, `V` to scold, `B` to slap, `Enter` for speech and `U` for the orchard. The dock hides inside the Studio and Kiln.
 - **Familiarity:** Records consumed player care per individual, decays over simulated time, persists across save/load, and tints existing rest presentation—**not** a neural input or hormone.
 - **Kinship family album (`Y` or crest branch icon):** Read-only snapshot of the organism registry showing a shared porcelain cameo, five-bar crest, founder seed, missing-record mark, and deceased memorial sprig. A recorded parent genome links to an individual only when exactly one older resident record matches. Navigate with `Tab`/`Shift+Tab`, arrows, `Enter`/`Space`, `Backspace`, `Escape`.
 - **Lantern pear orchard & garden survey (`U` sow / `F6` survey):** Plant up to 12 beds via the seed pouch (jade ring marks valid soil; `U` confirms). Watch 4 growth silhouettes; optional single watering after first leaves; picking drops a real loose food object and starts the next cycle; offering moves that same object near a selected creature without forcing eating. Growth/water/harvest use simulation ticks and persist in world saves. **Garden** (`F6`) switches between all planted beds.
@@ -17,6 +18,10 @@ Wordless player UX and nursery presentation direction for the ordinary game: the
 - **Rattle play (`J` / right-drag):** Hovering a loose orbital rattle displays pearl aim guides toward its fixed chime table. Tap secondary button to nudge toward the table, drag to aim elsewhere, or select the ball and press `J`. Rolls up to 6 m on simulation ticks respecting terrain/water/solids (shove state persists across save/load); chime contact emits 3 optical mint rings (not evidence of creature play).
 - **Field camera (`F5` / **Photos**):** Dedicated 640×360 16:9 lens (excludes HUD/Hand/guides, never accesses OS camera) saving PNGs off-thread into player-local `field-photographs` beside UI settings (newest 48 shown; non-overwriting; no save schema impact). Indicator: pale dash (developing), jade circle (saved), coral square (failed).
 - **Grounded landmarks, groundlight & understory:** Physical obstacles render as celadon **waykeepers** and hazards as **emberstones** driven directly by authoritative body coordinates/radii/opacity. Resting-depth optical centers and slope-aligned contact prints ground loose keepsakes/waystones (single-pass AA on non-minimum profiles). The nursery understory mesh (`15,584` tris, one `1536²` texture) conforms to the island clearing without casting shadows or blocking picking, while a coarse island mesh streams ahead of detailed chunks.
+
+## Earlier Hearthling builds
+
+These images document the original nursery before the Kilnkin, clay hand and ceramic controls.
 
 ![Hearthling approaching the Hand in the island nursery](media/lantern-garden/portrait.png)
 ![Applied care glyph with loose fruit and rattle](media/lantern-garden/applied-care.png)

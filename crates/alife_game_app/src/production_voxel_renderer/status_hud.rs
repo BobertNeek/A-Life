@@ -1,6 +1,6 @@
 //! Selected Hearthling readout, sanctuary controls, and evidence-backed alerts.
 use super::{
-    parchment as paper,
+    hud_skin as skin,
     ui_kit::{set_display_if_changed, set_text_if_changed, set_width_pct_if_changed},
     *,
 };
@@ -45,9 +45,9 @@ impl Quantity {
     }
     fn fill(fullness: f32) -> Color {
         match 1.0 - fullness {
-            v if v >= 0.8 => paper::CORAL,
-            v if v >= 0.65 => paper::AMBER,
-            _ => paper::SAGE,
+            v if v >= 0.8 => skin::CORAL,
+            v if v >= 0.65 => skin::AMBER,
+            _ => skin::SAGE,
         }
     }
 }
@@ -262,34 +262,34 @@ impl BioChannel {
     }
     fn band_color(self, v: f32) -> Color {
         match self {
-            Self::Ext1Retired => paper::STONE,
+            Self::Ext1Retired => skin::SEAM,
             Self::Atp => {
                 if v < 0.15 {
-                    paper::CORAL
+                    skin::CORAL
                 } else if v < 0.35 {
-                    paper::AMBER
+                    skin::AMBER
                 } else {
-                    paper::SAGE
+                    skin::SAGE
                 }
             }
             Self::Dopamine | Self::Oxytocin | Self::Serotonin => {
                 if v >= 0.55 {
-                    paper::SAGE
+                    skin::SAGE
                 } else if v >= 0.25 {
-                    paper::AMBER
+                    skin::AMBER
                 } else {
-                    paper::STONE
+                    skin::SEAM
                 }
             }
             _ => {
                 if v >= 0.80 {
-                    paper::CORAL
+                    skin::CORAL
                 } else if v >= 0.55 {
-                    paper::AMBER
+                    skin::AMBER
                 } else if v >= 0.25 {
-                    paper::WALNUT
+                    skin::BRONZE
                 } else {
-                    paper::SAGE
+                    skin::SAGE
                 }
             }
         }
@@ -368,9 +368,10 @@ fn root(world: &mut World, marker: impl Component, node: Node, role: Role, label
             node,
             UiPointer::None,
             FocusPolicy::Block,
-            paper::label(role, label),
-            BorderColor::all(paper::WALNUT),
-            BackgroundColor(paper::PAPER),
+            skin::label(role, label),
+            BorderColor::all(skin::BRONZE),
+            BackgroundColor(skin::PANEL),
+            skin::shadow(),
             GlobalZIndex(60),
         ))
         .id()
@@ -388,29 +389,29 @@ fn control(
     let entity = world
         .spawn((
             action,
-            paper::button(width, 26.0),
+            skin::button(width, 26.0),
             ChildOf(parent),
             UiPointer::None,
             FocusPolicy::Block,
-            paper::label(Role::Button, accessible),
-            BackgroundColor(paper::WELL),
+            skin::label(Role::Button, accessible),
+            BackgroundColor(skin::WELL),
             BorderColor::all(Color::NONE),
         ))
         .id();
     if let Some(image) = icons.0.get(label) {
-        world.spawn((paper::icon(image.clone(), 16.0), ChildOf(entity)));
+        world.spawn((skin::icon(image.clone(), 16.0), ChildOf(entity)));
     } else if label != "Urgent" {
-        world.spawn((paper::text(label, 13.0), ChildOf(entity)));
+        world.spawn((skin::text(label, 13.0), ChildOf(entity)));
     }
-    paper::tooltip(world, entity, label, below);
+    skin::tooltip(world, entity, label, below);
     entity
 }
 
 fn divider(world: &mut World, parent: Entity) {
     world.spawn((
         Node { width: Val::Px(1.0), height: Val::Px(19.0), ..default() },
-        BackgroundColor(paper::STONE),
-        paper::decoration(),
+        BackgroundColor(skin::SEAM),
+        skin::decoration(),
         ChildOf(parent),
     ));
 }
@@ -452,39 +453,39 @@ pub(super) fn spawn(world: &mut World) {
             column_gap: Val::Px(2.0),
             row_gap: Val::Px(4.0),
             padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-            ..paper::border(2.0, 12.0)
+            ..skin::border(2.0, 12.0)
         },
         Role::Toolbar,
         "Sanctuary",
     );
     world.entity_mut(strip).insert(ChildOf(top_row));
-    world.spawn((Day, paper::text("Day 1", 14.0), TextLayout::no_wrap(), ChildOf(strip)));
+    world.spawn((Day, skin::text("Day 1", 14.0), TextLayout::no_wrap(), ChildOf(strip)));
 
     for (image, hint) in [("Sun", "Time"), ("Weather", "Weather")] {
         let lbl = if image == "Weather" { "Weather unknown" } else { hint };
         let badge = world
             .spawn((
-                paper::button(25.0, 26.0),
+                skin::button(25.0, 26.0),
                 UiPointer::None,
                 bevy::picking::Pickable { should_block_lower: false, ..default() },
-                paper::label(Role::Image, lbl),
+                skin::label(Role::Image, lbl),
                 ChildOf(strip),
             ))
             .id();
         let glyph = ImageNode::new(icons.0[image].clone()).with_color(if image == "Weather" {
-            paper::STONE
+            skin::SEAM
         } else {
-            paper::WALNUT
+            skin::BRONZE
         });
         let entity = world
             .spawn((
                 glyph,
                 Node { width: Val::Px(17.0), height: Val::Px(17.0), ..default() },
-                paper::decoration(),
+                skin::decoration(),
                 ChildOf(badge),
             ))
             .id();
-        let tip = paper::tooltip(world, badge, lbl, true);
+        let tip = skin::tooltip(world, badge, lbl, true);
         if image == "Sun" {
             world.entity_mut(entity).insert(Daylight);
             world.entity_mut(tip).insert(PhaseTip);
@@ -528,23 +529,23 @@ pub(super) fn spawn(world: &mut World) {
             padding: UiRect::all(Val::Px(8.0)),
             row_gap: Val::Px(5.0),
             flex_direction: FlexDirection::Column,
-            ..paper::border(2.0, 11.0)
+            ..skin::border(2.0, 11.0)
         },
         Role::Group,
         "Selected creature",
     );
     let header = world
         .spawn((
-            paper::label(Role::Group, "Creature identity"),
+            skin::label(Role::Group, "Creature identity"),
             Node { height: Val::Px(30.0), align_items: AlignItems::Center, column_gap: Val::Px(5.0), ..default() },
             ChildOf(card),
         ))
         .id();
-    world.spawn((Portrait, paper::icon(icons.0["Portrait"].clone(), 28.0), ChildOf(header)));
+    world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 28.0), ChildOf(header)));
     let rename = world
         .spawn((
             RenameButton,
-            paper::label(Role::Button, "Rename selected creature. F2."),
+            skin::label(Role::Button, "Rename selected creature. F2."),
             UiPointer::None,
             FocusPolicy::Block,
             Node {
@@ -560,27 +561,27 @@ pub(super) fn spawn(world: &mut World) {
         .id();
     world.spawn((
         NameText,
-        paper::text("", 15.0),
+        skin::text("", 15.0),
         TextLayout::no_wrap(),
         Node { max_width: Val::Percent(100.0), overflow: Overflow::clip_x(), ..default() },
         ChildOf(rename),
     ));
-    paper::tooltip(world, rename, "Rename", true);
+    skin::tooltip(world, rename, "Rename", true);
     let stage = world
         .spawn((
-            Node { padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)), ..paper::border(1.0, 8.0) },
-            BackgroundColor(paper::WELL),
-            BorderColor::all(paper::STONE),
+            Node { padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)), ..skin::border(1.0, 8.0) },
+            BackgroundColor(skin::WELL),
+            BorderColor::all(skin::SEAM),
             ChildOf(header),
         ))
         .id();
-    world.spawn((Stage, paper::text("—", 12.0), TextLayout::no_wrap(), ChildOf(stage)));
-    world.spawn((Age, paper::text("—", 12.0), TextLayout::no_wrap(), ChildOf(header)));
+    world.spawn((Stage, skin::text("—", 12.0), TextLayout::no_wrap(), ChildOf(stage)));
+    world.spawn((Age, skin::text("—", 12.0), TextLayout::no_wrap(), ChildOf(header)));
 
     for pair in QUANTITIES.chunks(2) {
         let row = world
             .spawn((
-                paper::label(Role::Group, "Creature needs"),
+                skin::label(Role::Group, "Creature needs"),
                 Node { height: Val::Px(20.0), column_gap: Val::Px(8.0), ..default() },
                 ChildOf(card),
             ))
@@ -589,7 +590,7 @@ pub(super) fn spawn(world: &mut World) {
             let meter = world
                 .spawn((
                     Meter(q),
-                    paper::label(Role::Meter, q.label()),
+                    skin::label(Role::Meter, q.label()),
                     UiPointer::None,
                     bevy::picking::Pickable { should_block_lower: false, ..default() },
                     Node {
@@ -601,8 +602,8 @@ pub(super) fn spawn(world: &mut World) {
                     ChildOf(row),
                 ))
                 .id();
-            world.spawn((paper::icon(icons.0[q.label()].clone(), 13.0), ChildOf(meter)));
-            world.spawn((paper::text(q.label(), 12.0), TextLayout::no_wrap(), ChildOf(meter)));
+            world.spawn((skin::icon(icons.0[q.label()].clone(), 13.0), ChildOf(meter)));
+            world.spawn((skin::text(q.label(), 12.0), TextLayout::no_wrap(), ChildOf(meter)));
             let track = world
                 .spawn((
                     Node {
@@ -611,10 +612,10 @@ pub(super) fn spawn(world: &mut World) {
                         margin: UiRect::left(Val::Auto),
                         align_items: AlignItems::Center,
                         justify_content: JustifyContent::Center,
-                        ..paper::border(1.0, 4.0)
+                        ..skin::border(1.0, 4.0)
                     },
-                    BorderColor::all(paper::STONE),
-                    paper::decoration(),
+                    BorderColor::all(skin::SEAM),
+                    skin::decoration(),
                     ChildOf(meter),
                 ))
                 .id();
@@ -625,19 +626,19 @@ pub(super) fn spawn(world: &mut World) {
                     left: Val::Px(0.0),
                     width: Val::Percent(0.0),
                     height: Val::Percent(100.0),
-                    ..paper::border(0.0, 3.0)
+                    ..skin::border(0.0, 3.0)
                 },
-                BackgroundColor(paper::SAGE),
-                paper::decoration(),
+                BackgroundColor(skin::SAGE),
+                skin::decoration(),
                 ChildOf(track),
             ));
-            world.spawn((Unknown(q), paper::text("—", 9.0), ChildOf(track)));
-            paper::tooltip(world, meter, q.label(), false);
+            world.spawn((Unknown(q), skin::text("—", 9.0), ChildOf(track)));
+            skin::tooltip(world, meter, q.label(), false);
         }
     }
     let footer = world
         .spawn((
-            paper::label(Role::Toolbar, "Creature controls"),
+            skin::label(Role::Toolbar, "Creature controls"),
             Node {
                 align_items: AlignItems::End,
                 justify_content: JustifyContent::SpaceBetween,
@@ -645,7 +646,7 @@ pub(super) fn spawn(world: &mut World) {
                 border: UiRect::top(Val::Px(1.0)),
                 ..default()
             },
-            BorderColor::all(paper::STONE),
+            BorderColor::all(skin::SEAM),
             ChildOf(card),
         ))
         .id();
@@ -657,7 +658,7 @@ pub(super) fn spawn(world: &mut World) {
         (Control::BioLens, "Bio", "Toggle Bio-Lens neurochemical drawer."),
     ] {
         let btn = control(world, footer, &icons, act, (lbl, acc), 42.0, false);
-        world.entity_mut(btn).insert(BorderColor::all(paper::STONE));
+        world.entity_mut(btn).insert(BorderColor::all(skin::SEAM));
     }
 
     // Bio-Lens 16-Channel Drawer
@@ -673,14 +674,14 @@ pub(super) fn spawn(world: &mut World) {
             padding: UiRect::all(Val::Px(8.0)),
             row_gap: Val::Px(4.0),
             flex_direction: FlexDirection::Column,
-            ..paper::border(2.0, 11.0)
+            ..skin::border(2.0, 11.0)
         },
         Role::Group,
         "Bio-Lens neurochemical bus",
     );
     world.entity_mut(bio_drawer).insert(Visibility::Hidden);
-    world.spawn((BioLensHeader, paper::text("Bio-Lens · N2048", 13.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
-    world.spawn((BioLensPlasticity, paper::text("—", 11.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
+    world.spawn((BioLensHeader, skin::text("Bio-Lens · N2048", 13.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
+    world.spawn((BioLensPlasticity, skin::text("—", 11.0), TextLayout::no_wrap(), ChildOf(bio_drawer)));
     for pair in BIO_CHANNELS.chunks(2) {
         let row = world
             .spawn((
@@ -700,17 +701,17 @@ pub(super) fn spawn(world: &mut World) {
                     ChildOf(row),
                 ))
                 .id();
-            world.spawn((paper::text(ch.label(), 10.0), TextLayout::no_wrap(), ChildOf(cell)));
+            world.spawn((skin::text(ch.label(), 10.0), TextLayout::no_wrap(), ChildOf(cell)));
             let track = world
                 .spawn((
                     Node {
                         width: Val::Px(32.0),
                         height: Val::Px(6.0),
                         margin: UiRect::left(Val::Auto),
-                        ..paper::border(1.0, 3.0)
+                        ..skin::border(1.0, 3.0)
                     },
-                    BorderColor::all(paper::STONE),
-                    paper::decoration(),
+                    BorderColor::all(skin::SEAM),
+                    skin::decoration(),
                     ChildOf(cell),
                 ))
                 .id();
@@ -721,13 +722,13 @@ pub(super) fn spawn(world: &mut World) {
                     left: Val::Px(0.0),
                     width: Val::Percent(0.0),
                     height: Val::Percent(100.0),
-                    ..paper::border(0.0, 2.0)
+                    ..skin::border(0.0, 2.0)
                 },
-                BackgroundColor(paper::SAGE),
-                paper::decoration(),
+                BackgroundColor(skin::SAGE),
+                skin::decoration(),
                 ChildOf(track),
             ));
-            world.spawn((BioLensValue(ch), paper::text("—", 10.0), TextLayout::no_wrap(), ChildOf(cell)));
+            world.spawn((BioLensValue(ch), skin::text("—", 10.0), TextLayout::no_wrap(), ChildOf(cell)));
         }
     }
 
@@ -741,7 +742,7 @@ pub(super) fn spawn(world: &mut World) {
             padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
             column_gap: Val::Px(6.0),
             align_items: AlignItems::Center,
-            ..paper::border(2.0, 10.0)
+            ..skin::border(2.0, 10.0)
         },
         Role::Button,
         "Urgent creature",
@@ -750,18 +751,18 @@ pub(super) fn spawn(world: &mut World) {
         ChildOf(top_row),
         Control::Urgent,
         Visibility::Hidden,
-        BorderColor::all(paper::CORAL),
+        BorderColor::all(skin::CORAL),
     ));
-    world.spawn((paper::icon(icons.0["Portrait"].clone(), 21.0), ChildOf(alert)));
+    world.spawn((skin::icon(icons.0["Portrait"].clone(), 21.0), ChildOf(alert)));
     world.spawn((
         AlertName,
-        paper::text("", 14.0),
+        skin::text("", 14.0),
         TextLayout::no_wrap(),
         Node { max_width: Val::Px(103.0), overflow: Overflow::clip_x(), ..default() },
         ChildOf(alert),
     ));
-    world.spawn((AlertIcon, paper::icon(icons.0["Health"].clone(), 17.0), ChildOf(alert)));
-    paper::tooltip(world, alert, "Urgent", true);
+    world.spawn((AlertIcon, skin::icon(icons.0["Health"].clone(), 17.0), ChildOf(alert)));
+    skin::tooltip(world, alert, "Urgent", true);
 
     world.entity_mut(card).insert(Visibility::Hidden);
     world.insert_resource(icons);
@@ -884,8 +885,8 @@ fn sync_panels(
             live.interface.show_status_bar,
             live.interface.show_creature_panel,
             Some(size * (((100.0 - safe) * 0.5) * 0.01)),
-            paper::PAPER.with_alpha(paper::PAPER.alpha() * op),
-            if live.accessibility.high_contrast_mode { Color::WHITE } else { paper::WALNUT },
+            skin::PANEL.with_alpha(skin::PANEL.alpha() * op),
+            if live.accessibility.high_contrast_mode { Color::WHITE } else { skin::BRONZE },
         )
     } else {
         let hc = world.resource::<Fvr05ProductionUxStateResource>().settings.preferences.high_contrast;
@@ -893,8 +894,8 @@ fn sync_panels(
             true,
             true,
             None,
-            if hc { paper::PAPER.with_alpha(1.0) } else { paper::PAPER },
-            if hc { paper::INK } else { paper::WALNUT },
+            if hc { skin::PANEL.with_alpha(1.0) } else { skin::PANEL },
+            if hc { skin::IVORY } else { skin::BRONZE },
         )
     };
 
@@ -1001,9 +1002,10 @@ pub(super) fn sync(world: &mut World) {
     } else {
         12.0
     };
-    let card_visible = !debug && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.0;
+    let hide_hud = debug || station_open(world);
+    let card_visible = !hide_hud && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.0;
     let bio_visible = card_visible && bio_lens_open;
-    let strip = sync_panels(world, size, debug, card_visible, card_bottom, alert.is_some());
+    let strip = sync_panels(world, size, hide_hud, card_visible, card_bottom, alert.is_some());
 
     // Bio-Lens Drawer
     for (mut node, mut vis, mut acc) in world
@@ -1033,7 +1035,7 @@ pub(super) fn sync(world: &mut World) {
             {
                 let v = bio_values[fill.0 as usize];
                 set_width_pct_if_changed(&mut node, v.unwrap_or(0.0) * 100.0);
-                color.set_if_neq(BackgroundColor(v.map_or(paper::STONE, |x| fill.0.band_color(x))));
+                color.set_if_neq(BackgroundColor(v.map_or(skin::SEAM, |x| fill.0.band_color(x))));
             }
             for (label, mut text) in world.query::<(&BioLensValue, &mut Text)>().iter_mut(world) {
                 let next = match (label.0, bio_values[label.0 as usize]) {
@@ -1098,7 +1100,7 @@ pub(super) fn sync(world: &mut World) {
             if icon.image != weather_icon {
                 icon.image = weather_icon.clone();
             }
-            icon.color = if climate.is_some() { paper::INK } else { paper::STONE };
+            icon.color = if climate.is_some() { skin::IVORY } else { skin::SEAM };
         }
         for mut badge in world.query_filtered::<&mut AccessibilityNode, With<WeatherBadge>>().iter_mut(world) {
             badge.set_label(weather);
@@ -1157,7 +1159,7 @@ pub(super) fn sync(world: &mut World) {
                 if img.image != handle {
                     img.image = handle.clone();
                 }
-                img.color = paper::CORAL;
+                img.color = skin::CORAL;
             }
             let lbl = format!("{aname}. Urgent {need}. {}.", shortcuts[0]);
             for mut n in world.query_filtered::<&mut AccessibilityNode, With<Alert>>().iter_mut(world) {
@@ -1238,13 +1240,13 @@ pub(super) fn sync(world: &mut World) {
         if matches!(ctrl, Control::Pause | Control::Speed(_) | Control::Follow | Control::BioLens) {
             acc.set_toggled(if active { accesskit::Toggled::True } else { accesskit::Toggled::False });
         }
-        let bg = if *ctrl == Control::Urgent && *i == UiPointer::None { paper::PAPER } else { paper::button_color(*i, active) };
+        let bg = if *ctrl == Control::Urgent && *i == UiPointer::None { skin::PANEL } else { skin::button_color(*i, active) };
         color.set_if_neq(BackgroundColor(bg));
         let rim = match ctrl {
-            Control::Urgent => paper::CORAL,
-            _ if active => paper::AMBER,
+            Control::Urgent => skin::CORAL,
+            _ if active => skin::AMBER,
             _ if parent.is_some_and(|p| Some(p.parent()) == strip) => Color::NONE,
-            _ => paper::STONE,
+            _ => skin::SEAM,
         };
         border.set_if_neq(BorderColor::all(rim));
     }
@@ -1256,7 +1258,7 @@ pub(super) fn sync(world: &mut World) {
             acc.set_hidden();
         }
     }
-    apply_player_settings(world, debug, has_alert, strip);
+    apply_player_settings(world, hide_hud, has_alert, strip);
 }
 
 fn apply_player_settings(world: &mut World, debug: bool, has_alert: bool, strip: Option<Entity>) {
@@ -1293,7 +1295,7 @@ fn apply_player_settings(world: &mut World, debug: bool, has_alert: bool, strip:
             }
         }
         if has_alert {
-            let u = paper::CORAL.to_srgba();
+            let u = skin::CORAL.to_srgba();
             let s = crate::player_settings::transform_color_rgb([u.red, u.green, u.blue], cb_mode, cb_amt);
             for mut icon in world.query_filtered::<&mut ImageNode, With<AlertIcon>>().iter_mut(world) {
                 icon.color = Color::srgb(s[0], s[1], s[2]);
@@ -1335,12 +1337,12 @@ pub(super) fn spawn_portrait(world: &mut World) {
         Camera {
             is_active: false,
             order: -3,
-            clear_color: bevy::camera::ClearColorConfig::Custom(paper::WELL),
+            clear_color: bevy::camera::ClearColorConfig::Custom(skin::WELL),
             ..default()
         },
         RenderTarget::Image(texture.clone().into()),
         Projection::Perspective(PerspectiveProjection { fov: 32_f32.to_radians(), near: 0.08, far: 2.6, ..default() }),
-        AmbientLight { color: paper::PAPER, brightness: 720.0, ..default() },
+        AmbientLight { color: skin::IVORY, brightness: 720.0, ..default() },
         Msaa::Off,
     ));
     for mut icon in world.query_filtered::<&mut ImageNode, With<Portrait>>().iter_mut(world) {

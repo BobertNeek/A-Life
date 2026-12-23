@@ -1,14 +1,22 @@
 //! God hand presentation and pointer translation. Physical carrying stays in world.
 use super::*;
 use crate::production_voxel_renderer::ui_kit::set_vis_if_changed;
-use bevy::{gltf::Gltf, prelude::*, window::CursorOptions, world_serialization::WorldInstanceReady};
+use bevy::{
+    gltf::{Gltf, GltfLoaderSettings},
+    prelude::*,
+    window::CursorOptions,
+    world_serialization::WorldInstanceReady,
+};
+
+mod rig;
+pub(super) use rig::{inspect_skeleton, HandPlayer};
 
 const PATH: &str = "hand/wizard-god-hand.glb";
 const POSE_CONTACTS: [Vec3; 5] = [
     Vec3::new(0.429072, 2.320183, 0.345747),
     Vec3::new(0.447459, 2.356355, 0.230186),
-    Vec3::new(0.320020, 1.459_97, 0.589970),
-    Vec3::new(0.320020, 1.459_97, 0.589970),
+    Vec3::new(0.412, 1.386, 0.716),
+    Vec3::new(0.477, 1.354, 0.775),
     Vec3::new(0.439802, 2.342351, 0.279382),
 ];
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -32,27 +40,54 @@ fn hand_extent(extent: f32) -> f32 {
     }
 }
 
-fn pointer_scale(extent: f32, carrying: bool) -> f32 {
-    (hand_extent(extent) / 24.0).clamp(if carrying { 1.0 } else { 0.1 }, 70.0)
+fn pointer_scale(extent: f32) -> f32 {
+    // Carrying used to force the entire model to at least world scale one.
+    // At portrait zoom that made it grow across almost the whole screen.
+    (hand_extent(extent) / 24.0).clamp(0.1, 70.0)
+}
+
+/// Present the opening between the fingertips toward the player. The wrist
+/// can roll about a fixed contact independently of the world-space target.
+fn grip_view(azimuth: f32, elevation: f32, slant: f32) -> Quat {
+    let (a, b) = azimuth.to_radians().sin_cos();
+    let (c, d) = elevation.to_radians().sin_cos();
+    let (e, f) = slant.to_radians().sin_cos();
+    let eye = Vec3::new(b * d, a * d, -c);
+    let right = Vec3::new(0., e, -f).cross(eye).normalize();
+    let up = eye.cross(right);
+    Quat::from_mat3(&Mat3::from_cols(right, up, eye)).inverse()
 }
 
 fn anchored_pose(camera_rotation: Quat, anchor: Vec3, scale: f32, state: usize) -> Transform {
+    let down = (camera_rotation * Vec3::Z).y.clamp(0., 1.);
+    let pitch = down.asin().to_degrees();
+    if matches!(state, 2 | 3) {
+        let rotation = camera_rotation * grip_view(-17., (pitch - 28.).max(28.), (23. + pitch * 0.9).min(34.));
+        return Transform {
+            translation: anchor - rotation * (POSE_CONTACTS[state] * scale),
+            rotation,
+            scale: Vec3::splat(scale),
+        };
+    }
     let right = camera_rotation * Vec3::X;
     let heading = (-right.z).atan2(right.x);
-    let dip: f32 = match state {
-        1 => 8.0,
-        2 | 3 => 11.0,
-        _ => 5.0,
-    };
-    let rotation = Quat::from_rotation_y(heading + 37_f32.to_radians())
+    let dip: f32 = if state == 1 { 8. } else { 5. };
+    // As the camera descends, turn the thumb toward the player. At eye
+    // level, pitch the wrist too, keeping the back of the hand in view.
+    let top = ((down - 0.6) / 0.36).clamp(0., 1.);
+    let roll = ((pitch - 39.) * 0.85).clamp(-17., 23.).to_radians();
+    let tip = ((32. - pitch).max(0.) * 0.71).to_radians();
+    let rotation = Quat::from_rotation_y(heading)
+        * Quat::from_rotation_x(tip)
+        * Quat::from_rotation_y((48. - 11. * top).to_radians())
         * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 - dip.to_radians())
-        * Quat::from_rotation_y(std::f32::consts::PI);
+        * Quat::from_rotation_y(std::f32::consts::PI + roll);
     Transform { translation: anchor - rotation * (POSE_CONTACTS[state] * scale), rotation, scale: Vec3::splat(scale) }
 }
 
 fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usize) -> Transform {
     let lift = if matches!(state, 2 | 3) { 0.0 } else { hand_extent(extent) * 0.012 };
-    anchored_pose(camera_rotation, contact + Vec3::Y * lift, pointer_scale(extent, state == 3), state)
+    anchored_pose(camera_rotation, contact + Vec3::Y * lift, pointer_scale(extent), state)
 }
 
 pub(super) fn hover_ray(camera: &Transform, fov: f32, size: Vec2, uv: Vec2) -> Vec3 {
@@ -60,18 +95,10 @@ pub(super) fn hover_ray(camera: &Transform, fov: f32, size: Vec2, uv: Vec2) -> V
     camera.rotation * (screen * (2.0 * (0.5 * fov).tan())).extend(-1.0)
 }
 
-fn body_hover_pose(
-    camera: &Transform,
-    lens: &bevy::camera::PerspectiveProjection,
-    ray: Vec3,
-    contact: Vec3,
-    creature: bool,
-) -> Transform {
+fn body_hover_depth(camera: &Transform, lens: &PerspectiveProjection, contact: Vec3, creature: bool) -> f32 {
     let depth = (contact - camera.translation).dot(*camera.forward());
     let clearance: f32 = if creature { 0.82 } else { 0.45 };
-    let depth = (depth - clearance.min(depth * 0.5)).max(2.0 * lens.near);
-    let extent = 2.0 * depth * (lens.fov * 0.5).tan();
-    anchored_pose(camera.rotation, camera.translation + ray * depth, (hand_extent(extent) / 19.0).min(70.0), 1)
+    (depth - clearance.min(depth * 0.5)).max(2.0 * lens.near)
 }
 
 fn ground_under_pointer(eye: Vec3, ray: Vec3, terrain: &alife_world::WorldTerrain) -> Option<Vec3> {
@@ -80,21 +107,51 @@ fn ground_under_pointer(eye: Vec3, ray: Vec3, terrain: &alife_world::WorldTerrai
     Some(Vec3::new(hit.x, hit.y, hit.z))
 }
 
-fn clear_ground(pose: &mut Transform, state: usize, ground: Vec3, height: impl Fn(Vec3) -> Option<f32>) {
+// Move along the ray through the cursor even if a selectable object is
+// considerably wider or taller than the area under the fingertip.
+#[allow(clippy::too_many_arguments)]
+fn ortho_aim(camera: &Transform, uv: Vec2, extent: f32, aspect: f32, ground: Vec3, scale: f32, lift: f32) -> Vec3 {
+    let plane =
+        camera.translation + camera.rotation * Vec3::new((uv.x - 0.5) * extent * aspect, (0.5 - uv.y) * extent, 0.);
+    let ray = *camera.forward();
+    let at_ground = plane + ray * (ground - plane).dot(ray);
+    let rise = lift + 0.20 * scale + 0.07;
+    at_ground - ray * (rise / (-ray.y).max(0.16))
+}
+
+fn clear_ground(
+    pose: &mut Transform,
+    state: usize,
+    ground: Vec3,
+    rig: Option<&HandPlayer>,
+    height: impl Fn(Vec3) -> Option<f32>,
+) {
     let scale = pose.scale.x;
-    let across = pose.rotation * Vec3::NEG_X;
-    let back = across.cross(Vec3::Y);
-    let mut floor = ground.y + 0.20 * scale;
-    for z in [-0.10, 0.50, 1.10, 1.70, 2.32] {
-        let depth = if z <= 1.10 { 0.20 } else { -0.18 };
-        for x in [-0.50, 0.22, 0.94] {
-            if let Some(y) = height(ground + (across * x + back * z) * scale) {
-                floor = floor.max(y + depth * scale);
-            }
+    let anchor = POSE_CONTACTS[state];
+    let mut lift = ground.y + 0.20 * scale - pose.transform_point(anchor).y;
+    // Follow the rolled palm and the cuff in 3D. A flat rectangle under
+    // the palm missed the downhill side when viewing a slope at eye level.
+    let mut support = |local: Vec3, radius: f32| {
+        let p = pose.transform_point(local);
+        if let Some(y) = height(p) {
+            lift = lift.max(y + radius * scale - p.y);
         }
+    };
+    for x in [-0.35, 0., 0.35] {
+        support(Vec3::new(x, 0., 0.08), 0.31 - 0.43 * x.abs());
+        support(Vec3::new(x, 0.96, 0.), 0.21);
     }
-    let anchor = pose.transform_point(POSE_CONTACTS[state]);
-    pose.translation.y += (floor + 0.07 - anchor.y).max(0.0);
+    if let Some(rig) = rig {
+        for tip in rig.pads_from_anchor() {
+            support(anchor + tip, 0.108);
+        }
+    } else {
+        // The scene can be visible for a frame before the armature binds.
+        support(Vec3::new(-0.20, 2.08, 0.71), 0.11);
+        support(Vec3::new(0.06, 2.28, 0.62), 0.11);
+        support(Vec3::new(0.91, 1.29, 0.45), 0.11);
+    }
+    pose.translation.y += (lift + 0.07).max(0.);
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +227,38 @@ struct GroundDrag {
     active: bool,
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+#[derive(Default, Clone, Copy)]
+enum CarryGesture {
+    #[default]
+    Left,
+    Right(Vec2),
+    // A quick Shift + right click or taking an item from the satchel
+    // keeps it in the hand until the next click on a valid location.
+    Pinned,
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+impl CarryGesture {
+    fn released(&mut self, mouse: &ButtonInput<MouseButton>, cursor: Option<Vec2>) -> bool {
+        match *self {
+            Self::Left => !mouse.pressed(MouseButton::Left),
+            Self::Right(origin) => {
+                if mouse.pressed(MouseButton::Right) {
+                    return false;
+                }
+                if cursor.is_some_and(|p| p.distance_squared(origin) < 25.) {
+                    *self = Self::Pinned;
+                    false
+                } else {
+                    true
+                }
+            }
+            Self::Pinned => mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right),
+        }
+    }
+}
+
 impl GroundDrag {
     fn moved(&self, cursor: Vec2) -> bool {
         self.active || cursor.distance_squared(self.cursor) >= 16.0
@@ -184,6 +273,15 @@ pub(super) struct HandInteraction {
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
     pending_pluck: Option<(VoxelTileCoord, f64)>,
     pub held: Option<WorldEntityId>,
+    pub leading: Option<WorldEntityId>,
+    pub(super) grip_radius: f32,
+    round_carry: bool,
+    #[cfg(feature = "gpu-runtime")]
+    carry: CarryGesture,
+    #[cfg(feature = "gpu-runtime")]
+    lifted_from: Option<(Vec2, Vec3)>,
+    #[cfg(feature = "gpu-runtime")]
+    lead_origin: Option<Vec2>,
     pub placement_valid: Option<bool>,
     #[cfg_attr(not(any(feature = "gpu-runtime", test)), allow(dead_code))]
     awaiting_valid_drop: bool,
@@ -204,11 +302,39 @@ pub(super) struct HandInteraction {
 }
 
 impl HandInteraction {
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn pin(&mut self, id: WorldEntityId) {
+        self.held = Some(id);
+        self.lifted_from = None;
+        self.pressed = None;
+        self.ground_drag = None;
+        self.pending_pluck = None;
+        self.placement_valid = None;
+        self.awaiting_valid_drop = false;
+        self.carry = CarryGesture::Pinned;
+        self.flick = None;
+    }
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn stored(&mut self) {
+        self.held = None;
+        self.lifted_from = None;
+        self.placement_valid = None;
+        self.awaiting_valid_drop = false;
+        self.carry = CarryGesture::Left;
+        self.direct_prey_aim = None;
+        self.flick = None;
+        self.resume_follow_after_drop = false;
+        self.reopened_chime = None;
+    }
     // Hold a terrain click until release so panning never deselects a creature.
     pub(super) fn begin_ground_drag(&mut self, target: StableVoxelObjectRef, cursor: Vec2) -> bool {
         self.ground_drag = None;
         let Some(point) = self.ground else { return false };
-        if self.held.is_some() || target.kind != StableVoxelRefKind::Tile || target.stable_id.is_some() {
+        if self.held.is_some()
+            || self.leading.is_some()
+            || target.kind != StableVoxelRefKind::Tile
+            || target.stable_id.is_some()
+        {
             return false;
         }
         self.ground_drag = Some(GroundDrag { tile: target, point, cursor, active: false });
@@ -251,7 +377,7 @@ fn stroke_offset(start: f64, now: f64, camera: Quat, extent: f32) -> Vec3 {
     }
     let arc = (std::f32::consts::PI * phase as f32).sin();
     let sweep = (std::f32::consts::TAU * phase as f32).sin();
-    pointer_scale(extent, false) * arc * (camera * Vec3::X * sweep * 0.22 - Vec3::Y * 0.045)
+    pointer_scale(extent) * arc * (camera * Vec3::X * sweep * 0.22 - Vec3::Y * 0.045)
 }
 
 #[derive(Component)]
@@ -497,17 +623,6 @@ pub(super) fn clear_chime_hand_on_load(world: &mut World) {
 }
 
 #[derive(Component)]
-pub(super) struct HandPlayer {
-    clips: Vec<AnimationNodeIndex>,
-    state: usize,
-}
-impl HandPlayer {
-    pub(super) fn anchor(&self, pose: &Transform) -> Vec3 {
-        pose.transform_point(POSE_CONTACTS[self.state])
-    }
-}
-
-#[derive(Component)]
 pub(super) struct SelectedTint {
     original: Handle<StandardMaterial>,
     highlighted: Handle<StandardMaterial>,
@@ -516,81 +631,48 @@ pub(super) struct SelectedTint {
 pub(super) fn spawn(world: &mut World) {
     world.init_resource::<HandInteraction>();
     let Some(server) = world.get_resource::<AssetServer>() else { return };
-    let scene = server.load(GltfAssetLabel::Scene(0).from_asset(PATH));
-    let gltf = server.load(PATH);
-    world
-        .spawn((
-            Name::new("Disembodied wizard god hand"),
-            GodHand,
-            HandSource(gltf),
-            WorldAssetRoot(scene),
-            Transform::default(),
-            Visibility::Hidden,
-            Fvr04ProductionRuntimeSceneRoot,
-        ))
-        .observe(ready)
-        .observe(shade_hand);
+    let load = |settings: &mut GltfLoaderSettings| {
+        // Use the authored poses for joint limits and targets. No player
+        // may write a second set of rotations on top of the solved bones.
+        settings.load_animations = false;
+        settings.include_source = true;
+    };
+    let gltf = server.load_builder().with_settings(load).load(PATH);
+    let scene = server.load_builder().with_settings(load).load(GltfAssetLabel::Scene(0).from_asset(PATH));
+    let mut root = world.spawn((
+        Name::new("Shaper • terracotta hand"),
+        GodHand,
+        HandSource(gltf),
+        WorldAssetRoot(scene),
+        Transform::default(),
+        Visibility::Hidden,
+        Fvr04ProductionRuntimeSceneRoot,
+    ));
+    root.observe(ready);
+    #[cfg(feature = "production-voxel-frontend")]
+    root.observe(shade_hand);
 }
 
+// The game and Studio sample exactly the same fired clay. The cuff, inlays
+// and nail slip keep their individual exported PBR materials.
+#[cfg(feature = "production-voxel-frontend")]
 fn shade_hand(
     event: On<WorldInstanceReady>,
     mut commands: Commands,
     children: Query<&Children>,
-    parts: Query<(&Mesh3d, &bevy::gltf::GltfMaterialName)>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    parts: Query<&bevy::gltf::GltfMaterialName>,
+    textures: Option<Res<bevy_ferracotta::CreatureTextureLibrary>>,
+    materials: Option<ResMut<Assets<bevy_ferracotta::CreatureSurfaceMaterial>>>,
 ) {
-    for entity in children.iter_descendants(event.entity) {
-        let Ok((handle, material)) = parts.get(entity) else { continue };
-        let Some(colors) = meshes.get(&handle.0).and_then(|src| hand_colors(src, material)) else { continue };
-        let mut instance = meshes.get(&handle.0).unwrap().clone();
-        instance.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-        commands.entity(entity).insert(Mesh3d(meshes.add(instance)));
+    use bevy_ferracotta::ferracotta_core::{CoatAppearance, SurfaceTexture};
+    let (Some(lib), Some(mut materials)) = (textures, materials) else { return };
+    for e in children.iter_descendants(event.entity) {
+        if parts.get(e).is_ok_and(|n| &**n == "Kiln red | burnished slip") {
+            let coat = CoatAppearance { surface: SurfaceTexture::Terracotta, ..default() };
+            let mat = bevy_ferracotta::textures::create_surface_material(&coat, &lib, &mut materials);
+            commands.entity(e).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(mat));
+        }
     }
-}
-
-fn hand_colors(mesh: &Mesh, material: &str) -> Option<Vec<[f32; 4]>> {
-    use bevy::mesh::VertexAttributeValues::{Float32x3, Float32x4};
-    let Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
-    if material == "Short rounded ivory nails" {
-        let min = positions.iter().map(|p| p[1]).reduce(f32::min)?;
-        let max = positions.iter().map(|p| p[1]).reduce(f32::max)?;
-        return Some(
-            positions
-                .iter()
-                .map(|p| {
-                    let t = (p[1] - min) / (max - min).max(0.001);
-                    let edge = ((t - 0.68) / 0.24).clamp(0.0, 1.0);
-                    [0.88 + 0.12 * t, 0.65 + 0.35 * edge, 0.72 + 0.28 * edge, 1.0]
-                })
-                .collect(),
-        );
-    }
-    if material != "Wizard warm skin" {
-        return None;
-    }
-    let Float32x4(colors) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)? else { return None };
-    let Float32x4(weights) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)? else { return None };
-    let Float32x3(normals) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else { return None };
-    let mut result = colors.clone();
-    for (i, color) in result.iter_mut().enumerate() {
-        let ([x, y, _], [nx, _, nz]) = (positions[i], normals[i]);
-        let joint = (2.0 * (1.0 - weights[i].iter().copied().fold(0.0, f32::max))).min(1.0);
-        let dorsal = (-nz).max(0.0);
-        let tip = ((y - 1.8) * 2.0).clamp(0.0, 1.0).max(((x - 0.8) * 4.0).clamp(0.0, 1.0));
-        let flush = (joint + 0.75 * tip).min(1.0);
-        let fan = (0.26 + 0.58 * y).min(1.0);
-        let ridge = [0.345, 0.11, -0.135, -0.345].into_iter().fold(0.0_f32, |acc, root| {
-            let d = (x - root * fan) / 0.07;
-            acc.max((1.0 - d * d).max(0.0).powi(2))
-        });
-        let palm = (1.0 - ((y - 0.84) / 0.55).powi(2)).max(0.0);
-        let between = nx * nx * ((y - 1.1) * 4.0).clamp(0.0, 1.0) * (1.0 - tip);
-        let shade = 1.0 + dorsal * palm * (0.14 * ridge - 0.05) - 0.22 * between;
-        color[0] *= shade * (0.95 + 0.06 * flush);
-        color[1] *= shade * (0.96 - 0.19 * flush);
-        color[2] *= shade * (1.13 - 0.15 * flush);
-    }
-    Some(result)
 }
 
 fn ready(
@@ -599,22 +681,23 @@ fn ready(
     sources: Query<&HandSource>,
     children: Query<&Children>,
     gltfs: Res<Assets<Gltf>>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut players: Query<&mut AnimationPlayer>,
+    names: Query<&Name>,
 ) {
-    let Some(gltf) = sources.get(event.entity).ok().and_then(|s| gltfs.get(&s.0)) else { return };
-    let (graph, clips) = AnimationGraph::from_clips(
-        ["Hover", "Point", "Grab", "Carry", "Release"].map(|n| gltf.named_animations[n].clone()),
-    );
-    let graph = graphs.add(graph);
     for entity in children.iter_descendants(event.entity) {
-        commands.entity(entity).insert(crate::terrain_lighting::player_guide_layer());
-        if let Ok(mut player) = players.get_mut(entity) {
-            player.play(clips[0]).repeat();
-            commands
-                .entity(entity)
-                .insert((AnimationGraphHandle(graph.clone()), HandPlayer { clips: clips.clone(), state: 0 }));
-        }
+        // The pointer must remain readable against dark clay and under a
+        // pavilion. Keep sunlight and material shading on the fingers.
+        commands.entity(entity).insert((crate::terrain_lighting::player_guide_layer(), bevy::light::NotShadowReceiver));
+    }
+    let rig =
+        sources.get(event.entity).ok().and_then(|s| gltfs.get(&s.0)).and_then(|g| g.source.as_ref()).and_then(|g| {
+            HandPlayer::bind(g, |label| {
+                children.iter_descendants(event.entity).find(|&e| names.get(e).is_ok_and(|n| n.as_str() == label))
+            })
+        });
+    if let Some(rig) = rig {
+        commands.entity(event.entity).insert(rig);
+    } else {
+        bevy::log::error!("Shaper hand could not bind the five finger chains from {PATH}");
     }
 }
 
@@ -813,7 +896,7 @@ pub(super) fn input(
             }
         }
     }
-    if mouse.just_pressed(MouseButton::Left) && window.focused {
+    if mouse.just_pressed(MouseButton::Left) && window.focused && hand.leading.is_none() {
         #[cfg(feature = "gpu-runtime")]
         {
             hand.direct_prey_aim = None;
@@ -825,7 +908,9 @@ pub(super) fn input(
             let grab_target = grab_intent_target(selection.hovered, runtime.as_deref().map(|r| r.runtime.world()));
             #[cfg(not(feature = "gpu-runtime"))]
             let grab_target = None::<StableVoxelObjectRef>;
-            hand.pressed = grab_target.and_then(|s| window.cursor_position().map(|p| (s, now, p)));
+            hand.pressed = grab_target
+                .filter(|s| s.kind == StableVoxelRefKind::Resource)
+                .and_then(|s| window.cursor_position().map(|p| (s, now, p)));
             #[cfg(feature = "gpu-runtime")]
             {
                 hand.pending_pluck = grab_target
@@ -838,6 +923,10 @@ pub(super) fn input(
             }
             if let Some(s) = selection.hovered.filter(|s| s.kind == StableVoxelRefKind::Creature) {
                 hand.last_tile_click = None;
+                #[cfg(feature = "gpu-runtime")]
+                if let (Some(id), Some(p)) = (s.stable_id, window.cursor_position()) {
+                    hand.rub = Some(FurRub::start(s, id, p.x, now));
+                }
                 follow.target_stable_id = s.stable_id;
                 if settings.as_deref().is_none_or(|ps| ps.live_preview().gameplay.auto_follow_selection) {
                     follow.enabled = true;
@@ -863,32 +952,42 @@ pub(super) fn input(
         }
         if !window.focused
             || esc
-            || !mouse.pressed(MouseButton::Right)
-            || mouse.pressed(MouseButton::Left)
+            || !mouse.pressed(MouseButton::Left)
+            || mouse.pressed(MouseButton::Right)
             || runtime.runtime.world().player_held_object().is_some()
         {
             hand.rub = None;
         }
-        let pet_press = window.focused
+        let creature_press = window.focused
             && !esc
             && !mouse.pressed(MouseButton::Left)
             && mouse.just_pressed(MouseButton::Right)
             && runtime.runtime.world().player_held_object().is_none();
         let target = selection
             .hovered
-            .filter(|s| pet_press && s.kind == StableVoxelRefKind::Creature)
+            .filter(|s| creature_press && s.kind == StableVoxelRefKind::Creature)
             .and_then(|s| s.stable_id.map(|id| (s, id)));
-        if let (Some((target, id)), Some(ux), Some(frame)) = (target, ux.as_deref_mut(), frame.as_deref_mut()) {
-            if care_dock::dispatch(care_dock::Action::Pet, Some(target), ux, Some(&mut runtime.runtime), frame)
-                == care_dock::Evidence::Queued
-            {
-                selection.selected = Some(target);
-                hand.stroke = Some((id, now));
-                if let Some(cursor) = window.cursor_position() {
-                    hand.rub = Some(FurRub::start(target, id, cursor.x, now));
+        if let (Some((target, id)), Some(cursor)) = (target, window.cursor_position()) {
+            hand.pressed = None;
+            hand.ground_drag = None;
+            hand.stroke = None;
+            hand.pending_pluck = None;
+            selection.selected = Some(target);
+            if keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                let feet =
+                    runtime.runtime.world().entity(id).map(|o| Vec3::new(o.position.x, o.position.y, o.position.z));
+                if runtime.runtime.begin_player_hold(id).is_ok() {
+                    hand.pin(id);
+                    hand.carry = CarryGesture::Right(cursor);
+                    hand.lifted_from = feet.map(|p| (cursor, p));
+                    hand.resume_follow_after_drop = follow.enabled && follow.target_stable_id == Some(id);
+                    follow.enabled = false;
                 }
-                if let Some(p) = runtime.runtime.world().entity(id).map(|o| o.position) {
-                    hand.purr_cue = Some(Vec3::new(p.x, p.y, p.z));
+            } else if let Some(pos) = runtime.runtime.world().entity(id).map(|o| o.position) {
+                if runtime.runtime.lead_by_hand(id, pos) {
+                    follow.enabled = false;
+                    hand.leading = Some(id);
+                    hand.lead_origin = Some(cursor);
                 }
             }
         } else if let (Some(mut rub), Some(cursor)) = (hand.rub, window.cursor_position()) {
@@ -906,6 +1005,7 @@ pub(super) fn input(
                         ) == care_dock::Evidence::Queued
                         {
                             if let Some(p) = runtime.runtime.world().entity(rub.id).map(|o| o.position) {
+                                hand.stroke = Some((rub.id, now));
                                 hand.purr_cue = Some(Vec3::new(p.x, p.y, p.z));
                             }
                         }
@@ -914,6 +1014,27 @@ pub(super) fn input(
             } else {
                 hand.rub = None;
             }
+        }
+        if let Some(id) = hand.leading {
+            let still_down =
+                window.focused && !esc && mouse.pressed(MouseButton::Right) && !mouse.pressed(MouseButton::Left);
+            // A stationary press takes the hand without walking toward the
+            // ground behind the creature's head.
+            let moved =
+                hand.lead_origin.zip(window.cursor_position()).is_some_and(|(a, b)| a.distance_squared(b) >= 9.);
+            let aim = hand
+                .ground
+                .filter(|_| moved)
+                .map(|p| Vec3f::new(p.x, p.y, p.z))
+                .or_else(|| runtime.runtime.world().entity(id).map(|o| o.position));
+            if !still_down || !aim.is_some_and(|p| runtime.runtime.lead_by_hand(id, p)) {
+                runtime.runtime.stop_leading();
+                hand.leading = None;
+                hand.lead_origin = None;
+                hand.release_until = now + 0.18;
+            }
+        } else if runtime.runtime.world().led_creature().is_some() {
+            runtime.runtime.stop_leading();
         }
         if hand.held.is_some() && runtime.runtime.world().player_held_object() != hand.held {
             hand.reopened_chime = None;
@@ -924,7 +1045,15 @@ pub(super) fn input(
             hand.resume_follow_after_drop = false;
             hand.release_until = now + 0.18;
         }
-        let cancel = !window.focused || esc || !mouse.pressed(MouseButton::Left);
+        // At a low camera angle a ray through a face may hit ground many
+        // metres beyond the feet. A stationary lift stays on its own tile.
+        if hand.held.is_none()
+            || hand.lifted_from.zip(window.cursor_position()).is_some_and(|((at, _), p)| at.distance_squared(p) >= 25.)
+        {
+            hand.lifted_from = None;
+        }
+        let carry_ground = hand.lifted_from.map(|(_, p)| p).or(hand.ground);
+        let cancel = !window.focused || esc || hand.carry.released(&mouse, window.cursor_position());
         if !cancel {
             adopt_reopened_chime(
                 &mut hand,
@@ -955,7 +1084,7 @@ pub(super) fn input(
                 let natural_drop = window.focused && !esc;
                 let scoped_prey = terrain_prey_hold(hand.held, runtime.runtime.world());
                 let prior_direct = hand.direct_prey_aim.take();
-                let pointer_ground = hand.ground.map(|p| Vec3f::new(p.x, p.y, p.z));
+                let pointer_ground = carry_ground.map(|p| Vec3f::new(p.x, p.y, p.z));
                 if natural_drop
                     && !allows_prey_pointer_setdown(
                         scoped_prey,
@@ -968,13 +1097,25 @@ pub(super) fn input(
                     return;
                 }
                 let native_island = runtime.runtime.world().island_dressing_state().is_some();
+                // A fast click may move and release a pinned object between
+                // frames. Validate the click itself, including a retry after
+                // hovering an invalid tile. Keep prey and chime rules separate.
+                if native_island
+                    && natural_drop
+                    && scoped_prey.is_none()
+                    && matches!(hand.carry, CarryGesture::Pinned | CarryGesture::Right(_))
+                    && !runtime.runtime.world().player_holds_original_chime()
+                {
+                    hand.placement_valid =
+                        Some(pointer_ground.is_some_and(|p| runtime.runtime.move_player_hold(p).is_ok()));
+                }
                 let drop_decision = native_drop_decision(
                     native_island,
                     natural_drop,
                     matches!(&reopened, ReopenedChimeEnd::Native(_)),
                     hand.placement_valid,
                     &mut hand.awaiting_valid_drop,
-                    mouse.just_pressed(MouseButton::Left),
+                    mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right),
                 );
                 if drop_decision == NativeDropDecision::Proceed {
                     let flick = (native_island && natural_drop && mouse.just_released(MouseButton::Left))
@@ -1008,6 +1149,8 @@ pub(super) fn input(
                         }
                     };
                     hand.held = None;
+                    hand.lifted_from = None;
+                    hand.carry = CarryGesture::Left;
                     hand.reopened_chime = None;
                     hand.placement_valid = None;
                     hand.awaiting_valid_drop = false;
@@ -1064,6 +1207,7 @@ pub(super) fn input(
                 {
                     if runtime.runtime.begin_player_hold(id).is_ok() {
                         hand.held = Some(id);
+                        hand.carry = CarryGesture::Left;
                         hand.awaiting_valid_drop = false;
                         hand.resume_follow_after_drop = target.kind == StableVoxelRefKind::Creature
                             && follow.enabled
@@ -1085,6 +1229,7 @@ pub(super) fn input(
                     runtime.runtime.tend_player_orchard(tile)
                 {
                     if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
+                        hand.carry = CarryGesture::Left;
                         hand.held = Some(fruit_id);
                         hand.awaiting_valid_drop = false;
                     }
@@ -1103,7 +1248,7 @@ pub(super) fn input(
                     grip.direct = None;
                 }
             }
-            if let Some(p) = hand.ground.filter(|_| allows_held_motion(&mut hand, window.cursor_position())) {
+            if let Some(p) = carry_ground.filter(|_| allows_held_motion(&mut hand, window.cursor_position())) {
                 let desired = Vec3f::new(p.x, p.y, p.z);
                 let terrain_bound = runtime.runtime.world().terrain().is_some();
                 let current = hand.held.and_then(|id| runtime.runtime.world().entity(id)).map(|o| o.position);
@@ -1134,11 +1279,22 @@ pub(super) fn input(
                 frame.refresh_world_objects(runtime.runtime.world());
             }
         }
-        let contact = contact_id(&hand)
+        let contact = hand
+            .leading
+            .or_else(|| contact_id(&hand))
             .or_else(|| hand.rub.map(|r| r.id))
             .or_else(|| hand.stroke.map(|(id, _)| id))
             .or_else(|| selection.hovered.and_then(|t| t.stable_id));
         hand.ground_hover = contact.is_none();
+        hand.round_carry = hand
+            .held
+            .and_then(|id| runtime.runtime.world().entity(id))
+            .is_some_and(|o| o.kind == WorldObjectKind::Ball);
+        hand.grip_radius = if hand.leading.is_some() {
+            0.035
+        } else {
+            contact.and_then(|id| runtime.runtime.world().entity(id)).map_or(0., |o| o.radius)
+        };
         hand.position = if let Some(id) = contact {
             runtime.runtime.world().entity(id).map(|object| {
                 let scale = creatures.iter().find(|(v, _)| v.stable_id == id).map_or(Vec3::ONE, |(_, tf)| tf.scale);
@@ -1147,6 +1303,24 @@ pub(super) fn input(
         } else {
             hand.ground
         };
+        #[cfg(feature = "production-voxel-frontend")]
+        if let Some(ball) = hand
+            .held
+            .filter(|&id| {
+                runtime
+                    .runtime
+                    .world()
+                    .island_care(id)
+                    .is_some_and(|c| c.kind == alife_world::island_dressing::IslandCareKind::Egg)
+            })
+            .and_then(|id| runtime.runtime.world().entity(id))
+        {
+            let center =
+                live_food_projection::care_object_center(ball, runtime.runtime.world().terrain().is_some(), &surface);
+            hand.position = Some(center + Vec3::Y * live_food_projection::CLAY_OFFSET);
+            hand.grip_radius = live_food_projection::CLAY_RADIUS;
+            hand.round_carry = true;
+        }
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
@@ -1158,6 +1332,83 @@ pub(super) fn input(
 
 type HandCameraFilter = (With<Fvr03ProductionVoxelCamera>, Without<GodHand>);
 type HandTransformFilter = (With<GodHand>, Without<Fvr03ProductionVoxelCamera>);
+
+#[derive(Default)]
+pub(super) struct Wrist {
+    cursor: Option<Vec2>,
+    swing: Vec2,
+    hover_lift: f32,
+    pivot: Vec3,
+    size: f32,
+    turn: Quat,
+    state: usize,
+    previous: Vec3,
+    transition: f32,
+    from: Vec3,
+}
+
+impl Wrist {
+    fn lift(&mut self, target: f32, dt: f32) -> f32 {
+        let blend = if self.size == 0. || dt > 0.25 { 1. } else { 1. - (-16. * dt).exp() };
+        self.hover_lift += (target - self.hover_lift) * blend;
+        self.hover_lift
+    }
+
+    fn place(&mut self, pose: &mut Transform, state: usize, cursor: Option<Vec2>, dt: f32, time: f32, moving: bool) {
+        // Keep the contact on the pick ray. Only the wrist, finger curl and
+        // distance from the camera have inertia, never the mouse coordinates.
+        let aim = pose.transform_point(POSE_CONTACTS[state]);
+        let change = state != self.state;
+        if self.size == 0. || dt <= 0. || dt > 0.25 {
+            self.size = pose.scale.x;
+            self.turn = pose.rotation;
+            self.pivot = POSE_CONTACTS[state];
+            self.from = self.pivot;
+            self.previous = aim;
+            self.transition = 1.;
+            self.swing = Vec2::ZERO;
+        } else if change {
+            self.from = self.pivot;
+            self.transition = 0.;
+        }
+        let pixels = cursor.zip(self.cursor).map_or(Vec2::ZERO, |(a, b)| a - b);
+        self.cursor = cursor;
+        self.state = state;
+        let tilt = if moving && dt > 0. { (pixels / (dt * 1350.)).clamp_length_max(1.) } else { Vec2::ZERO };
+        self.swing = self.swing.lerp(tilt, 1. - (-12. * dt).exp());
+        self.transition = (self.transition + dt / blend_seconds(state)).min(1.);
+        self.pivot = self.from.lerp(POSE_CONTACTS[state], self.transition);
+        self.size += (pose.scale.x - self.size) * (1. - (-15. * dt).exp());
+        let breathe = if moving && state < 2 { 0.018 * (time * 2.45).sin() } else { 0. };
+        let aim_turn = pose.rotation
+            * Quat::from_euler(
+                EulerRot::YXZ,
+                0.11 * self.swing.x + breathe,
+                0.08 * self.swing.y,
+                0.13 * self.swing.x + breathe,
+            );
+        self.turn = self.turn.slerp(aim_turn, 1. - (-21. * dt).exp());
+        // Close the fingers before settling into a grip. A lead follows the
+        // wrist thereafter, rather than trailing behind each step.
+        let aim = if self.transition < 1. && matches!(state, 2..=4) {
+            self.previous.lerp(aim, (dt * 26.).min(1.))
+        } else {
+            aim
+        };
+        self.previous = aim;
+        pose.scale = Vec3::splat(self.size);
+        pose.rotation = self.turn;
+        pose.translation = aim - self.turn * (self.pivot * self.size);
+    }
+}
+
+fn blend_seconds(state: usize) -> f32 {
+    match state {
+        2 | 3 => 0.17,
+        4 => 0.19,
+        _ => 0.145,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animate(
@@ -1172,9 +1423,11 @@ pub(super) fn animate(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     cameras: Query<(&Transform, &Projection, Option<&Camera>), HandCameraFilter>,
-    mut hands: Query<(&mut Transform, &mut Visibility), HandTransformFilter>,
+    mut hands: Query<(&mut Transform, &mut Visibility, Option<&mut HandPlayer>), HandTransformFilter>,
     mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut players: Query<(&mut AnimationPlayer, &mut HandPlayer)>,
+    mut bones: Query<&mut Transform, (Without<GodHand>, Without<Fvr03ProductionVoxelCamera>)>,
+    mut wrist: Local<Wrist>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
 ) {
     let Some((camera, projection, view)) = cameras.iter().next() else { return };
     let pointer = windows.single().ok().map(|(w, _)| {
@@ -1190,7 +1443,7 @@ pub(super) fn animate(
     #[cfg(not(feature = "production-voxel-frontend"))]
     let (shaping, pose): (bool, Option<(Vec3, usize)>) = (false, None);
     let drag = hand.dragged_ground();
-    let mut contact = if shaping { pose.map(|(p, _)| p) } else { drag.or(hand.position) };
+    let contact = if shaping { pose.map(|(p, _)| p) } else { drag.or(hand.position) };
     let visible = !family_capture
         && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
@@ -1198,7 +1451,7 @@ pub(super) fn animate(
         && contact.is_some();
     let state = if let Some((_, state)) = pose {
         state
-    } else if hand.held.is_some() {
+    } else if hand.held.is_some() || hand.leading.is_some() {
         3
     } else if time.elapsed_secs_f64() < hand.release_until {
         4
@@ -1209,35 +1462,59 @@ pub(super) fn animate(
     } else {
         0
     };
-    for (mut player, mut pose) in &mut players {
-        if state != pose.state {
-            player.stop_all();
-            player.play(pose.clips[state]).repeat();
-            pose.state = state;
-        }
+    let dt = time.delta_secs();
+    let motion = settings.as_ref().is_none_or(|s| !s.live_preview().accessibility.reduced_motion);
+    if !visible {
+        *wrist = Wrist::default();
     }
     let mut hover = None;
-    if visible && hand.stroke.is_none() && hand.rub.is_none() && matches!(state, 0 | 1) {
+    let free_hover = visible
+        && !shaping
+        && hand.stroke.is_none()
+        && hand.rub.is_none_or(|r| r.visual_offset.abs() < 0.04)
+        && matches!(state, 0 | 1);
+    if free_hover {
         if let (Projection::Perspective(lens), Some((viewport, cursor)), Some(point)) = (projection, pointer, contact) {
             let size = viewport.size();
             let uv = review.as_ref().map(|p| p.0).or_else(|| cursor.map(|pos| (pos - viewport.min) / size));
             if let Some(uv) = uv.filter(|uv| size.min_element() > 0.0 && uv.is_finite()) {
                 let ray = hover_ray(camera, lens.fov, size, uv);
-                if state == 1 {
-                    hover = Some(body_hover_pose(
-                        camera,
-                        lens,
-                        ray,
-                        point,
-                        selection.hovered.is_some_and(|s| s.kind == StableVoxelRefKind::Creature),
-                    ));
-                } else if let Some(terrain) = terrain.as_deref().filter(|_| hand.ground_hover) {
-                    let offset = point - camera.translation;
+                let mut ground = hand.ground.unwrap_or(point);
+                if let Some(terrain) = terrain.as_deref() {
+                    let offset = ground - camera.translation;
                     let depth = offset.dot(*camera.forward());
                     if depth <= 0.0 || (ray * depth - offset).length_squared() > 1e-5 {
-                        contact = ground_under_pointer(camera.translation, ray, &terrain.0).or(contact);
+                        ground = ground_under_pointer(camera.translation, ray, &terrain.0).unwrap_or(ground);
                     }
                 }
+                let ground_depth = (ground - camera.translation).dot(*camera.forward());
+                let span = 2. * (0.5 * lens.fov).tan();
+                let scale = pointer_scale(span * ground_depth);
+                let mut surface_pose = anchored_pose(camera.rotation, ground, scale, state);
+                let rig = hands.iter().find_map(|(_, _, rig)| rig);
+                clear_ground(&mut surface_pose, state, ground, rig, |p| surface.height(p));
+                let lift = surface_pose.transform_point(POSE_CONTACTS[state]).y - ground.y;
+                let floor = (ground_depth - lift / (-ray.y).max(0.12)).max(2. * lens.near);
+                let lift = if state == 1 {
+                    let near = body_hover_depth(
+                        camera,
+                        lens,
+                        point,
+                        selection.hovered.is_some_and(|s| s.kind == StableVoxelRefKind::Creature),
+                    );
+                    (floor - near).max(0.)
+                } else {
+                    0.
+                };
+                // Ease away from objects too. The pick ray always comes
+                // from this frame, even when the depth is still settling.
+                let depth = (floor - wrist.lift(lift, dt)).max(2. * lens.near);
+                hover = Some(anchored_pose(
+                    camera.rotation,
+                    camera.translation + ray * depth,
+                    pointer_scale(span * depth),
+                    state,
+                ));
             }
         }
     }
@@ -1252,26 +1529,57 @@ pub(super) fn animate(
         }
         _ => 10.0,
     };
-    for (mut transform, mut visibility) in &mut hands {
+    let cursor = pointer.and_then(|(_, c)| c);
+    if free_hover {
+        if let (Projection::Orthographic(_), Some((view, _)), Some(ground)) = (projection, pointer, hand.ground) {
+            let uv = review.as_ref().map(|p| p.0).or_else(|| cursor.map(|p| (p - view.min) / view.size()));
+            if let Some(uv) = uv.filter(|uv| uv.is_finite() && view.height() > 0.) {
+                let scale = pointer_scale(extent);
+                let lift = if state == 1 { (contact.unwrap_or(ground).y - ground.y).max(0.) } else { 0. };
+                let aim =
+                    ortho_aim(camera, uv, extent, view.width() / view.height(), ground, scale, wrist.lift(lift, dt));
+                hover = Some(anchored_pose(camera.rotation, aim, scale, state));
+            }
+        }
+    }
+    for (mut transform, mut visibility, rig) in &mut hands {
         set_vis_if_changed(&mut visibility, visible);
         if let Some(hover) = hover {
             *transform = hover;
         } else if let Some(contact) = contact {
             let stroke = if let Some(rub) = hand.rub {
-                pointer_scale(extent, false) * (camera.rotation * Vec3::X * rub.visual_offset - Vec3::Y * 0.04)
+                pointer_scale(extent) * (camera.rotation * Vec3::X * rub.visual_offset - Vec3::Y * 0.04)
             } else {
                 hand.stroke
                     .map_or(Vec3::ZERO, |(_, st)| stroke_offset(st, time.elapsed_secs_f64(), camera.rotation, extent))
             };
             *transform = pose_transform(camera.rotation, contact + stroke, extent, state);
+            if hand.leading.is_some() {
+                *transform = anchored_pose(camera.rotation, contact, pointer_scale(extent).min(0.31), state);
+            }
             if visible && !shaping && hand.ground_hover && matches!(state, 0 | 4) {
-                clear_ground(&mut transform, state, contact, |at| surface.height(at));
+                clear_ground(&mut transform, state, contact, rig.as_deref(), |at| surface.height(at));
+            }
+        }
+        if visible {
+            wrist.place(&mut transform, state, cursor, dt, time.elapsed_secs(), motion);
+            if let Some(mut rig) = rig {
+                let grip = hand.grip_radius / transform.scale.x.max(0.01);
+                let anchor = transform.transform_point(wrist.pivot);
+                let mut tip = rig.drive(state, grip, dt, if motion { time.elapsed_secs() } else { 0. }, &wrist);
+                if state == 3 && hand.round_carry && hand.held.is_some() {
+                    tip -= rig.ball_lift(grip);
+                }
+                rig.apply(&mut bones);
+                // Pivot on the solved tips through every intermediate pose.
+                transform.translation = anchor - transform.rotation * (tip * transform.scale);
             }
         }
     }
     if let Ok((_, mut cursor)) = windows.single_mut() {
-        if cursor.visible == visible {
-            cursor.visible = !visible;
+        let hide = visible && hand.leading.is_none();
+        if cursor.visible == hide {
+            cursor.visible = !hide;
         }
     }
 }
@@ -1331,8 +1639,35 @@ pub(super) fn highlight(
     }
 }
 
+/// The ordinary hand input system is skipped over UI and while sculpting.
+/// Never let a mouse-up in those frames leave brain control suspended.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn release_interrupted_lead(world: &mut World) {
+    let Some(id) = world.get_resource::<HandInteraction>().and_then(|h| h.leading) else { return };
+    let pressed = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Right);
+    let focused = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .any(|w| w.focused && w.cursor_position().is_some());
+    let playing = ordinary_world_input(world)
+        && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
+        && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
+    if let Some(mut r) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
+        if pressed && focused && playing && r.runtime.world().led_creature() == Some(id) {
+            return;
+        }
+        r.runtime.stop_leading();
+    }
+    let now = world.resource::<Time<bevy::time::Real>>().elapsed_secs_f64();
+    let mut hand = world.resource_mut::<HandInteraction>();
+    hand.leading = None;
+    hand.lead_origin = None;
+    hand.release_until = now + 0.18;
+}
+
 pub(super) fn cancel_for_menu(world: &mut World) {
     if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
+        hand.leading = None;
         hand.ground_drag = None;
         hand.pressed = None;
         hand.stroke = None;
@@ -1341,6 +1676,8 @@ pub(super) fn cancel_for_menu(world: &mut World) {
         hand.rub = None;
         #[cfg(feature = "gpu-runtime")]
         {
+            hand.lead_origin = None;
+            hand.carry = CarryGesture::Left;
             hand.flick = None;
             hand.direct_prey_aim = None;
             if keep_reopened_chime_on_menu(&mut hand) {
@@ -1352,6 +1689,7 @@ pub(super) fn cancel_for_menu(world: &mut World) {
     let local_hold = world.get_resource::<HandInteraction>().and_then(|h| h.held);
     #[cfg(feature = "gpu-runtime")]
     let released = if let Some(mut runtime) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
+        runtime.runtime.stop_leading();
         if may_release_hand(local_hold, runtime.runtime.world()) {
             match runtime.runtime.release_player_hold() {
                 Ok(id) => id.is_some(),
@@ -1402,14 +1740,67 @@ mod tests {
     }
 
     #[test]
+    fn orthographic_hover_lifts_along_the_cursor_ray_and_wrist_blends_without_lateral_jump() {
+        let camera = Transform::from_xyz(5., 15., -30.).looking_at(Vec3::ZERO, Vec3::Y);
+        let uv = Vec2::new(0.35, 0.62);
+        let mut wrist = Wrist::default();
+        for step in 0..18 {
+            let mix = step as f32 / 17.;
+            let aim = ortho_aim(&camera, uv, 10., 2., Vec3::ZERO, 0.5, mix * 3.);
+            let xy = (camera.rotation.inverse() * (aim - camera.translation)).truncate();
+            assert!(xy.distance(Vec2::new(-3., -1.2)) < 0.0001);
+            let state = usize::from(step != 0);
+            let mut pose = anchored_pose(camera.rotation, aim, 0.5, state);
+            let previous = wrist.pivot;
+            wrist.place(&mut pose, state, Some(uv * 1000.), 1. / 60., mix, true);
+            assert!(pose.transform_point(wrist.pivot).distance(aim) < 1e-4);
+            if step > 0 {
+                assert!(previous.distance(wrist.pivot) < 0.025);
+            }
+        }
+        assert!(wrist.pivot.distance(POSE_CONTACTS[1]) < 1e-5);
+    }
+
+    #[test]
+    fn hover_settles_in_both_directions_and_between_different_height_objects() {
+        let mut wrist = Wrist { size: 0.5, ..default() };
+        let dt = 1. / 60.;
+        let rise = wrist.lift(1., dt);
+        assert!(rise > 0. && rise < 0.4);
+        let high = wrist.lift(2., dt);
+        assert!(high > rise && high < 1.);
+        let release = wrist.lift(0., dt);
+        assert!(release < high && release > rise);
+        for _ in 0..30 {
+            wrist.lift(0., dt);
+        }
+        assert!(wrist.hover_lift < 0.001);
+    }
+
+    #[test]
+    fn shift_pickup_can_drag_or_stay_pinned_until_the_next_click() {
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Right);
+        let mut carry = CarryGesture::Right(Vec2::ZERO);
+        assert!(!carry.released(&mouse, Some(Vec2::new(0., 21.))));
+        mouse.release(MouseButton::Right);
+        assert!(carry.released(&mouse, Some(Vec2::new(0., 21.))));
+        assert!(!carry.released(&mouse, Some(Vec2::new(0., 1.))));
+        assert!(matches!(carry, CarryGesture::Pinned));
+        mouse.clear();
+        assert!(!carry.released(&mouse, Some(Vec2::new(27., 61.))));
+        mouse.press(MouseButton::Left);
+        assert!(carry.released(&mouse, Some(Vec2::new(27., 61.))));
+    }
+
+    #[test]
     fn zoom_out_reduces_screen_size_without_losing_the_hand_or_moving_the_grip() {
         let grip = Vec3::new(91.0, 6.0, 178.0);
         let lens = bevy::camera::PerspectiveProjection::default();
-        for (extent, fraction) in [(9.8, 1.0), (39.2, 0.5), (156.8, 0.25), (1600.0, 0.2)] {
-            for state in [0, 2, 3, 4] {
+        for (extent, fraction) in [(2.5, 1.0), (9.8, 1.0), (39.2, 0.5), (156.8, 0.25), (1600.0, 0.2)] {
+            for state in 0..5 {
                 let pose = pose_transform(Quat::IDENTITY, grip, extent, state);
-                let expected: f32 = extent * fraction / 24.0;
-                let scale = if state == 3 { expected.max(1.0) } else { expected };
+                let scale = extent * fraction / 24.0;
                 assert!((pose.scale.x - scale).abs() < 1e-5);
                 if matches!(state, 2 | 3) {
                     assert!(pose.transform_point(POSE_CONTACTS[state]).distance(grip) < 1e-4);
@@ -1417,8 +1808,7 @@ mod tests {
             }
             let depth = extent / (2.0 * (lens.fov * 0.5).tan());
             let cam = Transform::from_translation(grip + Vec3::Z * (depth + 0.82));
-            let hover = body_hover_pose(&cam, &lens, Vec3::NEG_Z, grip, true);
-            assert!((hover.scale.x * 19.0 / extent - fraction).abs() < 1e-5);
+            assert!((body_hover_depth(&cam, &lens, grip, true) - depth).abs() < 0.0002);
         }
     }
 
@@ -1426,11 +1816,14 @@ mod tests {
     fn poses_portrait_hover_and_ground_clearance_stay_anchored() {
         use bevy::camera::{CameraProjection, PerspectiveProjection};
         let point = Vec3::new(4.0, 1.0, -2.0);
-        for pitch in [0.0, -0.6, -1.55] {
+        for degrees in 0..=90 {
+            let pitch = -(degrees as f32).to_radians();
             let camera = Quat::from_rotation_y(1.2) * Quat::from_rotation_x(pitch);
             for (state, anchor) in POSE_CONTACTS.into_iter().enumerate() {
                 let pose = pose_transform(camera, point, 9.0, state);
-                assert!((pose.rotation * Vec3::NEG_Z).y > 0.98);
+                let dorsal = pose.rotation * Vec3::NEG_Z;
+                assert!(dorsal.y > 0.79, "wrist turned away from the ground");
+                assert!(dorsal.dot(camera * Vec3::Z) > 0.44, "edge-on palm at {degrees} degrees");
                 let lift = if matches!(state, 2 | 3) { 0.0 } else { 0.108 };
                 assert!(pose.transform_point(anchor).distance(point + Vec3::Y * lift) < 1e-5);
             }
@@ -1440,7 +1833,7 @@ mod tests {
         let original = pose_transform(Quat::from_rotation_y(1.4), ground, 30.0, 0);
         let height = |at: Vec3| ground.y + (at - ground).dot(Vec3::X) * 0.65;
         let mut cleared = original;
-        clear_ground(&mut cleared, 0, ground, |at| Some(height(at)));
+        clear_ground(&mut cleared, 0, ground, None, |at| Some(height(at)));
         assert!((cleared.transform_point(POSE_CONTACTS[0]) - ground).with_y(0.0).length() < 1e-5);
         for p in [Vec3::new(-0.15797, 2.15985, 0.55599), Vec3::new(0.07339, 0.0002, 0.04114)] {
             let wp = cleared.transform_point(p);

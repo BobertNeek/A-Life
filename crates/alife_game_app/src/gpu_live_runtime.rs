@@ -69,27 +69,26 @@ use alife_archive::{GeneticArchiveInput, LifeArchiveInput, LineageLibrary, Linea
 use alife_core::cognitive_work::{CognitiveWorkCostPolicy, CognitiveWorkCounters};
 use alife_core::predictive::{GroundedSuccessorPredictor, SuccessorPrediction};
 use alife_core::sleep::{SleepReplayEvidence, SleepWorkReceipt};
-use alife_core::{
-    factorized_motor_bundle_for_candidates_with_speech_flags, select_focal_targets, speech_prompt_flags_for_frame,
-    ArchiveCheckpointRetention,
-    ArchiveLearnedCapturePolicy, ArchiveRetirementReceipt, BiochemistryState, Blake3Digest, BodyEventDelta,
-    BoundedReplayBatch, BrainCapacityClass, BrainGenome, BrainScaleTier, BrainTickStatus, BrainWorkCounters,
-    BrainWorkReceipt, CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConsolidationDriverEvent,
-    ConsolidationIntent, ConsolidationState, DecisionSnapshot, DevelopmentState, EnvironmentalRegime, ExperiencePatch,
-    ExperienceSequenceId, FinalizedMemoryRecall, FoundationCompatibilityFamilyId, FoundationGeneticIdentity,
-    FoundationId, FoundationVersion, FoundationWeightApplication, FoundationWeightAsset, HomeostaticParameters,
-    HomeostaticSnapshot, JointMotorCondition, LanguageGroundingLedger, LegacyNano512CompatibilityReceipt, LineageId,
-    MemoryBankConfig, MemoryCompactionCheckpoint, MemoryCompactionReceipt, MemoryRecallReceipt, MemorySidecarState,
-    MemoryUpdateReceipt, MotorCommandBundle, N512FounderFoundationProjection, NeuralActionSelection, NeuralEmission,
-    NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorEffects, NeuralReceptorFrame, NormalizedScalar, OrganismId,
-    PassiveLifeEvent, PassiveLifeStatistics, PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs,
-    PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt, ScaffoldContractError, SensorProfile,
-    SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase,
-    SleepState, SleepTransition, Tick, TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar, Validate,
-    Vec3f, WorldEntityId,
-};
 #[cfg(feature = "hot-weight-workbench")]
 use alife_core::UtteranceSourceKind;
+use alife_core::{
+    factorized_motor_bundle_for_candidates_with_speech_flags, select_focal_targets, speech_prompt_flags_for_frame,
+    ArchiveCheckpointRetention, ArchiveLearnedCapturePolicy, ArchiveRetirementReceipt, BiochemistryState, Blake3Digest,
+    BodyEventDelta, BoundedReplayBatch, BrainCapacityClass, BrainGenome, BrainScaleTier, BrainTickStatus,
+    BrainWorkCounters, BrainWorkReceipt, CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt,
+    ConsolidationDriverEvent, ConsolidationIntent, ConsolidationState, DecisionSnapshot, DevelopmentState,
+    EnvironmentalRegime, ExperiencePatch, ExperienceSequenceId, FinalizedMemoryRecall, FoundationCompatibilityFamilyId,
+    FoundationGeneticIdentity, FoundationId, FoundationVersion, FoundationWeightApplication, FoundationWeightAsset,
+    HomeostaticParameters, HomeostaticSnapshot, JointMotorCondition, LanguageGroundingLedger,
+    LegacyNano512CompatibilityReceipt, LineageId, MemoryBankConfig, MemoryCompactionCheckpoint,
+    MemoryCompactionReceipt, MemoryRecallReceipt, MemorySidecarState, MemoryUpdateReceipt, MotorCommandBundle,
+    N512FounderFoundationProjection, NeuralActionSelection, NeuralEmission, NeuralEmissionClass, NeuralEmissionFrame,
+    NeuralReceptorEffects, NeuralReceptorFrame, NormalizedScalar, OrganismId, PassiveLifeEvent, PassiveLifeStatistics,
+    PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs, PostActionOutcome, PreActionSnapshot,
+    PredictionTargetReceipt, ScaffoldContractError, SensorProfile, SensorProfileIdentity, SensoryAbiVersion,
+    SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase, SleepState, SleepTransition, Tick,
+    TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar, Validate, Vec3f, WorldEntityId,
+};
 #[cfg(test)]
 use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
 #[cfg(feature = "gpu-tests")]
@@ -7464,6 +7463,15 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn create_studio_ball(
+        &mut self,
+        piece_id: u64,
+        form: std::sync::Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>,
+    ) -> Result<WorldEntityId, ScaffoldContractError> {
+        self.world.create_studio_ball(piece_id, form)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
     pub(crate) fn fire_clay_ball(&mut self, ball: WorldEntityId) -> Result<bool, ScaffoldContractError> {
         self.world.fire_clay_ball(ball)
     }
@@ -7552,6 +7560,14 @@ impl GpuLiveBrainRuntime {
         Ok(self.world.roll_player_toy(id, offset)?)
     }
 
+    pub fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
+        self.world.lead_by_hand(id, target)
+    }
+
+    pub fn stop_leading(&mut self) {
+        self.world.stop_leading();
+    }
+
     pub fn begin_player_hold(&mut self, source: WorldEntityId) -> Result<Vec3f, GameAppShellError> {
         Ok(self.world.begin_player_hold(source)?)
     }
@@ -7562,6 +7578,14 @@ impl GpuLiveBrainRuntime {
 
     pub fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, GameAppShellError> {
         Ok(self.world.release_player_hold()?)
+    }
+
+    pub fn store_held_item(&mut self, id: WorldEntityId) -> Result<(), GameAppShellError> {
+        Ok(self.world.store_held_item(id)?)
+    }
+
+    pub fn take_stored_item(&mut self, id: WorldEntityId, ground: Option<Vec3f>) -> Result<(), GameAppShellError> {
+        Ok(self.world.take_stored_item(id, ground)?)
     }
 
     pub fn provide_player_care(

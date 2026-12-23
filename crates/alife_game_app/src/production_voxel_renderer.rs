@@ -64,14 +64,27 @@ mod creature_grounding;
 #[cfg(feature = "gpu-runtime")]
 mod field_signs;
 mod god_hand;
+mod hud_skin;
 #[cfg(feature = "production-voxel-frontend")]
 mod shaper;
-fn ordinary_world_input(#[cfg(feature = "production-voxel-frontend")] tray: Option<Res<shaper::Tray>>) -> bool {
+/// The Studio has its own camera and the Kiln has its own full-screen controls.
+/// Blocking island input alone does not hide Bevy UI on the active camera.
+fn station_open(_world: &World) -> bool {
     #[cfg(feature = "production-voxel-frontend")]
-    if tray.is_some_and(|t| t.captured()) {
+    {
+        _world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
+            || _world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open())
+    }
+    #[cfg(not(feature = "production-voxel-frontend"))]
+    false
+}
+
+fn ordinary_world_input(world: &World) -> bool {
+    #[cfg(feature = "production-voxel-frontend")]
+    if world.get_resource::<shaper::Tray>().is_some_and(|t| t.captured()) {
         return false;
     }
-    true
+    !station_open(world)
 }
 mod graphics_capture;
 mod groundlight;
@@ -1541,13 +1554,8 @@ impl Fvr05ProductionUxStateResource {
     }
 
     #[cfg(feature = "gpu-runtime")]
-    pub(crate) fn persist_speech_word_bindings(
-        &mut self,
-        save_id: &str,
-        bindings: &[alife_core::SurfaceTokenBinding],
-    ) {
-        if save_id.trim().is_empty()
-            || crate::speech_presentation::validate_persisted_novel_bindings(bindings).is_err()
+    pub(crate) fn persist_speech_word_bindings(&mut self, save_id: &str, bindings: &[alife_core::SurfaceTokenBinding]) {
+        if save_id.trim().is_empty() || crate::speech_presentation::validate_persisted_novel_bindings(bindings).is_err()
         {
             return;
         }
@@ -1712,10 +1720,7 @@ fn apply_production_runtime_load(world: &mut World) {
             candidate_settings = Fvr05ProductionUxSettings::from_json_file(&current_ux.ui_settings_path)?;
             candidate_settings.refresh_runtime_context(&current_ux.settings);
             for (sid, bindings) in &current_ux.settings.speech_word_bindings_by_save {
-                candidate_settings
-                    .speech_word_bindings_by_save
-                    .entry(sid.clone())
-                    .or_insert_with(|| bindings.clone());
+                candidate_settings.speech_word_bindings_by_save.entry(sid.clone()).or_insert_with(|| bindings.clone());
             }
             candidate_settings.validate()?;
         }
@@ -1808,11 +1813,8 @@ fn apply_production_runtime_load(world: &mut World) {
             }
             ux.last_error = None;
         }
-        let saved_bindings = world
-            .resource::<Fvr05ProductionUxStateResource>()
-            .settings
-            .speech_word_bindings_by_save
-            .clone();
+        let saved_bindings =
+            world.resource::<Fvr05ProductionUxStateResource>().settings.speech_word_bindings_by_save.clone();
         if let Some(mut conv) = world.get_resource_mut::<ProductionConversationLineageUiState>() {
             conv.reset_after_runtime_load(&loaded_save_id, &saved_bindings, &loaded_utterances);
         }
@@ -1978,6 +1980,7 @@ pub fn spawn_fvr03_production_voxel_scene(
         bevy::prelude::PostUpdate,
         (
             camera_navigation::pan_camera
+                .run_if(|world: &World| !station_open(world))
                 .run_if(orchard::ordinary_hand)
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
@@ -1988,6 +1991,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             island::update,
             island::atmosphere::sync,
             god_hand::animate,
+            god_hand::inspect_skeleton,
             parchment::sync_tooltips,
         )
             .chain()
@@ -2078,6 +2082,12 @@ pub fn spawn_fvr03_production_voxel_scene(
     app.add_systems(Update, animate_fvr07_production_vfx.in_set(ProductionVoxelPresentationSet::ProceduralAnimation));
     #[cfg(feature = "gpu-runtime")]
     {
+        app.add_systems(
+            Update,
+            god_hand::release_interrupted_lead
+                .after(ProductionVoxelPresentationSet::Input)
+                .before(ProductionVoxelPresentationSet::LiveGpuTick),
+        );
         app.add_systems(
             Update,
             apply_production_runtime_load
@@ -3886,12 +3896,12 @@ fn sync_v0_player_control_strip(
         )
     };
     let mut text = if ux.show_help {
-        format!("{} Close help   •   Esc Menu   •   {} Pause   •   {} 1x   {} 2x   {} 4x   {} Max   •   {} Save   {} Load\nClick Select   •   Hold Carry   •   Middle drag Pan   •   Wheel Zoom   •   {} Isometric   {} Orbit   {} Reset\n{} Previous   {} Next   {} Urgent   {} Find   {} Follow   •   {} Family   {} Map   {} Garden   {} Photo   F12 Screenshot\n{} Feed   {} Move food   {} Pet   {} Play   {} Praise   {} Scold   {} Slap   {} Plant   {} Inspect\n{} Talk   {} Narration   {} Translation   F2 Rename",
+        format!("{} Close help   •   Esc Menu   •   {} Pause   •   {} 1x   {} 2x   {} 4x   {} Max   •   {} Save   {} Load\nLeft drag Pan   •   Right drag Orbit   •   Alt + middle Orbit while building   •   Wheel Zoom   •   {} Isometric   {} Orbit   {} Reset\n{} Previous   {} Next   {} Urgent   {} Find   {} Follow   •   {} Family   {} Map   {} Garden   {} Photo   F12 Screenshot\n{} Feed   {} Move food   {} Pet   {} Play   {} Praise   {} Scold   {} Slap   {} Plant   {} Inspect\nRight hold Lead   •   Shift + right Pick up   •   {} Inventory / store   •   {} Talk   {} Narration   {} Translation   F2 Rename",
             key(ToggleHelp), key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
             key(CameraIsometric), key(CameraOrbit), key(CameraReset), key(PrevCreature), key(NextCreature), key(UrgentCreature),
             key(FindCreature), key(FollowToggle), key(OpenFamily), key(OpenMap), key(GardenSurvey), key(PhotoShutter),
             key(PlaceFood), key(MoveFood), key(Pet), key(OfferToy), key(Praise), key(Scold), key(Slap), key(GardenTool), key(Fieldglass),
-            key(OpenSpeech), key(SpeechNarration), key(SpeechTranslation))
+            key(Inventory), key(OpenSpeech), key(SpeechNarration), key(SpeechTranslation))
     } else {
         format!(
             "{} Help   •   {} Pause   •   {} Save   •   {} Load",
@@ -4114,11 +4124,8 @@ fn handle_fvr03_mouse_selection(
     #[cfg(feature = "gpu-runtime")]
     let blocked = blocked || conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts());
     let press = review.is_none() && mouse.just_pressed(MouseButton::Left);
-    let press_at = if press {
-        windows.single().ok().and_then(|(id, _)| left_press_position(events.read(), id))
-    } else {
-        None
-    };
+    let press_at =
+        if press { windows.single().ok().and_then(|(id, _)| left_press_position(events.read(), id)) } else { None };
     events.clear();
     let sample = (|| {
         let (_, window) = windows.single().ok()?;
@@ -4148,7 +4155,8 @@ fn handle_fvr03_mouse_selection(
             frame.as_ref().map(|f| &f.current),
             &surface,
             chime,
-        ).map(|(p, target)| (p, target, cursor))
+        )
+        .map(|(p, target)| (p, target, cursor))
     })();
     hand.ground = sample.map(|(p, _, _)| p);
     let defer = press && sample.is_some_and(|(_, target, cursor)| hand.begin_ground_drag(target, cursor));

@@ -165,6 +165,11 @@ pub enum CreatureExpression {
     Happy,
 }
 
+/// Optional eyelid pose for a host animation. Zero is open, one is closed.
+/// Remove to return to activity, mood and spontaneous blinking.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct EyelidClosure(pub f32);
+
 // Blink frames are shared immutable assets, including mirrored eyes.
 #[derive(Component)]
 struct Eyelids {
@@ -200,7 +205,13 @@ pub(crate) struct PlacementPreview(pub std::sync::Arc<CreatureBlueprint>);
 
 fn animate_eyes(
     roots: Query<
-        (&CreatureBlueprintComponent, &CreatureAnimationDriver, &CreatureVisualRig, Option<&PlacementPreview>),
+        (
+            &CreatureBlueprintComponent,
+            &CreatureAnimationDriver,
+            &CreatureVisualRig,
+            Option<&PlacementPreview>,
+            Option<&EyelidClosure>,
+        ),
         Without<CreatureBuildError>,
     >,
     mut cache: ResMut<CreatureMeshCache>,
@@ -208,7 +219,7 @@ fn animate_eyes(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     for (part, mut lids, mut mesh) in &mut eyes {
-        let Ok((bp, driver, rig, preview)) = roots.get(lids.owner) else { continue };
+        let Ok((bp, driver, rig, preview, closure)) = roots.get(lids.owner) else { continue };
         if bp.dirty {
             continue;
         }
@@ -220,7 +231,14 @@ fn animate_eyes(
         };
         // Imported eyes have their own iris and pupil. Only substitute
         // a fully closed lid, never a partially open catalog eye.
-        let step = if lids.imported {
+        let step = if let Some(closure) = closure {
+            let amount = closure.0.clamp(0., 1.);
+            if lids.imported {
+                10 * u8::from(amount >= 0.5)
+            } else {
+                (10. * amount).round() as u8
+            }
+        } else if lids.imported {
             if driver.activity == AnimationActivity::Sleeping {
                 10
             } else {

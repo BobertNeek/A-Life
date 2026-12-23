@@ -76,7 +76,7 @@ fn lighting(tick_of_day: u32, weather: WeatherBlend) -> Lighting {
     let daylight = smooth(-0.15, 0.23, alt);
     let gold = (1. - smooth(0.02, 0.52, alt.abs())) * smooth(-0.25, 0.03, alt) * 0.92;
     let (night, day_ink, warm) =
-        (Color::srgb(0.61, 0.70, 1.0), Color::srgb(1.0, 0.96, 0.89), Color::srgb(1.0, 0.61, 0.30));
+        (Color::srgb(0.61, 0.70, 1.0), Color::srgb(1.0, 0.936, 0.846), Color::srgb(1.0, 0.61, 0.30));
     let (rain, mist) = (weather.rain(), weather.mist());
     let clear = (1. - rain - mist).max(0.);
     let key = 3300. + 9500. * daylight.max(gold * 0.72);
@@ -91,14 +91,14 @@ fn lighting(tick_of_day: u32, weather: WeatherBlend) -> Lighting {
         ambient: Color::srgb(0.31, 0.37, 1.0)
             .mix(&Color::srgb(0.83, 0.91, 1.0), daylight)
             .mix(&Color::srgb(0.88, 0.70, 0.86), gold),
-        fill: (285. + 545. * daylight.max(gold)) * clear
+        fill: (285. + 390. * daylight.max(gold)) * clear
             + (510. + 280. * daylight) * rain
             + (285. + 605. * daylight.max(gold)) * mist,
         fog: Color::srgb(0.097, 0.136, 0.32)
             .mix(&Color::srgb(0.48, 0.68, 0.88), daylight)
             .mix(&Color::srgb(0.68, 0.52, 0.64), gold * 0.72),
-        haze: (0.59 + gold * 0.09) * clear + 0.73 * rain + 0.91 * mist,
-        density: 0.0036 * clear + 0.0062 * rain + 0.0125 * mist,
+        haze: (0.49 + gold * 0.13) * clear + 0.73 * rain + 0.91 * mist,
+        density: 0.0026 * clear + 0.0062 * rain + 0.0125 * mist,
         scattering: (0.20 * daylight + 0.08 * gold) * (clear + 0.24 * mist),
     };
     if mist > 0. {

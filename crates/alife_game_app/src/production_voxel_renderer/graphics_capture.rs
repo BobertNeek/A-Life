@@ -336,18 +336,18 @@ pub(super) fn capture_player_view(
         }
     }
     let now = time.elapsed_secs_f64();
-    if now >= session.next_at && !players.is_empty() {
+    // Ferracotta and the Shaper pose their own joints. An island with only
+    // those rigs can be fully animated without any Bevy clip players.
+    let capture_due = now >= session.next_at && (!hand_player.is_empty() || !players.is_empty());
+    if capture_due {
         if let Some(rec) = &mut session.motion {
             if let Some(obs) = rec.sample(now) {
                 screenshots.request().observe(obs);
             }
         }
     }
-    let automatic = session.motion.is_none()
-        && session.directory.is_some()
-        && session.count < session.maximum
-        && now >= session.next_at
-        && !players.is_empty();
+    let automatic =
+        capture_due && session.motion.is_none() && session.directory.is_some() && session.count < session.maximum;
     if !keyboard.just_pressed(KeyCode::F12) && !automatic {
         return;
     }
@@ -412,6 +412,7 @@ pub(super) fn capture_player_view(
         "food": frame.as_ref().map(|f| f.current.objects().filter(|o| o.kind == WorldObjectKind::Food).map(|o| serde_json::json!({
             "id": o.id.raw(), "position": [o.position.x, o.position.y, o.position.z], "consumed": o.consumed,
         })).collect::<Vec<_>>()),
+        "hand_rigs": hand_player.iter().count(),
         "animation_players": players.iter().count(),
         "clip_times": players.iter().map(|p| p.playing_animations().map(|(_, a)| a.seek_time()).collect::<Vec<_>>()).collect::<Vec<_>>(),
         "creatures": roots.iter().map(|(root, v, t, visual)| serde_json::json!({

@@ -17,10 +17,12 @@ struct Stage {
     colors: Vec<Handle<StandardMaterial>>,
     motes: Vec<Entity>,
     bead: Option<Handle<Mesh>>,
-    wet: std::collections::BTreeSet<Entity>,
+    wet: BTreeMap<Entity, firing::Batch>,
 }
-#[derive(Component)]
-struct Original(Handle<StandardMaterial>);
+mod firing;
+pub(super) fn install(app: &mut App) {
+    firing::install(app);
+}
 fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
     let asset = if p.kind == "studio" {
         "landscape/island-v2/props/studio.glb".to_owned()
@@ -29,41 +31,19 @@ fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
     };
     let path = GltfAssetLabel::Scene(0).from_asset(asset);
     let scene = world.resource::<AssetServer>().load(path);
-    Some(
-        world
-            .spawn((
-                WorldAssetRoot(scene),
-                Name::new(p.kind.clone()),
-                Transform::default(),
-                Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
-            ))
-            .id(),
-    )
-}
-fn glaze(world: &mut World, e: Entity, color: Option<&Handle<StandardMaterial>>) {
-    let mut ids = vec![e];
-    let mut i = 0;
-    while i < ids.len() {
-        if let Some(c) = world.get::<Children>(ids[i]) {
-            ids.extend(c.iter());
-        }
-        i += 1;
+    let root = world
+        .spawn((
+            WorldAssetRoot(scene),
+            Name::new(p.kind.clone()),
+            Transform::default(),
+            Pickable::IGNORE,
+            Fvr04ProductionRuntimeSceneRoot,
+        ))
+        .id();
+    if p.kind == "hearth_pavilion" {
+        island::sanctuary_render::dress_pavilion(world, root);
     }
-    for child in ids {
-        let Some(mat) = world.get::<MeshMaterial3d<StandardMaterial>>(child).cloned() else { continue };
-        if let Some(h) = color {
-            if mat.0 == *h {
-                continue;
-            }
-            if world.get::<Original>(child).is_none() {
-                world.entity_mut(child).insert(Original(mat.0));
-            }
-            world.entity_mut(child).insert((MeshMaterial3d(h.clone()), NotShadowCaster));
-        } else if let Some(orig) = world.entity_mut(child).take::<Original>() {
-            world.entity_mut(child).insert(MeshMaterial3d(orig.0)).remove::<NotShadowCaster>();
-        }
-    }
+    Some(root)
 }
 fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform {
     let y = s.bed_height(p.x, p.z).unwrap_or(0.);
@@ -84,11 +64,13 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
     };
     let ease = progress * progress * (3. - 2. * progress);
     let scale = if p.plant() {
+        let bud = (progress * std::f32::consts::PI).sin();
         let h = 0.13 + 0.87 * ease;
-        Vec3::new(h.sqrt(), h, h.sqrt())
+        rotation *= Quat::from_rotation_z(0.12 * bud * (progress * 11. + p.x).sin());
+        let spread = (0.20 + 0.80 * ease + 0.10 * bud * (progress * 14.).sin()).max(0.1);
+        Vec3::new(spread, h, spread)
     } else {
-        let w = 0.85 + 0.15 * ease + 0.12 * (ease * std::f32::consts::PI).sin();
-        Vec3::new(w, 0.025 + 0.975 * ease, w)
+        Vec3::ONE
     };
     Transform::from_xyz(p.x, y, p.z).with_rotation(rotation).with_scale(scale * p.scale)
 }
@@ -207,38 +189,43 @@ pub(super) fn project(world: &mut World) {
             if *tf != updated {
                 *tf = updated;
             }
-            if progress < 1. {
-                let count = if p.plant() { 3 } else { 18 };
-                let height =
-                    if p.plant() { updated.scale.y * 1.6 } else { p.radius().clamp(0.7, 4.) * updated.scale.y };
-                for i in 0..count {
-                    let u = (clock * 0.65 + i as f32 * 0.618 + id as f32 * 0.13).fract();
-                    let angle = clock + i as f32 * 2.4;
-                    let radius = if p.plant() { 0.38 } else { p.radius() * (1.2 - u * 0.42) };
-                    let offset = Vec3::new(angle.cos() * radius, u * height + 0.08, angle.sin() * radius);
-                    let size = 0.045 * (std::f32::consts::PI * u).sin();
-                    sparks.push((
-                        updated.translation + offset,
-                        Vec3::new(size, size * 1.7, size),
-                        if p.plant() { 4 } else { 3 },
-                    ));
-                }
-                if !p.plant() {
-                    stage.wet.insert(*e);
+            if !p.plant() && (progress < 1. || stage.wet.contains_key(e)) {
+                let height = stage.wet.entry(*e).or_default().shape(world, *e, updated, p, progress);
+                if progress < 1. {
+                    let [w, d] = p.extent();
+                    let hot = progress > 0.68;
+                    let front = if hot { (progress - 0.68) / 0.32 } else { progress / 0.68 };
+                    // Clay draws inward in opposing arcs. As the wave fires,
+                    // finer sparks lift off along the finished edges.
+                    for i in 0..24 {
+                        let phase = i as f32 * 0.618 + id as f32 * 0.153;
+                        let u = (progress * (if hot { 14. } else { 6. }) + phase).fract();
+                        let a = phase * 8.1 + (if i % 2 == 0 { 1. } else { -1. }) * u * 1.65;
+                        let rim = if hot { 0.9 + 0.35 * u } else { 1.32 - 0.60 * u };
+                        let rise = if hot { front + u * 0.24 } else { front.sqrt() * u * 0.94 };
+                        let offset = Vec3::new(a.cos() * w * rim, rise * height + 0.038, a.sin() * d * rim);
+                        let size = w.min(d).clamp(0.5, 2.8)
+                            * if hot { 0.013 } else { 0.032 }
+                            * (std::f32::consts::PI * u).sin()
+                            * ((1. - progress) * 18.).min(1.);
+                        sparks.push((
+                            updated.translation + updated.rotation * offset,
+                            Vec3::new(size, size * 1.76, size),
+                            if hot || i % 3 != 0 { 3 } else { 2 },
+                        ));
+                    }
+                } else {
+                    stage.wet.remove(e);
                 }
             }
-            if !p.plant() && (progress < 1. || stage.wet.remove(e)) {
-                glaze(
-                    world,
-                    *e,
-                    if progress < 0.89 {
-                        Some(&stage.colors[2])
-                    } else if progress < 1. {
-                        Some(&stage.colors[3])
-                    } else {
-                        None
-                    },
-                );
+            if p.plant() && progress < 1. {
+                for i in 0..3 {
+                    let u = (clock * 0.65 + i as f32 * 0.618 + id as f32 * 0.13).fract();
+                    let angle = clock + i as f32 * 2.4;
+                    let offset = Vec3::new(angle.cos() * 0.38, u * updated.scale.y * 1.6 + 0.08, angle.sin() * 0.38);
+                    let size = 0.045 * (std::f32::consts::PI * u).sin();
+                    sparks.push((updated.translation + offset, Vec3::new(size, size * 1.7, size), 4));
+                }
             }
         }
     }
@@ -420,7 +407,9 @@ mod tests {
                 .disable::<bevy::audio::AudioPlugin>(),
         )
         .insert_resource(ClearColor(Color::srgb(0.18, 0.28, 0.3)))
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
         .add_systems(PostUpdate, (tray::draw, project).chain().before(bevy::transform::TransformSystems::Propagate));
+        install(&mut app);
         app.init_resource::<bevy_ferracotta::editor::StudioFonts>()
             .add_systems(Startup, bevy_ferracotta::editor::install_fonts);
         let world = app.world_mut();
@@ -471,35 +460,48 @@ mod tests {
         app.add_systems(
             First,
             move |mut commands: Commands,
-                  mut n: Local<usize>,
+                  mut frame: Local<usize>,
                   mut t: ResMut<Tray>,
                   mut stage: Option<ResMut<Stage>>,
                   mut exit: MessageWriter<AppExit>| {
-                *n += 1;
-                if *n == 35 {
+                *frame += 1;
+                // Hold-to-fire takes 2.4 s. Capture the complete interval at
+                // 30 Hz so we can check the wet clay, firing line and handoff.
+                if *frame == 35 {
                     let stage = stage.as_deref_mut().unwrap();
                     let design = Arc::make_mut(stage.village.as_mut().unwrap());
                     design.pieces.insert(1, pavilion.clone());
-                    design.forming.insert(1, 0.55);
                     t.preview = None;
                     t.pointer = None;
                 }
-                if *n == 48 {
+                if (35..107).contains(&*frame) {
+                    let stage = stage.as_deref_mut().unwrap();
+                    let design = Arc::make_mut(stage.village.as_mut().unwrap());
+                    design.forming.insert(1, (*frame as f32 - 35.) / 72.);
+                }
+                if *frame == 107 {
                     let mut stage = stage.unwrap();
                     Arc::make_mut(stage.village.as_mut().unwrap()).forming.clear();
                 }
-                if *n == 60 {
+                if (35..120).contains(&*frame) {
+                    commands
+                        .spawn(Screenshot::primary_window())
+                        .observe(save_to_disk(dir.join(format!("forming-{:03}.png", *frame - 35))));
+                    return;
+                }
+                let n = if *frame < 35 { *frame } else { *frame - 72 };
+                if n == 60 {
                     t.act(Action::Tab(Tab::Sculpt));
                     t.pointer = Some(origin + Vec3::X * 4.);
                 }
-                if *n == 70 {
+                if n == 70 {
                     t.act(Action::Tab(Tab::Paths));
                 }
-                if *n == 78 {
+                if n == 78 {
                     t.pointer = None;
                     t.act(Action::Tab(Tab::Grow));
                 }
-                if *n == 86 {
+                if n == 86 {
                     t.act(Action::Tab(Tab::Build));
                     t.act(Action::Tool(Tool::Build(3)));
                     commands.entity(camera).insert(close);
@@ -507,33 +509,33 @@ mod tests {
                     t.preview = Some((workshop.clone(), true));
                     t.pointer = Some(spot - Vec3::X * 0.5);
                 }
-                if *n == 94 {
+                if n == 94 {
                     commands.entity(preload).despawn();
                     commands.entity(camera).insert(wide);
                     commands.entity(kiln).insert(Visibility::Hidden);
                     t.preview = None;
                     t.pointer = None;
                 }
-                if *n == 102 {
+                if n == 102 {
                     t.act(Action::Tab(Tab::Grow));
                 }
-                if *n == 134 {
+                if n == 134 {
                     t.act(Action::Tab(Tab::Build));
                     t.act(Action::Previous);
                 }
-                if *n == 126 {
+                if n == 126 {
                     t.act(Action::Tab(Tab::Sculpt));
                 }
-                if [94, 102, 110, 118, 126].contains(&*n) {
+                if [94, 102, 110, 118, 126].contains(&n) {
                     t.act(Action::Page);
                 }
-                if [30, 42, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130, 138].contains(&*n) {
+                if [30, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130, 138].contains(&n) {
                     commands
                         .spawn(Screenshot::primary_window())
-                        .observe(save_to_disk(dir.join(format!("shaper-{}.png", *n))));
+                        .observe(save_to_disk(dir.join(format!("shaper-{n}.png"))));
                 }
 
-                if *n == 150 {
+                if n == 150 {
                     exit.write(AppExit::Success);
                 }
             },

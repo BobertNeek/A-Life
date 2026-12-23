@@ -164,7 +164,8 @@ impl HeadlessWorld {
         }
         let norm = direction.x.hypot(direction.z);
         let capacity = locomotor_capacity.unwrap_or(1.0).clamp(0.0, 1.0) * effector_gain.clamp(0.0, 1.0);
-        if norm <= 1e-6 || capacity <= 0.0 || self.player_held_object() == Some(own) {
+        if norm <= 1e-6 || capacity <= 0.0 || self.player_held_object() == Some(own) || self.led_creature() == Some(own)
+        {
             return Ok(Some(receipt));
         }
         // One short interval, never a path search, repeated escape plan or teleport.

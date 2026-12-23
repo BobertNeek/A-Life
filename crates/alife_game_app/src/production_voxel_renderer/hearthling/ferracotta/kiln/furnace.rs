@@ -10,6 +10,7 @@ use bevy::{
     ui::FocusPolicy,
 };
 use bevy_ferracotta::editor::StudioFonts;
+mod reveal;
 
 const LAYER: usize = 27;
 #[derive(Component, Clone, Copy, PartialEq)]
@@ -31,6 +32,7 @@ pub(super) struct Screen {
     index: usize,
     message: &'static str,
     insertion: f32,
+    firing: Option<OrganismId>,
 }
 impl Screen {
     pub(super) fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
@@ -44,6 +46,7 @@ impl Screen {
             index: 0,
             message: "",
             insertion: 0.,
+            firing: None,
         }
     }
     fn choose(&mut self, options: &[WorldEntityId], step: isize) {
@@ -53,6 +56,9 @@ impl Screen {
         self.selected = options.get(self.index).copied();
     }
     fn caption(&self) -> String {
+        if self.firing.is_some() {
+            return "Awakening".into();
+        }
         if !self.message.is_empty() {
             return self.message.into();
         }
@@ -65,6 +71,9 @@ impl Screen {
         format!("Clay ball   {} / {}", self.index + 1, self.count)
     }
     fn enabled(&self, button: Control) -> bool {
+        if self.firing.is_some() {
+            return button == Control::Close;
+        }
         match button {
             Control::Load => self.selected.is_some() && self.loaded.is_none(),
             Control::Previous | Control::Next => self.count > 1 && self.loaded.is_none(),
@@ -95,6 +104,14 @@ pub(super) fn operate(
         controls.iter().find_map(|(c, b)| (b.is_changed() && *b == UiPointer::Pressed).then_some(*c))
     };
     // The GPU worker temporarily owns the world between ticks.
+    if screen.firing.is_some() {
+        // The world already accepted the firing. Leaving the view never
+        // undoes the birth or takes a second simulation step.
+        if action == Some(Control::Close) || keys.just_pressed(KeyCode::Enter) {
+            kiln.screen = None;
+        }
+        return;
+    }
     if action == Some(Control::Close) || screen.pending.is_none() {
         screen.pending = action;
     }
@@ -153,13 +170,14 @@ pub(super) fn operate(
             let Some(id) = screen.loaded else { return };
             match r.runtime.fire_clay_ball(id) {
                 Ok(true) => {
+                    // Fired balls are admitted first, ahead of natural deadlines.
+                    screen.firing = Some(r.runtime.world().next_organism_id());
                     r.runtime.reserve_clay_ball(None);
                     if let Some(mut schedule) = schedule {
                         if schedule.is_paused() {
                             schedule.queue_step();
                         }
                     }
-                    kiln.screen = None;
                 }
                 Ok(false) => screen.message = "Island population limit reached",
                 Err(_) => screen.message = "Unable to fire this ball",
@@ -172,6 +190,10 @@ pub(super) fn operate(
 #[derive(Resource)]
 struct View {
     root: Entity,
+    camera: Entity,
+    oven: Entity,
+    disk: Entity,
+    shot: reveal::CloseUp,
     ui: Entity,
     ball: Entity,
     lamp: Entity,
@@ -186,6 +208,7 @@ pub(super) fn install(app: &mut App) {
         PostUpdate,
         (present, isolate)
             .chain()
+            .after(birth::Awakening)
             .before(bevy::transform::TransformSystems::Propagate)
             .before(VisibilitySystems::CheckVisibility),
     );
@@ -210,33 +233,33 @@ fn setup(world: &mut World) -> View {
     let layer = RenderLayers::layer(LAYER);
     let root = world.spawn((Transform::default(), Visibility::Inherited, Vault)).id();
     let image = world.resource_mut::<Assets<Image>>().add(Image::new_target_texture(
-        800,
+        1200,
         800,
         TextureFormat::Rgba8UnormSrgb,
         None,
     ));
     let bg = Color::srgb_u8(32, 21, 22);
-    world.spawn((
-        Camera3d::default(),
-        Camera { order: -4, clear_color: ClearColorConfig::Custom(bg), ..default() },
-        RenderTarget::Image(image.clone().into()),
-        Transform::from_xyz(0., 1.07, 2.78).looking_at(Vec3::new(0., 0.615, 0.), Vec3::Y),
-        layer.clone(),
-        ChildOf(root),
-    ));
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            Camera { order: -4, clear_color: ClearColorConfig::Custom(bg), ..default() },
+            RenderTarget::Image(image.clone().into()),
+            Transform::from_xyz(0., 1.07, 2.78).looking_at(Vec3::new(0., 0.615, 0.), Vec3::Y),
+            layer.clone(),
+            ChildOf(root),
+        ))
+        .id();
     let scene = world
         .resource::<AssetServer>()
         .load(GltfAssetLabel::Scene(0).from_asset("landscape/island-v2/props/egg_incubator_cradle.glb"));
-    world.spawn((WorldAssetRoot(scene), Transform::default(), layer.clone(), ChildOf(root)));
+    let oven = world
+        .spawn((WorldAssetRoot(scene), Transform::default(), Visibility::Inherited, layer.clone(), ChildOf(root)))
+        .id();
     let disk = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(0.87, 0.075));
     let base = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb_u8(79, 48, 39));
-    world.spawn((
-        Mesh3d(disk),
-        MeshMaterial3d(base),
-        Transform::from_xyz(0., -0.039, 0.),
-        layer.clone(),
-        ChildOf(root),
-    ));
+    let disk = world
+        .spawn((Mesh3d(disk), MeshMaterial3d(base), Transform::from_xyz(0., -0.039, 0.), layer.clone(), ChildOf(root)))
+        .id();
     // The island sunlight is deliberately excluded from this camera.
     // Light the front and rim independently of the player's time of day.
     for (position, intensity, color) in [
@@ -255,7 +278,7 @@ fn setup(world: &mut World) -> View {
             PointLight { color: Color::srgb(1., 0.49, 0.11), range: 1.9, radius: 0.13, ..default() },
             Transform::from_xyz(0., 0.275, 0.53),
             layer.clone(),
-            ChildOf(root),
+            ChildOf(oven),
         ))
         .id();
     let spark = world.resource_mut::<Assets<Mesh>>().add(Sphere::new(0.005).mesh().uv(6, 4));
@@ -270,7 +293,7 @@ fn setup(world: &mut World) -> View {
                     MeshMaterial3d(ember.clone()),
                     Transform::default(),
                     layer.clone(),
-                    ChildOf(root),
+                    ChildOf(oven),
                 ))
                 .id()
         })
@@ -312,7 +335,7 @@ fn setup(world: &mut World) -> View {
         ChildOf(ui),
     ));
     world.spawn((
-        Node { height: percent(66), max_width: percent(98), aspect_ratio: Some(1.), ..default() },
+        Node { height: percent(66), max_width: percent(98), aspect_ratio: Some(1.5), ..default() },
         ImageNode::new(image),
         ChildOf(ui),
     ));
@@ -359,14 +382,13 @@ fn setup(world: &mut World) -> View {
             ChildOf(btn),
         ));
     }
-    View { root, ui, ball, lamp, label, shown: None, sparks }
+    View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
 }
 
 fn present(world: &mut World) {
     if world.resource::<Kiln>().screen.is_none() {
         if let Some(view) = world.remove_resource::<View>() {
-            let _ = world.despawn(view.root);
-            let _ = world.despawn(view.ui);
+            view.dismiss(world);
         }
         return;
     }
@@ -395,7 +417,7 @@ fn present(world: &mut World) {
             Visibility::Inherited,
             Transform::from_xyz(0., y, 0.90 - u * 0.535)
                 .with_scale(Vec3::splat(0.70))
-                .with_rotation(Quat::from_rotation_y(t * 0.41)),
+                .with_rotation(Quat::from_rotation_y((t * 0.41).sin() * (1. - u))),
         ));
     } else {
         world.entity_mut(view.ball).insert(Visibility::Hidden);
@@ -411,14 +433,25 @@ fn present(world: &mut World) {
         *world.get_mut::<Transform>(*e).unwrap() =
             Transform::from_translation(pos).with_scale(Vec3::new(0.8, 2., 0.8) * (1. - q));
     }
+    if let Some(id) = screen.firing {
+        if !view.watch(world, id) {
+            view.dismiss(world);
+            kiln.screen = None;
+            world.insert_resource(kiln);
+            return;
+        }
+    }
     let caption = screen.caption();
     let mut label = world.get_mut::<Text>(view.label).unwrap();
     if label.0 != caption {
         label.0 = caption;
     }
-    for (control, hover, mut bg, mut border) in
-        world.query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+    for (control, hover, mut bg, mut border, mut node) in
+        world.query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node)>().iter_mut(world)
     {
+        if screen.firing.is_some() && *control != Control::Close {
+            node.display = Display::None;
+        }
         let enabled = screen.enabled(*control);
         let hot = enabled && *hover != UiPointer::None;
         bg.0 = if hot {
@@ -474,6 +507,7 @@ mod tests {
                 })
                 .disable::<bevy::audio::AudioPlugin>(),
         )
+        .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default())
         .init_resource::<StudioFonts>()
         .add_systems(Startup, bevy_ferracotta::editor::install_fonts)
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))

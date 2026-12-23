@@ -1,6 +1,5 @@
 //! A ground-specific Hand tool and the world-owned stages that it reveals.
 use super::*;
-use crate::production_voxel_renderer::ui_kit::UiPointer;
 #[cfg(feature = "gpu-runtime")]
 mod court;
 #[cfg(feature = "gpu-runtime")]
@@ -99,11 +98,8 @@ fn gesture_art(g: OrchardGesture) -> (usize, &'static str) {
     }
 }
 
-macro_rules! glyphs { ($($n:literal),+ $(,)?) => { [$((concat!("assets/ui/orchard/", $n, ".png"), include_bytes!(concat!("../../../../assets/ui/orchard/", $n, ".png")).as_slice())),+] }; }
-const ART: [(&str, &[u8]); 6] = glyphs!("sow", "water", "watch", "pick", "offer", "return");
-
 pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
-    let handles = ART.map(|(_, bytes)| care_dock::decode_png(world, bytes));
+    let handles = ["sow", "water", "watch", "pick", "offer", "return"].map(|key| care_dock::relief(world, key));
     let (root, icon) = care_dock::spawn_accessory(
         world,
         parent,
@@ -153,12 +149,19 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             }
         }
     }
-    use super::parchment as paper;
-    for (mut a, interaction, mut border, mut bg) in world.query_filtered::<(&mut AccessibilityNode, &UiPointer, &mut BorderColor, &mut BackgroundColor), With<GardenTool>>().iter_mut(world) {
-        if debug { a.set_hidden(); } else { a.clear_hidden(); }
-        if let Some((_, label)) = art { a.set_label(label); a.clear_disabled(); } else { a.set_label("Plant."); a.set_disabled(); }
-        border.set_if_neq(BorderColor::all(if armed { paper::AMBER } else { paper::STONE }));
-        bg.set_if_neq(BackgroundColor(paper::button_color(*interaction, armed)));
+    for mut a in world.query_filtered::<&mut AccessibilityNode, With<GardenTool>>().iter_mut(world) {
+        if debug {
+            a.set_hidden();
+        } else {
+            a.clear_hidden();
+        }
+        if let Some((_, label)) = art {
+            a.set_label(label);
+            a.clear_disabled();
+        } else {
+            a.set_label("Plant.");
+            a.set_disabled();
+        }
     }
 }
 

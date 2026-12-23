@@ -52,23 +52,6 @@ pub(crate) fn text(value: impl Into<String>, size: f32) -> impl Bundle {
     (Text::new(value), TextFont::from_font_size(size), TextColor(INK), decoration())
 }
 
-pub(super) fn icon(image: Handle<Image>, size: f32) -> impl Bundle {
-    (
-        ImageNode::new(image).with_color(INK),
-        Node { width: Val::Px(size), height: Val::Px(size), flex_shrink: 0.0, ..default() },
-        decoration(),
-    )
-}
-
-pub(super) fn button_color(interaction: UiPointer, active: bool) -> Color {
-    match interaction {
-        UiPointer::Pressed => AMBER,
-        UiPointer::Hovered => HOVER,
-        UiPointer::None if active => HOVER,
-        UiPointer::None => WELL,
-    }
-}
-
 #[derive(Component)]
 pub(super) struct Tooltip;
 

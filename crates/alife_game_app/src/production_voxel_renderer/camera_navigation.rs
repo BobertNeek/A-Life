@@ -86,6 +86,9 @@ pub(super) fn zoom_camera(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
+    if station_open(world) {
+        return false;
+    }
     use bevy::prelude::Query;
     #[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
     fn camera_only(
@@ -200,6 +203,9 @@ pub(crate) fn is_camera_only_button(world: &World, button: bevy::input::gamepad:
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn drive_camera_between_ticks(world: &mut World) {
+    if station_open(world) {
+        return;
+    }
     if world.get_resource::<bevy::ecs::message::Messages<MouseWheel>>().is_some_and(|e| !e.is_empty())
         || world.get_resource::<settings_runtime::GamepadWorldInput>().is_some_and(|p| p.zoom_delta != 0.0)
     {
@@ -375,9 +381,32 @@ fn sample_drag_delta(anchor: &mut Option<Vec2>, cursor: Option<Vec2>, active: bo
     }
 }
 
+struct Orbit {
+    button: MouseButton,
+    cursor: Vec2,
+    focus: Vec3,
+}
+
+// A single fixed pivot prevents the view climbing a hill as the camera turns.
+// Keep a level horizon and never flip over or look up from below the island.
+fn revolve(camera: &mut Transform, pivot: Vec3, angles: Vec2) {
+    let radius = camera.translation.distance(pivot);
+    if !angles.is_finite() || !radius.is_finite() || radius < 0.01 {
+        return;
+    }
+    let right = camera.rotation * Vec3::X;
+    let yaw = (-right.z).atan2(right.x) - angles.x;
+    let pitch = ((-camera.forward().y).clamp(-1., 1.).asin() + angles.y).clamp(9_f32.to_radians(), 83_f32.to_radians());
+    camera.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch);
+    camera.translation = pivot + camera.rotation * Vec3::Z * radius;
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct DragInput<'w, 's> {
     middle: Local<'s, Option<Vec2>>,
+    orbit: Local<'s, Option<Orbit>>,
+    selection: Option<Res<'w, Fvr03ProductionVoxelSelectionResource>>,
+    ui: bevy::prelude::Query<'w, 's, &'static UiPointer>,
     frame: Local<'s, Option<u32>>,
     hand: Option<ResMut<'w, god_hand::HandInteraction>>,
     #[cfg(feature = "production-voxel-frontend")]
@@ -387,6 +416,7 @@ pub(super) struct DragInput<'w, 's> {
 impl DragInput<'_, '_> {
     fn cancel(&mut self) {
         *self.middle = None;
+        *self.orbit = None;
         if let Some(hand) = self.hand.as_deref_mut() {
             hand.drag_ground(None);
         }
@@ -460,6 +490,61 @@ pub(super) fn pan_camera(
     };
     let viewport = game_viewport(window, cameras.iter().find_map(|(_, _, v)| v));
     let cursor = viewport_cursor(window, viewport);
+    let button = |b| mouse.as_ref().is_some_and(|m| m.just_pressed(b));
+    let alt = keyboard.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let right_on_ground = button(MouseButton::Right)
+        && drag.selection.as_ref().and_then(|s| s.hovered).is_none_or(|h| h.kind == StableVoxelRefKind::Tile);
+    #[cfg(feature = "production-voxel-frontend")]
+    let right_on_ground = right_on_ground && !drag.tray.as_deref().is_some_and(shaper::Tray::captured);
+    // Decide who owns the gesture on the first frame. Crossing a creature
+    // during a turn must not lead it, and walking off one must not turn.
+    if (right_on_ground || (alt && button(MouseButton::Middle)))
+        && drag.ui.iter().all(|i| *i == UiPointer::None)
+        && drag.hand.as_ref().is_none_or(|h| h.held.is_none())
+        && !mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Left))
+    {
+        if let (Some(cursor), Some((camera, _, _))) = (cursor, cameras.iter().next()) {
+            let focus = terrain.as_ref().map_or_else(
+                || camera.translation + *camera.forward() * (camera.translation.y / (-camera.forward().y).max(0.1)),
+                |t| island::focus_on_surface(camera, t.0.surface()),
+            );
+            *drag.orbit = Some(Orbit {
+                cursor,
+                focus,
+                button: if right_on_ground { MouseButton::Right } else { MouseButton::Middle },
+            });
+            *drag.middle = None;
+        }
+    }
+    if let Some(turn) = drag.orbit.as_mut() {
+        if !window.focused
+            || keyboard.just_pressed(KeyCode::Escape)
+            || !mouse.as_ref().is_some_and(|m| m.pressed(turn.button))
+        {
+            *drag.orbit = None;
+        } else {
+            if let Some(next) = cursor {
+                let delta = next - turn.cursor;
+                turn.cursor = next;
+                if delta.length_squared() > 0. {
+                    follow.enabled = false;
+                    travel.interrupt();
+                    let (sx, sy) = s_ref.map_or((1., 1.), |s| {
+                        let k = &s.live_preview().kbm;
+                        (
+                            f32::from(k.drag_sensitivity_x) * if k.invert_drag_x { -0.01 } else { 0.01 },
+                            f32::from(k.drag_sensitivity_y) * if k.invert_drag_y { -0.01 } else { 0.01 },
+                        )
+                    });
+                    let angles = delta * Vec2::new(4.2 * sx, 2.25 * sy) / viewport.height().max(1.);
+                    for (mut camera, _, _) in &mut cameras {
+                        revolve(&mut camera, turn.focus, angles);
+                    }
+                }
+            }
+            return;
+        }
+    }
     let middle_dragging = window.focused && mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Middle));
     let released = mouse.as_ref().is_some_and(|m| m.just_released(MouseButton::Left) && !m.pressed(MouseButton::Left));
     let left = !middle_dragging
@@ -554,6 +639,22 @@ pub(super) fn pan_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn orbit_keeps_pivot_level_and_pitch_bounded() {
+        let focus = Vec3::new(90., 10., 183.);
+        for radius in [24., 650.] {
+            let mut cam =
+                Transform::from_translation(focus + Vec3::new(0., 0.6, 0.8) * radius).looking_at(focus, Vec3::Y);
+            revolve(&mut cam, focus, Vec2::new(std::f32::consts::FRAC_PI_2, -1.));
+            assert!(cam.translation.x < focus.x - radius * 0.97);
+            for pitch in [-5., 1., 5., -0.2] {
+                revolve(&mut cam, focus, Vec2::new(0.83, pitch));
+                assert!((cam.translation + *cam.forward() * radius).distance(focus) < 0.002);
+                assert!((0.15..0.995).contains(&-cam.forward().y));
+                assert!(cam.right().y.abs() < 0.0001);
+            }
+        }
+    }
     use bevy::{camera::OrthographicProjection, math::UVec2, window::WindowResolution};
 
     fn zoom_app(scale_factor: f32) -> (App, Entity, Entity) {

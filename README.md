@@ -29,14 +29,22 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. It can awaken naturally. Edits to its appearance can pass to descendants without changing their biology.
 
-- **Studio** opens the in-game Ferracotta editor. Drop a clay ball here to edit that child, including its life stages. Save returns the ball to the island. Cancel discards your edits. Opening an empty Studio gives you a practice design for the session.
-- **Kiln** opens a separate firing screen. Choose an available clay ball with the arrows, then select **Load ball**. Dropping a ball on the kiln loads it directly. **Fire** awakens it on the next simulation tick. A paused island advances one tick and stays paused. If the island is full, the ball keeps its original deadline. Close or press Escape to leave without firing.
+- **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball, or saves a draft for this session if you started with an empty Studio. **Create ball** always makes a separate ball and leaves the original unchanged.
+- **Kiln** opens a separate firing screen. Choose a clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances one tick and stays paused. If the island is full, the ball keeps its original deadline.
+- **Awakening** follows the newborn in close-up as its own coat, limbs and features emerge from the clay. Press **Enter** or **Escape** to return to the island early. Skipping the close-up leaves the newborn in the world.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
 
+### The Shaper’s hand
+
+- Hold **right-click on a creature** and drag toward open ground to lead it. It walks at its own pace and takes over again when you let go. Use **Shift + right-click** to pick it up. Click to put it down, or drag and release in one motion.
+- Hold the left mouse button on a loose item to pick it up. Drag it onto the **satchel** or press **X** while holding it to store it. The drawer accepts food, tools, toys and clay balls. A stored clay ball keeps its remaining time until awakening.
+- Click the satchel or press **X** with an empty hand to open the drawer. Select an item to take it, then click to place it on the island.
+- With the hand in view, press **Ctrl + Shift + H** to see its skeleton. The two orange dots mark the thumb and index fingertips. Press again to show the clay.
+
 ### Shape the island
 
-Hold the left mouse button on empty ground and drag to pan. A click selects a tile, and a double-click recenters the camera. Middle-drag also pans. Both use the Mouse Drag settings. Scroll to zoom. The hand gets smaller as you pull back.
+Drag empty ground with the **left button** to pan or the **right button** to turn and tilt the camera. Middle-drag pans and **Alt + middle-drag** rotates, including while building. Scroll to zoom. Move in close to the pavilion to see beneath its roof. A click selects a tile and a double-click recenters the camera.
 
 Press **F9** or click **Shaper**. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 

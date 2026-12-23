@@ -49,9 +49,14 @@ Keep the neural backend consistent when reopening a checkpoint. Vulkan and Direc
 | --- | --- |
 | `Escape` | Pause menu (Play, Save, Load, Speed, Settings, Quit) |
 | Arrows / edge pan / wheel | Pan and zoom camera |
+| Left-drag ground / middle-drag | Pan from a point on the ground |
+| Right-drag ground / Alt + middle-drag | Orbit and tilt. Alt + middle-drag also works in the Shaper. |
+| Hold right on a creature / Shift + right-click | Lead at walking speed / pick up |
+| `X` / satchel | Store the held item or open the inventory drawer |
+| `Ctrl + Shift + H` | Switch between the clay hand and its live finger skeleton |
 | `Home` / `R` / `F` | Snap to selected / reset view / toggle follow |
 | `PageUp` / `PageDown` (`Tab` / `Shift+Tab`) / `N` | Cycle creatures / jump to urgent creature |
-| `E` / `C` / `J` / `K` / `V` / `B` / `Enter` | 7-control care dock: Food, Pet, Toy (or roll ball), Praise, Scold, Slap, Speech |
+| `E` / `C` / `J` / `K` / `V` / `B` / `Enter` | Food, Pet, Toy (or roll ball), Praise, Scold, Slap, Speech |
 | `Y` / `Z` / `F5` / `F6` / `U` | Family album / Fieldglass / Field camera photo / Garden survey / Confirm orchard sow |
 | `F2` / `F1` / `F12` | Name selected creature / Help / Screenshot (`target/artifacts/player-captures`) |
 | `F3` (requires `-DeveloperOverlay` / `--developer-overlay`) | Toggle developer debug rails and textual inspector |

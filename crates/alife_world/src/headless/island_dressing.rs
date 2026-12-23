@@ -3,6 +3,8 @@ mod buildings;
 mod village;
 pub use village::*;
 mod clay;
+mod satchel;
+pub use satchel::StoredItem;
 mod generation_capture;
 
 use super::*;
@@ -52,6 +54,10 @@ pub struct IslandCare {
 pub struct IslandDressingState {
     #[serde(skip)]
     pub editing_ball: Option<WorldEntityId>,
+    /// Ownership transfers out of the simulated island until the hand takes
+    /// the item back. Neither food cues nor occupied footprints remain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub satchel: BTreeMap<u64, StoredItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub village: Option<std::sync::Arc<Village>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -182,9 +188,6 @@ impl HeadlessWorld {
             }
             dressing.care.remove(&id.raw());
             dressing.eggs.remove(&id.raw());
-            if dressing.editing_ball == Some(id) {
-                dressing.editing_ball = None;
-            }
             for animal in &mut dressing.wildlife {
                 if animal.prey == Some(id) {
                     animal.prey = None;
@@ -408,7 +411,7 @@ impl HeadlessWorld {
         }) {
             return false;
         }
-        if state.clay_forms.values().any(|bp| bp.validate().is_err()) {
+        if !self.valid_satchel(state) || state.clay_forms.values().any(|bp| bp.validate().is_err()) {
             return false;
         }
         let mut ids = BTreeSet::new();
@@ -436,8 +439,9 @@ impl HeadlessWorld {
                 && animal.position.validate().is_ok()
                 && animal.prey.is_none_or(|id| self.autonomous_critter(id).is_some())
                 && animal.blocker.is_none_or(|id| {
-                    self.entity(id)
-                        .is_some_and(|object| matches!(object.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard))
+                    self.entity(id).is_some_and(|object| {
+                        matches!(object.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
+                    })
                 })
         })
     }
@@ -1055,6 +1059,9 @@ impl HeadlessWorld {
             .take(usize::from(limit).saturating_sub(living))
             .collect();
         for (id, position, egg) in ready {
+            // Resolve each exit after the previous birth so two balls due
+            // on the same tick cannot choose the same spot by the door.
+            let position = self.station_exit(id, position).unwrap_or(position);
             let child = OrganismId(self.next_organism_id);
             child.validate()?;
             child.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;

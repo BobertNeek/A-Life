@@ -38,12 +38,25 @@ struct HearthMaterial(Handle<Fire>);
 
 pub(super) fn install(app: &mut App) {
     app.add_observer(playthings::dress);
+    app.add_systems(
+        PostUpdate,
+        roof::cutaway
+            .after(super::constrain_camera)
+            .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+    );
     app.add_plugins(MaterialPlugin::<Fire>::default());
     let fire = app.world_mut().resource_mut::<Assets<Fire>>().add(Fire {
         base: StandardMaterial { alpha_mode: AlphaMode::Blend, cull_mode: None, double_sided: true, ..default() },
         extension: Flame { radiance: Vec4::new(5.2, 1.34, 0.11, 1.) },
     });
     app.insert_resource(HearthMaterial(fire));
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+pub(in crate::production_voxel_renderer) fn dress_pavilion(world: &mut World, root: Entity) {
+    if world.contains_resource::<HearthMaterial>() {
+        world.entity_mut(root).observe(configure_scene);
+    }
 }
 
 const COALS: Vec3 = Vec3::new(0., 0.21, -2.13);
@@ -327,6 +340,9 @@ fn configure_scene(
                 .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(pfx)))
         };
         if pavilion {
+            if names.get(child).is_ok_and(|n| n.as_str().starts_with("Thatched_roof_")) {
+                e.insert(roof::Thatch(ready.entity));
+            }
             if let Ok((mesh, Some(mat))) = meshes.get(child) {
                 if part("Thatched_roof_Thatch_") {
                     craft::dress(&mut e, mesh, mat, &mut shapes, &mut materials);

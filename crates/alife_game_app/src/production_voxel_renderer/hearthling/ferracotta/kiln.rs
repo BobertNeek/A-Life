@@ -9,6 +9,7 @@ pub(in crate::production_voxel_renderer) struct Kiln {
     request: Option<(u64, Option<WorldEntityId>)>,
     pub(in crate::production_voxel_renderer) pending_pick: Option<Ray3d>,
     editing: Option<(Option<WorldEntityId>, bool)>,
+    studio_piece: u64,
     draft: Option<Box<CreatureBlueprint>>,
     screen: Option<furnace::Screen>,
 }
@@ -107,6 +108,8 @@ pub(super) fn install(app: &mut App) {
     crate::production_voxel_renderer::shaper::install(app);
     let mut template = StudioTemplate::default();
     template.rules.initial_form = Some(Form::Baby);
+    template.rules.alternate_accept =
+        Some(("Create ball".into(), "Make a new clay ball at this Studio. Keep the original unchanged.".into()));
     template.install(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
         .configure_sets(
@@ -182,32 +185,65 @@ fn open(
         }
         return;
     }
+    kiln.studio_piece = piece;
     kiln.begin(id, settings.is_none_or(|s| s.applied.gameplay.pause_in_studio), &mut schedule);
     ux.settings.paused = schedule.is_paused();
 }
 
 fn finish(
+    mut commands: Commands,
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
 ) {
     let (Some((id, _)), Some(mut r), Some(mut schedule), Some(mut ux)) = (kiln.editing, runtime, schedule, ux) else {
         return;
     };
     let Some(result) = studio.take_result() else { return };
-    if let Some(ball) = id {
-        if r.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(ball)) {
-            if let StudioOutcome::Accepted(form) = result {
-                if let Err(e) = r.runtime.accept_clay_form(ball, *form) {
+    let reserved =
+        id.filter(|&ball| r.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(ball)));
+    let mut message = None;
+    if let StudioOutcome::Accepted(form) = result {
+        if let Some(ball) = reserved {
+            match r.runtime.accept_clay_form(ball, *form) {
+                Ok(()) => message = Some("Clay ball updated"),
+                Err(e) => {
                     ux.last_error = Some(e.to_string());
+                    message = Some("Could not update the clay ball");
                 }
             }
-            r.runtime.reserve_clay_ball(None);
+        } else {
+            kiln.draft = Some(form);
+            message = Some("Design saved in the Studio");
         }
-    } else if let StudioOutcome::Accepted(form) = result {
-        kiln.draft = Some(form);
+    } else if let StudioOutcome::AcceptedAlternate(form) = result {
+        // Copying an existing design makes an independent ball. It must not
+        // also overwrite the ball the player brought to the Studio.
+        let form = Arc::<CreatureBlueprint>::from(form);
+        match r.runtime.create_studio_ball(kiln.studio_piece, form.clone()) {
+            Ok(_) => {
+                message = Some("Clay ball created at the Studio");
+                ux.last_error = None;
+            }
+            Err(e) => {
+                message = Some("Could not place a ball. Design saved in the Studio.");
+                ux.last_error = Some(e.to_string());
+            }
+        }
+        kiln.draft = Some(Box::new(Arc::unwrap_or_clone(form)));
+    }
+    if reserved.is_some() {
+        r.runtime.reserve_clay_ball(None);
+    }
+    if let Some(message) = message {
+        if let Some(frame) = frame.as_deref_mut() {
+            frame.refresh_world_objects(r.runtime.world());
+        }
+        shaper::notice::show(&mut commands, message);
+        ux.last_action = message.into();
     }
     kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();

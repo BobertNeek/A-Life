@@ -67,7 +67,7 @@ fn distances_to_dry_land(ground: &[Option<f32>], width: usize, step: bevy::prelu
     distances
 }
 
-fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: bool) -> Image {
+pub(super) fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: bool) -> Image {
     let mut data = Vec::with_capacity((size * size * 4 * 4 / 3) as usize);
     let mut width = size;
     let mut levels = 0;

@@ -217,21 +217,7 @@ impl CheckpointBrain<'_> {
             genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
         }
         if let Some(donor) = donor {
-            genome.brain = donor.brain.clone();
-            // Together these loci determine the number of active receptors.
-            genome.body.sensory_acuity = donor.body.sensory_acuity;
-            // These three predispositions feed the neural decoder directly.
-            // Leave the new body's endocrine and social dispositions alone.
-            genome.predisposition.reflex_strength = donor.predisposition.reflex_strength;
-            genome.predisposition.food_attraction = donor.predisposition.food_attraction;
-            genome.predisposition.hazard_aversion = donor.predisposition.hazard_aversion;
-            // Birth seed selects which homolog supplies linked layouts
-            // and decoder policies. Keep the founder's selected copy.
-            if (donor.conception_seed ^ genome.conception_seed) & 1 != 0 {
-                let c = &mut genome.brain.construction;
-                std::mem::swap(&mut c.maternal_architecture, &mut c.paternal_architecture);
-                std::mem::swap(&mut c.maternal_learning, &mut c.paternal_learning);
-            }
+            inherit_brain_loci(&mut genome, donor);
         } else {
             genome.brain.inherit_allocation(source.neural_allocation)?;
             genome.inherit_receptor_counts(&source.sensor_layout)?;
@@ -514,15 +500,7 @@ fn create_new_game_with_identity_and_research(
         } else {
             founder_position(slot)
         };
-        let mut genome = alife_core::CreatureGenome::early_mammal_founder(founder_seed, foundation_identity)?;
-        // Founder reserve economics are inherited biology, not a survival timer.
-        // The allele midpoint expresses ~1/400 legacy turnover; ordinary genetic
-        // recombination/mutation can make descendants faster or slower.
-        let turnover_log2 = (1.0_f32 / 400.0).log2();
-        genome.body.metabolic_turnover_log2 =
-            alife_core::ContinuousLocus::with_bounds(turnover_log2 - 0.1, turnover_log2 + 0.1, -10.0, 0.0, 0.5)?;
-        calibrate_inherited_founder_biochemistry(&mut genome)?;
-        enable_inherited_newborn_nociception(&mut genome)?;
+        let mut genome = fresh_founder_genome(founder_seed, foundation_identity)?;
         if recovery_research != FreshRecoveryResearch::None {
             genome.chemistry.graph = genome
                 .chemistry
@@ -660,6 +638,38 @@ fn create_new_game_with_identity_and_research(
     })
 }
 
+/// Canonical first generation, for both a new island and a new Studio family.
+pub(crate) fn fresh_founder_genome(
+    seed: u64,
+    foundation: FoundationGeneticIdentity,
+) -> Result<alife_core::CreatureGenome, ScaffoldContractError> {
+    let mut genome = alife_core::CreatureGenome::early_mammal_founder(seed, foundation)?;
+    // Founder reserve economics are inherited biology. The allele midpoint
+    // expresses ~1/400 legacy turnover, with ordinary recombination later.
+    let turnover_log2 = (1.0_f32 / 400.0).log2();
+    genome.body.metabolic_turnover_log2 =
+        alife_core::ContinuousLocus::with_bounds(turnover_log2 - 0.1, turnover_log2 + 0.1, -10.0, 0.0, 0.5)?;
+    calibrate_inherited_founder_biochemistry(&mut genome)?;
+    enable_inherited_newborn_nociception(&mut genome)?;
+    Ok(genome)
+}
+
+/// Preserve the neural decoder and receptor layout without transferring
+/// acquired state or the donor's endocrine and social dispositions.
+pub(crate) fn inherit_brain_loci(genome: &mut alife_core::CreatureGenome, donor: &alife_core::CreatureGenome) {
+    genome.brain = donor.brain.clone();
+    genome.body.sensory_acuity = donor.body.sensory_acuity;
+    genome.predisposition.reflex_strength = donor.predisposition.reflex_strength;
+    genome.predisposition.food_attraction = donor.predisposition.food_attraction;
+    genome.predisposition.hazard_aversion = donor.predisposition.hazard_aversion;
+    // Birth seed selects which homolog supplies linked layouts and decoder policies.
+    if (donor.conception_seed ^ genome.conception_seed) & 1 != 0 {
+        let c = &mut genome.brain.construction;
+        std::mem::swap(&mut c.maternal_architecture, &mut c.paternal_architecture);
+        std::mem::swap(&mut c.maternal_learning, &mut c.paternal_learning);
+    }
+}
+
 fn calibrate_inherited_founder_biochemistry(
     genome: &mut alife_core::CreatureGenome,
 ) -> Result<(), ScaffoldContractError> {
@@ -768,10 +778,7 @@ fn validate_phase3_inputs(
     foundation: &FoundationWeightAsset,
 ) -> Result<(), ScaffoldContractError> {
     let mut canonical = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
-    if !matches!(
-        config.sensor_profile,
-        SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1
-    ) {
+    if !matches!(config.sensor_profile, SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1) {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     canonical.sensor_profile = config.sensor_profile;

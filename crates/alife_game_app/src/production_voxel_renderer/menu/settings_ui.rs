@@ -3502,7 +3502,9 @@ mod tests {
         let size = Vec2::new(1280.0, 720.0);
         let top = crate::production_voxel_renderer::care_dock::occupied_top(&mut world, size);
         let bottom = crate::production_conversation_lineage_ui::speech_composer_bottom(&world, size);
-        assert!((top - 600.0).abs() < 0.01);
+        let height = crate::production_voxel_renderer::care_dock::dock_size(size).y;
+        let safe_inset = size.y * 0.075;
+        assert!((size.y - top - height - safe_inset - 12.0).abs() < 0.01);
         assert!((top - (size.y - bottom) - 8.0).abs() < 0.01);
     }
 

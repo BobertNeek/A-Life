@@ -74,7 +74,7 @@ Fresh-genome opt-in (`CognitiveArchitectureGenomeParameters::with_independent_or
 
 Startup runs GPU/content preflight, restores a portable save and required GPU runtime, installs the GPU tick loop, and spawns the Bevy scene:
 - The GPU runtime owns `HeadlessWorld` and publishes immutable tick-bound presentation frames (skipping unchanged writes and reusing validated island geometry on warm save restore).
-- The renderer projects live transforms, spawns newborn roots, processes retirement queues, and layers local procedural animation + Lantern Garden UX (wordless 7-control care dock, kinship album, orchard, field signs, field camera, rattle play) strictly read-only.
+- The renderer reads live transforms, spawns newborn roots, processes retirement queues and layers procedural animation over the simulation. Care, inventory and Studio commands go through the live runtime. The world owns stored items, clay ball deadlines and player-led walking. The renderer solves the hand contact against the animated wrist.
 - Uses one layered-grid terrain path, one lighting path, batched terrain surfaces, lazy overlays, shared effect assets, and modular Hearthling parts. Dynamic overlays and some VFX triggers remain launch-snapshot derived.
 
 ## Persistence, archives & failure semantics

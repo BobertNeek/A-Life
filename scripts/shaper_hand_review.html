@@ -1,0 +1,336 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- Local template baked by build_shaper_hand.py --review-grip.
+     Renders the exported hand in WebGL 2 with no local server or network. -->
+<title>The Shaper's hand · Pose inspection</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1200px;font:14px/1.45 var(--font-sans,system-ui,sans-serif);color:var(--foreground,#40251f)}
+.stage{position:relative;aspect-ratio:1.52;border-radius:var(--radius,13px);overflow:hidden;background:radial-gradient(ellipse at 48% 44%,#422d2a,#221617 93%);touch-action:none}
+canvas,svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+canvas{cursor:grab;outline-offset:-4px;touch-action:none}
+canvas:active{cursor:grabbing}
+svg{pointer-events:none}
+.row{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;margin:9px 0}
+button{border-radius:9px;padding:7px 11px;border:1px solid var(--border,#ccb7a7);background:transparent;color:inherit;font:inherit;font-size:13px;font-weight:550;cursor:pointer;touch-action:manipulation}
+button:hover{background:var(--secondary,#f0e2d9)}
+button[aria-pressed=true]{color:var(--primary-foreground,#fff6e7);background:var(--primary,#8c482c);border-color:transparent}
+button:disabled{opacity:.42;cursor:default}
+.gap{width:1px;background:var(--border,#ccb7a7);height:22px;margin:0 4px}
+small{display:block;text-align:center;font-size:12px;color:var(--muted-foreground,#7e6059);margin:8px 0}
+.hidden{display:none}
+#fallback{object-fit:contain;width:100%;height:100%;position:absolute;inset:0}
+#zoom{accent-color:var(--primary,#8c482c);width:106px;height:22px;cursor:pointer}
+@media(max-width:540px){.stage{aspect-ratio:1.12}.row{gap:4px;margin:7px 0}.gap{display:none}button{padding:6px 9px;font-size:12px}#zoom{width:75px}}
+</style></head>
+<body>
+<div class="stage">
+<canvas id="model" tabindex="0" role="img" aria-label="The Shaper's rigged terracotta hand. Drag to turn or use the arrow keys."></canvas>
+<svg id="bones" aria-hidden="true"></svg>
+<img id="fallback" hidden alt="Carrying the ball" src="data:image/png;base64,BASE64_FALLBACK">
+</div>
+<div id="toolbar">
+<div class="row" role="group" aria-label="Hand pose">
+<button id="carry" aria-pressed="true">Carry</button><button id="pinch" aria-pressed="false">Pinch</button><span class="gap"></span>
+<button id="ball" aria-pressed="true">Ball</button><button id="wire" aria-pressed="false">Skeleton</button><button id="detail" aria-pressed="false">Fingertips</button>
+</div>
+<div class="row" role="group" aria-label="View">
+<button id="side">Side</button><button id="palm">Palm</button><button id="game">Game angle</button><span class="gap"></span>
+<label for="zoom">Zoom</label><input id="zoom" type="range" min="0.75" max="3.4" value="1" step="0.01">
+</div>
+</div>
+<small id="note">Drag to rotate. Scroll or pinch to zoom. Double-click to reset.</small>
+<script type="x-shader/x-vertex" id="vs">#version 300 es
+precision highp float;
+layout(location=0) in vec3 pos;
+layout(location=1) in vec3 normal;
+layout(location=2) in vec4 tint;
+layout(location=3) in vec4 ids;
+layout(location=4) in vec4 weights;
+uniform mat4 skin[16];
+uniform mat3 view;
+uniform vec3 focus;
+uniform vec3 contact;
+uniform vec2 windowScale;
+uniform bool orb;
+out vec3 p;
+out vec3 n;
+out vec3 base;
+out vec3 local;
+void main() {
+    mat4 m=skin[int(ids.x)]*weights.x+skin[int(ids.y)]*weights.y+
+           skin[int(ids.z)]*weights.z+skin[int(ids.w)]*weights.w;
+    vec3 point=orb?contact+pos:(m*vec4(pos,1.)).xyz;
+    local=pos;
+    p=view*(point-focus);
+    n=view*(orb?normal:mat3(m)*normal);
+    base=tint.rgb;
+    gl_Position=vec4(p.xy*windowScale,-p.z*.21,1.);
+}
+</script>
+<script type="x-shader/x-fragment" id="fs">#version 300 es
+precision highp float;
+in vec3 p;
+in vec3 n;
+in vec3 base;
+in vec3 local;
+uniform vec3 albedo;
+uniform float rough,metal;
+uniform int kind;
+uniform bool withBall;
+uniform vec3 ballView;
+uniform vec3 pads[2];
+out vec4 pixel;
+float hash(vec3 v){
+    vec3 s=fract(v*.1031);
+    s+=dot(s,s.yzx+31.32);
+    return fract((s.x+s.y)*s.z);
+}
+vec3 light(vec3 normal,vec3 l,vec3 color,vec3 diff,float gloss){
+    vec3 h=normalize(l+vec3(0,0,1));
+    float nl=dot(normal,l);
+    float blinn=pow(max(0.,dot(normal,h)),mix(12.,188.,gloss));
+    vec3 shine=mix(vec3(.05),diff,metal);
+    return color*(diff*max(0.,nl)*(.96-.52*metal)+shine*(.4+3.9*gloss)*blinn);
+}
+void main() {
+    vec3 normal=normalize(n);
+    vec3 d=albedo*base;
+    float gloss=1.-rough;
+    if(kind==6){
+        float grain=hash(floor(local*221.));
+        float fleck=hash(floor(local*86.));
+        d*=.975+.051*grain-.11*smoothstep(.982,1.,fleck);
+        normal=normalize(normal+vec3(grain-.5,fleck-.5,0.)*.047);
+    }
+    float ao=1.;
+    if(withBall&&kind!=7){
+        ao*=.42+.58*smoothstep(.292,.405,distance(p,ballView));
+    }
+    if(kind==7) {
+        for(int i=0;i<2;i++)ao*=.45+.55*smoothstep(.03,.19,distance(p,pads[i]));
+    }
+    float f=pow(1.-max(0.,normal.z),3.);
+    vec3 c=d*mix(vec3(.115,.067,.065),vec3(.265,.265,.29),normal.y*.5+.5);
+    c+=light(normal,normalize(vec3(-.42,.86,.62)),vec3(1.14,.97,.81),d,gloss);
+    c+=light(normal,normalize(vec3(.9,.14,.75)),vec3(.36,.39,.46),d,gloss);
+    c+=light(normal,normalize(vec3(.35,.9,-.89)),vec3(1.19,.8,.5),d,gloss);
+    c+=vec3(.105,.061,.035)*f*(.8+metal);
+    c*=ao;
+    c=c/(1.+max(c-.42,vec3(0.))*.72);
+    pixel=vec4(pow(max(c,vec3(0.)),vec3(.45455)),1.);
+}
+</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const add=(a,b)=>a.map((v,i)=>v+b[i]), minus=(a,b)=>a.map((v,i)=>v-b[i]), scale=(a,s)=>a.map(x=>x*s), dot=(a,b)=>a.reduce((v,x,i)=>v+x*b[i],0);
+const norm=a=>scale(a,1/Math.hypot(...a)), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const radians=u=>u*Math.PI/180;
+const product=(a,b)=>Array.from({length:16},(_,k)=>{let i=k%4,j=k-i;return a[i]*b[j]+a[i+4]*b[j+1]+a[i+8]*b[j+2]+a[i+12]*b[j+3]});
+function mat({translation:t=[0,0,0],rotation:[x,y,z,w]=[0,0,0,1],scale:[a,b,c]=[1,1,1]}) {
+    return [(1-2*y*y-2*z*z)*a,(2*x*y+2*w*z)*a,(2*x*z-2*w*y)*a,0,
+            (2*x*y-2*w*z)*b,(1-2*x*x-2*z*z)*b,(2*y*z+2*w*x)*b,0,
+            (2*x*z+2*w*y)*c,(2*y*z-2*w*x)*c,(1-2*x*x-2*y*y)*c,0,...t,1];
+}
+const canvas=$('model'), g=canvas.getContext('webgl2',{antialias:true,alpha:true,preserveDrawingBuffer:true});
+function load(){
+    // This reader is specific to the single-skin, packed GLB produced by the Shaper builder.
+    const glb=Uint8Array.from(atob('BASE64_HAND'),c=>c.charCodeAt(0));
+    const size=new DataView(glb.buffer).getUint32(12,true);
+    const data=JSON.parse(new TextDecoder().decode(glb.subarray(20,20+size)));
+    const arr={5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array};
+    const dims={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16};
+    function values(idx){
+        const a=data.accessors[idx], b=data.bufferViews[a.bufferView];
+        return new arr[a.componentType](glb.buffer,size+28+(b.byteOffset||0)+(a.byteOffset||0),a.count*dims[a.type]);
+    }
+    const sk=data.skins[0], inverse=values(sk.inverseBindMatrices);
+    // The game uses the first local rotation from each action as its rest pose.
+    // Recover the distal endpoints using the same measured lengths as the live rig.
+    function solve(name){
+        const nodes=data.nodes.map(n=>({...n}));
+        const clip=data.animations.find(c=>c.name===name);
+        for(const channel of clip.channels){
+            const idx=clip.samplers[channel.sampler].output;
+            const count=dims[data.accessors[idx].type];
+            nodes[channel.target.node][channel.target.path]=values(idx).slice(0,count);
+        }
+        let joints={}, skeleton=[];
+        function walk(i,parent){
+            const node=nodes[i], world=product(parent,mat(node));
+            node.world=world;
+            joints[node.name]=world.slice(12,15);
+            for(const j of node.children||[])walk(j,world);
+        }
+        for(const i of data.scenes[data.scene].nodes)walk(i,mat({}));
+        const lengths=HAND_LENGTHS;
+        for(const key of ['Thumb','Index','Middle','Ring','Little']){
+            const last=nodes.find(n=>n.name===key+'_2').world;
+            const chain=[0,1,2].map(i=>joints[key+'_'+i]);
+            const start=key==='Thumb'?0:Math.hypot(...minus(chain[0],chain[1]));
+            const l=lengths[key==='Thumb'?'Thumb_MCP_to_tip':key]-Math.hypot(...minus(chain[1],chain[2]))-start;
+            chain.push(add(chain[2],scale(last.slice(4,7),l)));
+            skeleton.push([joints.HandRoot,...chain]);
+        }
+        let p=skeleton[0][4],q=skeleton[1][4];
+        const matrices=sk.joints.flatMap((n,i)=>product(nodes[n].world,inverse.subarray(i*16,i*16+16)));
+        return {matrices,center:scale(add(p,q),.5),skeleton};
+    }
+    const poses={carry:solve('Carry'),pinch:solve('Grab')};
+    function shader(tag,id){
+        const s=g.createShader(tag);g.shaderSource(s,$(id).textContent);g.compileShader(s);
+        if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));
+        return s;
+    }
+    const program=g.createProgram();
+    g.attachShader(program,shader(g.VERTEX_SHADER,'vs'));g.attachShader(program,shader(g.FRAGMENT_SHADER,'fs'));g.linkProgram(program);
+    if(!g.getProgramParameter(program,g.LINK_STATUS))throw Error(g.getProgramInfoLog(program));
+    g.useProgram(program);
+    g.enable(g.DEPTH_TEST);
+    const loc=id=>g.getUniformLocation(program,id);
+    const three=(id,value)=>g.uniform3fv(loc(id),value);
+    const flag=(id,value)=>g.uniform1i(loc(id),Number(value));
+    function upload(attrs,idx,type,kind,material) {
+        const vao=g.createVertexArray();g.bindVertexArray(vao);
+        attrs.forEach(([values,n,type,normalized],i)=>{
+            g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+            g.bufferData(g.ARRAY_BUFFER,values,g.STATIC_DRAW);
+            g.enableVertexAttribArray(i);
+            g.vertexAttribPointer(i,n,type,!!normalized,0,0);
+        });
+        g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,g.createBuffer());
+        g.bufferData(g.ELEMENT_ARRAY_BUFFER,idx,g.STATIC_DRAW);
+        return ()=>{
+            g.bindVertexArray(vao);
+            if(attrs.length<3)g.vertexAttrib4f(2,1,1,1,1);
+            flag('orb',kind===7);flag('kind',kind);
+            three('albedo',(material.baseColorFactor||[1,1,1]).slice(0,3));
+            g.uniform1f(loc('rough'),material.roughnessFactor??1);
+            g.uniform1f(loc('metal'),material.metallicFactor??1);
+            g.drawElements(g.TRIANGLES,idx.length,type,0);
+        };
+    }
+    const draws=[];
+    for(const mesh of data.meshes){
+        for(const p of mesh.primitives){
+            const attr=['POSITION','NORMAL','COLOR_0','JOINTS_0','WEIGHTS_0'];
+            let attrs=attr.map((key,i)=>{
+                const idx=p.attributes[key];
+                if(idx===undefined){
+                    if(i!==2)throw Error('Missing '+key);
+                    const count=data.accessors[p.attributes.POSITION].count;
+                    return [new Uint8Array(4*count).fill(255),4,g.UNSIGNED_BYTE,true];
+                }
+                const a=data.accessors[idx];
+                return [values(idx),dims[a.type],a.componentType,a.normalized];
+            });
+            const material=data.materials[p.material];
+            const kind=material.name==='Kiln red | burnished slip'?6:0;
+            draws.push(upload(attrs,values(p.indices),data.accessors[p.indices].componentType,kind,material.pbrMetallicRoughness));
+        }
+    }
+    const vertices=[],normals=[],idx=[];
+    for(let i=0;i<=64;i++)for(let j=0;j<=96;j++){
+        const t=i*Math.PI/64,u=j*Math.PI/48;
+        let n=[Math.sin(t)*Math.sin(u),Math.cos(t),Math.sin(t)*Math.cos(u)];
+        normals.push(...n);vertices.push(...scale(n,BALL_RADIUS));
+        const a=i*97+j;
+        if(i&&j)idx.push(a-98,a-1,a,a-98,a,a-97);
+    }
+    const orb=upload([[new Float32Array(vertices),3,g.FLOAT],[new Float32Array(normals),3,g.FLOAT]],new Uint16Array(idx),g.UNSIGNED_SHORT,7,
+       {baseColorFactor:[.025,.24,.225],roughnessFactor:.33,metallicFactor:.08});
+    // The sphere is only a clearance gauge. It never changes the loaded pose.
+    let pose='carry',ball=true,wire=false,detail=false,yaw=-16,tilt=18,slant=39,zoom=1;
+    let dirty=false;
+    function redraw(){if(!dirty){dirty=true;requestAnimationFrame(draw)}}
+    function draw(){
+        dirty=false;
+        const w=canvas.clientWidth,h=canvas.clientHeight;
+        if(!w||!h)return;
+        const dpr=Math.min(window.devicePixelRatio||1,2);
+        if(canvas.width!==Math.round(w*dpr))canvas.width=Math.round(w*dpr);
+        if(canvas.height!==Math.round(h*dpr))canvas.height=Math.round(h*dpr);
+        g.viewport(0,0,canvas.width,canvas.height);
+        const a=radians(yaw),b=radians(tilt),r=radians(slant);
+        let eye=[Math.cos(a)*Math.cos(b),Math.sin(a)*Math.cos(b),-Math.sin(b)];
+        let right=norm(cross([0,Math.sin(r),-Math.cos(r)],eye));
+        let up=cross(eye,right);
+        const basis=[right,up,eye], {matrices,center,skeleton}=poses[pose];
+        const project=v=>basis.map(b=>dot(v,b));
+        const raw=skeleton.flat().map(project);
+        for(const x of [-.43,.43])for(const y of [-.17,.29])for(const z of [-.31,.31])raw.push(project([x,y,z]));
+        const limits=[0,1,2].map(i=>[Math.min(...raw.map(p=>p[i])),Math.max(...raw.map(p=>p[i]))]);
+        let mid=limits.map(([lo,hi])=>(lo+hi)*.5);
+        const difference=k=>limits[k][1]-limits[k][0];
+        const target=project(center);
+        const f=detail?1:Math.min(1,Math.max(0,(zoom-1)/1.25));
+        mid=add(scale(mid,1-f),scale(target,f));
+        const focus=mid.reduce((p,v,i)=>add(p,scale(basis[i],v)),[0,0,0]);
+        const size=detail?1.22:Math.max(difference(0)*h/w+.43,difference(1)+.46);
+        const ratio=2*zoom/size;
+        const toView=v=>minus(project(v),mid);
+        g.clearColor(0,0,0,0);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);
+        g.uniformMatrix4fv(loc('skin[0]'),false,matrices);
+        g.uniformMatrix3fv(loc('view'),false,[0,1,2].flatMap(i=>basis.map(b=>b[i])));
+        three('focus',focus);three('contact',center);three('ballView',toView(center));three('pads[0]',[...toView(skeleton[0][4]),...toView(skeleton[1][4])]);
+        g.uniform2f(loc('windowScale'),ratio*h/w,ratio);
+        const show=pose==='carry'&&ball;
+        flag('withBall',show);
+        draws.forEach(fn=>fn());if(show)orb();
+        $('bones').setAttribute('viewBox',[0,0,w,h].join(' '));
+        const point=v=>{const q=toView(v);return [w*.5+q[0]*ratio*h*.5,h*.5-q[1]*ratio*h*.5]};
+        let svg='';
+        if(wire){
+            const thick=Math.max(1.65,w/271);
+            for(let i=4;i>=0;i--){
+                const chain=skeleton[i].map(point),color=i===0?'#66e7d6':(i===1?'#ffda8c':'#edd8bc');
+                svg+='<g opacity="'+(i>1?'.65':'1')+'"><polyline fill="none" stroke="#312122" stroke-width="'+(thick+2)+'" stroke-linecap="round" points="'+chain.join(' ')+'"/><polyline fill="none" stroke="'+color+'" stroke-width="'+thick+'" stroke-linecap="round" points="'+chain.join(' ')+'"/>';
+                chain.forEach(([x,y],j)=>{svg+='<circle cx="'+x+'" cy="'+y+'" r="'+thick*1.6+'" fill="'+(j===4&&i<2?'#fb8b39':color)+'" stroke="#322020" stroke-width="1.25"/>'});
+                svg+='</g>';
+            }
+        }
+        $('bones').innerHTML=svg;
+        for(const [key,value] of Object.entries({wire,ball:show,detail,carry:pose==='carry',pinch:pose==='pinch'}))$(key).setAttribute('aria-pressed',value);
+        $('ball').disabled=pose!=='carry';
+        $('zoom').value=zoom;
+    }
+    const angle=(a,b,c)=>{yaw=a;tilt=b;slant=c;redraw()};
+    const side=()=>angle(-16,18,39);
+    function reset(){zoom=1;detail=false;side()}
+    function magnify(v){zoom=Math.max(.75,Math.min(v,3.4));redraw()}
+    function move(dx,dy){yaw+=dx*.35;tilt=Math.max(-82,Math.min(82,tilt+dy*.32));redraw()}
+    $('side').onclick=side;
+    $('palm').onclick=()=>angle(11,-47,28);
+    $('game').onclick=()=>angle(-17,28,34);
+    $('pinch').onclick=()=>{pose='pinch';redraw()};
+    $('carry').onclick=()=>{pose='carry';redraw()};
+    $('wire').onclick=()=>{wire=!wire;redraw()};
+    $('ball').onclick=()=>{ball=!ball;redraw()};
+    $('detail').onclick=()=>{detail=!detail;zoom=1;redraw()};
+    $('zoom').oninput=e=>magnify(+e.target.value);
+    canvas.addEventListener('dblclick',reset);
+    canvas.addEventListener('wheel',e=>{e.preventDefault();magnify(zoom*Math.exp(-e.deltaY*.0014))},{passive:false});
+    canvas.addEventListener('keydown',e=>{
+        const keys={ArrowLeft:[-16,0],ArrowRight:[16,0],ArrowUp:[0,-16],ArrowDown:[0,16]};
+        if(keys[e.key]){e.preventDefault();move(...keys[e.key])}
+        if(e.key==='Home'){e.preventDefault();reset()}
+    });
+    const pointers=new Map();
+    const gap=()=>Math.hypot(...minus(...pointers.values()));
+    canvas.onpointerdown=e=>{pointers.set(e.pointerId,[e.clientX,e.clientY]);canvas.setPointerCapture(e.pointerId)};
+    canvas.onpointermove=e=>{
+        if(!pointers.has(e.pointerId))return;
+        const point=[e.clientX,e.clientY],old=pointers.get(e.pointerId);
+        let span=pointers.size===2?gap():null;
+        pointers.set(e.pointerId,point);
+        if(span)magnify(zoom*gap()/span);
+        else if(pointers.size===1)move(...minus(point,old));
+    };
+    canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=e=>pointers.delete(e.pointerId);
+    new ResizeObserver(redraw).observe(canvas);
+    draw();
+    if(g.getError()!==g.NO_ERROR)throw Error('GL draw failed');
+}
+try { if(!g) throw Error('WebGL 2 unavailable');load() }
+catch(e){ $('fallback').hidden=false;$('toolbar').hidden=true;$('note').textContent='Carry · still view';console.error(e.message) }
+</script></body></html>

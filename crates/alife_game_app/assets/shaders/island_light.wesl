@@ -170,14 +170,14 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let shoulder = 1.0 - smoothstep(0.68,2.3,y);
     // Recover reflected daylight under trees and eaves before contact shading.
     // Ease the warm key on distant ridges without applying distance fog twice.
-    let shade_fill = (1.0-daylight)*(1.0-daylight) * mix(0.36,0.18,recession);
-    let gain = mix(0.87,1.27,daylight) * sun + (1.0-sun) * (1.0+0.12*rain)
+    let shade_fill = (1.0-daylight)*(1.0-daylight) * mix(0.19,0.12,recession);
+    let gain = mix(0.76,1.09,daylight) * sun + (1.0-sun) * (1.0+0.12*rain)
         + sun_on_land * (shade_fill - 0.10*recession*daylight);
-    let balance = mix(vec3(0.97,1.0,1.028),vec3(1.055,1.018,0.956),daylight)
+    let balance = mix(vec3(0.97,1.0,1.028),vec3(1.035,1.0,0.979),daylight)
         * mix(vec3(1.0),vec3(0.946,0.994,1.085),sun_on_land*recession);
-    let saturation = 1.0 + (0.058*sun+0.043*rain+0.042*sun_on_land*(1.0-recession))*shoulder;
+    let saturation = 1.0 + (0.082*sun+0.043*rain+0.056*sun_on_land*(1.0-recession))*shoulder;
     let graded = max(vec3(0.0),mix(vec3(y),color,saturation)) * mix(vec3(1.0),gain * balance,shoulder);
-    let shade = occlusion * (0.67 + 0.33*smoothstep(0.018,0.12,y))
+    let shade = min(0.83,occlusion * (1.0+0.24*sun_on_land)) * (0.67 + 0.33*smoothstep(0.018,0.12,y))
         * (1.0-smoothstep(0.54,1.93,y));
 
     // Cool skylight in open shade gives way to warm reflected light around

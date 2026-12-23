@@ -524,6 +524,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         color = mix(color,distant,max(1.0 - reach,middle * (1.0 - strength)));
         surface.N = normalize(surface.N + middle * (east * relief_delta.x + south * relief_delta.y));
     }
+    // Keep the low banks cool and the ridgeline dry. Use the same pigment
+    // at all view distances, including the gaps between the near blades.
+    let hillside = smoothstep(-0.63,0.84,patches+0.64*grass_variation+0.65*n.x-0.82*understory);
+    let glaze_turf = mix(vec3(0.58,0.68,0.81),vec3(1.04,0.89,0.62),hillside);
+    color *= mix(vec3(1.0),glaze_turf,leaf*(1.0-rock)*(1.0-tide));
     surface.material.base_color = vec4(color,1.0);
     surface.diffuse_occlusion *= (1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);

@@ -629,6 +629,7 @@ game_actions! {
     Slap              => (Care, "Boundary Tap", KeyB),
     OpenSpeech        => (Care, "Open Speech Bar", Enter, NumpadEnter),
     GardenTool        => (Care, "Garden Tool", KeyU),
+    Inventory         => (Care, "Inventory / Store Held Item", KeyX),
     Fieldglass        => (Care, "Fieldglass", KeyZ),
     PlayPause         => (Simulation, "Play / Pause", Space, KeyP),
     Speed1x           => (Simulation, "Speed 1x", Digit1, BracketLeft),

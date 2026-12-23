@@ -9,6 +9,54 @@ use bevy::{
 };
 use foliage::scatter;
 
+#[derive(Component)]
+pub(super) struct Thatch(pub Entity);
+
+fn obscures(pose: &Transform, point: Vec3, margin: f32) -> bool {
+    let local = pose.rotation.inverse() * (point - pose.translation) / pose.scale;
+    local.x.abs() < 3.8 + margin && local.z.abs() < 3.1 + margin
+}
+
+/// Remove just the eaves and reeds of the pavilion under inspection. Test the
+/// floor and the sloping roof so both high and grazing camera angles work.
+pub(super) fn cutaway(
+    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    hand: Option<Res<god_hand::HandInteraction>>,
+    roots: Query<&Transform>,
+    mut roofs: Query<(&Thatch, &mut Visibility)>,
+) {
+    if roofs.is_empty() {
+        return;
+    }
+    let (Ok((camera, lens)), Some(terrain)) = (cameras.single(), terrain) else { return };
+    let focus = super::super::focus_on_surface(camera, terrain.0.surface());
+    let close = match lens {
+        Projection::Perspective(p) => camera.translation.distance(focus) * (0.5 * p.fov).tan() * 2.,
+        _ => super::super::view_height(lens),
+    };
+    for (roof, mut visibility) in &mut roofs {
+        let Ok(pose) = roots.get(roof.0) else { continue };
+        let was_hidden = *visibility == Visibility::Hidden;
+        let margin = if was_hidden { 0.5 } else { 0. };
+        let inside = |point: Vec3| {
+            if obscures(pose, point, margin) {
+                return true;
+            }
+            let ray = if matches!(lens, Projection::Perspective(_)) {
+                (camera.translation - point).normalize_or_zero()
+            } else {
+                -*camera.forward()
+            };
+            let roof_y = pose.translation.y + 2.65 * pose.scale.y;
+            ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
+        };
+        let see_in = close < 20. + margin * 3. && inside(focus)
+            || close < 42. && hand.as_ref().and_then(|h| h.ground).is_some_and(inside);
+        visibility.set_if_neq(if see_in { Visibility::Hidden } else { Visibility::Inherited });
+    }
+}
+
 pub(super) fn grain(source: &Mesh) -> Option<Mesh> {
     let Float32x3(pts) = source.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
     let mut mesh = source.clone();

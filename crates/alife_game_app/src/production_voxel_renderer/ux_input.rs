@@ -66,10 +66,7 @@ fn toggle_simulation(
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn try_hud_input_between_ticks(world: &mut World) -> bool {
-    #[cfg(feature = "production-voxel-frontend")]
-    if world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open())
-        || world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
-    {
+    if station_open(world) {
         return false;
     }
     world.run_system_cached(hud_input_during_tick).unwrap_or(false)
@@ -458,7 +455,8 @@ pub(super) fn handle_fvr05_production_ux_input(
             ux.settings.show_settings = !ux.settings.show_settings;
             ux.last_action = format!("Settings visible: {}", ux.settings.show_settings);
         }
-        if keyboard.just_pressed(KeyCode::KeyH) {
+        if keyboard.just_pressed(KeyCode::KeyH) && !keyboard.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        {
             ux.settings.show_overlays = !ux.settings.show_overlays;
             ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
         }

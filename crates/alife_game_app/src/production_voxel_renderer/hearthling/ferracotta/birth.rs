@@ -1,30 +1,56 @@
-//! A private, transient mesh pulls the clay into the actual infant torso.
-//! The animated skeleton unfolds inside it. No shared mesh or world pose changes.
+//! The painted ball is pulled around the infant's own rig. Only a thin
+//! outer layer spins off, while the whole creature keeps its solid volume.
+mod slip;
 use super::*;
+use crate::production_voxel_renderer::live_food_projection::CLAY_RADIUS;
 use bevy::mesh::VertexAttributeValues;
-use bevy_ferracotta::CreatureVisualRig;
+use bevy_ferracotta::runtime::EyelidClosure;
+use bevy_ferracotta::{ferracotta_core::PartRole, CreatureAttachmentMesh, CreatureVisualRig};
+
+const DURATION: f32 = 8.2;
+const BASE_END: f32 = 5.58;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Awakening;
 
 #[derive(Resource)]
 pub(in crate::production_voxel_renderer) struct Clay {
     pub ball: Handle<Mesh>,
-    pub surface: Handle<StandardMaterial>,
+    pub surface: Handle<bevy_ferracotta::CreatureSurfaceMaterial>,
+    wet: Handle<StandardMaterial>,
 }
 
 pub(super) fn install(app: &mut App) {
     let world = app.world_mut();
-    let mut mesh = Sphere::new(0.27).mesh().ico(15).expect("fixed clay detail");
+    let mut mesh = Sphere::new(CLAY_RADIUS).mesh().ico(15).expect("fixed clay detail");
     let fallback = LinearRgba::from(Color::srgb(0.78, 0.365, 0.19)).to_f32_array();
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![fallback; mesh.count_vertices()]);
     let ball = world.resource_mut::<Assets<Mesh>>().add(mesh);
-    let surface = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.74,
+    let wet = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+        perceptual_roughness: 0.23,
+        reflectance: 0.44,
         ..default()
     });
-    app.insert_resource(Clay { ball, surface }).add_systems(PostUpdate, update_balls).add_systems(
-        PostUpdate,
-        unfold.after(FerracottaPresentation).before(bevy::transform::TransformSystems::Propagate),
-    );
+    app.insert_resource(Clay { ball, surface: default(), wet })
+        .add_systems(Startup, fire_surface)
+        .add_systems(PostUpdate, update_balls)
+        .add_systems(PostUpdate, restore_pose.before(FerracottaPresentation))
+        .add_systems(
+            PostUpdate,
+            unfold.in_set(Awakening).after(FerracottaPresentation).before(bevy::transform::TransformSystems::Propagate),
+        );
+}
+
+// Ferracotta creates its triplanar texture library during PreStartup.
+// The waiting ball, kiln preview and deforming pedestal share one material.
+fn fire_surface(
+    mut clay: ResMut<Clay>,
+    textures: Res<bevy_ferracotta::CreatureTextureLibrary>,
+    mut materials: ResMut<Assets<bevy_ferracotta::CreatureSurfaceMaterial>>,
+) {
+    use bevy_ferracotta::ferracotta_core::{CoatAppearance, SurfaceTexture};
+    let coat = CoatAppearance { surface: SurfaceTexture::Terracotta, ..default() };
+    clay.surface = bevy_ferracotta::textures::create_surface_material(&coat, &textures, &mut materials);
 }
 
 // The world replaces the shared blueprint on acceptance, including when
@@ -69,21 +95,35 @@ fn update_balls(
 }
 
 fn lump(dir: Vec3) -> Vec3 {
-    let v = dir * 0.27;
+    let v = dir * CLAY_RADIUS;
     let ripple = (v.y * 71. + v.x * 6. + (v.z * 17.).sin()).sin();
     v * (1. + 0.005 * ripple)
 }
 
 #[derive(Component)]
-struct Birth {
-    clay: Entity,
+pub(super) struct Birth {
+    clay: Option<Entity>,
+    wheel: slip::Wheel,
+    wet: Option<(Entity, Handle<Mesh>)>,
     pivot: Option<Entity>,
     mesh: Handle<Mesh>,
     points: Vec<Vec3>,
+    slip: Vec<Slip>,
+    posed: Vec<(Entity, Transform)>,
     center: Vec3,
     seconds: f32,
-    sole: f32,
     started_paused: bool,
+}
+
+struct Slip {
+    ray: Vec3,
+    pigment: [f32; 4],
+    angle: f32,
+}
+
+#[cfg(test)]
+pub(in crate::production_voxel_renderer) fn review_clock(world: &mut World) -> Option<f32> {
+    world.query::<&Birth>().iter(world).next().map(|b| b.seconds)
 }
 
 fn imported_pigment(baby: &CreatureBlueprint, origin: Vec3, positions: &[[f32; 3]]) -> Vec<[f32; 4]> {
@@ -196,30 +236,43 @@ pub(in crate::production_voxel_renderer) fn start(world: &mut World, root: Entit
     let baby = dressed.family.form(Form::Baby);
     let Some((mut mesh, points, center)) = painted_clay(&baby, dressed.family.scale) else { return };
     let started_paused = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.settings.paused);
-    let sole = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { return };
+    let slip: Vec<_> = points
+        .iter()
+        .zip(colors)
+        .map(|(p, &pigment)| {
+            let ray = (*p - center).normalize_or(Vec3::Y);
+            Slip { ray, pigment, angle: ray.x.atan2(ray.z) }
+        })
+        .collect();
     let mut birth = Birth {
-        clay: Entity::PLACEHOLDER,
+        clay: None,
+        wheel: slip::Wheel::measure(&points, &slip),
+        wet: None,
         pivot: None,
         mesh: default(),
         points,
+        slip,
+        posed: vec![],
         center,
-        sole,
         started_paused,
         seconds: 0.,
     };
     birth.reshape(&mut mesh, 0.);
     let material = clay.surface.clone();
     birth.mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
-    birth.clay = world
-        .spawn((
-            ChildOf(root),
-            Mesh3d(birth.mesh.clone()),
-            MeshMaterial3d(material),
-            Transform::default(),
-            bevy::camera::visibility::NoFrustumCulling,
-        ))
-        .id();
-    world.entity_mut(root).insert(birth);
+    birth.clay = Some(
+        world
+            .spawn((
+                ChildOf(root),
+                Mesh3d(birth.mesh.clone()),
+                MeshMaterial3d(material),
+                Transform::default(),
+                bevy::camera::visibility::NoFrustumCulling,
+            ))
+            .id(),
+    );
+    world.entity_mut(root).insert((birth, EyelidClosure(1.)));
 }
 
 fn ease(a: f32, b: f32, t: f32) -> f32 {
@@ -227,26 +280,224 @@ fn ease(a: f32, b: f32, t: f32) -> f32 {
     u * u * (3. - 2. * u)
 }
 
+fn pulse(a: f32, b: f32, t: f32) -> f32 {
+    (std::f32::consts::PI * ease(a, b, t)).sin().max(0.)
+}
+
+// Seconds from first motion. The core stays at full size while the slip
+// turns, then inhales, looks about and returns to its ordinary animator.
+fn first_breath(t: f32) -> Transform {
+    let broad = ease(0.91, 2.02, t);
+    let tall = ease(1.04, 2.27, t);
+    let inhale = 0.065 * pulse(1.43, 2.51, t) - 0.036 * pulse(2.25, 2.92, t) + 0.022 * pulse(3.02, 4.27, t)
+        - 0.018 * pulse(4.20, 5.24, t)
+        + 0.061 * pulse(5.17, 6.33, t)
+        - 0.044 * pulse(6.14, 6.81, t)
+        + 0.045 * pulse(6.67, 7.59, t)
+        - 0.014 * pulse(7.38, DURATION, t);
+    let side = broad * (1. - 0.46 * inhale);
+    Transform {
+        scale: Vec3::new(side, tall * (1. + inhale), side).max(Vec3::splat(0.001)),
+        translation: Vec3::Y * 0.21 * (1. - ease(1.08, 2.24, t)),
+        rotation: Quat::from_euler(
+            EulerRot::YXZ,
+            0.42 * (1. - ease(1.30, 2.72, t)) - 0.15 * pulse(2.63, 3.93, t) + 0.18 * pulse(3.52, 5.64, t)
+                - 0.13 * pulse(6.55, 7.71, t)
+                + 0.074 * pulse(7.48, DURATION, t),
+            0.23 * (1. - ease(1.51, 2.76, t)) + 0.085 * pulse(2.93, 5.92, t) - 0.09 * pulse(5.51, 6.57, t)
+                + 0.063 * pulse(6.42, 7.09, t)
+                - 0.055 * pulse(6.85, 7.83, t),
+            0.081 * pulse(1.25, 2.42, t) - 0.065 * pulse(2.24, 3.32, t) + 0.044 * pulse(3.02, 4.70, t)
+                - 0.039 * pulse(4.65, 5.94, t)
+                + 0.052 * pulse(6.74, 7.80, t),
+        ),
+    }
+}
+
 impl Birth {
+    pub(super) fn framing(&self) -> (f32, Vec3, Vec2, f32) {
+        (self.seconds, self.wheel.center, self.wheel.half, self.wheel.height)
+    }
+
     fn reshape(&self, mesh: &mut Mesh, t: f32) {
-        if let Some(VertexAttributeValues::Float32x3(vertices)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-            let press = (std::f32::consts::PI * (t / 0.34).min(1.)).sin() * 0.15;
-            for (point, &target) in vertices.iter_mut().zip(&self.points) {
-                let dir = (target - self.center).normalize_or(Vec3::Y);
-                let start = (lump(dir) + Vec3::Y * 0.27) * Vec3::new(1. + press * 0.5, 1. - press, 1. + press * 0.5);
-                let rise = ease(0.14, 0.65, t);
-                let grounded = target - Vec3::Y * self.sole;
-                let mut p = start.lerp(grounded, rise);
-                // Pull the crown down to the chest as the ears lift clear.
-                // The feet take the weight before the last clay disappears.
-                p.y *= 1. - 0.62 * ease(0.47, 0.73, t);
-                p = p.lerp(self.center, ease(0.47, 0.80, t));
-                *point = p.to_array();
+        let press = 0.074 * pulse(0.08, 0.85, t) + 0.15 * pulse(0.71, 1.53, t);
+        let fold = pulse(0.12, 2.05, t);
+        let pull = pulse(0.91, 2.52, t);
+        let ribs = 1. + 0.53 * press;
+        let pose = first_breath(t);
+        let wheel = &self.wheel;
+        let (base_height, sink) = wheel.support(t);
+        let base_radius = wheel.half * 0.58 + Vec2::splat(0.112);
+        let sway = 0.074 * pulse(0.23, 0.98, t) - 0.092 * pulse(0.88, 1.92, t);
+        let Some(VertexAttributeValues::Float32x3(vertices)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else {
+            return;
+        };
+        for ((point, &target), s) in vertices.iter_mut().zip(&self.points).zip(&self.slip) {
+            let ray = s.ray;
+            let belt = 1. - ray.y * ray.y;
+            // Uneven finger-width indentations. Push some material up and
+            // some out around each dent, leaving the underside in contact.
+            let wave = (ray.y * 10. + 2. * s.angle - 5.2 * t).sin() * belt;
+            let groove = ((ray.y + 0.09 * ray.x + 0.12 * ray.z) * 9. + 2.6 * t).sin();
+            let twist = (s.angle * 3. - t * 5.2 + ray.y * 6.4).sin() * belt;
+            let dent = ray.dot(Vec3::new((t * 3.).sin() * 0.78, 0.62, (t * 3.).cos() * 0.78)).max(0.).powi(12);
+            let shape = fold * (0.077 * groove + 0.052 * wave + 0.065 * twist - 0.19 * dent);
+            let mut clay = (lump(ray) + Vec3::Y * CLAY_RADIUS) * Vec3::new(ribs, 1. - press, ribs);
+            let flare = 1. + shape - 0.19 * pull * ease(-0.58, 0.63, ray.y);
+            clay.x *= flare;
+            clay.z *= flare;
+            clay.y *= 1. + 0.28 * pull + fold * (0.048 * wave - 0.096 * dent);
+            clay = Quat::from_rotation_y(fold * (0.21 + 0.48 * ray.y) + pull * 0.12) * clay;
+            clay.x += clay.y * sway;
+
+            // Draw up the crown first. The upper coating is progressively
+            // tucked under the skin, retaining a solid pedestal at the feet.
+            let rise = ease(1.20, 2.07, t + 0.18 * ray.y + 0.054 * wave + 0.033 * ray.z);
+            let release = ease(1.68, 2.45, t + 0.14 * ray.y + 0.048 * twist);
+            let wrap = pose.transform_point(target.lerp(self.center, 0.13) + ray * (0.035 * pull));
+            let mut base = Vec3::new(ray.x * base_radius.x, (ray.y + 1.) * 0.5 * base_height, ray.z * base_radius.y);
+            // Set the underside on the wheel and spread it into the pool.
+            base.y *= ease(-1., 0.14, ray.y);
+            let belly = 1. + 0.015 * wave + 0.036 * twist - 0.12 * ray.y;
+            base.x *= belly;
+            base.z *= belly;
+            base *= Vec3::new(1. - sink * sink, 1. - sink, 1. - sink * sink);
+            base += Vec3::new(wheel.center.x, 0., wheel.center.z);
+            let top = ease(-0.22, 0.66, ray.y) * (1. - release);
+            let lifted = base.lerp(wrap, top);
+            *point = clay.lerp(lifted, rise).to_array();
+        }
+        mesh.compute_area_weighted_normals();
+    }
+
+    fn update_slip(&mut self, owner: Entity, clay: &Clay, commands: &mut Commands, meshes: &mut Assets<Mesh>, t: f32) {
+        if !(slip::START..slip::END).contains(&t) {
+            if let Some((entity, _)) = self.wet.take() {
+                commands.entity(entity).despawn();
+            }
+            return;
+        }
+        let surface = self.wheel.surface(t);
+        if let Some((_, handle)) = &self.wet {
+            if let Some(mut mesh) = meshes.get_mut(handle) {
+                *mesh = surface;
+            }
+        } else {
+            let handle = meshes.add(surface);
+            let entity = commands
+                .spawn((
+                    ChildOf(owner),
+                    Mesh3d(handle.clone()),
+                    MeshMaterial3d(clay.wet.clone()),
+                    Transform::default(),
+                    bevy::camera::visibility::NoFrustumCulling,
+                ))
+                .id();
+            self.wet = Some((entity, handle));
+        }
+    }
+}
+
+// Restore before Ferracotta runs. In particular, a distant rig may reuse its
+// previous pose for several frames. Never integrate a fold into the next one.
+fn restore_pose(mut actors: Query<&mut Birth>, mut transforms: Query<&mut Transform>) {
+    for mut birth in &mut actors {
+        for (e, original) in birth.posed.drain(..) {
+            if let Ok(mut tf) = transforms.get_mut(e) {
+                *tf = original;
             }
         }
-        // The angle-weighted method drops corners below its size threshold
-        // as the ball shrinks, leaving black patches on the clay.
-        mesh.compute_area_weighted_normals();
+    }
+}
+
+fn emerge(tf: &mut Transform, role: PartRole, anchor: Vec3, side: f32, t: f32) {
+    let u = t + 0.078 * side;
+    let (size, swing) = match role {
+        PartRole::LocomotionLimb => {
+            (ease(3.32, 4.86, u), 0.19 * (1. - ease(4.04, 5.04, u)) - 0.051 * pulse(4.74, 5.44, u))
+        }
+        PartRole::ManipulatorLimb => (
+            ease(1.74, 2.79, u),
+            0.77 * (1. - ease(2.32, 3.32, u)) + 0.32 * pulse(2.85, 4.93, u) + 0.22 * pulse(4.54, 5.98, u),
+        ),
+        PartRole::Tail | PartRole::WingOrFin => (ease(4.36, 5.87, u), -0.74 * pulse(4.12, 6.05, u)),
+        PartRole::HearingOrgan => (
+            0.18 * ease(2.46, 3.16, u) + 0.82 * ease(5.64, 6.30, u) + 0.082 * pulse(6.06, 6.41, u),
+            -0.89 * (1. - ease(5.74, 6.19, u)) + 0.23 * pulse(6.05, 6.44, u) - 0.102 * pulse(6.37, 6.78, u),
+        ),
+        PartRole::VisionOrgan => (0.84 * ease(1.84, 2.58, t) + 0.16 * ease(5.29, 5.98, t), 0.),
+        PartRole::Mouth | PartRole::ChemicalSensor => (0.87 * ease(1.78, 2.52, t) + 0.13 * ease(4.85, 5.68, t), 0.),
+        PartRole::ArmorOrOrnament => (ease(5.08, 6.18, u), 0.),
+    };
+    let size = size.max(0.001);
+    let turn = Quat::from_rotation_z(side * swing);
+    tf.translation = anchor + turn * ((tf.translation - anchor) * size);
+    tf.rotation = turn * tf.rotation;
+    tf.scale *= size;
+}
+
+// Fold every mounted part around the same joint as its parent. A claw
+// painted onto a custom wing must travel with the wing from its first frame.
+fn open_parts(
+    birth: &mut Birth,
+    skin: &Skin,
+    rig: &CreatureVisualRig,
+    children: &Query<&Children>,
+    parts: &Query<(&CreatureAttachmentMesh, Has<bevy::mesh::skinning::SkinnedMesh>)>,
+    transforms: &mut Query<&mut Transform>,
+    t: f32,
+) {
+    use bevy_ferracotta::ferracotta_core::AttachmentAnchor;
+    let Ok(entities) = children.get(rig.root) else { return };
+    let attachments = &skin.blueprint.attachments;
+    for e in entities.iter() {
+        let Ok((piece, skinned)) = parts.get(e) else { continue };
+        let Some(mut root) = attachments.iter().find(|a| a.id == piece.attachment_id) else { continue };
+        let mut mirrored = piece.mirrored;
+        for _ in 0..attachments.len() {
+            let (id, other_side) = match root.anchor {
+                AttachmentAnchor::PartSurface { parent_attachment_id, parent_mirrored, .. }
+                | AttachmentAnchor::LimbJoint { parent_attachment_id, parent_mirrored, .. } => {
+                    (parent_attachment_id, parent_mirrored)
+                }
+                _ => break,
+            };
+            if matches!(root.symmetry, bevy_ferracotta::ferracotta_core::SymmetryMode::Single) {
+                mirrored = other_side;
+            }
+            let Some(parent) = attachments.iter().find(|a| a.id == id) else { break };
+            root = parent;
+        }
+        let mut anchor = rig
+            .last_pose
+            .as_ref()
+            .and_then(|pose| pose.limbs.iter().find(|l| l.attachment_id == root.id && l.mirrored == mirrored))
+            .and_then(|l| l.joints.first())
+            .copied()
+            .map(Vec3::from);
+        if skinned && anchor.is_none() {
+            // Welded regions share the body's skeleton.
+            continue;
+        }
+        if anchor.is_none() && root.id != piece.attachment_id {
+            anchor = entities
+                .iter()
+                .find(|&e| parts.get(e).is_ok_and(|(p, _)| p.attachment_id == root.id && p.mirrored == mirrored))
+                .and_then(|p| {
+                    birth
+                        .posed
+                        .iter()
+                        .find(|(e, _)| *e == p)
+                        .map(|(_, tf)| tf.translation)
+                        .or_else(|| transforms.get(p).ok().map(|tf| tf.translation))
+                });
+        }
+        if let Ok(mut tf) = transforms.get_mut(e) {
+            let side = if mirrored { -1. } else { 1. };
+            birth.posed.push((e, *tf));
+            let anchor = anchor.unwrap_or(tf.translation);
+            emerge(&mut tf, root.role, anchor, side, t);
+        }
     }
 }
 
@@ -254,38 +505,42 @@ fn unfold(
     mut commands: Commands,
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    mut actors: Query<(Entity, &mut Birth, Option<&CreatureVisualRig>)>,
+    clay: Res<Clay>,
+    mut actors: Query<(Entity, &mut Birth, &Skin, &CreatureVisualRig, &mut EyelidClosure)>,
+    children: Query<&Children>,
+    parts: Query<(&CreatureAttachmentMesh, Has<bevy::mesh::skinning::SkinnedMesh>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut transforms: Query<&mut Transform>,
 ) {
-    for (owner, mut birth, rig) in &mut actors {
-        let Some(rig) = rig else { continue };
+    for (owner, mut birth, skin, rig, mut lids) in &mut actors {
+        if birth.started_paused || !ux.as_ref().is_some_and(|u| u.settings.paused) {
+            birth.seconds += time.delta_secs().min(0.1);
+        }
+        let t = birth.seconds.clamp(0., DURATION);
         let pivot = *birth.pivot.get_or_insert_with(|| {
-            let pivot =
-                commands.spawn((Transform::from_scale(Vec3::splat(0.001)), Visibility::Inherited, ChildOf(owner))).id();
+            let pivot = commands.spawn((first_breath(t), Visibility::Inherited, ChildOf(owner))).id();
             commands.entity(rig.root).insert(ChildOf(pivot));
             pivot
         });
-        if !birth.started_paused && ux.as_ref().is_some_and(|u| u.settings.paused) {
-            continue;
+        if t < BASE_END {
+            if let Some(mut mesh) = meshes.get_mut(&birth.mesh) {
+                birth.reshape(&mut mesh, t)
+            }
+        } else if let Some(clay) = birth.clay.take() {
+            commands.entity(clay).despawn();
         }
-        birth.seconds += time.delta_secs().min(0.1);
-        let t = (birth.seconds / 1.85).clamp(0., 1.);
-        if let Some(mut mesh) = meshes.get_mut(&birth.mesh) {
-            birth.reshape(&mut mesh, t)
-        }
+        birth.update_slip(owner, &clay, &mut commands, &mut meshes, t);
         if let Ok(mut pose) = transforms.get_mut(pivot) {
-            let grow = ease(0.26, 0.85, t);
-            let settle = (std::f32::consts::PI * ease(0.73, 1., t)).sin();
-            pose.scale = Vec3::new(grow, ease(0.27, 0.88, t), grow).max(Vec3::splat(0.001))
-                * Vec3::new(1. - 0.04 * settle, 1. + 0.075 * settle, 1. - 0.04 * settle);
-            pose.translation = Vec3::Y * 0.19 * (1. - ease(0.32, 0.63, t));
+            *pose = first_breath(t);
         }
-        if t >= 1. {
+        if t < 6.91 {
+            open_parts(&mut birth, skin, rig, &children, &parts, &mut transforms, t);
+        }
+        lids.0 = 1. - ease(6.44, 6.88, t) + 0.91 * pulse(7.29, 7.61, t);
+        if t >= DURATION {
             commands.entity(rig.root).insert(ChildOf(owner));
             commands.entity(pivot).despawn();
-            commands.entity(birth.clay).despawn();
-            commands.entity(owner).remove::<Birth>();
+            commands.entity(owner).remove::<(Birth, EyelidClosure)>();
         }
     }
 }
@@ -294,6 +549,48 @@ fn unfold(
 mod tests {
     use super::*;
     use bevy::render::view::screenshot::{save_to_disk, ScreenshotCaptured};
+
+    #[test]
+    fn solid_through_the_spin_and_gently_settled_at_the_end() {
+        for i in 90..=150 {
+            let pose = first_breath(i as f32 / 30.);
+            assert!(pose.scale.min_element() > 0.94);
+            assert!(pose.translation.abs().max_element() < 1e-5);
+            assert!((pose.scale.element_product() - 1.).abs() < 0.01);
+        }
+        assert!(first_breath(DURATION).to_matrix().abs_diff_eq(Mat4::IDENTITY, 1e-5));
+    }
+
+    #[test]
+    fn painted_slip_is_bounded_and_finite_across_studio_body_plans() {
+        for name in ["serpent", "glider", "quadruped", "blank", "kilnivore", "ripple"] {
+            let family = Family::new(CreatureBlueprint::starter(name).unwrap()).unwrap();
+            let baby = family.form(Form::Baby);
+            let (ball, points, center) = painted_clay(&baby, family.scale).unwrap();
+            let Some(VertexAttributeValues::Float32x4(colors)) = ball.attribute(Mesh::ATTRIBUTE_COLOR) else {
+                panic!()
+            };
+            let paint: Vec<_> = points
+                .iter()
+                .zip(colors)
+                .map(|(p, &pigment)| Slip { ray: (*p - center).normalize_or(Vec3::Y), pigment, angle: 0. })
+                .collect();
+            let wheel = slip::Wheel::measure(&points, &paint);
+            for step in 0..=49 {
+                let (height, sink) = wheel.support(step as f32 * 0.1);
+                assert!(height * (1. - sink) >= wheel.floor, "unsupported {name} on frame {step}");
+            }
+            assert_eq!(wheel.support(BASE_END).1, 1.);
+            for t in [2.85, 3.21, 4.4, 5.03, 5.87, 6.48] {
+                let mesh = wheel.surface(t);
+                assert!(mesh.count_vertices() < 8000);
+                for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+                    let Some(VertexAttributeValues::Float32x3(values)) = mesh.attribute(attr) else { panic!() };
+                    assert!(values.iter().flatten().all(|x| x.is_finite()), "{name}, {t}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn kilnkin_is_seven_tenths_the_height_and_has_no_furnace() {
@@ -409,7 +706,7 @@ mod tests {
                 .disable::<bevy::audio::AudioPlugin>(),
         )
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1. / 30.)))
-        .insert_resource(ClearColor(Color::srgb(0.13, 0.20, 0.21)))
+        .insert_resource(ClearColor(Color::srgb(0.102, 0.075, 0.09)))
         .init_resource::<Review>();
         super::super::install(&mut app);
         let world = app.world_mut();
@@ -430,6 +727,11 @@ mod tests {
         let family = Family::new(child).unwrap();
         let subject = (*family.adult).clone();
         let baby = family.form(Form::Baby);
+        let review_name =
+            std::env::var("ALIFE_FERRACOTTA_SKIN").ok().filter(|s| CreatureBlueprint::starter(s).is_some());
+        let framing = if review_name.is_some() { 1.7 } else { 1. };
+        let camera_offset = if review_name.is_some() { Vec3::new(1., 0.23, 0.96) } else { Vec3::new(0.46, 0.17, 1.28) };
+        let focus = Vec3::Y * (0.32 * framing);
         let root = world
             .spawn((
                 Transform::default(),
@@ -443,7 +745,7 @@ mod tests {
         let camera = world
             .spawn((
                 Camera3d::default(),
-                Transform::from_xyz(0.46, 0.49, 1.28).looking_at(Vec3::Y * 0.32, Vec3::Y),
+                Transform::from_translation(focus + camera_offset * framing).looking_at(focus, Vec3::Y),
                 Projection::Perspective(PerspectiveProjection { fov: 0.65, ..default() }),
             ))
             .id();
@@ -455,13 +757,16 @@ mod tests {
             PointLight { intensity: 18000., color: Color::srgb(1., 0.72, 0.45), ..default() },
             Transform::from_xyz(-1., 1., -0.6),
         ));
-        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(0.63, 0.07));
-        let mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.36, 0.52, 0.49));
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(0.63 * framing, 0.07));
+        let mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.21, 0.16, 0.17));
         world.spawn((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_xyz(0., -0.035, 0.)));
-        start(world, root);
-        // Allow the hidden window to present before recording the resting ball.
-        world.get_mut::<Birth>(root).unwrap().seconds = -0.5;
+        app.add_systems(PostStartup, move |world: &mut World| {
+            start(world, root);
+            // Allow the hidden window to present before recording the resting ball.
+            world.get_mut::<Birth>(root).unwrap().seconds = -0.5;
+        });
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/clay-awakening");
+        let dir = dir.join(review_name.unwrap_or_default());
         std::fs::create_dir_all(&dir).unwrap();
         app.add_systems(
             First,
@@ -474,29 +779,37 @@ mod tests {
                 let n = state.frame;
                 // Exercise game-owned sessions in the same live scene as the rig.
                 match n {
-                    100 => studio.edit(subject.clone()).unwrap(),
-                    115 => {
+                    274 => {
+                        commands.queue(move |world: &mut World| {
+                            assert!(!world.entity(root).contains::<Birth>());
+                            assert!(!world.entity(root).contains::<EyelidClosure>());
+                            let rig = world.get::<CreatureVisualRig>(root).unwrap();
+                            assert_eq!(world.get::<ChildOf>(rig.root).unwrap().parent(), root);
+                        });
+                        studio.edit(subject.clone()).unwrap()
+                    }
+                    289 => {
                         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dir.join("studio.png")));
                     }
-                    120 => studio.cancel(),
-                    121 => {
+                    294 => studio.cancel(),
+                    295 => {
                         assert!(matches!(studio.take_result(), Some(bevy_ferracotta::StudioOutcome::Cancelled)));
                         studio.edit(subject.clone()).unwrap();
                     }
-                    126 => {
+                    300 => {
                         let mut edit = draft.single_mut().unwrap();
                         edit.blueprint.coat.primary_rgb = [46, 133, 136];
                         edit.blueprint.coat.secondary_rgb = [255, 214, 130];
                         edit.blueprint.coat.pattern = bevy_ferracotta::ferracotta_core::CoatPattern::Spotted;
                         edit.dirty = true;
                     }
-                    129 => {
+                    303 => {
                         commands
                             .spawn(Screenshot::primary_window())
                             .observe(save_to_disk(dir.join("studio-edited.png")));
                     }
-                    130 => studio.accept(),
-                    131 => {
+                    304 => studio.accept(),
+                    305 => {
                         let Some(bevy_ferracotta::StudioOutcome::Accepted(result)) = studio.take_result() else {
                             panic!("missing Studio result")
                         };
@@ -520,10 +833,10 @@ mod tests {
                             world.spawn((ball, mesh, MeshMaterial3d(material), Transform::from_xyz(0., 0.27, 0.)));
                         });
                     }
-                    134 => {
+                    308 => {
                         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dir.join("saved-ball.png")));
                     }
-                    150 => {
+                    324 => {
                         commands.entity(root).insert(Visibility::Inherited);
                         commands.queue(move |world: &mut World| {
                             let ball = world.query_filtered::<Entity, With<Ball>>().single(world).unwrap();
@@ -531,7 +844,7 @@ mod tests {
                             start(world, root);
                         });
                     }
-                    231 => {
+                    579 => {
                         commands
                             .entity(camera)
                             .insert(Transform::from_xyz(2.8, 1.75, 4.2).looking_at(Vec3::Y * 0.25, Vec3::Y));
@@ -540,7 +853,7 @@ mod tests {
                         d.expression = Expression::Curious;
                         d.speed = 0.75;
                     }
-                    236 | 243 | 250 => {
+                    584 | 591 | 598 => {
                         commands
                             .spawn(Screenshot::primary_window())
                             .observe(save_to_disk(dir.join(format!("stride-{n}.png"))));
@@ -548,8 +861,8 @@ mod tests {
                     _ => {}
                 }
                 let frame = match n {
-                    4..100 => Some(format!("{:03}.png", n - 4)),
-                    135..231 => Some(format!("edited-{:03}.png", n - 135)),
+                    4..274 => Some(format!("{:03}.png", n - 4)),
+                    309..579 => Some(format!("edited-{:03}.png", n - 309)),
                     _ => None,
                 };
                 if let Some(file) = frame {
@@ -560,10 +873,10 @@ mod tests {
                     );
                 }
                 state.frame += 1;
-                if state.written >= 192 && n > 260 {
+                if state.written >= 540 && n > 608 {
                     exit.write(AppExit::Success);
                 }
-                if n > 500 {
+                if n > 820 {
                     exit.write(AppExit::error());
                 }
             },

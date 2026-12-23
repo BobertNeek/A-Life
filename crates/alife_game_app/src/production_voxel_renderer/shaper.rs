@@ -5,6 +5,7 @@ use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use std::sync::Arc;
 mod icons;
 mod models;
+pub(super) mod notice;
 mod tray;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +119,9 @@ impl Default for Tray {
     }
 }
 pub(super) fn install(app: &mut App) {
+    models::install(app);
     app.init_resource::<Tray>()
+        .add_systems(Update, notice::fade)
         .add_systems(
             Update,
             (input, edit)

@@ -701,6 +701,7 @@ pub struct HeadlessWorld {
     /// never yet cared for has no entry (unknown, not hostile).
     last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
+    player_lead: Option<leading::PlayerLead>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
     pressure_gates: BTreeMap<u64, PressureGate>,
     last_chime_strike: Option<(Tick, WorldEntityId)>,
@@ -851,10 +852,10 @@ pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
 mod island_dressing;
 mod island_life;
 pub use island_dressing::{
-    IslandCare, IslandDressingState, IslandEgg, Piece, Shape, Village, Wildlife, WildlifeKind, WildlifeMode,
-    DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL,
-    ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR,
-    ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
+    IslandCare, IslandDressingState, IslandEgg, Piece, Shape, StoredItem, Village, Wildlife, WildlifeKind,
+    WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
+    ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL,
+    ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
     ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL,
     ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT, STRUCTURES,
 };
@@ -876,6 +877,7 @@ mod gestation;
 mod local_steering;
 mod mating_reach;
 pub use local_steering::LocalSteeringState;
+mod leading;
 mod naming;
 pub(crate) mod player_hand;
 pub use naming::{RenameAgentError, MAX_AGENT_NAME_CHARS};
@@ -1467,6 +1469,7 @@ impl HeadlessWorld {
             last_player_care: BTreeMap::new(),
             last_familiarity: BTreeMap::new(),
             player_hold: None,
+            player_lead: None,
             toy_rolls: BTreeMap::new(),
             pressure_gates: BTreeMap::new(),
             last_chime_strike: None,
@@ -2066,6 +2069,7 @@ impl HeadlessWorld {
                 if candidate.player_held_object() == Some(entity_id) {
                     candidate.release_player_hold()?;
                 }
+                candidate.clear_lead_if_creature(entity_id);
                 candidate.detach_carried_objects(organism_id);
                 candidate.ingestion_observations.remove(&organism_id.raw());
                 candidate.pending_player_care.remove(&organism_id.raw());
@@ -2147,6 +2151,7 @@ impl HeadlessWorld {
         let ecology_started = ecology_ns.as_ref().map(|_| std::time::Instant::now());
         candidate.advance_autonomous_critters()?;
         candidate.advance_toy_rolls();
+        candidate.advance_player_lead();
         candidate.advance_pressure_gates();
         if candidate.island_climate.is_some() {
             candidate.advance_island_dressing()?;
@@ -2979,6 +2984,7 @@ impl HeadlessWorld {
         let mut replacement = self.clone();
         replacement.organism_registry = registry;
         replacement.prune_ingestion_observations();
+        replacement.prune_invalid_lead();
         if let Some(next_organism_id) = replacement_next_organism_id {
             replacement.next_organism_id = replacement.next_organism_id.max(next_organism_id);
         }
@@ -3148,6 +3154,7 @@ impl HeadlessWorld {
         if self.player_held_object() == Some(id) {
             self.player_hold = None;
         }
+        self.clear_lead_if_creature(id);
         self.labels.remove(&object.label);
         self.last_touched_entities.retain(|touched| *touched != id);
         if self.last_action_result.as_ref().is_some_and(|result| result.touched_entities.contains(&id)) {
@@ -3200,6 +3207,7 @@ impl HeadlessWorld {
             return Err(ScaffoldContractError::InvalidId);
         }
         let object = self.objects.remove(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        self.clear_lead_if_creature(id);
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
         self.remove_island_care(id);
@@ -3267,10 +3275,8 @@ impl HeadlessWorld {
         Ok(())
     }
     fn carry_grip(&self, position: Vec3f, body_yaw: f32) -> Vec3f {
-        let mut grip = add(
-            position,
-            Vec3f::new(body_yaw.cos() * CARRY_GRIP_DISTANCE, 0.0, body_yaw.sin() * CARRY_GRIP_DISTANCE),
-        );
+        let mut grip =
+            add(position, Vec3f::new(body_yaw.cos() * CARRY_GRIP_DISTANCE, 0.0, body_yaw.sin() * CARRY_GRIP_DISTANCE));
         if let Some(terrain) = &self.terrain {
             if let Some(ground) = terrain.surface().height(grip.x, grip.z) {
                 grip.y = grip.y.max(ground);
@@ -3618,6 +3624,7 @@ impl HeadlessWorld {
             last_player_care: state.last_player_care.clone(),
             last_familiarity: state.last_familiarity.clone(),
             player_hold: state.player_hold.clone(),
+            player_lead: None,
             toy_rolls: state.toy_rolls.clone(),
             pressure_gates: state.pressure_gates.clone(),
             last_chime_strike: None,
@@ -3645,7 +3652,9 @@ impl HeadlessWorld {
             world.prune_retired_island_orphans();
         }
         for bed in &mut world.ecology.orchard_beds {
-            if bed.last_fruit.is_some_and(|id| id.raw() < state.next_entity_id && !world.objects.contains_key(&id.raw()))
+            if bed
+                .last_fruit
+                .is_some_and(|id| id.raw() < state.next_entity_id && !world.objects.contains_key(&id.raw()))
             {
                 bed.last_fruit = None;
                 bed.offered = false;
@@ -4077,9 +4086,7 @@ impl HeadlessWorld {
                 };
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
-                    self.delivered_utterance_ticks
-                        .entry((organism_id.raw(), token.utterance_id.raw()))
-                        .or_insert(tick);
+                    self.delivered_utterance_ticks.entry((organism_id.raw(), token.utterance_id.raw())).or_insert(tick);
                     if terrain_vision {
                         token.confidence = Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
                     }
@@ -5241,7 +5248,8 @@ impl HeadlessWorld {
             let yaw_before = self.objects[&world_entity_id.raw()].body_yaw;
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
                 let used = signed_turn(initial_yaw, yaw_before).abs();
-                let remaining = if used + 1e-5 >= BODY_TURN_STEP { 0.0 } else { (1.0 - used / BODY_TURN_STEP).max(0.0) };
+                let remaining =
+                    if used + 1e-5 >= BODY_TURN_STEP { 0.0 } else { (1.0 - used / BODY_TURN_STEP).max(0.0) };
                 channel.intensity = Intensity::new(channel.intensity.raw().min(remaining))?;
             }
             let command = legacy_action_for_motor_channel(bundle.organism_id, channel)?;
@@ -5413,8 +5421,7 @@ impl HeadlessWorld {
             .as_ref()
             .and_then(|state| state.withdrawal.as_ref())
             .is_some_and(|r| r.displacement != Vec3f::ZERO);
-        let pre_island_rest_incompatible =
-            ordinary_incompatible_active || withdrawal_moved || body_event.damage > 0.0;
+        let pre_island_rest_incompatible = ordinary_incompatible_active || withdrawal_moved || body_event.damage > 0.0;
         body_event = normalize_sleep_recovery_for_motion(
             body_event,
             executed
@@ -5436,12 +5443,8 @@ impl HeadlessWorld {
                 .iter()
                 .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
                 .all(|(_, result, _)| result.execution.succeeded);
-        let island = self.island_body_interval_with_sync(
-            bundle.organism_id,
-            final_position,
-            body_event,
-            stationary_and_quiet,
-        );
+        let island =
+            self.island_body_interval_with_sync(bundle.organism_id, final_position, body_event, stationary_and_quiet);
         let mut body_event = island.body_event;
         let rest_suppressed = pre_island_rest_incompatible || body_event.damage > 0.0;
         if rest_suppressed {
@@ -5452,8 +5455,7 @@ impl HeadlessWorld {
                 }
             }
         }
-        let (body_event, mut relief) =
-            self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
+        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
             relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
         }
@@ -5572,10 +5574,8 @@ impl HeadlessWorld {
         self.commit_carried_interval_velocity(bundle.organism_id, &carried_positions);
         let joint =
             JointPhysicalOutcome::new(physical, channel_observations)?.with_channel_outcomes(channel_outcomes)?;
-        let has_incompatible_active_succeeded = executed
-            .iter()
-            .zip(&channel_turned)
-            .any(|((channel, result, _), &turned)| {
+        let has_incompatible_active_succeeded =
+            executed.iter().zip(&channel_turned).any(|((channel, result, _), &turned)| {
                 classify_action(&result.command) != HeadlessAction::Rest
                     && result.execution.succeeded
                     && is_incompatible_active_channel_for_rest(channel, result, turned)
@@ -5754,8 +5754,7 @@ impl HeadlessWorld {
             suppress_rest_result(&mut action_result)?;
         }
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
-        let (body_event, mut relief) =
-            self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
+        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
             relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
         }
@@ -5940,10 +5939,9 @@ impl HeadlessWorld {
         if peer_prompted && elapsed >= PEER_REPLY_SPEECH_COOLDOWN_TICKS {
             // Allow at most one prompt peer reply per spontaneous cooldown window
             // to prevent rapid ping-pong chatter feedback loops between peers.
-            let recently_peer_replied = self
-                .last_peer_reply_ticks
-                .get(&organism_id.raw())
-                .is_some_and(|reply_tick| self.tick.raw().saturating_sub(reply_tick.raw()) < SPONTANEOUS_SPEECH_COOLDOWN_TICKS);
+            let recently_peer_replied = self.last_peer_reply_ticks.get(&organism_id.raw()).is_some_and(|reply_tick| {
+                self.tick.raw().saturating_sub(reply_tick.raw()) < SPONTANEOUS_SPEECH_COOLDOWN_TICKS
+            });
             return recently_peer_replied;
         }
         true
@@ -6146,7 +6144,7 @@ impl HeadlessWorld {
                 )
             }
             HeadlessAction::TurnLeft | HeadlessAction::TurnRight => {
-                if self.player_held_object() == Some(agent_id) {
+                if self.player_held_object() == Some(agent_id) || self.led_creature() == Some(agent_id) {
                     return self.finish_action(
                         *command,
                         false,
@@ -6300,10 +6298,7 @@ impl HeadlessWorld {
         let toy = self.objects.get(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         let agent_pos = agent.position;
         let actor_is_live = !agent.consumed
-            && self
-                .organism_registry
-                .get(command.organism_id)
-                .is_none_or(|record| record.lifecycle().is_alive());
+            && self.organism_registry.get(command.organism_id).is_none_or(|record| record.lifecycle().is_alive());
         let effector = self
             .organism_registry
             .get(command.organism_id)
@@ -6387,8 +6382,10 @@ impl HeadlessWorld {
                     Vec::new(),
                 );
             }
-            let mut held_iter =
-                self.objects.values().filter(|object| !object.consumed && object.carried_by == Some(command.organism_id));
+            let mut held_iter = self
+                .objects
+                .values()
+                .filter(|object| !object.consumed && object.carried_by == Some(command.organism_id));
             let first_held = held_iter.next().map(|object| object.id);
             let multiple_held = held_iter.next().is_some();
             if multiple_held {
@@ -6574,9 +6571,10 @@ impl HeadlessWorld {
                             .organism_registry
                             .get(command.organism_id)
                             .is_none_or(|record| record.lifecycle().is_alive());
-                    let has_manipulation_effector = self.organism_registry.get(command.organism_id).is_none_or(|r| {
-                        r.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0
-                    });
+                    let has_manipulation_effector = self
+                        .organism_registry
+                        .get(command.organism_id)
+                        .is_none_or(|r| r.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0);
                     (agent_is_live
                         && has_manipulation_effector
                         && object.kind == WorldObjectKind::Hazard
@@ -6763,7 +6761,7 @@ impl HeadlessWorld {
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<HeadlessActionResult, ScaffoldContractError> {
-        if self.player_held_object() == Some(agent_id) {
+        if self.player_held_object() == Some(agent_id) || self.led_creature() == Some(agent_id) {
             return self.blocked_local_move_with_effort(command, None, 0.0);
         }
         let start = self.objects.get(&agent_id.raw()).expect("agent exists").position;
@@ -6925,14 +6923,17 @@ impl HeadlessWorld {
         let can_pivot = turn != 0.0 && (destination == start || turn != error);
         let resolved_destination = if turn != 0.0 && destination == start {
             Err(None)
-        } else if let Some(bounded) = self.bounded_translation_endpoint(start, destination, max_step, planned_time.duration)
+        } else if let Some(bounded) =
+            self.bounded_translation_endpoint(start, destination, max_step, planned_time.duration)
         {
             let grounded = match self.terrain.as_ref() {
                 Some(terrain) => terrain.resolve_move(start, bounded),
                 None => Some(bounded),
             };
             if let Some(grounded) = grounded {
-                if let Some(bounded) = self.bounded_translation_endpoint(start, grounded, max_step, planned_time.duration) {
+                if let Some(bounded) =
+                    self.bounded_translation_endpoint(start, grounded, max_step, planned_time.duration)
+                {
                     if let Some(blocker) = self.first_motion_blocker_cached(start, bounded, motor_cache) {
                         Err(Some(blocker))
                     } else if !self.carried_pose_reachable_cached(command.organism_id, bounded, yaw, motor_cache) {
@@ -7783,6 +7784,7 @@ impl HeadlessWorld {
         {
             self.player_hold = None;
         }
+        self.prune_invalid_lead();
         let object_kinds = self
             .objects
             .values()
@@ -8631,10 +8633,7 @@ fn is_incompatible_active_channel_for_rest(
     match classify_action(&result.command) {
         HeadlessAction::Eat | HeadlessAction::Grab | HeadlessAction::Play => true,
         HeadlessAction::TurnLeft | HeadlessAction::TurnRight => turned || channel.intensity.raw() > 0.0,
-        HeadlessAction::StepForward
-        | HeadlessAction::Move
-        | HeadlessAction::Approach
-        | HeadlessAction::Flee => turned,
+        HeadlessAction::StepForward | HeadlessAction::Move | HeadlessAction::Approach | HeadlessAction::Flee => turned,
         _ => false,
     }
 }
@@ -9748,8 +9747,7 @@ mod task_6_factorized_motor_tests {
         assert_eq!(posture_ev.body_inputs.sleep_recovery, 0.0);
 
         let legacy_rest = HeadlessWorldCommand::rest(ORGANISM_ID).unwrap();
-        let legacy_damaged =
-            legacy_hazard_world.apply_registered_command(&legacy_rest, hazard_agent, Tick(1)).unwrap();
+        let legacy_damaged = legacy_hazard_world.apply_registered_command(&legacy_rest, hazard_agent, Tick(1)).unwrap();
         assert!(!legacy_damaged.action_result.execution.succeeded);
         assert_eq!(legacy_damaged.action_result.phase, ActionPhase::Attempt);
         assert!(legacy_damaged.action_result.body_event.damage > 0.0);
@@ -9790,9 +9788,8 @@ mod task_6_factorized_motor_tests {
         let sleep_events =
             BTreeMap::from([(founder.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
         let selected = BTreeSet::from([founder.raw()]);
-        let receipt = island
-            .try_advance_tick_with_selected_body_contacts_in_staged_tick(&sleep_events, &selected)
-            .unwrap();
+        let receipt =
+            island.try_advance_tick_with_selected_body_contacts_in_staged_tick(&sleep_events, &selected).unwrap();
         assert_eq!(receipt.responses.len(), 1);
         assert!(receipt.responses[0].sleep_recovery_interrupted);
         assert_eq!(receipt.responses[0].applied_body_event.sleep_recovery, 0.0);

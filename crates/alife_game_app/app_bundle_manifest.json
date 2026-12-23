@@ -144,6 +144,11 @@
       "id": "island-water",
       "relative_path": "crates/alife_game_app/assets/shaders/island_water.wesl",
       "required": true
+    },
+    {
+      "id": "living-clay",
+      "relative_path": "crates/alife_game_app/assets/shaders/living_clay.wesl",
+      "required": true
     }
   ]
 }

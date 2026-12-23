@@ -796,14 +796,14 @@
     {
       "asset_id": "approved-wizard-god-hand",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:e7d7bfb9e36c7d85",
+      "digest": "fnv1a64:493ff66ea539859b",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_wizard_hand.py",
-        "date": "2026-10-03",
-        "seed": "approved-right-hand-fuller-relaxed-rounded-back",
+        "config_path": "scripts/build_shaper_hand.py",
+        "date": "2026-12-22",
+        "seed": "326",
         "tool": "Blender-5.2.1 LTS"
       },
       "license": "A-Life-Generated-Source",
@@ -811,7 +811,7 @@
       "local_path": "crates/alife_game_app/assets/hand/wizard-god-hand.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 409064,
+      "size_bytes": 1052868,
       "source": "generated:approved-blender-model",
       "usage_category": "environment-dressing"
     },

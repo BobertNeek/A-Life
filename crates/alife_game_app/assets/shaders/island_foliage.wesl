@@ -440,14 +440,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // Keep the texture normal for sun glints and the backlight response.
         let n = normalize(in.world_normal);
         let exposed = smoothstep(-0.3, 0.94, dot(n, light));
-        let summer = mix(vec3(0.64,0.96,0.89), vec3(1.04,1.19,0.78), exposed);
+        let summer = mix(vec3(0.51,0.72,0.78), vec3(1.02,1.04,0.65), exposed);
         let pigment_color = dye * mix(vec3(1.0), summer, green);
         surface.material.base_color = vec4(pigment_color, surface.material.base_color.a);
         let wax = smoothstep(0.010, 0.18, max(dye.r, dye.g));
         surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.57, 0.42*wax);
         let grazing = 1.0 - abs(dot(surface.N, ray));
         let veins = mix(0.57, 1.26, wax);
-        scatter += wind.sunlight.w * veins * (0.084 + 0.12 * exposed
+        scatter += wind.sunlight.w * veins * (0.047 + 0.092 * exposed
             + 0.31 * through + 0.39 * behind * grazing * grazing);
     }
     var color = apply_pbr_lighting(surface);

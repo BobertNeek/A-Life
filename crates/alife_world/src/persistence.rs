@@ -2114,7 +2114,7 @@ impl WorldSaveState {
 }
 
 impl WorldObjectSaveState {
-    fn validate(&self) -> Result<(), PersistenceError> {
+    pub(crate) fn validate(&self) -> Result<(), PersistenceError> {
         if self.schema_version != WORLD_OBJECT_SAVE_SCHEMA_VERSION {
             return Err(PersistenceError::SchemaVersion {
                 schema: "alife.world_object.v2",

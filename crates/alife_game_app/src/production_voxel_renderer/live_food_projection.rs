@@ -8,6 +8,10 @@ mod botany;
 
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
+#[cfg(feature = "production-voxel-frontend")]
+pub(super) const CLAY_OFFSET: f32 = -0.03;
+#[cfg(feature = "production-voxel-frontend")]
+pub(super) const CLAY_RADIUS: f32 = 0.27;
 #[derive(Component)]
 pub(super) struct CareArt {
     asset: &'static str,
@@ -248,7 +252,7 @@ pub(super) fn sync_care_objects(
                             hearthling::ferracotta::birth::Ball::new(WorldEntityId(id)),
                             Mesh3d(clay.ball.clone()),
                             MeshMaterial3d(clay.surface.clone()),
-                            Transform::from_xyz(0., -0.03, 0.),
+                            Transform::from_xyz(0., CLAY_OFFSET, 0.),
                         ))
                         .with_child((
                             EggLight(WorldEntityId(id)),

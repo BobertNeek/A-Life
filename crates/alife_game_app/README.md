@@ -19,12 +19,36 @@ With `foundation-training`, mutable GPU state before and after each tick is capt
 
 ## Player controls & tracing
 
-- **Care dock (7 controls):** `E` place/offer food, `C` pet, `J` offer toy / roll ball, `K` praise, `V` scold, `B` slap, `Enter` speech composer.
+- **Care dock** includes `E` place/offer food, `C` pet, `J` offer toy / roll ball, `K` praise, `V` scold, `B` slap, `Enter` speech composer, `U` orchard and `X` inventory.
+- **Hand** uses right-drag on a creature to lead and Shift + right-click to lift. Hold left on loose items to pick them up. Drop items on the satchel or press `X` to store them.
+- **Camera** uses left-drag on ground or middle-drag to pan and right-drag on ground or Alt + middle-drag to orbit and tilt.
 - **Navigation & tools:** `Escape` menu, arrows/edge/wheel camera, `Home` snap, `R` reset view, `F` follow, `PageUp`/`PageDown` (`Tab`/`Shift+Tab`) cycle, `N` urgent creature, `F2` name, `F1` help, `F12` screenshot, `Y` family album, `Z` fieldglass, `F5` field camera, `F6` garden survey, `U` confirm orchard sow.
 - **Developer mode:** `F3` toggles debug rails and textual inspector **only** when launched with `-DeveloperOverlay` (`--developer-overlay`).
 - **Behavior trace:** Set `ALIFE_ACTION_TRACE_PATH` to a non-existent JSONL file in an existing directory (default 10,000 ticks; see [Development](../../docs/DEVELOPMENT.md#headless-production-life-trace-headless-max) for `headless-max`).
 
 See [Lantern Garden](../../docs/LANTERN_GARDEN.md) for UX rules, asset rebuilds, and GPU smoke examples.
+
+## Checking the Shaper and living clay
+
+Press `Ctrl + Shift + H` in game to see the joints that drive the hand.
+The [authoring guide](assets/hand/README.md) covers the Blender rig and skin export.
+Ferracotta supplies the hand's clay surface and the creature's entire visual family.
+Awakening samples the baby's paint, keeps its body solid through the turning clay
+and unfolds its parts around their own attachment points.
+
+These GPU tests run in silent hidden windows. Run each in its own process from the repository root.
+
+```powershell
+foreach ($case in 'render_hand_rig', 'render_clay_birth', 'render_furnace', 'render_shaper', 'workshop_playthrough') {
+    cargo test --locked -p alife_game_app --features production-voxel-frontend --lib $case -- --ignored --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw "$case failed" }
+}
+```
+
+The hand frames in `target/shaper-hand/live` show the actual joint positions beside the skin.
+The two sequences in `target/clay-awakening` show the same infant before and after a Studio edit.
+Set `ALIFE_FERRACOTTA_SKIN` to a starter name such as `quadruped` for a different body plan.
+Clear it before the island playthrough, which uses a new world in `target/shaper-playthrough`.
 
 ## Validation & training tools
 

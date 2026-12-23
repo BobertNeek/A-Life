@@ -125,7 +125,7 @@ impl HeadlessWorld {
         self.player_hold_target(id).is_ok()
     }
     fn player_hold_target(&self, id: WorldEntityId) -> Result<&WorldObject, ScaffoldContractError> {
-        if self.player_hold.is_some() {
+        if self.player_hold.is_some() || self.led_creature().is_some() {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
