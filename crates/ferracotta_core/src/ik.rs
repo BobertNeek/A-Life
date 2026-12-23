@@ -506,11 +506,15 @@ pub fn solve_with_sleep(
     let up = crate::math::quat_rotate([-x, -y, -z, w], [0., 1., 0.]);
     let mut lowest_point_y = f32::INFINITY;
     if let Some(body) = blueprint.design.source.as_ref().filter(|s| !s.contacts.is_empty() && nodes.len() >= 2) {
-        for p in body.contact_points() {
-            let (bind, _, index, t) = body.bind_point(p, nodes);
-            let delta = |i: usize| sub(spine_positions[i], nodes[i].position);
-            let posed = add(bind, lerp3(delta(index), delta(index + 1), t));
-            lowest_point_y = lowest_point_y.min(dot(posed, up));
+        if let Some(rig) = &blueprint.design.rig {
+            lowest_point_y = rig.support(body, nodes, up, activity, t);
+        } else {
+            for p in body.contact_points() {
+                let (bind, _, index, t) = body.bind_point(p, nodes);
+                let delta = |i: usize| sub(spine_positions[i], nodes[i].position);
+                let posed = add(bind, lerp3(delta(index), delta(index + 1), t));
+                lowest_point_y = lowest_point_y.min(dot(posed, up));
+            }
         }
     } else {
         for (p, n) in spine_positions.iter().zip(nodes) {

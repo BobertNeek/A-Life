@@ -111,6 +111,8 @@ enum Art {
     Ball(usize),
     Surface(SurfaceTexture, [u8; 3]),
     Label(String),
+    Meter(String, u16),
+    Influence,
     Pattern(CoatPattern, [[u8; 3]; 3]),
     Plan(usize),
     Swatch([u8; 3]),
@@ -447,8 +449,35 @@ pub(super) fn input(
         hud.suppress_hover = true;
     }
     let hover = hud.items.iter().rposition(|item| item.rect.contains(cursor));
-    let modal =
-        state.tools.gallery || state.tools.import.is_some() || state.tools.quick_help || state.tools.confirm_autogen;
+    let modal = state.tools.gallery
+        || state.tools.import.is_some()
+        || state.tools.quick_help
+        || state.tools.confirm_autogen
+        || state.tools.rig.prompt.is_some()
+        || state.tools.rig.field.is_some();
+    if state.tools.rig.open && !modal {
+        if click {
+            state.tools.rig.slider = hover.and_then(|i| {
+                let item = &hud.items[i];
+                if let Some(Act::Tool(Cmd::Rig(rigging::Action::Slide(f)))) = &item.action {
+                    Some((*f, item.rect, true))
+                } else {
+                    None
+                }
+            });
+        }
+        if let Some((field, rect, first)) = state.tools.rig.slider.take() {
+            state.tools.over_ui = true;
+            let pad = 10. * scale(window.size());
+            let frac = (cursor.x - rect.min.x - pad) / (rect.width() - 2. * pad);
+            let value = rigging::Workspace::measure(field, frac);
+            let changed = rigging::change_field(&mut state.tools, &mut history, &mut bp, field, value, first);
+            if held && !released {
+                state.tools.rig.slider = Some((field, rect, first && !changed));
+            }
+            return;
+        }
+    }
     if !held && !released || modal || !window.focused {
         hud.color_drag = None;
     }
@@ -677,7 +706,45 @@ pub(super) fn render(
             }
             let parent = e.id();
             hud.cells.push(parent);
-            if let Some(Art::Label(value)) = &cell.art {
+            if matches!(cell.art, Some(Art::Influence)) {
+                e.insert(BackgroundGradient::from(LinearGradient::new(
+                    LinearGradient::TO_RIGHT,
+                    (0..=4)
+                        .map(|i| ColorStop::new(rgb(rigging::heat_color(i as f32 / 4.)), percent(i as f32 * 25.)))
+                        .collect::<Vec<_>>(),
+                )));
+            } else if let Some(Art::Meter(label, level)) = &cell.art {
+                let length = (r.width() - 22. * s).max(1.);
+                let active = length * f32::from(*level) / 1000.;
+                for (left, width, height, tint) in [
+                    (10. * s, length, 3. * s, rgb(theme.ink)),
+                    (10. * s, active, 3. * s, rgb(theme.accent)),
+                    (6. * s + active, 8. * s, 8. * s, rgb(theme.text)),
+                ] {
+                    commands.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(left),
+                            bottom: px(8. * s - height * 0.5),
+                            width: px(width),
+                            height: px(height),
+                            border_radius: BorderRadius::MAX,
+                            ..default()
+                        },
+                        BackgroundColor(tint),
+                        Pickable::IGNORE,
+                        ChildOf(parent),
+                    ));
+                }
+                commands.spawn((
+                    Text::new(label.clone()),
+                    TextFont::from(fonts.bold.clone()).with_font_size(15. * s),
+                    TextColor(rgb(theme.text)),
+                    Node { margin: UiRect::bottom(px(9. * s)), ..default() },
+                    Pickable::IGNORE,
+                    ChildOf(parent),
+                ));
+            } else if let Some(Art::Label(value)) = &cell.art {
                 commands.spawn((
                     Text::new(value.clone()),
                     TextFont::from(fonts.bold.clone()).with_font_size(16. * s),
@@ -907,6 +974,8 @@ pub(super) fn render(
                 .is_some_and(|i| hud.items.get(i).is_some_and(|c| c.action == Some(Act::Tool(Cmd::Categories)))))
     {
         String::new()
+    } else if pinned && state.tools.rig.open {
+        rigging::help(&state.tools.rig, &bp.blueprint)
     } else if pinned {
         shortcuts(state.active_tab, state.tools.shelf.game.as_deref())
     } else if state.tools.trash {
@@ -917,6 +986,7 @@ pub(super) fn render(
         hud.hover
             .and_then(|i| hud.items.get(i))
             .map(|item| item.tip.clone())
+            .or_else(|| rigging::hover_tip(&state.tools.rig, &bp.blueprint))
             .or_else(|| state.tools.help.map(String::from))
             .unwrap_or_default()
     } else {

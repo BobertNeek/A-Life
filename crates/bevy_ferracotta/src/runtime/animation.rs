@@ -161,8 +161,12 @@ pub(super) fn animate_creatures(
                     }
                 } else if matches!(key, PartKey::Body) {
                     // Welded selections already use these exact same joints.
-                    skin.spine(&pose, &mut transforms);
-                    skin.pivots(&pose, &mut transforms);
+                    if let Some(rig) = &bp.design.rig {
+                        skin.authored(rig, &driver, &mut transforms);
+                    } else {
+                        skin.spine(&pose, &mut transforms);
+                        skin.pivots(&pose, &mut transforms);
+                    }
                 }
                 continue;
             }

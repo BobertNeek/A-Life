@@ -110,6 +110,7 @@ Model import and .blend export require Blender.
   --inspect               Validate and print JSON details, digest and attachment IDs
   --form FORM             Form for --inspect, --attach or output. Use form inside edits
   --apply FILE|-          Apply a versioned edit program from a file or stdin
+                          See --schema operations.rig for bones, meshes and weights
   --dry-run               Check and preview edits in JSON without writing anything
   --attach ID             Place a catalog ID, saved key, or .fpart file (repeatable)
   --at SEG,T,X,Y,Z        Spine segment, fraction and direction for the last part
@@ -137,6 +138,7 @@ Model import and .blend export require Blender.
   --capture-showcase DIR  Capture the example poses in a new or empty directory
   --size WIDTHxHEIGHT     Window size, default 1280x760
   --clean                 Hide the editor controls
+  --rig-view PANEL        Open the Rig workspace at joints, mesh, weights or pose
   --smoke                 Render six hidden frames, then exit
   -h, --help              Print this help and exit
   --version               Print the application version and exit";
@@ -163,6 +165,7 @@ struct Options {
     apply: Option<PathBuf>,
     add: Vec<parts::Placement>,
     inspect: bool,
+    rig_view: Option<bevy_ferracotta::editor::RigView>,
     form: Option<CreatureFormId>,
     list: bool,
     query: Option<String>,
@@ -291,6 +294,16 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
                         .ok_or("--size expects WIDTHxHEIGHT from 480x320 to 4096x4096")?,
                 );
             }
+            "--rig-view" if options.rig_view.is_none() => {
+                use bevy_ferracotta::editor::RigView;
+                options.rig_view = Some(match value()?.to_string_lossy().as_ref() {
+                    "joints" => RigView::Bones,
+                    "mesh" => RigView::Mesh,
+                    "weights" => RigView::Weights,
+                    "pose" => RigView::Pose,
+                    _ => return Err("Use --rig-view joints, mesh, weights or pose".into()),
+                });
+            }
             "--clean" => options.clean = true,
             "--smoke" => options.smoke = true,
             path if !path.starts_with('-') && options.input.is_none() => options.input = Some(arg.into()),
@@ -358,6 +371,16 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, 
         || options.sheet.is_some()
         || options.bundle.is_some()
         || ((options.inspect || options.dry) && options.capture.is_none() && options.showcase.is_none());
+    if options.rig_view.is_some()
+        && (no_window
+            || options.clean
+            || options.review
+            || options.showcase.is_some()
+            || options.pose.is_some()
+            || options.phase.is_some())
+    {
+        return Err("--rig-view requires Studio controls or a Studio capture".into());
+    }
     if no_window && (options.clean || options.size.is_some()) {
         return Err("--clean and --size apply only when opening a window or capture".into());
     }
@@ -431,7 +454,7 @@ fn help_or_version_arg(args: &[std::ffi::OsString]) -> Option<&'static str> {
             "--template" | "--theme" | "--icons" | "--export-icons" | "--open" | "--starter" | "--export"
             | "--capture" | "--capture-showcase" | "--plan-in" | "--plan-out" | "--label" | "--category" | "--type"
             | "--form" | "--search" | "--apply" | "--library" | "--bundle" | "--sheet" | "--as" | "--part-id"
-            | "--attach" | "--at" | "--pose" | "--time" | "--view" | "--size" => {
+            | "--rig-view" | "--attach" | "--at" | "--pose" | "--time" | "--view" | "--size" => {
                 let _ = iter.next();
             }
             "--print-theme" | "--list-icons" | "--review" | "--pair" | "--no-pair" | "--inspect" | "--schema"
@@ -534,6 +557,9 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
         }
         if options.clean {
             state.show_controls(false);
+        }
+        if let Some(view) = options.rig_view {
+            state.open_rig(view);
         }
     }
     if let Some(proposal) = proposal {

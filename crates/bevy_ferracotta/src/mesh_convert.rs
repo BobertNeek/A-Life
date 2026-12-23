@@ -298,9 +298,18 @@ impl CreatureMeshCache {
         let mut digest = blake3::Hasher::new();
         digest.update(&sdf.geometry_key(config));
         if let Some(source) = &bp.design.source {
-            source.hash_geometry(&mut digest);
+            source.hash_shape(&mut digest);
+        }
+        if bp.design.rig.is_some() {
+            digest.update(b"authored_skin");
         }
         let geo = *digest.finalize().as_bytes();
+        if let Some(source) = &bp.design.source {
+            source.hash_pigment(&mut digest);
+        }
+        if let Some(rig) = &bp.design.rig {
+            rig.hash_skin(&mut digest);
+        }
         body_pigment(&mut digest, &bp.coat);
         digest.update(&[(bp.coat.surface == SurfaceTexture::Scales) as u8]);
         let patches = ferracotta_core::mesher::mask_patches(bp, sdf);
@@ -348,6 +357,9 @@ impl CreatureMeshCache {
         }
         ferracotta_core::mesher::apply_mask(&patches, &bp.coat, field);
         let masks = bp.design.apply_paint(field);
+        if let Some(rig) = &bp.design.rig {
+            rig.bind_mesh(field);
+        }
         let mesh = painted_skin(field, &masks, bp);
         let handle = meshes.add(mesh);
         remember(&mut self.bodies, key, handle.clone(), 64);

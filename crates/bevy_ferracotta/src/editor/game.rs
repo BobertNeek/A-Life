@@ -314,12 +314,15 @@ impl Menu {
             | AdjustBellyPatch(_) => self.rules.paint && self.rules.palette.is_none(),
             ToggleTurntableSpin | TogglePause => true,
             SetActivity(..) => self.rules.test_drive,
-            AutoGenAllForms | MutateSlight => false,
+            AutoGenAllForms => self.rules.forms && self.rules.build,
+            MutateSlight => false,
             Tool(cmd) => match cmd {
+                C::PromptAutoGen | C::CancelAutoGen => self.rules.forms && self.rules.build,
                 C::FinishAlternate => self.rules.alternate_accept.is_some(),
                 C::Finish(_) | C::Frame | C::Zoom(_) | C::QuickHelp => true,
                 C::Light => self.rules.lighting,
-                C::Edit(_)
+                C::Rig(_)
+                | C::Edit(_)
                 | C::TogglePair
                 | C::ToggleExtras
                 | C::Drag(_)

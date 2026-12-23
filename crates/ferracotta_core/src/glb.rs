@@ -56,6 +56,8 @@ struct Scene {
     parents: Vec<Option<usize>>,
     pieces: Vec<Value>,
     materials: Vec<Value>,
+    // Stop before encoding when the Studio requests editable bind geometry.
+    capture: Option<(SourceMesh, rig::Rig)>,
 }
 fn linear(c: f32) -> f32 {
     let v = c.clamp(0., 1.);
@@ -69,6 +71,14 @@ fn linear(c: f32) -> f32 {
 impl Scene {
     fn joint(&mut self, name: String, point: V, parent: Option<usize>) -> usize {
         let index = self.bind.len();
+        if let Some((_, rig)) = &mut self.capture {
+            rig.bones.push(rig::Bone {
+                name: name.clone(),
+                parent: parent.map(|p| p as u16),
+                position: point,
+                flex: [0.; 3],
+            });
+        }
         let local = if let Some(parent) = parent {
             let node = &mut self.bones[parent];
             if !node["children"].is_array() {
@@ -101,9 +111,6 @@ impl Scene {
         for n in &mut m.normals {
             *n = normalize_or(*n, [0., 1., 0.]);
         }
-        for c in &mut m.colors {
-            *c = [linear(c[0]), linear(c[1]), linear(c[2]), 1.];
-        }
         for (joints, weights) in m.joint_indices.iter_mut().zip(&mut m.joint_weights) {
             if map.len() == 1 {
                 *joints = [map[0] as u16, 0, 0, 0];
@@ -133,6 +140,31 @@ impl Scene {
             for w in weights {
                 *w /= sum;
             }
+        }
+        if let Some((mesh, rig)) = &mut self.capture {
+            if mesh.vertices.len() + m.positions.len() > MAX_SOURCE_VERTICES {
+                return Err(format!("Binding the whole model exceeds {MAX_SOURCE_VERTICES} vertices. Bind the torso only or simplify the parts first."));
+            }
+            let start = mesh.vertices.len() as u32;
+            mesh.vertices.extend(m.positions);
+            mesh.colors.extend(m.colors.iter().map(|c| std::array::from_fn(|i| (c[i] * 255.).round() as u8)));
+            mesh.triangles.extend(m.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| start + i)));
+            std::sync::Arc::make_mut(&mut rig.skin).extend(
+                m.joint_indices
+                    .into_iter()
+                    .zip(m.joint_weights)
+                    .map(|(joints, weights)| rig::Weights { joints, weights }),
+            );
+            if !m.emission.is_empty() || !rig.emission.is_empty() {
+                let emission = std::sync::Arc::make_mut(&mut rig.emission);
+                emission.resize(start as usize, 0.);
+                emission.extend(m.emission);
+                emission.resize(mesh.vertices.len(), 0.);
+            }
+            return Ok(());
+        }
+        for c in &mut m.colors {
+            *c = [linear(c[0]), linear(c[1]), linear(c[2]), 1.];
         }
         let b = &mut self.bin;
         let pos = b.positions(&m.positions);
@@ -272,6 +304,16 @@ fn mounted(mut m: BakedMesh, bp: &CreatureBlueprint, part: &ModularAttachment, p
 /// Real-time shader fur, scene lighting and externally registered Bevy assets
 /// are renderer-specific and are not embedded.
 pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
+    let (scene, clips) = assemble(bp, false)?;
+    scene.encode(&bp.name, clips)
+}
+
+pub(crate) fn capture(bp: &CreatureBlueprint) -> Result<(SourceMesh, rig::Rig), String> {
+    let (scene, _) = assemble(bp, true)?;
+    scene.capture.ok_or_else(|| "Could not capture this mesh".into())
+}
+
+fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>), String> {
     bp.validate().map_err(|e| e.to_string())?;
     let sdf = SpineSdf::from_blueprint(bp);
     let pose = solve_creature_pose(bp, AnimationActivity::Idle, 0., 0., 0.);
@@ -279,10 +321,41 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
         return Err("No spine to export".into());
     }
     let mut scene = Scene::default();
-    let root = scene.joint("Root".into(), [0.; 3], None);
+    if capture {
+        scene.capture = Some((
+            SourceMesh {
+                vertices: vec![],
+                triangles: vec![],
+                colors: vec![],
+                rest: sdf.nodes().to_vec(),
+                contacts: vec![],
+            },
+            rig::Rig::default(),
+        ));
+    }
+    let mut authored = vec![];
+    let mut rest = vec![];
+    let root = if let Some((rig, src)) = bp.design.rig.as_deref().zip(bp.design.source.as_deref()) {
+        rest = rig.rest(src, sdf.nodes());
+        authored.resize(rest.len(), 0);
+        for j in rig.order()? {
+            let bone = &rig.bones[j];
+            authored[j] = scene.joint(bone.name.clone(), rest[j], bone.parent.map(|p| authored[p as usize]));
+        }
+        authored[0]
+    } else {
+        scene.joint("Root".into(), [0.; 3], None)
+    };
     let mut spine = Vec::new();
-    for (i, n) in sdf.nodes().iter().enumerate() {
-        spine.push(scene.joint(format!("Spine.{i:02}"), n.position, Some(spine.last().copied().unwrap_or(root))));
+    if authored.is_empty() || !bp.attachments.is_empty() {
+        let prefix = if authored.is_empty() { "Spine" } else { "Cage" };
+        for (i, n) in sdf.nodes().iter().enumerate() {
+            spine.push(scene.joint(
+                format!("{prefix}.{i:02}"),
+                n.position,
+                Some(spine.last().copied().unwrap_or(root)),
+            ));
+        }
     }
     let mut body_map = spine.clone();
     let mut limb_bones = Vec::new();
@@ -318,7 +391,8 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
         if bp.design.source.is_none() {
             sdf.bind_collars(&mut body);
         }
-        scene.piece("Body", body, &body_map, bp.coat.surface, false)?;
+        let map = if authored.is_empty() { &body_map } else { &authored };
+        scene.piece("Body", body, map, bp.coat.surface, false)?;
     }
     for ((name, mesh, finish), bones) in shapes.into_iter().zip(&limb_bones) {
         scene.piece(&name, mesh, bones, finish, false)?;
@@ -423,18 +497,33 @@ pub fn export_glb(bp: &CreatureBlueprint) -> Result<Vec<u8>, String> {
             }
         }
     }
-    let rig = Motion { spine: &spine, limbs: &limb_bones, jaws: &jaws };
-    let clips = vec![
-        rig.sample(&mut scene, bp, "Walk", AnimationActivity::Moving, 1., std::f32::consts::TAU / 7.2),
-        rig.sample(&mut scene, bp, "Greet", AnimationActivity::Signaling, 0., 2.4),
-    ];
-    scene.encode(&bp.name, clips)
+    let rig = Motion { spine: &spine, limbs: &limb_bones, jaws: &jaws, authored: &authored, rest: &rest };
+    let mut clips = Vec::new();
+    for (name, activity, speed, duration) in [
+        ("Walk", AnimationActivity::Moving, 1., std::f32::consts::TAU / 7.2),
+        ("Greet", AnimationActivity::Signaling, 0., 2.4),
+    ] {
+        let clip = bp
+            .design
+            .rig
+            .as_ref()
+            .and_then(|r| r.clips.iter().find(|c| c.walk == (activity == AnimationActivity::Moving)));
+        if authored.is_empty() || !bp.attachments.is_empty() || clip.is_some() {
+            clips.push(rig.sample(&mut scene, bp, name, activity, speed, clip.map_or(duration, |c| c.duration)));
+        }
+    }
+    if bp.design.rig.as_ref().is_some_and(|r| r.bones.iter().any(|b| b.flex != [0.; 3])) {
+        clips.push(rig.sample(&mut scene, bp, "Flex", AnimationActivity::Interacting, 0., 1.));
+    }
+    Ok((scene, clips))
 }
 
 struct Motion<'a> {
     spine: &'a [usize],
     limbs: &'a [Vec<usize>],
     jaws: &'a [(usize, V)],
+    authored: &'a [usize],
+    rest: &'a [V],
 }
 fn inverse([x, y, z, w]: [f32; 4]) -> [f32; 4] {
     [-x, -y, -z, w]
@@ -457,9 +546,23 @@ impl Motion<'_> {
             // Close the loop exactly even on limbs using independent waves.
             let time = if frame == STEPS { 0. } else { t };
             let pose = solve_creature_pose(bp, activity, time, speed, 0.);
-            positions[0].push([0., pose.root_y_offset, 0.]);
-            rotations[0].push(quat_from_euler_xyz(pose.root_rotation_xyz));
-            let mut prev = [0.; 3];
+            if let Some(rig) = &bp.design.rig {
+                let flex = if activity == AnimationActivity::Interacting { 1. - (time * 2. - 1.).abs() } else { 0. };
+                for (p, &id) in rig.locals(self.rest, activity, time, flex).iter().zip(self.authored) {
+                    if id == 0 && activity != AnimationActivity::Interacting {
+                        let rotation = quat_from_euler_xyz(pose.root_rotation_xyz);
+                        positions[id].push(add(quat_rotate(rotation, p.translation), [0., pose.root_y_offset, 0.]));
+                        rotations[id].push(quat_mul(rotation, p.rotation));
+                    } else {
+                        positions[id].push(p.translation);
+                        rotations[id].push(p.rotation);
+                    }
+                }
+            } else {
+                positions[0].push([0., pose.root_y_offset, 0.]);
+                rotations[0].push(quat_from_euler_xyz(pose.root_rotation_xyz));
+            }
+            let mut prev = scene.bind[0];
             for (&index, &p) in self.spine.iter().zip(&pose.spine_positions) {
                 positions[index].push(sub(p, prev));
                 prev = p;
@@ -493,6 +596,21 @@ impl Motion<'_> {
                 let [x, y, z] = scale(axis, a.sin());
                 rotations[index].push([x, y, z, a.cos()]);
             }
+        }
+        if let Some((_, rig)) = &mut scene.capture {
+            let mut tracks = Vec::new();
+            for (i, (mut offsets, rotations)) in positions.into_iter().zip(rotations).enumerate().skip(1) {
+                if offsets.is_empty() && rotations.is_empty() {
+                    continue;
+                }
+                let local = scene.parents[i].map_or(scene.bind[i], |p| sub(scene.bind[i], scene.bind[p]));
+                for p in &mut offsets {
+                    *p = sub(*p, local);
+                }
+                tracks.push(rig::Track { bone: i as u16, offsets, rotations });
+            }
+            rig.clips.push(rig::Clip { walk: activity == AnimationActivity::Moving, duration, tracks });
+            return Value::Null;
         }
         let input = scene.bin.floats(&times, "SCALAR");
         scene.bin.accessors[input]["min"] = json!([0.]);

@@ -2,8 +2,7 @@ use super::*;
 use crate::orchard::{OrchardGesture, OrchardReceipt};
 use crate::persistence::{AssetManifest, CreatureSaveState, PortableSaveFile, RuntimeConfig};
 use crate::{
-    create_canonical_new_game, CanonicalNewGameConfig, FoodStage, PlayerInteractionV1, VoxelTileCoord,
-    ISLAND_DAY_TICKS,
+    create_canonical_new_game, CanonicalNewGameConfig, FoodStage, PlayerInteractionV1, VoxelTileCoord, ISLAND_DAY_TICKS,
 };
 use alife_core::{Blake3Digest, BrainScaleTier, FoundationWeightAsset};
 use ferracotta_core::CreatureBlueprint;
@@ -15,6 +14,57 @@ fn island_game(seed: u64, founders: u16) -> crate::CanonicalNewGame {
     let mut game = create_canonical_new_game(&config, &foundation).unwrap();
     game.world.enable_island_v2_for_new_game().unwrap();
     game
+}
+
+#[test]
+fn studio_rig_survives_firing_save_and_a_second_generation_without_genome_edits() {
+    use crate::sanctuary::Building;
+    use ferracotta_core::rig::{apply, Change, Primitive};
+
+    let mut world = island_game(20261223, 4).world;
+    let genome = world.organism_registry.get(OrganismId(1)).unwrap().genome().clone();
+    let habitat = world.habitats.membership(OrganismId(1)).unwrap().habitat_id;
+    let mut at = world.building_position(Building::Kiln);
+    at.x += 0.9;
+    let mut form = CreatureBlueprint::preset_blank();
+    for edit in [
+        Change::New { shape: Primitive::Ball },
+        Change::Add { name: "Fin".into(), parent: "Root".into(), position: [0.55, 0.78, 0.], grow: true, radius: 0.1 },
+        Change::Flex { bone: "Fin".into(), degrees: [0., 0., 30.] },
+    ] {
+        apply(&mut form, &edit).unwrap();
+    }
+    form.auto_generate_variants();
+    let mut mate = form.clone();
+    apply(&mut mate, &Change::Flex { bone: "Fin".into(), degrees: [0., 0., 80.] }).unwrap();
+    mate.auto_generate_variants();
+    world.dressing_mut().clay_forms.insert(2, Arc::new(mate));
+    let ball = world.lay_island_egg(at, habitat, genome.clone(), None, 0.).unwrap();
+    assert!(world.reserve_clay_ball(Some(ball)));
+    world.accept_clay_form(ball, form.clone()).unwrap();
+    let child = OrganismId(world.next_organism_id);
+    assert!(world.fire_clay_ball(ball).unwrap());
+    assert_eq!(world.ready_island_egg_count(), 0);
+    assert!(world.reserve_clay_ball(None));
+    assert_eq!(world.ready_island_egg_count(), 1);
+    world.hatch_island_eggs().unwrap();
+    let bytes = serde_json::to_vec(&world.save_state()).unwrap();
+    let mut world = HeadlessWorld::from_save_state(&serde_json::from_slice(&bytes).unwrap()).unwrap();
+    assert_eq!(world.organism_registry.get(child).unwrap().genome(), &genome);
+    assert_eq!(*world.dressing_mut().clay_forms[&child.raw()], form);
+    let next = world.lay_island_egg(at, habitat, genome.clone(), None, 0.).unwrap();
+    world.inherit_clay_form(next, child, OrganismId(2));
+    let ball = &world.dressing_mut().eggs[&next.raw()];
+    assert_eq!(ball.genome, genome);
+    let inherited = ball.form.as_deref().unwrap();
+    inherited.validate().unwrap();
+    for age in [inherited, &*inherited.variants.as_ref().unwrap().baby] {
+        let rig = age.design.rig.as_deref().unwrap();
+        assert_eq!(rig.bones[1].name, "Fin");
+        assert_eq!(rig.bones[1].parent, Some(0));
+        assert!(rig.bones[1].flex[2] > 30. && rig.bones[1].flex[2] < 80.);
+        assert_eq!(rig.skin.len(), age.design.source.as_ref().unwrap().vertices.len());
+    }
 }
 
 fn synced_creatures(world: &HeadlessWorld, creatures: &[CreatureSaveState]) -> Vec<CreatureSaveState> {
@@ -313,9 +363,7 @@ fn preexisting_save_with_proven_retired_orphans_restores_while_corrupt_entries_s
 
     let mut save = portable_save(world, &game.creatures);
     save.world.island_life.as_mut().unwrap().bodies.insert(first.raw(), vitals_snapshot);
-    save.world
-        .pending_player_care
-        .insert(first.raw(), BodyEventDelta { player_reward: 1.0, ..BodyEventDelta::zero() });
+    save.world.pending_player_care.insert(first.raw(), BodyEventDelta { player_reward: 1.0, ..BodyEventDelta::zero() });
     save.world.island_life.as_mut().unwrap().dressing.as_mut().unwrap().wildlife[0].victim = Some(first);
 
     let restored = PortableSaveFile::from_json_str(&serde_json::to_string(&save).unwrap())
@@ -345,10 +393,7 @@ fn preexisting_save_with_proven_retired_orphans_restores_while_corrupt_entries_s
     assert!(bad_care_damage.restore_headless_world().is_err());
 
     let mut bad_care_id = save.clone();
-    bad_care_id
-        .world
-        .pending_player_care
-        .insert(999, BodyEventDelta { player_reward: 1.0, ..BodyEventDelta::zero() });
+    bad_care_id.world.pending_player_care.insert(999, BodyEventDelta { player_reward: 1.0, ..BodyEventDelta::zero() });
     assert!(bad_care_id.restore_headless_world().is_err());
 }
 

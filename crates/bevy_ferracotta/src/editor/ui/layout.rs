@@ -1,4 +1,5 @@
 use super::*;
+mod rig;
 
 struct Rail {
     items: Vec<Cell>,
@@ -171,7 +172,27 @@ pub(super) fn layout(
             Art::Glyph(icon),
             Act::SwitchTab(tab),
             tip,
-            state.active_tab == tab,
+            state.active_tab == tab && !t.rig.open,
+        );
+    }
+    if game.is_none_or(|m| m.rules.build) && state.active_tab == StudioTab::Sculpt {
+        l.add(
+            mid + radius + 12.,
+            16.,
+            110.,
+            56.,
+            Shape::Tile,
+            Art::Choice {
+                icon: if t.rig.open { "back" } else { "chain" },
+                label: if t.rig.open { "Build" } else { "Rig" }.into(),
+            },
+            tool(Cmd::Rig(rigging::Action::Toggle)),
+            if t.rig.open {
+                "Return to the Build tray"
+            } else {
+                "Rig • Branch joints, shape individual vertices, paint weights and bend the result"
+            },
+            t.rig.open,
         );
     }
     let utilities = [
@@ -203,7 +224,7 @@ pub(super) fn layout(
             );
         }
     }
-    if state.active_tab != StudioTab::TestDrive {
+    if state.active_tab != StudioTab::TestDrive && !t.rig.open {
         l.circle(
             l.w - 357.,
             bottom + 8.,
@@ -234,6 +255,7 @@ pub(super) fn layout(
         l.panel(16., y, 276., 528.);
     }
     match state.active_tab {
+        StudioTab::Sculpt if t.rig.open => rig::workspace(&mut l, y, state, bp),
         StudioTab::Sculpt => build(&mut l, y, state, bp, registry, bank.active_form),
         StudioTab::Paint => match palette {
             Some(colors) => swatches(&mut l, state, &bp.coat, colors),

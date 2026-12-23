@@ -6,6 +6,9 @@ use bevy::mesh::{skinning::SkinnedMesh, VertexAttributeValues};
 // Keep the optical center and the fitting planes in sync with the two trays.
 // A restricted game palette uses the original narrow tray.
 pub(super) fn trays(state: &StudioState) -> (f32, f32) {
+    if state.active_tab == StudioTab::Sculpt && state.tools.rig.open {
+        return (290., 290.);
+    }
     if state.active_tab == StudioTab::Paint && state.tools.shelf.game.as_ref().is_none_or(|m| m.rules.palette.is_none())
     {
         (308., 323.)
@@ -89,7 +92,7 @@ pub(super) fn frame_subject(
     let (Ok(window), Ok((rig, bp))) = (window.single(), subject.single()) else { return };
     let resized = fit.viewport != window.size();
     fit.viewport = window.size();
-    let painting = state.active_tab == StudioTab::Paint;
+    let painting = state.active_tab == StudioTab::Paint || state.tools.rig.open;
     let switched = painting != fit.paint;
     fit.paint = painting;
     // Give a newly lengthened limb room without shifting the picking ray

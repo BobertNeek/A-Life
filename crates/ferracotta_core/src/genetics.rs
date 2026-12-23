@@ -53,6 +53,10 @@ pub fn crossover_and_mutate(
 
     let name = breed_name(&parent_a.name, &parent_b.name, &mut rng);
 
+    if parent_a.design.rig.is_some() || parent_b.design.rig.is_some() {
+        return crate::rig::inherit(parent_a, parent_b, seed, core, coat, name);
+    }
+
     // Keep one coherent imported cage and its markings. Drop an imported body mesh
     // if the bred spine length no longer matches its saved rest nodes.
     let mut design = if rng.chance(0.5) { parent_a.design.clone() } else { parent_b.design.clone() };

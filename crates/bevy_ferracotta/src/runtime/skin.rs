@@ -72,6 +72,25 @@ impl Skin {
         }
     }
 
+    pub fn authored(
+        &self,
+        rig: &ferracotta_core::rig::Rig,
+        driver: &CreatureAnimationDriver,
+        transforms: &mut Query<&mut Transform>,
+    ) {
+        let rest: Vec<_> = self.rest.iter().map(|p| p.to_array()).collect();
+        let grip = if driver.activity == AnimationActivity::Interacting { driver.grip.max(0.8) } else { driver.grip };
+        let palette = rig.palette(&rest, driver.activity, driver.time_sec, grip);
+        for (joint, pose) in self.bones.joints.iter().zip(palette) {
+            if let Ok(mut tf) = transforms.get_mut(*joint) {
+                tf.set_if_neq(
+                    Transform::from_translation(Vec3::from_array(pose.translation))
+                        .with_rotation(Quat::from_array(pose.rotation)),
+                );
+            }
+        }
+    }
+
     pub fn spine(&self, pose: &SolvedCreaturePose, transforms: &mut Query<&mut Transform>) {
         for ((e, p), bind) in self.bones.joints.iter().zip(&pose.spine_positions).zip(&self.rest) {
             if let Ok(mut tf) = transforms.get_mut(*e) {
@@ -170,4 +189,54 @@ fn palm_frame(dir: Vec3, side: f32) -> Quat {
     let (thumb, _) = ferracotta_core::mesher::hand_axes(dir.to_array(), side);
     let x = Vec3::from_array(thumb);
     Quat::from_mat3(&Mat3::from_cols(x, dir.cross(x), dir)).normalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferracotta_core::rig::{apply, Change, Primitive};
+
+    #[test]
+    fn authored_rig_flexes_descendants_in_bevy_without_moving_siblings() {
+        let mut bp = CreatureBlueprint::preset_blank();
+        apply(&mut bp, &Change::New { shape: Primitive::Ball }).unwrap();
+        for (name, parent, position) in [
+            ("Elbow", "Root", [0.5, 0.5, 0.]),
+            ("Wrist", "Elbow", [0.9, 0.5, 0.]),
+            ("Sibling", "Root", [-0.5, 0.5, 0.]),
+        ] {
+            apply(
+                &mut bp,
+                &Change::Add { name: name.into(), parent: parent.into(), position, radius: 0.08, grow: true },
+            )
+            .unwrap();
+        }
+        apply(&mut bp, &Change::Flex { bone: "Elbow".into(), degrees: [0., 0., 90.] }).unwrap();
+        let mut app = super::super::tests::app();
+        let actor = app
+            .world_mut()
+            .spawn((
+                CreatureBlueprintComponent::new(bp),
+                RenderTier::Near,
+                CreatureAnimationDriver { paused: true, grip: 0., ..default() },
+            ))
+            .id();
+        app.update();
+        let w = app.world();
+        let body = w.get::<CreatureVisualRig>(actor).unwrap().body_entity;
+        let joints = w.get::<SkinnedMesh>(body).unwrap().joints.clone();
+        assert_eq!(joints.len(), 4);
+        let mesh = w.resource::<Assets<Mesh>>().get(&w.get::<Mesh3d>(body).unwrap().0).unwrap();
+        assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX));
+        assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT));
+        let wrist = Vec3::new(0.9, 0.5, 0.);
+        let bent = Vec3::new(0.5, 0.9, 0.);
+        let point = |w: &World, i: usize| w.get::<Transform>(joints[i]).unwrap().transform_point(wrist);
+        assert!(point(w, 2).distance(wrist) < 0.0001);
+        app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap().grip = 1.;
+        app.update();
+        assert!(point(app.world(), 2).distance(bent) < 0.0001);
+        assert!(point(app.world(), 3).distance(wrist) < 0.0001);
+        assert_eq!(app.world().get::<SkinnedMesh>(body).unwrap().joints, joints);
+    }
 }

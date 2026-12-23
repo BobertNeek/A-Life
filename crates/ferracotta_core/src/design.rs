@@ -133,6 +133,9 @@ pub struct BodyDesign {
     pub tag: Option<crate::PartTag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Arc<SourceMesh>>,
+    /// Optional artist-authored bones and influences for the fitted body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rig: Option<Arc<crate::rig::Rig>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paint: Vec<Stamp>,
     /// Selections of welded triangles in the fitted model, in draw order.
@@ -279,6 +282,7 @@ impl BodyDesign {
         self.style.is_default()
             && self.tag.is_none()
             && self.source.is_none()
+            && self.rig.is_none()
             && self.paint.is_empty()
             && self.regions.is_empty()
     }
@@ -287,6 +291,12 @@ impl BodyDesign {
             return Err(BlueprintError::InvalidSource);
         }
         self.validate_regions()?;
+        if let Some(rig) = &self.rig {
+            let src = self.source.as_deref().ok_or(BlueprintError::InvalidSource)?;
+            if !self.regions.is_empty() || rig.validate(src).is_err() {
+                return Err(BlueprintError::InvalidSource);
+            }
+        }
         if !self.style.valid()
             || self.stamp_count() > MAX_STAMPS
             || self.paint.iter().chain(self.style.overlays.iter().flatten()).any(|s| {
@@ -568,6 +578,11 @@ impl SourceMesh {
         self.contacts.iter().filter_map(|&index| self.vertices.get(index as usize).copied())
     }
 
+    /// Map a rest-space position through the same deformation as this surface.
+    pub fn fitted_position(&self, p: [f32; 3], nodes: &[SpineNode]) -> [f32; 3] {
+        self.bind_point(p, nodes).0
+    }
+
     pub(crate) fn bind_point(&self, p: [f32; 3], nodes: &[SpineNode]) -> ([f32; 3], f32, usize, f32) {
         Self::map_point(p, &self.rest, nodes)
     }
@@ -683,6 +698,17 @@ impl SourceMesh {
         Ok(n)
     }
     pub fn hash_geometry(&self, h: &mut blake3::Hasher) {
+        self.hash_vertices(h);
+        self.hash_pigment(h);
+        self.hash_rest(h);
+    }
+    /// The renderer can reuse fitted positions and normals as the selected
+    /// weight overlay changes. Native card digests still include all pigment.
+    pub fn hash_shape(&self, h: &mut blake3::Hasher) {
+        self.hash_vertices(h);
+        self.hash_rest(h);
+    }
+    fn hash_vertices(&self, h: &mut blake3::Hasher) {
         h.update(&(self.vertices.len() as u32).to_le_bytes());
         for v in self.vertices.iter().flatten() {
             h.update(&v.to_le_bytes());
@@ -695,9 +721,11 @@ impl SourceMesh {
         for index in &self.contacts {
             h.update(&index.to_le_bytes());
         }
-        for color in &self.colors {
-            h.update(color);
-        }
+    }
+    pub fn hash_pigment(&self, h: &mut blake3::Hasher) {
+        h.update(self.colors.as_flattened());
+    }
+    fn hash_rest(&self, h: &mut blake3::Hasher) {
         for p in &self.rest {
             for v in p.position.into_iter().chain(p.stretch).chain([p.radius, p.roll_rad]) {
                 h.update(&v.to_le_bytes());

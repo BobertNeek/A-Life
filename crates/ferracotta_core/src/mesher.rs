@@ -188,6 +188,9 @@ pub fn bake_body_mesh(blueprint: &CreatureBlueprint, config: MeshConfig) -> Bake
     let patches = mask_patches(blueprint, &sdf);
     apply_mask(&patches, &blueprint.coat, &mut baked);
     blueprint.design.apply_paint(&mut baked);
+    if let Some(rig) = &blueprint.design.rig {
+        rig.bind_mesh(&mut baked);
+    }
     baked
 }
 

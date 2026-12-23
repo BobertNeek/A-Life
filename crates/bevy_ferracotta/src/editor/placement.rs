@@ -218,6 +218,12 @@ pub(super) fn present(
     root: Query<(Entity, Option<&PlacementPreview>), With<StudioCreatureRoot>>,
 ) {
     let Ok((owner, previous)) = root.single() else { return };
+    if let Some(v) = rigging::overlay(&state) {
+        if previous.is_none_or(|p| !std::sync::Arc::ptr_eq(&p.0, v)) {
+            commands.entity(owner).insert(PlacementPreview(v.clone()));
+        }
+        return;
+    }
     let pending = state.tools.placement.as_ref().filter(|_| {
         state.placing_part_id.is_some()
             && state.hover_snap.is_some()

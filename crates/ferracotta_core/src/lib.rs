@@ -12,6 +12,7 @@ pub use design::{
 };
 pub mod genetics;
 pub mod glb;
+pub mod rig;
 pub use glb::export_glb;
 pub mod ik;
 mod import;

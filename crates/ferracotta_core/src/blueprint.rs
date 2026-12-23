@@ -825,6 +825,9 @@ impl CreatureBlueprint {
             if let Some(src) = &self.design.source {
                 src.hash_geometry(&mut hasher);
             }
+            if let Some(rig) = &self.design.rig {
+                rig.hash_design(&mut hasher);
+            }
             for region in &self.design.regions {
                 region.hash(&mut hasher);
             }

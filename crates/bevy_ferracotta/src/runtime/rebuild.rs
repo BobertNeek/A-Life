@@ -361,7 +361,9 @@ pub(super) fn sync_creature_blueprints(
         let cache = &mut *bake.cache;
         let mut regions = HashMap::new();
         let body = if base.design.regions.is_empty() {
-            cache.body(base, &sdf, settings, &mut bake.meshes, defer)
+            // Weight painting uses a temporary false-colour preview. The
+            // source card is never recoloured and never saved with this overlay.
+            cache.body(if bp.design.rig.is_some() { bp } else { base }, &sdf, settings, &mut bake.meshes, defer)
         } else if let Some(mut pieces) =
             cache.fitted(base, if preview.is_some() { base.visual_digest() } else { digest }, &mut bake.meshes, defer)
         {
@@ -390,8 +392,13 @@ pub(super) fn sync_creature_blueprints(
         let body_entity = piece.entity;
         let spine: Vec<_> = sdf.nodes().iter().map(|n| Vec3::from_array(n.position)).collect();
         let pose = solve_creature_pose(bp, AnimationActivity::Idle, 0.0, 0.0, 0.0);
-        let mut palette = spine.clone();
-        palette.extend(pose.limbs.iter().map(|l| Vec3::from_array(l.joints[0])));
+        let palette = if let Some((rig, src)) = bp.design.rig.as_deref().zip(bp.design.source.as_deref()) {
+            rig.rest(src, sdf.nodes()).into_iter().map(Vec3::from_array).collect()
+        } else {
+            let mut points = spine.clone();
+            points.extend(pose.limbs.iter().map(|l| Vec3::from_array(l.joints[0])));
+            points
+        };
         bake.bind(&mut piece, palette, None);
         if let Some(skin) = &mut piece.skin {
             skin.sockets = pose

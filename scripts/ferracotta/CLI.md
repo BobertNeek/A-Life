@@ -65,6 +65,45 @@ An edit program is UTF-8 JSON, up to 2 MiB and 512 operations. Use `--apply -` t
 * Put `form` inside the program. Omit `regenerate` to preserve other forms. Setting it to `true` on the base regenerates the other four forms, including any overrides.
 * Use `--schema` for the complete operation list, surface and pattern names, symmetry values and import categories.
 
+## Edit a skeleton and its mesh
+
+Use **Build → Rig** in Studio. The same operations are available in both CLIs through `--apply`. Check `--schema` for `rig` before using an older binary. Keep an editable PNG card or family JSON. GLB is for playback and further work in 3D tools. Reimporting a model through the ordinary mesh importer does not restore all the native controls.
+
+**Bind whole form** turns the visible pieces of the current age into one fitted mesh. It captures the colours, emissive details, joint hierarchy, skin weights, Walk and Greet. The pieces then share a surface finish and lose their individual part controls. **Bind body only** leaves modular attachments editable. Use whole form for welded regions. **Ball**, **Box** and **Rod** replace the current age with a new mesh and a root joint. Studio asks before converting or replacing a form.
+
+* In **Joints**, select a joint on the model or in the list. Drag from any joint with **Branch** to add a pivot inside existing clay, or use **Grow clay** to extend the surface too. Start again at the same parent to make siblings. Use **Move clay** to take the branch and its weighted vertices with you. **Pivot only** changes the bend point. Select **Reparent** and click the new parent to change a connection.
+* In **Pose**, choose X, Y or Z. Scroll over a joint to bend it by five degrees per wheel step, or drag its ring. Scroll off the joints to zoom. **Local** shows the selected joint, its parent and its children. **Hide** clears the guides. **Preview** blends between the resting form and full bend. A saved bend becomes part of the Flex animation.
+* **Weights** shows how strongly each area follows the selected joint. Set a weight and radius, then drag the brush. **One point** limits a stroke to a single vertex. Each vertex can follow up to four joints. Its other influences adjust automatically. The heat map never becomes part of the creature's colour.
+* In **Mesh**, drag clay, smooth a patch, split a triangle or extrude a face. Place a shape by clicking the surface, selecting a joint or setting its coordinates. The pencil buttons accept exact values. The vertex and face controls can also select points behind the visible surface.
+* Use **Apply to all ages** to rebuild the other four forms from the active one. This replaces any overrides on those forms. Undo restores them. In a script use `"regenerate":true` on the base adult. Omit it to keep the other forms.
+
+Try this wave on the supplied Kilnivore. Save the program as `wave.fedit`.
+
+```json
+{
+  "version": 1,
+  "operations": [
+    {"op":"rig","edit":{"op":"bind"}},
+    {"op":"rig","edit":{"op":"flex","bone":"arm-stubclaw-4.R.joint.0","degrees":[0,0,52]}},
+    {"op":"rig","edit":{"op":"flex","bone":"arm-stubclaw-4.R.joint.1","degrees":[24,0,76]}},
+    {"op":"rig","edit":{"op":"flex","bone":"ear-imp-2.L","degrees":[0,0,-24]}}
+  ]
+}
+```
+
+```sh
+ferracotta --starter kilnivore --apply wave.fedit --export wave.png
+ferracotta --open wave.png --inspect
+ferracotta --open wave.png --rig-view pose
+ferracotta --open wave.png --export wave.glb
+```
+
+Use `--rig-view joints|mesh|weights|pose` to open a panel directly. Add `--capture view.png` for a Studio screenshot. `--inspect` lists bone names, parents and pivots. Use `--export family.json` to inspect `design.source.vertices`, `design.source.triangles` and `design.rig.skin`. Indices start at zero. Joint positions are absolute rest coordinates in metres. Local `flex` angles use degrees. A rig can contain 256 joints, including its root.
+
+For a new branch, use `{"op":"rig","edit":{"op":"add","parent":"Root","name":"Tip","position":[0.65,0.9,0],"radius":0.1,"grow":true}}` after `new` or `bind`. An ordinary branch transfers influence from a nearby connected patch of the parent. A radius of zero adds a pivot you can paint by hand. On a brush operation, a zero radius affects one vertex. `move` carries descendants and clay by default. Set `"carry":false` to move just the pivot.
+
+Breeding blends pivots, bends, vertex positions, pigments and weights when the rest cage, triangle order, joint names and parent indices agree. Different topologies inherit one complete rig and its matching mesh. A single rigged parent supplies the rig. Qualia applies these rules to each life stage as an appearance trait, separate from the simulation genome.
+
 ## Exchange parts and models
 
 ```sh
