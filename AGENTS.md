@@ -2,7 +2,7 @@
 
 Follow the requested behavior across the simulation, creature brain and evaluator. Treat dated implementation plans as historical context. Preserve current behavioral contracts and verify results under the requested conditions. Record any changes to the workload or test conditions. See [survival evaluation](docs/benchmarks/n2048-survival.md) for Island comparisons.
 
-For behavior, consult relevant sections of [organism and gameplay design](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md). For current code use [architecture](docs/ARCHITECTURE.md) and the touched crate's AGENTS.md. On open gameplay questions consider Creatures 3 / Docking Station and the effects on creature and player.
+For behavior, consult relevant sections of [organism and gameplay design](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md). For current code use [architecture](docs/ARCHITECTURE.md) and the touched crate's AGENTS.md. Check [status](docs/STATUS.md) for current repo-wide TODOs and open limits. On open gameplay questions consider Creatures 3 / Docking Station and the effects on creature and player.
 
 Gameplay cognition runs on GPU. The world validates actions and carries speech spatially. The local SLM supplies private context. External teachers use ordinary perception. Offline CPU training is opt-in and must preserve neural and learning semantics.
 
