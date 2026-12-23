@@ -515,3 +515,78 @@ fn eye_blink_and_expression_lid_step_respect_far_tier_and_sleep() {
         assert_eq!(eye_step(app.world_mut()), floor, "expression {expr:?} floor mismatch");
     }
 }
+
+#[test]
+fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
+    let mut app = app();
+    let bp = CreatureBlueprint::preset_biped();
+    let pose = solve_creature_pose(&bp, AnimationActivity::Idle, 0.0, 0.0, 0.0);
+    let actor = app
+        .world_mut()
+        .spawn((
+            CreatureBlueprintComponent::new(bp.clone()),
+            CreatureAnimationDriver { paused: true, time_sec: 0.0, ..default() },
+            RenderTier::Near,
+        ))
+        .id();
+    app.update();
+    app.update();
+
+    let rig = app.world().get::<CreatureVisualRig>(actor).unwrap();
+    let ear_entity = bp
+        .attachments
+        .iter()
+        .find(|a| a.role == PartRole::HearingOrgan)
+        .and_then(|a| rig.parts.get(&PartKey::Part(a.id, false)))
+        .map(|p| p.entity)
+        .expect("preset biped ear");
+    let jaw_entity = bp
+        .attachments
+        .iter()
+        .find(|a| a.role == PartRole::Mouth)
+        .and_then(|a| rig.parts.get(&PartKey::Jaw(a.id, false)))
+        .map(|p| p.entity);
+    let neutral_ear = app.world().get::<Transform>(ear_entity).unwrap().rotation;
+    let neutral_jaw = jaw_entity.map(|e| app.world().get::<Transform>(e).unwrap().rotation);
+    let eye_step = |w: &mut World| -> u8 { w.query::<&Eyelids>().iter(w).next().unwrap().step };
+    assert_eq!(eye_step(app.world_mut()), 0);
+
+    // Gradual drowsiness droops eyelids and ears without forcing Tired expression.
+    {
+        let mut d = app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap();
+        d.drowsiness = 0.85;
+        d.body_rotation = Quat::from_rotation_x(0.06);
+    }
+    app.update();
+    let drowsy_step = eye_step(app.world_mut());
+    assert!(drowsy_step >= 4, "expected drowsy lid droop >= 4, got {drowsy_step}");
+    let drowsy_ear = app.world().get::<Transform>(ear_entity).unwrap().rotation;
+    assert!(neutral_ear.angle_between(drowsy_ear) > 0.15, "drowsiness should visibly relax ears");
+
+    // Ground-plane pivot keeps the foot sole at host local y == 0 while leaning torso.
+    let leaned_driver = app.world().get::<CreatureAnimationDriver>(actor).unwrap().clone();
+    let leaned_tf = visual_transform(&leaned_driver, &pose);
+    let foot_in_host = leaned_tf.transform_point(Vec3::new(0.0, -pose.root_y_offset, 0.0));
+    assert!(foot_in_host.length() < 1e-4, "foot pivot drifted under body_rotation: {foot_in_host:?}");
+
+    // Yawn squints lids further, lifts ears out of droop, and opens articulated jaw if present.
+    {
+        let mut d = app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap();
+        d.yawn = 1.0;
+        d.body_rotation = Quat::from_rotation_x(-0.10);
+    }
+    app.update();
+    let yawn_step = eye_step(app.world_mut());
+    assert!(yawn_step > drowsy_step, "yawn squint ({yawn_step}) should exceed drowsy lid ({drowsy_step})");
+    let yawn_ear = app.world().get::<Transform>(ear_entity).unwrap().rotation;
+    assert!(drowsy_ear.angle_between(yawn_ear) > 0.15, "yawn should shift ears out of droop");
+    if let (Some(e), Some(neutral)) = (jaw_entity, neutral_jaw) {
+        let yawn_jaw = app.world().get::<Transform>(e).unwrap().rotation;
+        assert!(neutral.angle_between(yawn_jaw) > 0.25, "yawn should open articulated jaw");
+    }
+
+    // Acute fear overrides drowsiness/yawn lid closure.
+    app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap().expression = CreatureExpression::Afraid;
+    app.update();
+    assert_eq!(eye_step(app.world_mut()), 0, "Afraid must keep eyes wide open even when fatigued");
+}

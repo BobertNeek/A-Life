@@ -1385,6 +1385,61 @@ pub struct BiochemicalWorkReceipt {
     pub neural_emitter_evaluations: u32,
 }
 
+/// Source of one observed chemical concentration change during a single
+/// biochemical advance step.
+///
+/// This records exact per-step biochemical accounting only; it does not infer
+/// causal neural attribution, which requires paired controlled observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChemicalFlowOrigin {
+    PassiveDecay,
+    BodyEmitter { emitter_index: u16, source: BiochemicalSourceLocus },
+    Neuroemitter { neuroemitter_index: u16, source: NeuralEmissionClass },
+    Reaction { reaction_index: u16 },
+    PubertyClamp,
+}
+
+/// One signed contribution to a single species concentration within a step.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChemicalFlowEvent {
+    pub species: ChemicalSpeciesId,
+    pub origin: ChemicalFlowOrigin,
+    /// Unclamped delta requested by this origin before `[minimum, maximum]` bounds.
+    pub requested_delta: f32,
+    /// Actual signed change applied to `concentrations[index]`.
+    pub applied_delta: f32,
+    /// Portion of `requested_delta` lost to concentration bounds or reaction room caps.
+    pub clamped_loss: f32,
+}
+
+/// Per-species concentration checkpoints across one biochemical step.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChemicalSpeciesStepAccounting {
+    pub species: ChemicalSpeciesId,
+    pub before: f32,
+    pub after_decay: f32,
+    pub after: f32,
+}
+
+/// Opt-in, strictly observational accounting for one `BiochemicalGraphState` advance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BiochemicalGraphStepTrace {
+    pub from_tick: Tick,
+    pub to_tick: Tick,
+    pub developmental_expression: f32,
+    pub species: Vec<ChemicalSpeciesStepAccounting>,
+    pub flows: Vec<ChemicalFlowEvent>,
+}
+
+impl BiochemicalGraphStepTrace {
+    pub fn species_accounting(&self, species: ChemicalSpeciesId) -> Option<ChemicalSpeciesStepAccounting> {
+        self.species.iter().copied().find(|row| row.species == species)
+    }
+    pub fn flows_for(&self, species: ChemicalSpeciesId) -> impl Iterator<Item = &ChemicalFlowEvent> {
+        self.flows.iter().filter(move |flow| flow.species == species)
+    }
+}
+
 impl BiochemicalWorkReceipt {
     pub const fn total(self) -> u64 {
         self.species_updates as u64
@@ -1470,6 +1525,64 @@ impl BiochemicalGraphState {
         developmental_expression: f32,
         awake_rest: crate::AwakeRestEventV1,
     ) -> Result<(Self, BiochemicalWorkReceipt), ScaffoldContractError> {
+        self.advance_with_awake_rest_event_v1_traced(
+            next_tick,
+            body,
+            event,
+            neural,
+            phenotype,
+            developmental_expression,
+            awake_rest,
+            None,
+        )
+    }
+
+    /// Opt-in observational variant of `advance_with_awake_rest_event_v1` that
+    /// records exact per-origin deltas and clamping losses without altering
+    /// arithmetic ordering or resulting concentrations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_trace(
+        &self,
+        next_tick: Tick,
+        body: BodyState,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &BiochemicalPhenotype,
+        developmental_expression: f32,
+        awake_rest: crate::AwakeRestEventV1,
+    ) -> Result<(Self, BiochemicalWorkReceipt, BiochemicalGraphStepTrace), ScaffoldContractError> {
+        let mut trace = BiochemicalGraphStepTrace {
+            from_tick: self.tick,
+            to_tick: next_tick,
+            developmental_expression,
+            species: Vec::with_capacity(phenotype.species.len()),
+            flows: Vec::new(),
+        };
+        let (next, receipt) = self.advance_with_awake_rest_event_v1_traced(
+            next_tick,
+            body,
+            event,
+            neural,
+            phenotype,
+            developmental_expression,
+            awake_rest,
+            Some(&mut trace),
+        )?;
+        Ok((next, receipt, trace))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_with_awake_rest_event_v1_traced(
+        &self,
+        next_tick: Tick,
+        body: BodyState,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &BiochemicalPhenotype,
+        developmental_expression: f32,
+        awake_rest: crate::AwakeRestEventV1,
+        mut trace: Option<&mut BiochemicalGraphStepTrace>,
+    ) -> Result<(Self, BiochemicalWorkReceipt), ScaffoldContractError> {
         awake_rest.validate_for(event, phenotype)?;
         if awake_rest.dose() > 0.0 && body.sleeping {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -1486,14 +1599,45 @@ impl BiochemicalGraphState {
         let elapsed = next_tick.raw().saturating_sub(self.tick.raw()).min(64) as f32;
         let mut next = *self;
         next.tick = next_tick;
-        for (index, species) in phenotype.species.iter().enumerate() {
-            let expressed_baseline = species.expressed_baseline(developmental_expression);
-            next.concentrations[index] = (expressed_baseline
-                + (self.concentrations[index] - expressed_baseline)
-                    * if elapsed == 1.0 { species.decay_retention } else { species.decay_retention.powf(elapsed) })
-            .clamp(species.minimum, species.maximum);
+        if let Some(t) = trace.as_deref_mut() {
+            t.from_tick = self.tick;
+            t.to_tick = next_tick;
+            t.developmental_expression = developmental_expression;
+            t.species.clear();
+            t.species.reserve(phenotype.species.len());
+            t.flows.clear();
         }
-        for (emitter, target_index) in phenotype.emitters.iter().zip(&phenotype.compiled.emitter_targets) {
+        for (index, species) in phenotype.species.iter().enumerate() {
+            let before = self.concentrations[index];
+            let expressed_baseline = species.expressed_baseline(developmental_expression);
+            let unclamped = expressed_baseline
+                + (before - expressed_baseline)
+                    * if elapsed == 1.0 { species.decay_retention } else { species.decay_retention.powf(elapsed) };
+            let after_decay = unclamped.clamp(species.minimum, species.maximum);
+            next.concentrations[index] = after_decay;
+            if let Some(t) = trace.as_deref_mut() {
+                t.species.push(ChemicalSpeciesStepAccounting {
+                    species: species.id,
+                    before,
+                    after_decay,
+                    after: after_decay,
+                });
+                let requested_delta = unclamped - before;
+                let applied_delta = after_decay - before;
+                if requested_delta != 0.0 || applied_delta != 0.0 {
+                    t.flows.push(ChemicalFlowEvent {
+                        species: species.id,
+                        origin: ChemicalFlowOrigin::PassiveDecay,
+                        requested_delta,
+                        applied_delta,
+                        clamped_loss: unclamped - after_decay,
+                    });
+                }
+            }
+        }
+        for (emitter_index, (emitter, target_index)) in
+            phenotype.emitters.iter().zip(&phenotype.compiled.emitter_targets).enumerate()
+        {
             let cadence_crossings = crossed_cadence(self.tick, next_tick, emitter.cadence_ticks);
             if cadence_crossings > 0 {
                 let source = source_value(emitter.source, body, event, awake_rest);
@@ -1509,20 +1653,23 @@ impl BiochemicalGraphState {
                     }
                 };
                 let release_count = emitter_release_count(emitter.source, cadence_crossings, awake_rest, event);
-                apply_delta(
+                let delta = response
+                    * emitter.gain
+                    * developmental_expression.max(emitter.developmental_expression_floor)
+                    * release_count as f32;
+                apply_delta_traced(
                     phenotype,
                     &mut next,
                     *target_index,
-                    response
-                        * emitter.gain
-                        * developmental_expression.max(emitter.developmental_expression_floor)
-                        * release_count as f32,
+                    delta,
+                    ChemicalFlowOrigin::BodyEmitter { emitter_index: emitter_index as u16, source: emitter.source },
+                    trace.as_deref_mut().map(|t| &mut t.flows),
                 );
             }
         }
         let neural_evaluations = if let Some(frame) = neural {
-            for (neuroemitter, target_index) in
-                phenotype.neuroemitters.iter().zip(&phenotype.compiled.neuroemitter_targets)
+            for (neuroemitter_index, (neuroemitter, target_index)) in
+                phenotype.neuroemitters.iter().zip(&phenotype.compiled.neuroemitter_targets).enumerate()
             {
                 let activity = frame
                     .emissions
@@ -1531,11 +1678,17 @@ impl BiochemicalGraphState {
                     .map(|emission| emission.activity * emission.confidence)
                     .fold(0.0, f32::max);
                 let response = (activity - neuroemitter.threshold).max(0.0);
-                apply_delta(
+                let delta = response * neuroemitter.gain * developmental_expression;
+                apply_delta_traced(
                     phenotype,
                     &mut next,
                     *target_index,
-                    response * neuroemitter.gain * developmental_expression,
+                    delta,
+                    ChemicalFlowOrigin::Neuroemitter {
+                        neuroemitter_index: neuroemitter_index as u16,
+                        source: neuroemitter.source,
+                    },
+                    trace.as_deref_mut().map(|t| &mut t.flows),
                 );
             }
             phenotype.neuroemitters.len() as u32
@@ -1550,9 +1703,16 @@ impl BiochemicalGraphState {
                 &phenotype.compiled.reactions[index],
                 phenotype.compiled.rate_controls[index],
                 elapsed * developmental_expression,
+                index,
+                trace.as_deref_mut().map(|t| &mut t.flows),
             )?;
         }
         next.validate_against(phenotype)?;
+        if let Some(t) = trace {
+            for (index, row) in t.species.iter_mut().enumerate() {
+                row.after = next.concentrations[index];
+            }
+        }
         Ok((
             next,
             BiochemicalWorkReceipt {
@@ -1584,17 +1744,43 @@ impl BiochemicalGraphState {
         phenotype: &BiochemicalPhenotype,
         puberty_reached: bool,
     ) -> Result<HomeostaticSnapshot, ScaffoldContractError> {
+        self.developmental_homeostasis_traced(phenotype, puberty_reached, None).map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) fn developmental_homeostasis_traced(
+        &mut self,
+        phenotype: &BiochemicalPhenotype,
+        puberty_reached: bool,
+        trace: Option<&mut BiochemicalGraphStepTrace>,
+    ) -> Result<(HomeostaticSnapshot, bool), ScaffoldContractError> {
         // Decay can restore a nonzero baseline even without a mate encounter.
+        let mut puberty_reproductive_clamped = false;
         if !puberty_reached {
             if let Some(index) = phenotype.species_index(ids::REPRODUCTIVE) {
+                let before = self.concentrations[index];
                 self.concentrations[index] = 0.0;
+                if before != 0.0 {
+                    puberty_reproductive_clamped = true;
+                    if let Some(t) = trace {
+                        t.flows.push(ChemicalFlowEvent {
+                            species: ids::REPRODUCTIVE,
+                            origin: ChemicalFlowOrigin::PubertyClamp,
+                            requested_delta: -before,
+                            applied_delta: -before,
+                            clamped_loss: 0.0,
+                        });
+                        if let Some(row) = t.species.get_mut(index) {
+                            row.after = 0.0;
+                        }
+                    }
+                }
             }
         }
         let mut snapshot = self.derive_homeostasis(phenotype)?;
         if !puberty_reached {
             snapshot.drives.reproductive_drive = 0.0;
         }
-        Ok(snapshot)
+        Ok((snapshot, puberty_reproductive_clamped))
     }
     pub fn derive_homeostasis(
         &self,
@@ -1815,6 +2001,7 @@ fn validate_reaction_species(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_reaction(
     phenotype: &BiochemicalPhenotype,
     state: &mut BiochemicalGraphState,
@@ -1822,6 +2009,8 @@ fn apply_reaction(
     participants: &[ReactionParticipant],
     rate_control: Option<usize>,
     elapsed: f32,
+    reaction_index: usize,
+    trace: Option<&mut Vec<ChemicalFlowEvent>>,
 ) -> Result<(), ScaffoldContractError> {
     if participants.iter().all(|row| row.net == 0.0) {
         return Ok(());
@@ -1848,6 +2037,7 @@ fn apply_reaction(
     if extent == 0.0 {
         return Ok(());
     }
+    let unbounded_extent = extent;
     for participant in participants {
         let index = participant.index;
         let row = phenotype.species[index];
@@ -1868,6 +2058,18 @@ fn apply_reaction(
         extent = extent.min(candidate);
     }
     if extent == 0.0 {
+        if let Some(flows) = trace {
+            for participant in participants.iter().filter(|row| row.net != 0.0) {
+                let requested_delta = (unbounded_extent * participant.net) as f32;
+                flows.push(ChemicalFlowEvent {
+                    species: phenotype.species[participant.index].id,
+                    origin: ChemicalFlowOrigin::Reaction { reaction_index: reaction_index as u16 },
+                    requested_delta,
+                    applied_delta: 0.0,
+                    clamped_loss: requested_delta,
+                });
+            }
+        }
         return Ok(());
     }
     // At most four participants. Validate all results before publishing any of them.
@@ -1892,8 +2094,31 @@ fn apply_reaction(
         updates[count] = (index, value.clamp(row.minimum, row.maximum));
         count += 1;
     }
-    for &(index, value) in &updates[..count] {
-        state.concentrations[index] = value;
+    if let Some(flows) = trace {
+        for (slot, participant) in participants.iter().filter(|row| row.net != 0.0).enumerate() {
+            let (index, value) = updates[slot];
+            let before = state.concentrations[index];
+            state.concentrations[index] = value;
+            let requested_f64 = unbounded_extent * participant.net;
+            let requested_delta = requested_f64 as f32;
+            let applied_delta = value - before;
+            let clamped_loss = if extent == unbounded_extent && value == ((f64::from(before) + requested_f64) as f32) {
+                0.0
+            } else {
+                (requested_f64 - (f64::from(value) - f64::from(before))) as f32
+            };
+            flows.push(ChemicalFlowEvent {
+                species: phenotype.species[index].id,
+                origin: ChemicalFlowOrigin::Reaction { reaction_index: reaction_index as u16 },
+                requested_delta,
+                applied_delta,
+                clamped_loss,
+            });
+        }
+    } else {
+        for &(index, value) in &updates[..count] {
+            state.concentrations[index] = value;
+        }
     }
     Ok(())
 }
@@ -1901,6 +2126,32 @@ fn apply_reaction(
 fn apply_delta(phenotype: &BiochemicalPhenotype, state: &mut BiochemicalGraphState, index: usize, delta: f32) {
     let row = phenotype.species[index];
     state.concentrations[index] = (state.concentrations[index] + delta).clamp(row.minimum, row.maximum);
+}
+
+fn apply_delta_traced(
+    phenotype: &BiochemicalPhenotype,
+    state: &mut BiochemicalGraphState,
+    index: usize,
+    delta: f32,
+    origin: ChemicalFlowOrigin,
+    trace: Option<&mut Vec<ChemicalFlowEvent>>,
+) {
+    let row = phenotype.species[index];
+    let before = state.concentrations[index];
+    let unclamped = before + delta;
+    let after = unclamped.clamp(row.minimum, row.maximum);
+    state.concentrations[index] = after;
+    if let Some(flows) = trace {
+        if delta != 0.0 || after != before {
+            flows.push(ChemicalFlowEvent {
+                species: row.id,
+                origin,
+                requested_delta: delta,
+                applied_delta: after - before,
+                clamped_loss: unclamped - after,
+            });
+        }
+    }
 }
 
 fn receptor_group_signal(
@@ -2288,5 +2539,116 @@ mod awake_rest_v1_tests {
             .flat_map(f32::to_le_bytes)
             .collect();
         assert_eq!(bincode::serde::encode_to_vec(event, bincode::config::standard()).unwrap(), expected);
+    }
+}
+
+#[cfg(test)]
+mod provenance_trace_tests {
+    use super::*;
+    use crate::{
+        BrainCapacityClass, CreatureGenome, FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId,
+    };
+
+    #[test]
+    fn traced_graph_advance_matches_untraced_bit_for_bit_and_accounts_all_origins() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0x0F10_CAFE,
+            FoundationGeneticIdentity::new(
+                FoundationId::N2048_V1.raw(),
+                1,
+                FoundationCompatibilityFamilyId::N2048_FOUNDATION.raw(),
+                BrainCapacityClass::N2048_ID,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let graph = &phenotype.chemistry.biochemical;
+        let mut untraced = BiochemicalGraphState::new(graph, Tick::ZERO, 1.0).unwrap();
+        let mut traced = untraced;
+        let mut body = crate::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap().body;
+        body.set_energy(0.35).unwrap();
+        let event = BodyEventDelta {
+            nutrition: 0.90,
+            damage: 0.70,
+            temperature_stress: 0.40,
+            ..BodyEventDelta::zero()
+        };
+        let neural = NeuralEmissionFrame::new(
+            Tick::ZERO,
+            1,
+            vec![
+                NeuralEmission::new(NeuralEmissionClass::RegionalArousal, 0.85, 1.0).unwrap(),
+                NeuralEmission::new(NeuralEmissionClass::PredictionResidual, 0.60, 1.0).unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let (next_untraced, receipt_untraced) = untraced
+            .advance_with_awake_rest_event_v1(Tick(1), body, event, Some(&neural), graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .unwrap();
+        let (next_traced, receipt_traced, trace) = traced
+            .advance_with_trace(Tick(1), body, event, Some(&neural), graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .unwrap();
+
+        assert_eq!(receipt_traced, receipt_untraced);
+        assert_eq!(next_traced.active_species, next_untraced.active_species);
+        for index in 0..usize::from(next_untraced.active_species) {
+            assert_eq!(
+                next_traced.concentrations[index].to_bits(),
+                next_untraced.concentrations[index].to_bits(),
+                "species index {index} diverged between untraced and traced advance"
+            );
+        }
+
+        // Exact conservation across every species: before + sum(applied_delta) == after.
+        assert_eq!(trace.species.len(), graph.species().len());
+        for accounting in &trace.species {
+            let flow_sum: f32 = trace.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
+            assert!(
+                ((accounting.before + flow_sum) - accounting.after).abs() < 1e-5,
+                "species {:?}: before {} + flows {} != after {}",
+                accounting.species,
+                accounting.before,
+                flow_sum,
+                accounting.after
+            );
+        }
+
+        // Verify body emitter, neuroemitter, and NUTRIENT -> BRAIN_ATP reaction all appear.
+        assert!(trace.flows.iter().any(|f| matches!(
+            f.origin,
+            ChemicalFlowOrigin::BodyEmitter { source: BiochemicalSourceLocus::Nutrition, .. }
+        ) && f.species == ids::NUTRIENT && f.applied_delta > 0.0));
+        assert!(trace.flows.iter().any(|f| matches!(
+            f.origin,
+            ChemicalFlowOrigin::Neuroemitter { source: NeuralEmissionClass::RegionalArousal, .. }
+        ) && f.species == ids::ADRENALINE && f.applied_delta > 0.0));
+        assert!(trace.flows.iter().any(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 })
+            && f.species == ids::BRAIN_ATP
+            && f.applied_delta > 0.0));
+
+        // Saturation test: saturate BRAIN_ATP at maximum and feed NUTRIENT so the
+        // reaction wants to run but is capped at ceiling (clamped_loss > 0).
+        untraced = next_untraced;
+        traced = next_traced;
+        let atp_idx = graph.species_index(ids::BRAIN_ATP).unwrap();
+        let atp_max = graph.species()[atp_idx].maximum;
+        untraced.concentrations[atp_idx] = atp_max;
+        traced.concentrations[atp_idx] = atp_max;
+        let feed = BodyEventDelta { nutrition: 1.0, ..BodyEventDelta::zero() };
+        let (sat_untraced, _) = untraced
+            .advance_with_awake_rest_event_v1(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .unwrap();
+        let (sat_traced, _, sat_trace) = traced
+            .advance_with_trace(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .unwrap();
+        assert_eq!(sat_traced.concentrations[atp_idx].to_bits(), sat_untraced.concentrations[atp_idx].to_bits());
+        let atp_reaction = sat_trace
+            .flows_for(ids::BRAIN_ATP)
+            .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
+            .expect("saturated ATP reaction should still record blocked flow");
+        assert!(atp_reaction.requested_delta > 0.0);
+        assert!(atp_reaction.clamped_loss > 0.0);
     }
 }

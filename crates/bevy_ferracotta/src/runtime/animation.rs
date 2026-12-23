@@ -17,14 +17,32 @@ fn expression(
     }
     match part.role {
         PartRole::HearingOrgan => {
-            let mood = match driver.expression {
+            let awake = driver.activity != AnimationActivity::Sleeping;
+            let alert = matches!(driver.expression, CreatureExpression::Afraid | CreatureExpression::Pained);
+            let drowsy = if awake && !alert && driver.drowsiness.is_finite() {
+                driver.drowsiness.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let yawn = if awake && !alert && driver.yawn.is_finite() {
+                driver.yawn.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let base_mood: f32 = match driver.expression {
                 CreatureExpression::Afraid | CreatureExpression::Pained => 0.52,
                 CreatureExpression::Tired => 0.26,
                 CreatureExpression::Curious => -0.22,
                 CreatureExpression::Happy => -0.10,
                 _ => 0.,
             };
-            let flick = (t * 2.15 + side * 0.73).sin().max(0.).powi(34);
+            let drowsy_droop = 0.30 * drowsy * (1.0 - 0.75 * yawn);
+            let mood = if driver.expression == CreatureExpression::Tired {
+                base_mood.max(drowsy_droop) - 0.22 * yawn
+            } else {
+                base_mood + drowsy_droop - 0.22 * yawn
+            };
+            let flick = (t * 2.15 + side * 0.73).sin().max(0.).powi(34) * (1.0 - 0.65 * drowsy);
             let relax = if driver.activity == AnimationActivity::Sleeping { 0.6 } else { 0. };
             tf.rotate_local_x(mood + relax + 0.04 * (t * 3.1).sin() + 0.16 * flick);
             tf.rotate_local_z(side * (0.04 * (t * 2.1 + side).sin() + 0.12 * flick + mood * 0.6));
@@ -176,7 +194,7 @@ pub(super) fn animate_creatures(
             expression(&mut tf, att, mirrored, &driver, sleep);
             if matches!(key, PartKey::Jaw(..)) {
                 let t = driver.time_sec;
-                let jaw = match driver.activity {
+                let mut jaw = match driver.activity {
                     AnimationActivity::Signaling => 0.30 + 0.19 * (t * 13.0).sin(),
                     AnimationActivity::Interacting => 0.21 + 0.20 * (t * 9.6).sin(),
                     AnimationActivity::Afraid | AnimationActivity::Hurt => 0.33,
@@ -189,6 +207,9 @@ pub(super) fn animate_creatures(
                         _ => 0.017 * (1. + (t * 2.4).sin()),
                     },
                 };
+                if driver.activity != AnimationActivity::Sleeping && driver.yawn.is_finite() && driver.yawn > 0.0 {
+                    jaw = jaw.max(0.56 * driver.yawn.clamp(0.0, 1.0));
+                }
                 apply_jaw_hinge(&mut tf, &att.part_id, jaw);
             }
             // Pieces share the visual root. Compose each ancestor's animation

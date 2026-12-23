@@ -337,6 +337,15 @@ fn project(
             next.time_sec = v.motion.stride_phase() * std::f32::consts::TAU / (4.8 + next.speed * 2.4);
             next.paused = true;
         }
+        let (body_offset, body_rotation) = v.body_language.terracotta_pose(
+            marker.animation,
+            next.activity == AnimationActivity::Moving,
+            v.motion.stride_phase(),
+        );
+        next.drowsiness = v.body_language.drowsiness_for(marker.animation);
+        next.yawn = v.body_language.yawn_arc_for(marker.animation);
+        next.body_offset = body_offset;
+        next.body_rotation = body_rotation;
         driver.set_if_neq(next);
         tier.set_if_neq(match marker.lod {
             Fvr04CreatureLod::FullVoxel => RenderTier::Auto,
@@ -467,5 +476,91 @@ mod tests {
         assert_eq!(world.get::<Transform>(root).unwrap().translation, Vec3::new(3., 2., 1.));
         assert_eq!(activity(CreatureAnimationState::Moving), AnimationActivity::Idle);
         assert_eq!(activity(CreatureAnimationState::Sleeping), AnimationActivity::Sleeping);
+    }
+
+    #[test]
+    fn kilnkin_projects_body_language_fatigue_and_yawn_with_grounded_feet() {
+        use bevy::ecs::system::RunSystemOnce;
+        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        let mut world = World::default();
+        world.insert_resource(Wardrobe(vec![Family::new(kilnkin).unwrap()]));
+        let target = Transform::from_xyz(1.0, 0.5, 2.0);
+        let root = world
+            .spawn((
+                target,
+                Fvr04ProductionCreatureVisualMarker {
+                    stable_id: WorldEntityId(77),
+                    organism_id: OrganismId(12),
+                    tile: VoxelTileCoord::new(0, 0),
+                    expression: CreatureExpressionState::Neutral,
+                    animation: CreatureAnimationState::Idle,
+                    lod: Fvr04CreatureLod::FullVoxel,
+                    base_translation: target.translation,
+                    local_offset: Vec3::ZERO,
+                    base_scale: Vec3::ONE,
+                    local_bounds: LOCAL_BOUNDS,
+                    surface_height: 0.5,
+                    body_yaw: 0.0,
+                    head_yaw: 0.0,
+                    phase: 0.0,
+                },
+            ))
+            .id();
+        assert!(attach(&mut world, root, CreatureAppearanceGenome::default()));
+
+        // Fatigued idle Kilnkin slouches via body_rotation without sinking feet underground.
+        {
+            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
+            visual.body_language.fatigue_intensity = 0.85;
+            visual.body_language.yawn_cooldown = 0.0;
+        }
+        world.run_system_once(project).unwrap();
+        let driver = world.get::<Driver>(root).unwrap();
+        assert!((driver.drowsiness - 0.85).abs() < 1e-6);
+        assert_eq!(driver.yawn, 0.0);
+        assert!(driver.body_offset.y >= 0.0, "Kilnkin feet must never sink underground");
+        assert_ne!(driver.body_rotation, Quat::IDENTITY, "fatigued Kilnkin should visibly slouch");
+        let slouch_rot = driver.body_rotation;
+
+        // Advancing an eligible yawn across multiple clamped frames arcs yawn > 0 and leans Kilnkin back.
+        {
+            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
+            visual.body_language.advance_yawn(0.05, false, true);
+            for _ in 0..5 {
+                visual.body_language.advance_yawn(0.10, false, true);
+            }
+        }
+        world.run_system_once(project).unwrap();
+        let driver = world.get::<Driver>(root).unwrap();
+        assert!(driver.yawn > 0.4, "expected active yawn arc on Kilnkin, got {}", driver.yawn);
+        assert!(driver.body_rotation.angle_between(slouch_rot) > 0.05, "yawn should shift Kilnkin posture");
+
+        // Pain recoil hop lifts cleanly (+Y) while limp in motion keeps feet grounded (y == 0).
+        {
+            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
+            visual.body_language.yawn_remaining = 0.0;
+            visual.body_language.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+        }
+        world.run_system_once(project).unwrap();
+        assert!(world.get::<Driver>(root).unwrap().body_offset.y > 0.1, "recoil hop should lift Kilnkin");
+        {
+            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
+            visual.body_language.recoil_remaining = 0.0;
+            visual.body_language.limp_intensity = 0.9;
+            visual.motion.gait = Some(1);
+        }
+        world.run_system_once(project).unwrap();
+        let moving_driver = world.get::<Driver>(root).unwrap();
+        assert_eq!(moving_driver.activity, AnimationActivity::Moving);
+        assert_eq!(moving_driver.body_offset.y, 0.0, "limping/fatigued Kilnkin walk must stay grounded");
+
+        // Sleep clears drowsiness/yawn on Kilnkin so sleep::bow and closed lids own the pose.
+        world.get_mut::<HearthlingVisual>(root).unwrap().motion.gait = None;
+        world.get_mut::<Fvr04ProductionCreatureVisualMarker>(root).unwrap().animation = CreatureAnimationState::Sleeping;
+        world.run_system_once(project).unwrap();
+        let sleep_driver = world.get::<Driver>(root).unwrap();
+        assert_eq!(sleep_driver.drowsiness, 0.0);
+        assert_eq!(sleep_driver.yawn, 0.0);
+        assert_eq!(world.get::<Transform>(root).unwrap(), &target, "host transform stays untouched");
     }
 }

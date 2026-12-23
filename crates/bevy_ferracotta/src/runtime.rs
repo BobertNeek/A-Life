@@ -119,6 +119,14 @@ pub struct CreatureAnimationDriver {
     pub grip: f32,
     pub foot_rotation: Quat,
     pub target: Option<Vec3>,
+    /// Gradual drowsiness `[0..1]` for eyelid droop and relaxed ear posture without forcing sleep.
+    pub drowsiness: f32,
+    /// Smooth yawn envelope `[0..1]` for eyelid squint, ear lift, and articulated jaw opening.
+    pub yawn: f32,
+    /// Host-space visual posture offset (e.g. shiver, recoil hop, carried sway).
+    pub body_offset: Vec3,
+    /// Host-space visual posture tilt/roll pivoted on the local ground plane so feet stay planted.
+    pub body_rotation: Quat,
 
     pub activity: AnimationActivity,
     pub speed: f32,
@@ -140,6 +148,10 @@ impl Default for CreatureAnimationDriver {
             grip: 0.0,
             foot_rotation: Quat::IDENTITY,
             target: None,
+            drowsiness: 0.0,
+            yawn: 0.0,
+            body_offset: Vec3::ZERO,
+            body_rotation: Quat::IDENTITY,
             activity: AnimationActivity::Idle,
             speed: 0.75,
             time_sec: 0.0,
@@ -198,6 +210,22 @@ fn lid_step(activity: AnimationActivity, time: f32) -> u8 {
     ((relaxed + (1.0 - relaxed) * blink) * 10.0).round() as u8
 }
 
+fn drowsy_lid_step(driver: &CreatureAnimationDriver) -> u8 {
+    if driver.activity == AnimationActivity::Sleeping
+        || matches!(
+            driver.expression,
+            CreatureExpression::Afraid | CreatureExpression::Pained | CreatureExpression::Curious
+        )
+    {
+        return 0;
+    }
+    let drowsiness = if driver.drowsiness.is_finite() { driver.drowsiness.clamp(0.0, 1.0) } else { 0.0 };
+    let yawn = if driver.yawn.is_finite() { driver.yawn.clamp(0.0, 1.0) } else { 0.0 };
+    let fatigue_step = if drowsiness > 0.05 { (1.5 + 3.0 * drowsiness).round() as u8 } else { 0 };
+    let yawn_step = if yawn > 0.0 { (2.5 + 4.5 * yawn).round() as u8 } else { 0 };
+    fatigue_step.max(yawn_step)
+}
+
 /// A tentative pose is visible to the renderer only. Readers of the public
 /// component (saving, history, host integrations) see the committed form.
 #[derive(Component)]
@@ -247,7 +275,7 @@ fn animate_eyes(
         } else if rig.tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
             0
         } else {
-            lid_step(driver.activity, driver.time_sec).max(mood)
+            lid_step(driver.activity, driver.time_sec).max(mood).max(drowsy_lid_step(driver))
         };
         if step == lids.step {
             continue;
@@ -378,11 +406,18 @@ pub(crate) fn visual_transform(
     pose: &ferracotta_core::SolvedCreaturePose,
 ) -> Transform {
     let s = driver.visual_scale.clamp(0.35, 1.6);
-
+    let offset = if driver.body_offset.is_finite() { driver.body_offset } else { Vec3::ZERO };
+    let body_rot = if driver.body_rotation.is_finite() && driver.body_rotation.length_squared() > 1e-8 {
+        driver.body_rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
     let [x, y, z] = pose.root_rotation_xyz;
+    let base_translation = Vec3::Y * (pose.root_y_offset * s);
+    let translation = if body_rot == Quat::IDENTITY { base_translation } else { body_rot * base_translation } + offset;
     Transform {
-        translation: Vec3::Y * (pose.root_y_offset * s),
-        rotation: Quat::from_rotation_y(driver.turntable_yaw) * Quat::from_euler(EulerRot::XYZ, x, y, z),
+        translation,
+        rotation: body_rot * Quat::from_rotation_y(driver.turntable_yaw) * Quat::from_euler(EulerRot::XYZ, x, y, z),
         scale: Vec3::splat(s),
     }
 }

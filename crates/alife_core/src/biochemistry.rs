@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    validate_finite, BiochemicalGraphState, BiochemicalWorkReceipt, CreaturePhenotype, ExperienceSequenceId, GenomeId,
-    HomeostaticSnapshot, NeuralEmission, NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorFrame,
-    ScaffoldContractError, Tick, Validate,
+    validate_finite, BiochemicalGraphState, BiochemicalGraphStepTrace, BiochemicalWorkReceipt, CreaturePhenotype,
+    DriveSnapshot, EndocrineSnapshot, ExperienceSequenceId, GenomeId, HomeostaticSnapshot, NeuralEmission,
+    NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorFrame, ScaffoldContractError, Tick, Validate,
 };
 
 pub const MAX_BIOCHEMISTRY_CATCH_UP_STEPS: u32 = 64;
@@ -706,6 +706,25 @@ impl Validate for ReproductionReadiness {
     }
 }
 
+/// Opt-in observational trace for one `BiochemistryState` step.
+///
+/// Captures exact biological/chemical accounting without modifying arithmetic
+/// ordering or runtime behavior. Causal neural attribution remains separate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BiochemistryStepTrace {
+    pub from_tick: Tick,
+    pub to_tick: Tick,
+    pub body_before: BodyState,
+    pub body_after: BodyState,
+    pub effective_event: BodyEventDelta,
+    pub drives_before: DriveSnapshot,
+    pub drives_after: DriveSnapshot,
+    pub hormones_before: EndocrineSnapshot,
+    pub hormones_after: EndocrineSnapshot,
+    pub puberty_reproductive_clamped: bool,
+    pub graph: BiochemicalGraphStepTrace,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct PendingPredictionResidualV1 {
     schema_version: u16,
@@ -903,6 +922,61 @@ impl BiochemistryState {
         awake_rest: AwakeRestEventV1,
         age_organs: bool,
     ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_organ_aging_traced(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            thermal_balance,
+            awake_rest,
+            age_organs,
+            None,
+        )
+    }
+
+    /// Opt-in observational step returning exact per-origin chemical accounting
+    /// alongside the bit-identical next `BiochemistryState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_trace(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+        awake_rest: AwakeRestEventV1,
+        age_organs: bool,
+    ) -> Result<(Self, BiochemistryStepTrace), ScaffoldContractError> {
+        let mut captured = None;
+        let next = self.advance_with_organ_aging_traced(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            thermal_balance,
+            awake_rest,
+            age_organs,
+            Some(&mut captured),
+        )?;
+        Ok((next, captured.expect("trace populated on success")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_with_organ_aging_traced(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+        awake_rest: AwakeRestEventV1,
+        age_organs: bool,
+        trace_out: Option<&mut Option<BiochemistryStepTrace>>,
+    ) -> Result<Self, ScaffoldContractError> {
         awake_rest.validate_for(event, &phenotype.chemistry.biochemical)?;
         validate_unit_values(&[thermal_balance.passive_relief, thermal_balance.passive_organ_repair])?;
         self.validate_against(phenotype)?;
@@ -1010,7 +1084,14 @@ impl BiochemistryState {
                 chemical_input.mating_opportunity = (event.mating_opportunity + rise * 0.08).min(1.0);
             }
         }
-        let (mut graph_state, biochemical_work) = self.graph_state.advance_with_awake_rest_event_v1(
+        let mut graph_trace = trace_out.as_ref().map(|_| BiochemicalGraphStepTrace {
+            from_tick: self.graph_state.tick(),
+            to_tick: next_tick,
+            developmental_expression: biochemical_expression,
+            species: Vec::with_capacity(phenotype.chemistry.biochemical.species().len()),
+            flows: Vec::new(),
+        });
+        let (mut graph_state, biochemical_work) = self.graph_state.advance_with_awake_rest_event_v1_traced(
             next_tick,
             body,
             chemical_input,
@@ -1018,9 +1099,13 @@ impl BiochemistryState {
             &phenotype.chemistry.biochemical,
             biochemical_expression,
             awake_rest,
+            graph_trace.as_mut(),
         )?;
-        let homeostasis =
-            graph_state.developmental_homeostasis(&phenotype.chemistry.biochemical, development.puberty_reached)?;
+        let (homeostasis, puberty_reproductive_clamped) = graph_state.developmental_homeostasis_traced(
+            &phenotype.chemistry.biochemical,
+            development.puberty_reached,
+            graph_trace.as_mut(),
+        )?;
         let reproduction = if reproduction_steps > 0 {
             ReproductionReadiness::derive(
                 cadence_boundary(next_age, self.cadence.reproduction_ticks),
@@ -1060,6 +1145,21 @@ impl BiochemistryState {
             cadence: self.cadence,
         };
         value.validate_against(phenotype)?;
+        if let (Some(slot), Some(graph)) = (trace_out, graph_trace) {
+            *slot = Some(BiochemistryStepTrace {
+                from_tick: self.tick,
+                to_tick: next_tick,
+                body_before: self.body,
+                body_after: body,
+                effective_event: chemical_input,
+                drives_before: self.homeostasis.drives,
+                drives_after: value.homeostasis.drives,
+                hormones_before: self.homeostasis.hormones,
+                hormones_after: value.homeostasis.hormones,
+                puberty_reproductive_clamped,
+                graph,
+            });
+        }
         Ok(value)
     }
 
@@ -1619,5 +1719,112 @@ mod tests {
         assert_eq!(legacy.drive_ext1, Some(0.65));
         let bad = ChemicalOverrides { hunger: Some(1.2), ..ChemicalOverrides::default() };
         assert!(state.apply_chemical_overrides(&phenotype, &bad).is_err());
+    }
+
+    #[test]
+    fn biochemistry_advance_with_trace_matches_untraced_and_records_puberty_clamp() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0xE10_3211,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let initial = BiochemistryState::new_with_age(&phenotype, Tick(5), Tick(5)).unwrap();
+        assert!(!initial.development.puberty_reached);
+        let event = BodyEventDelta {
+            nutrition: 0.45,
+            damage: 0.25,
+            mate_scent: 0.90,
+            ..BodyEventDelta::zero()
+        };
+        let untraced = initial
+            .advance_with_organ_aging(
+                Tick(6),
+                Tick(6),
+                event,
+                None,
+                &phenotype,
+                ThermalBalanceCandidate::default(),
+                AwakeRestEventV1::NONE,
+                true,
+            )
+            .unwrap();
+        let (traced, trace) = initial
+            .advance_with_trace(
+                Tick(6),
+                Tick(6),
+                event,
+                None,
+                &phenotype,
+                ThermalBalanceCandidate::default(),
+                AwakeRestEventV1::NONE,
+                true,
+            )
+            .unwrap();
+        assert_eq!(traced, untraced);
+        assert_eq!(trace.from_tick, Tick(5));
+        assert_eq!(trace.to_tick, Tick(6));
+        assert_eq!(trace.drives_before, initial.homeostasis.drives);
+        assert_eq!(trace.drives_after, traced.homeostasis.drives);
+        assert_eq!(trace.effective_event.mate_scent, 0.0, "pre-puberty mate scent must be cleared");
+        assert!(trace.drives_after.pain > trace.drives_before.pain);
+        assert!(trace.graph.flows.iter().any(|flow| matches!(
+            flow.origin,
+            crate::ChemicalFlowOrigin::BodyEmitter { source: crate::BiochemicalSourceLocus::Damage, .. }
+        )));
+
+        // Also verify pre-puberty reproductive clamping is surfaced cleanly and preserves exact conservation.
+        let mut primed_reproductive = initial.clone();
+        assert!(primed_reproductive
+            .graph_state
+            .set_target_concentration(
+                &phenotype.chemistry.biochemical,
+                crate::BiochemicalTargetLocus::Drive(crate::biochemical_graph::DriveChannel::Reproductive),
+                0.35,
+            )
+            .unwrap());
+        let untraced_clamped = primed_reproductive
+            .advance_with_organ_aging(
+                Tick(6),
+                Tick(6),
+                BodyEventDelta::zero(),
+                None,
+                &phenotype,
+                ThermalBalanceCandidate::default(),
+                AwakeRestEventV1::NONE,
+                true,
+            )
+            .unwrap();
+        let (traced_clamped, clamp_trace) = primed_reproductive
+            .advance_with_trace(
+                Tick(6),
+                Tick(6),
+                BodyEventDelta::zero(),
+                None,
+                &phenotype,
+                ThermalBalanceCandidate::default(),
+                AwakeRestEventV1::NONE,
+                true,
+            )
+            .unwrap();
+        assert_eq!(traced_clamped, untraced_clamped);
+        assert!(clamp_trace.puberty_reproductive_clamped);
+        assert_eq!(traced_clamped.homeostasis.drives.reproductive_drive, 0.0);
+        assert!(clamp_trace
+            .graph
+            .flows
+            .iter()
+            .any(|flow| matches!(flow.origin, crate::ChemicalFlowOrigin::PubertyClamp) && flow.applied_delta < 0.0));
+        for accounting in &clamp_trace.graph.species {
+            let flow_sum: f32 = clamp_trace.graph.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
+            assert!(
+                ((accounting.before + flow_sum) - accounting.after).abs() < 1e-5,
+                "species {:?}: before {} + flows {} != after {}",
+                accounting.species,
+                accounting.before,
+                flow_sum,
+                accounting.after
+            );
+        }
     }
 }

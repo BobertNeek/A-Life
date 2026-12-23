@@ -146,18 +146,19 @@ pub use attention::{
     MAX_ATTENTION_SALIENCE_COMPONENTS, MAX_FOCAL_TARGETS, MAX_PERIPHERAL_SUMMARIES,
 };
 pub use biochemical_graph::{
-    BiochemicalEmitter, BiochemicalGraphState, BiochemicalPhenotype, BiochemicalReceptor, BiochemicalSourceLocus,
-    BiochemicalTargetLocus, BiochemicalWorkReceipt, ChemicalCompartment, ChemicalSpecies, ChemicalSpeciesId,
-    ChemicalSpeciesKind, DriveChannel as BiochemicalDriveChannel, EmitterResponse, EndocrineChannel, NeuralEmission,
-    NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorActivation, NeuralReceptorClass, NeuralReceptorFrame,
-    Neuroemitter, SparseReaction, StoichiometricTerm, BIOCHEMICAL_GRAPH_SCHEMA_VERSION, MAX_ACTIVE_CHEMICAL_SPECIES,
+    BiochemicalEmitter, BiochemicalGraphState, BiochemicalGraphStepTrace, BiochemicalPhenotype, BiochemicalReceptor,
+    BiochemicalSourceLocus, BiochemicalTargetLocus, BiochemicalWorkReceipt, ChemicalCompartment, ChemicalFlowEvent,
+    ChemicalFlowOrigin, ChemicalSpecies, ChemicalSpeciesId, ChemicalSpeciesKind, ChemicalSpeciesStepAccounting,
+    DriveChannel as BiochemicalDriveChannel, EmitterResponse, EndocrineChannel, NeuralEmission, NeuralEmissionClass,
+    NeuralEmissionFrame, NeuralReceptorActivation, NeuralReceptorClass, NeuralReceptorFrame, Neuroemitter,
+    SparseReaction, StoichiometricTerm, BIOCHEMICAL_GRAPH_SCHEMA_VERSION, MAX_ACTIVE_CHEMICAL_SPECIES,
     MAX_ACTIVE_EMITTERS, MAX_ACTIVE_NEUROEMITTERS, MAX_ACTIVE_REACTIONS, MAX_ACTIVE_RECEPTORS, MAX_NEURAL_EMISSIONS,
     MAX_NEURAL_RECEPTOR_ACTIVATIONS,
 };
 pub use biochemistry::{
-    AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState, ChemicalOverrides,
-    DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy, ReproductionReadiness,
-    ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
+    AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BiochemistryStepTrace, BodyEventDelta, BodyState,
+    ChemicalOverrides, DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
+    ReproductionReadiness, ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
 };
 pub use blake3_digest::Blake3Digest;
 pub use brain_class::{BrainClassSpec, BrainComputeBudget, BrainScaleTier};

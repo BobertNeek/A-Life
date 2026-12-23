@@ -71,6 +71,9 @@ const HUNGRY_EAR_ANGLE: f32 = 0.15;
 const HUNGRY_EAR_BLEND_SECONDS: f32 = 0.25;
 const RECOIL_HOP_SECONDS: f32 = 0.38;
 const WET_SHAKE_SECONDS: f32 = 0.70;
+const YAWN_SECONDS: f32 = 1.80;
+const YAWN_COOLDOWN_SECONDS: f32 = 10.5;
+const YAWN_RESET_MIN_COOLDOWN_SECONDS: f32 = 2.5;
 #[cfg(test)]
 const COAT_MATERIAL_NAMES: [&str; 2] = ["Norn Panda | Furred skin", "Norn Panda | Masked fur"];
 
@@ -114,25 +117,77 @@ fn gestation_progress(due: Option<alife_core::Tick>, tick: alife_core::Tick) -> 
     })
 }
 
+fn fatigue_intensity_from_drives(fatigue: f32, sleep_pressure: f32, pain: f32, fear: f32) -> f32 {
+    let raw_fatigue = ((fatigue.clamp(0.0, 1.0) - 0.45) / 0.45)
+        .clamp(0.0, 1.0)
+        .max(((sleep_pressure.clamp(0.0, 1.0) - 0.50) / 0.42).clamp(0.0, 1.0));
+    let threat_alert = ((pain.clamp(0.0, 1.0) - 0.35) / 0.25)
+        .clamp(0.0, 1.0)
+        .max(((fear.clamp(0.0, 1.0) - 0.35) / 0.25).clamp(0.0, 1.0));
+    raw_fatigue * (1.0 - threat_alert)
+}
+
 #[derive(Default, Clone, Copy)]
 struct BodyLanguage {
     clock: f32,
     cold_intensity: f32,
     heat_intensity: f32,
     limp_intensity: f32,
+    fatigue_intensity: f32,
     last_pain: Option<f32>,
     recoil_remaining: f32,
     wet_shake_remaining: f32,
     wet_shake_just_started: bool,
+    yawn_remaining: f32,
+    yawn_cooldown: f32,
     pet_stroke_active: bool,
     carried_by_hand: bool,
 }
 
 impl BodyLanguage {
+    fn with_staggered_yawn(appearance: CreatureAppearanceGenome) -> Self {
+        Self {
+            yawn_cooldown: YAWN_RESET_MIN_COOLDOWN_SECONDS + f32::from(appearance.palette_family % 7) * 0.7,
+            ..Self::default()
+        }
+    }
+    fn yawn_arc(&self) -> f32 {
+        if self.yawn_remaining <= 0.0 {
+            0.0
+        } else {
+            (std::f32::consts::PI * (1.0 - (self.yawn_remaining / YAWN_SECONDS).clamp(0.0, 1.0))).sin()
+        }
+    }
+    fn drowsiness_for(&self, anim: CreatureAnimationState) -> f32 {
+        if anim == CreatureAnimationState::Sleeping {
+            0.0
+        } else {
+            self.fatigue_intensity
+        }
+    }
+    fn yawn_arc_for(&self, anim: CreatureAnimationState) -> f32 {
+        if anim == CreatureAnimationState::Sleeping {
+            0.0
+        } else {
+            self.yawn_arc()
+        }
+    }
+    /// Grounded body-language posture for Ferracotta creatures (including Kilnkin):
+    /// preserves hops, shivers, slouches, yawns, and limp rolls without pushing feet below ground.
+    fn terracotta_pose(&self, anim: CreatureAnimationState, moving: bool, stride_phase: f32) -> (Vec3, Quat) {
+        let (mut off, rot) = self.model_pose(anim, moving, stride_phase);
+        off.y = off.y.max(0.0);
+        (off, rot)
+    }
     fn observe_row(&mut self, row: &WorldOrganismPresentationRow) {
         let d = &row.biochemistry.homeostasis.drives;
-        let (ts, pain, hp) =
-            (d.temperature_stress.clamp(0.0, 1.0), d.pain.clamp(0.0, 1.0), row.body.health.clamp(0.0, 1.0));
+        let h = &row.biochemistry.homeostasis.hormones;
+        let (ts, pain, fear, hp) = (
+            d.temperature_stress.clamp(0.0, 1.0),
+            d.pain.clamp(0.0, 1.0),
+            d.fear.clamp(0.0, 1.0),
+            row.body.health.clamp(0.0, 1.0),
+        );
         if let Some(v) = row.island_vitals {
             let w = v.warmth.clamp(0.0, 1.0);
             self.cold_intensity = ((0.44 - w) / 0.32).clamp(0.0, 1.0).max(if w < 0.50 { ts } else { 0.0 });
@@ -142,6 +197,7 @@ impl BodyLanguage {
             self.heat_intensity = 0.0;
         }
         self.limp_intensity = ((0.55 - hp) / 0.45).clamp(0.0, 1.0).max(((pain - 0.35) / 0.50).clamp(0.0, 1.0));
+        self.fatigue_intensity = fatigue_intensity_from_drives(d.fatigue, h.sleep_pressure, pain, fear);
         if self.last_pain.is_some_and(|p| pain - p >= 0.14) {
             self.recoil_remaining = RECOIL_HOP_SECONDS;
         }
@@ -151,6 +207,8 @@ impl BodyLanguage {
         self.cold_intensity = 0.0;
         self.heat_intensity = 0.0;
         self.limp_intensity = 0.0;
+        self.fatigue_intensity = 0.0;
+        self.yawn_remaining = 0.0;
         self.last_pain = None;
     }
     fn advance(&mut self, dt: f32, paused: bool, start_wet_shake: bool, awake_and_grounded: bool) {
@@ -165,6 +223,25 @@ impl BodyLanguage {
         if start_wet_shake && awake_and_grounded && self.wet_shake_remaining <= 0.0 {
             self.wet_shake_remaining = WET_SHAKE_SECONDS;
             self.wet_shake_just_started = true;
+        }
+    }
+    fn advance_yawn(&mut self, dt: f32, paused: bool, eligible: bool) {
+        if paused || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let step = dt.min(0.1);
+        if !eligible || self.fatigue_intensity < 0.45 {
+            self.yawn_remaining = 0.0;
+            self.yawn_cooldown = self.yawn_cooldown.max(YAWN_RESET_MIN_COOLDOWN_SECONDS);
+            return;
+        }
+        if self.yawn_remaining > 0.0 {
+            self.yawn_remaining = (self.yawn_remaining - step).max(0.0);
+        } else if self.yawn_cooldown > 0.0 {
+            self.yawn_cooldown = (self.yawn_cooldown - step).max(0.0);
+        } else {
+            self.yawn_remaining = YAWN_SECONDS;
+            self.yawn_cooldown = YAWN_COOLDOWN_SECONDS;
         }
     }
     fn model_pose(&self, anim: CreatureAnimationState, moving: bool, stride_phase: f32) -> (Vec3, Quat) {
@@ -202,6 +279,19 @@ impl BodyLanguage {
         if self.heat_intensity > 0.05 && !moving {
             off.y -= 0.045 * self.heat_intensity;
             pitch += 0.06 * self.heat_intensity;
+        }
+        if self.fatigue_intensity > 0.05 {
+            let yawn = if moving { 0.0 } else { self.yawn_arc() };
+            if moving {
+                // Keep feet grounded in motion: lean slightly forward without sinking vertically.
+                pitch += 0.045 * self.fatigue_intensity;
+            } else {
+                let extra_sag = (0.026 * self.fatigue_intensity - 0.045 * self.heat_intensity).max(0.0);
+                off.y -= extra_sag * (1.0 - yawn);
+                pitch += (0.055 * self.fatigue_intensity + (self.clock * 1.9).sin() * 0.012 * self.fatigue_intensity)
+                    * (1.0 - yawn)
+                    - 0.10 * yawn;
+            }
         }
         if moving && self.limp_intensity > 0.05 {
             let s = (stride_phase * std::f32::consts::TAU).sin().max(0.0);
@@ -264,6 +354,19 @@ impl BodyLanguage {
                     )
                 }
                 ExpressionBone::Ear(s) => out *= Quat::from_rotation_z(s * 0.24 * self.heat_intensity),
+                _ => {}
+            }
+        }
+        if self.fatigue_intensity > 0.05 {
+            let yawn = self.yawn_arc();
+            match part {
+                ExpressionBone::Head => {
+                    out *= Quat::from_rotation_x(0.11 * self.fatigue_intensity * (1.0 - yawn) - 0.20 * yawn);
+                }
+                ExpressionBone::Ear(s) => {
+                    out *= Quat::from_rotation_z(s * 0.16 * self.fatigue_intensity * (1.0 - 0.7 * yawn))
+                        * Quat::from_rotation_x(-0.10 * self.fatigue_intensity * (1.0 - yawn) + 0.12 * yawn);
+                }
                 _ => {}
             }
         }
@@ -427,7 +530,7 @@ impl HearthlingVisual {
             motion: default(),
             carrying: false,
             feedback: default(),
-            body_language: default(),
+            body_language: BodyLanguage::with_staggered_yawn(appearance),
             familiarity: None,
             hungry_ears: default(),
             hungry_ears_eligible: false,
@@ -752,14 +855,35 @@ fn resting_lid_weight(s: f32, a: CreatureAnimationState, e: CreatureExpressionSt
     }
 }
 
+fn drowsy_lid_weight(
+    s: f32,
+    a: CreatureAnimationState,
+    e: CreatureExpressionState,
+    fatigue: f32,
+    yawn_arc: f32,
+) -> f32 {
+    use CreatureAnimationState::{Idle, Moving, Resting};
+    let base = resting_lid_weight(s, a, e);
+    if !matches!(a, Idle | Moving | Resting)
+        || matches!(e, CreatureExpressionState::Afraid | CreatureExpressionState::Pained | CreatureExpressionState::Curious)
+    {
+        return base;
+    }
+    let fatigue_lid = if fatigue > 0.05 { 0.11 + 0.27 * fatigue.clamp(0.0, 1.0) } else { 0.0 };
+    let yawn_lid = if yawn_arc > 0.0 { 0.20 + 0.42 * yawn_arc.clamp(0.0, 1.0) } else { 0.0 };
+    base.max(fatigue_lid).max(yawn_lid)
+}
+
 fn relax_eyelids(
-    roots: Query<&Fvr04ProductionCreatureVisualMarker>,
+    roots: Query<(&Fvr04ProductionCreatureVisualMarker, Option<&HearthlingVisual>)>,
     mut lids: Query<(&HearthlingEyelids, &mut bevy::mesh::morph::MorphWeights)>,
 ) {
     for (lids, mut weights) in &mut lids {
-        if let Ok(m) = roots.get(lids.0) {
+        if let Ok((m, visual)) = roots.get(lids.0) {
+            let (fatigue, yawn_arc) =
+                visual.map_or((0.0, 0.0), |v| (v.body_language.fatigue_intensity, v.body_language.yawn_arc()));
             for w in weights.weights_mut() {
-                *w = resting_lid_weight(*w, m.animation, m.expression);
+                *w = drowsy_lid_weight(*w, m.animation, m.expression, fatigue, yawn_arc);
             }
         }
     }
@@ -1134,6 +1258,16 @@ pub(super) fn animate(
         let shake = coat.as_deref_mut().is_some_and(fur::CoatWetness::take_wet_shake_trigger);
         visual.body_language.advance(dt, paused, shake, !held && marker.animation != CreatureAnimationState::Sleeping);
         visual.present(marker, &mut transform, step, dt, held);
+        let yawn_eligible = !held
+            && !visual.carrying
+            && visual.motion.gait.is_none()
+            && visual.feedback.ingestion_remaining <= 0.0
+            && visual.feedback.speech_remaining <= 0.0
+            && visual.body_language.recoil_remaining <= 0.0
+            && visual.body_language.wet_shake_remaining <= 0.0
+            && matches!(marker.animation, CreatureAnimationState::Idle | CreatureAnimationState::Resting)
+            && !matches!(marker.expression, CreatureExpressionState::Afraid | CreatureExpressionState::Pained);
+        visual.body_language.advance_yawn(dt, paused, yawn_eligible);
         visual.hungry_ears_eligible = HungryEars::eligible(
             marker.expression,
             marker.animation,
@@ -1332,5 +1466,44 @@ mod tests {
         b.carried_by_hand = true;
         let (ho, hr) = b.model_pose(Idle, false, 0.0);
         assert!(ho.y > 0.0 && hr != Quat::IDENTITY);
+
+        // Fatigue slouch, grounded fatigued walk, periodic idle yawn, and drowsy eyelids.
+        assert_eq!(fatigue_intensity_from_drives(0.20, 0.20, 0.0, 0.0), 0.0);
+        assert!(fatigue_intensity_from_drives(0.85, 0.20, 0.0, 0.0) > 0.8);
+        assert!(fatigue_intensity_from_drives(0.20, 0.90, 0.0, 0.0) > 0.9);
+        assert_eq!(
+            fatigue_intensity_from_drives(0.95, 0.95, 0.70, 0.0),
+            0.0,
+            "acute pain must suppress sleepy posture"
+        );
+        assert_eq!(
+            fatigue_intensity_from_drives(0.95, 0.95, 0.0, 0.70),
+            0.0,
+            "acute fear must suppress sleepy posture"
+        );
+        let mut tired_body = BodyLanguage::default();
+        tired_body.fatigue_intensity = 0.85;
+        let (idle_off, idle_rot) = tired_body.model_pose(Idle, false, 0.0);
+        let (walk_off, walk_rot) = tired_body.model_pose(Moving, true, 0.25);
+        assert!(idle_off.y < 0.0 && idle_rot != Quat::IDENTITY);
+        assert_eq!(walk_off.y, 0.0, "fatigued walk must keep feet grounded");
+        assert_ne!(walk_rot, Quat::IDENTITY);
+        assert_ne!(tired_body.bone_rotation(Quat::IDENTITY, ExpressionBone::Head, Idle), Quat::IDENTITY);
+        assert_ne!(tired_body.bone_rotation(Quat::IDENTITY, ExpressionBone::Ear(1.0), Idle), Quat::IDENTITY);
+
+        // Yawn triggers when eligible, freezes on pause, and cancels if creature stops being idle.
+        tired_body.advance_yawn(0.05, false, true);
+        assert!(tired_body.yawn_remaining > 0.0 && tired_body.yawn_arc() >= 0.0);
+        tired_body.advance_yawn(0.10, false, true);
+        let mid_yawn = tired_body.yawn_remaining;
+        let arc_before = tired_body.yawn_arc();
+        assert!(arc_before > 0.0);
+        tired_body.advance_yawn(0.10, true, true);
+        assert_eq!(tired_body.yawn_remaining, mid_yawn, "yawn timer must pause cleanly");
+        assert!(drowsy_lid_weight(0.0, Idle, Tired, 0.85, arc_before) > resting_lid_weight(0.0, Idle, Tired));
+        assert_eq!(drowsy_lid_weight(0.0, Sleeping, Tired, 0.85, arc_before), 0.0);
+        assert_eq!(drowsy_lid_weight(0.0, Idle, Afraid, 0.85, arc_before), 0.0);
+        tired_body.advance_yawn(0.05, false, false);
+        assert_eq!(tired_body.yawn_remaining, 0.0);
     }
 }
