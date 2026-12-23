@@ -36,6 +36,8 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 ### Shape the island
 
+Hold the left mouse button on empty ground and drag to pan. A click selects a tile, and a double-click recenters the camera. Middle-drag also pans. Both use the Mouse Drag settings. Scroll to zoom. The hand gets smaller as you pull back.
+
 Press **F9** or click **Shaper**. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 
 - **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Remove or Repeat to revise the village.

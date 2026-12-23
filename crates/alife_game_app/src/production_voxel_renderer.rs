@@ -4061,11 +4061,44 @@ pub(crate) fn v0_confirmed_creature_response(
     None
 }
 
+// Window::cursor_position is already the end of the frame. Retain the
+// button-down position even if a whole drag arrives in one batch.
+fn left_press_position<'a>(
+    events: impl Iterator<Item = &'a bevy::window::WindowEvent>,
+    window: Entity,
+) -> Option<Vec2> {
+    use bevy::window::WindowEvent;
+    let mut cursor = None;
+    let mut pressed = false;
+    for event in events {
+        match event {
+            WindowEvent::CursorMoved(m) if m.window == window => {
+                if pressed {
+                    return m.delta.map(|delta| m.position - delta);
+                }
+                cursor = Some(m.position);
+            }
+            WindowEvent::MouseButtonInput(b)
+                if b.window == window && b.button == MouseButton::Left && b.state.is_pressed() =>
+            {
+                if cursor.is_some() {
+                    return cursor;
+                }
+                pressed = true;
+            }
+            WindowEvent::CursorLeft(e) if e.window == window => cursor = None,
+            _ => {}
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_fvr03_mouse_selection(
     mouse: Res<ButtonInput<MouseButton>>,
+    mut events: bevy::prelude::MessageReader<bevy::window::WindowEvent>,
     review: Option<Res<graphics_capture::ReviewPointer>>,
-    windows: bevy::prelude::Query<&Window, With<PrimaryWindow>>,
+    windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     cameras: bevy::prelude::Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
@@ -4080,8 +4113,15 @@ fn handle_fvr03_mouse_selection(
     let blocked = interactions.iter().any(|i| *i != UiPointer::None);
     #[cfg(feature = "gpu-runtime")]
     let blocked = blocked || conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts());
+    let press = review.is_none() && mouse.just_pressed(MouseButton::Left);
+    let press_at = if press {
+        windows.single().ok().and_then(|(id, _)| left_press_position(events.read(), id))
+    } else {
+        None
+    };
+    events.clear();
     let sample = (|| {
-        let window = windows.single().ok()?;
+        let (_, window) = windows.single().ok()?;
         if blocked {
             return None;
         }
@@ -4093,7 +4133,8 @@ fn handle_fvr03_mouse_selection(
         let vp = camera_navigation::game_viewport(window, Some(camera));
         let cursor = match &review {
             Some(p) => vp.min + p.0 * vp.size(),
-            None => camera_navigation::viewport_cursor(window, vp)?,
+            None if window.focused => press_at.or_else(|| camera_navigation::viewport_cursor(window, vp))?,
+            None => return None,
         };
         if !vp.contains(cursor) {
             return None;
@@ -4107,14 +4148,11 @@ fn handle_fvr03_mouse_selection(
             frame.as_ref().map(|f| &f.current),
             &surface,
             chime,
-        )
+        ).map(|(p, target)| (p, target, cursor))
     })();
-    hand.ground = sample.map(|(p, _)| p);
-    apply_fvr03_pointer_sample(
-        &mut selection,
-        sample.map(|(_, h)| h),
-        review.is_none() && mouse.just_pressed(MouseButton::Left),
-    );
+    hand.ground = sample.map(|(p, _, _)| p);
+    let defer = press && sample.is_some_and(|(_, target, cursor)| hand.begin_ground_drag(target, cursor));
+    apply_fvr03_pointer_sample(&mut selection, sample.map(|(_, target, _)| target), press && !defer);
 }
 
 #[allow(clippy::too_many_arguments)]

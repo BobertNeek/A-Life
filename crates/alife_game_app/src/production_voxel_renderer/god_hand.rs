@@ -21,12 +21,19 @@ const REOPENED_CHIME_COMMIT_REVIEW: bool = super::QUALIA_VILLAGE_REVIEW;
 #[cfg(any(feature = "gpu-runtime", test))]
 const HOLD_SLIDE_RADII: [f32; 4] = [0.45, 0.9, 1.5, 2.2];
 
-fn pointer_scale(extent: f32, carrying: bool) -> f32 {
-    if carrying {
-        1.0
+// Keep close-up gestures intact. Beyond the normal field view the hand grows with
+// the square root of distance, down to a fifth of its normal screen size.
+fn hand_extent(extent: f32) -> f32 {
+    const NEAR: f32 = camera_navigation::FIELD_HEIGHT;
+    if extent <= NEAR {
+        extent
     } else {
-        (extent / 24.0).clamp(0.1, 70.0)
+        (NEAR * extent).sqrt().max(0.2 * extent)
     }
+}
+
+fn pointer_scale(extent: f32, carrying: bool) -> f32 {
+    (hand_extent(extent) / 24.0).clamp(if carrying { 1.0 } else { 0.1 }, 70.0)
 }
 
 fn anchored_pose(camera_rotation: Quat, anchor: Vec3, scale: f32, state: usize) -> Transform {
@@ -44,11 +51,11 @@ fn anchored_pose(camera_rotation: Quat, anchor: Vec3, scale: f32, state: usize) 
 }
 
 fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usize) -> Transform {
-    let lift = if matches!(state, 2 | 3) { 0.0 } else { extent * 0.012 };
+    let lift = if matches!(state, 2 | 3) { 0.0 } else { hand_extent(extent) * 0.012 };
     anchored_pose(camera_rotation, contact + Vec3::Y * lift, pointer_scale(extent, state == 3), state)
 }
 
-fn hover_ray(camera: &Transform, fov: f32, size: Vec2, uv: Vec2) -> Vec3 {
+pub(super) fn hover_ray(camera: &Transform, fov: f32, size: Vec2, uv: Vec2) -> Vec3 {
     let screen = (uv - Vec2::splat(0.5)) * Vec2::new(size.x / size.y, -1.0);
     camera.rotation * (screen * (2.0 * (0.5 * fov).tan())).extend(-1.0)
 }
@@ -64,7 +71,7 @@ fn body_hover_pose(
     let clearance: f32 = if creature { 0.82 } else { 0.45 };
     let depth = (depth - clearance.min(depth * 0.5)).max(2.0 * lens.near);
     let extent = 2.0 * depth * (lens.fov * 0.5).tan();
-    anchored_pose(camera.rotation, camera.translation + ray * depth, (extent / 19.0).min(70.0), 1)
+    anchored_pose(camera.rotation, camera.translation + ray * depth, (hand_extent(extent) / 19.0).min(70.0), 1)
 }
 
 fn ground_under_pointer(eye: Vec3, ray: Vec3, terrain: &alife_world::WorldTerrain) -> Option<Vec3> {
@@ -156,9 +163,23 @@ impl FurRub {
     }
 }
 
+struct GroundDrag {
+    tile: StableVoxelObjectRef,
+    point: Vec3,
+    cursor: Vec2,
+    active: bool,
+}
+
+impl GroundDrag {
+    fn moved(&self, cursor: Vec2) -> bool {
+        self.active || cursor.distance_squared(self.cursor) >= 16.0
+    }
+}
+
 #[derive(Resource, Default)]
 pub(super) struct HandInteraction {
     pub ground: Option<Vec3>,
+    ground_drag: Option<GroundDrag>,
     ground_hover: bool,
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
     pending_pluck: Option<(VoxelTileCoord, f64)>,
@@ -183,6 +204,37 @@ pub(super) struct HandInteraction {
 }
 
 impl HandInteraction {
+    // Hold a terrain click until release so panning never deselects a creature.
+    pub(super) fn begin_ground_drag(&mut self, target: StableVoxelObjectRef, cursor: Vec2) -> bool {
+        self.ground_drag = None;
+        let Some(point) = self.ground else { return false };
+        if self.held.is_some() || target.kind != StableVoxelRefKind::Tile || target.stable_id.is_some() {
+            return false;
+        }
+        self.ground_drag = Some(GroundDrag { tile: target, point, cursor, active: false });
+        true
+    }
+
+    pub(super) fn drag_ground(&mut self, cursor: Option<Vec2>) -> Option<(Vec2, f32)> {
+        let Some(cursor) = cursor.filter(|p| p.is_finite() && self.held.is_none()) else {
+            self.ground_drag = None;
+            return None;
+        };
+        let drag = self.ground_drag.as_mut()?;
+        let delta = cursor - drag.cursor;
+        if !drag.moved(cursor) {
+            return Some((Vec2::ZERO, drag.point.y));
+        }
+        drag.active = true;
+        drag.cursor = cursor;
+        self.last_tile_click = None;
+        Some((delta, drag.point.y))
+    }
+
+    fn dragged_ground(&self) -> Option<Vec3> {
+        self.ground_drag.as_ref().filter(|d| d.active).map(|d| d.point)
+    }
+
     pub(super) fn is_stroking(&self, id: WorldEntityId) -> bool {
         self.stroke.is_some_and(|(t, _)| t == id) || self.rub.is_some_and(|r| r.id == id)
     }
@@ -743,6 +795,23 @@ pub(super) fn input(
     let now = time.elapsed_secs_f64();
     if !window.focused || keyboard.just_pressed(KeyCode::Escape) {
         hand.last_tile_click = None;
+        hand.ground_drag = None;
+    }
+    if mouse.just_released(MouseButton::Left) && !mouse.pressed(MouseButton::Left) {
+        // Leave the last motion sample for pan_camera, including fast drags
+        // whose only movement arrives on the release frame.
+        if let Some(drag) = hand.ground_drag.take_if(|d| window.cursor_position().is_some_and(|p| !d.moved(p))) {
+            selection.selected = Some(drag.tile);
+            if should_recenter_camera_on_click(Some(drag.tile), now, &mut hand.last_tile_click) {
+                follow.enabled = false;
+                if let Some(terrain) = terrain.as_ref() {
+                    for mut camera in &mut cameras {
+                        let focus = island::focus_on_surface(&camera, terrain.0.surface());
+                        camera.translation += (drag.point - focus).with_y(0.0);
+                    }
+                }
+            }
+        }
     }
     if mouse.just_pressed(MouseButton::Left) && window.focused {
         #[cfg(feature = "gpu-runtime")]
@@ -773,14 +842,12 @@ pub(super) fn input(
                 if settings.as_deref().is_none_or(|ps| ps.live_preview().gameplay.auto_follow_selection) {
                     follow.enabled = true;
                 }
-            } else if should_recenter_camera_on_click(selection.hovered, now, &mut hand.last_tile_click) {
-                follow.enabled = false;
-                if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
-                    for mut camera in &mut cameras {
-                        let focus = island::focus_on_surface(&camera, terrain.0.surface());
-                        camera.translation += Vec3::new(target.x - focus.x, 0.0, target.z - focus.z);
-                    }
-                }
+            } else if hand.pending_pluck.is_some() {
+                hand.ground_drag = None;
+                selection.selected = selection.hovered;
+                hand.last_tile_click = None;
+            } else if hand.ground_drag.is_none() {
+                hand.last_tile_click = None;
             }
         }
     }
@@ -1122,7 +1189,8 @@ pub(super) fn animate(
     let pose = tray.as_ref().and_then(|t| t.hand_pose());
     #[cfg(not(feature = "production-voxel-frontend"))]
     let (shaping, pose): (bool, Option<(Vec3, usize)>) = (false, None);
-    let mut contact = if shaping { pose.map(|(p, _)| p) } else { hand.position };
+    let drag = hand.dragged_ground();
+    let mut contact = if shaping { pose.map(|(p, _)| p) } else { drag.or(hand.position) };
     let visible = !family_capture
         && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
@@ -1134,7 +1202,7 @@ pub(super) fn animate(
         3
     } else if time.elapsed_secs_f64() < hand.release_until {
         4
-    } else if hand.pressed.is_some() {
+    } else if hand.pressed.is_some() || drag.is_some() {
         2
     } else if selection.hovered.is_some_and(|s| s.stable_id.is_some()) {
         1
@@ -1265,6 +1333,7 @@ pub(super) fn highlight(
 
 pub(super) fn cancel_for_menu(world: &mut World) {
     if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
+        hand.ground_drag = None;
         hand.pressed = None;
         hand.stroke = None;
         hand.last_tile_click = None;
@@ -1333,15 +1402,36 @@ mod tests {
     }
 
     #[test]
+    fn zoom_out_reduces_screen_size_without_losing_the_hand_or_moving_the_grip() {
+        let grip = Vec3::new(91.0, 6.0, 178.0);
+        let lens = bevy::camera::PerspectiveProjection::default();
+        for (extent, fraction) in [(9.8, 1.0), (39.2, 0.5), (156.8, 0.25), (1600.0, 0.2)] {
+            for state in [0, 2, 3, 4] {
+                let pose = pose_transform(Quat::IDENTITY, grip, extent, state);
+                let expected: f32 = extent * fraction / 24.0;
+                let scale = if state == 3 { expected.max(1.0) } else { expected };
+                assert!((pose.scale.x - scale).abs() < 1e-5);
+                if matches!(state, 2 | 3) {
+                    assert!(pose.transform_point(POSE_CONTACTS[state]).distance(grip) < 1e-4);
+                }
+            }
+            let depth = extent / (2.0 * (lens.fov * 0.5).tan());
+            let cam = Transform::from_translation(grip + Vec3::Z * (depth + 0.82));
+            let hover = body_hover_pose(&cam, &lens, Vec3::NEG_Z, grip, true);
+            assert!((hover.scale.x * 19.0 / extent - fraction).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn poses_portrait_hover_and_ground_clearance_stay_anchored() {
         use bevy::camera::{CameraProjection, PerspectiveProjection};
         let point = Vec3::new(4.0, 1.0, -2.0);
         for pitch in [0.0, -0.6, -1.55] {
             let camera = Quat::from_rotation_y(1.2) * Quat::from_rotation_x(pitch);
             for (state, anchor) in POSE_CONTACTS.into_iter().enumerate() {
-                let pose = pose_transform(camera, point, 20.0, state);
+                let pose = pose_transform(camera, point, 9.0, state);
                 assert!((pose.rotation * Vec3::NEG_Z).y > 0.98);
-                let lift = if matches!(state, 2 | 3) { 0.0 } else { 0.24 };
+                let lift = if matches!(state, 2 | 3) { 0.0 } else { 0.108 };
                 assert!(pose.transform_point(anchor).distance(point + Vec3::Y * lift) < 1e-5);
             }
         }

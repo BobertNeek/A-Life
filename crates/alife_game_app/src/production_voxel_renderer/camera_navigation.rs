@@ -339,6 +339,25 @@ fn field_drag_delta(pose: &Transform, fov: f32, depth: f32, pixels: Vec2, height
     (forward * (pixels.y / slope) - right * pixels.x) * (extent / height)
 }
 
+// Project both cursor positions onto the height we grabbed. Sampling new terrain
+// heights while crossing a cliff would pull the camera toward the cliff.
+fn ground_plane_delta(
+    camera: &Transform,
+    fov: f32,
+    viewport: Rect,
+    cursor: Vec2,
+    pixels: Vec2,
+    ground_y: f32,
+) -> Option<Vec3> {
+    let intersect = |pos: Vec2| {
+        let uv = (pos - viewport.min) / viewport.size();
+        let ray = god_hand::hover_ray(camera, fov, viewport.size(), uv);
+        let depth = (ground_y - camera.translation.y) / ray.y;
+        (ray.y < -0.05 && (0.0..=2600.0).contains(&depth)).then_some(ray * depth)
+    };
+    Some((intersect(cursor - pixels)? - intersect(cursor)?).with_y(0.0))
+}
+
 fn sample_drag_delta(anchor: &mut Option<Vec2>, cursor: Option<Vec2>, active: bool, fresh_press: bool) -> Vec2 {
     if !active || fresh_press {
         *anchor = None;
@@ -356,11 +375,29 @@ fn sample_drag_delta(anchor: &mut Option<Vec2>, cursor: Option<Vec2>, active: bo
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct DragInput<'w, 's> {
+    middle: Local<'s, Option<Vec2>>,
+    frame: Local<'s, Option<u32>>,
+    hand: Option<ResMut<'w, god_hand::HandInteraction>>,
+    #[cfg(feature = "production-voxel-frontend")]
+    tray: Option<Res<'w, shaper::Tray>>,
+}
+
+impl DragInput<'_, '_> {
+    fn cancel(&mut self) {
+        *self.middle = None;
+        if let Some(hand) = self.hand.as_deref_mut() {
+            hand.drag_ground(None);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pan_camera(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
-    (mut drag_anchor, mut drag_frame): (Local<Option<Vec2>>, Local<Option<u32>>),
+    mut drag: DragInput,
     mut travel: CameraTravel,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
     time: Res<Time>,
@@ -376,14 +413,16 @@ pub(super) fn pan_camera(
 ) {
     use crate::player_settings::{GameAction, GamepadAction};
     if let Some(frame) = frame {
-        if drag_frame.is_none_or(|p| p.wrapping_add(1) != frame.0) {
-            *drag_anchor = None;
+        if drag.frame.is_some_and(|p| p.wrapping_add(1) != frame.0)
+            && !mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Left))
+        {
+            drag.cancel();
         }
-        *drag_frame = Some(frame.0);
+        *drag.frame = Some(frame.0);
     }
     #[cfg(feature = "gpu-runtime")]
     if conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts()) {
-        *drag_anchor = None;
+        drag.cancel();
         return;
     }
     let s_ref = settings.as_deref();
@@ -411,24 +450,35 @@ pub(super) fn pan_camera(
         || (player_mode
             && super::settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::UrgentCreature));
     if snap {
-        *drag_anchor = None;
+        drag.cancel();
         return;
     }
 
     let Ok(window) = windows.single() else {
-        *drag_anchor = None;
+        drag.cancel();
         return;
     };
     let viewport = game_viewport(window, cameras.iter().find_map(|(_, _, v)| v));
     let cursor = viewport_cursor(window, viewport);
     let middle_dragging = window.focused && mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Middle));
-    let drag_delta = sample_drag_delta(
-        &mut drag_anchor,
+    let released = mouse.as_ref().is_some_and(|m| m.just_released(MouseButton::Left) && !m.pressed(MouseButton::Left));
+    let left = !middle_dragging
+        && !keyboard.just_pressed(KeyCode::Escape)
+        && (released || mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Left)));
+    #[cfg(feature = "production-voxel-frontend")]
+    let left = left && !drag.tray.as_deref().is_some_and(shaper::Tray::captured);
+    let ground = drag.hand.as_deref_mut().and_then(|h| h.drag_ground(cursor.filter(|_| left)));
+    if released {
+        drag.cancel();
+    }
+    let middle_delta = sample_drag_delta(
+        &mut drag.middle,
         cursor,
         middle_dragging,
         mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Middle)),
     );
-    if middle_dragging {
+    if middle_dragging || ground.is_some() {
+        let drag_delta = ground.map_or(middle_delta, |(d, _)| d);
         if drag_delta == Vec2::ZERO {
             return;
         }
@@ -442,12 +492,15 @@ pub(super) fn pan_camera(
         for (mut camera, projection, _) in &mut cameras {
             let h = viewport.height();
             let delta = match projection {
-                Projection::Perspective(p) => {
-                    let depth = terrain.as_ref().map_or(24.0, |t| {
-                        camera.translation.distance(island::focus_on_surface(&camera, t.0.surface()))
-                    });
-                    field_drag_delta(&camera, p.fov, depth, scaled, h)
-                }
+                Projection::Perspective(p) => ground
+                    .zip(cursor)
+                    .and_then(|((_, y), pos)| ground_plane_delta(&camera, p.fov, viewport, pos, scaled, y))
+                    .unwrap_or_else(|| {
+                        let depth = terrain.as_ref().map_or(24.0, |t| {
+                            camera.translation.distance(island::focus_on_surface(&camera, t.0.surface()))
+                        });
+                        field_drag_delta(&camera, p.fov, depth, scaled, h)
+                    }),
                 Projection::Orthographic(p) => {
                     let ext = match p.scaling_mode {
                         ScalingMode::FixedVertical { viewport_height } => viewport_height,
@@ -632,6 +685,21 @@ mod tests {
         assert!(camera_scale(&app, camera) < zoomed);
         app.world_mut().spawn(UiPointer::Hovered);
         assert!(!camera_navigation_only_between_ticks(app.world_mut()));
+    }
+
+    #[test]
+    fn perspective_ground_drag_keeps_the_grabbed_point_under_the_cursor() {
+        let pose = Transform::from_xyz(40., 25., 80.).looking_at(Vec3::ZERO, Vec3::Y);
+        let viewport = Rect::new(100., 30., 1380., 750.);
+        let cursor = Vec2::new(845., 558.);
+        let pixels = Vec2::new(92., 113.);
+        let hit = |pos| {
+            let ray = god_hand::hover_ray(&pose, 0.95, viewport.size(), (pos - viewport.min) / viewport.size());
+            pose.translation + ray * ((4. - pose.translation.y) / ray.y)
+        };
+        let delta = ground_plane_delta(&pose, 0.95, viewport, cursor, pixels, 4.).unwrap();
+        assert!((hit(cursor) + delta).distance(hit(cursor - pixels)) < 1e-4);
+        assert!(ground_plane_delta(&pose, 0.95, viewport, viewport.min, pixels, 4.).is_none());
     }
 
     #[test]

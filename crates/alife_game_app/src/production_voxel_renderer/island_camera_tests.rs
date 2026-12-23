@@ -297,6 +297,106 @@ fn camera_mode_reset_and_wheel_input_precedence() {
 }
 
 #[test]
+fn left_drag_grips_only_ground_and_releases_without_selecting_the_tile() {
+    use god_hand::HandInteraction;
+    let mut app = App::new();
+    let tile = VoxelTileCoord::new(0, 0);
+    let ground = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    };
+    let creature =
+        StableVoxelObjectRef { kind: StableVoxelRefKind::Creature, stable_id: Some(WorldEntityId(3)), ..ground };
+    let start = Vec2::new(320.0, 240.0);
+    let mut window = Window { focused: true, ..default() };
+    window.set_cursor_position(Some(start));
+    let height = window.height();
+    let win = app.world_mut().spawn((window, PrimaryWindow)).id();
+    let origin = Vec3::new(0.5, 40., 0.5);
+    let cam = spawn_camera(&mut app, down_camera(origin), orthographic(20.));
+    app.init_resource::<Time>()
+        .init_resource::<Time<bevy::time::Real>>()
+        .init_resource::<HandInteraction>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 1.0))
+        .insert_resource(camera_scene(ProductionFrontendProfileId::MinimumSettings30x30))
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: creature.stable_id })
+        .insert_resource(Fvr03ProductionVoxelSelectionResource { selected: Some(creature), hovered: Some(ground) })
+        .add_systems(Update, (god_hand::input, camera_navigation::pan_camera).chain());
+    {
+        let mut hand = app.world_mut().resource_mut::<HandInteraction>();
+        assert!(!hand.begin_ground_drag(ground, start));
+        hand.ground = Some(Vec3::ZERO);
+        assert!(!hand.begin_ground_drag(creature, start));
+        hand.held = creature.stable_id;
+        assert!(!hand.begin_ground_drag(ground, start));
+        hand.held = None;
+        assert!(hand.begin_ground_drag(ground, start));
+    }
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+    let move_cursor = |app: &mut App, dx| {
+        app.world_mut().get_mut::<Window>(win).unwrap().set_cursor_position(Some(start + Vec2::X * dx));
+        app.update();
+    };
+    move_cursor(&mut app, 2.0);
+    assert_eq!(app.world().get::<Transform>(cam).unwrap().translation, origin);
+    assert!(app.world().resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+    move_cursor(&mut app, 60.0);
+    let moved = app.world().get::<Transform>(cam).unwrap().translation;
+    assert!(((moved - origin).length() - 60.0 * 20.0 / height).abs() < 1e-4);
+    assert!(!app.world().resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+    move_cursor(&mut app, 110.0);
+    let released = app.world().get::<Transform>(cam).unwrap().translation;
+    assert!(((released - origin).length() - 110.0 * 20.0 / height).abs() < 1e-4);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+    move_cursor(&mut app, 150.0);
+    assert_eq!(app.world().get::<Transform>(cam).unwrap().translation, released);
+    assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected, Some(creature));
+
+    // On a busy frame the press, movement and release can arrive together.
+    let end = start + Vec2::X * 150.0;
+    let events = [
+        bevy::window::WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
+            button: MouseButton::Left,
+            state: bevy::input::ButtonState::Pressed,
+            window: win,
+        }),
+        bevy::window::WindowEvent::CursorMoved(bevy::window::CursorMoved {
+            position: end,
+            delta: Some(end - start),
+            window: win,
+        }),
+    ];
+    let press = super::super::left_press_position(events.iter(), win).unwrap();
+    assert_eq!(press, start);
+    let w = app.world_mut();
+    assert!(w.resource_mut::<HandInteraction>().begin_ground_drag(ground, press));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+    app.update();
+    let fast = app.world().get::<Transform>(cam).unwrap().translation;
+    assert!(((fast - released).length() - 150.0 * 20.0 / height).abs() < 1e-4);
+    assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected, Some(creature));
+
+    // A subsequent stationary click still selects its tile.
+    let w = app.world_mut();
+    w.resource_mut::<ButtonInput<MouseButton>>().clear();
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    let cursor = w.get::<Window>(win).unwrap().cursor_position().unwrap();
+    assert!(w.resource_mut::<HandInteraction>().begin_ground_drag(ground, cursor));
+    app.update();
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+    app.update();
+    assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected, Some(ground));
+}
+
+#[test]
 fn map_travel_yields_to_camera_commands_and_never_replays_after_release() {
     use camera_navigation::{pan_camera, yield_map_to_focus, zoom_camera};
     use menu::island_map::{glide, Glide};

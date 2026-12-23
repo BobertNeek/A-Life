@@ -330,19 +330,19 @@ setting_rows! {
         KbmPanSens => Control::Slider(slider!(kbm.pan_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
             "Pan Sensitivity", "Scales keyboard and screen-edge camera pan speed (20%-300%).";
         KbmDragSensX => Control::Slider(slider!(kbm.drag_sensitivity_x, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
-            "Mouse Drag X", "Scales horizontal middle-mouse camera drag speed.";
+            "Mouse Drag X", "Sets horizontal pan speed for left-drag on ground and middle-drag.";
         KbmDragSensY => Control::Slider(slider!(kbm.drag_sensitivity_y, 20, 300, 5, 10, link_drag_y)), LivePreview, [Low, Low, Low],
-            "Mouse Drag Y", "Scales vertical middle-mouse camera drag speed (tracks X while Linked).";
+            "Mouse Drag Y", "Sets vertical pan speed for both drag controls. Follows X when linked.";
         KbmLinkDragXy => Control::Toggle(toggle!(kbm.link_drag_xy)), LivePreview, [Low, Low, Low],
-            "Link Drag X/Y", "Keeps horizontal and vertical middle-mouse drag sensitivity synchronized.";
+            "Link Drag X/Y", "Keeps horizontal and vertical drag sensitivity synchronized.";
         KbmZoomSens => Control::Slider(slider!(kbm.zoom_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
             "Zoom Sensitivity", "Scales scroll wheel camera zoom step speed.";
         KbmEdgeScrolling => Control::Toggle(toggle!(kbm.edge_scrolling)), LivePreview, [Low, Low, Low],
             "Edge Scrolling", "Pans the camera when the cursor rests near the edges of the focused window.";
         KbmInvertDragX => Control::Toggle(toggle!(kbm.invert_drag_x)), LivePreview, [Low, Low, Low],
-            "Invert Drag X", "Reverses horizontal middle-mouse camera dragging direction.";
+            "Invert Drag X", "Reverses horizontal camera drag direction.";
         KbmInvertDragY => Control::Toggle(toggle!(kbm.invert_drag_y)), LivePreview, [Low, Low, Low],
-            "Invert Drag Y", "Reverses vertical middle-mouse camera dragging direction.";
+            "Invert Drag Y", "Reverses vertical camera drag direction.";
         KbmInvertZoom => Control::Toggle(toggle!(kbm.invert_zoom)), LivePreview, [Low, Low, Low],
             "Invert Zoom Scroll", "Reverses scroll wheel zoom direction.";
     ] + Keybind(GameAction, "Primary & Secondary keyboard bindings. Click a slot or press Enter to rebind (Esc cancels, Del/Backspace clears; conflicts swap cleanly)."),

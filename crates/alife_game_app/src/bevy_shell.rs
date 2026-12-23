@@ -912,6 +912,7 @@ fn build_production_voxel_frontend_app_shell_inner(
             .add_message::<bevy::input::gamepad::GamepadRumbleRequest>()
             .add_message::<bevy::input::keyboard::KeyboardInput>()
             .add_message::<bevy::input::mouse::MouseWheel>()
+            .add_message::<bevy::window::WindowEvent>()
             .add_message::<bevy::window::WindowFocused>();
         #[cfg(feature = "vfx-hanabi")]
         app.init_resource::<Assets<bevy_hanabi::prelude::EffectAsset>>();
