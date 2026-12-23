@@ -562,8 +562,9 @@ fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
     let drowsy_ear = app.world().get::<Transform>(ear_entity).unwrap().rotation;
     assert!(neutral_ear.angle_between(drowsy_ear) > 0.15, "drowsiness should visibly relax ears");
 
-    // Off-center foot support compensation keeps every solved locomotion joint at or
-    // above its unrotated grounded height under pitch, roll, and combined body_rotation.
+    // Lowest foot support compensation keeps the lowest locomotion foot at its exact
+    // unrotated grounded height (neither clipping below nor floating above ground)
+    // across Idle/Moving pitch, roll, and combined body_rotation.
     let base_driver = CreatureAnimationDriver {
         visual_scale: 0.70,
         turntable_yaw: std::f32::consts::PI,
@@ -572,6 +573,13 @@ fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
     for (activity, time_sec) in [(AnimationActivity::Idle, 0.0), (AnimationActivity::Moving, 0.35)] {
         let test_pose = solve_creature_pose(&bp, activity, time_sec, 0.75, 0.0);
         let base_tf = visual_transform(&base_driver, &test_pose);
+        let base_min_y = test_pose
+            .limbs
+            .iter()
+            .filter(|l| l.role == PartRole::LocomotionLimb)
+            .filter_map(|l| l.joints.last())
+            .map(|&foot| base_tf.transform_point(Vec3::from_array(foot)).y)
+            .fold(f32::INFINITY, f32::min);
         for rot in [
             Quat::from_rotation_x(0.10),
             Quat::from_rotation_x(-0.12),
@@ -580,16 +588,17 @@ fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
         ] {
             let tilted_driver = CreatureAnimationDriver { body_rotation: rot, ..base_driver.clone() };
             let tilted_tf = visual_transform(&tilted_driver, &test_pose);
-            for limb in test_pose.limbs.iter().filter(|l| l.role == PartRole::LocomotionLimb) {
-                for &joint in limb.joints.iter().skip(1) {
-                    let base_y = base_tf.transform_point(Vec3::from_array(joint)).y;
-                    let tilted_y = tilted_tf.transform_point(Vec3::from_array(joint)).y;
-                    assert!(
-                        tilted_y >= base_y - 1e-4,
-                        "activity {activity:?} rot {rot:?} pushed foot joint below grounded height: {tilted_y} < {base_y}"
-                    );
-                }
-            }
+            let tilted_min_y = test_pose
+                .limbs
+                .iter()
+                .filter(|l| l.role == PartRole::LocomotionLimb)
+                .filter_map(|l| l.joints.last())
+                .map(|&foot| tilted_tf.transform_point(Vec3::from_array(foot)).y)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                (tilted_min_y - base_min_y).abs() < 1e-4,
+                "activity {activity:?} rot {rot:?} shifted lowest foot off ground: tilted {tilted_min_y} vs base {base_min_y}"
+            );
         }
     }
 

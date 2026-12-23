@@ -638,19 +638,34 @@ mod tests {
         let mut recoil = BodyLanguage::default();
         recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
 
-        for (label, body, anim, moving, stride, min_expected_sole) in [
-            ("slouch", slouch, CreatureAnimationState::Idle, false, 0.0, -1e-3),
-            ("yawn", yawn, CreatureAnimationState::Idle, false, 0.0, -1e-3),
-            ("shiver", shiver, CreatureAnimationState::Idle, false, 0.0, -1e-3),
-            ("limp-stride-a", limp, CreatureAnimationState::Moving, true, 0.25, -1e-3),
-            ("limp-stride-b", limp, CreatureAnimationState::Moving, true, 0.75, -1e-3),
-            ("recoil-hop", recoil, CreatureAnimationState::Idle, false, 0.0, 0.15),
+        for (label, body, anim, moving, stride, is_hop) in [
+            ("slouch", slouch, CreatureAnimationState::Idle, false, 0.0, false),
+            ("yawn", yawn, CreatureAnimationState::Idle, false, 0.0, false),
+            ("shiver", shiver, CreatureAnimationState::Idle, false, 0.0, false),
+            ("limp-stride-a", limp, CreatureAnimationState::Moving, true, 0.25, false),
+            ("limp-stride-b", limp, CreatureAnimationState::Moving, true, 0.75, false),
+            ("recoil-hop", recoil, CreatureAnimationState::Idle, false, 0.0, true),
         ] {
+            let activity = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
+            let time_sec = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
+            // Measure exact unrotated baseline for this activity/stride first.
+            {
+                let mut d = app.world_mut().get_mut::<Driver>(actor).unwrap();
+                d.activity = activity;
+                d.time_sec = time_sec;
+                d.drowsiness = 0.0;
+                d.yawn = 0.0;
+                d.body_offset = Vec3::ZERO;
+                d.body_rotation = Quat::IDENTITY;
+            }
+            app.update();
+            let baseline_sole = lowest_foot_sole_y(app.world());
+
             let (off, rot) = body.terracotta_pose(anim, moving, stride);
             {
                 let mut d = app.world_mut().get_mut::<Driver>(actor).unwrap();
-                d.activity = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
-                d.time_sec = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
+                d.activity = activity;
+                d.time_sec = time_sec;
                 d.drowsiness = body.drowsiness_for(anim);
                 d.yawn = body.yawn_arc_for(anim);
                 d.body_offset = off;
@@ -658,10 +673,17 @@ mod tests {
             }
             app.update();
             let sole = lowest_foot_sole_y(app.world());
-            assert!(
-                sole >= min_expected_sole,
-                "Kilnkin pose '{label}' penetrated ground or lost hop height: lowest sole y = {sole} < {min_expected_sole}"
-            );
+            if is_hop {
+                assert!(
+                    sole >= baseline_sole + 0.15,
+                    "Kilnkin pose '{label}' lost recoil hop lift: sole {sole} vs baseline {baseline_sole}"
+                );
+            } else {
+                assert!(
+                    sole >= baseline_sole - 1e-3 && sole <= baseline_sole + 1e-3,
+                    "Kilnkin pose '{label}' clipped or floated off ground: sole {sole} vs baseline {baseline_sole}"
+                );
+            }
         }
     }
 }
