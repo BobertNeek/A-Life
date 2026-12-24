@@ -62,6 +62,10 @@ impl GpuLiveBrainRuntime {
         let store = GpuCheckpointAssetStore::new(asset_root)?;
         let checkpoint = save.creatures[0].gpu_brain.clone().ok_or("GPU state missing")?;
         let mut options = GpuLiveRuntimeConstructionOptions::causal_acceptance();
+        // Align cognitive work energy billing with WorkbenchRoom::seal_with_generation
+        // (production_v2 disables cognitive work energy debits) so export_checkpoint
+        // cold verification matches workbench evaluation bit-for-bit in biochemistry.
+        options.cognitive_work_cost_policy = GpuLiveRuntimeConstructionOptions::production().cognitive_work_cost_policy;
         options.training_sampling = Some(sampling);
         options.force_dormant_prior = true;
         options.preserve_disabled_prior_resume = true;

@@ -329,10 +329,10 @@ impl CurrentTrainingCheckpointV1 {
         }
         if weights_bits_equal(&self.handoff.actor.weights, &handoff.actor.weights)
             && (!allow_branch_only_without_weight_delta
-                || calibration_branches(self.life.as_ref().ok_or("workbench requires private life")?)?
-                    == calibration_branches(&life)?)
+                || calibration_wiring(self.life.as_ref().ok_or("workbench requires private life")?)?
+                    == calibration_wiring(&life)?)
         {
-            return Err("workbench calibration has no genetic weight or branch edits".into());
+            return Err("workbench calibration has no genetic weight, branch, or vNext edit".into());
         }
         self.build_same_individual_successor(baseline_bytes, handoff, life, progress, seeds, true)
     }
@@ -466,7 +466,13 @@ impl CurrentTrainingCheckpointV1 {
     }
 }
 
-fn calibration_branches(life: &CurrentLifeCheckpointV1) -> Result<alife_core::DendriticBranchSet> {
+fn calibration_wiring(
+    life: &CurrentLifeCheckpointV1,
+) -> Result<(
+    alife_core::DendriticBranchSet,
+    alife_core::VNextNeuralConfig,
+    Vec<alife_gpu_backend::GpuV11SparseEdge>,
+)> {
     let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
     let gpu = save
         .creatures
@@ -485,7 +491,7 @@ fn calibration_branches(life: &CurrentLifeCheckpointV1) -> Result<alife_core::De
     {
         return Err("workbench calibration topology disagrees with exact state".into());
     }
-    Ok(exact.dendritic_branches)
+    Ok((exact.dendritic_branches, topo.v11_checkpoint.vnext_config, topo.v11_checkpoint.vnext_sparse_edges))
 }
 
 #[cfg(test)]
