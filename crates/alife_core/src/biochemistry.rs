@@ -1731,12 +1731,7 @@ mod tests {
         let phenotype = genome.express().unwrap();
         let initial = BiochemistryState::new_with_age(&phenotype, Tick(5), Tick(5)).unwrap();
         assert!(!initial.development.puberty_reached);
-        let event = BodyEventDelta {
-            nutrition: 0.45,
-            damage: 0.25,
-            mate_scent: 0.90,
-            ..BodyEventDelta::zero()
-        };
+        let event = BodyEventDelta { nutrition: 0.45, damage: 0.25, mate_scent: 0.90, ..BodyEventDelta::zero() };
         let untraced = initial
             .advance_with_organ_aging(
                 Tick(6),

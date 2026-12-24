@@ -308,22 +308,18 @@ impl GpuPressureSample {
         let logical_heap_pressure_q16 = q16_fraction(input.logical_heap_used, input.logical_heap_capacity)?;
         let brain_atp_fraction_q16 =
             q16_fraction(u64::from(input.brain_atp_remaining_q16), u64::from(input.brain_atp_capacity_q16))?;
-        let (completed_gpu_time_bucket, queue_depth_bucket, neural_heap_pressure_bucket, brain_atp_bucket) =
-            if policy.no_hardware_throttling() {
-                (
-                    0_u8,
-                    0_u8,
-                    0_u8,
-                    descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
-                )
-            } else {
-                (
-                    threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns),
-                    threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds),
-                    threshold_bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16),
-                    descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
-                )
-            };
+        let (completed_gpu_time_bucket, queue_depth_bucket, neural_heap_pressure_bucket, brain_atp_bucket) = if policy
+            .no_hardware_throttling()
+        {
+            (0_u8, 0_u8, 0_u8, descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc))
+        } else {
+            (
+                threshold_bucket_u64(input.completed_gpu_time_ns, policy.gpu_time_threshold_ns),
+                threshold_bucket_u32(input.queue_depth, policy.queue_depth_thresholds),
+                threshold_bucket_u32(logical_heap_pressure_q16, policy.logical_heap_pressure_thresholds_q16),
+                descending_atp_bucket(brain_atp_fraction_q16, policy.atp_remaining_thresholds_q16_desc),
+            )
+        };
         let mut sample = Self {
             schema_version: policy.schema_version,
             policy_version: policy.policy_version,

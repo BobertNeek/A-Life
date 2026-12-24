@@ -447,11 +447,7 @@ pub(crate) fn visual_transform(
         }
         rotated_base + offset
     };
-    Transform {
-        translation,
-        rotation: body_rot * pose_rot,
-        scale: Vec3::splat(s),
-    }
+    Transform { translation, rotation: body_rot * pose_rot, scale: Vec3::splat(s) }
 }
 
 pub(crate) fn attachment_transform(

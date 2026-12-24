@@ -22,16 +22,9 @@ fn expression(
                 driver.expression,
                 CreatureExpression::Afraid | CreatureExpression::Pained | CreatureExpression::Curious
             );
-            let drowsy = if awake && !alert && driver.drowsiness.is_finite() {
-                driver.drowsiness.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let yawn = if awake && !alert && driver.yawn.is_finite() {
-                driver.yawn.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let drowsy =
+                if awake && !alert && driver.drowsiness.is_finite() { driver.drowsiness.clamp(0.0, 1.0) } else { 0.0 };
+            let yawn = if awake && !alert && driver.yawn.is_finite() { driver.yawn.clamp(0.0, 1.0) } else { 0.0 };
             let base_mood: f32 = match driver.expression {
                 CreatureExpression::Afraid | CreatureExpression::Pained => 0.52,
                 CreatureExpression::Tired => 0.26,

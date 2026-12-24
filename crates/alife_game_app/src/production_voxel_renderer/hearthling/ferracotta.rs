@@ -558,7 +558,8 @@ mod tests {
 
         // Sleep clears drowsiness/yawn on Kilnkin so sleep::bow and closed lids own the pose.
         world.get_mut::<HearthlingVisual>(root).unwrap().motion.gait = None;
-        world.get_mut::<Fvr04ProductionCreatureVisualMarker>(root).unwrap().animation = CreatureAnimationState::Sleeping;
+        world.get_mut::<Fvr04ProductionCreatureVisualMarker>(root).unwrap().animation =
+            CreatureAnimationState::Sleeping;
         world.run_system_once(project).unwrap();
         let sleep_driver = world.get::<Driver>(root).unwrap();
         assert_eq!(sleep_driver.drowsiness, 0.0);
@@ -591,7 +592,13 @@ mod tests {
             .world_mut()
             .spawn((
                 Skin::new(bp.clone()),
-                Driver { paused: true, time_sec: 0.0, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() },
+                Driver {
+                    paused: true,
+                    time_sec: 0.0,
+                    visual_scale: family.scale,
+                    turntable_yaw: std::f32::consts::PI,
+                    ..default()
+                },
                 RenderTier::Near,
             ))
             .id();
@@ -685,5 +692,139 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Hidden-window GPU render. Run alone with --ignored."]
+    fn render_kilnkin_expressions_and_grounding() {
+        use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+        #[derive(Resource, Default)]
+        struct CaptureState {
+            frame: u32,
+            written: u32,
+        }
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        visible: false,
+                        focused: false,
+                        resolution: (960, 640).into(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .disable::<bevy::audio::AudioPlugin>(),
+        )
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
+        .insert_resource(ClearColor(Color::srgb(0.14, 0.17, 0.16)))
+        .init_resource::<CaptureState>()
+        .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default());
+
+        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        let family = Family::new(kilnkin).unwrap();
+        let adult = family.form(Form::AdultFemale);
+        let world = app.world_mut();
+        let actor = world
+            .spawn((
+                Transform::default(),
+                Visibility::Inherited,
+                Skin::new(adult),
+                Driver {
+                    paused: true,
+                    time_sec: 0.0,
+                    visual_scale: family.scale,
+                    turntable_yaw: std::f32::consts::PI,
+                    ..default()
+                },
+                RenderTier::Near,
+            ))
+            .id();
+        world.spawn((
+            Camera3d::default(),
+            Transform::from_xyz(1.45, 0.92, 2.55).looking_at(Vec3::Y * 0.36, Vec3::Y),
+            Projection::Perspective(PerspectiveProjection { fov: 0.56, ..default() }),
+        ));
+        world.spawn((
+            DirectionalLight { illuminance: 5200., shadow_maps_enabled: true, ..default() },
+            Transform::from_xyz(2.4, 4.2, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        world.spawn((
+            PointLight { intensity: 16000., color: Color::srgb(1.0, 0.85, 0.68), ..default() },
+            Transform::from_xyz(-1.5, 1.4, 1.8),
+        ));
+        let floor_mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(1.1, 0.08));
+        let floor_mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.32, 0.36, 0.30));
+        world.spawn((Mesh3d(floor_mesh), MeshMaterial3d(floor_mat), Transform::from_xyz(0., -0.04, 0.)));
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/artifacts/kilnkin-expressions");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut slouch = BodyLanguage::default();
+        slouch.fatigue_intensity = 0.90;
+        let mut yawn = BodyLanguage::default();
+        yawn.fatigue_intensity = 0.90;
+        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
+        let mut limp = BodyLanguage::default();
+        limp.limp_intensity = 0.90;
+        let mut recoil = BodyLanguage::default();
+        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+
+        let shots: Vec<(&'static str, AnimationActivity, f32, f32, f32, Vec3, Quat)> = [
+            ("01-neutral.png", BodyLanguage::default(), CreatureAnimationState::Idle, false, 0.0),
+            ("02-drowsy-slouch.png", slouch, CreatureAnimationState::Idle, false, 0.0),
+            ("03-yawn.png", yawn, CreatureAnimationState::Idle, false, 0.0),
+            ("04-moving-limp.png", limp, CreatureAnimationState::Moving, true, 0.25),
+            ("05-recoil-hop.png", recoil, CreatureAnimationState::Idle, false, 0.0),
+        ]
+        .into_iter()
+        .map(|(name, body, anim, moving, stride)| {
+            let (off, rot) = body.terracotta_pose(anim, moving, stride);
+            let act = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
+            let t = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
+            (name, act, t, body.drowsiness_for(anim), body.yawn_arc_for(anim), off, rot)
+        })
+        .collect();
+
+        app.add_systems(
+            First,
+            move |mut commands: Commands,
+                  mut state: ResMut<CaptureState>,
+                  mut drivers: Query<&mut Driver>,
+                  mut exit: MessageWriter<AppExit>| {
+                let f = state.frame;
+                let idx = (f / 4) as usize;
+                let phase = f % 4;
+                if idx < shots.len() {
+                    let (name, act, t, drowsiness, yawn_val, off, rot) = shots[idx];
+                    if phase == 0 {
+                        let mut d = drivers.get_mut(actor).unwrap();
+                        d.activity = act;
+                        d.time_sec = t;
+                        d.drowsiness = drowsiness;
+                        d.yawn = yawn_val;
+                        d.body_offset = off;
+                        d.body_rotation = rot;
+                    } else if phase == 2 {
+                        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dir.join(name))).observe(
+                            |_: On<ScreenshotCaptured>, mut state: ResMut<CaptureState>| {
+                                state.written += 1;
+                            },
+                        );
+                    }
+                }
+                state.frame += 1;
+                if state.written as usize >= shots.len() && f > (shots.len() as u32) * 4 + 2 {
+                    exit.write(AppExit::Success);
+                }
+                if f > 80 {
+                    exit.write(AppExit::error());
+                }
+            },
+        );
+        assert!(app.run().is_success());
     }
 }

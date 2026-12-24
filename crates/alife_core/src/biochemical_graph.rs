@@ -2570,12 +2570,8 @@ mod provenance_trace_tests {
         let mut traced = untraced;
         let mut body = crate::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap().body;
         body.set_energy(0.35).unwrap();
-        let event = BodyEventDelta {
-            nutrition: 0.90,
-            damage: 0.70,
-            temperature_stress: 0.40,
-            ..BodyEventDelta::zero()
-        };
+        let event =
+            BodyEventDelta { nutrition: 0.90, damage: 0.70, temperature_stress: 0.40, ..BodyEventDelta::zero() };
         let neural = NeuralEmissionFrame::new(
             Tick::ZERO,
             1,
@@ -2587,7 +2583,15 @@ mod provenance_trace_tests {
         .unwrap();
 
         let (next_untraced, receipt_untraced) = untraced
-            .advance_with_awake_rest_event_v1(Tick(1), body, event, Some(&neural), graph, 1.0, crate::AwakeRestEventV1::NONE)
+            .advance_with_awake_rest_event_v1(
+                Tick(1),
+                body,
+                event,
+                Some(&neural),
+                graph,
+                1.0,
+                crate::AwakeRestEventV1::NONE,
+            )
             .unwrap();
         let (next_traced, receipt_traced, trace) = traced
             .advance_with_trace(Tick(1), body, event, Some(&neural), graph, 1.0, crate::AwakeRestEventV1::NONE)
@@ -2622,11 +2626,13 @@ mod provenance_trace_tests {
         assert!(trace.flows.iter().any(|f| matches!(
             f.origin,
             ChemicalFlowOrigin::BodyEmitter { source: BiochemicalSourceLocus::Nutrition, .. }
-        ) && f.species == ids::NUTRIENT && f.applied_delta > 0.0));
+        ) && f.species == ids::NUTRIENT
+            && f.applied_delta > 0.0));
         assert!(trace.flows.iter().any(|f| matches!(
             f.origin,
             ChemicalFlowOrigin::Neuroemitter { source: NeuralEmissionClass::RegionalArousal, .. }
-        ) && f.species == ids::ADRENALINE && f.applied_delta > 0.0));
+        ) && f.species == ids::ADRENALINE
+            && f.applied_delta > 0.0));
         assert!(trace.flows.iter().any(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 })
             && f.species == ids::BRAIN_ATP
             && f.applied_delta > 0.0));
@@ -2643,9 +2649,8 @@ mod provenance_trace_tests {
         let (sat_untraced, _) = untraced
             .advance_with_awake_rest_event_v1(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE)
             .unwrap();
-        let (sat_traced, _, sat_trace) = traced
-            .advance_with_trace(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE)
-            .unwrap();
+        let (sat_traced, _, sat_trace) =
+            traced.advance_with_trace(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE).unwrap();
         assert_eq!(sat_traced.concentrations[atp_idx].to_bits(), sat_untraced.concentrations[atp_idx].to_bits());
         let atp_reaction = sat_trace
             .flows_for(ids::BRAIN_ATP)

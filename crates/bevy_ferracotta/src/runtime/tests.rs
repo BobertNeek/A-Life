@@ -565,11 +565,7 @@ fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
     // Lowest foot support compensation keeps the lowest locomotion foot at its exact
     // unrotated grounded height (neither clipping below nor floating above ground)
     // across Idle/Moving pitch, roll, and combined body_rotation.
-    let base_driver = CreatureAnimationDriver {
-        visual_scale: 0.70,
-        turntable_yaw: std::f32::consts::PI,
-        ..default()
-    };
+    let base_driver = CreatureAnimationDriver { visual_scale: 0.70, turntable_yaw: std::f32::consts::PI, ..default() };
     for (activity, time_sec) in [(AnimationActivity::Idle, 0.0), (AnimationActivity::Moving, 0.35)] {
         let test_pose = solve_creature_pose(&bp, activity, time_sec, 0.75, 0.0);
         let base_tf = visual_transform(&base_driver, &test_pose);
@@ -617,6 +613,21 @@ fn drowsiness_yawn_and_body_posture_drive_lids_ears_jaw_and_grounded_pivot() {
         let yawn_jaw = app.world().get::<Transform>(e).unwrap().rotation;
         assert!(neutral.angle_between(yawn_jaw) > 0.25, "yawn should open articulated jaw");
     }
+
+    // Explicit EyelidClosure overrides drowsiness/yawn, and removing it restores drowsiness fallback.
+    app.world_mut().entity_mut(actor).insert(EyelidClosure(0.0));
+    app.update();
+    assert_eq!(eye_step(app.world_mut()), 0, "explicit EyelidClosure(0.0) must override drowsiness/yawn");
+    app.world_mut().entity_mut(actor).insert(EyelidClosure(0.8));
+    app.update();
+    assert_eq!(eye_step(app.world_mut()), 8, "explicit EyelidClosure(0.8) must set exact lid step");
+    app.world_mut().entity_mut(actor).remove::<EyelidClosure>();
+    app.update();
+    assert_eq!(
+        eye_step(app.world_mut()),
+        yawn_step,
+        "removing EyelidClosure must restore drowsiness/yawn lid fallback"
+    );
 
     // Acute fear overrides drowsiness/yawn lid closure.
     app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap().expression = CreatureExpression::Afraid;

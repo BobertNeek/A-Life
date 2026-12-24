@@ -148,10 +148,7 @@ impl BodyLanguage {
     fn with_staggered_yawn(seed: u64) -> Self {
         let mixed = (seed ^ (seed >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let frac = ((mixed >> 32) % 100) as f32 / 100.0;
-        Self {
-            yawn_cooldown: YAWN_RESET_MIN_COOLDOWN_SECONDS + frac * 7.0,
-            ..Self::default()
-        }
+        Self { yawn_cooldown: YAWN_RESET_MIN_COOLDOWN_SECONDS + frac * 7.0, ..Self::default() }
     }
     fn yawn_arc(&self) -> f32 {
         if self.yawn_remaining <= 0.0 {
@@ -875,7 +872,10 @@ fn drowsy_lid_weight(
     use CreatureAnimationState::{Idle, Moving, Resting};
     let base = resting_lid_weight(s, a, e);
     if !matches!(a, Idle | Moving | Resting)
-        || matches!(e, CreatureExpressionState::Afraid | CreatureExpressionState::Pained | CreatureExpressionState::Curious)
+        || matches!(
+            e,
+            CreatureExpressionState::Afraid | CreatureExpressionState::Pained | CreatureExpressionState::Curious
+        )
     {
         return base;
     }
@@ -1262,6 +1262,7 @@ pub(super) fn animate(
             visual.familiarity = None;
         }
         let held = hand.as_ref().is_some_and(|h| h.held == Some(marker.stable_id));
+        let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
         visual.body_language.carried_by_hand = held;
         visual.body_language.pet_stroke_active =
             !held && hand.as_ref().is_some_and(|h| h.is_stroking(marker.stable_id));
@@ -1269,6 +1270,7 @@ pub(super) fn animate(
         visual.body_language.advance(dt, paused, shake, !held && marker.animation != CreatureAnimationState::Sleeping);
         visual.present(marker, &mut transform, step, dt, held);
         let yawn_eligible = !held
+            && !led
             && !visual.carrying
             && visual.motion.gait.is_none()
             && visual.feedback.ingestion_remaining <= 0.0

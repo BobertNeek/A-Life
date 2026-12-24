@@ -519,8 +519,13 @@ mod innate_rule_tests {
         assert_eq!(other_plan.innate_contribution(emergency, no_posture), 0.0);
 
         // Non-contact Avoid must ignore bare temperature_stress (cold) while firing for fear/pain or contact hazard.
-        let avoid_plan = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Avoid, 0.0, 0, 0)
-            .with_innate_priority((1 << 2) | (1 << 3) | (1 << 7), 6.0, Some(15), true, false);
+        let avoid_plan = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Avoid, 0.0, 0, 0).with_innate_priority(
+            (1 << 2) | (1 << 3) | (1 << 7),
+            6.0,
+            Some(15),
+            true,
+            false,
+        );
         let mut cold_only = DriveSnapshot::baseline();
         cold_only.fear = 0.0;
         cold_only.pain = 0.0;

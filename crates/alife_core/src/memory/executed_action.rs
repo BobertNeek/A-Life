@@ -357,8 +357,11 @@ fn latest_block<'a>(
         return None;
     }
     let hit = best?;
-    (hit.1.event_tick.raw() <= query.tick().raw() && blocked(hit.1))
-        .then_some((hit.0, hit.1, matching_blocked_count.max(1)))
+    (hit.1.event_tick.raw() <= query.tick().raw() && blocked(hit.1)).then_some((
+        hit.0,
+        hit.1,
+        matching_blocked_count.max(1),
+    ))
 }
 
 pub(super) fn blockage_support(store: &CandidateMemoryStoreV2, queries: &[CandidateMemoryQueryV2]) -> (Vec<f32>, u64) {

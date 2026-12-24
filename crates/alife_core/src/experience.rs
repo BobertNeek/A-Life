@@ -7,9 +7,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use crate::{
     ensure_current_version, validate_finite, validate_optional_target, ActionArbitrationTrace,
     ActionArbitrationTraceRef, ActionCandidate, ActionCommand, ActionDecision, ActionDecisionStatus, ActionKind,
-    ActionProposal,
-    ActionWtaResult, BiochemistryState, BodySnapshot, BrainClassId, BrainClassSpec, BrainGenome, BrainScaleTier,
-    CandidateActionFamily, CandidateFeatureDigest, CandidateFeatureVector, CandidateObservationRef,
+    ActionProposal, ActionWtaResult, BiochemistryState, BodySnapshot, BrainClassId, BrainClassSpec, BrainGenome,
+    BrainScaleTier, CandidateActionFamily, CandidateFeatureDigest, CandidateFeatureVector, CandidateObservationRef,
     CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConceptCellId, Confidence, DevelopmentState,
     DriveDelta, EndocrineDelta, EpisodicDecisionKeyV2, ExperienceSequenceId, FinalizedMemoryRecall, GenomeId,
     HomeostaticDelta, HomeostaticSnapshot, JointMotorCondition, LobeLayout, MeasuredChannelObservation, MemoryId,
@@ -1603,9 +1602,9 @@ pub fn representative_joint_channel_outcome<'a>(
     };
     joint.channel_outcomes.iter().find(|entry| {
         entry.channel == channel
-            && entry.execution_evidence.is_some_and(|ev| {
-                ev.primitive == selected.action_id && ev.command_target == selected.target_entity
-            })
+            && entry
+                .execution_evidence
+                .is_some_and(|ev| ev.primitive == selected.action_id && ev.command_target == selected.target_entity)
     })
 }
 
@@ -1645,9 +1644,7 @@ pub fn failed_representative_with_sibling_benefit(decision: &DecisionSnapshot, o
     }
     joint.channel_outcomes.iter().any(|entry| {
         entry.channel != rep.channel
-            && entry
-                .execution_evidence
-                .is_some_and(|ev| ev.succeeded && has_appetitive(&ev.body_inputs))
+            && entry.execution_evidence.is_some_and(|ev| ev.succeeded && has_appetitive(&ev.body_inputs))
     })
 }
 
