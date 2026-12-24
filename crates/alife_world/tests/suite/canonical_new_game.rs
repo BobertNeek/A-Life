@@ -377,3 +377,218 @@ fn builtin_n512_n2048_and_rendered_cohort_support_grounded_terrain_vision_while_
     assert_eq!(cohort.creatures.len(), 10);
     assert!(cohort.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
 }
+
+#[test]
+fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival_familiarity_work_and_allow_kin_mating() {
+    use alife_core::{BrainCapacityClass, BrainScaleTier, CreatureGenome, KinScentLoci, PhenotypeCompiler, Tick, Vec3f};
+    use alife_world::{
+        create_canonical_new_game_with_n2048_germline_and_breeds, AssetManifest, FoundingBreedPlan,
+        FoundingChemistryBreed, PortableSaveFile, RuntimeConfig, RIVAL_DISLIKE_THRESHOLD,
+    };
+
+    // Build a deterministic Standard2048 germline donor & trained-weights compiler inputs.
+    let mut base_cfg = CanonicalNewGameConfig::phase3(240_991, 2).unwrap();
+    base_cfg.brain_class = BrainScaleTier::Standard2048;
+    base_cfg.sensor_profile = SensorProfile::GroundedObjectSlotsV1;
+    let base_foundation = FoundationWeightAsset::builtin_n2048_v1(base_cfg.sensor_profile).unwrap();
+    let base_game = alife_world::create_canonical_new_game_with_n2048_candidate(&base_cfg, &base_foundation).unwrap();
+    let mut donor = base_game.world.organism_registry().iter().next().unwrap().genome().clone();
+    let donor_pheno = donor.express().unwrap();
+    let dev = donor_pheno
+        .development_state_at(Tick::new(u64::from(donor_pheno.development.maturation_duration_ticks)))
+        .unwrap();
+    let baseline = PhenotypeCompiler::compile(
+        &donor_pheno.brain_genome,
+        &BrainCapacityClass::n2048(),
+        &dev,
+        base_cfg.sensor_profile,
+    )
+    .unwrap();
+    let trained_asset = FoundationWeightAsset::from_trained_weights(
+        &baseline,
+        baseline.synapses().iter().map(|s| s.genetic_weight()).collect(),
+        base_foundation.manifest().training_stage(),
+    )
+    .unwrap();
+    donor = donor.with_n2048_foundation_candidate(trained_asset.clone()).unwrap();
+    donor.n2048_sensor_layout_seed = Some(donor_pheno.brain_genome.seeds.sensor_layout_seed);
+    let donor_pheno = donor.express().unwrap();
+    let (_, inputs) = PhenotypeCompiler::compile_n2048_foundation_candidate(
+        donor_pheno.brain_genome.clone(),
+        dev,
+        trained_asset,
+    )
+    .unwrap();
+
+    // Create a 6-founder rival-lineage sanctuary sharing the EXACT same trained brain.
+    let mut cfg = CanonicalNewGameConfig::phase3(240_992, 6).unwrap();
+    cfg.brain_class = BrainScaleTier::Standard2048;
+    cfg.sensor_profile = base_cfg.sensor_profile;
+    let mut game = create_canonical_new_game_with_n2048_germline_and_breeds(
+        &cfg,
+        &inputs,
+        Some(&donor),
+        None,
+        FoundingBreedPlan::RivalLineages,
+        false,
+    )
+    .unwrap();
+    game.world.enable_island_v2_for_new_game().unwrap();
+
+    let mut records: Vec<_> = game.world.organism_registry().iter().cloned().collect();
+    records.sort_by_key(|r| r.organism_id().raw());
+    assert_eq!(records.len(), 6);
+    let hearth_0 = &records[0];
+    let hearth_1 = &records[1];
+    let bramble_0 = &records[2];
+    let bramble_1 = &records[3];
+
+    // 1. EXACT SAME trained Standard2048 brain weights, architecture, allocation & sensor layout across both breeds.
+    assert_eq!(
+        hearth_0.genome().n2048_foundation_candidate.as_ref().unwrap().weights(),
+        bramble_0.genome().n2048_foundation_candidate.as_ref().unwrap().weights()
+    );
+    assert_eq!(
+        hearth_0.phenotype().brain_genome.cognitive_architecture(),
+        bramble_0.phenotype().brain_genome.cognitive_architecture()
+    );
+    assert_eq!(
+        hearth_0.phenotype().brain_genome.neural_allocation,
+        bramble_0.phenotype().brain_genome.neural_allocation
+    );
+    assert_eq!(
+        hearth_0.phenotype().brain_genome.sensor_layout,
+        bramble_0.phenotype().brain_genome.sensor_layout
+    );
+    assert_eq!(
+        hearth_0.phenotype().brain_genome.inherited_wiring,
+        bramble_0.phenotype().brain_genome.inherited_wiring
+    );
+
+    // 2. Distinct founding chemistry, temperament, appearance hue, lineage and rival kin scent.
+    assert_eq!(hearth_0.genome().lineage_id, hearth_1.genome().lineage_id);
+    assert_eq!(bramble_0.genome().lineage_id, bramble_1.genome().lineage_id);
+    assert_ne!(hearth_0.genome().lineage_id, bramble_0.genome().lineage_id);
+    assert!(hearth_0.phenotype().chemistry.bonding_sensitivity > bramble_0.phenotype().chemistry.bonding_sensitivity);
+    assert!(bramble_0.phenotype().chemistry.stress_baseline > hearth_0.phenotype().chemistry.stress_baseline);
+    assert!(bramble_0.phenotype().predisposition.novelty_bias > hearth_0.phenotype().predisposition.novelty_bias);
+    assert_ne!(hearth_0.phenotype().chemistry.biochemical, bramble_0.phenotype().chemistry.biochemical);
+    assert_eq!(hearth_0.phenotype().kin_scent, Some(FoundingChemistryBreed::Hearthkin.kin_scent_signature()));
+    assert_eq!(bramble_0.phenotype().kin_scent, Some(FoundingChemistryBreed::Bramblekin.kin_scent_signature()));
+
+    let kin_sim = KinScentLoci::similarity(
+        hearth_0.phenotype().kin_scent.unwrap(),
+        hearth_1.phenotype().kin_scent.unwrap(),
+    );
+    let rival_sim = KinScentLoci::similarity(
+        hearth_0.phenotype().kin_scent.unwrap(),
+        bramble_0.phenotype().kin_scent.unwrap(),
+    );
+    assert!((kin_sim - 1.0).abs() < 1e-5);
+    assert!(rival_sim < RIVAL_DISLIKE_THRESHOLD);
+
+    // 3. Cross-clan offspring inherit blended kin scent; same-clan siblings preserve clan scent.
+    let hybrid = CreatureGenome::reproduce_with_mutation(hearth_0.genome(), bramble_0.genome(), 7771, false).unwrap();
+    let hybrid_scent = hybrid.express().unwrap().kin_scent.unwrap();
+    assert!(KinScentLoci::similarity(hybrid_scent, hearth_0.phenotype().kin_scent.unwrap()) > 0.60);
+    assert!(KinScentLoci::similarity(hybrid_scent, bramble_0.phenotype().kin_scent.unwrap()) > 0.60);
+
+    // 4. Close-relative mating remains UNBLOCKED (two opposite-sex Hearthkin siblings reproduce cleanly).
+    let sibling_a = CreatureGenome::reproduce_with_mutation(hearth_0.genome(), hearth_1.genome(), 7772, false).unwrap();
+    let sibling_b = CreatureGenome::reproduce_with_mutation(hearth_0.genome(), hearth_1.genome(), 7773, false).unwrap();
+    let inbred_child = CreatureGenome::reproduce_with_mutation(&sibling_a, &sibling_b, 7774, false).unwrap();
+    assert_eq!(inbred_child.lineage_id, hearth_0.genome().lineage_id);
+
+    // 5. Rival scent causes mild initial cortisol rise and negative perceived affinity, then shared peaceful proximity builds learned familiarity that overcomes dislike and persists across save/reload.
+    let h_id = hearth_0.organism_id();
+    let h_kin = hearth_1.organism_id();
+    let b_id = bramble_0.organism_id();
+    assert!(game.world.effective_peer_scent_affinity(h_id, b_id, Tick::ZERO).unwrap() < RIVAL_DISLIKE_THRESHOLD);
+    assert!(game.world.effective_peer_scent_affinity(h_id, h_kin, Tick::ZERO).unwrap() > 0.99);
+
+    // Move hearth_0 and bramble_0 close together (1.5 m apart) and separate others > 20 m away.
+    let h_pos = game.world.entity(hearth_0.world_entity_id()).unwrap().position;
+    for (idx, rec) in records.iter().enumerate() {
+        let target = match idx {
+            0 => h_pos,
+            2 => Vec3f::new(h_pos.x + 1.5, h_pos.y, h_pos.z),
+            _ => Vec3f::new(h_pos.x + 30.0 + idx as f32 * 4.0, h_pos.y, h_pos.z),
+        };
+        game.world.editor_move_object(rec.world_entity_id(), target).unwrap();
+    }
+
+    let initial_sense = game.world.sensory_report(h_id, Tick::ZERO).unwrap();
+    let rival_slot = initial_sense
+        .core_snapshot
+        .social_context
+        .nearest_agents
+        .iter()
+        .flatten()
+        .find(|s| s.agent_id == b_id)
+        .expect("nearby rival visible in social context");
+    assert!(rival_slot.affinity.raw() < 0.0, "unfamiliar rival should project negative affinity");
+
+    let h_cort_before = game.world.organism_registry().get(h_id).unwrap().biochemistry().homeostasis.hormones.cortisol;
+    for _ in 0..8 {
+        game.world.try_advance_tick().unwrap();
+    }
+    let h_cort_after_early =
+        game.world.organism_registry().get(h_id).unwrap().biochemistry().homeostasis.hormones.cortisol;
+    assert!(
+        h_cort_after_early > h_cort_before,
+        "unfamiliar rival proximity should trigger mild cortisol rise ({h_cort_before} -> {h_cort_after_early})"
+    );
+
+    // Keep sharing peaceful proximity until learned familiarity overcomes genetic dislike.
+    for _ in 0..80 {
+        game.world.try_advance_tick().unwrap();
+    }
+    let now = game.world.tick();
+    let learned = game.world.peer_scent_familiarity(h_id, b_id).expect("learned familiarity recorded");
+    assert!(learned.familiarity > 0.25, "learned familiarity should accumulate ({})", learned.familiarity);
+    let eff_after = game.world.effective_peer_scent_affinity(h_id, b_id, now).unwrap();
+    assert!(
+        eff_after >= RIVAL_DISLIKE_THRESHOLD,
+        "shared proximity should overcome rival dislike (eff={eff_after})"
+    );
+    let later_sense = game.world.sensory_report(h_id, now).unwrap();
+    let rival_slot_after = later_sense
+        .core_snapshot
+        .social_context
+        .nearest_agents
+        .iter()
+        .flatten()
+        .find(|s| s.agent_id == b_id)
+        .expect("nearby familiar rival visible");
+    assert!(
+        rival_slot_after.affinity.raw() > rival_slot.affinity.raw(),
+        "perceived affinity should rise with familiarity ({} -> {})",
+        rival_slot.affinity.raw(),
+        rival_slot_after.affinity.raw()
+    );
+
+    // 6. Save/reload preserves peer_scent_familiarity and kin_scent bit-for-bit.
+    for creature in &mut game.creatures {
+        let record = game.world.organism_registry().get(creature.organism_id).unwrap();
+        creature.mind.tick = record.biochemistry().tick;
+        creature.mind.homeostasis = record.biochemistry().homeostasis;
+        creature.development_tick = record.biochemistry().development.last_update_tick;
+    }
+    let save = PortableSaveFile::from_headless_world(
+        "kin-scent-roundtrip",
+        &game.world,
+        RuntimeConfig::deterministic_default(cfg.world_seed, BrainScaleTier::Standard2048),
+        AssetManifest::empty(),
+        game.creatures,
+    )
+    .unwrap();
+    let restored = PortableSaveFile::from_json_str(&serde_json::to_string(&save).unwrap())
+        .unwrap()
+        .restore_headless_world()
+        .unwrap();
+    assert_eq!(restored.peer_scent_familiarity(h_id, b_id), Some(learned));
+    assert_eq!(
+        restored.organism_registry().get(h_id).unwrap().phenotype().kin_scent,
+        Some(FoundingChemistryBreed::Hearthkin.kin_scent_signature())
+    );
+}

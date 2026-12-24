@@ -538,7 +538,7 @@ fn run_graphical(_: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::Prod
 
 fn help() -> String {
     format!(
-        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--new-game --seed N [--founder builtin-nano512|scaled-choice-nociceptive-v1|n2048:<path>|n2048-experimental:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\n{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} --class n512|n1024|n2048 --ticks N --seed N --sensor-profile privileged-affordance-v1 --output PATH\n{GPU_CLOSED_LOOP_SOAK_COMMAND} --class n512|n1024|n2048 --ticks 10240 --seed N --sensor-profile privileged-affordance-v1|grounded-object-slots-v1 --output PATH\n{GPU_EVIDENCE_VALIDATE_COMMAND} --slice a|d --input PATH\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
+        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|scaled-choice-nociceptive-v1|n2048:<path>|n2048-experimental:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\n{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} --class n512|n1024|n2048 --ticks N --seed N --sensor-profile privileged-affordance-v1 --output PATH\n{GPU_CLOSED_LOOP_SOAK_COMMAND} --class n512|n1024|n2048 --ticks 10240 --seed N --sensor-profile privileged-affordance-v1|grounded-object-slots-v1 --output PATH\n{GPU_EVIDENCE_VALIDATE_COMMAND} --slice a|d --input PATH\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
     )
 }
 
@@ -556,7 +556,22 @@ mod tests {
         assert_eq!(launch.effective_population(), 6);
         assert_eq!(launch.disable_age_death, None);
         assert!(!launch.organ_aging_disabled_for_new_game());
-        assert_eq!(launch.new_game_founder, alife_game_app::NewGameFounderSelection::BuiltinNano512);
+        assert_eq!(launch.new_game_founder, alife_game_app::NewGameFounderSelection::CertifiedStandard2048);
+        let hearth = parse_launch(
+            &["--new-game", "--seed", "240824", "--founder", "certified-hearthkin"].map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(
+            hearth.new_game_founder,
+            alife_game_app::NewGameFounderSelection::CertifiedStandard2048Breed(
+                alife_world::FoundingChemistryBreed::Hearthkin
+            )
+        );
+        let n512 = parse_launch(
+            &["--new-game", "--seed", "240824", "--founder", "builtin-nano512"].map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(n512.new_game_founder, alife_game_app::NewGameFounderSelection::BuiltinNano512);
         let candidate_args = [
             "--new-game",
             "--population",

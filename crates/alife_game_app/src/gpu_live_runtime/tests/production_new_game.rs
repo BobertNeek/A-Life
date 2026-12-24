@@ -199,7 +199,7 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
             && !row.biochemistry.body.sleeping
             && row.biochemistry.homeostasis.drives.brain_atp > 0.0
             && frame.cognitive_for_organism(row.organism_id).is_some_and(|cognitive| {
-                cognitive.brain_neuron_count == Some(512)
+                cognitive.brain_neuron_count == Some(2048)
                     && cognitive.learning_active == Some(true)
                     && cognitive.sleep_phase_raw.is_some()
             })

@@ -92,7 +92,7 @@ impl Default for Shelf {
             delete: None,
             seed: random_seed(),
             edit_seed: false,
-            population: 3,
+            population: 4,
             founder: 0,
             breeds: Vec::new(),
             ageless: false,
@@ -418,24 +418,30 @@ pub(super) fn prepare(world: &mut World) {
 }
 
 fn founder_choice_count(shelf: &Shelf) -> usize {
-    shelf.breeds.len() + 2
+    shelf.breeds.len() + 5
 }
 
 fn founder_display_label(shelf: &Shelf) -> String {
     match shelf.founder {
-        0 => "Built-in · N512".into(),
-        1 => "Built-in · N2048".into(),
+        0 => "Certified · N2048 (Rival Clans)".into(),
+        1 => "Certified · N2048 (Hearthkin)".into(),
+        2 => "Certified · N2048 (Bramblekin)".into(),
+        3 => "Built-in · N2048".into(),
+        4 => "Built-in · N512".into(),
         i => {
             #[cfg(feature = "gpu-runtime")]
             {
                 shelf
                     .breeds
-                    .get(i - 2)
-                    .map_or_else(|| "Built-in · N512".into(), |b| format!("Promoted {} · {}", b.name, b.badge))
+                    .get(i - 5)
+                    .map_or_else(|| "Certified · N2048 (Rival Clans)".into(), |b| format!("Promoted {} · {}", b.name, b.badge))
             }
             #[cfg(not(feature = "gpu-runtime"))]
             {
-                shelf.breeds.get(i - 2).map_or_else(|| "Built-in · N512".into(), |(n, _)| format!("Promoted {n}"))
+                shelf
+                    .breeds
+                    .get(i - 5)
+                    .map_or_else(|| "Certified · N2048 (Rival Clans)".into(), |(n, _)| format!("Promoted {n}"))
             }
         }
     }
@@ -444,12 +450,21 @@ fn founder_display_label(shelf: &Shelf) -> String {
 #[cfg(feature = "gpu-runtime")]
 fn selected_founder(shelf: &Shelf) -> (crate::NewGameFounderSelection, alife_core::BrainScaleTier) {
     match shelf.founder {
-        0 => (crate::NewGameFounderSelection::BuiltinNano512, alife_core::BrainScaleTier::Nano512),
-        1 => (crate::NewGameFounderSelection::BuiltinStandard2048, alife_core::BrainScaleTier::Standard2048),
+        0 => (crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048),
+        1 => (
+            crate::NewGameFounderSelection::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin),
+            alife_core::BrainScaleTier::Standard2048,
+        ),
+        2 => (
+            crate::NewGameFounderSelection::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Bramblekin),
+            alife_core::BrainScaleTier::Standard2048,
+        ),
+        3 => (crate::NewGameFounderSelection::BuiltinStandard2048, alife_core::BrainScaleTier::Standard2048),
+        4 => (crate::NewGameFounderSelection::BuiltinNano512, alife_core::BrainScaleTier::Nano512),
         i => shelf
             .breeds
-            .get(i - 2)
-            .map_or((crate::NewGameFounderSelection::BuiltinNano512, alife_core::BrainScaleTier::Nano512), |b| {
+            .get(i - 5)
+            .map_or((crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048), |b| {
                 (crate::NewGameFounderSelection::DurableLearnedFounder { manifest_path: b.path.clone() }, b.tier)
             }),
     }
@@ -878,10 +893,19 @@ mod tests {
             }],
             ..Shelf::default()
         };
-        assert_eq!(founder_choice_count(&shelf), 3);
+        assert_eq!(founder_choice_count(&shelf), 6);
+        assert_eq!(founder_display_label(&shelf), "Certified · N2048 (Rival Clans)");
+        assert_eq!(selected_founder(&shelf).1, BrainScaleTier::Standard2048);
         shelf.founder = 1;
-        assert_eq!(founder_display_label(&shelf), "Built-in · N2048");
+        assert_eq!(founder_display_label(&shelf), "Certified · N2048 (Hearthkin)");
         shelf.founder = 2;
+        assert_eq!(founder_display_label(&shelf), "Certified · N2048 (Bramblekin)");
+        shelf.founder = 3;
+        assert_eq!(founder_display_label(&shelf), "Built-in · N2048");
+        shelf.founder = 4;
+        assert_eq!(founder_display_label(&shelf), "Built-in · N512");
+        assert_eq!(selected_founder(&shelf).1, BrainScaleTier::Nano512);
+        shelf.founder = 5;
         assert_eq!(founder_display_label(&shelf), "Promoted Cinder Line · N2048");
         assert_eq!(selected_founder(&shelf).1, BrainScaleTier::Standard2048);
     }

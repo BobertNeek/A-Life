@@ -1013,7 +1013,7 @@ fn preflight_at(
         if launch.disable_age_death.is_some() {
             return Err(invalid("age-death overrides require New Game; loading preserves the saved world rule"));
         }
-        if launch.new_game_founder != crate::NewGameFounderSelection::BuiltinNano512 {
+        if launch.new_game_founder != crate::NewGameFounderSelection::default() {
             return Err(invalid("founder selection requires New Game; saved individuals keep their own genome"));
         }
     }
@@ -1061,7 +1061,9 @@ fn preflight_at(
         }
         ProductionWorldSource::NewGame { seed } => {
             let founder_class = match &launch.new_game_founder {
-                crate::NewGameFounderSelection::BuiltinStandard2048
+                crate::NewGameFounderSelection::CertifiedStandard2048
+                | crate::NewGameFounderSelection::CertifiedStandard2048Breed(_)
+                | crate::NewGameFounderSelection::BuiltinStandard2048
                 | crate::NewGameFounderSelection::N2048Candidate { .. }
                 | crate::NewGameFounderSelection::N2048ExperimentalCandidate { .. } => {
                     alife_core::BrainScaleTier::Standard2048

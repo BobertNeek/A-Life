@@ -1,0 +1,49 @@
+{
+  "schema": "alife.certified_n2048_germline_manifest.v1",
+  "candidate_id": "standard-n2048-r86",
+  "source_checkpoint_sha256": "17ecdfcb365ebe75505839e132d3645245eecaf9c89ca34e731c4edc82b8c965",
+  "parent_r85_sha256": "e3014ffede744c07045bf0283d6c32762c5c40d85715b8d4d76ee44451822076",
+  "parent_r84_sha256": "cae370163e17043a80472651131dce949686af2938b0a5ae4ca0fd209c2b1b4c",
+  "parent_r83_sha256": "1871203b747df2f4fe891c55c27fbf51d87dbb3f13afd50768e14440f98011d4",
+  "git_commit_evaluated": "fd3b5af4be06136fcdb19265a4875eb051b8d7c1",
+  "qualification": {
+    "benchmark": "n2048-survival-v2",
+    "score": 100,
+    "deployment_ready": true,
+    "room_deaths": 0,
+    "trials": 5,
+    "room_revision": 5,
+    "eat_interaction_protocol": "single_eat_acquire_first_bite_v1",
+    "island_revision": "nursery-grove-v5",
+    "binaries": {
+      "workbench": "53a3d477e3f7f7731a143743cb7a5ece9d4435f30e914178488ec1b0deab65ee",
+      "island": "2f6c3d134077c3dc633022094e4d34e5b6637c75a5d8d1b81e40138a86d014a5"
+    },
+    "hardware_adapter": "Tesla T4",
+    "receipt_path": "D:\\Qualia-Local-Lab-20261128\\runs\\R86-qualify-20261224\\qualify\\score.json"
+  },
+  "mutations_on_verification": {
+    "islands_passed": "6/6",
+    "total_mutations": 1538,
+    "bounds_commit": "8b887b3f"
+  },
+  "files": {
+    "compiler-inputs.json": {
+      "bytes": 381444,
+      "sha256": "8e518ec33622be7562052d2ecc6b174a13ed8043760616049b4f465429ab7d8d",
+      "blake3": "c45bfa364a48e8f248552d22104e2e96c951db4c1e9ae5701cf8bee62d9dc332"
+    },
+    "inherited-wiring.json": {
+      "bytes": 97662,
+      "sha256": "64b5ec1219e8bd063cda7e85b51a6e2ed82e251d606af7c98e164a07b9e64960",
+      "blake3": "0ba6e49d6359e582283b7fedfbb406a1de0e1b7ee99258bad71a8a0dc095e3cb"
+    },
+    "donor-genome.json": {
+      "bytes": 399417,
+      "sha256": "34b9904e955a72ea816070d8bd8354d5a3ea148f93702d12b14ef412f9de8f3d",
+      "blake3": "948d70c830e01c4c99679e1913a1dbbb1147cc6a6a8ac796288d3b99d07898ad"
+    }
+  },
+  "branch_count": 512,
+  "sparse_edge_count": 18
+}

@@ -533,6 +533,50 @@ impl PlayerFamiliarityBand {
     }
 }
 
+/// Radius within which creatures detect one another's inherited kin scent.
+pub const KIN_SCENT_RADIUS: f32 = 5.0;
+/// Effective kin/familiarity affinity below this triggers mild rival cortisol/stress.
+pub const RIVAL_DISLIKE_THRESHOLD: f32 = 0.45;
+/// Effective kin/familiarity affinity at or above this offers gentle kin soothing.
+pub const KIN_SOOTHE_THRESHOLD: f32 = 0.65;
+/// Learned familiarity gained per peaceful proximity tick (before proximity weighting).
+pub const PEER_FAMILIARITY_GAIN_PER_TICK: f32 = 0.004;
+/// Maximum mild rival-scent cortisol/fear cue per tick via `social_disapproval_v1`.
+pub const RIVAL_MAX_CORTISOL_CUE_PER_TICK: f32 = 0.06;
+/// Maximum gentle kin-soothing contact boost per tick via `social_contact`.
+pub const KIN_MAX_SOOTHE_CONTACT_PER_TICK: f32 = 0.025;
+
+/// Learned peer-to-peer scent familiarity from shared peaceful proximity/upbringing.
+/// Decays slowly over unused ticks (same 1 game-hour half-life as `PlayerFamiliarity`)
+/// and never writes brain weights or blocks mating.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PeerScentFamiliarity {
+    /// Learned familiarity in `[0.0, 1.0]` at `last_interaction_tick`.
+    pub familiarity: f32,
+    /// Last tick the observer peacefully shared proximity with this peer.
+    pub last_interaction_tick: Tick,
+    /// Number of proximity ticks recorded with this peer.
+    pub encounters: u32,
+}
+
+impl PeerScentFamiliarity {
+    pub const HALF_LIFE_TICKS: u64 = PlayerFamiliarity::HALF_LIFE_TICKS;
+
+    pub fn at_tick(self, now: Tick) -> Self {
+        let elapsed = now.raw().saturating_sub(self.last_interaction_tick.raw());
+        let retention = 0.5_f32.powf(elapsed as f32 / Self::HALF_LIFE_TICKS as f32);
+        Self { familiarity: (self.familiarity * retention).clamp(0.0, 1.0), ..self }
+    }
+}
+
+/// Deterministic save record for `HeadlessWorld::peer_scent_familiarity`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PeerScentFamiliarityRecord {
+    pub observer: OrganismId,
+    pub peer: OrganismId,
+    pub state: PeerScentFamiliarity,
+}
+
 /// Familiarity earned or lost per applied kind. Tuning, debug-visible
 /// only: the player never sees these numbers. Positive kinds build
 /// slowly; negative kinds cost roughly twice as much — one slap costs
@@ -700,6 +744,10 @@ pub struct HeadlessWorld {
     /// obligation: a rejected queue never erases it, and a creature
     /// never yet cared for has no entry (unknown, not hostile).
     last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
+    /// Learned familiarity toward specific peers (`(observer, peer)`), used
+    /// with inherited `KinScentLoci` so shared upbringing overcomes rival-clan
+    /// wariness without blocking mating or altering legacy worlds.
+    peer_scent_familiarity: BTreeMap<(u64, u64), PeerScentFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
     player_lead: Option<leading::PlayerLead>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
@@ -1468,6 +1516,7 @@ impl HeadlessWorld {
             pending_player_care: BTreeMap::new(),
             last_player_care: BTreeMap::new(),
             last_familiarity: BTreeMap::new(),
+            peer_scent_familiarity: BTreeMap::new(),
             player_hold: None,
             player_lead: None,
             toy_rolls: BTreeMap::new(),
@@ -1594,6 +1643,126 @@ impl HeadlessWorld {
     /// for the decayed current value.
     pub fn last_player_familiarity(&self, organism: OrganismId) -> Option<PlayerFamiliarity> {
         self.last_familiarity.get(&organism.raw()).copied()
+    }
+
+    /// Learned scent familiarity that `observer` holds toward `peer`, if any.
+    pub fn peer_scent_familiarity(&self, observer: OrganismId, peer: OrganismId) -> Option<PeerScentFamiliarity> {
+        self.peer_scent_familiarity.get(&(observer.raw(), peer.raw())).copied()
+    }
+
+    /// Effective kin-scent affinity in `[0.0, 1.0]` combining inherited `KinScentLoci`
+    /// similarity with learned peer familiarity. Returns `None` when either organism
+    /// lacks `kin_scent` loci (preserving bit-exact behavior on legacy saves/benchmarks).
+    pub fn effective_peer_scent_affinity(&self, observer: OrganismId, peer: OrganismId, now: Tick) -> Option<f32> {
+        if observer == peer {
+            return None;
+        }
+        let own_scent = self.organism_registry.get(observer)?.phenotype().kin_scent?;
+        let peer_scent = self.organism_registry.get(peer)?.phenotype().kin_scent?;
+        let genetic = alife_core::KinScentLoci::similarity(own_scent, peer_scent);
+        let learned = self
+            .peer_scent_familiarity
+            .get(&(observer.raw(), peer.raw()))
+            .copied()
+            .map_or(0.0, |record| record.at_tick(now).familiarity);
+        Some((genetic + 0.85 * learned).clamp(0.0, 1.0))
+    }
+
+    /// Pure per-tick ambient biochemical cue from nearby kin or unfamiliar rival peers.
+    /// Zero-cost and zero-effect when `organism_id` carries no `kin_scent` loci.
+    fn kin_scent_ambient_event(&self, organism_id: OrganismId, now: Tick) -> BodyEventDelta {
+        let Some(own) = self.organism_registry.get(organism_id) else {
+            return BodyEventDelta::zero();
+        };
+        if !own.lifecycle().is_alive() || own.phenotype().kin_scent.is_none() {
+            return BodyEventDelta::zero();
+        }
+        let Some(own_obj) = self.objects.get(&own.world_entity_id().raw()) else {
+            return BodyEventDelta::zero();
+        };
+        let mut rival_cue = 0.0_f32;
+        let mut soothe = 0.0_f32;
+        for other in self.organism_registry.iter() {
+            let peer_id = other.organism_id();
+            if peer_id == organism_id || !other.lifecycle().is_alive() || other.phenotype().kin_scent.is_none() {
+                continue;
+            }
+            let Some(peer_obj) = self.objects.get(&other.world_entity_id().raw()) else {
+                continue;
+            };
+            let sep = distance(own_obj.position, peer_obj.position);
+            if sep > KIN_SCENT_RADIUS {
+                continue;
+            }
+            let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
+            let Some(eff) = self.effective_peer_scent_affinity(organism_id, peer_id, now) else {
+                continue;
+            };
+            if eff < RIVAL_DISLIKE_THRESHOLD {
+                let cue = (((RIVAL_DISLIKE_THRESHOLD - eff) / RIVAL_DISLIKE_THRESHOLD)
+                    * proximity
+                    * RIVAL_MAX_CORTISOL_CUE_PER_TICK)
+                    .clamp(0.0, RIVAL_MAX_CORTISOL_CUE_PER_TICK);
+                rival_cue = rival_cue.max(cue);
+            } else if eff >= KIN_SOOTHE_THRESHOLD {
+                let dose = (((eff - KIN_SOOTHE_THRESHOLD) / (1.0 - KIN_SOOTHE_THRESHOLD))
+                    * proximity
+                    * KIN_MAX_SOOTHE_CONTACT_PER_TICK)
+                    .clamp(0.0, KIN_MAX_SOOTHE_CONTACT_PER_TICK);
+                soothe = soothe.max(dose);
+            }
+        }
+        BodyEventDelta {
+            social_disapproval_v1: rival_cue,
+            social_contact: soothe,
+            ..BodyEventDelta::zero()
+        }
+    }
+
+    /// Increment learned peer familiarity for living pairs carrying `kin_scent`
+    /// who share peaceful proximity on `now`.
+    fn advance_peer_scent_familiarity(&mut self, now: Tick) {
+        let mut scented: Vec<(OrganismId, Vec3f)> = self
+            .organism_registry
+            .iter()
+            .filter(|r| r.lifecycle().is_alive() && r.phenotype().kin_scent.is_some())
+            .filter_map(|r| self.objects.get(&r.world_entity_id().raw()).map(|o| (r.organism_id(), o.position)))
+            .collect();
+        if scented.len() < 2 {
+            return;
+        }
+        scented.sort_unstable_by_key(|(id, _)| id.raw());
+        for i in 0..scented.len() {
+            let (a_id, a_pos) = scented[i];
+            for &(b_id, b_pos) in &scented[(i + 1)..] {
+                let sep = distance(a_pos, b_pos);
+                if sep > KIN_SCENT_RADIUS {
+                    continue;
+                }
+                let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
+                let gain = PEER_FAMILIARITY_GAIN_PER_TICK * (0.4 + 0.6 * proximity);
+                for (obs, peer) in [(a_id.raw(), b_id.raw()), (b_id.raw(), a_id.raw())] {
+                    let prev = self
+                        .peer_scent_familiarity
+                        .get(&(obs, peer))
+                        .copied()
+                        .map_or(0.0, |rec| rec.at_tick(now).familiarity);
+                    let encounters = self
+                        .peer_scent_familiarity
+                        .get(&(obs, peer))
+                        .map_or(0, |rec| rec.encounters)
+                        .saturating_add(1);
+                    self.peer_scent_familiarity.insert(
+                        (obs, peer),
+                        PeerScentFamiliarity {
+                            familiarity: (prev + gain).clamp(0.0, 1.0),
+                            last_interaction_tick: now,
+                            encounters,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// Record that a queued player-care dose was applied to this organism's
@@ -1885,6 +2054,8 @@ impl HeadlessWorld {
                     let position = candidate.objects[&entity.raw()].position;
                     let (hazard_contact, peer_touch) = candidate.body_contacts_at(entity, position);
                     let ambient_event = BodyEventDelta { social_contact: peer_touch_dose(peer_touch), ..ambient_event };
+                    let kin_event = candidate.kin_scent_ambient_event(organism_id, next_tick);
+                    let ambient_event = combine_body_event(ambient_event, kin_event);
                     let body_event = combine_body_event(
                         ambient_event,
                         body_events.get(&organism_id.raw()).copied().unwrap_or_else(BodyEventDelta::zero),
@@ -2135,6 +2306,7 @@ impl HeadlessWorld {
             candidate.advance_island_climate();
             candidate.advance_island_food()?;
         }
+        candidate.advance_peer_scent_familiarity(next_tick);
         candidate.prune_ingestion_observations();
         for pair in conception_pairs {
             match candidate.conceive(pair.maternal_id, pair.paternal_id) {
@@ -2666,6 +2838,17 @@ impl HeadlessWorld {
             digest.write_bytes(b"player-familiarity-v1");
             digest_json!(&self.last_familiarity);
         }
+        if !self.peer_scent_familiarity.is_empty() {
+            digest.write_bytes(b"peer-scent-familiarity-v1");
+            digest.write_sequence_len(self.peer_scent_familiarity.len());
+            for (&(observer, peer), state) in &self.peer_scent_familiarity {
+                digest.write_u64(observer);
+                digest.write_u64(peer);
+                write_f32_bits(&mut digest, state.familiarity);
+                digest.write_u64(state.last_interaction_tick.raw());
+                digest.write_u64(u64::from(state.encounters));
+            }
+        }
         let organisms = self.organism_entity_ids();
         digest.write_sequence_len(organisms.len());
         for (organism_id, _) in organisms {
@@ -2946,6 +3129,9 @@ impl HeadlessWorld {
         candidate.pending_player_care.remove(&organism_id.raw());
         candidate.last_player_care.remove(&organism_id.raw());
         candidate.last_familiarity.remove(&organism_id.raw());
+        candidate
+            .peer_scent_familiarity
+            .retain(|&(obs, peer), _| obs != organism_id.raw() && peer != organism_id.raw());
         candidate.last_creature_utterance_ticks.remove(&organism_id.raw());
         candidate.last_peer_reply_ticks.remove(&organism_id.raw());
         candidate.delivered_utterance_ticks.retain(|&(listener, _), _| listener != organism_id.raw());
@@ -3474,6 +3660,15 @@ impl HeadlessWorld {
             pending_player_care: self.pending_player_care.clone(),
             last_player_care: self.last_player_care.clone(),
             last_familiarity: self.last_familiarity.clone(),
+            peer_scent_familiarity: self
+                .peer_scent_familiarity
+                .iter()
+                .map(|(&(observer, peer), &state)| PeerScentFamiliarityRecord {
+                    observer: OrganismId(observer),
+                    peer: OrganismId(peer),
+                    state,
+                })
+                .collect(),
             ingestion_observations: self.ingestion_observations.clone(),
             player_hold: self.player_hold.clone(),
             toy_rolls: self.toy_rolls.clone(),
@@ -3623,6 +3818,21 @@ impl HeadlessWorld {
             pending_player_care: state.pending_player_care.clone(),
             last_player_care: state.last_player_care.clone(),
             last_familiarity: state.last_familiarity.clone(),
+            peer_scent_familiarity: {
+                let mut map = BTreeMap::new();
+                for record in &state.peer_scent_familiarity {
+                    record.observer.validate()?;
+                    record.peer.validate()?;
+                    if record.observer == record.peer
+                        || !record.state.familiarity.is_finite()
+                        || !(0.0..=1.0).contains(&record.state.familiarity)
+                    {
+                        return Err(ScaffoldContractError::ScalarOutOfRange);
+                    }
+                    map.insert((record.observer.raw(), record.peer.raw()), record.state);
+                }
+                map
+            },
             player_hold: state.player_hold.clone(),
             player_lead: None,
             toy_rolls: state.toy_rolls.clone(),
@@ -3649,6 +3859,10 @@ impl HeadlessWorld {
             });
             world.last_player_care.retain(|id, _| world.organism_registry.get(OrganismId(*id)).is_some());
             world.last_familiarity.retain(|id, _| world.organism_registry.get(OrganismId(*id)).is_some());
+            world.peer_scent_familiarity.retain(|&(obs, peer), _| {
+                world.organism_registry.get(OrganismId(obs)).is_some()
+                    && world.organism_registry.get(OrganismId(peer)).is_some()
+            });
             world.prune_retired_island_orphans();
         }
         for bed in &mut world.ecology.orchard_beds {
@@ -4980,13 +5194,16 @@ impl HeadlessWorld {
                 .filter_map(|visible| self.objects.get(&visible.id.raw()))
                 .find(|object| object.organism_id == Some(entry.agent_id))
                 .expect("social proximity object exists");
+            let peer_affinity = self
+                .effective_peer_scent_affinity(organism_id, entry.agent_id, tick)
+                .map_or(object.social_affinity, |eff| (eff * 2.0 - 1.0).clamp(-1.0, 1.0));
             core_snapshot.social_context.nearest_agents[index] = Some(SocialAgentSnapshot {
                 agent_id: entry.agent_id,
                 body_entity: Some(object.id),
                 relative_position: subtract(object.position, agent.position),
                 gaze_direction: Vec3f::new(0.0, 1.0, 0.0),
                 orientation_forward: Vec3f::new(0.0, 1.0, 0.0),
-                affinity: SignedValence::new(object.social_affinity)?,
+                affinity: SignedValence::new(peer_affinity)?,
                 proximity: entry.proximity,
             });
         }
@@ -5391,6 +5608,8 @@ impl HeadlessWorld {
             .map_or(action_body_event, |(_, pain)| merge_hazard_contact_body_event(action_body_event, pain));
         let mut ambient_event = self.mate_event_cached(bundle.organism_id, outcome_tick, motor_cache.as_deref())?;
         ambient_event.social_contact = peer_touch_dose(initial_peer_touch || final_peer_touch);
+        let kin_event = self.kin_scent_ambient_event(bundle.organism_id, outcome_tick);
+        let ambient_event = combine_body_event(ambient_event, kin_event);
         let body_event = combine_body_event(ambient_event, action_and_hazard_event);
         let applied_care =
             self.pending_player_care.remove(&bundle.organism_id.raw()).unwrap_or_else(BodyEventDelta::zero);

@@ -63,9 +63,28 @@ fn new_game_base_save_matches_every_canonical_founder() {
         FoundationId, OrganismId,
     };
     use alife_game_app::{stage_phase3_new_game_with_founder, NewGameFounderSelection};
-    for record in staged.world.organism_registry().iter() {
+    assert_eq!(staged.save.config.brain_class, BrainScaleTier::Standard2048);
+    let mut staged_records: Vec<_> = staged.world.organism_registry().iter().collect();
+    staged_records.sort_by_key(|r| r.organism_id().raw());
+    let shared_weights = staged_records[0].genome().n2048_foundation_candidate.as_ref().unwrap().weights();
+    for record in &staged_records {
         assert!(record.genome().nano512_action_credit_candidate_v2.is_none());
         assert!(record.genome().nano512_readout_candidate.is_none());
+        assert_eq!(record.genome().foundation.foundation_id, FoundationId::N2048_V1.raw());
+        assert_eq!(record.genome().n2048_foundation_candidate.as_ref().unwrap().weights(), shared_weights);
+        assert_eq!(record.genome().brain.construction.n2048_germline_branches, Some(512));
+        assert!(record.phenotype().kin_scent.is_some());
+    }
+    assert_ne!(staged_records[0].genome().lineage_id, staged_records[2].genome().lineage_id);
+    assert_ne!(
+        staged_records[0].phenotype().chemistry.biochemical,
+        staged_records[2].phenotype().chemistry.biochemical
+    );
+    // Explicit Nano512 New Game remains preserved alongside the new Standard2048 default.
+    let n512_staged =
+        stage_phase3_new_game_with_founder(phase3_request(2), NewGameFounderSelection::BuiltinNano512).unwrap();
+    assert_eq!(n512_staged.save.config.brain_class, BrainScaleTier::Nano512);
+    for record in n512_staged.world.organism_registry().iter() {
         assert_eq!(record.genome().foundation.foundation_id, FoundationId::N512_V1.raw());
     }
     let mut candidate_request = phase3_request(1);

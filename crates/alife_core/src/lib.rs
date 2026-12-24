@@ -210,9 +210,10 @@ pub use evolutionary_genetics::{
     BrainConstructionChromosome, ChemistryChromosome, ChemistryPhenotype, ChromosomeKind,
     ChromosomeRecombinationRecord, ContinuousLocus, CreatureGenome, CreaturePhenotype, DevelopmentChromosome,
     DevelopmentPhenotype, DiscreteAllele, DiscreteExpression, DiscreteLocus, FoundationGeneticIdentity,
-    GeneticLineageProvenance, MatePreference, MutationRecord, PredispositionChromosome, PredispositionPhenotype,
-    ReproductionChromosome, ReproductionPhenotype, StarterVocabularyProfile, CREATURE_GENOME_SCHEMA_VERSION,
-    MAX_CROSSOVER_SEGMENTS, MAX_MUTATION_DELTA, MAX_MUTATION_RECORDS,
+    GeneticLineageProvenance, KinScentLoci, MatePreference, MutationRecord, PredispositionChromosome,
+    PredispositionPhenotype, ReproductionChromosome, ReproductionPhenotype, StarterVocabularyProfile,
+    CREATURE_GENOME_SCHEMA_VERSION, KIN_SCENT_CHANNELS, MAX_CROSSOVER_SEGMENTS, MAX_MUTATION_DELTA,
+    MAX_MUTATION_RECORDS,
 };
 pub use experience::{
     ConceptHint, DecisionEvidence, DecisionSnapshot, EvidenceKind, ExecutedChannelEvidenceV1, ExperiencePatch,

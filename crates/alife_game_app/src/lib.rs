@@ -45,6 +45,9 @@ pub use habitat_lab_commands::*;
 mod brain_policy;
 pub use brain_policy::*;
 
+mod certified_founder;
+pub use certified_founder::*;
+
 mod app_bundle_ingestion;
 pub use app_bundle_ingestion::*;
 

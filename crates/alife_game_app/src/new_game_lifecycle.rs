@@ -31,7 +31,7 @@ pub struct CanonicalNewGameLaunchRequest {
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn gpu_new_game_config(seed: u64) -> RuntimeConfig {
-    gpu_new_game_config_for_tier(seed, BrainScaleTier::Nano512)
+    gpu_new_game_config_for_tier(seed, BrainScaleTier::Standard2048)
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -41,11 +41,14 @@ pub(crate) fn gpu_new_game_config_for_tier(seed: u64, tier: BrainScaleTier) -> R
     config
 }
 
-/// Explicit launch choice. Experimental candidates are never the default and
-/// loaded individuals always use their saved genome, not this selection.
+/// Explicit launch choice. New Game defaults to the certified `Standard2048`
+/// (`R86`) germline across two chemistry-driven rival founding breeds sharing
+/// the exact same trained brain. Loaded individuals always keep their saved genome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NewGameFounderSelection {
     #[default]
+    CertifiedStandard2048,
+    CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed),
     BuiltinNano512,
     BuiltinStandard2048,
     RenderBenchmarkNano512,
@@ -65,6 +68,11 @@ pub enum NewGameFounderSelection {
 impl NewGameFounderSelection {
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
         match value {
+            "certified-standard2048" | "certified-n2048" | "standard-n2048-r86" => Ok(Self::CertifiedStandard2048),
+            "certified-hearthkin" => Ok(Self::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin)),
+            "certified-bramblekin" => {
+                Ok(Self::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Bramblekin))
+            }
             "builtin-nano512" => Ok(Self::BuiltinNano512),
             "builtin-standard2048" | "builtin-n2048" => Ok(Self::BuiltinStandard2048),
             "render-benchmark-nano512" => Ok(Self::RenderBenchmarkNano512),
@@ -159,6 +167,31 @@ fn stage_new_game(
     let mut promotion = None;
     let sensor_profile;
     let mut game = match founder {
+        NewGameFounderSelection::CertifiedStandard2048 | NewGameFounderSelection::CertifiedStandard2048Breed(_) => {
+            let germline = crate::certified_n2048_germline()?;
+            let foundation = germline
+                .compiler_inputs
+                .n2048_candidate_asset()
+                .ok_or(alife_core::ScaffoldContractError::PhenotypeCompile)?;
+            config.brain_class = BrainScaleTier::Standard2048;
+            config.sensor_profile = foundation.manifest().sensor_profile();
+            sensor_profile = config.sensor_profile;
+            let breeds = match founder {
+                NewGameFounderSelection::CertifiedStandard2048 => alife_world::FoundingBreedPlan::RivalLineages,
+                NewGameFounderSelection::CertifiedStandard2048Breed(breed) => {
+                    alife_world::FoundingBreedPlan::Single(breed)
+                }
+                _ => unreachable!(),
+            };
+            alife_world::create_canonical_new_game_with_n2048_germline_and_breeds(
+                &config,
+                &germline.compiler_inputs,
+                Some(&germline.donor_genome),
+                Some(&germline.inherited_wiring),
+                breeds,
+                rendered_cohort,
+            )?
+        }
         NewGameFounderSelection::BuiltinNano512 => {
             config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
             sensor_profile = config.sensor_profile;
@@ -901,5 +934,40 @@ mod cpu_sensory_profile_tests {
         .unwrap();
         assert_eq!(legacy_stage.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
         fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn default_new_game_stages_certified_r86_standard2048_rival_breeds_and_rendered_cohort() {
+        assert_eq!(NewGameFounderSelection::default(), NewGameFounderSelection::CertifiedStandard2048);
+        let stage = stage_new_game(
+            request_for(240_910, 4, BrainScaleTier::Standard2048),
+            NewGameFounderSelection::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stage.game.save.config.brain_class, BrainScaleTier::Standard2048);
+        let restored = PortableSaveFile::from_json_str(&serde_json::to_string(&stage.game.save).unwrap())
+            .unwrap()
+            .restore_headless_world()
+            .unwrap();
+        let mut records: Vec<_> = restored.organism_registry().iter().collect();
+        records.sort_by_key(|r| r.organism_id().raw());
+        assert_eq!(records.len(), 4);
+        let weights = records[0].genome().n2048_foundation_candidate.as_ref().unwrap().weights();
+        assert_eq!(weights.len(), 32_768);
+        for rec in &records {
+            assert_eq!(rec.genome().n2048_foundation_candidate.as_ref().unwrap().weights(), weights);
+            assert_eq!(rec.genome().brain.construction.n2048_germline_branches, Some(512));
+        }
+        assert_eq!(records[0].phenotype().kin_scent, Some(alife_world::FoundingChemistryBreed::Hearthkin.kin_scent_signature()));
+        assert_eq!(records[2].phenotype().kin_scent, Some(alife_world::FoundingChemistryBreed::Bramblekin.kin_scent_signature()));
+
+        let cohort = stage_new_game(
+            request_for(240_911, 50, BrainScaleTier::Standard2048),
+            NewGameFounderSelection::CertifiedStandard2048,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cohort.game.save.creatures.len(), 50);
     }
 }

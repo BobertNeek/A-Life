@@ -1006,6 +1006,10 @@ pub struct WorldSaveState {
     /// which reads as unknown, never as hostile or trusting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_familiarity: BTreeMap<u64, crate::PlayerFamiliarity>,
+    /// Learned peer-to-peer kin/rival scent familiarity. Empty in older saves
+    /// and in worlds without `kin_scent` loci.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_scent_familiarity: Vec<crate::PeerScentFamiliarityRecord>,
     /// Older saves predate post-ingestion sensory continuity and have no sample.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
@@ -1206,6 +1210,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             last_familiarity: BTreeMap<u64, crate::PlayerFamiliarity>,
             #[serde(default)]
+            peer_scent_familiarity: Vec<crate::PeerScentFamiliarityRecord>,
+            #[serde(default)]
             ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
             #[serde(default)]
             player_hold: Option<crate::headless::player_hand::PlayerHold>,
@@ -1276,6 +1282,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             pending_player_care: wire.pending_player_care,
             last_player_care: wire.last_player_care,
             last_familiarity: wire.last_familiarity,
+            peer_scent_familiarity: wire.peer_scent_familiarity,
             ingestion_observations: wire.ingestion_observations,
             player_hold: wire.player_hold,
             toy_rolls: wire.toy_rolls,

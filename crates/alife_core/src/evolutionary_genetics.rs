@@ -14,6 +14,60 @@ use crate::{
 pub const CREATURE_GENOME_SCHEMA_VERSION: u16 = 3;
 pub const MAX_CROSSOVER_SEGMENTS: u8 = 8;
 pub const MAX_MUTATION_DELTA: f32 = 0.25;
+pub const KIN_SCENT_CHANNELS: usize = 4;
+
+/// Heritable diploid kin-scent signature used for emergent family/clan recognition.
+/// Legacy genomes and benchmarks omit this field (`None`) and experience zero change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KinScentLoci {
+    pub maternal: [f32; KIN_SCENT_CHANNELS],
+    pub paternal: [f32; KIN_SCENT_CHANNELS],
+}
+
+impl KinScentLoci {
+    pub fn new(
+        maternal: [f32; KIN_SCENT_CHANNELS],
+        paternal: [f32; KIN_SCENT_CHANNELS],
+    ) -> Result<Self, ScaffoldContractError> {
+        let loci = Self { maternal, paternal };
+        loci.validate_contract()?;
+        Ok(loci)
+    }
+
+    pub fn homozygous(signature: [f32; KIN_SCENT_CHANNELS]) -> Result<Self, ScaffoldContractError> {
+        Self::new(signature, signature)
+    }
+
+    /// Codominant expressed scent profile in `[0.0, 1.0]^4`.
+    pub fn expressed(&self) -> [f32; KIN_SCENT_CHANNELS] {
+        let mut out = [0.0; KIN_SCENT_CHANNELS];
+        for i in 0..KIN_SCENT_CHANNELS {
+            out[i] = ((self.maternal[i] + self.paternal[i]) * 0.5).clamp(0.0, 1.0);
+        }
+        out
+    }
+
+    /// Normalized scent similarity in `[0.0, 1.0]` (`1.0` = identical kin scent).
+    pub fn similarity(a: [f32; KIN_SCENT_CHANNELS], b: [f32; KIN_SCENT_CHANNELS]) -> f32 {
+        let mut diff = 0.0_f32;
+        for i in 0..KIN_SCENT_CHANNELS {
+            diff += (a[i] - b[i]).abs();
+        }
+        (1.0 - diff / KIN_SCENT_CHANNELS as f32).clamp(0.0, 1.0)
+    }
+}
+
+impl Validate for KinScentLoci {
+    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        for value in self.maternal.iter().chain(self.paternal.iter()) {
+            validate_finite(*value)?;
+            if !(0.0..=1.0).contains(value) {
+                return Err(ScaffoldContractError::InvalidGeneticBounds);
+            }
+        }
+        Ok(())
+    }
+}
 pub const MAX_MUTATION_RECORDS: usize = 4096;
 
 // Ancestral neutral bands for Standard2048 allocation loci. Reused by founder
@@ -834,6 +888,8 @@ pub struct CreatureGenome {
     pub n2048_sensor_layout_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_development_prior: Option<crate::CompactDevelopmentPriorV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kin_scent: Option<KinScentLoci>,
     pub provenance: GeneticLineageProvenance,
     pub body: BodyChromosome,
     pub brain: BrainChromosome,
@@ -941,6 +997,8 @@ pub struct CreaturePhenotype {
     pub development: DevelopmentPhenotype,
     pub reproduction: ReproductionPhenotype,
     pub predisposition: PredispositionPhenotype,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kin_scent: Option<[f32; KIN_SCENT_CHANNELS]>,
 }
 
 impl CreatureGenome {
@@ -955,6 +1013,13 @@ impl CreatureGenome {
         let content = u64::from(u16::from_le_bytes(prior.canonical_bytes()));
         self.id = GenomeId(nonzero_mix(self.id.0 ^ content.rotate_left(19)));
         self.compact_development_prior = Some(prior);
+        self.validate_contract()?;
+        Ok(self)
+    }
+    /// Attach heritable diploid kin-scent loci to a genome without altering its brain.
+    pub fn with_kin_scent(mut self, kin_scent: KinScentLoci) -> Result<Self, ScaffoldContractError> {
+        kin_scent.validate_contract()?;
+        self.kin_scent = Some(kin_scent);
         self.validate_contract()?;
         Ok(self)
     }
@@ -1026,6 +1091,7 @@ impl CreatureGenome {
             n2048_foundation_candidate: None,
             n2048_sensor_layout_seed: None,
             compact_development_prior: None,
+            kin_scent: None,
             provenance: GeneticLineageProvenance::founder(species_seed),
             body: BodyChromosome {
                 size: ContinuousLocus::mean(0.42, 0.48)?,
@@ -1235,6 +1301,7 @@ impl CreatureGenome {
                 maternal.compact_development_prior,
                 paternal.compact_development_prior,
             ),
+            kin_scent: recombine_kin_scent(maternal.kin_scent, paternal.kin_scent, &mut context)?,
             provenance: GeneticLineageProvenance {
                 conception_seed,
                 ordinary_birth: true,
@@ -1433,6 +1500,7 @@ impl CreatureGenome {
             development,
             reproduction,
             predisposition,
+            kin_scent: self.kin_scent.map(|loci| loci.expressed()),
         })
     }
     pub fn expressed_brain_class(&self) -> Result<BrainClassId, ScaffoldContractError> {
@@ -1487,6 +1555,7 @@ impl CreaturePhenotype {
             && self.development == other.development
             && self.reproduction == other.reproduction
             && self.predisposition == other.predisposition
+            && self.kin_scent == other.kin_scent
     }
     pub fn development_state_at(&self, age: Tick) -> Result<DevelopmentState, ScaffoldContractError> {
         let duration = u64::from(self.development.maturation_duration_ticks);
@@ -3112,10 +3181,41 @@ fn recombine_predisposition(
     Ok(result)
 }
 
+fn recombine_kin_scent(
+    maternal: Option<KinScentLoci>,
+    paternal: Option<KinScentLoci>,
+    context: &mut ReproductionContext,
+) -> Result<Option<KinScentLoci>, ScaffoldContractError> {
+    if maternal.is_none() && paternal.is_none() {
+        return Ok(None);
+    }
+    let neutral = KinScentLoci { maternal: [0.5; KIN_SCENT_CHANNELS], paternal: [0.5; KIN_SCENT_CHANNELS] };
+    let mat = maternal.unwrap_or(neutral);
+    let pat = paternal.unwrap_or(neutral);
+    let mut pick_gamete = |parent: KinScentLoci| {
+        let mut gamete = [0.0_f32; KIN_SCENT_CHANNELS];
+        for i in 0..KIN_SCENT_CHANNELS {
+            let mut val = if context.rng.next_u64() & 1 == 0 { parent.maternal[i] } else { parent.paternal[i] };
+            if context.settings.mutation_rate > 0.0 && context.rng.next_unit() < context.settings.mutation_rate {
+                let signed = context.rng.next_unit().mul_add(2.0, -1.0);
+                val = (val + signed * context.settings.max_mutation_delta * 0.5).clamp(0.0, 1.0);
+            }
+            gamete[i] = val;
+        }
+        gamete
+    };
+    let child_maternal = pick_gamete(mat);
+    let child_paternal = pick_gamete(pat);
+    KinScentLoci::new(child_maternal, child_paternal).map(Some)
+}
+
 impl Validate for CreatureGenome {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         if let Some(prior) = self.compact_development_prior {
             prior.validate_contract()?;
+        }
+        if let Some(scent) = self.kin_scent {
+            scent.validate_contract()?;
         }
         crate::require_version(SchemaKind::Genome, CREATURE_GENOME_SCHEMA_VERSION, self.schema_version)?;
         self.id.validate()?;

@@ -116,6 +116,7 @@ pub fn create_canonical_new_game_with_awake_rest_research_v1(
         FreshRecoveryResearch::AwakeRestV1,
         None,
         false,
+        FoundingBreedPlan::None,
     )
 }
 
@@ -135,6 +136,7 @@ pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
         FreshRecoveryResearch::TimescaleV1,
         None,
         false,
+        FoundingBreedPlan::None,
     )
 }
 
@@ -155,6 +157,7 @@ pub fn create_canonical_new_game_builtin_n2048(
         FreshRecoveryResearch::None,
         None,
         false,
+        FoundingBreedPlan::None,
     )
 }
 
@@ -163,6 +166,118 @@ enum FreshRecoveryResearch {
     None,
     AwakeRestV1,
     TimescaleV1,
+}
+
+/// Distinct pre-release founding breeds that share the exact same trained
+/// `Standard2048` brain while expressing different chemistry, temperament,
+/// appearance hue, and heritable kin scent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FoundingChemistryBreed {
+    /// Warm, social, calmer baseline settlers (terracotta palette, Hearthkin scent).
+    Hearthkin,
+    /// Alert, curious, independent foragers (sage-teal palette, Bramblekin scent).
+    Bramblekin,
+}
+
+impl FoundingChemistryBreed {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hearthkin => "Hearthkin",
+            Self::Bramblekin => "Bramblekin",
+        }
+    }
+
+    pub const fn kin_scent_signature(self) -> [f32; alife_core::KIN_SCENT_CHANNELS] {
+        match self {
+            Self::Hearthkin => [0.88, 0.84, 0.16, 0.18],
+            Self::Bramblekin => [0.16, 0.18, 0.88, 0.84],
+        }
+    }
+
+    pub fn lineage_id(self, world_seed: u64) -> LineageId {
+        let salt = match self {
+            Self::Hearthkin => 0x4845_4152_5448_0001_u64,
+            Self::Bramblekin => 0x4252_414D_424C_0002_u64,
+        };
+        let mixed = (world_seed ^ salt).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        LineageId(if mixed == 0 { salt } else { mixed })
+    }
+}
+
+/// How a fresh sanctuary assigns founding chemistry breeds across slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FoundingBreedPlan {
+    /// Legacy/benchmark default: ordinary un-differentiated founders, no kin scent.
+    #[default]
+    None,
+    /// Default player sanctuary: two rival founding clans (`Hearthkin` & `Bramblekin`)
+    /// sharing the exact same trained `Standard2048` brain, with opposite-sex pairs
+    /// in both clans when `founder_count >= 4`.
+    RivalLineages,
+    /// Single chemistry breed across all founders.
+    Single(FoundingChemistryBreed),
+}
+
+impl FoundingBreedPlan {
+    pub fn breed_for_slot(self, slot: u16) -> Option<FoundingChemistryBreed> {
+        match self {
+            Self::None => None,
+            Self::Single(breed) => Some(breed),
+            Self::RivalLineages => Some(match slot {
+                0 | 1 => FoundingChemistryBreed::Hearthkin,
+                2 | 3 => FoundingChemistryBreed::Bramblekin,
+                4..=7 => {
+                    if slot % 2 == 0 {
+                        FoundingChemistryBreed::Hearthkin
+                    } else {
+                        FoundingChemistryBreed::Bramblekin
+                    }
+                }
+                _ => {
+                    if (slot / 2) % 2 == 0 {
+                        FoundingChemistryBreed::Hearthkin
+                    } else {
+                        FoundingChemistryBreed::Bramblekin
+                    }
+                }
+            }),
+        }
+    }
+}
+
+/// Apply a chemistry-driven founding breed onto a founder genome without altering
+/// its brain architecture, weights, sleep trigger, or inherited wiring.
+pub fn apply_founding_chemistry_breed(
+    genome: &mut alife_core::CreatureGenome,
+    breed: FoundingChemistryBreed,
+    world_seed: u64,
+) -> Result<(), ScaffoldContractError> {
+    use alife_core::{ContinuousLocus, KinScentLoci};
+    genome.lineage_id = breed.lineage_id(world_seed);
+    match breed {
+        FoundingChemistryBreed::Hearthkin => {
+            genome.chemistry.stress_baseline = ContinuousLocus::mean(0.16, 0.22)?;
+            genome.chemistry.reward_sensitivity = ContinuousLocus::mean(0.66, 0.74)?;
+            genome.chemistry.bonding_sensitivity = ContinuousLocus::mean(0.72, 0.80)?;
+            genome.chemistry.hormone_production = ContinuousLocus::mean(0.44, 0.52)?;
+            genome.chemistry.hunger_threshold = ContinuousLocus::mean(0.40, 0.46)?;
+            genome.predisposition.social_attention = ContinuousLocus::mean(0.72, 0.80)?;
+            genome.predisposition.novelty_bias = ContinuousLocus::mean(0.36, 0.44)?;
+            genome.body.appearance_hue = ContinuousLocus::mean(0.08, 0.14)?;
+        }
+        FoundingChemistryBreed::Bramblekin => {
+            genome.chemistry.stress_baseline = ContinuousLocus::mean(0.34, 0.42)?;
+            genome.chemistry.reward_sensitivity = ContinuousLocus::mean(0.48, 0.56)?;
+            genome.chemistry.bonding_sensitivity = ContinuousLocus::mean(0.34, 0.42)?;
+            genome.chemistry.hormone_production = ContinuousLocus::mean(0.58, 0.66)?;
+            genome.chemistry.hunger_threshold = ContinuousLocus::mean(0.50, 0.56)?;
+            genome.predisposition.social_attention = ContinuousLocus::mean(0.36, 0.44)?;
+            genome.predisposition.novelty_bias = ContinuousLocus::mean(0.66, 0.74)?;
+            genome.body.appearance_hue = ContinuousLocus::mean(0.46, 0.54)?;
+        }
+    }
+    genome.kin_scent = Some(KinScentLoci::homozygous(breed.kin_scent_signature())?);
+    Ok(())
 }
 
 /// Explicit N2048 experiment using the same ecology and inherited physiology.
@@ -267,8 +382,28 @@ pub fn create_canonical_new_game_with_n2048_germline(
     donor: Option<&alife_core::CreatureGenome>,
     wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    create_canonical_new_game_with_n2048_germline_and_breeds(config, inputs, donor, wiring, FoundingBreedPlan::None, false)
+}
+
+/// Start a certified `Standard2048` sanctuary (or rendered performance cohort)
+/// sharing the exact same trained germline brain while optionally differentiating
+/// founders into chemistry-driven rival lineages (`Hearthkin` & `Bramblekin`).
+pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
+    config: &CanonicalNewGameConfig,
+    inputs: &alife_core::PhenotypeCompilerInputs,
+    donor: Option<&alife_core::CreatureGenome>,
+    wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
+    breeds: FoundingBreedPlan,
+    rendered_cohort: bool,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let foundation = inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    validate_n2048_inputs(config, foundation)?;
+    if rendered_cohort {
+        CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
+        let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
+        validate_n2048_inputs(&single, foundation)?;
+    } else {
+        validate_n2048_inputs(config, foundation)?;
+    }
     let source = inputs.genome();
     let wiring = source.inherited_wiring.as_deref().or(wiring);
     if let Some(donor) = donor {
@@ -285,6 +420,7 @@ pub fn create_canonical_new_game_with_n2048_germline(
         FreshRecoveryResearch::None,
         Some(CheckpointBrain { source, donor, wiring }),
         true,
+        breeds,
     )
 }
 
@@ -373,6 +509,7 @@ pub fn create_canonical_rendered_performance_cohort(
         FreshRecoveryResearch::None,
         None,
         attach_n2048_candidate,
+        FoundingBreedPlan::None,
     )
 }
 
@@ -453,6 +590,7 @@ fn create_new_game_with_identity(
         FreshRecoveryResearch::None,
         None,
         config.brain_class == BrainScaleTier::Standard2048,
+        FoundingBreedPlan::None,
     )
 }
 
@@ -466,6 +604,7 @@ fn create_new_game_with_identity_and_research(
     recovery_research: FreshRecoveryResearch,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
+    breeds: FoundingBreedPlan,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
@@ -501,6 +640,9 @@ fn create_new_game_with_identity_and_research(
             founder_position(slot)
         };
         let mut genome = fresh_founder_genome(founder_seed, foundation_identity)?;
+        if let Some(breed) = breeds.breed_for_slot(slot) {
+            apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
+        }
         if recovery_research != FreshRecoveryResearch::None {
             genome.chemistry.graph = genome
                 .chemistry
