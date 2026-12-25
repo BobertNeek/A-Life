@@ -25,7 +25,7 @@ pub use selector_exploration::{GpuSelectorAdaptiveExplorationDiagnostic, GpuSele
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use alife_core::{
@@ -2588,16 +2588,28 @@ enum V11TopologyUpdate<'a> {
 }
 
 /// Cooperative GPU-queue priority gate preventing uncapped 3D rendering on a
-/// separate Vulkan/WDDM device from starving short neural compute dispatches.
+/// separate Vulkan/WDDM device from starving neural compute dispatches.
+///
+/// Engages automatically for medium/large batches (`>= 16` brains) or whenever
+/// a recent compute submit exceeds the starvation threshold (`18 ms`), keeping
+/// small 4-8 creature worlds at silky 60 Hz frame pacing unless contention appears.
 #[derive(Clone, Default)]
 pub struct GpuComputePriorityGate {
     active: Arc<AtomicBool>,
     wait: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    starvation_cooldown: Arc<AtomicU8>,
 }
+
+const COMPUTE_PRIORITY_MIN_BATCH_ROWS: usize = 16;
+const COMPUTE_STARVATION_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(18);
+const COMPUTE_STARVATION_COOLDOWN_SUBMITS: u8 = 40;
 
 impl std::fmt::Debug for GpuComputePriorityGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuComputePriorityGate").field("active", &self.active.load(Ordering::Relaxed)).finish()
+        f.debug_struct("GpuComputePriorityGate")
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .field("starvation_cooldown", &self.starvation_cooldown.load(Ordering::Relaxed))
+            .finish()
     }
 }
 
@@ -2624,6 +2636,27 @@ impl GpuComputePriorityGate {
         }
         self.active.store(true, Ordering::Release);
         GpuComputePriorityGuard { gate: self }
+    }
+
+    pub(crate) fn enter_for_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
+        if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS
+            || self.starvation_cooldown.load(Ordering::Relaxed) > 0
+        {
+            Some(self.enter())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn observe_submit_elapsed(&self, elapsed: std::time::Duration) {
+        if elapsed >= COMPUTE_STARVATION_THRESHOLD {
+            self.starvation_cooldown.store(COMPUTE_STARVATION_COOLDOWN_SUBMITS, Ordering::Relaxed);
+        } else {
+            let current = self.starvation_cooldown.load(Ordering::Relaxed);
+            if current > 0 {
+                self.starvation_cooldown.store(current - 1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Yields the calling render thread briefly while a neural compute submit is
@@ -4123,7 +4156,8 @@ impl GpuClosedLoopBackend {
             .collect::<Vec<_>>();
         let timestamp_map =
             GpuCompactMapTicket::register(&command, &timer.readback_buffer, GPU_TIMESTAMP_READBACK_BYTES);
-        let _compute_gate = self.priority_gate.enter();
+        let submit_started = std::time::Instant::now();
+        let _compute_gate = self.priority_gate.enter_for_batch(prepared.len());
         let submission = self.queue.submit(Some(command));
         let can_reject_guard = !*published && prepared.len() == 1;
         *published = true;
@@ -4142,6 +4176,7 @@ impl GpuClosedLoopBackend {
         let poll_err =
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
+        self.priority_gate.observe_submit_elapsed(submit_started.elapsed());
         if poll_err
             || !mappings.into_iter().all(GpuCompactMapTicket::wait_for_mapping)
             || !timestamp_map.wait_for_mapping()
@@ -6408,5 +6443,17 @@ mod curated_founder_gpu_cutover_tests {
         gate.yield_if_compute_active(std::time::Duration::from_millis(12));
         assert!(t1.elapsed() >= std::time::Duration::from_millis(10));
         assert!(t1.elapsed() < std::time::Duration::from_millis(200));
+        drop(_held);
+
+        // Adaptive batch engagement: idle for small batches until starvation
+        // cooldown arms it, always engaged for medium/large batches.
+        assert!(gate.enter_for_batch(4).is_none());
+        assert!(gate.enter_for_batch(16).is_some());
+        gate.observe_submit_elapsed(std::time::Duration::from_millis(25));
+        assert!(gate.enter_for_batch(4).is_some());
+        for _ in 0..COMPUTE_STARVATION_COOLDOWN_SUBMITS {
+            gate.observe_submit_elapsed(std::time::Duration::from_millis(2));
+        }
+        assert!(gate.enter_for_batch(4).is_none());
     }
 }

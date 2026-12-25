@@ -39,21 +39,28 @@ All `fd3b5af4` runs below used `n2048-survival-v2`, `ROOM_REVISION = 5`, `single
 
 All runs below used release `alife_game_app` (`--features production-voxel-frontend`, `ALIFE_SLM_PRIOR=off`, 20 s warmup + 25 s sample, certified `R86` `Standard2048`, `authority_error: null`, zero throttling or fidelity compromises):
 
+### Local RTX 3050 (8 GB, Windows Vulkan, driver 621.47, 1920×1080)
+
+| Workload | Baseline (`8ee64527`) | Final (Pass 1–4 + adaptive priority gate) | Target status |
+| --- | --- | --- | --- |
+| **50 creatures** (`HighSpecScaleUp`, decoupled worker) | 61.13 FPS / **8.76 Hz** (`tick = 88.11 ms`, `perc = 34.66 [gr = 23.46]`, `seal = 11.23`) | **45.09 FPS / 19.98 Hz** (`500/500` ticks, `p50 = 21.60 ms`, `tick = 47.00 ms`, `perc = 10.53 [gr = 3.75]`, `seal = 6.46`, `prep = 0.56`, `pub = 0.01`, `gpu = 4.70 + 0.72 ms`) | **Exceeds** `20 FPS / 20 Hz` (`2.28×` sim Hz) |
+| **50 creatures** (`HighSpecScaleUp`, `--record-performance` sync) | 11.22 FPS / 11.22 Hz (`tick = 66.09 ms`) | **17.29 FPS / 17.29 Hz** (`tick = 44.59 ms`, `p50 = 59.61 ms`, `upd = 56.69 ms`) | `+54.1%` sync throughput |
+| **8 creatures** (`Balanced1080p`, decoupled worker) | 65.05 FPS / 19.99 Hz (`tick = 33.33 ms`, `perc = 6.40 [gr = 3.65]`) | **64.49 FPS / 20.00 Hz** (`500/500` ticks, `p50 = 15.18 ms`, `p95 = 17.50 ms`, `87.4% <= 16.7 ms`, `tick = 26.14 ms`, `perc = 2.66 [gr = 0.93]`, `pub = 0.01`) | **Meets** `60 FPS / 20 Hz` |
+| **4 creatures** (default rival clans, `Balanced1080p`, decoupled worker) | 42.81 FPS sync / 65.80 FPS worker (`tick = 31.48 ms`, `perc = 4.10 [gr = 2.08]`) | **67.42 FPS / 19.97 Hz** (`499/500` ticks, `p50 = 14.64 ms`, `p95 = 16.09 ms`, `97.9% <= 16.7 ms`, `tick = 23.72 ms`, `perc = 1.40 [gr = 0.52]`, `pub = 0.01`) | **Exceeds** `60 FPS / 20 Hz` |
+
 ### Matched before vs. after (Colab NVIDIA L4 24 GB, Vulkan, 1920×1080, same VM)
 
-| Workload | Baseline (`8ee64527`) FPS / Sim Hz (`tick_wall`) | Optimized (Pass 1–4) FPS / Sim Hz (`tick_wall`) | Key stage reductions (`before → after`) |
+| Workload | Baseline (`8ee64527`) FPS / Sim Hz (`tick_wall`) | Optimized (`6601052f`) FPS / Sim Hz (`tick_wall`) | Key stage reductions (`before → after`) |
 | --- | --- | --- | --- |
 | **50 creatures** (`HighSpecScaleUp`, decoupled worker) | 44.63 FPS / **8.97 Hz** (`73.00 ms`) | **40.89 FPS / 20.02 Hz** (`39.63 ms`) | `perc_sleep 35.38 → 10.99 ms`, `grounded 24.77 → 4.38 ms`, `seal 11.67 → 7.20 ms`, `prep 8.62 → 1.18 ms`, `pub 3.99 → 0.01 ms`, `res_sync 1.13 → 0.18 ms` |
 | **50 creatures** (`HighSpecScaleUp`, `--record-performance` sync) | 10.51 FPS / 10.51 Hz (`68.18 ms`) | **16.77 FPS / 16.77 Hz** (`43.29 ms`) | `p50` frame `94.74 → 59.88 ms`, `update_ms 93.82 → 58.29 ms` |
 | **8 creatures** (`Balanced1080p`, decoupled worker) | 44.15 FPS / 20.01 Hz (`21.46 ms`) | **45.09 FPS / 20.00 Hz** (`13.59 ms`) | `perc_sleep 6.56 → 2.90 ms`, `grounded 4.09 → 1.04 ms`, `pub 0.94 → 0.01 ms` |
 | **4 creatures** (`Balanced1080p`, decoupled worker) | 44.28 FPS / 20.00 Hz (`17.73 ms`) | **45.46 FPS / 19.99 Hz** (`11.43 ms`) | `perc_sleep 4.19 → 2.04 ms`, `grounded 2.23 → 0.65 ms`, `pub 0.91 → 0.01 ms` |
 
-- **Note on L4 FPS ceiling:** Under Colab `Xvfb + PrimusVK`, software swapchain presentation (`surface_phase_ms ≈ 7.6 ms`) caps display output near `~45–46 FPS` while real L4 Vulkan rendering runs in `7.0–7.7 ms/frame` and 50-creature N2048 GPU neural compute runs in `5.01 ms/tick` (`4.44 + 0.57 ms`).
-- **Local RTX 3050 (8 GB, Windows Vulkan, 1920×1080):** Prior to Pass 3–4 (when GPU testing moved to Colab to keep the local desktop clear), Pass-1/Pass-2 local measurements already achieved **64–66 FPS / 20.00 Hz** at 4–8 creatures (`pop4-vis`: `65.80 FPS / 19.96 Hz`; `pop8-vis`: `64.04 FPS / 20.00 Hz`, `p95 = 16.8 ms`) and cut synchronous 50-creature CPU tick time from `~58 ms` to `26.5 ms` (`pop50-sync`: `11.22 → 14.80 FPS/Hz`; `pop50-vis`: `66.35 FPS` before Pass-3 `GpuComputePriorityGate` eliminated cross-`VkDevice` WDDM compute starvation). Pass 3 (`GpuComputePriorityGate`) + Pass 4 (`SpatialCellMap`, O(50) replay-window eviction, parallel/off-thread rollback recycling) are verified bit-exact on Colab L4 (**52/52** live Vulkan GPU + software tests passed) and archived in `D:\Qualia-Local-Lab-20261128\runs\R86-perf-opt-20261224\`.
+- Under Colab `Xvfb + PrimusVK`, software swapchain copy (`surface_phase_ms ≈ 7.6 ms`) caps display output near `~45–46 FPS` while real L4 Vulkan rendering runs in `7.0–7.7 ms/frame` and 50-creature N2048 GPU compute runs in `5.01 ms/tick`. Live Vulkan + software GPU tests passed **52/52** on Colab L4; all receipts are archived in `D:\Qualia-Local-Lab-20261128\runs\R86-perf-opt-20261224\`.
 
 ## Open TODOs and known limits
 
-- **Final local RTX 3050 Pass 3–4 confirmation (TODO).** Confirm final foreground 1080p RTX 3050 `pop50-vis` / `pop8-vis` / `pop4-vis` receipts (deferred locally to avoid foreground window disruption; already verified at `20.02 Hz` / `39.63 ms` tick on Colab L4 and `64–66 FPS / 20 Hz` at 4–8 creatures on local RTX 3050 Pass 1–2).
 - **Live interactive playtest & full audio walkthrough (TODO).** Automated GPU tests verified live `CertifiedStandard2048` admission, sleep/consolidation/wake, exact save/reload, and `sanctuary_audio` synthesis, and a live Windows audio startup smoke exited cleanly with 0 errors. A human-observed full playtest through ageing, death, archive, fresh-process reload of a `CertifiedStandard2048` save, care controls, Shaper, Studio/Kiln, and live audio cues (speech dedupe, chimes, hand care) still remains open.
 - **Sensor profile vNext (TODO, tracked in lab notebook).** Move grounded object velocity units and observer gaze-frame alignment (`GROUNDED_VELOCITY_CEILING`) into a new versioned sensor profile paired with a freshly trained brain; existing profiles stay at `4.0` / world-frame to protect certified checkpoints (stale velocity on sleep/stationary ticks is already fixed).
 - **N4096+ expansion & guided evolution (TODO).** With `Standard2048` certified as the cheap survival core, next research tiers cover prenatal circuit-viability checks for guided evolution and `N4096` expansion (per-drive relief memory projection, developmental-stratum selective plasticity).
