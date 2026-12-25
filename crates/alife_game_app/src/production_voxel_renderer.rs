@@ -148,7 +148,7 @@ use crate::{
     ProductionFrontendProfileId, ProductionSaveMetadata, ProductionVoxelLaunchSummary,
     FVR11_PRODUCTION_TERRAIN_VISUAL_VERSION, PRODUCTION_VOXEL_RENDERER_PROFILE,
 };
-use live_creature_projection::project_live_world_to_fvr04_creature_roots;
+pub(crate) use live_creature_projection::project_live_world_to_fvr04_creature_roots;
 #[cfg(feature = "gpu-runtime")]
 use performance_receipt::write_phase31_performance_receipt;
 #[cfg(feature = "gpu-runtime")]

@@ -413,8 +413,14 @@ impl WorldOrganismRecord {
     pub fn genome(&self) -> &CreatureGenome {
         &self.genome
     }
+    pub fn genome_arc(&self) -> std::sync::Arc<CreatureGenome> {
+        std::sync::Arc::clone(&self.genome)
+    }
     pub fn phenotype(&self) -> &CreaturePhenotype {
         &self.phenotype
+    }
+    pub fn phenotype_arc(&self) -> std::sync::Arc<CreaturePhenotype> {
+        std::sync::Arc::clone(&self.phenotype)
     }
     pub fn birth_appearance(&self) -> Option<crate::CreatureAppearanceGenome> {
         self.birth_appearance
@@ -1395,6 +1401,21 @@ impl WorldOrganismRegistry {
         }
         self.records_by_organism.insert(organism_id.raw(), RegisteredRecord::new(replacement));
         Ok(())
+    }
+    pub(crate) fn seal_cognitive_subsystems(
+        &mut self,
+        organism_id: OrganismId,
+        tick: Tick,
+        brain_digest: [u64; 4],
+        memory_digest: [u64; 4],
+    ) -> Result<WorldEntityId, ScaffoldContractError> {
+        let record = self
+            .records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let world_entity_id = record.world_entity_id;
+        record.seal_cognitive_subsystems(tick, brain_digest, memory_digest)?;
+        Ok(world_entity_id)
     }
     pub fn get(&self, organism_id: OrganismId) -> Option<&WorldOrganismRecord> {
         self.records_by_organism.get(&organism_id.raw()).map(|record| &**record)

@@ -1172,7 +1172,15 @@ impl HeadlessWorld {
             play: 0.,
         }
     }
+    #[cfg(test)]
     pub(super) fn island_thermal_site(&self, position: Vec3f) -> Option<IslandThermalSite> {
+        self.island_thermal_site_cached(position, None)
+    }
+    pub(super) fn island_thermal_site_cached(
+        &self,
+        position: Vec3f,
+        thermal_index: Option<&IslandThermalIndex>,
+    ) -> Option<IslandThermalSite> {
         let (Some(climate), Some(terrain)) = (self.island_climate, &self.terrain) else {
             return None;
         };
@@ -1202,19 +1210,28 @@ impl HeadlessWorld {
         let hot_spring =
             water == Some(IslandWater::Fresh) && (96. ..=193.).contains(&x) && (-249. ..=-163.).contains(&z);
         let near_hearth = self.village_warmth(position, PAVILION_HEARTH_WARMTH_RADIUS);
-        let near_ember = self.objects.values().any(|object| {
-            object.label.starts_with("island-landmark-volcanic_emberstone-")
-                && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
-        }) || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
+        let near_ember = match thermal_index {
+            Some(index) => index
+                .emberstones
+                .iter()
+                .any(|&pos| distance(position, pos) < EMBERSTONE_WARMTH_RADIUS),
+            None => self.objects.values().any(|object| {
+                object.label.starts_with("island-landmark-volcanic_emberstone-")
+                    && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
+            }),
+        } || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
         let cozy_nest = self.island_care_at(position, IslandCareKind::Nest, 0.95).is_some();
         let lantern = self.island_care_at(position, IslandCareKind::Lantern, LANTERN_WARMTH_RADIUS).is_some()
             && matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
         let shade = outside
-            && self.objects.values().any(|object| {
-                object.kind == WorldObjectKind::Obstacle
-                    && object.radius <= 0.44
-                    && sanctuary::within(position, [object.position.x, object.position.z], 3.1)
-            });
+            && match thermal_index {
+                Some(index) => index.shade_obstacles.iter().any(|&xz| sanctuary::within(position, xz, 3.1)),
+                None => self.objects.values().any(|object| {
+                    object.kind == WorldObjectKind::Obstacle
+                        && object.radius <= 0.44
+                        && sanctuary::within(position, [object.position.x, object.position.z], 3.1)
+                }),
+            };
         Some(IslandThermalSite {
             shelter,
             outside,
@@ -1236,10 +1253,23 @@ impl HeadlessWorld {
         &mut self,
         organism: OrganismId,
         position: Vec3f,
-        mut event: BodyEventDelta,
+        event: BodyEventDelta,
         stationary_and_quiet: bool,
     ) -> IslandIntervalOutcome {
-        let (Some(life), Some(site)) = (self.island_life.as_ref(), self.island_thermal_site(position)) else {
+        self.island_body_interval_with_sync_cached(organism, position, event, stationary_and_quiet, None)
+    }
+    pub(super) fn island_body_interval_with_sync_cached(
+        &mut self,
+        organism: OrganismId,
+        position: Vec3f,
+        mut event: BodyEventDelta,
+        stationary_and_quiet: bool,
+        motor_cache: Option<&HeadlessMotorCache>,
+    ) -> IslandIntervalOutcome {
+        let thermal_index = motor_cache.map(|cache| &cache.thermal_index);
+        let (Some(life), Some(site)) =
+            (self.island_life.as_ref(), self.island_thermal_site_cached(position, thermal_index))
+        else {
             return IslandIntervalOutcome { body_event: event, thermal_passive_relief: 0.0, passive_organ_repair: 0.0 };
         };
         let mut body =
@@ -1250,10 +1280,16 @@ impl HeadlessWorld {
         event.damage = event.damage.max(self.wildlife_contact(organism)).min(1.);
         body.shelter = site.shelter;
         let brambles = site.grounded
-            && self.objects.values().any(|object| {
-                object.label.starts_with("island-landmark-bramble_thicket-")
-                    && sanctuary::within(position, [object.position.x, object.position.z], object.radius + 0.6)
-            });
+            && match thermal_index {
+                Some(index) => index
+                    .brambles
+                    .iter()
+                    .any(|&(xz, reach)| sanctuary::within(position, xz, reach)),
+                None => self.objects.values().any(|object| {
+                    object.label.starts_with("island-landmark-bramble_thicket-")
+                        && sanctuary::within(position, [object.position.x, object.position.z], object.radius + 0.6)
+                }),
+            };
         if brambles && !body.bramble_touch {
             event.damage = (event.damage + 0.028).min(1.);
         }

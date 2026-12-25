@@ -236,10 +236,8 @@ impl LiveBrainPresentationFrameResource {
         Ok(())
     }
 
-    fn publish_prepared(&mut self, next: Option<LiveBrainPresentationFrame>) {
-        if let Some(next) = next {
-            self.previous = std::mem::replace(&mut self.current, next);
-        }
+    fn publish_prepared(&mut self, next: Option<LiveBrainPresentationFrame>) -> Option<LiveBrainPresentationFrame> {
+        next.map(|next| std::mem::replace(&mut self.previous, std::mem::replace(&mut self.current, next)))
     }
 
     fn prepare_tick(
@@ -311,6 +309,15 @@ impl LiveBrainPresentationFrameResource {
 #[derive(Debug, Clone, PartialEq, Resource)]
 pub(crate) struct ProductionGpuBrainAuthorityResource {
     pub telemetry: crate::GpuBrainAuthorityTelemetry,
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Resource)]
+struct ComputeGpuPriorityGateResource(alife_gpu_backend::GpuComputePriorityGate);
+
+#[cfg(feature = "gpu-runtime")]
+fn yield_render_for_compute_gpu(gate: Res<ComputeGpuPriorityGateResource>) {
+    gate.0.yield_if_compute_active(Duration::from_millis(16));
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -655,6 +662,7 @@ fn tick_production_gpu_brain(
     }
 
     let mut desktop = worker.as_mut().filter(|w| w.dispatch_enabled);
+    let continuous_active = desktop.as_ref().is_some_and(|w| w.next_tick_deadline.is_some());
     let frame_delta = desktop.as_ref().map_or(time.delta_secs(), |w| w.elapsed);
     if desktop.as_ref().is_none_or(|w| !w.published) {
         schedule.animation_speed = 0.0;
@@ -664,7 +672,12 @@ fn tick_production_gpu_brain(
     }
     let playback = schedule.playback;
     let rate = schedule.run_mode.wall_time_rate();
-    let scheduled = match schedule.observe_frame(frame_delta) {
+    if playback != RuntimePlaybackState::Running || schedule.step_pending {
+        if let Some(w) = desktop.as_mut() {
+            w.next_tick_deadline = None;
+        }
+    }
+    let scheduled = match schedule.observe_frame(if continuous_active { 0.0 } else { frame_delta }) {
         Ok(plan) => plan,
         Err(e) => return fail_schedule(&mut schedule, &mut authority, format!("production scheduler failed: {e}")),
     };
@@ -690,13 +703,15 @@ fn tick_production_gpu_brain(
     };
     schedule.deferred_catch_up_ticks = schedule.deferred_catch_up_ticks.saturating_add(u64::from(deferred));
 
-    if ticks_to_run == 1 && !consume_step {
+    if !consume_step && playback == RuntimePlaybackState::Running && (ticks_to_run >= 1 || continuous_active) {
         if let Some(w) = desktop {
-            schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
             w.queued = Some(live_tick_worker::PendingWork::Tick(live_tick_worker::TickAttempt {
                 step: false,
                 paced: rate.is_some(),
-                unspent: 1,
+                unspent: ticks_to_run.max(1),
+                rate: rate.unwrap_or(1),
+                run_immediately: ticks_to_run >= 1,
+                collect_gpu_samples: crate::production_voxel_renderer::renderer_benchmark::enabled(),
             }));
             return;
         }
@@ -709,13 +724,16 @@ fn tick_production_gpu_brain(
         let outcome = runtime.runtime.tick_outcome();
         let elapsed = t0.elapsed();
         profile.runtime = runtime.runtime.performance_metrics();
-        if !finish_gpu_tick(
+        let displaced = match finish_gpu_tick(
             outcome.map(|t| PreparedTick::new(t, &runtime.runtime)),
             elapsed,
             live_tick_worker::TickAttempt {
                 step: consume_step,
                 paced: rate.is_some(),
                 unspent: ticks_to_run.saturating_sub(idx),
+                rate: rate.unwrap_or(1),
+                run_immediately: true,
+                collect_gpu_samples: false,
             },
             time.delta_secs(),
             &mut runtime.runtime,
@@ -727,8 +745,10 @@ fn tick_production_gpu_brain(
             &mut map,
             &mut profile,
         ) {
-            return;
-        }
+            Some(retired) => retired,
+            None => return,
+        };
+        drop(displaced);
         if rate.is_none() && frame_started.elapsed() >= Duration::from_millis(8) {
             break;
         }
@@ -750,7 +770,7 @@ fn finish_gpu_tick(
     commands: &mut Commands,
     map: &mut BevyEntityMap,
     profile: &mut ProductionTickProfile,
-) -> bool {
+) -> Option<Option<LiveBrainPresentationFrame>> {
     let (next, preparation) = match result {
         Ok(PreparedTick::Progressed { next, preparation }) => (next, preparation),
         Ok(PreparedTick::NoProgress(crate::GpuLiveNoProgressReason::CheckpointPublicationPending)) => {
@@ -760,21 +780,21 @@ fn finish_gpu_tick(
             } else if attempt.paced {
                 if let Err(e) = schedule.scheduler.preserve_unspent_planned_ticks(attempt.unspent) {
                     fail_schedule(schedule, authority, format!("production scheduler debt preservation failed: {e}"));
-                    return false;
+                    return None;
                 }
                 schedule.deferred_catch_up_ticks =
                     schedule.deferred_catch_up_ticks.saturating_add(u64::from(attempt.unspent));
             }
-            return false;
+            return None;
         }
         Ok(PreparedTick::NoProgress(crate::GpuLiveNoProgressReason::CheckpointFailed)) => {
             schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
             fail_schedule(schedule, authority, "exact checkpoint transaction entered the failed state");
-            return false;
+            return None;
         }
         Err(e) => {
             fail_schedule(schedule, authority, e.to_string());
-            return false;
+            return None;
         }
     };
     let phase31 = performance.as_deref().is_some_and(|m| m.measuring());
@@ -799,7 +819,7 @@ fn finish_gpu_tick(
     let pub_start = Instant::now();
     if let Err(e) = schedule.scheduler.record_executed_ticks(1) {
         fail_schedule(schedule, authority, format!("production scheduler accounting failed: {e}"));
-        return false;
+        return None;
     }
     schedule.animation_speed += 1.0 / (crate::CA13_FIXED_SIM_TICK_HZ as f32 * frame_delta.max(f32::EPSILON));
     for world_id in runtime.take_presentation_retirements() {
@@ -807,22 +827,23 @@ fn finish_gpu_tick(
             commands.entity(entity).despawn();
         }
     }
-    match next {
+    let displaced = match next {
         Ok(frame) => {
-            presentation.publish_prepared(frame);
+            let displaced = presentation.publish_prepared(frame);
             authority.telemetry = runtime.authority_telemetry();
+            displaced
         }
         Err(e) => {
             fail_schedule(schedule, authority, format!("live presentation frame publication failed: {e:?}"));
-            return false;
+            return None;
         }
-    }
+    };
     let publication = preparation.saturating_add(pub_start.elapsed());
     profile.preparation_ns =
         profile.preparation_ns.saturating_add(u64::try_from(preparation.as_nanos()).unwrap_or(u64::MAX));
     profile.publication_ns =
         profile.publication_ns.saturating_add(u64::try_from(publication.as_nanos()).unwrap_or(u64::MAX));
-    true
+    Some(displaced)
 }
 
 pub fn build_production_voxel_frontend_app_shell(
@@ -1047,6 +1068,17 @@ fn build_production_voxel_frontend_app_shell_inner(
                     message: format!("failed to seed live presentation frames: {e:?}"),
                 }
             })?;
+        let compute_gate = runtime.gpu_compute_priority_gate();
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app
+                .insert_resource(ComputeGpuPriorityGateResource(compute_gate))
+                .add_systems(
+                    bevy::render::Render,
+                    yield_render_for_compute_gpu
+                        .after(bevy::render::RenderSystems::Prepare)
+                        .before(bevy::render::RenderSystems::Render),
+                );
+        }
         app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry })
             .insert_resource(presentation)
             .init_resource::<ProductionTickProfile>()

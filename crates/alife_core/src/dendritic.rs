@@ -521,3 +521,24 @@ impl InheritedNeuralWiring {
         Ok(())
     }
 }
+
+pub(crate) mod option_arc_wiring_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::InheritedNeuralWiring;
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<Arc<InheritedNeuralWiring>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_deref().serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<InheritedNeuralWiring>>, D::Error> {
+        Option::<InheritedNeuralWiring>::deserialize(deserializer).map(|opt| opt.map(Arc::new))
+    }
+}

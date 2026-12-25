@@ -869,7 +869,11 @@ pub fn apply_brain_architecture_edits(
             }
             key if key.starts_with("vnext.") => {
                 let field = &key["vnext.".len()..];
-                let wiring = c.inherited_wiring.as_deref_mut().ok_or("missing inherited_wiring for vnext edit")?;
+                let wiring = c
+                    .inherited_wiring
+                    .as_mut()
+                    .map(std::sync::Arc::make_mut)
+                    .ok_or("missing inherited_wiring for vnext edit")?;
                 let mut vnext_wire = serde_json::to_value(wiring.vnext_config)?;
                 let slot =
                     vnext_wire.get_mut(field).ok_or_else(|| format!("unknown VNextNeuralConfig field '{field}'"))?;

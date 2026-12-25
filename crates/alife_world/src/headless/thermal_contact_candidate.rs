@@ -87,12 +87,11 @@ impl HeadlessWorld {
                     || object.consumed
                     || distance(position, object.position) > object.radius.max(HEADLESS_CONTACT_RADIUS)
                     || !match motor_cache {
-                        Some(cache) => self.solid_segment_clear_from(
-                            position,
-                            object.position,
-                            Some(object.id),
-                            cache.obstacles.iter().filter_map(|oid| self.objects.get(oid)),
-                        ),
+                        Some(cache) => {
+                            let reach = object.radius.max(HEADLESS_CONTACT_RADIUS);
+                            let local = cache.local_obstacles(position, reach, self);
+                            self.solid_segment_clear_from(position, object.position, Some(object.id), local.into_iter())
+                        }
                         None => self.solid_segment_clear_from(
                             position,
                             object.position,

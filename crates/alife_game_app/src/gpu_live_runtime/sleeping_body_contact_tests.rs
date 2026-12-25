@@ -321,7 +321,7 @@ mod device {
             manifest,
             loaded,
             save.deterministic_seed,
-            BrainScaleTier::Nano512,
+            save.config.brain_class,
         )
         .unwrap();
         assert_eq!(restored.world.canonical_signature_digest().unwrap(), expected_world);

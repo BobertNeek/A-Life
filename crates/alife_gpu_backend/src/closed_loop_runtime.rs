@@ -2587,11 +2587,75 @@ enum V11TopologyUpdate<'a> {
     Restore(Option<&'a GpuLiveTopologyCheckpointV1>),
 }
 
+/// Cooperative GPU-queue priority gate preventing uncapped 3D rendering on a
+/// separate Vulkan/WDDM device from starving short neural compute dispatches.
+#[derive(Clone, Default)]
+pub struct GpuComputePriorityGate {
+    active: Arc<AtomicBool>,
+    wait: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl std::fmt::Debug for GpuComputePriorityGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuComputePriorityGate").field("active", &self.active.load(Ordering::Relaxed)).finish()
+    }
+}
+
+pub(crate) struct GpuComputePriorityGuard<'a> {
+    gate: &'a GpuComputePriorityGate,
+}
+
+impl Drop for GpuComputePriorityGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.active.store(false, Ordering::Release);
+        let (lock, cv) = &*self.gate.wait;
+        if let Ok(mut active) = lock.lock() {
+            *active = false;
+            cv.notify_all();
+        }
+    }
+}
+
+impl GpuComputePriorityGate {
+    pub(crate) fn enter(&self) -> GpuComputePriorityGuard<'_> {
+        let (lock, _) = &*self.wait;
+        if let Ok(mut active) = lock.lock() {
+            *active = true;
+        }
+        self.active.store(true, Ordering::Release);
+        GpuComputePriorityGuard { gate: self }
+    }
+
+    /// Yields the calling render thread briefly while a neural compute submit is
+    /// in flight on the GPU, bounded by `max_wait` so rendering can never hang.
+    pub fn yield_if_compute_active(&self, max_wait: std::time::Duration) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + max_wait;
+        let (lock, cv) = &*self.wait;
+        let Ok(mut active) = lock.lock() else {
+            return;
+        };
+        while *active {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let Ok((next, _)) = cv.wait_timeout(active, deadline.saturating_duration_since(now)) else {
+                break;
+            };
+            active = next;
+        }
+    }
+}
+
 pub struct GpuClosedLoopBackend {
     #[cfg(feature = "hot-weight-workbench")]
     workbench: Option<WorkbenchResidency>,
     #[cfg(feature = "hot-weight-workbench")]
     workbench_pressure: Option<WorkbenchPressureControl>,
+    pub(crate) priority_gate: GpuComputePriorityGate,
     pub(crate) backend_instance_id: NonZeroU64,
     pub(crate) hardware: GpuHardwareReceipt,
     adapter: wgpu::Adapter,
@@ -2786,6 +2850,7 @@ impl GpuClosedLoopBackend {
             workbench: None,
             #[cfg(feature = "hot-weight-workbench")]
             workbench_pressure: None,
+            priority_gate: live.map_or_else(GpuComputePriorityGate::default, |backend| backend.priority_gate.clone()),
             backend_instance_id: plan.backend_instance_id,
             hardware: required.hardware,
             adapter: required.adapter,
@@ -2865,6 +2930,10 @@ impl GpuClosedLoopBackend {
 
     pub const fn hardware_receipt(&self) -> &GpuHardwareReceipt {
         &self.hardware
+    }
+
+    pub fn priority_gate(&self) -> GpuComputePriorityGate {
+        self.priority_gate.clone()
     }
 
     /// Checks `crates/alife_gpu_backend/shaders/*.wgsl` mtimes and rebuilds all
@@ -3889,8 +3958,17 @@ impl GpuClosedLoopBackend {
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
         trusted_validated: bool,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.apply_sealed_outcome_batch_internal_with_trust_and_overlap(batch, trusted_validated, None::<fn()>)
+    }
+
+    fn apply_sealed_outcome_batch_internal_with_trust_and_overlap<F: FnOnce()>(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        trusted_validated: bool,
+        after_submit: Option<F>,
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         let mut published = false;
-        let result = self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
+        let result = self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published, after_submit);
         if result.is_err() && published {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -3908,6 +3986,18 @@ impl GpuClosedLoopBackend {
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         self.require_production()?;
         self.apply_sealed_outcome_batch_internal_with_trust(batch, true)
+    }
+
+    /// Same contract as `apply_sealed_outcome_batch_runtime`, invoking
+    /// `after_submit` immediately after `queue.submit` and before blocking on
+    /// `device.poll(Wait)` so independent CPU sidecar work overlaps GPU execution.
+    pub fn apply_sealed_outcome_batch_runtime_with_overlap<F: FnOnce()>(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        after_submit: F,
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.require_production()?;
+        self.apply_sealed_outcome_batch_internal_with_trust_and_overlap(batch, true, Some(after_submit))
     }
 
     fn plasticity_failure(
@@ -3940,11 +4030,12 @@ impl GpuClosedLoopBackend {
 
     /// Keep class submission atomic across chunks, with one queue submit and
     /// one device poll. Before publishing, every chunk must pass preparation.
-    fn submit_plasticity(
+    fn submit_plasticity<F: FnOnce()>(
         &mut self,
         class_id: u16,
         prepared: &[PreparedLearningApply],
         published: &mut bool,
+        after_submit: Option<F>,
     ) -> Result<(Vec<crate::GpuFastPlasticityCommitRecord>, u64), ScaffoldContractError> {
         struct Chunk<'a> {
             index: usize,
@@ -4032,6 +4123,7 @@ impl GpuClosedLoopBackend {
             .collect::<Vec<_>>();
         let timestamp_map =
             GpuCompactMapTicket::register(&command, &timer.readback_buffer, GPU_TIMESTAMP_READBACK_BYTES);
+        let _compute_gate = self.priority_gate.enter();
         let submission = self.queue.submit(Some(command));
         let can_reject_guard = !*published && prepared.len() == 1;
         *published = true;
@@ -4039,12 +4131,18 @@ impl GpuClosedLoopBackend {
         if let Some(state) = self.workbench.as_mut() {
             state.telemetry.learning_queue_submits += 1;
         }
+        if let Some(after_submit) = after_submit {
+            after_submit();
+        }
         let unmap = |pool: &ClassBucketPool, pending: &[Chunk<'_>]| {
             for chunk in pending {
                 pool.chunks[chunk.index].buffers.compact_readback().unmap();
             }
         };
-        if self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err()
+        let poll_err =
+            self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
+        drop(_compute_gate);
+        if poll_err
             || !mappings.into_iter().all(GpuCompactMapTicket::wait_for_mapping)
             || !timestamp_map.wait_for_mapping()
             || (!single && self.device_lost.load(Ordering::Acquire))
@@ -4099,11 +4197,12 @@ impl GpuClosedLoopBackend {
         Ok((records, ticks))
     }
 
-    fn apply_sealed_outcome_batch_inner(
+    fn apply_sealed_outcome_batch_inner<F: FnOnce()>(
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
         trusted_validated: bool,
         published: &mut bool,
+        after_submit: Option<F>,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         self.last_apply_fast_plasticity_failure = None;
         self.ensure_ready()?;
@@ -4185,7 +4284,8 @@ impl GpuClosedLoopBackend {
                 commit_token,
             });
         }
-        let (gpu_records, plasticity_timestamp_ticks) = self.submit_plasticity(class_id, &prepared, published)?;
+        let (gpu_records, plasticity_timestamp_ticks) =
+            self.submit_plasticity(class_id, &prepared, published, after_submit)?;
         let host_precommit_valid = prepared.iter().zip(&gpu_records).all(|(entry, record)| {
             self.class_buckets.get(&class_id).and_then(|pool| pool.resident(entry.handle).ok()).is_some_and(
                 |resident| {
@@ -6278,5 +6378,35 @@ mod curated_founder_gpu_cutover_tests {
         fn mark_unknown(&mut self) {
             self.fail_stop = true;
         }
+    }
+
+    #[test]
+    fn compute_priority_gate_wakes_waiter_on_guard_drop_and_respects_timeout() {
+        let gate = GpuComputePriorityGate::default();
+        // Fast path returns immediately when idle.
+        let t0 = std::time::Instant::now();
+        gate.yield_if_compute_active(std::time::Duration::from_millis(50));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(20));
+
+        // Active guard holds waiter until drop.
+        let waiter_gate = gate.clone();
+        let guard = gate.enter();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            waiter_gate.yield_if_compute_active(std::time::Duration::from_millis(500));
+            std::time::Instant::now()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        drop(guard);
+        let woke = handle.join().unwrap();
+        assert!(woke.saturating_duration_since(started) >= std::time::Duration::from_millis(10));
+        assert!(woke.saturating_duration_since(started) < std::time::Duration::from_millis(300));
+
+        // Timeout caps wait even if guard remains held.
+        let _held = gate.enter();
+        let t1 = std::time::Instant::now();
+        gate.yield_if_compute_active(std::time::Duration::from_millis(12));
+        assert!(t1.elapsed() >= std::time::Duration::from_millis(10));
+        assert!(t1.elapsed() < std::time::Duration::from_millis(200));
     }
 }

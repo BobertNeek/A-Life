@@ -53,10 +53,17 @@ impl HeadlessWorld {
             return Ok(None);
         }
         let target_distance = distance(observer.position, target_obj.position);
-        let opaque_ids = motor_cache.map(|cache| cache.opaque.as_slice());
-        if target_distance > HEADLESS_VISION_RADIUS
-            || !self.object_in_sight_with_opaque(observer, target_obj, None, opaque_ids)
-        {
+        if target_distance > HEADLESS_VISION_RADIUS {
+            return Ok(None);
+        }
+        let sight_cache = motor_cache.map(|cache| self.build_observer_sight_cache_from_motor(observer, cache));
+        let is_visible = |candidate: &WorldObject| -> bool {
+            match sight_cache.as_ref() {
+                Some(cache) => self.object_in_sight_with_cache(observer, candidate, None, cache),
+                None => self.object_in_sight_with_opaque(observer, candidate, None, None),
+            }
+        };
+        if !is_visible(target_obj) {
             return Ok(None);
         }
         let confidence = Confidence::new(proximity_salience(target_distance, HEADLESS_VISION_RADIUS).max(0.1))?;
@@ -70,38 +77,90 @@ impl HeadlessWorld {
         let mut earlier_carried = false;
         let mut later_carried = false;
         let obs_pos = observer.position;
-        for object in self.objects.values() {
+        let mut inspect_object = |object: &WorldObject| -> bool {
             if object.id == observer.id || object.id == target_obj.id || object.consumed {
-                continue;
+                return true;
             }
             if (object.position.x - obs_pos.x).abs() > HEADLESS_VISION_RADIUS
                 || (object.position.z - obs_pos.z).abs() > HEADLESS_VISION_RADIUS
                 || (object.position.y - obs_pos.y).abs() > HEADLESS_VISION_RADIUS
             {
-                continue;
+                return true;
             }
             let dist = distance(obs_pos, object.position);
             if dist > HEADLESS_VISION_RADIUS {
-                continue;
+                return true;
             }
             let ord = dist.total_cmp(&target_distance).then_with(|| object.tracking_key.cmp(&target_obj.tracking_key));
             if ord.is_lt() {
-                if !self.object_in_sight_with_opaque(observer, object, None, opaque_ids) {
-                    continue;
+                if !is_visible(object) {
+                    return true;
                 }
                 closer_visible += 1;
                 if object.carried_by == Some(organism) {
                     earlier_carried = true;
                 }
                 if !target_carried && closer_visible >= MAX_VISIBLE_ENTITIES {
-                    return Ok(None);
+                    return false;
                 }
             } else if !target_carried
                 && !later_carried
                 && object.carried_by == Some(organism)
-                && self.object_in_sight_with_opaque(observer, object, None, opaque_ids)
+                && is_visible(object)
             {
                 later_carried = true;
+            }
+            true
+        };
+        if let Some(cache) = motor_cache {
+            let min_cell = perception_cell(Vec3f::new(
+                obs_pos.x - HEADLESS_VISION_RADIUS,
+                obs_pos.y - HEADLESS_VISION_RADIUS,
+                obs_pos.z - HEADLESS_VISION_RADIUS,
+            ));
+            let max_cell = perception_cell(Vec3f::new(
+                obs_pos.x + HEADLESS_VISION_RADIUS,
+                obs_pos.y + HEADLESS_VISION_RADIUS,
+                obs_pos.z + HEADLESS_VISION_RADIUS,
+            ));
+            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
+            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
+            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
+            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
+                for cx in min_cell.0..=max_cell.0 {
+                    for cy in min_cell.1..=max_cell.1 {
+                        for cz in min_cell.2..=max_cell.2 {
+                            if let Some(ids) = cache.static_object_cells.get(&(cx, cy, cz)) {
+                                for id in ids {
+                                    if let Some(object) = self.objects.get(id) {
+                                        if !inspect_object(object) {
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for id in &cache.dynamic_object_ids {
+                    if let Some(object) = self.objects.get(id) {
+                        if !inspect_object(object) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            } else {
+                for object in self.objects.values() {
+                    if !inspect_object(object) {
+                        return Ok(None);
+                    }
+                }
+            }
+        } else {
+            for object in self.objects.values() {
+                if !inspect_object(object) {
+                    return Ok(None);
+                }
             }
         }
         if target_carried {
@@ -140,16 +199,12 @@ impl HeadlessWorld {
                     }
                 }
             }
-            for &id in &cache.obstacles {
-                if let Some(object) = self.objects.get(&id) {
-                    if !object.consumed && object.kind == WorldObjectKind::Obstacle {
-                        let reach = LOCAL_HORIZON + object.radius + radius + 1e-3;
-                        if (object.position.x - observer.position.x).abs() <= reach
-                            && (object.position.z - observer.position.z).abs() <= reach
-                        {
-                            obstacles.push(object);
-                        }
-                    }
+            for object in cache.local_obstacles(observer.position, LOCAL_HORIZON + radius + 1e-3, self) {
+                let reach = LOCAL_HORIZON + object.radius + radius + 1e-3;
+                if (object.position.x - observer.position.x).abs() <= reach
+                    && (object.position.z - observer.position.z).abs() <= reach
+                {
+                    obstacles.push(object);
                 }
             }
         } else {
@@ -176,13 +231,9 @@ impl HeadlessWorld {
                 let max_x = observer.position.x + reach;
                 let min_z = observer.position.z - reach;
                 let max_z = observer.position.z + reach;
-                terrain
-                    .surface()
-                    .obstacles
-                    .iter()
-                    .filter(|bounds| {
-                        bounds[2] >= min_x && bounds[0] <= max_x && bounds[3] >= min_z && bounds[1] <= max_z
-                    })
+                let mut raw = Vec::new();
+                terrain.surface().collect_obstacles_in_aabb(min_x, max_x, min_z, max_z, &mut raw);
+                raw.into_iter()
                     .map(|bounds| {
                         // Match TerrainSurface::obstacle_at's 2D footprint so
                         // uphill/downhill solid barriers are not missed by flat rays.

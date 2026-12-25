@@ -141,9 +141,10 @@ impl GpuLiveBrainRuntime {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let workers =
-            preparation_worker_count(scheduled_handles.len(), thread::available_parallelism().map_or(1, usize::from));
+        let available_threads = thread::available_parallelism().map_or(1, usize::from);
+        let workers = preparation_worker_count(scheduled_handles.len(), available_threads);
         let audited_cognition = self.uses_audited_cognition();
+        let mut pending_grounded = Vec::with_capacity(if workers > 1 { scheduled_handles.len() } else { 0 });
         let mut captured_rows = Vec::with_capacity(if workers > 1 { scheduled_handles.len() } else { 0 });
         let index_started = self.performance_measurement_enabled.then(Instant::now);
         let perception_index = self.world.build_perception_batch_index()?;
@@ -418,6 +419,15 @@ impl GpuLiveBrainRuntime {
                 continue;
             }
 
+            if workers > 1 {
+                #[cfg(feature = "gpu-tests")]
+                let forced_fail = self.forced_memory_preparation_failures.remove(&raw);
+                #[cfg(not(feature = "gpu-tests"))]
+                let forced_fail = false;
+                pending_grounded.push((raw, handle, world_entity_id, forced_fail));
+                continue;
+            }
+
             let mut stage = "receptors";
             let preparation = (|| -> Result<CapturedLivePreparation, ScaffoldContractError> {
                 #[cfg(feature = "gpu-tests")]
@@ -488,18 +498,108 @@ impl GpuLiveBrainRuntime {
                 })
             })();
             match preparation {
-                Ok(captured) if workers == 1 => {
+                Ok(captured) => {
                     let slot = self.capture_cpu_slot(&captured);
                     let mut outcome = self.cpu_job(&captured, &slot).prepare(measure)?;
                     readmit_preparation(self, &captured, slot, &mut outcome);
                     collect_preparation(self, captured, outcome, &mut collection)?;
                 }
-                Ok(captured) => captured_rows.push(captured),
                 Err(error) => collection.record_failure(self, raw, stage, error),
             }
         }
+        if !pending_grounded.is_empty() {
+            let gp_t0 = measure.then(Instant::now);
+            let gp_workers = preparation_worker_count(pending_grounded.len(), available_threads);
+            let world_ref = &self.world;
+            let residents_ref = &self.residents;
+            let sensor_profile = self.sensor_profile;
+            let perception_index_ref = &perception_index;
+            let staged_results = cpu_preparation::run_parallel_map(
+                &pending_grounded,
+                gp_workers,
+                |&(raw, handle, world_entity_id, forced_fail)| {
+                    if forced_fail {
+                        return (raw, handle, world_entity_id, "receptors", Err(ScaffoldContractError::InvalidMemoryQuery));
+                    }
+                    let mut stage = "receptors";
+                    let res = (|| -> Result<_, ScaffoldContractError> {
+                        let org = world_ref
+                            .organism_registry()
+                            .get(OrganismId(raw))
+                            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                        let resident = residents_ref.get(&raw).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                        let neural_receptors = org.biochemistry().neural_receptor_frame(org.phenotype())?;
+                        if neural_receptors.source_tick != tick_before {
+                            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+                        }
+                        let receptor_effects =
+                            resident.neural_receptors.effects_for(&resident.phenotype, &neural_receptors)?;
+                        stage = "grounded draft";
+                        let staged = world_ref.perception_frame_draft_readonly(
+                            OrganismId(raw),
+                            tick_before,
+                            sensor_profile,
+                            resident.homeostasis,
+                            perception_index_ref,
+                            None,
+                        )?;
+                        Ok((staged, neural_receptors, receptor_effects))
+                    })();
+                    (raw, handle, world_entity_id, stage, res)
+                },
+            );
+            for (raw, handle, world_entity_id, stage, result) in staged_results {
+                match result {
+                    Ok((staged, neural_receptors, receptor_effects)) => {
+                        let (draft, candidate_binding) = self.world.commit_staged_perception_draft(staged);
+                        let resident = self.residents.get(&raw).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                        let draft = match self.semantic_prior.as_mut() {
+                            Some(prior) => match prior.prepare(draft, ExperienceSequenceId(resident.next_sequence)) {
+                                Ok(d) => d,
+                                Err(error) => {
+                                    collection.record_failure(self, raw, "grounded draft", error);
+                                    continue;
+                                }
+                            },
+                            None => draft,
+                        };
+                        let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
+                            &draft,
+                            &resident.language_grounding,
+                        );
+                        captured_rows.push(CapturedLivePreparation {
+                            handle,
+                            world_entity_id,
+                            input: CapturedCpuPreparation {
+                                forecast_enabled: self.candidate_forecasts_enabled,
+                                approximate_cache: (!audited_cognition && alias_evidence.is_empty())
+                                    .then(|| resident.approximate_cache.clone()),
+                                canonical: CanonicalPreparationInput {
+                                    lookahead_enabled: self.candidate_lookahead_enabled,
+                                    alias_evidence,
+                                    draft,
+                                    candidate_binding,
+                                    sequence_id: ExperienceSequenceId(resident.next_sequence),
+                                    homeostasis: resident.homeostasis,
+                                    hysteresis: resident.attention_hysteresis,
+                                    policy: attention_selection_policy_for(&resident.phenotype),
+                                    context_limits:
+                                        alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(
+                                            &resident.phenotype,
+                                        ),
+                                    neural_receptors,
+                                    receptor_effects,
+                                },
+                            },
+                        });
+                    }
+                    Err(error) => collection.record_failure(self, raw, stage, error),
+                }
+            }
+            add_ns(&mut grounded_perc_ns, gp_t0.map_or(0, elapsed_ns));
+        }
         if !captured_rows.is_empty() {
-            let workers = preparation_worker_count(captured_rows.len(), workers);
+            let workers = preparation_worker_count(captured_rows.len(), available_threads);
             let slots: Vec<_> = captured_rows.iter().map(|r| self.capture_cpu_slot(r)).collect();
             let jobs: Vec<_> = captured_rows.iter().zip(&slots).map(|(r, slot)| self.cpu_job(r, slot)).collect();
             let mut outcomes = prepare_cpu_rows(&jobs, workers, measure && workers == 1)?;

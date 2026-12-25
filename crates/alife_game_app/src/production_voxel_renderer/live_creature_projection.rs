@@ -2,7 +2,7 @@
 use super::*;
 use alife_core::Validate;
 
-pub(super) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
+pub(crate) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
     if !world.contains_resource::<LiveBrainPresentationFrameResource>() {
         return;
     }

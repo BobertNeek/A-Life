@@ -995,7 +995,7 @@ impl HeadlessPerceptionTiming {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SightBounds {
+pub(super) struct SightBounds {
     id: WorldEntityId,
     position: Vec3f,
     radius: f32,
@@ -1018,6 +1018,101 @@ impl SightBounds {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct IslandThermalIndex {
+    pub(super) emberstones: Vec<Vec3f>,
+    pub(super) brambles: Vec<([f32; 2], f32)>,
+    pub(super) shade_obstacles: Vec<[f32; 2]>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SpatialCellMap<T> {
+    slots: Vec<Option<((i32, i32, i32), Vec<T>)>>,
+    len: usize,
+}
+
+impl<T> Default for SpatialCellMap<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), len: 0 }
+    }
+}
+
+impl<T> SpatialCellMap<T> {
+    pub(super) fn with_capacity(expected_cells: usize) -> Self {
+        if expected_cells == 0 {
+            return Self::default();
+        }
+        let cap = (expected_cells.saturating_mul(2)).next_power_of_two().max(16);
+        let mut slots = Vec::with_capacity(cap);
+        slots.resize_with(cap, || None);
+        Self { slots, len: 0 }
+    }
+
+    #[inline]
+    fn hash_cell(cell: (i32, i32, i32)) -> usize {
+        let h = (cell.0 as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (cell.1 as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (cell.2 as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = Vec::with_capacity(new_cap);
+        next.resize_with(new_cap, || None);
+        for slot in self.slots.drain(..) {
+            if let Some((key, val)) = slot {
+                let mut idx = Self::hash_cell(key) & mask;
+                while next[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = Some((key, val));
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, key: (i32, i32, i32), value: T) {
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_cell(key) & mask;
+        loop {
+            match &mut self.slots[idx] {
+                Some((existing_key, vec)) if *existing_key == key => {
+                    vec.push(value);
+                    return;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                slot @ None => {
+                    *slot = Some((key, vec![value]));
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &(i32, i32, i32)) -> Option<&[T]> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_cell(*key) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((existing_key, vec)) if existing_key == key => return Some(vec.as_slice()),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+}
+
 /// Immutable lookup built once for one same-snapshot perception batch.
 /// Canonical world sensing assembles the observations from these physical bounds.
 #[derive(Debug, Clone)]
@@ -1025,32 +1120,105 @@ pub struct HeadlessPerceptionBatchIndex {
     world_seed: u64,
     world_tick: Tick,
     object_count: usize,
-    cells: BTreeMap<(i32, i32, i32), Vec<u64>>,
-    opaque_cells: BTreeMap<(i32, i32, i32), Vec<SightBounds>>,
+    cells: SpatialCellMap<u64>,
+    opaque_cells: SpatialCellMap<SightBounds>,
     max_opaque_reach: f32,
     organism_entities: BTreeMap<u64, u64>,
     obstacle_entities: Vec<u64>,
+    obstacle_cells: SpatialCellMap<u64>,
+    max_obstacle_radius: f32,
     max_contact_radius: f32,
     carried_entities: BTreeMap<u64, Vec<u64>>,
     nonvisual_requires_full_scan: bool,
+    thermal_index: IslandThermalIndex,
+}
+
+/// Read-only staged perception draft produced off-world and committed back in
+/// deterministic roster order. Preserves exact tracked-object and utterance state.
+#[derive(Debug, Clone)]
+pub struct StagedPerceptionDraft {
+    pub organism_id: OrganismId,
+    pub draft: PerceptionFrameDraft,
+    pub candidate_binding: Option<GroundedCandidateBinding>,
+    tracked_update: Option<crate::tracked_objects::OrganismTrackedObjects>,
+    delivered_utterances: Vec<(u64, Tick)>,
+}
+
+pub(super) struct ObserverSightCache {
+    eye: Vec3f,
+    max_vertical_reach: f32,
+    opaques: Vec<SightBounds>,
+    boxes: Vec<[f32; 6]>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct HeadlessMotorCache {
     pub(super) obstacles: Vec<u64>,
+    pub(super) static_obstacle_cells: SpatialCellMap<u64>,
+    pub(super) max_obstacle_radius: f32,
     pub(super) hazards: Vec<u64>,
     pub(super) agents: Vec<u64>,
     pub(super) opaque: Vec<u64>,
+    pub(super) static_opaque_cells: SpatialCellMap<SightBounds>,
+    pub(super) max_static_opaque_reach: f32,
+    pub(super) dynamic_opaque_ids: Vec<u64>,
+    pub(super) static_object_cells: SpatialCellMap<u64>,
+    pub(super) dynamic_object_ids: Vec<u64>,
     pub(super) carried: Vec<(u64, u64)>,
+    pub(super) thermal_index: IslandThermalIndex,
 }
 
 impl HeadlessMotorCache {
-    fn refresh_carried(&mut self, objects: &BTreeMap<u64, WorldObject>) {
-        self.carried.clear();
-        for object in objects.values() {
+    pub(super) fn local_obstacles<'a>(
+        &self,
+        center: Vec3f,
+        reach: f32,
+        world: &'a HeadlessWorld,
+    ) -> Vec<&'a WorldObject> {
+        let mut out = Vec::new();
+        if self.max_obstacle_radius.is_finite() && reach.is_finite() {
+            let pad = reach + self.max_obstacle_radius + 1e-3;
+            let min_cell = perception_cell(Vec3f::new(center.x - pad, center.y - pad, center.z - pad));
+            let max_cell = perception_cell(Vec3f::new(center.x + pad, center.y + pad, center.z + pad));
+            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
+            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
+            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
+            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
+                for cx in min_cell.0..=max_cell.0 {
+                    for cy in min_cell.1..=max_cell.1 {
+                        for cz in min_cell.2..=max_cell.2 {
+                            if let Some(ids) = self.static_obstacle_cells.get(&(cx, cy, cz)) {
+                                for id in ids {
+                                    if let Some(object) = world.objects.get(id) {
+                                        if !object.consumed && object.kind == WorldObjectKind::Obstacle {
+                                            out.push(object);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+        for id in &self.obstacles {
+            if let Some(object) = world.objects.get(id) {
+                if !object.consumed && object.kind == WorldObjectKind::Obstacle {
+                    out.push(object);
+                }
+            }
+        }
+        out
+    }
+    fn sync_carried_entity(&mut self, entity: WorldEntityId, objects: &BTreeMap<u64, WorldObject>) {
+        let raw = entity.raw();
+        self.carried.retain(|&(_, object_raw)| object_raw != raw);
+        if let Some(object) = objects.get(&raw) {
             if !object.consumed {
                 if let Some(carrier) = object.carried_by {
-                    self.carried.push((carrier.raw(), object.id.raw()));
+                    let pos = self.carried.partition_point(|&(_, object_raw)| object_raw < raw);
+                    self.carried.insert(pos, (carrier.raw(), raw));
                 }
             }
         }
@@ -2921,20 +3089,38 @@ impl HeadlessWorld {
         Ok(())
     }
     pub fn build_perception_batch_index(&self) -> Result<HeadlessPerceptionBatchIndex, ScaffoldContractError> {
-        let mut cells = BTreeMap::<(i32, i32, i32), Vec<u64>>::new();
-        let mut opaque_cells = BTreeMap::<(i32, i32, i32), Vec<SightBounds>>::new();
+        let expected_cells = (self.objects.len() / 2).max(16);
+        let mut cells = SpatialCellMap::<u64>::with_capacity(expected_cells);
+        let mut opaque_cells = SpatialCellMap::<SightBounds>::with_capacity(expected_cells / 2);
         let mut max_opaque_reach = 0.0_f32;
         let mut organism_entities = BTreeMap::new();
         let mut obstacle_entities = Vec::new();
+        let mut obstacle_cells = SpatialCellMap::<u64>::with_capacity(expected_cells / 2);
+        let mut max_obstacle_radius = 0.0_f32;
         let mut max_contact_radius = HEADLESS_CONTACT_RADIUS;
         let mut carried_entities = BTreeMap::<u64, Vec<u64>>::new();
         let collect_nonvisual_metadata = self.objects.len() > NONVISUAL_SMALL_WORLD_OBJECTS;
         let mut nonvisual_requires_full_scan = !collect_nonvisual_metadata;
+        let mut thermal_index = IslandThermalIndex::default();
         for object in self.objects.values() {
             object.position.validate()?;
+            if object.label.starts_with("island-landmark-volcanic_emberstone-") {
+                thermal_index.emberstones.push(object.position);
+            } else if object.label.starts_with("island-landmark-bramble_thicket-") {
+                thermal_index.brambles.push(([object.position.x, object.position.z], object.radius + 0.6));
+            }
+            if object.kind == WorldObjectKind::Obstacle && object.radius <= 0.44 {
+                thermal_index.shade_obstacles.push([object.position.x, object.position.z]);
+            }
             let cell = perception_cell(object.position);
             if object.kind == WorldObjectKind::Obstacle && !object.consumed {
                 obstacle_entities.push(object.id.raw());
+                obstacle_cells.push(cell, object.id.raw());
+                if object.radius.is_finite() {
+                    max_obstacle_radius = max_obstacle_radius.max(object.radius);
+                } else {
+                    max_obstacle_radius = f32::INFINITY;
+                }
             }
             if object.blocks_sight() {
                 let bounds = object.sight_bounds(self);
@@ -2944,9 +3130,9 @@ impl HeadlessWorld {
                 } else {
                     max_opaque_reach = f32::INFINITY;
                 }
-                opaque_cells.entry(cell).or_default().push(bounds);
+                opaque_cells.push(cell, bounds);
             }
-            cells.entry(cell).or_default().push(object.id.raw());
+            cells.push(cell, object.id.raw());
             if collect_nonvisual_metadata && !object.consumed {
                 max_contact_radius = max_contact_radius
                     .max(self.body_tactile_contact_radius(object))
@@ -2974,9 +3160,12 @@ impl HeadlessWorld {
             max_opaque_reach,
             organism_entities,
             obstacle_entities,
+            obstacle_cells,
+            max_obstacle_radius,
             max_contact_radius,
             carried_entities,
             nonvisual_requires_full_scan,
+            thermal_index,
         })
     }
     pub fn tracked_objects(&self) -> &TrackedObjectRegistry {
@@ -3242,6 +3431,28 @@ impl HeadlessWorld {
         }
         self.organism_registry.replace_existing_validated(replacement).map_err(map_organism_registry_error)?;
         self.prune_ingestion_observations();
+        Ok(())
+    }
+    /// Seals updated brain/memory subsystem digests directly onto an existing
+    /// organism record without cloning the record or pruning unrelated observations.
+    pub fn seal_cognitive_subsystems_in_place(
+        &mut self,
+        organism_id: OrganismId,
+        tick: Tick,
+        brain_digest: [u64; 4],
+        memory_digest: [u64; 4],
+    ) -> Result<(), ScaffoldContractError> {
+        let current = self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+        let world_entity_id = current.world_entity_id();
+        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        if object.id != world_entity_id
+            || object.kind != WorldObjectKind::Agent
+            || object.organism_id != Some(organism_id)
+            || self.labels.get(&object.label) != Some(&world_entity_id)
+        {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        self.organism_registry.seal_cognitive_subsystems(organism_id, tick, brain_digest, memory_digest)?;
         Ok(())
     }
     fn validate_complete_organism_bindings(&self, allow_external_actors: bool) -> Result<(), ScaffoldContractError> {
@@ -3943,6 +4154,46 @@ impl HeadlessWorld {
             Some(timing),
         )
     }
+
+    /// Build one organism's grounded perception draft without mutating the world,
+    /// allowing parallel preparation across organisms followed by deterministic
+    /// roster-order `commit_staged_perception_draft`.
+    pub fn perception_frame_draft_readonly(
+        &self,
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfile,
+        homeostasis: HomeostaticSnapshot,
+        index: &HeadlessPerceptionBatchIndex,
+        timing: Option<&mut HeadlessPerceptionTiming>,
+    ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
+        self.perception_frame_draft_readonly_inner(
+            organism_id,
+            tick,
+            profile,
+            homeostasis,
+            Some(index),
+            None,
+            None,
+            false,
+            timing,
+        )
+    }
+
+    /// Commit per-organism tracked-object and utterance delivery updates produced
+    /// by `perception_frame_draft_readonly` into the authoritative world.
+    pub fn commit_staged_perception_draft(
+        &mut self,
+        staged: StagedPerceptionDraft,
+    ) -> (PerceptionFrameDraft, Option<GroundedCandidateBinding>) {
+        if let Some(tracked) = staged.tracked_update {
+            self.tracked_objects.commit_staged_observer(staged.organism_id, tracked);
+        }
+        for (utterance_id, heard_tick) in staged.delivered_utterances {
+            self.delivered_utterance_ticks.entry((staged.organism_id.raw(), utterance_id)).or_insert(heard_tick);
+        }
+        (staged.draft, staged.candidate_binding)
+    }
     fn perception_frame_draft_with_index(
         &mut self,
         organism_id: OrganismId,
@@ -4032,8 +4283,35 @@ impl HeadlessWorld {
         availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
         coverage: Option<crate::CandidateOpportunityCoveragePlan>,
         maze_heading2346: bool,
-        mut timing: Option<&mut HeadlessPerceptionTiming>,
+        timing: Option<&mut HeadlessPerceptionTiming>,
     ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
+        let staged = self.perception_frame_draft_readonly_inner(
+            organism_id,
+            tick,
+            profile,
+            homeostasis,
+            index,
+            availability,
+            coverage,
+            maze_heading2346,
+            timing,
+        )?;
+        Ok(self.commit_staged_perception_draft(staged))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn perception_frame_draft_readonly_inner(
+        &self,
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfile,
+        homeostasis: HomeostaticSnapshot,
+        index: Option<&HeadlessPerceptionBatchIndex>,
+        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
+        coverage: Option<crate::CandidateOpportunityCoveragePlan>,
+        maze_heading2346: bool,
+        mut timing: Option<&mut HeadlessPerceptionTiming>,
+    ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
         homeostasis.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
         if homeostasis.tick != tick {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -4050,7 +4328,7 @@ impl HeadlessWorld {
                     pose: Pose { translation: report.core_snapshot.observer_position, rotation: Quatf::IDENTITY },
                     velocity: Velocity::ZERO,
                 };
-                PerceptionFrameDraft::new(
+                let draft = PerceptionFrameDraft::new(
                     organism_id,
                     tick,
                     profile,
@@ -4060,40 +4338,54 @@ impl HeadlessWorld {
                     candidates,
                     provenance,
                     Vec::new(),
-                )
-                .map(|draft| (draft, None))
+                )?;
+                Ok(StagedPerceptionDraft {
+                    organism_id,
+                    draft,
+                    candidate_binding: None,
+                    tracked_update: None,
+                    delivered_utterances: Vec::new(),
+                })
             }
             SensorProfile::GroundedObjectSlotsV1
             | SensorProfile::GroundedTerrainVisionV1
             | SensorProfile::GroundedTerrainObjectPortsV2 => {
                 let terrain_vision = profile.has_terrain_vision();
                 let started = timing.as_ref().map(|_| std::time::Instant::now());
-                let snapshot = match (index, terrain_vision) {
+                let (observer_opt, sight_cache, snapshot) = match (index, terrain_vision) {
                     (Some(index), true) => {
                         let observer = self.indexed_agent_for(organism_id, index)?;
-                        self.physical_observation_snapshot_from_objects_indexed(
+                        let cache = self.build_observer_sight_cache(observer, Some(index));
+                        let snapshot = self.physical_observation_snapshot_from_objects_indexed_with_cache(
                             organism_id,
                             tick,
                             observer,
                             self.indexed_nearby_objects(observer, index)?.into_iter(),
                             true,
                             Some(index),
-                        )?
+                            Some(&cache),
+                        )?;
+                        (Some(observer), Some(cache), snapshot)
                     }
                     (None, true) => {
                         let observer = self.agent_for(organism_id)?;
-                        self.physical_observation_snapshot_from_objects(
+                        let cache = self.build_observer_sight_cache(observer, None);
+                        let snapshot = self.physical_observation_snapshot_from_objects_indexed_with_cache(
                             organism_id,
                             tick,
                             observer,
                             self.objects.values(),
                             true,
-                        )?
+                            None,
+                            Some(&cache),
+                        )?;
+                        (Some(observer), Some(cache), snapshot)
                     }
-                    (Some(index), false) => self.physical_observation_snapshot_indexed(organism_id, tick, index)?,
-                    (None, false) => self.physical_observation_snapshot(organism_id, tick)?,
+                    (Some(index), false) => (None, None, self.physical_observation_snapshot_indexed(organism_id, tick, index)?),
+                    (None, false) => (None, None, self.physical_observation_snapshot(organism_id, tick)?),
                 };
-                let mut grounded = GroundedSensorExtractor::extract(&snapshot, &mut self.tracked_objects)?;
+                let (mut grounded, tracked_update) =
+                    GroundedSensorExtractor::extract_staged(&snapshot, &self.tracked_objects)?;
                 let embodiment = self.organism_registry.get(organism_id).map(WorldOrganismRecord::embodiment);
                 if terrain_vision {
                     grounded.calibrate(embodiment)?;
@@ -4212,24 +4504,36 @@ impl HeadlessWorld {
                 }
                 if terrain_vision {
                     let started = timing.as_ref().map(|_| std::time::Instant::now());
-                    let observer = self.agent_for(organism_id)?;
+                    let observer = match observer_opt {
+                        Some(o) => o,
+                        None => self.agent_for(organism_id)?,
+                    };
                     // Occluders are complete, independent of the source query.
-                    // Resolve them once per observer, never once per contact.
+                    // Resolve local spatial obstacles once per observer, never
+                    // scanning every distant island obstacle.
                     let obstacles = match index {
-                        Some(index) => index
-                            .obstacle_entities
-                            .iter()
-                            .map(|id| self.objects.get(id).ok_or(ScaffoldContractError::InvalidPerceptionFrame))
-                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(index) => self.indexed_local_obstacles(
+                            observer.position,
+                            HEADLESS_VISION_RADIUS
+                                .max(index.max_contact_radius)
+                                .max(island_life::PAVILION_HEARTH_WARMTH_RADIUS)
+                                .max(island_life::EMBERSTONE_WARMTH_RADIUS)
+                                .max(island_life::LANTERN_WARMTH_RADIUS),
+                            index,
+                        )?,
                         None => self
                             .objects
                             .values()
                             .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
                             .collect(),
                     };
-                    sensory.channels.visual_affordance = self.terrain_vision_fan_indexed(observer, index);
+                    sensory.channels.visual_affordance = match sight_cache.as_ref() {
+                        Some(cache) => self.terrain_vision_fan_with_cache(observer, cache),
+                        None => self.terrain_vision_fan_indexed(observer, index),
+                    };
                     let vision_gain = embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Vision));
                     scale_sensory_group(&mut sensory.channels.visual_affordance, vision_gain);
+                    let thermal_index = index.map(|index| &index.thermal_index);
                     if let Some(objects) =
                         index.map(|index| self.indexed_nonvisual_objects(observer, index)).transpose()?.flatten()
                     {
@@ -4238,6 +4542,7 @@ impl HeadlessWorld {
                             &mut sensory,
                             objects.into_iter(),
                             &obstacles,
+                            thermal_index,
                         )?;
                     } else {
                         self.grounded_nonvisual_channels_from_objects(
@@ -4245,6 +4550,7 @@ impl HeadlessWorld {
                             &mut sensory,
                             self.objects.values(),
                             &obstacles,
+                            thermal_index,
                         )?;
                     }
                     if let (Some(timing), Some(started)) = (timing, started) {
@@ -4298,9 +4604,12 @@ impl HeadlessWorld {
                 } else {
                     Vec::new()
                 };
+                let mut delivered_utterances = Vec::new();
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
-                    self.delivered_utterance_ticks.entry((organism_id.raw(), token.utterance_id.raw())).or_insert(tick);
+                    if !self.delivered_utterance_ticks.contains_key(&(organism_id.raw(), token.utterance_id.raw())) {
+                        delivered_utterances.push((token.utterance_id.raw(), tick));
+                    }
                     if terrain_vision {
                         token.confidence = Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
                     }
@@ -4367,7 +4676,13 @@ impl HeadlessWorld {
                     Some(receipt) => draft.with_opportunity_coverage(receipt)?,
                     None => draft,
                 };
-                Ok((draft, Some(binding)))
+                Ok(StagedPerceptionDraft {
+                    organism_id,
+                    draft,
+                    candidate_binding: Some(binding),
+                    tracked_update,
+                    delivered_utterances,
+                })
             }
         }
     }
@@ -4423,6 +4738,27 @@ impl HeadlessWorld {
         terrain_vision: bool,
         index: Option<&HeadlessPerceptionBatchIndex>,
     ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
+        self.physical_observation_snapshot_from_objects_indexed_with_cache(
+            organism_id,
+            tick,
+            observer,
+            objects,
+            terrain_vision,
+            index,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn physical_observation_snapshot_from_objects_indexed_with_cache<'a>(
+        &self,
+        organism_id: OrganismId,
+        tick: Tick,
+        observer: &WorldObject,
+        objects: impl Iterator<Item = &'a WorldObject>,
+        terrain_vision: bool,
+        index: Option<&HeadlessPerceptionBatchIndex>,
+        sight_cache: Option<&ObserverSightCache>,
+    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
         let gaze_yaw = observer.body_yaw + observer.head_yaw;
         let observer_pose = Pose {
             translation: observer.position,
@@ -4433,28 +4769,28 @@ impl HeadlessWorld {
             },
         };
         let observer_velocity = Velocity { linear: observer.grounded_physical.velocity, angular: Vec3f::ZERO };
+        let local_contact_obstacles = match index {
+            Some(index) => Some(self.indexed_local_obstacles(
+                observer.position,
+                EAT_RADIUS.max(index.max_contact_radius),
+                index,
+            )?),
+            None => None,
+        };
         let reach_check = |start: Vec3f, end: Vec3f| -> bool {
             if distance(start, end) > EAT_RADIUS {
                 return false;
             }
-            match index {
-                Some(index) => self.solid_segment_clear_from(
-                    start,
-                    end,
-                    None,
-                    index.obstacle_entities.iter().filter_map(|id| self.objects.get(id)),
-                ),
+            match &local_contact_obstacles {
+                Some(obstacles) => self.solid_segment_clear_from(start, end, None, obstacles.iter().copied()),
                 None => self.solid_segment_clear(start, end),
             }
         };
         let tactile_clear = |target_id: WorldEntityId, end: Vec3f| -> bool {
-            match index {
-                Some(index) => self.tactile_segment_clear_from(
-                    observer.position,
-                    end,
-                    Some(target_id),
-                    index.obstacle_entities.iter().filter_map(|id| self.objects.get(id)),
-                ),
+            match &local_contact_obstacles {
+                Some(obstacles) => {
+                    self.tactile_segment_clear_from(observer.position, end, Some(target_id), obstacles.iter().copied())
+                }
                 None => self.tactile_segment_clear_from(observer.position, end, Some(target_id), self.objects.values()),
             }
         };
@@ -4463,7 +4799,11 @@ impl HeadlessWorld {
             .filter_map(|object| {
                 let measured_distance = distance(observer.position, object.position);
                 (measured_distance <= HEADLESS_VISION_RADIUS
-                    && (!terrain_vision || self.object_in_sight_indexed(observer, object, index)))
+                    && (!terrain_vision
+                        || match sight_cache {
+                            Some(cache) => self.object_in_sight_with_cache(observer, object, index, cache),
+                            None => self.object_in_sight_indexed(observer, object, index),
+                        }))
                 .then(|| {
                     let reachable = if terrain_vision || measured_distance <= object.radius {
                         reach_check(observer.position, object.position)
@@ -4526,6 +4866,46 @@ impl HeadlessWorld {
         Ok(snapshot)
     }
 
+    fn indexed_local_obstacles<'a>(
+        &'a self,
+        center: Vec3f,
+        reach: f32,
+        index: &HeadlessPerceptionBatchIndex,
+    ) -> Result<Vec<&'a WorldObject>, ScaffoldContractError> {
+        let mut out = Vec::new();
+        if index.max_obstacle_radius.is_finite() && reach.is_finite() {
+            let pad = reach + index.max_obstacle_radius + 1e-3;
+            let min_cell = perception_cell(Vec3f::new(center.x - pad, center.y - pad, center.z - pad));
+            let max_cell = perception_cell(Vec3f::new(center.x + pad, center.y + pad, center.z + pad));
+            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
+            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
+            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
+            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
+                for cx in min_cell.0..=max_cell.0 {
+                    for cy in min_cell.1..=max_cell.1 {
+                        for cz in min_cell.2..=max_cell.2 {
+                            if let Some(ids) = index.obstacle_cells.get(&(cx, cy, cz)) {
+                                for id in ids {
+                                    let object = self
+                                        .objects
+                                        .get(id)
+                                        .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+                                    out.push(object);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        index
+            .obstacle_entities
+            .iter()
+            .map(|id| self.objects.get(id).ok_or(ScaffoldContractError::InvalidPerceptionFrame))
+            .collect()
+    }
+
     /// Two local samples of four physical odor bands. No source identity,
     /// object kind, exact bearing, or target is returned to cognition.
     fn grounded_nonvisual_channels_from_objects<'a>(
@@ -4534,6 +4914,7 @@ impl HeadlessWorld {
         sensory: &mut SensorySnapshot,
         objects: impl Iterator<Item = &'a WorldObject>,
         obstacles: &[&WorldObject],
+        thermal_index: Option<&IslandThermalIndex>,
     ) -> Result<(), ScaffoldContractError> {
         let record = observer.organism_id.and_then(|id| self.organism_registry.get(id));
         let gain = |capability| record.map_or(1.0, |record| record.embodiment().sensor_gain(capability));
@@ -4641,7 +5022,7 @@ impl HeadlessWorld {
                     }
                 }
             }
-            if let Some(site) = self.island_thermal_site(observer.position) {
+            if let Some(site) = self.island_thermal_site_cached(observer.position, thermal_index) {
                 if site.hot_spring {
                     sensory.channels.tactile_contact[3] = sensory.channels.tactile_contact[3].max(0.65);
                 }
@@ -4756,6 +5137,404 @@ impl HeadlessWorld {
         self.first_sight_hit_with_surface_inner(eye, direction, range, observer.id, Some(target.id), index, opaque_ids)
             .map(|(hit, _)| hit)
             .is_none_or(|hit| hit >= range - target.radius * 0.25)
+    }
+
+    fn build_observer_sight_cache(
+        &self,
+        observer: &WorldObject,
+        index: Option<&HeadlessPerceptionBatchIndex>,
+    ) -> ObserverSightCache {
+        let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
+        let max_vertical_reach = HEADLESS_VISION_RADIUS + 4.0;
+        let (min_x, max_x) = (eye.x - HEADLESS_VISION_RADIUS - 1e-4, eye.x + HEADLESS_VISION_RADIUS + 1e-4);
+        let (min_z, max_z) = (eye.z - HEADLESS_VISION_RADIUS - 1e-4, eye.z + HEADLESS_VISION_RADIUS + 1e-4);
+        let mut opaques = Vec::new();
+        let mut used_index = false;
+        if let Some(index) = index {
+            if index.max_opaque_reach.is_finite() {
+                let pad_xz = HEADLESS_VISION_RADIUS + index.max_opaque_reach;
+                let pad_y = max_vertical_reach + index.max_opaque_reach;
+                let min_cell = perception_cell(Vec3f::new(eye.x - pad_xz, eye.y - pad_y, eye.z - pad_xz));
+                let max_cell = perception_cell(Vec3f::new(eye.x + pad_xz, eye.y + pad_y, eye.z + pad_xz));
+                let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
+                let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
+                let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
+                if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
+                    used_index = true;
+                    for cx in min_cell.0..=max_cell.0 {
+                        for cy in min_cell.1..=max_cell.1 {
+                            for cz in min_cell.2..=max_cell.2 {
+                                if let Some(occluders) = index.opaque_cells.get(&(cx, cy, cz)) {
+                                    for occluder in occluders {
+                                        if occluder.id == observer.id {
+                                            continue;
+                                        }
+                                        let p = occluder.position;
+                                        let r = occluder.radius;
+                                        if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                                            continue;
+                                        }
+                                        opaques.push(*occluder);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !used_index {
+            for object in self.objects.values() {
+                if object.id == observer.id || !object.blocks_sight() {
+                    continue;
+                }
+                let p = object.position;
+                let r = object.radius;
+                if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                    continue;
+                }
+                opaques.push(object.sight_bounds(self));
+            }
+        }
+        let mut boxes = Vec::new();
+        if let Some(terrain) = self.terrain.as_ref() {
+            terrain.surface().collect_obstacles_in_aabb(min_x, max_x, min_z, max_z, &mut boxes);
+        }
+        ObserverSightCache { eye, max_vertical_reach, opaques, boxes }
+    }
+
+    pub(super) fn build_observer_sight_cache_from_motor(
+        &self,
+        observer: &WorldObject,
+        cache: &HeadlessMotorCache,
+    ) -> ObserverSightCache {
+        let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
+        let max_vertical_reach = HEADLESS_VISION_RADIUS + 4.0;
+        let (min_x, max_x) = (eye.x - HEADLESS_VISION_RADIUS - 1e-4, eye.x + HEADLESS_VISION_RADIUS + 1e-4);
+        let (min_z, max_z) = (eye.z - HEADLESS_VISION_RADIUS - 1e-4, eye.z + HEADLESS_VISION_RADIUS + 1e-4);
+        let mut opaques = Vec::new();
+        let mut used_static_cells = false;
+        if cache.max_static_opaque_reach.is_finite() {
+            let pad_xz = HEADLESS_VISION_RADIUS + cache.max_static_opaque_reach;
+            let pad_y = max_vertical_reach + cache.max_static_opaque_reach;
+            let min_cell = perception_cell(Vec3f::new(eye.x - pad_xz, eye.y - pad_y, eye.z - pad_xz));
+            let max_cell = perception_cell(Vec3f::new(eye.x + pad_xz, eye.y + pad_y, eye.z + pad_xz));
+            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
+            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
+            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
+            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
+                used_static_cells = true;
+                for cx in min_cell.0..=max_cell.0 {
+                    for cy in min_cell.1..=max_cell.1 {
+                        for cz in min_cell.2..=max_cell.2 {
+                            if let Some(occluders) = cache.static_opaque_cells.get(&(cx, cy, cz)) {
+                                for occluder in occluders {
+                                    if occluder.id == observer.id {
+                                        continue;
+                                    }
+                                    let p = occluder.position;
+                                    let r = occluder.radius;
+                                    if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                                        continue;
+                                    }
+                                    opaques.push(*occluder);
+                                }
+                            }
+                        }
+                    }
+                }
+                for id in &cache.dynamic_opaque_ids {
+                    let Some(object) = self.objects.get(id) else { continue };
+                    if object.id == observer.id || !object.blocks_sight() {
+                        continue;
+                    }
+                    let p = object.position;
+                    let r = object.radius;
+                    if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                        continue;
+                    }
+                    opaques.push(object.sight_bounds(self));
+                }
+            }
+        }
+        if !used_static_cells {
+            for id in &cache.opaque {
+                let Some(object) = self.objects.get(id) else { continue };
+                if object.id == observer.id || !object.blocks_sight() {
+                    continue;
+                }
+                let p = object.position;
+                let r = object.radius;
+                if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                    continue;
+                }
+                opaques.push(object.sight_bounds(self));
+            }
+        }
+        let mut boxes = Vec::new();
+        if let Some(terrain) = self.terrain.as_ref() {
+            terrain.surface().collect_obstacles_in_aabb(min_x, max_x, min_z, max_z, &mut boxes);
+        }
+        ObserverSightCache { eye, max_vertical_reach, opaques, boxes }
+    }
+
+    pub(super) fn object_in_sight_with_cache(
+        &self,
+        observer: &WorldObject,
+        target: &WorldObject,
+        index: Option<&HeadlessPerceptionBatchIndex>,
+        cache: &ObserverSightCache,
+    ) -> bool {
+        let relative = subtract(target.position, observer.position);
+        if relative.x != 0.0 || relative.z != 0.0 {
+            let bearing = relative.z.atan2(relative.x);
+            let gaze = observer.body_yaw + observer.head_yaw;
+            let angular_delta =
+                (bearing - gaze + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            if angular_delta.abs() > VISION_HALF_ANGLE {
+                return false;
+            }
+        }
+        let eye = cache.eye;
+        let target_point = Vec3f::new(
+            target.position.x,
+            target.position.y + target.sight_bounds(self).sample_height(),
+            target.position.z,
+        );
+        if (target_point.y - eye.y).abs() > cache.max_vertical_reach {
+            return self.object_in_sight_indexed(observer, target, index);
+        }
+        let to_target = subtract(target_point, eye);
+        let range = distance(eye, target_point);
+        if range <= target.radius {
+            return true;
+        }
+        let direction = scale(to_target, 1.0 / range);
+        let cutoff = range - target.radius * 0.25;
+        let end_x = eye.x + direction.x * range;
+        let end_z = eye.z + direction.z * range;
+        let min_x = eye.x.min(end_x) - 1e-4;
+        let max_x = eye.x.max(end_x) + 1e-4;
+        let min_z = eye.z.min(end_z) - 1e-4;
+        let max_z = eye.z.max(end_z) + 1e-4;
+        let mut nearest = range;
+        for occluder in &cache.opaques {
+            if occluder.id == target.id {
+                continue;
+            }
+            let p = occluder.position;
+            let r = occluder.radius;
+            if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                continue;
+            }
+            if let Some(hit) = occluder.hit(eye, direction, nearest) {
+                if hit < cutoff {
+                    return false;
+                }
+                nearest = hit;
+            }
+        }
+        for &bounds in &cache.boxes {
+            if bounds[2] < min_x || bounds[0] > max_x || bounds[3] < min_z || bounds[1] > max_z {
+                continue;
+            }
+            if let Some(hit) = sight_box_hit(eye, direction, bounds, nearest) {
+                if hit < cutoff {
+                    return false;
+                }
+                nearest = hit;
+            }
+        }
+        let mut previous = 0.0_f32;
+        let mut distance_along = 0.25_f32.min(nearest);
+        loop {
+            if previous >= cutoff {
+                return true;
+            }
+            let point = add(eye, scale(direction, distance_along));
+            let ground = self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+            if ground.is_some_and(|height| point.y <= height) {
+                if distance_along < cutoff {
+                    return false;
+                }
+                let mut low = previous;
+                let mut high = distance_along;
+                for _ in 0..8 {
+                    let middle = (low + high) * 0.5;
+                    let point = add(eye, scale(direction, middle));
+                    let surface =
+                        self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+                    if surface.is_some_and(|height| point.y <= height) {
+                        high = middle;
+                    } else {
+                        low = middle;
+                    }
+                }
+                return high >= cutoff;
+            }
+            if distance_along >= nearest {
+                return true;
+            }
+            previous = distance_along;
+            distance_along = (distance_along + 0.25).min(nearest);
+        }
+    }
+
+    fn terrain_vision_fan_with_cache(
+        &self,
+        observer: &WorldObject,
+        cache: &ObserverSightCache,
+    ) -> [f32; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT] {
+        let mut rays = [1.0; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT];
+        let eye = cache.eye;
+        let terrain_ref = self.terrain.as_ref();
+        let mut ray_opaques: Vec<SightBounds> = Vec::with_capacity(16);
+        let mut ray_boxes: Vec<[f32; 6]> = Vec::with_capacity(8);
+        for (ray_index, range) in rays.iter_mut().enumerate() {
+            let fraction = ray_index as f32 / (SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT - 1) as f32;
+            let yaw = observer.body_yaw + observer.head_yaw + (2.0 * fraction - 1.0) * VISION_HALF_ANGLE;
+            let (dz, dx) = yaw.sin_cos();
+            let end_x = eye.x + dx * HEADLESS_VISION_RADIUS;
+            let end_z = eye.z + dz * HEADLESS_VISION_RADIUS;
+            let min_x = eye.x.min(end_x) - 1e-4;
+            let max_x = eye.x.max(end_x) + 1e-4;
+            let min_z = eye.z.min(end_z) - 1e-4;
+            let max_z = eye.z.max(end_z) + 1e-4;
+            ray_opaques.clear();
+            for occluder in &cache.opaques {
+                let p = occluder.position;
+                let r = occluder.radius;
+                if p.x + r >= min_x && p.x - r <= max_x && p.z + r >= min_z && p.z - r <= max_z {
+                    ray_opaques.push(*occluder);
+                }
+            }
+            ray_boxes.clear();
+            for &bounds in &cache.boxes {
+                if bounds[2] >= min_x && bounds[0] <= max_x && bounds[3] >= min_z && bounds[1] <= max_z {
+                    ray_boxes.push(bounds);
+                }
+            }
+
+            // Primary ray: exact nearest hit across opaque objects, terrain boxes, and ground.
+            let direction = normalize(Vec3f::new(dx, VISION_RAY_PITCH, dz));
+            let mut nearest = HEADLESS_VISION_RADIUS;
+            let mut found = false;
+            for occluder in &ray_opaques {
+                if let Some(hit) = occluder.hit(eye, direction, nearest) {
+                    nearest = hit;
+                    found = true;
+                }
+            }
+            for &bounds in &ray_boxes {
+                if let Some(hit) = sight_box_hit(eye, direction, bounds, nearest) {
+                    nearest = hit;
+                    found = true;
+                }
+            }
+            let mut previous = 0.0_f32;
+            let mut distance_along = 0.25_f32.min(nearest);
+            loop {
+                let point = add(eye, scale(direction, distance_along));
+                let ground = terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+                if ground.is_some_and(|height| point.y <= height) {
+                    let mut low = previous;
+                    let mut high = distance_along;
+                    for _ in 0..8 {
+                        let middle = (low + high) * 0.5;
+                        let point = add(eye, scale(direction, middle));
+                        let surface = terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+                        if surface.is_some_and(|height| point.y <= height) {
+                            high = middle;
+                        } else {
+                            low = middle;
+                        }
+                    }
+                    nearest = high;
+                    found = true;
+                    break;
+                }
+                if distance_along >= nearest {
+                    break;
+                }
+                previous = distance_along;
+                distance_along = (distance_along + 0.25).min(nearest);
+            }
+            if found {
+                *range = (nearest / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0);
+            }
+
+            // Supplemental downward rays only tighten `*range` when an opaque object or
+            // terrain box beats the ground along the same ray. When no solid object/box
+            // hits closer than `*range`, the terrain heightfield march cannot change `*range`.
+            if !ray_opaques.is_empty() || !ray_boxes.is_empty() {
+                for pitch in VISION_LOWER_RAY_PITCHES {
+                    let direction = normalize(Vec3f::new(dx, pitch, dz));
+                    let mut solid_nearest = HEADLESS_VISION_RADIUS;
+                    let mut hit_solid = false;
+                    for occluder in &ray_opaques {
+                        if let Some(hit) = occluder.hit(eye, direction, solid_nearest) {
+                            solid_nearest = hit;
+                            hit_solid = true;
+                        }
+                    }
+                    for &bounds in &ray_boxes {
+                        if let Some(hit) = sight_box_hit(eye, direction, bounds, solid_nearest) {
+                            solid_nearest = hit;
+                            hit_solid = true;
+                        }
+                    }
+                    if !hit_solid {
+                        continue;
+                    }
+                    let candidate_norm = (solid_nearest / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0);
+                    if candidate_norm >= *range {
+                        continue;
+                    }
+                    let mut distance_along = 0.25_f32.min(solid_nearest);
+                    let mut occluded_by_ground = false;
+                    loop {
+                        let point = add(eye, scale(direction, distance_along));
+                        let ground =
+                            terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+                        if ground.is_some_and(|height| point.y <= height) {
+                            occluded_by_ground = true;
+                            break;
+                        }
+                        if distance_along >= solid_nearest {
+                            break;
+                        }
+                        distance_along = (distance_along + 0.25).min(solid_nearest);
+                    }
+                    if !occluded_by_ground {
+                        *range = range.min(candidate_norm);
+                    }
+                }
+            }
+
+            if let Some(terrain) = terrain_ref {
+                let surface = terrain.surface();
+                let limits = terrain.limits();
+                let max_d = *range * HEADLESS_VISION_RADIUS;
+                let mut d = 0.25_f32;
+                while d <= max_d {
+                    let px = observer.position.x + dx * d;
+                    let pz = observer.position.z + dz * d;
+                    let impassable = match surface.sample(px, pz) {
+                        None => true,
+                        Some((h, g)) => {
+                            surface.water_level.is_some_and(|w| h < w - limits.max_wading_depth)
+                                || g[0].hypot(g[1]) > limits.max_slope
+                        }
+                    };
+                    if impassable {
+                        *range = range.min((d / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
+                        break;
+                    }
+                    d += 0.25;
+                }
+            }
+        }
+        rays
     }
 
     /// Terrain vision uses the 16 visual lanes as a
@@ -5286,13 +6065,52 @@ impl HeadlessWorld {
     #[doc(hidden)]
     pub fn begin_registered_motor_batch(&mut self) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
         self.validate_organism_bindings()?;
-        let mut cache = HeadlessMotorCache::default();
+        let expected_cells = (self.objects.len() / 4).max(16);
+        let mut cache = HeadlessMotorCache {
+            static_obstacle_cells: SpatialCellMap::with_capacity(expected_cells),
+            static_opaque_cells: SpatialCellMap::with_capacity(expected_cells),
+            static_object_cells: SpatialCellMap::with_capacity(expected_cells),
+            ..HeadlessMotorCache::default()
+        };
         for object in self.objects.values() {
+            if object.label.starts_with("island-landmark-volcanic_emberstone-") {
+                cache.thermal_index.emberstones.push(object.position);
+            } else if object.label.starts_with("island-landmark-bramble_thicket-") {
+                cache.thermal_index.brambles.push(([object.position.x, object.position.z], object.radius + 0.6));
+            }
+            if object.kind == WorldObjectKind::Obstacle && object.radius <= 0.44 {
+                cache.thermal_index.shade_obstacles.push([object.position.x, object.position.z]);
+            }
             if object.consumed {
                 continue;
             }
+            let is_static_obstacle = object.kind == WorldObjectKind::Obstacle && object.carried_by.is_none();
+            let cell = if is_static_obstacle { Some(perception_cell(object.position)) } else { None };
             if object.blocks_sight() {
                 cache.opaque.push(object.id.raw());
+                if let Some(cell) = cell {
+                    let bounds = object.sight_bounds(self);
+                    let reach = object.radius.max(2.0 * bounds.sample_height() + object.radius);
+                    if reach.is_finite() {
+                        cache.max_static_opaque_reach = cache.max_static_opaque_reach.max(reach);
+                    } else {
+                        cache.max_static_opaque_reach = f32::INFINITY;
+                    }
+                    cache.static_opaque_cells.push(cell, bounds);
+                } else {
+                    cache.dynamic_opaque_ids.push(object.id.raw());
+                }
+            }
+            if let Some(cell) = cell {
+                cache.static_object_cells.push(cell, object.id.raw());
+                cache.static_obstacle_cells.push(cell, object.id.raw());
+                if object.radius.is_finite() {
+                    cache.max_obstacle_radius = cache.max_obstacle_radius.max(object.radius);
+                } else {
+                    cache.max_obstacle_radius = f32::INFINITY;
+                }
+            } else {
+                cache.dynamic_object_ids.push(object.id.raw());
             }
             if let Some(carrier) = object.carried_by {
                 cache.carried.push((carrier.raw(), object.id.raw()));
@@ -5536,10 +6354,13 @@ impl HeadlessWorld {
                 }
             }
             if let Some(cache) = motor_cache.as_deref_mut() {
-                if !result.grip_transfers.is_empty()
-                    || matches!(action_kind, HeadlessAction::Grab | HeadlessAction::Eat)
-                {
-                    cache.refresh_carried(&self.objects);
+                for transfer in &result.grip_transfers {
+                    cache.sync_carried_entity(transfer.object, &self.objects);
+                }
+                if action_kind == HeadlessAction::Eat && result.execution.succeeded {
+                    if let Some(target) = result.execution.physical.target_entity {
+                        cache.sync_carried_entity(target, &self.objects);
+                    }
                 }
             }
             if let Some((_, objects)) = novelty {
@@ -5662,8 +6483,13 @@ impl HeadlessWorld {
                 .iter()
                 .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
                 .all(|(_, result, _)| result.execution.succeeded);
-        let island =
-            self.island_body_interval_with_sync(bundle.organism_id, final_position, body_event, stationary_and_quiet);
+        let island = self.island_body_interval_with_sync_cached(
+            bundle.organism_id,
+            final_position,
+            body_event,
+            stationary_and_quiet,
+            motor_cache.as_deref(),
+        );
         let mut body_event = island.body_event;
         let rest_suppressed = pre_island_rest_incompatible || body_event.damage > 0.0;
         if rest_suppressed {
@@ -7606,11 +8432,10 @@ impl HeadlessWorld {
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Option<WorldEntityId> {
         if let Some(cache) = motor_cache {
+            let reach = distance(start, end) + body_radius;
             cache
-                .obstacles
-                .iter()
-                .filter_map(|id| self.objects.get(id))
-                .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
+                .local_obstacles(start, reach, self)
+                .into_iter()
                 .filter_map(|object| {
                     motion_sphere_entry(start, end, object.position, object.radius + body_radius)
                         .map(|entry| (entry, object.id))
@@ -7654,12 +8479,9 @@ impl HeadlessWorld {
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> bool {
         if let Some(cache) = motor_cache {
-            self.solid_segment_clear_from(
-                start,
-                end,
-                None,
-                cache.obstacles.iter().filter_map(|id| self.objects.get(id)),
-            )
+            let reach = distance(start, end);
+            let local = cache.local_obstacles(start, reach, self);
+            self.solid_segment_clear_from(start, end, None, local.into_iter())
         } else {
             self.solid_segment_clear(start, end)
         }
@@ -7671,18 +8493,66 @@ impl HeadlessWorld {
         carried_radius: f32,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> bool {
-        let boxes = self.terrain.iter().flat_map(|terrain| terrain.surface().obstacles.iter());
-        if let Some(cache) = motor_cache {
-            carried_segment_clear_among(
-                start,
-                end,
-                carried_radius,
-                cache.obstacles.iter().filter_map(|id| self.objects.get(id)),
-                boxes,
-            )
-        } else {
-            carried_segment_clear_among(start, end, carried_radius, self.objects.values(), boxes)
+        if !carried_radius.is_finite() || carried_radius < 0.0 {
+            return false;
         }
+        let length = distance(start, end);
+        if !length.is_finite() {
+            return false;
+        }
+        let obstacle_blocked = |object: &WorldObject| {
+            object.kind == WorldObjectKind::Obstacle
+                && !object.consumed
+                && (object.blocks_segment(start, end)
+                    || (carried_radius > 0.0
+                        && motion_sphere_entry(start, end, object.position, object.radius + carried_radius).is_some()))
+        };
+        let blocked = if let Some(cache) = motor_cache {
+            cache.local_obstacles(start, length + carried_radius, self).into_iter().any(obstacle_blocked)
+        } else {
+            self.objects.values().any(obstacle_blocked)
+        };
+        if blocked {
+            return false;
+        }
+        let Some(terrain) = self.terrain.as_ref() else {
+            return true;
+        };
+        let pad = carried_radius + 1e-4;
+        let min_x = start.x.min(end.x) - pad;
+        let max_x = start.x.max(end.x) + pad;
+        let min_z = start.z.min(end.z) - pad;
+        let max_z = start.z.max(end.z) + pad;
+        let direction = if length > f32::EPSILON { scale(subtract(end, start), length.recip()) } else { Vec3f::ZERO };
+        !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
+            if sight_box_hit(start, direction, bounds, length).is_some() {
+                return true;
+            }
+            if carried_radius == 0.0 {
+                return false;
+            }
+            let expanded = [
+                bounds[0] - carried_radius,
+                bounds[1] - carried_radius,
+                bounds[2] + carried_radius,
+                bounds[3] + carried_radius,
+                bounds[4] - carried_radius,
+                bounds[5] + carried_radius,
+            ];
+            if sight_box_hit(start, Vec3f::ZERO, expanded, 0.0).is_none() {
+                return sight_box_hit(start, direction, expanded, length).is_some();
+            }
+            if length <= f32::EPSILON {
+                return true;
+            }
+            let cx = start.x.clamp(bounds[0], bounds[2]);
+            let cy = start.y.clamp(bounds[4], bounds[5]);
+            let cz = start.z.clamp(bounds[1], bounds[3]);
+            let dot = (f64::from(start.x) - f64::from(cx)) * (f64::from(end.x) - f64::from(start.x))
+                + (f64::from(start.y) - f64::from(cy)) * (f64::from(end.y) - f64::from(start.y))
+                + (f64::from(start.z) - f64::from(cz)) * (f64::from(end.z) - f64::from(start.z));
+            !(dot > 0.0 && box_distance_squared(end, bounds) > box_distance_squared(start, bounds))
+        })
     }
     fn carried_static_pose_clear(&self, previous_grip: Vec3f, next_grip: Vec3f, carried_radius: f32) -> bool {
         if !carried_radius.is_finite() || carried_radius < 0.0 {
@@ -7706,19 +8576,26 @@ impl HeadlessWorld {
         if obstacle_blocked {
             return false;
         }
+        let pad = carried_radius + 1e-4;
         !self.terrain.as_ref().is_some_and(|terrain| {
-            terrain.surface().obstacles.iter().any(|bounds| {
-                if sight_box_hit(next_grip, Vec3f::ZERO, *bounds, 0.0).is_some() {
-                    return true;
-                }
-                if carried_radius == 0.0 {
-                    return false;
-                }
-                let radius_squared = f64::from(carried_radius).powi(2);
-                let previous = box_distance_squared(previous_grip, *bounds);
-                let next = box_distance_squared(next_grip, *bounds);
-                next <= radius_squared && (previous > radius_squared || next < previous)
-            })
+            terrain.surface().any_obstacle_in_aabb_matching(
+                next_grip.x - pad,
+                next_grip.x + pad,
+                next_grip.z - pad,
+                next_grip.z + pad,
+                |bounds| {
+                    if sight_box_hit(next_grip, Vec3f::ZERO, bounds, 0.0).is_some() {
+                        return true;
+                    }
+                    if carried_radius == 0.0 {
+                        return false;
+                    }
+                    let radius_squared = f64::from(carried_radius).powi(2);
+                    let previous = box_distance_squared(previous_grip, bounds);
+                    let next = box_distance_squared(next_grip, bounds);
+                    next <= radius_squared && (previous > radius_squared || next < previous)
+                },
+            )
         })
     }
     // Touch occlusion uses actual geometry, not the broad action-reach
@@ -7738,28 +8615,56 @@ impl HeadlessWorld {
         }) {
             return false;
         }
-        solid_segment_clear_among(
-            start,
-            end,
-            ignored,
-            std::iter::empty::<&WorldObject>(),
-            self.terrain.iter().flat_map(|terrain| terrain.surface().obstacles.iter()),
-        )
+        let Some(terrain) = self.terrain.as_ref() else {
+            return true;
+        };
+        let min_x = start.x.min(end.x) - 1e-4;
+        let max_x = start.x.max(end.x) + 1e-4;
+        let min_z = start.z.min(end.z) - 1e-4;
+        let max_z = start.z.max(end.z) + 1e-4;
+        let length = distance(start, end);
+        if length <= f32::EPSILON {
+            return !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
+                sight_box_hit(start, Vec3f::ZERO, bounds, 0.0).is_some()
+            });
+        }
+        let direction = scale(subtract(end, start), 1.0 / length);
+        !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
+            sight_box_hit(start, direction, bounds, length).is_some()
+        })
     }
     fn solid_segment_clear_from<'a>(
         &self,
         start: Vec3f,
         end: Vec3f,
         ignored: Option<WorldEntityId>,
-        obstacles: impl Iterator<Item = &'a WorldObject>,
+        mut obstacles: impl Iterator<Item = &'a WorldObject>,
     ) -> bool {
-        solid_segment_clear_among(
-            start,
-            end,
-            ignored,
-            obstacles,
-            self.terrain.iter().flat_map(|terrain| terrain.surface().obstacles.iter()),
-        )
+        if obstacles.any(|object| {
+            Some(object.id) != ignored
+                && object.kind == WorldObjectKind::Obstacle
+                && !object.consumed
+                && object.blocks_segment(start, end)
+        }) {
+            return false;
+        }
+        let Some(terrain) = self.terrain.as_ref() else {
+            return true;
+        };
+        let min_x = start.x.min(end.x) - 1e-4;
+        let max_x = start.x.max(end.x) + 1e-4;
+        let min_z = start.z.min(end.z) - 1e-4;
+        let max_z = start.z.max(end.z) + 1e-4;
+        let length = distance(start, end);
+        if length <= f32::EPSILON {
+            return !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
+                sight_box_hit(start, Vec3f::ZERO, bounds, 0.0).is_some()
+            });
+        }
+        let direction = scale(subtract(end, start), 1.0 / length);
+        !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
+            sight_box_hit(start, direction, bounds, length).is_some()
+        })
     }
 
     /// Reuse the endpoint hazard scan for peer overlap, including stationary
@@ -7822,12 +8727,10 @@ impl HeadlessWorld {
                         self.organism_registry.get(id).is_none_or(|record| record.lifecycle().is_alive())
                     })
                     && distance(position, object.position) <= EAT_RADIUS
-                    && self.solid_segment_clear_from(
-                        position,
-                        object.position,
-                        None,
-                        cache.obstacles.iter().filter_map(|oid| self.objects.get(oid)),
-                    );
+                    && {
+                        let local = cache.local_obstacles(position, EAT_RADIUS, self);
+                        self.solid_segment_clear_from(position, object.position, None, local.into_iter())
+                    };
             }
         } else {
             for object in self.objects.values() {
@@ -9286,63 +10189,6 @@ fn box_distance_squared(point: Vec3f, bounds: [f32; 6]) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
-fn carried_segment_clear_among<'a, 'b>(
-    start: Vec3f,
-    end: Vec3f,
-    carried_radius: f32,
-    mut obstacles: impl Iterator<Item = &'a WorldObject>,
-    mut boxes: impl Iterator<Item = &'b [f32; 6]>,
-) -> bool {
-    if !carried_radius.is_finite() || carried_radius < 0.0 {
-        return false;
-    }
-    let length = distance(start, end);
-    if !length.is_finite() {
-        return false;
-    }
-    if obstacles.any(|object| {
-        object.kind == WorldObjectKind::Obstacle
-            && !object.consumed
-            && (object.blocks_segment(start, end)
-                || (carried_radius > 0.0
-                    && motion_sphere_entry(start, end, object.position, object.radius + carried_radius).is_some()))
-    }) {
-        return false;
-    }
-    let direction = if length > f32::EPSILON { scale(subtract(end, start), length.recip()) } else { Vec3f::ZERO };
-    !boxes.any(|bounds| {
-        if sight_box_hit(start, direction, *bounds, length).is_some() {
-            return true;
-        }
-        if carried_radius == 0.0 {
-            return false;
-        }
-        let expanded = [
-            bounds[0] - carried_radius,
-            bounds[1] - carried_radius,
-            bounds[2] + carried_radius,
-            bounds[3] + carried_radius,
-            bounds[4] - carried_radius,
-            bounds[5] + carried_radius,
-        ];
-        if sight_box_hit(start, Vec3f::ZERO, expanded, 0.0).is_none() {
-            return sight_box_hit(start, direction, expanded, length).is_some();
-        }
-        // Start is already inside the carried buffer (e.g. legacy hold or large
-        // contact-radius pickup): permit only strictly outward escape from the AABB.
-        if length <= f32::EPSILON {
-            return true;
-        }
-        let cx = start.x.clamp(bounds[0], bounds[2]);
-        let cy = start.y.clamp(bounds[4], bounds[5]);
-        let cz = start.z.clamp(bounds[1], bounds[3]);
-        let dot = (f64::from(start.x) - f64::from(cx)) * (f64::from(end.x) - f64::from(start.x))
-            + (f64::from(start.y) - f64::from(cy)) * (f64::from(end.y) - f64::from(start.y))
-            + (f64::from(start.z) - f64::from(cz)) * (f64::from(end.z) - f64::from(start.z));
-        !(dot > 0.0 && box_distance_squared(end, *bounds) > box_distance_squared(start, *bounds))
-    })
-}
-
 fn closest_point_on_segment(point: Vec3f, start: Vec3f, end: Vec3f) -> Vec3f {
     let segment = subtract(end, start);
     let segment_length_squared = segment.x * segment.x + segment.y * segment.y + segment.z * segment.z;
@@ -10789,6 +11635,187 @@ mod eat_possession_tests {
         assert_eq!(meal.grip_transfers.len(), 2);
         assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
         assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
+    }
+
+    #[test]
+    fn cached_terrain_vision_visibility_and_readonly_perception_match_naive_bit_exact() {
+        for (label, terrain) in [("island-v1", crate::island_terrain()), ("island-v2", crate::island_v2_terrain())] {
+            let mut builder = HeadlessScenarioBuilder::new(88421);
+            let positions = [
+                (OrganismId(1), Vec3f::new(88.0, 0.0, 182.0), 0.35_f32),
+                (OrganismId(2), Vec3f::new(93.5, 0.0, 184.0), -1.10_f32),
+                (OrganismId(3), Vec3f::new(97.0, 0.0, 188.5), 2.40_f32),
+            ];
+            for (i, &(oid, pos, _)) in positions.iter().enumerate() {
+                builder = builder.agent(&format!("a{i}"), oid, pos);
+            }
+            for i in 0..8 {
+                let x = 89.0 + (i as f32) * 1.1;
+                let z = 181.5 + ((i % 3) as f32) * 2.2;
+                builder = builder.food(&format!("f{i}"), Vec3f::new(x, 0.0, z), 0.5);
+            }
+            for i in 0..4 {
+                let x = 90.0 + (i as f32) * 2.0;
+                let z = 183.0 + ((i % 2) as f32) * 3.0;
+                builder = builder.obstacle(&format!("obs{i}"), Vec3f::new(x, 0.0, z), 0.75);
+            }
+            let mut world = builder.build().unwrap();
+            world.enable_terrain_for_new_game(terrain, Vec3f::new(92.0, 0.0, 185.0)).unwrap();
+            for (i, &(oid, pos, yaw)) in positions.iter().enumerate() {
+                let wid = world.entity_id(&format!("a{i}")).unwrap();
+                let h = world.terrain.as_ref().unwrap().surface().height(pos.x, pos.z).unwrap();
+                world.objects.get_mut(&wid.raw()).unwrap().position = Vec3f::new(pos.x, h, pos.z);
+                world.objects.get_mut(&wid.raw()).unwrap().body_yaw = yaw;
+                let genome = alife_core::CreatureGenome::early_mammal_founder(
+                    100 + i as u64,
+                    alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID)
+                        .unwrap(),
+                )
+                .unwrap();
+                let phenotype = genome.express().unwrap();
+                let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
+                world
+                    .register_organism_record(
+                        crate::WorldOrganismRecord::new(oid, wid, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let index = world.build_perception_batch_index().unwrap();
+            for &(oid, _, _) in &positions {
+                let obs = world.agent_for(oid).unwrap();
+                let cache = world.build_observer_sight_cache(obs, Some(&index));
+                let naive_fan = world.terrain_vision_fan_indexed(obs, None);
+                let cached_fan = world.terrain_vision_fan_with_cache(obs, &cache);
+                for (lane, (n, c)) in naive_fan.iter().zip(&cached_fan).enumerate() {
+                    assert_eq!(
+                        n.to_bits(),
+                        c.to_bits(),
+                        "{label} oid={} lane {lane} mismatch: naive={n} cached={c}",
+                        oid.raw()
+                    );
+                }
+                for obj in world.objects.values() {
+                    if obj.id == obs.id || distance(obs.position, obj.position) > HEADLESS_VISION_RADIUS {
+                        continue;
+                    }
+                    let naive_vis = world.object_in_sight_indexed(obs, obj, None);
+                    let cached_vis = world.object_in_sight_with_cache(obs, obj, Some(&index), &cache);
+                    assert_eq!(
+                        naive_vis,
+                        cached_vis,
+                        "{label} oid={} target={} visibility mismatch",
+                        oid.raw(),
+                        obj.id.raw()
+                    );
+                }
+            }
+            // Verify readonly + commit produces bit-exact identical drafts and world signature vs serial.
+            let mut serial_world = world.clone();
+            let mut parallel_world = world.clone();
+            let serial_index = serial_world.build_perception_batch_index().unwrap();
+            let parallel_index = parallel_world.build_perception_batch_index().unwrap();
+            let mut serial_drafts = Vec::new();
+            for &(oid, _, _) in &positions {
+                let homeo = serial_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                let (d, _) = serial_world
+                    .perception_frame_draft_indexed_with_bindings(
+                        oid,
+                        Tick::ZERO,
+                        SensorProfile::GroundedTerrainVisionV1,
+                        homeo,
+                        &serial_index,
+                    )
+                    .unwrap();
+                serial_drafts.push(d);
+            }
+            let staged: Vec<_> = positions
+                .iter()
+                .map(|&(oid, _, _)| {
+                    let homeo = parallel_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    parallel_world
+                        .perception_frame_draft_readonly(
+                            oid,
+                            Tick::ZERO,
+                            SensorProfile::GroundedTerrainVisionV1,
+                            homeo,
+                            &parallel_index,
+                            None,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let parallel_drafts: Vec<_> =
+                staged.into_iter().map(|s| parallel_world.commit_staged_perception_draft(s).0).collect();
+            assert_eq!(serial_drafts, parallel_drafts, "{label} staged perception draft mismatch");
+            assert_eq!(
+                serial_world.canonical_signature_digest().unwrap(),
+                parallel_world.canonical_signature_digest().unwrap(),
+                "{label} post-perception world signature mismatch"
+            );
+
+            // Also verify cached motor batch (spatial obstacles, sight cache, island thermal index)
+            // matches uncached sequential motor execution bit-for-bit.
+            let mut uncached_world = serial_world.clone();
+            let mut cached_world = serial_world.clone();
+            let actions: Vec<_> = serial_drafts
+                .iter()
+                .enumerate()
+                .map(|(i, draft)| {
+                    let oid = OrganismId((i + 1) as u64);
+                    let wid = uncached_world.agent_entity_id(oid).unwrap();
+                    let cand = draft
+                        .candidates()
+                        .iter()
+                        .find(|c| c.action_id == HeadlessActionIds::APPROACH)
+                        .or_else(|| draft.candidates().iter().find(|c| c.action_id == HeadlessActionIds::STEP_FORWARD))
+                        .unwrap();
+                    let locomotion = ChannelCommand::new(
+                        MotorChannel::Locomotion,
+                        cand.action_id,
+                        Some(cand.target),
+                        Vec3f::new(1.0, 0.0, 0.0),
+                        Intensity::new(1.0).unwrap(),
+                        alife_core::DurationTicks::new(1),
+                        0.0,
+                        Confidence::new(1.0).unwrap(),
+                        0,
+                    )
+                    .unwrap();
+                    let bundle = MotorCommandBundle::new(
+                        oid,
+                        alife_core::ExperienceSequenceId::new(1).unwrap(),
+                        Tick::ZERO,
+                        vec![locomotion],
+                    )
+                    .unwrap();
+                    let neural = NeuralEmissionFrame::new(Tick::ZERO, 1, Vec::new()).unwrap();
+                    (oid, wid, bundle, neural)
+                })
+                .collect();
+            let mut uncached_receipts = Vec::new();
+            for (_, wid, bundle, neural) in &actions {
+                uncached_receipts.push(
+                    uncached_world
+                        .apply_motor_with_perceived_novelty(bundle, *wid, neural, 0.25, &[], false)
+                        .unwrap(),
+                );
+            }
+            let mut cached_receipts = Vec::new();
+            {
+                let mut batch = cached_world.begin_registered_motor_batch().unwrap();
+                for (_, wid, bundle, neural) in &actions {
+                    cached_receipts.push(
+                        batch.apply_with_perceived_novelty(bundle, *wid, neural, 0.25, &[]).unwrap(),
+                    );
+                }
+            }
+            assert_eq!(uncached_receipts, cached_receipts, "{label} cached motor batch receipt mismatch");
+            assert_eq!(
+                uncached_world.canonical_signature_digest().unwrap(),
+                cached_world.canonical_signature_digest().unwrap(),
+                "{label} cached motor batch world signature mismatch"
+            );
+        }
     }
 }
 

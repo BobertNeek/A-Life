@@ -262,6 +262,7 @@ impl GpuLiveBrainRuntime {
         resident.last_sleep_report = input.cognitive.last_sleep_report;
         self.restored_replay_patches = input.replay.into();
         self.sealed_patches.clear();
+        self.sealed_patch_counts = Some(BTreeMap::new());
         self.last_sealed_patches.clear();
         self.memories.insert(raw, memory);
         self.topologies.insert(raw, Arc::new(concepts));

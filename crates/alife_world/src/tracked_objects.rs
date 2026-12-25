@@ -157,7 +157,7 @@ pub struct TrackedObjectRegistry {
 }
 
 #[derive(Debug, Clone)]
-pub struct OrganismTrackedObjects {
+pub(crate) struct OrganismTrackedObjects {
     organism_id_raw: u64,
     world_seed: u64,
     capacity: u32,
@@ -201,18 +201,31 @@ impl TrackedObjectRegistry {
             OrganismTrackedObjects::new(observer.raw(), self.world_seed, self.per_organism_capacity)
         }))
     }
-    pub(crate) fn observe_batch(
-        &mut self,
+    pub(crate) fn stage_observe_batch(
+        &self,
         observer: OrganismId,
         observations: impl IntoIterator<Item = (PhysicalTrackingProvenance, StablePhysicalDescriptor, Tick)>,
-    ) -> Result<Vec<TrackedObjectId>, ScaffoldContractError> {
+    ) -> Result<(Vec<TrackedObjectId>, Option<OrganismTrackedObjects>), ScaffoldContractError> {
         let mut candidate = self.staged_observer(observer)?;
         let mut ids = Vec::new();
         for (provenance, descriptor, tick) in observations {
             ids.push(candidate.observe(provenance, descriptor, tick)?.0);
         }
-        if !ids.is_empty() {
-            self.organisms.insert(observer.raw(), candidate);
+        let staged = (!ids.is_empty()).then_some(candidate);
+        Ok((ids, staged))
+    }
+    pub(crate) fn commit_staged_observer(&mut self, observer: OrganismId, staged: OrganismTrackedObjects) {
+        self.organisms.insert(observer.raw(), staged);
+    }
+    #[cfg(test)]
+    pub(crate) fn observe_batch(
+        &mut self,
+        observer: OrganismId,
+        observations: impl IntoIterator<Item = (PhysicalTrackingProvenance, StablePhysicalDescriptor, Tick)>,
+    ) -> Result<Vec<TrackedObjectId>, ScaffoldContractError> {
+        let (ids, staged) = self.stage_observe_batch(observer, observations)?;
+        if let Some(candidate) = staged {
+            self.commit_staged_observer(observer, candidate);
         }
         Ok(ids)
     }

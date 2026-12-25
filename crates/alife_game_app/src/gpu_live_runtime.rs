@@ -160,14 +160,22 @@ mod resident_arc_serde {
 #[derive(Debug, Clone)]
 enum StoredCognitiveContext {
     Materialized(std::sync::Arc<CognitiveContextFrame>),
-    FromSealedPatch { patch: ExperiencePatch, prediction: alife_core::cognitive_context::CognitivePredictionView },
+    FromSealedPatch(std::sync::Arc<(ExperiencePatch, alife_core::cognitive_context::CognitivePredictionView)>),
 }
 
 impl StoredCognitiveContext {
+    fn from_sealed_patch(
+        patch: ExperiencePatch,
+        prediction: alife_core::cognitive_context::CognitivePredictionView,
+    ) -> Self {
+        Self::FromSealedPatch(std::sync::Arc::new((patch, prediction)))
+    }
+
     fn materialize(&self) -> Option<CognitiveContextFrame> {
         match self {
             Self::Materialized(context) => Some((**context).clone()),
-            Self::FromSealedPatch { patch, prediction } => {
+            Self::FromSealedPatch(inner) => {
+                let (patch, prediction) = inner.as_ref();
                 let mut context = patch.pre_action().cognitive_context.clone()?;
                 context.prediction = prediction.clone();
                 Some(context)
@@ -179,7 +187,7 @@ impl StoredCognitiveContext {
     fn as_projection_context(&self) -> Option<&CognitiveContextFrame> {
         match self {
             Self::Materialized(context) => Some(context),
-            Self::FromSealedPatch { patch, .. } => patch.pre_action().cognitive_context.as_ref(),
+            Self::FromSealedPatch(inner) => inner.0.pre_action().cognitive_context.as_ref(),
         }
     }
 }
@@ -191,7 +199,7 @@ impl serde::Serialize for StoredCognitiveContext {
     {
         match self {
             Self::Materialized(context) => context.serialize(serializer),
-            Self::FromSealedPatch { .. } => self.materialize().serialize(serializer),
+            Self::FromSealedPatch(_) => self.materialize().serialize(serializer),
         }
     }
 }
@@ -212,6 +220,8 @@ struct ResidentCognition {
     legacy_nano512_compatibility_receipt: Option<LegacyNano512CompatibilityReceipt>,
     #[serde(serialize_with = "resident_arc_serde::serialize")]
     genome: std::sync::Arc<BrainGenome>,
+    #[serde(skip)]
+    verified_source_phenotype: Option<std::sync::Arc<alife_core::CreaturePhenotype>>,
     development: DevelopmentState,
     homeostasis: HomeostaticSnapshot,
     sleep_scheduler: GpuSleepScheduler,
@@ -244,6 +254,10 @@ enum StagedSealedPatchesRollback {
     EvictedFrontOne {
         original_len: usize,
         evicted_patch: Box<ExperiencePatch>,
+    },
+    EvictedFrontPrefix {
+        original_len: usize,
+        evicted: Vec<ExperiencePatch>,
     },
     Evicted {
         original_len: usize,
@@ -373,6 +387,12 @@ fn materialize_staged_sealed_patches_rollback(rollback: &mut StagedSealedPatches
             snapshot.extend(patches[..retained_original].iter().cloned());
             *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
         }
+        StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, mut evicted } => {
+            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
+            evicted.reserve(retained_original);
+            evicted.extend(patches[..retained_original].iter().cloned());
+            *rollback = StagedSealedPatchesRollback::FullSnapshot(evicted);
+        }
         StagedSealedPatchesRollback::Evicted { original_len, evicted } => {
             let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
             let mut snapshot = Vec::with_capacity(original_len);
@@ -399,17 +419,21 @@ fn materialize_staged_sealed_patches_rollback(rollback: &mut StagedSealedPatches
 fn retain_bounded_replay_patches(
     residents: &BTreeMap<u64, ResidentCognition>,
     patches: &mut Vec<ExperiencePatch>,
+    cached_counts: &mut Option<BTreeMap<u64, usize>>,
     rollback: &mut StagedSealedPatchesRollback,
     additions: &[ExperiencePatch],
 ) {
     if patches.is_empty() && additions.is_empty() {
+        *cached_counts = Some(BTreeMap::new());
         return;
     }
     if residents.len() == 1 {
         if let Some((&only_raw, resident)) = residents.iter().next() {
             let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
             if capacity > 0
-                && patches.iter().all(|patch| patch.header().organism_id.raw() == only_raw)
+                && cached_counts.as_ref().is_some_and(|counts| {
+                    counts.len() <= 1 && counts.keys().all(|&raw| raw == only_raw) && counts.get(&only_raw).copied().unwrap_or(0) == patches.len()
+                })
                 && additions.iter().all(|patch| patch.header().organism_id.raw() == only_raw)
             {
                 if additions.is_empty() && patches.len() <= capacity {
@@ -417,6 +441,9 @@ fn retain_bounded_replay_patches(
                 }
                 if additions.len() == 1 && patches.len() < capacity {
                     patches.push(additions[0].clone());
+                    if let Some(counts) = cached_counts.as_mut() {
+                        *counts.entry(only_raw).or_default() += 1;
+                    }
                     return;
                 }
                 if additions.len() == 1
@@ -450,19 +477,117 @@ fn retain_bounded_replay_patches(
         }
     }
     if additions.is_empty() {
-        let mut counts_by_organism = BTreeMap::<u64, usize>::new();
-        let already_bounded = patches.iter().all(|patch| {
-            let raw = patch.header().organism_id.raw();
-            let Some(resident) = residents.get(&raw) else {
-                return false;
-            };
-            let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-            let count = counts_by_organism.entry(raw).or_default();
-            *count += 1;
-            *count <= capacity
-        });
-        if already_bounded {
-            return;
+        if let Some(counts) = cached_counts.as_ref() {
+            let already_bounded = counts.iter().all(|(&raw, &count)| {
+                residents.get(&raw).is_some_and(|resident| {
+                    count <= resident.phenotype.replay_capture_plan().event_capacity() as usize
+                })
+            });
+            if already_bounded {
+                return;
+            }
+        } else {
+            let mut counts_by_organism = BTreeMap::<u64, usize>::new();
+            let mut already_bounded = true;
+            for patch in patches.iter() {
+                let raw = patch.header().organism_id.raw();
+                let Some(resident) = residents.get(&raw) else {
+                    already_bounded = false;
+                    break;
+                };
+                let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
+                let count = counts_by_organism.entry(raw).or_default();
+                *count += 1;
+                if *count > capacity {
+                    already_bounded = false;
+                    break;
+                }
+            }
+            if already_bounded {
+                *cached_counts = Some(counts_by_organism);
+                return;
+            }
+        }
+    }
+    // Fast FIFO path when cached per-organism counts are valid and every
+    // existing resident is present: either no eviction is needed (warm-up) or
+    // the exact overflow matches a contiguous prefix at the front of `patches`.
+    if !additions.is_empty() {
+        if let Some(counts) = cached_counts.as_mut() {
+            let existing_valid = counts.keys().all(|raw| residents.contains_key(raw));
+            if existing_valid {
+                let mut add_counts = BTreeMap::<u64, usize>::new();
+                let mut all_additions_fit = true;
+                for patch in additions {
+                    let raw = patch.header().organism_id.raw();
+                    let Some(resident) = residents.get(&raw) else {
+                        all_additions_fit = false;
+                        break;
+                    };
+                    let cap = resident.phenotype.replay_capture_plan().event_capacity() as usize;
+                    let cnt = add_counts.entry(raw).or_default();
+                    *cnt += 1;
+                    if *cnt > cap {
+                        all_additions_fit = false;
+                        break;
+                    }
+                }
+                if all_additions_fit {
+                    let mut overflow = BTreeMap::<u64, usize>::new();
+                    let mut total_overflow = 0_usize;
+                    for (&raw, &added) in &add_counts {
+                        let cap = residents[&raw].phenotype.replay_capture_plan().event_capacity() as usize;
+                        let current = counts.get(&raw).copied().unwrap_or(0);
+                        let over = current.saturating_add(added).saturating_sub(cap);
+                        if over > 0 {
+                            overflow.insert(raw, over);
+                            total_overflow = total_overflow.saturating_add(over);
+                        }
+                    }
+                    if total_overflow == 0 {
+                        patches.extend(additions.iter().cloned());
+                        for (raw, added) in add_counts {
+                            *counts.entry(raw).or_default() += added;
+                        }
+                        return;
+                    }
+                    let rollback_allows_prefix = match *rollback {
+                        StagedSealedPatchesRollback::Inactive => true,
+                        StagedSealedPatchesRollback::Clean { original_len } => total_overflow <= original_len,
+                        _ => false,
+                    };
+                    if rollback_allows_prefix && total_overflow <= patches.len() {
+                        let mut remaining = overflow;
+                        let mut prefix_matches = true;
+                        for patch in &patches[..total_overflow] {
+                            let raw = patch.header().organism_id.raw();
+                            if let Some(rem) = remaining.get_mut(&raw) {
+                                if *rem == 0 {
+                                    prefix_matches = false;
+                                    break;
+                                }
+                                *rem -= 1;
+                            } else {
+                                prefix_matches = false;
+                                break;
+                            }
+                        }
+                        if prefix_matches && remaining.values().all(|&rem| rem == 0) {
+                            let evicted: Vec<ExperiencePatch> = patches.drain(0..total_overflow).collect();
+                            if let StagedSealedPatchesRollback::Clean { original_len } = *rollback {
+                                *rollback = StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, evicted };
+                            }
+                            patches.extend(additions.iter().cloned());
+                            for (raw, added) in add_counts {
+                                let cap = residents[&raw].phenotype.replay_capture_plan().event_capacity() as usize;
+                                let entry = counts.entry(raw).or_default();
+                                *entry = (*entry + added).min(cap);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
         }
     }
     let mut retained_count_by_organism = BTreeMap::<u64, usize>::new();
@@ -502,6 +627,7 @@ fn retain_bounded_replay_patches(
                 patches.push(patch.clone());
             }
         }
+        *cached_counts = Some(retained_count_by_organism);
         return;
     }
     if matches!(*rollback, StagedSealedPatchesRollback::Inactive | StagedSealedPatchesRollback::Clean { .. }) {
@@ -527,6 +653,7 @@ fn retain_bounded_replay_patches(
             }
         }
         *patches = next_patches;
+        *cached_counts = Some(retained_count_by_organism);
         if let Some(original_len) = original_len_opt {
             if !evicted.is_empty() {
                 *rollback = StagedSealedPatchesRollback::Evicted { original_len, evicted };
@@ -548,6 +675,7 @@ fn retain_bounded_replay_patches(
         }
     }
     *patches = next_patches;
+    *cached_counts = Some(retained_count_by_organism);
 }
 
 fn restore_staged_sealed_patches(
@@ -562,6 +690,13 @@ fn restore_staged_sealed_patches(
         StagedSealedPatchesRollback::EvictedFrontOne { original_len, evicted_patch } => {
             patches.truncate(original_len.saturating_sub(1));
             patches.insert(0, *evicted_patch);
+        }
+        StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, mut evicted } => {
+            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
+            patches.truncate(retained_original);
+            evicted.reserve(retained_original);
+            evicted.append(patches);
+            *patches = evicted;
         }
         StagedSealedPatchesRollback::Evicted { original_len, evicted } => {
             let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
@@ -638,6 +773,7 @@ impl StagedSleepAuthority {
             &mut runtime.sealed_patches,
             self.sealed_patches_len,
         );
+        runtime.sealed_patch_counts = None;
         restore_staged_last_sealed_patches(
             &mut runtime.staged_last_sealed_patches_rollback,
             &mut runtime.last_sealed_patches,
@@ -669,12 +805,28 @@ impl StagedLiveAuthority {
         residents: &BTreeMap<u64, ResidentCognition>,
         measure_wall_time: bool,
     ) -> (Self, RollbackCloneSample) {
-        let world_started = measure_wall_time.then(Instant::now);
-        let staged_world = world.clone();
-        let world_wall_ns = world_started.map_or(0, elapsed_ns);
-        let residents_started = measure_wall_time.then(Instant::now);
-        let staged_residents = residents.clone();
-        let residents_wall_ns = residents_started.map_or(0, elapsed_ns);
+        let ((staged_world, world_wall_ns), (staged_residents, residents_wall_ns)) = if residents.len() >= 4 {
+            rayon::join(
+                || {
+                    let world_started = measure_wall_time.then(Instant::now);
+                    let w = world.clone();
+                    (w, world_started.map_or(0, elapsed_ns))
+                },
+                || {
+                    let residents_started = measure_wall_time.then(Instant::now);
+                    let r = residents.clone();
+                    (r, residents_started.map_or(0, elapsed_ns))
+                },
+            )
+        } else {
+            let world_started = measure_wall_time.then(Instant::now);
+            let w = world.clone();
+            let w_ns = world_started.map_or(0, elapsed_ns);
+            let residents_started = measure_wall_time.then(Instant::now);
+            let r = residents.clone();
+            let r_ns = residents_started.map_or(0, elapsed_ns);
+            ((w, w_ns), (r, r_ns))
+        };
         let sample = RollbackCloneSample {
             world_wall_ns,
             residents_wall_ns,
@@ -682,6 +834,23 @@ impl StagedLiveAuthority {
             world_object_rows: u64::try_from(world.object_count()).unwrap_or(u64::MAX),
         };
         (Self { world: staged_world, residents: staged_residents }, sample)
+    }
+}
+
+fn retire_staged_authority(staged: StagedLiveAuthority) {
+    use std::sync::{mpsc, OnceLock};
+    static RECYCLER: OnceLock<mpsc::SyncSender<StagedLiveAuthority>> = OnceLock::new();
+    let tx = RECYCLER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<StagedLiveAuthority>(2);
+        let _ = std::thread::Builder::new().name("alife-rollback-drop".into()).spawn(move || {
+            while let Ok(old) = rx.recv() {
+                drop(old);
+            }
+        });
+        tx
+    });
+    if let Err(mpsc::TrySendError::Full(old) | mpsc::TrySendError::Disconnected(old)) = tx.try_send(staged) {
+        drop(old);
     }
 }
 
@@ -706,6 +875,8 @@ where
         let (world, residents) = owner.world_and_residents();
         *world = staged.world;
         *residents = staged.residents;
+    } else {
+        retire_staged_authority(staged);
     }
     (result, clone_sample)
 }
@@ -988,8 +1159,15 @@ fn synchronize_resident_from_record(
         return Err(ScaffoldContractError::NonMonotonicTick);
     }
     let age = record.age_at(world_tick)?;
-    if *resident.genome != record.phenotype().brain_genome {
-        return Err(ScaffoldContractError::BrainOwnershipMismatch);
+    let same_source = resident
+        .verified_source_phenotype
+        .as_ref()
+        .is_some_and(|p| std::ptr::eq(std::sync::Arc::as_ptr(p), record.phenotype() as *const _));
+    if !same_source {
+        if *resident.genome != record.phenotype().brain_genome {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+        }
+        resident.verified_source_phenotype = Some(record.phenotype_arc());
     }
     resident.homeostasis = record.biochemistry().homeostasis;
     resident.development = record.phenotype().development_state_at(age)?;
@@ -1163,6 +1341,7 @@ impl ResidentAuthorityPlan {
             compiler_inputs: std::sync::Arc::new(self.compiler_inputs),
             legacy_nano512_compatibility_receipt: self.legacy_nano512_compatibility_receipt,
             genome: std::sync::Arc::new(self.genome),
+            verified_source_phenotype: None,
             development: self.development,
             homeostasis: self.biochemistry.homeostasis,
             sleep_scheduler: GpuSleepScheduler::new(sleep_config)?,
@@ -2649,6 +2828,167 @@ fn ordered_sidecars<'a, T>(records: &'a mut BTreeMap<u64, T>) -> impl FnMut(Orga
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn observe_sealed_memory_fields(
+    residents: &mut BTreeMap<u64, ResidentCognition>,
+    memories: &mut BTreeMap<u64, MemorySidecarState>,
+    staged_memories_rollback: &mut StagedMemoriesRollback,
+    last_memory_update_receipts: &mut Vec<MemoryUpdateReceipt>,
+    last_memory_observation_errors: &mut Vec<(OrganismId, ScaffoldContractError)>,
+    audited: bool,
+    sealed: &[SealedLiveSelection],
+    workers: usize,
+) -> Vec<bool> {
+    let mut updates = Vec::with_capacity(sealed.len());
+    let mut prepare = |selection: &SealedLiveSelection| {
+        let id = selection.handle.organism_id();
+        if !audited && approximate_cognition::important_outcome(selection.patch.outcome()) {
+            if let Some(resident) = residents.get_mut(&id.raw()) {
+                std::sync::Arc::make_mut(&mut resident.approximate_cache).force_refresh = true;
+            }
+        }
+        id
+    };
+    let observe = |memory: Option<&mut MemorySidecarState>, patch: &ExperiencePatch| {
+        memory.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?.observe_sealed_patch_with_undo(patch, !audited)
+    };
+    let mut record = |id: OrganismId, result| {
+        updates.push(match result {
+            Ok((receipt, undo)) => {
+                staged_memories_rollback.record_observation_undo(id.raw(), undo);
+                last_memory_update_receipts.push(receipt);
+                true
+            }
+            Err(error) => {
+                last_memory_observation_errors.push((id, error));
+                false
+            }
+        });
+    };
+    if workers == 1 {
+        for selection in sealed {
+            let id = prepare(selection);
+            record(id, observe(memories.get_mut(&id.raw()), &selection.patch));
+        }
+    } else {
+        let mut sidecar = ordered_sidecars(memories);
+        let mut work = Vec::with_capacity(sealed.len());
+        for selection in sealed {
+            let id = prepare(selection);
+            work.push((id, sidecar(id), &selection.patch, None));
+        }
+        cpu_preparation::run_parallel_mut(&mut work, workers, |(_, memory, patch, result)| {
+            *result = Some(observe(memory.take(), patch));
+        });
+        for (id, _, _, result) in work {
+            record(id, result.expect("memory observation completed"));
+        }
+    }
+    updates
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_sealed_topology_fields(
+    residents: &mut BTreeMap<u64, ResidentCognition>,
+    topologies: &mut BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
+    last_topology_observations: &mut Vec<TopologyObservationDisposition>,
+    metrics: &mut GpuLivePerformanceMetrics,
+    audited: bool,
+    measure: bool,
+    sealed: &[SealedLiveSelection],
+    workers: usize,
+) -> Vec<bool> {
+    use TopologyObservationDisposition::{DeferredRuntimeCadence, Observed, RejectedMissingOwner};
+    let mut updates = Vec::with_capacity(sealed.len());
+    let mut due = |organism_id: OrganismId, patch: &ExperiencePatch| {
+        if audited {
+            return true;
+        }
+        let cache = &mut residents
+            .get_mut(&organism_id.raw())
+            .expect("sealed resident remains owned")
+            .approximate_cache;
+        if !approximate_cognition::should_observe_topology(cache, patch.outcome()) {
+            return false;
+        }
+        std::sync::Arc::make_mut(cache).last_topology_tick = Some(patch.outcome().outcome_tick);
+        true
+    };
+    let mut record = |disposition: TopologyObservationDisposition| {
+        updates.push(disposition.was_observed());
+        last_topology_observations.push(disposition);
+    };
+    if !audited && workers > 1 {
+        let mut sidecar = ordered_sidecars(topologies);
+        let mut work = Vec::with_capacity(sealed.len());
+        let mut active = 0;
+        for selection in sealed {
+            let organism_id = selection.handle.organism_id();
+            let patch = &selection.patch;
+            if due(organism_id, patch) {
+                let owner = sidecar(organism_id).filter(|s| s.organism_id() == organism_id);
+                active += usize::from(owner.is_some());
+                work.push((owner, patch, RejectedMissingOwner { organism_id }));
+            } else {
+                let tick = patch.outcome().outcome_tick;
+                work.push((None, patch, DeferredRuntimeCadence { organism_id, tick }));
+            }
+        }
+        let started = measure.then(Instant::now);
+        let workers = if active >= 4 { workers } else { 1 };
+        cpu_preparation::run_parallel_mut(&mut work, workers, |(owner, patch, disposition)| {
+            if let Some(sidecar) = owner.take() {
+                let receipt = std::sync::Arc::make_mut(sidecar)
+                    .observe_sealed_patch_and_advance_lifecycle_receipt(patch, patch.outcome().outcome_tick);
+                *disposition = Observed(Box::new(receipt));
+            }
+        });
+        if let Some(started) = started {
+            metrics.sidecar_topology_observe_wall_ns =
+                metrics.sidecar_topology_observe_wall_ns.saturating_add(elapsed_ns(started));
+        }
+        for (_, _, disposition) in work {
+            record(disposition);
+        }
+    } else {
+        for selection in sealed {
+            let organism_id = selection.handle.organism_id();
+            let patch = &selection.patch;
+            let tick = patch.outcome().outcome_tick;
+            if !due(organism_id, patch) {
+                record(DeferredRuntimeCadence { organism_id, tick });
+                continue;
+            }
+            let Some(sidecar) = topologies.get_mut(&organism_id.raw()).filter(|s| s.organism_id() == organism_id)
+            else {
+                record(RejectedMissingOwner { organism_id });
+                continue;
+            };
+            let sidecar = std::sync::Arc::make_mut(sidecar);
+            let started = measure.then(Instant::now);
+            let receipt = if audited {
+                sidecar.observe_sealed_patch(patch)
+            } else {
+                sidecar.observe_sealed_patch_and_advance_lifecycle_receipt(patch, tick)
+            };
+            if let Some(started) = started {
+                metrics.sidecar_topology_observe_wall_ns =
+                    metrics.sidecar_topology_observe_wall_ns.saturating_add(elapsed_ns(started));
+            }
+            if audited {
+                let started = measure.then(Instant::now);
+                let _ = sidecar.advance_lifecycle(tick);
+                if let Some(started) = started {
+                    metrics.sidecar_topology_lifecycle_wall_ns =
+                        metrics.sidecar_topology_lifecycle_wall_ns.saturating_add(elapsed_ns(started));
+                }
+            }
+            record(Observed(Box::new(receipt)));
+        }
+    }
+    updates
+}
+
 // The upload is consumed by inference. Only the frame continues into action
 // selection, so training can retain the original upload without cloning it.
 type InferenceRow = (PreparedGpuBrainFrame, GpuMemoryContextUpload);
@@ -3482,6 +3822,7 @@ pub struct GpuLiveBrainRuntime {
     cognitive_work_cost_policy: CognitiveWorkCostPolicy,
     schedule_sleep: bool,
     sealed_patches: Vec<ExperiencePatch>,
+    sealed_patch_counts: Option<BTreeMap<u64, usize>>,
     staged_sealed_patches_rollback: StagedSealedPatchesRollback,
     sealed_patch_count: usize,
     restored_replay_patches: std::sync::Arc<Vec<ExperiencePatch>>,
@@ -4405,8 +4746,7 @@ fn seal_selection_in_world(
         cognitive_context,
         cognitive_context_digest,
     )?;
-    resident.last_cognitive_context =
-        Some(StoredCognitiveContext::FromSealedPatch { patch: patch.clone(), prediction: prediction_view });
+    resident.last_cognitive_context = Some(StoredCognitiveContext::from_sealed_patch(patch.clone(), prediction_view));
     resident.language_grounding.observe_sealed_runtime(&patch)?;
     resident.next_sequence = resident.next_sequence.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
     let mut causal_stages = Vec::with_capacity(8);
@@ -4979,6 +5319,7 @@ impl GpuLiveBrainRuntime {
                     .into(),
                 phenotype: std::sync::Arc::new(phenotype.clone()),
                 genome: std::sync::Arc::new(entry.projection.source_brain_genome().clone()),
+                verified_source_phenotype: None,
                 development: entry.projection.runtime_development_state().clone(),
                 compiler_inputs: std::sync::Arc::new(compiler_inputs),
                 legacy_nano512_compatibility_receipt: None,
@@ -5695,6 +6036,7 @@ impl GpuLiveBrainRuntime {
             cognitive_work_cost_policy: options.cognitive_work_cost_policy,
             schedule_sleep: options.schedule_sleep,
             sealed_patches: Vec::new(),
+            sealed_patch_counts: Some(BTreeMap::new()),
             staged_sealed_patches_rollback: StagedSealedPatchesRollback::Inactive,
             sealed_patch_count: 0,
             restored_replay_patches: Default::default(),
@@ -6065,6 +6407,7 @@ impl GpuLiveBrainRuntime {
                         approximate_cache: Default::default(),
                         phenotype: std::sync::Arc::new(authority.phenotype.clone()),
                         genome: std::sync::Arc::new(authority.genome.clone()),
+                        verified_source_phenotype: None,
                         development: authority.development.clone(),
                         compiler_inputs: std::sync::Arc::new(authority.compiler_inputs.clone()),
                         legacy_nano512_compatibility_receipt: authority.legacy_nano512_compatibility_receipt.clone(),
@@ -7317,6 +7660,7 @@ impl GpuLiveBrainRuntime {
         retain_bounded_replay_patches(
             &self.residents,
             &mut self.sealed_patches,
+            &mut self.sealed_patch_counts,
             &mut self.staged_sealed_patches_rollback,
             additions,
         );
@@ -8120,6 +8464,10 @@ impl GpuLiveBrainRuntime {
         self.backend.recorded_pressure_replay_remaining()
     }
 
+    pub fn gpu_compute_priority_gate(&self) -> alife_gpu_backend::GpuComputePriorityGate {
+        self.backend.priority_gate()
+    }
+
     pub fn authority_telemetry(&self) -> GpuBrainAuthorityTelemetry {
         let mut telemetry = GpuBrainAuthorityTelemetry::pending(
             self.brain_class.neuron_count().map_or_else(|| "unknown".to_string(), |count| format!("N{count}")),
@@ -8343,21 +8691,42 @@ impl GpuLiveBrainRuntime {
 
     fn process_selection_batch_with_rollback(
         &mut self,
-        mut rows: impl ExactSizeIterator<Item = (PreparedGpuBrainFrame, GpuClosedLoopTick)>,
+        rows: impl ExactSizeIterator<Item = (PreparedGpuBrainFrame, GpuClosedLoopTick)>,
         rollback: WorldMutationRollback,
     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
         let selection_prepare_started = Instant::now();
-        let mut pending = Vec::with_capacity(rows.len());
-        let mut prepared = Vec::with_capacity(rows.len());
-        while let Some((frame, gpu_tick)) = rows.next() {
-            pending.push((frame.handle, *gpu_tick.pending_eligibility.identity()));
-            match self.prepare_selection(frame, gpu_tick) {
-                Ok(selection) => prepared.push(selection),
-                Err(error) => {
-                    // All submitted rows have pending eligibility, even the unvisited tail.
-                    pending.extend(rows.map(|(p, t)| (p.handle, *t.pending_eligibility.identity())));
-                    self.discard_pending_transactions(&pending);
-                    return Err(error);
+        let row_vec: Vec<_> = rows.collect();
+        let pending: Vec<_> =
+            row_vec.iter().map(|(frame, gpu_tick)| (frame.handle, *gpu_tick.pending_eligibility.identity())).collect();
+        let sel_workers =
+            preparation_worker_count(row_vec.len(), thread::available_parallelism().map_or(1, usize::from));
+        let mut prepared = Vec::with_capacity(row_vec.len());
+        if sel_workers > 1 {
+            let residents_ref = &self.residents;
+            let hardware_generation = self.backend.hardware_receipt().generation;
+            let mut work_slots: Vec<_> =
+                row_vec.into_iter().map(|pair| (Some(pair), None::<Result<PreparedLiveSelection, GameAppShellError>>)).collect();
+            cpu_preparation::run_parallel_mut(&mut work_slots, sel_workers, |(pair, out)| {
+                let (frame, gpu_tick) = pair.take().expect("selection work item present");
+                *out = Some(Self::prepare_selection_core(residents_ref, hardware_generation, frame, gpu_tick));
+            });
+            for (_, out) in work_slots {
+                match out.expect("selection prepared") {
+                    Ok(selection) => prepared.push(selection),
+                    Err(error) => {
+                        self.discard_pending_transactions(&pending);
+                        return Err(error);
+                    }
+                }
+            }
+        } else {
+            for (frame, gpu_tick) in row_vec {
+                match self.prepare_selection(frame, gpu_tick) {
+                    Ok(selection) => prepared.push(selection),
+                    Err(error) => {
+                        self.discard_pending_transactions(&pending);
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -8370,7 +8739,7 @@ impl GpuLiveBrainRuntime {
         let seal_started = Instant::now();
         let mut sealed = Vec::with_capacity(prepared.len());
         let seal_result = (|| -> Result<(), GameAppShellError> {
-            if prepared.len() >= 8 && rollback == WorldMutationRollback::EnclosingStagedTick {
+            if prepared.len() >= 4 && rollback == WorldMutationRollback::EnclosingStagedTick {
                 let mut batch = self.world.begin_registered_motor_batch()?;
                 let sealed_patch_count = self.sealed_patch_count;
                 let cognitive_work_cost_policy = self.cognitive_work_cost_policy;
@@ -8632,10 +9001,8 @@ impl GpuLiveBrainRuntime {
                             cognitive_context,
                             Some(item.cognitive_context_digest),
                         )?;
-                        item.resident.last_cognitive_context = Some(StoredCognitiveContext::FromSealedPatch {
-                            patch: patch.clone(),
-                            prediction: prediction_view,
-                        });
+                        item.resident.last_cognitive_context =
+                            Some(StoredCognitiveContext::from_sealed_patch(patch.clone(), prediction_view));
                         item.resident.language_grounding.observe_sealed_runtime(&patch)?;
                         item.resident.next_sequence =
                             item.resident.next_sequence.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
@@ -8981,16 +9348,72 @@ impl GpuLiveBrainRuntime {
             .iter()
             .map(|selection| (selection.handle, &selection.patch, &selection.neural_receptors))
             .collect::<Vec<_>>();
+        let observe_sidecars = self.observe_sidecars;
+        let audited = self.uses_audited_cognition();
+        let measure = self.performance_measurement_enabled;
+        let sidecar_workers = if observe_sidecars
+            && sealed.len() >= 4
+            && sealed.windows(2).all(|pair| pair[0].handle.organism_id().raw() < pair[1].handle.organism_id().raw())
+        {
+            preparation_worker_count(sealed.len(), thread::available_parallelism().map_or(1, usize::from))
+        } else {
+            1
+        };
         let learning_started = Instant::now();
         // Developmental binding is part of the fallible learning attempt:
         // failures must retain eligibility and still reach both post-seal
         // sidecars, just like a rejected GPU learning dispatch.
-        let learning_result = sealed
+        let bind_result = sealed
             .iter()
             .try_for_each(|selection| {
                 self.bind_learning_development(selection.handle, selection.patch.outcome().outcome_tick)
-            })
-            .and_then(|()| self.backend.apply_sealed_outcome_batch_runtime(&learning_batch));
+            });
+        let mut sidecar_outcomes: Option<(Vec<bool>, Vec<bool>)> = None;
+        let learning_result = match bind_result {
+            Ok(()) => {
+                let backend = &mut self.backend;
+                let residents = &mut self.residents;
+                let memories = &mut self.memories;
+                let topologies = &mut self.topologies;
+                let staged_memories_rollback = &mut self.staged_memories_rollback;
+                let last_memory_update_receipts = &mut self.last_memory_update_receipts;
+                let last_memory_observation_errors = &mut self.last_memory_observation_errors;
+                let last_topology_observations = &mut self.last_topology_observations;
+                let performance_metrics = &mut self.performance_metrics;
+                backend.apply_sealed_outcome_batch_runtime_with_overlap(&learning_batch, || {
+                    if observe_sidecars {
+                        let memory_started = Instant::now();
+                        let mem = observe_sealed_memory_fields(
+                            residents,
+                            memories,
+                            staged_memories_rollback,
+                            last_memory_update_receipts,
+                            last_memory_observation_errors,
+                            audited,
+                            &sealed,
+                            sidecar_workers,
+                        );
+                        performance_metrics.sidecar_memory_wall_ns =
+                            performance_metrics.sidecar_memory_wall_ns.saturating_add(elapsed_ns(memory_started));
+                        let topology_started = Instant::now();
+                        let top = observe_sealed_topology_fields(
+                            residents,
+                            topologies,
+                            last_topology_observations,
+                            performance_metrics,
+                            audited,
+                            measure,
+                            &sealed,
+                            sidecar_workers,
+                        );
+                        performance_metrics.sidecar_topology_wall_ns =
+                            performance_metrics.sidecar_topology_wall_ns.saturating_add(elapsed_ns(topology_started));
+                        sidecar_outcomes = Some((mem, top));
+                    }
+                })
+            }
+            Err(error) => Err(error),
+        };
         self.performance_metrics.learning_batches = self.performance_metrics.learning_batches.saturating_add(1);
         self.performance_metrics.learning_rows = self
             .performance_metrics
@@ -9054,20 +9477,33 @@ impl GpuLiveBrainRuntime {
                 .saturating_add(u64::try_from(learning_readback).unwrap_or(u64::MAX));
         }
 
-        let (memory_updates, topology_updates) = if self.observe_sidecars {
+        let (memory_updates, topology_updates) = if let Some(outcomes) = sidecar_outcomes {
+            outcomes
+        } else if observe_sidecars {
             let memory_started = Instant::now();
-            let workers = if sealed.len() >= 8
-                && sealed.windows(2).all(|pair| pair[0].handle.organism_id().raw() < pair[1].handle.organism_id().raw())
-            {
-                preparation_worker_count(sealed.len(), thread::available_parallelism().map_or(1, usize::from))
-            } else {
-                1
-            };
-            let memory_updates = self.observe_sealed_memory(&sealed, workers);
+            let memory_updates = observe_sealed_memory_fields(
+                &mut self.residents,
+                &mut self.memories,
+                &mut self.staged_memories_rollback,
+                &mut self.last_memory_update_receipts,
+                &mut self.last_memory_observation_errors,
+                audited,
+                &sealed,
+                sidecar_workers,
+            );
             self.performance_metrics.sidecar_memory_wall_ns =
                 self.performance_metrics.sidecar_memory_wall_ns.saturating_add(elapsed_ns(memory_started));
             let topology_started = Instant::now();
-            let topology_updates = self.observe_sealed_topology(&sealed, workers);
+            let topology_updates = observe_sealed_topology_fields(
+                &mut self.residents,
+                &mut self.topologies,
+                &mut self.last_topology_observations,
+                &mut self.performance_metrics,
+                audited,
+                measure,
+                &sealed,
+                sidecar_workers,
+            );
             self.performance_metrics.sidecar_topology_wall_ns =
                 self.performance_metrics.sidecar_topology_wall_ns.saturating_add(elapsed_ns(topology_started));
             (memory_updates, topology_updates)
@@ -9122,14 +9558,12 @@ impl GpuLiveBrainRuntime {
             } else {
                 memory.runtime_generation_binding()
             };
-            let mut record = self
-                .world
-                .organism_registry()
-                .get(organism_id)
-                .cloned()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            record.seal_cognitive_subsystems(selection.patch.outcome().outcome_tick, brain_digest, memory_digest)?;
-            self.world.replace_organism_record_exact(record)?;
+            self.world.seal_cognitive_subsystems_in_place(
+                organism_id,
+                selection.patch.outcome().outcome_tick,
+                brain_digest,
+                memory_digest,
+            )?;
         }
         self.last_gpu_authority_receipts.extend(authority_receipts);
         self.performance_metrics.cognitive_authority_seal_wall_ns = self
@@ -9167,6 +9601,7 @@ impl GpuLiveBrainRuntime {
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         if self.retain_sealed_patch_history {
             self.sealed_patches.extend(committed_patches.iter().cloned());
+            self.sealed_patch_counts = None;
         } else if learning_committed {
             self.retain_bounded_replay_patches(&committed_patches);
         }
@@ -9196,153 +9631,6 @@ impl GpuLiveBrainRuntime {
             self.curated_first_tick_pending = false;
         }
         Ok(summaries)
-    }
-
-    fn observe_sealed_memory(&mut self, sealed: &[SealedLiveSelection], workers: usize) -> Vec<bool> {
-        let audited = self.uses_audited_cognition();
-        let mut updates = Vec::with_capacity(sealed.len());
-        let mut prepare = |selection: &SealedLiveSelection| {
-            let id = selection.handle.organism_id();
-            if !audited && approximate_cognition::important_outcome(selection.patch.outcome()) {
-                if let Some(resident) = self.residents.get_mut(&id.raw()) {
-                    std::sync::Arc::make_mut(&mut resident.approximate_cache).force_refresh = true;
-                }
-            }
-            id
-        };
-        let observe = |memory: Option<&mut MemorySidecarState>, patch: &ExperiencePatch| {
-            memory.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?.observe_sealed_patch_with_undo(patch, !audited)
-        };
-        let mut record = |id: OrganismId, result| {
-            updates.push(match result {
-                Ok((receipt, undo)) => {
-                    self.staged_memories_rollback.record_observation_undo(id.raw(), undo);
-                    self.last_memory_update_receipts.push(receipt);
-                    true
-                }
-                Err(error) => {
-                    self.last_memory_observation_errors.push((id, error));
-                    false
-                }
-            });
-        };
-        if workers == 1 {
-            for selection in sealed {
-                let id = prepare(selection);
-                record(id, observe(self.memories.get_mut(&id.raw()), &selection.patch));
-            }
-        } else {
-            let mut sidecar = ordered_sidecars(&mut self.memories);
-            let mut work = Vec::with_capacity(sealed.len());
-            for selection in sealed {
-                let id = prepare(selection);
-                work.push((id, sidecar(id), &selection.patch, None));
-            }
-            cpu_preparation::run_parallel_mut(&mut work, workers, |(_, memory, patch, result)| {
-                *result = Some(observe(memory.take(), patch));
-            });
-            for (id, _, _, result) in work {
-                record(id, result.expect("memory observation completed"));
-            }
-        }
-        updates
-    }
-
-    fn observe_sealed_topology(&mut self, sealed: &[SealedLiveSelection], workers: usize) -> Vec<bool> {
-        use TopologyObservationDisposition::{DeferredRuntimeCadence, Observed, RejectedMissingOwner};
-        let audited = self.uses_audited_cognition();
-        let measure = self.performance_measurement_enabled;
-        let mut updates = Vec::with_capacity(sealed.len());
-        let mut due = |organism_id: OrganismId, patch: &ExperiencePatch| {
-            if audited {
-                return true;
-            }
-            let cache = &mut self
-                .residents
-                .get_mut(&organism_id.raw())
-                .expect("sealed resident remains owned")
-                .approximate_cache;
-            if !approximate_cognition::should_observe_topology(cache, patch.outcome()) {
-                return false;
-            }
-            std::sync::Arc::make_mut(cache).last_topology_tick = Some(patch.outcome().outcome_tick);
-            true
-        };
-        let mut record = |disposition: TopologyObservationDisposition| {
-            updates.push(disposition.was_observed());
-            self.last_topology_observations.push(disposition);
-        };
-        let metrics = &mut self.performance_metrics;
-        if !audited && workers > 1 {
-            let mut sidecar = ordered_sidecars(&mut self.topologies);
-            let mut work = Vec::with_capacity(sealed.len());
-            let mut active = 0;
-            for selection in sealed {
-                let organism_id = selection.handle.organism_id();
-                let patch = &selection.patch;
-                if due(organism_id, patch) {
-                    let owner = sidecar(organism_id).filter(|s| s.organism_id() == organism_id);
-                    active += usize::from(owner.is_some());
-                    work.push((owner, patch, RejectedMissingOwner { organism_id }));
-                } else {
-                    let tick = patch.outcome().outcome_tick;
-                    work.push((None, patch, DeferredRuntimeCadence { organism_id, tick }));
-                }
-            }
-            let started = measure.then(Instant::now);
-            let workers = if active >= 4 { workers } else { 1 };
-            cpu_preparation::run_parallel_mut(&mut work, workers, |(owner, patch, disposition)| {
-                if let Some(sidecar) = owner.take() {
-                    let receipt = std::sync::Arc::make_mut(sidecar)
-                        .observe_sealed_patch_and_advance_lifecycle_receipt(patch, patch.outcome().outcome_tick);
-                    *disposition = Observed(Box::new(receipt));
-                }
-            });
-            if let Some(started) = started {
-                metrics.sidecar_topology_observe_wall_ns =
-                    metrics.sidecar_topology_observe_wall_ns.saturating_add(elapsed_ns(started));
-            }
-            for (_, _, disposition) in work {
-                record(disposition);
-            }
-        } else {
-            for selection in sealed {
-                let organism_id = selection.handle.organism_id();
-                let patch = &selection.patch;
-                let tick = patch.outcome().outcome_tick;
-                if !due(organism_id, patch) {
-                    record(DeferredRuntimeCadence { organism_id, tick });
-                    continue;
-                }
-                let Some(sidecar) =
-                    self.topologies.get_mut(&organism_id.raw()).filter(|s| s.organism_id() == organism_id)
-                else {
-                    record(RejectedMissingOwner { organism_id });
-                    continue;
-                };
-                let sidecar = std::sync::Arc::make_mut(sidecar);
-                let started = measure.then(Instant::now);
-                let receipt = if audited {
-                    sidecar.observe_sealed_patch(patch)
-                } else {
-                    sidecar.observe_sealed_patch_and_advance_lifecycle_receipt(patch, tick)
-                };
-                if let Some(started) = started {
-                    metrics.sidecar_topology_observe_wall_ns =
-                        metrics.sidecar_topology_observe_wall_ns.saturating_add(elapsed_ns(started));
-                }
-                if audited {
-                    let started = measure.then(Instant::now);
-                    let _ = sidecar.advance_lifecycle(tick);
-                    if let Some(started) = started {
-                        metrics.sidecar_topology_lifecycle_wall_ns =
-                            metrics.sidecar_topology_lifecycle_wall_ns.saturating_add(elapsed_ns(started));
-                    }
-                }
-                record(Observed(Box::new(receipt)));
-            }
-        }
-        updates
     }
 
     fn discard_pending_transactions(&mut self, pending: &[(GpuBrainHandle, PendingEligibilityIdentity)]) {

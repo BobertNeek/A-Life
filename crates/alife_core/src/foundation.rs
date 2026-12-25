@@ -752,10 +752,25 @@ impl FoundationManifest {
     }
 }
 
+mod arc_f32_slice_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &Arc<[f32]>, serializer: S) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[f32]>, D::Error> {
+        Vec::<f32>::deserialize(deserializer).map(Arc::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundationWeightAsset {
     manifest: FoundationManifest,
-    weights: Vec<f32>,
+    #[serde(with = "arc_f32_slice_serde")]
+    weights: std::sync::Arc<[f32]>,
     digest: Blake3Digest,
 }
 
@@ -777,7 +792,7 @@ impl FoundationWeightAsset {
             && b.address_map_digest == a.address_map_digest
             && b.training_stage == a.training_stage
             && self.weights.len() == other.weights.len()
-            && self.weights.iter().zip(&other.weights).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.weights.iter().zip(other.weights.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
     }
     pub const fn is_n2048_signed_motor_v3(&self) -> bool {
         self.manifest.foundation_id.raw() == FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3.raw()
@@ -845,7 +860,7 @@ impl FoundationWeightAsset {
             FoundationPromotionReceipt::new(training_stage.digest(), None, Blake3Digest::from_hasher(provenance));
         let digest = compute_weight_asset_digest(&manifest, &weights)?;
         manifest.weight_asset = FoundationWeightAssetRef { digest, weight_count: weights.len() as u32 };
-        Ok(Self { manifest, weights, digest })
+        Ok(Self { manifest, weights: std::sync::Arc::from(weights), digest })
     }
     pub fn builtin_nano512_v1(sensor_profile: SensorProfile) -> Result<Self, ScaffoldContractError> {
         let bytes: &[u8] = match sensor_profile {
@@ -955,7 +970,7 @@ impl FoundationWeightAsset {
             digest,
             weight_count: u32::try_from(weights.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
         };
-        Ok(Self { manifest, weights, digest })
+        Ok(Self { manifest, weights: std::sync::Arc::from(weights), digest })
     }
     pub const fn digest(&self) -> Blake3Digest {
         self.digest
@@ -1025,7 +1040,7 @@ impl FoundationWeightAsset {
         push_u16(&mut out, FOUNDATION_ASSET_CODEC_VERSION);
         encode_manifest(&mut out, &self.manifest);
         push_u32(&mut out, u32::try_from(self.weights.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?);
-        for weight in &self.weights {
+        for weight in self.weights.iter() {
             push_u32(&mut out, weight.to_bits());
         }
         push_blake3(&mut out, self.digest);
@@ -1063,7 +1078,7 @@ impl FoundationWeightAsset {
         if cursor.remaining() != 0 {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        let asset = Self { manifest, weights, digest };
+        let asset = Self { manifest, weights: std::sync::Arc::from(weights), digest };
         asset.validate_self_contained()?;
         Ok(asset)
     }
@@ -1111,7 +1126,7 @@ impl FoundationWeightAsset {
         if self.is_nano512_readout_candidate() {
             let baseline = Self::nano512_readout_source(self.manifest.sensor_profile)?;
             let expected =
-                Self::from_nano512_readout_candidate(&baseline, self.weights.clone(), self.manifest.training_stage)?;
+                Self::from_nano512_readout_candidate(&baseline, self.weights.to_vec(), self.manifest.training_stage)?;
             if self != &expected {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }

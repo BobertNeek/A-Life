@@ -42,16 +42,21 @@ pub(super) struct CpuPreparationOutcome {
 }
 
 pub(super) fn preparation_worker_count(rows: usize, available: usize) -> usize {
-    available.clamp(
-        1,
-        if rows >= 32 {
-            4
-        } else if rows >= 8 {
-            2
-        } else {
-            1
-        },
-    )
+    if rows < 4 || available < 2 {
+        return 1;
+    }
+    // Keep one hardware thread free for the renderer/UI thread while saturating
+    // the remaining cores on medium and large populations.
+    let cap = if cfg!(feature = "hot-weight-workbench") {
+        available.clamp(1, 8)
+    } else {
+        available.saturating_sub(1).clamp(1, 7)
+    };
+    if rows >= 16 {
+        cap
+    } else {
+        cap.min(4)
+    }
 }
 
 fn upload_error(error: GpuClosedLoopError) -> ScaffoldContractError {
@@ -165,8 +170,9 @@ pub(super) fn worker_pool(workers: usize) -> Option<&'static rayon::ThreadPool> 
         return None;
     }
     POOL.get_or_init(|| {
-        let max_workers = if cfg!(feature = "hot-weight-workbench") { 8 } else { 4 };
-        let budget = thread::available_parallelism().map_or(1, usize::from).min(max_workers);
+        let available = thread::available_parallelism().map_or(1, usize::from);
+        let max_workers = if cfg!(feature = "hot-weight-workbench") { 8 } else { available.saturating_sub(1).clamp(1, 7) };
+        let budget = available.min(max_workers);
         if budget < 2 {
             return None;
         }
@@ -186,6 +192,18 @@ pub(super) fn run_parallel_mut<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], w
         pool.install(|| items.par_chunks_mut(grain).for_each(|chunk| chunk.iter_mut().for_each(f)));
     } else {
         items.iter_mut().for_each(func);
+    }
+}
+
+pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], workers: usize, func: F) -> Vec<R> {
+    if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
+        let grain = items.len().div_ceil(workers);
+        let f = &func;
+        pool.install(|| {
+            items.par_chunks(grain).flat_map_iter(|chunk| chunk.iter().map(f)).collect()
+        })
+    } else {
+        items.iter().map(func).collect()
     }
 }
 

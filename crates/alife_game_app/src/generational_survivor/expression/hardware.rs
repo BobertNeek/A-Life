@@ -791,7 +791,7 @@ fn r83_gpu_expression_inherited_circuits() -> ResultOf<()> {
     let f = Fixture::load()?;
     let mut gpu = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
     let mut stimulus = f.founder(1).clone();
-    let wiring = stimulus.brain.construction.inherited_wiring.as_deref_mut().unwrap();
+    let wiring = std::sync::Arc::make_mut(stimulus.brain.construction.inherited_wiring.as_mut().unwrap());
     // Drive one vocal cell, one association cue, a key, a value, a
     // query, a write gate, and a quiet reset gate. In particular the
     // lexical mirror is only active when the vocal input exceeds 0.55.
@@ -870,7 +870,7 @@ fn r83_gpu_expression_inherited_circuits() -> ResultOf<()> {
     {
         eprintln!("wiring probe {name}");
         let mut genome = stimulus.clone();
-        let w = genome.brain.construction.inherited_wiring.as_deref_mut().unwrap();
+        let w = std::sync::Arc::make_mut(genome.brain.construction.inherited_wiring.as_mut().unwrap());
         match name {
             "branch_output_gain" => {
                 let mut b = w.dendritic_branches.branches().to_vec();

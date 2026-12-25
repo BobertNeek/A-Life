@@ -68,10 +68,16 @@ impl GpuLiveBrainRuntime {
 
     pub(super) fn prospective_live_organism_ids(&self) -> BTreeSet<u64> {
         self.world
-            .organism_entity_ids()
-            .into_iter()
-            .filter(|(oid, _)| self.world.organism_registry().get(*oid).is_some_and(|r| r.lifecycle().is_alive()))
-            .map(|(oid, _)| oid.raw())
+            .organism_registry()
+            .iter()
+            .filter(|r| {
+                r.lifecycle().is_alive()
+                    && self
+                        .world
+                        .entity(r.world_entity_id())
+                        .is_some_and(|obj| obj.organism_id == Some(r.organism_id()))
+            })
+            .map(|r| r.organism_id().raw())
             .collect()
     }
 

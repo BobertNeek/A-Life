@@ -369,7 +369,7 @@ impl CheckpointBrain<'_> {
         let count = wiring.map_or(0, |w| w.dendritic_branches.branches().len());
         inherited.n2048_germline_branches =
             Some(u16::try_from(count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?);
-        inherited.inherited_wiring = wiring.cloned().map(Box::new);
+        inherited.inherited_wiring = wiring.cloned().map(std::sync::Arc::new);
         genome.bind_newborn_foundation()
     }
 }

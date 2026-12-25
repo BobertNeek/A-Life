@@ -277,6 +277,16 @@ impl GroundedSensorExtractor {
         snapshot: &PhysicalObservationSnapshot,
         tracker: &mut TrackedObjectRegistry,
     ) -> Result<GroundedSensingFrame, ScaffoldContractError> {
+        let (frame, staged) = Self::extract_staged(snapshot, tracker)?;
+        if let Some(candidate) = staged {
+            tracker.commit_staged_observer(snapshot.observer, candidate);
+        }
+        Ok(frame)
+    }
+    pub(crate) fn extract_staged(
+        snapshot: &PhysicalObservationSnapshot,
+        tracker: &TrackedObjectRegistry,
+    ) -> Result<(GroundedSensingFrame, Option<crate::tracked_objects::OrganismTrackedObjects>), ScaffoldContractError> {
         snapshot.validate_contract()?;
         if tracker.world_seed()
             != snapshot.visible.first().map_or(tracker.world_seed(), |object| object.tracking_provenance.world_seed)
@@ -292,7 +302,7 @@ impl GroundedSensorExtractor {
                 Ok((object, descriptor))
             })
             .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-        let tracked_ids = tracker.observe_batch(
+        let (tracked_ids, staged_tracker) = tracker.stage_observe_batch(
             snapshot.observer,
             prepared.iter().map(|(object, descriptor)| (object.tracking_provenance, *descriptor, snapshot.tick)),
         )?;
@@ -362,12 +372,15 @@ impl GroundedSensorExtractor {
             SensoryChannels::ZERO,
             ContextStreams::default(),
         )?;
-        Ok(GroundedSensingFrame {
-            sensory,
-            body: BodySnapshot { pose: snapshot.observer_pose, velocity: snapshot.observer_velocity },
-            slots,
-            transports,
-        })
+        Ok((
+            GroundedSensingFrame {
+                sensory,
+                body: BodySnapshot { pose: snapshot.observer_pose, velocity: snapshot.observer_velocity },
+                slots,
+                transports,
+            },
+            staged_tracker,
+        ))
     }
 }
 

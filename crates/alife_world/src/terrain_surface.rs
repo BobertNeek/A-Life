@@ -244,6 +244,113 @@ impl TerrainSurface {
             })
         })
     }
+    pub(crate) fn collect_obstacles_in_aabb(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+        out: &mut Vec<[f32; 6]>,
+    ) {
+        out.clear();
+        if self.obstacles.is_empty() {
+            return;
+        }
+        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
+        {
+            for &b in &self.obstacles {
+                if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
+                    out.push(b);
+                }
+            }
+            return;
+        }
+        let cx0 = (min_x / CELL).floor() as i32;
+        let cx1 = (max_x / CELL).floor() as i32;
+        let cz0 = (min_z / CELL).floor() as i32;
+        let cz1 = (max_z / CELL).floor() as i32;
+        let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
+        if span <= 0 || span > 64 {
+            for &b in &self.obstacles {
+                if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
+                    out.push(b);
+                }
+            }
+            return;
+        }
+        if span == 1 {
+            if let Some(rows) = self.cells.get(&(cx0, cz0)) {
+                for &i in rows {
+                    let b = self.obstacles[i];
+                    if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
+                        out.push(b);
+                    }
+                }
+            }
+            return;
+        }
+        let mut indices = Vec::new();
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if let Some(rows) = self.cells.get(&(cx, cz)) {
+                    indices.extend_from_slice(rows);
+                }
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for i in indices {
+            let b = self.obstacles[i];
+            if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
+                out.push(b);
+            }
+        }
+    }
+    pub(crate) fn any_obstacle_in_aabb_matching(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+        mut predicate: impl FnMut([f32; 6]) -> bool,
+    ) -> bool {
+        if self.obstacles.is_empty() {
+            return false;
+        }
+        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
+        {
+            return self
+                .obstacles
+                .iter()
+                .copied()
+                .any(|b| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b));
+        }
+        let cx0 = (min_x / CELL).floor() as i32;
+        let cx1 = (max_x / CELL).floor() as i32;
+        let cz0 = (min_z / CELL).floor() as i32;
+        let cz1 = (max_z / CELL).floor() as i32;
+        let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
+        if span <= 0 || span > 64 {
+            return self
+                .obstacles
+                .iter()
+                .copied()
+                .any(|b| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b));
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if let Some(rows) = self.cells.get(&(cx, cz)) {
+                    for &i in rows {
+                        let b = self.obstacles[i];
+                        if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
     pub fn walkable(&self, x: f32, z: f32) -> bool {
         self.walkable_with(x, z, crate::LocomotionLimits::default())
     }

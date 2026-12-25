@@ -27,8 +27,12 @@ pub struct BrainGenome {
     pub lobe_ratios: LobeRatioPlan,
     #[serde(default, skip_serializing_if = "NeuralAllocationV1::is_default")]
     pub neural_allocation: NeuralAllocationV1,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::dendritic::option_arc_wiring_serde"
+    )]
+    pub inherited_wiring: Option<std::sync::Arc<crate::dendritic::InheritedNeuralWiring>>,
     pub macro_connectome_masks: Vec<MacroConnectomeMask>,
     pub sparse_density_priors: Vec<SparseDensityPrior>,
     pub alpha_mask: AlphaMask,

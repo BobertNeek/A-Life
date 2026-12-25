@@ -26,8 +26,12 @@ pub struct CognitiveArchitecturePlan {
     parameters: CognitiveArchitectureGenomeParameters,
     #[serde(default, skip_serializing_if = "crate::NeuralAllocationV1::is_default")]
     allocation: crate::NeuralAllocationV1,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inherited_wiring: Option<Box<crate::dendritic::InheritedNeuralWiring>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::dendritic::option_arc_wiring_serde"
+    )]
+    inherited_wiring: Option<std::sync::Arc<crate::dendritic::InheritedNeuralWiring>>,
 }
 
 impl CognitiveArchitecturePlan {
