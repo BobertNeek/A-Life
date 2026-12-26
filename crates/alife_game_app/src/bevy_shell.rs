@@ -663,6 +663,7 @@ fn tick_production_gpu_brain(
         if !schedule.step_pending {
             if let Some(w) = worker.as_mut().filter(|w| w.dispatch_enabled) {
                 w.elapsed = 0.;
+                w.next_tick_deadline = None;
                 schedule.animation_speed = 0.;
                 w.queued = Some(live_tick_worker::PendingWork::Persistence);
                 return;
@@ -675,21 +676,22 @@ fn tick_production_gpu_brain(
     }
 
     let mut desktop = worker.as_mut().filter(|w| w.dispatch_enabled);
-    let continuous_active = desktop.as_ref().is_some_and(|w| w.next_tick_deadline.is_some());
     let frame_delta = desktop.as_ref().map_or(time.delta_secs(), |w| w.elapsed);
     if desktop.as_ref().is_none_or(|w| !w.published) {
         schedule.animation_speed = 0.0;
     }
-    if let Some(w) = desktop.as_mut() {
-        w.elapsed = 0.;
-    }
     let playback = schedule.playback;
     let rate = schedule.run_mode.wall_time_rate();
-    if playback != RuntimePlaybackState::Running || schedule.step_pending {
-        if let Some(w) = desktop.as_mut() {
+    if let Some(w) = desktop.as_mut() {
+        w.elapsed = 0.;
+        if playback != RuntimePlaybackState::Running
+            || schedule.step_pending
+            || schedule.startup_render_frames_remaining > 0
+        {
             w.next_tick_deadline = None;
         }
     }
+    let continuous_active = desktop.as_ref().is_some_and(|w| w.next_tick_deadline.is_some());
     let scheduled = match schedule.observe_frame(if continuous_active { 0.0 } else { frame_delta }) {
         Ok(plan) => plan,
         Err(e) => return fail_schedule(&mut schedule, &mut authority, format!("production scheduler failed: {e}")),

@@ -45,6 +45,20 @@ pub(super) enum PendingWork {
 enum WorkerMessage {
     Job(WorkerJob),
     Command(ProductionGpuBrainRuntimeResource, Box<dyn FnOnce(ProductionGpuBrainRuntimeResource) + Send>),
+    Shutdown,
+    #[cfg(test)]
+    Simulate(Box<dyn FnOnce(&Mailbox) + Send>),
+}
+
+type Mailbox = (Mutex<SharedMailbox>, Condvar);
+
+struct WorkerTick {
+    outcome: TickOutcome,
+    gpu_sample: Option<alife_gpu_backend::GpuNeuralTimingSample>,
+    retirements: Vec<WorldEntityId>,
+    climate: Option<alife_world::IslandClimate>,
+    metrics: crate::gpu_live_runtime::GpuLivePerformanceMetrics,
+    telemetry: crate::GpuBrainAuthorityTelemetry,
 }
 
 struct MailboxTickMeta {
@@ -98,7 +112,8 @@ struct CompletedJob {
 pub(super) struct LiveTickWorker {
     send: Sender<WorkerMessage>,
     receive: Receiver<CompletedJob>,
-    mailbox: Arc<(Mutex<SharedMailbox>, Condvar)>,
+    mailbox: Arc<Mailbox>,
+    thread: Option<std::thread::JoinHandle<()>>,
     busy: bool,
     pub(super) queued: Option<PendingWork>,
     retire_frame: Option<LiveBrainPresentationFrame>,
@@ -107,6 +122,24 @@ pub(super) struct LiveTickWorker {
     pub(super) elapsed: f32,
     pub(super) published: bool,
     pub(super) dispatch_enabled: bool,
+}
+
+fn request_yield((lock, cv): &Mailbox) {
+    // Drop must still wake a waiter if the other side unwound while holding the lock.
+    lock.lock().unwrap_or_else(|e| e.into_inner()).yield_requested = true;
+    cv.notify_all();
+}
+
+impl Drop for LiveTickWorker {
+    fn drop(&mut self) {
+        // A continuous job never polls the job channel. Wake both waits, then join
+        // outside the mailbox lock. CompletedJob uses an unbounded reply channel.
+        request_yield(&self.mailbox);
+        let _ = self.send.send(WorkerMessage::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -126,50 +159,56 @@ fn drain_mailbox_locked(state: &mut SharedMailbox) -> DrainedMailbox {
     }
 }
 
+fn execute_tick(owner: &mut ProductionGpuBrainRuntimeResource, collect_gpu_samples: bool) -> WorkerTick {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let out = owner.runtime.tick_outcome()?;
+        Ok(PreparedTick::new(out, owner))
+    }))
+    .unwrap_or_else(|_| {
+        Err(GameAppShellError::InvalidProductionFrontend { message: "authoritative tick worker failed".into() })
+    });
+    let rt = &mut owner.runtime;
+    WorkerTick {
+        outcome,
+        gpu_sample: if collect_gpu_samples { rt.take_completed_neural_timing_sample() } else { None },
+        retirements: rt.take_presentation_retirements(),
+        climate: rt.world().island_climate(),
+        metrics: rt.performance_metrics(),
+        telemetry: rt.authority_telemetry(),
+    }
+}
+
 fn run_continuous_tick_job(
-    job: &mut WorkerJob,
+    next_tick_deadline: Option<Instant>,
     attempt: TickAttempt,
-    mailbox: &(Mutex<SharedMailbox>, Condvar),
+    mailbox: &Mailbox,
+    mut tick: impl FnMut() -> WorkerTick,
 ) -> Option<Instant> {
     let tick_period = if attempt.paced {
         Duration::from_secs_f64(1.0 / (crate::CA13_FIXED_SIM_TICK_HZ as f64 * attempt.rate.max(1) as f64))
     } else {
         Duration::ZERO
     };
-    let mut next_deadline = job.next_tick_deadline.unwrap_or_else(Instant::now);
+    let mut next_deadline = next_tick_deadline.unwrap_or_else(Instant::now);
     let mut first = true;
     loop {
         let (yield_now, retired) = {
             let (lock, cv) = mailbox;
             let mut state = lock.lock().expect("live tick mailbox lock");
-            let retired = std::mem::take(&mut state.retire_frames);
-            if !first || !attempt.run_immediately {
-                if tick_period > Duration::ZERO {
-                    loop {
-                        if state.yield_requested {
-                            state.yield_requested = false;
-                            state.sleeping_between_ticks = false;
-                            break (true, retired);
-                        }
-                        let now = Instant::now();
-                        if now >= next_deadline {
-                            state.sleeping_between_ticks = false;
-                            break (false, retired);
-                        }
-                        state.sleeping_between_ticks = true;
-                        let wait = next_deadline.saturating_duration_since(now);
-                        let (next_state, _) = cv.wait_timeout(state, wait).expect("live tick mailbox condvar");
-                        state = next_state;
+            if tick_period > Duration::ZERO && (!first || !attempt.run_immediately) {
+                while !state.yield_requested {
+                    let wait = next_deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
                     }
-                } else if state.yield_requested {
-                    state.yield_requested = false;
-                    (true, retired)
-                } else {
-                    (false, retired)
+                    state.sleeping_between_ticks = true;
+                    state = cv.wait_timeout(state, wait).expect("live tick mailbox condvar").0;
                 }
-            } else {
-                (false, retired)
+                state.sleeping_between_ticks = false;
             }
+            // Admission and yield are serialized here, even for an immediate first
+            // tick. An admitted tick must finish its commit or rollback undisturbed.
+            (state.yield_requested, std::mem::take(&mut state.retire_frames))
         };
         drop(retired);
         if yield_now {
@@ -178,7 +217,7 @@ fn run_continuous_tick_job(
 
         let tick_started = Instant::now();
         if tick_period > Duration::ZERO {
-            if first && attempt.run_immediately && job.next_tick_deadline.is_none() {
+            if first && attempt.run_immediately && next_tick_deadline.is_none() {
                 next_deadline = tick_started + tick_period;
             } else {
                 let floor = tick_started.checked_sub(tick_period).unwrap_or(tick_started);
@@ -187,19 +226,7 @@ fn run_continuous_tick_job(
         }
         first = false;
 
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let out = job.runtime.runtime.tick_outcome()?;
-            Ok(PreparedTick::new(out, &mut job.runtime))
-        }))
-        .unwrap_or_else(|_| {
-            Err(GameAppShellError::InvalidProductionFrontend { message: "authoritative tick worker failed".into() })
-        });
-        let rt = &mut job.runtime.runtime;
-        let gpu_sample = if attempt.collect_gpu_samples { rt.take_completed_neural_timing_sample() } else { None };
-        let retirements = rt.take_presentation_retirements();
-        let climate = rt.world().island_climate();
-        let metrics = rt.performance_metrics();
-        let telemetry = rt.authority_telemetry();
+        let WorkerTick { outcome, gpu_sample, retirements, climate, metrics, telemetry } = tick();
 
         let (displaced_frame, should_stop) = {
             let (lock, _) = mailbox;
@@ -234,13 +261,7 @@ fn run_continuous_tick_job(
                     stop = true;
                 }
             }
-            if stop || state.yield_requested {
-                state.yield_requested = false;
-                state.sleeping_between_ticks = false;
-                (displaced, true)
-            } else {
-                (displaced, false)
-            }
+            (displaced, stop || state.yield_requested)
         };
         drop(displaced_frame);
         if should_stop {
@@ -250,26 +271,45 @@ fn run_continuous_tick_job(
 }
 
 pub(super) fn install(app: &mut App) {
+    let Some(slot) = app
+        .world()
+        .get_resource::<MainScheduleOrder>()
+        .and_then(|order| order.labels.iter().position(|label| *label == Update.intern()))
+    else {
+        return;
+    };
     let (send, jobs) = mpsc::channel::<WorkerMessage>();
     let (done, receive) = mpsc::channel();
     let mailbox = Arc::new((Mutex::new(SharedMailbox::default()), Condvar::new()));
     let worker_mailbox = Arc::clone(&mailbox);
-    let started = std::thread::Builder::new()
+    let Ok(thread) = std::thread::Builder::new()
         .name("alife-authoritative-tick".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             while let Ok(message) = jobs.recv() {
                 let mut job = match message {
+                    WorkerMessage::Shutdown => break,
                     WorkerMessage::Job(job) => job,
                     WorkerMessage::Command(owner, run) => {
                         run(owner);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    WorkerMessage::Simulate(run) => {
+                        run(&worker_mailbox);
                         continue;
                     }
                 };
                 // Free displaced presentation snapshots off the main render thread.
                 drop(job.retire_frame.take());
                 let (persistence_error, next_tick_deadline) = match job.work {
-                    PendingWork::Tick(attempt) => (None, run_continuous_tick_job(&mut job, attempt, &worker_mailbox)),
+                    PendingWork::Tick(attempt) => {
+                        let deadline =
+                            run_continuous_tick_job(job.next_tick_deadline, attempt, &worker_mailbox, || {
+                                execute_tick(&mut job.runtime, attempt.collect_gpu_samples)
+                            });
+                        (None, deadline)
+                    }
                     PendingWork::Persistence => {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             job.runtime.runtime.poll_persistence_for_shutdown()
@@ -286,19 +326,16 @@ pub(super) fn install(app: &mut App) {
                     break;
                 }
             }
-        });
-    if started.is_err() {
-        return;
-    }
-    let mut schedules = app.world_mut().resource_mut::<MainScheduleOrder>();
-    let Some(label) = schedules.labels.iter_mut().find(|l| **l == Update.intern()) else {
+        })
+    else {
         return;
     };
-    *label = DesktopUpdate.intern();
+    app.world_mut().resource_mut::<MainScheduleOrder>().labels[slot] = DesktopUpdate.intern();
     app.insert_non_send(LiveTickWorker {
         send,
         receive,
         mailbox,
+        thread: Some(thread),
         busy: false,
         queued: None,
         retire_frame: None,
@@ -310,7 +347,10 @@ pub(super) fn install(app: &mut App) {
     })
     .init_resource::<LastCommittedIslandClimate>()
     .add_systems(DesktopUpdate, drive_desktop_update)
-    .add_systems(Last, dispatch_pending_work);
+    .add_systems(
+        Last,
+        dispatch_pending_work.after(handoff_production_to_headless).after(close_after_production_smoke_timeout),
+    );
 }
 
 #[derive(Default)]
@@ -473,17 +513,14 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 let mailbox = Arc::clone(&worker.mailbox);
                 let since_last_update = worker.since_last_update;
                 if wait {
+                    // The HUD can acknowledge Pause without running Update. Close
+                    // admission before changing playback, even on that fast path.
+                    request_yield(&mailbox);
                     if !frame.window
                         && !frame.wheel
                         && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
                     {
                         return;
-                    }
-                    {
-                        let (lock, cv) = &*mailbox;
-                        let mut state = lock.lock().expect("live tick mailbox lock");
-                        state.yield_requested = true;
-                        cv.notify_all();
                     }
                     worker = world.non_send_mut::<LiveTickWorker>();
                     let start = Instant::now();
@@ -597,6 +634,27 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
 }
 
 fn dispatch_pending_work(world: &mut World) {
+    let worker = world.non_send::<LiveTickWorker>();
+    if !worker.busy && worker.queued.is_none() {
+        return;
+    }
+    // Playback, ownership or the loaded world can change between planning
+    // and dispatch. A paused save still needs its persistence polls.
+    let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
+    let exiting = world.get_resource::<Messages<AppExit>>().is_some_and(|events| !events.is_empty());
+    let ticks_allowed = schedule.playback == RuntimePlaybackState::Running
+        && !schedule.step_pending
+        && schedule.startup_render_frames_remaining == 0
+        && schedule.run_mode != crate::ProductionRunMode::HeadlessMaxSpeed;
+    if exiting || schedule.failed || (!ticks_allowed && !matches!(worker.queued, Some(PendingWork::Persistence))) {
+        if worker.busy {
+            request_yield(&worker.mailbox);
+        }
+        let mut worker = world.non_send_mut::<LiveTickWorker>();
+        worker.queued = None;
+        worker.next_tick_deadline = None;
+        return;
+    }
     let (work, retire_frame, next_tick_deadline, mailbox) = {
         let mut worker = world.non_send_mut::<LiveTickWorker>();
         let Some(work) = worker.queued.take() else {
@@ -675,6 +733,9 @@ pub(crate) fn run_command<T: Send + 'static>(
         Err(unavailable())
     })
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

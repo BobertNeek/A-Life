@@ -1614,6 +1614,27 @@ enum ExactPopulationCheckpointRuntimeWorkV1 {
     Failed,
 }
 
+impl ExactPopulationCheckpointRuntimeWorkV1 {
+    fn join_worker_on_shutdown(&mut self) {
+        // A normal save-and-quit already polled to Idle. On abrupt teardown
+        // disconnect both bounded channels before joining. The worker may be
+        // waiting for permission or trying to return a result. A commit already
+        // authorized must finish before a new owner can reuse the save path.
+        let handle = match std::mem::take(self) {
+            Self::Worker { worker, .. }
+            | Self::CommitWorker { worker, .. }
+            | Self::AwaitingJournal { worker, .. }
+            | Self::JournalWorker { worker, .. } => Some(worker.into_join_handle()),
+            Self::Finalizing { join_handle, .. } => Some(join_handle),
+            Self::FailedJoining { failed, .. } => failed.join_handle,
+            Self::Idle | Self::Capture { .. } | Self::CaptureFailed { .. } | Self::Failed => None,
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct ExactPopulationCheckpointWorkerSuccessV1 {
     transaction_id: u64,
     checkpoint_tick: Tick,
@@ -4825,6 +4846,7 @@ impl Drop for GpuLiveBrainRuntime {
         if self.flush_sleep_journal_publication_blocking().is_err() {
             self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
         }
+        self.exact_checkpoint_work.join_worker_on_shutdown();
     }
 }
 
@@ -10435,6 +10457,40 @@ mod tests {
                     return (error, worker_panicked)
                 }
             }
+        }
+    }
+
+    #[test]
+    fn checkpoint_shutdown_disconnects_waiters_and_joins_already_authorized_writes() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        for commit in [false, true] {
+            let (command_sender, commands) = mpsc::sync_channel(1);
+            let (events, event_receiver) = mpsc::sync_channel(1);
+            let (finished, result) = mpsc::channel();
+            if commit {
+                command_sender.send(ExactPopulationCheckpointWorkerCommandV1::CommitExact).unwrap();
+            }
+            let join_handle = thread::spawn(move || {
+                let receive = || commands.recv_timeout(Duration::from_secs(10));
+                if commit {
+                    assert!(matches!(receive(), Ok(ExactPopulationCheckpointWorkerCommandV1::CommitExact)));
+                }
+                assert!(matches!(receive(), Err(RecvTimeoutError::Disconnected)));
+                drop(events);
+                finished.send(()).unwrap();
+            });
+            let mut work = ExactPopulationCheckpointRuntimeWorkV1::Worker {
+                transaction_id: 1,
+                checkpoint_tick: Tick::ZERO,
+                expected_base_digest: String::new(),
+                capture_transaction_generation: 1,
+                population_set_digest: [0; 4],
+                worker: ExactPopulationCheckpointWorkerOwnerV1 { command_sender, event_receiver, join_handle },
+            };
+            work.join_worker_on_shutdown();
+            assert_eq!(result.try_recv(), Ok(()), "shutdown detached a checkpoint worker (commit={commit})");
         }
     }
 
