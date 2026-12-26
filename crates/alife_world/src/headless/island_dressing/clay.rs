@@ -150,18 +150,13 @@ impl HeadlessWorld {
                 }
             } else {
                 if piece.distance(x, z) > STUDIO_BALL_REACH
+                    || v.pieces.values().any(|p| !p.plant() && p.distance(x, z) < ball_radius)
                     || self.island_care_at(pos, IslandCareKind::Incubator, 1.2).is_some()
                 {
                     return None;
                 }
             }
             Some(pos)
-        };
-        let avoids_flush_studio = |x: f32, z: f32| {
-            !is_kiln
-                || !v.pieces.iter().any(|(pid, p)| {
-                    p.kind == "studio" && !v.forming.contains_key(pid) && p.distance(x, z) <= STUDIO_BALL_REACH
-                })
         };
         let clear_of_loose = |x: f32, z: f32| {
             !self.objects.values().any(|o| {
@@ -173,14 +168,43 @@ impl HeadlessWorld {
                     && (o.position.x - x).hypot(o.position.z - z) < o.radius + ball_radius
             })
         };
-        let center = valid_site(station_xz[0], station_xz[1]);
-        if let Some(pos) = center {
+        if !is_kiln {
+            // The Studio has solid walls and a roof. Start outside its front
+            // door, then work along the four faces in the building's frame.
+            let [w, d] = piece.extent();
+            let (sin, cos) = piece.yaw.sin_cos();
+            let gap = (STUDIO_BALL_REACH + ball_radius) * 0.5;
+            let spacing = 2. * ball_radius + 0.08;
+            for (half, edge, side) in
+                [(w, d + gap, false), (w, -d - gap, false), (d, w + gap, true), (d, -w - gap, true)]
+            {
+                let steps = (half / spacing) as usize;
+                let offsets = (1..=steps).flat_map(|i| {
+                    let delta = i as f32 * spacing;
+                    [-delta, delta]
+                });
+                for along in std::iter::once(0.).chain(offsets) {
+                    let (u, v) = if side { (edge, along) } else { (along, edge) };
+                    let x = piece.x + u * cos + v * sin;
+                    let z = piece.z - u * sin + v * cos;
+                    if let Some(pos) = valid_site(x, z).filter(|_| clear_of_loose(x, z)) {
+                        return Some(pos);
+                    }
+                }
+            }
+            return None;
+        }
+        let avoids_flush_studio = |x: f32, z: f32| {
+            !v.pieces.iter().any(|(pid, p)| {
+                p.kind == "studio" && !v.forming.contains_key(pid) && p.distance(x, z) <= STUDIO_BALL_REACH
+            })
+        };
+        if let Some(pos) = valid_site(station_xz[0], station_xz[1]) {
             if avoids_flush_studio(pos.x, pos.z) && clear_of_loose(pos.x, pos.z) {
                 return Some(pos);
             }
         }
-        let radii: &[f32] = if is_kiln { &[0.62, 0.98] } else { &[0.62, 1.05, 1.48] };
-        for &radius in radii {
+        for radius in [0.62, 0.98] {
             for step in 0..8 {
                 let angle = piece.yaw + step as f32 * std::f32::consts::FRAC_PI_4;
                 let (x, z) = (station_xz[0] + radius * angle.cos(), station_xz[1] + radius * angle.sin());
@@ -734,6 +758,26 @@ mod tests {
             .iter()
             .find_map(|(&id, p)| (p.kind == "egg_incubator_cradle").then_some(id))
             .unwrap()
+    }
+
+    #[test]
+    fn studio_ball_spots_clear_the_walls_and_stay_within_editing_reach() {
+        let mut world = HeadlessWorld::new(20261226);
+        world.enable_island_v2_for_new_game().unwrap();
+        let id = studio_id_of(&world);
+        let mut village = (*world.village_snapshot()).clone();
+        for yaw in [0., std::f32::consts::FRAC_PI_3, std::f32::consts::PI] {
+            village.pieces.get_mut(&id).unwrap().yaw = yaw;
+            let studio = &village.pieces[&id];
+            let spot = world
+                .station_ball_spot(&village, studio, false, [studio.x, studio.z], None, CLAY_BALL_RADIUS, None)
+                .expect("a clear Studio doorstep");
+            let edge = studio.distance(spot.x, spot.z);
+            assert!(
+                (CLAY_BALL_RADIUS..=STUDIO_BALL_REACH).contains(&edge),
+                "yaw {yaw} wall clearance {edge} at {spot:?}"
+            );
+        }
     }
 
     #[test]
