@@ -120,6 +120,10 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+# Run the actual speech parser and renderer with a headless world, without the GPU frontend.
+alife_semantic = { path = "../alife_semantic" }
+
 [features]
 world-epoch = ["gpu-runtime"]
 hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]

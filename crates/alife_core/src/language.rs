@@ -330,17 +330,34 @@ fn material_signature(slot: &GroundedObjectSlotV1) -> [u8; 3] {
 }
 
 impl UtteranceGroundingReceiptV2 {
+    // Same bounded wire fields and ledger. V2 is strictly teacher/peer evidence.
+    // V3 denotes a player's audible alias confirmed by this listener's own contact.
+    const PLAYER_CONTACT_V3: u16 = 3;
+
     pub fn try_from_sealed(
         patch: &ExperiencePatch,
         utterance_id: UtteranceId,
         sequence_position: u8,
         target_entity: WorldEntityId,
     ) -> Result<Self, ScaffoldContractError> {
+        Self::from_sealed_observation(
+            patch,
+            utterance_id,
+            sequence_position,
+            target_entity,
+            UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
+        )
+    }
+
+    fn from_sealed_observation(
+        patch: &ExperiencePatch,
+        utterance_id: UtteranceId,
+        sequence_position: u8,
+        target_entity: WorldEntityId,
+        schema_version: u16,
+    ) -> Result<Self, ScaffoldContractError> {
         patch.validate_contract()?;
-        if !patch.outcome().success
-            || patch.outcome().physical.target_entity != Some(target_entity)
-            || patch.decision().selected_action.target_entity != Some(target_entity)
-        {
+        if patch.decision().selected_action.target_entity != Some(target_entity) {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         let neural = patch.decision().neural_evidence()?;
@@ -370,10 +387,16 @@ impl UtteranceGroundingReceiptV2 {
             .flatten()
             .filter(|heard| heard.utterance_id == utterance_id && heard.sequence_position == sequence_position);
         let heard = matches.next().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        if matches.next().is_some()
-            || heard.source_kind == UtteranceSourceKind::Player
-            || heard.addressee != Some(patch.header().organism_id)
-            || heard.token_id == 0
+        if matches.next().is_some() || heard.addressee != Some(patch.header().organism_id) || heard.token_id == 0 {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        if schema_version == Self::PLAYER_CONTACT_V3 {
+            if !player_alias_contact(patch, heard, selected, slot) {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+        } else if heard.source_kind == UtteranceSourceKind::Player
+            || !patch.outcome().success
+            || patch.outcome().physical.target_entity != Some(target_entity)
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -381,7 +404,7 @@ impl UtteranceGroundingReceiptV2 {
             u16::try_from(heard.token_id).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
         )?;
         let receipt = Self {
-            schema_version: UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
+            schema_version,
             organism_id: patch.header().organism_id,
             sequence_id: patch.header().sequence_id,
             utterance_id,
@@ -414,8 +437,18 @@ impl UtteranceGroundingReceiptV2 {
         if let Some(source) = self.source_entity {
             source.validate()?;
         }
-        if self.schema_version != UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION
-            || self.source_kind == UtteranceSourceKind::Player
+        let valid_source = match self.source_kind {
+            UtteranceSourceKind::Player => {
+                self.schema_version == Self::PLAYER_CONTACT_V3
+                    && self.speaker_id.is_none()
+                    && self.source_entity.is_none()
+                    && self.selected_action == ActionKind::Interact
+                    && (1..LanguageCodebookV1::MAX_HEARD_TOKENS).contains(&self.sequence_position)
+                    && self.alias_material.is_some()
+            }
+            _ => self.schema_version == UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
+        };
+        if !valid_source
             || (self.source_kind == UtteranceSourceKind::Creature && self.speaker_id.is_none())
             || self.token.raw() == 0
             || (self.alias_material.is_some() && !(129..=192).contains(&self.token.raw()))
@@ -426,6 +459,66 @@ impl UtteranceGroundingReceiptV2 {
         }
         Ok(())
     }
+}
+
+/// Only physical co-occurrence is evidence. The Hand's world-space sound
+/// origin must coincide with one uniquely observed object, and the listener
+/// must have independently succeeded in touching or consuming that very object.
+fn player_alias_contact(
+    patch: &ExperiencePatch,
+    alias: &crate::HeardToken,
+    selected: &crate::ActionCandidate,
+    slot: &GroundedObjectSlotV1,
+) -> bool {
+    let frame = patch.pre_action().perception();
+    if selected.kind != ActionKind::Interact
+        || selected.target.position != Some(alias.source_position)
+        || slot.confidence.raw() <= 0.0
+        || selected.sensor_confidence.raw() <= 0.0
+        || frame.candidates().iter().any(|other| {
+            other.target.position == selected.target.position && other.target.entity != selected.target.entity
+        })
+    {
+        return false;
+    }
+    // A bare name may just be a call. Require context before the alias,
+    // one addressed utterance, one novel code and no negative polarity.
+    let words = &frame.sensory().language_context.heard_tokens;
+    if alias.sequence_position == 0
+        || !words.iter().flatten().enumerate().all(|(index, word)| {
+            word.utterance_id == alias.utterance_id
+                && usize::from(word.sequence_position) == index
+                && word.source_kind == UtteranceSourceKind::Player
+                && word.speaker_id.is_none()
+                && word.teacher_channel.is_none()
+                && word.source_entity.is_none()
+                && word.addressee == alias.addressee
+                && word.source_position == alias.source_position
+                && word.confidence.raw() > 0.0
+                && (word.sequence_position == alias.sequence_position || !(129..=192).contains(&word.token_id))
+                && crate::CREATURE_ENGLISH_ROLE_MASKS[word.token_id as usize] & 0x10 == 0
+        })
+    {
+        return false;
+    }
+    let command = &patch.decision().selected_action;
+    let outcome = patch.outcome();
+    let physical = if let Some(joint) = &outcome.joint {
+        let Some(channel) = crate::experience::representative_joint_channel_outcome(command, joint) else {
+            return false;
+        };
+        if !channel.execution_evidence.is_some_and(|e| e.succeeded) {
+            return false;
+        }
+        channel.physical
+    } else {
+        if !outcome.success {
+            return false;
+        }
+        outcome.physical
+    };
+    physical.target_entity == command.target_entity
+        && matches!(physical.contact, crate::PhysicalContactKind::Touch | crate::PhysicalContactKind::Consumed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +601,12 @@ impl LanguageGroundingLedger {
         Ok(())
     }
     pub fn observe_grounding_v2(&mut self, receipt: UtteranceGroundingReceiptV2) -> Result<(), ScaffoldContractError> {
+        if receipt.schema_version != UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        self.record_grounding(receipt)
+    }
+    fn record_grounding(&mut self, receipt: UtteranceGroundingReceiptV2) -> Result<(), ScaffoldContractError> {
         receipt.validate_contract()?;
         let sequence = receipt.sequence_id.raw();
         if sequence <= self.last_grounding_v2_sequence_id
@@ -569,11 +668,20 @@ impl LanguageGroundingLedger {
                 .flatten()
                 .filter(|heard| (129..=192).contains(&heard.token_id))
                 .find_map(|heard| {
-                    UtteranceGroundingReceiptV2::try_from_sealed(
+                    let schema_version = if heard.source_kind == UtteranceSourceKind::Player {
+                        if self.utterance_receipts_v2.iter().any(|r| r.utterance_id == heard.utterance_id) {
+                            return None;
+                        }
+                        UtteranceGroundingReceiptV2::PLAYER_CONTACT_V3
+                    } else {
+                        UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION
+                    };
+                    UtteranceGroundingReceiptV2::from_sealed_observation(
                         patch,
                         heard.utterance_id,
                         heard.sequence_position,
                         target,
+                        schema_version,
                     )
                     .ok()
                 });
@@ -581,7 +689,7 @@ impl LanguageGroundingLedger {
                 if self.utterance_receipts_v2.len() == LANGUAGE_GROUNDING_LEDGER_CAPACITY {
                     self.utterance_receipts_v2.remove(0);
                 }
-                self.observe_grounding_v2(receipt)?;
+                self.record_grounding(receipt)?;
                 self.validate_contract()?;
                 return Ok(());
             }

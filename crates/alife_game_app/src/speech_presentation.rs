@@ -680,6 +680,9 @@ impl CreatureSpeechPresentationBuffer {
 }
 
 #[cfg(test)]
+mod grounded_words_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alife_core::{Confidence, SpeechMotorPayload, Vec3f};
