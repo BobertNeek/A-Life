@@ -140,7 +140,7 @@ impl Panel {
     fn evaluate(&mut self, args: EvaluateArgs) -> Result<Rows> {
         validate_eval_limits(args.max_decisions, args.max_world_ticks)?;
         ensure(
-            args.plasticity_mode == WorkbenchPlasticity::Active
+            matches!(args.plasticity_mode, WorkbenchPlasticity::Active)
                 && args.controlled_gpu_time_ns.map(|v| v.0) == Some(0)
                 && !args.capture_activations
                 && args.include_decision_traces,
