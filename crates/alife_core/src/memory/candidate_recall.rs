@@ -46,8 +46,10 @@ pub(super) fn candidate_record_from_patch_runtime(
         .max(disappointment)
         .max(outcome.prediction_error.raw())
         .max(patch.pre_action().sensory().channels.novelty_signal.raw());
+    let predicted_drive_delta_bits = drive_memory::capture(patch)?;
     let record = CandidateMemoryRecordV2 {
-        schema_version: MEMORY_RECALL_SCHEMA_VERSION,
+        schema_version: drive_memory::record_schema(false, predicted_drive_delta_bits.is_some())?,
+        predicted_drive_delta_bits,
         memory_id,
         organism_id_raw: query.organism_id().raw(),
         source_sequence_id: patch.header().sequence_id,
@@ -170,8 +172,14 @@ pub(super) fn merge_candidate_records(
     {
         merged.joint_event = observation.joint_event.clone();
     }
+    merged.predicted_drive_delta_bits = drive_memory::merge(
+        retained.predicted_drive_delta_bits.as_deref(),
+        observation.predicted_drive_delta_bits.as_deref(),
+        old_weight,
+        new_weight,
+    );
     merged.schema_version =
-        if merged.joint_event.is_some() { joint_membership::RECORD_SCHEMA } else { MEMORY_RECALL_SCHEMA_VERSION };
+        drive_memory::record_schema(merged.joint_event.is_some(), merged.predicted_drive_delta_bits.is_some())?;
     merged.observation_count = new_count;
     merged.validate_contract()?;
     Ok(merged)

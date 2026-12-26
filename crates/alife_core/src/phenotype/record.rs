@@ -21,6 +21,45 @@ use super::{
 const PHENOTYPE_SCHEMA_VERSION: u16 = 5;
 const PHENOTYPE_DOMAIN: &[u8] = b"alife.brain.phenotype.v5";
 
+impl super::N4096ResearchLayoutV1 {
+    /// The optional drive readout follows all ordinary memory and cognitive
+    /// inputs. L10 is retired and has no decoder lane.
+    pub const DRIVE_LANE_START: u16 = crate::COGNITIVE_CHANNEL_LANE_END;
+    pub const DRIVE_COUNT: usize = crate::DriveDelta::CHANNEL_COUNT - 1;
+    pub const DRIVE_LANE_END: u16 = Self::DRIVE_LANE_START + Self::DRIVE_COUNT as u16;
+}
+
+impl super::PhenotypeGrowthMigration {
+    /// Opt a freshly grown, unpromoted brain into the research memory layout.
+    /// Coordinates and weights stay put. The wider decoder input budget is
+    /// hashed into the phenotype, so an ordinary checkpoint cannot be silently
+    /// reopened with different input semantics.
+    pub fn with_research_drive_memory(mut self) -> Result<Self, ScaffoldContractError> {
+        let capacity = BrainCapacityClass::n4096_research();
+        self.phenotype.validate_against(&capacity)?;
+        if self.receipt.promoted
+            || self.receipt.target_hash != self.phenotype.phenotype_hash()
+            || self.receipt.target_address_map_digest != self.phenotype.persistent_address_map().digest()
+            || self.phenotype.compiler_inputs_digest() != self.compiler_inputs.canonical_digest()
+            || self.phenotype.research_drive_memory_enabled()
+        {
+            return Err(ScaffoldContractError::PhenotypeCompile);
+        }
+        self.phenotype.budgets.global.decoder_input_lanes = super::N4096ResearchLayoutV1::DRIVE_LANE_END;
+        self.phenotype.phenotype_hash = self.phenotype.recompute_phenotype_hash()?;
+        self.phenotype.validate_against(&capacity)?;
+        self.receipt.target_hash = self.phenotype.phenotype_hash();
+        Ok(self)
+    }
+}
+
+impl BrainPhenotype {
+    pub fn research_drive_memory_enabled(&self) -> bool {
+        self.brain_class_id == BrainCapacityClass::N4096_RESEARCH_ID
+            && self.budgets.global.decoder_input_lanes == super::N4096ResearchLayoutV1::DRIVE_LANE_END
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveArchitecturePlan {
     parameters: CognitiveArchitectureGenomeParameters,

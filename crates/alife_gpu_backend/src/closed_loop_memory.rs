@@ -7,6 +7,56 @@ use alife_core::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::{GpuBrainSlot, GpuClosedLoopError};
+use alife_core::N4096ResearchLayoutV1 as Large;
+
+/// Only the duplicated upper memory sources in an opted-in growth layout
+/// consume the new inputs. Keep canonical coordinates and packed row order
+/// stable for transport of the old weights, eligibility and replay indices.
+pub(crate) fn drive_memory_sources(
+    class_id: u32,
+    neurons: u32,
+    stride: u32,
+) -> Result<Option<std::ops::Range<u32>>, GpuClosedLoopError> {
+    if stride != u32::from(Large::DRIVE_LANE_END) {
+        return Ok(None);
+    }
+    if class_id != u32::from(alife_core::BrainCapacityClass::N4096_RESEARCH_ID.raw()) || neurons != Large::NEURON_COUNT
+    {
+        return Err(GpuClosedLoopError::LayoutMismatch);
+    }
+    let layout = Large::lobe_layout().map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
+    let lobe = layout.region(alife_core::LobeKind::MemoryInterface).ok_or(GpuClosedLoopError::LayoutMismatch)?;
+    Ok(Some(lobe.start + lobe.len / 2..lobe.end()))
+}
+
+pub(crate) fn drive_memory_lane(upper: &std::ops::Range<u32>, source: u32) -> Option<u32> {
+    if !upper.contains(&source) {
+        return None;
+    }
+    // Growth duplicates the twelve interleaved N2048 memory channels. The
+    // final two retain their existing inputs, even in the upper half.
+    let channel =
+        (source - upper.start) % (MemoryChannelPlan::TARGET_LATENT_WIDTH + MemoryChannelPlan::FAMILY_VALUE_WIDTH);
+    (channel < Large::DRIVE_COUNT as u32).then_some(u32::from(Large::DRIVE_LANE_START) + channel)
+}
+
+pub(crate) fn validate_drive_memory_frame(
+    frame: &PerceptionFrame,
+    slot: &GpuBrainSlot,
+) -> Result<(), GpuClosedLoopError> {
+    let enabled = slot.decoder_input_stride() == u32::from(Large::DRIVE_LANE_END);
+    let deltas = frame.context().research_drive_deltas();
+    if deltas.is_some() != enabled
+        || deltas.is_some_and(|rows| {
+            rows.len() != frame.candidates().len()
+                || slot.record().class_id != u32::from(alife_core::BrainCapacityClass::N4096_RESEARCH_ID.raw())
+                || slot.record().neuron_count != Large::NEURON_COUNT
+        })
+    {
+        return Err(GpuClosedLoopError::MalformedUpload);
+    }
+    Ok(())
+}
 
 pub const GPU_MEMORY_CONTEXT_HEADER_WORDS: usize = 16;
 pub const GPU_CANDIDATE_MEMORY_RECORD_WORDS: usize = 16;
@@ -241,6 +291,7 @@ impl GpuMemoryContextUpload {
         frame: &PerceptionFrame,
         slot: &GpuBrainSlot,
     ) -> Result<(), GpuClosedLoopError> {
+        validate_drive_memory_frame(frame, slot)?;
         if self.offset_domain != GpuMemoryOffsetDomain::Local {
             return Err(GpuClosedLoopError::InvalidOffsetDomain);
         }
@@ -310,7 +361,7 @@ impl GpuMemoryContextUpload {
             // error priority for malformed caller-owned uploads. Runtime uploads
             // already validated this exact binding on construction against the same
             // immutable frame digests checked above.
-            if !memory_records_match_context(&self.records, frame.context().values()) {
+            if !memory_records_match_context(&self.records, frame.context()) {
                 return Err(GpuClosedLoopError::MalformedUpload);
             }
         }
@@ -324,6 +375,7 @@ impl GpuMemoryContextUpload {
         slot: &GpuBrainSlot,
         forecast_enabled: bool,
     ) -> Result<Self, GpuClosedLoopError> {
+        validate_drive_memory_frame(frame, slot)?;
         let record = slot.record();
         let profile = frame.profile_provenance().identity();
         let candidate_count =
@@ -361,7 +413,7 @@ impl GpuMemoryContextUpload {
         let cognitive_records = recall
             .cognitive_context()
             .and_then(|context| context.cognitive_projection.as_ref())
-            .filter(|_| slot.decoder_input_stride() >= 54)
+            .filter(|_| slot.cognitive_channels())
             .map(|projection| {
                 if projection.base_frame_digest != frame.base_digest()
                     || projection.candidates.len() != frame.candidates().len()
@@ -409,7 +461,7 @@ impl GpuMemoryContextUpload {
                     })
                     .collect()
             });
-        if !memory_records_match_context(&records, frame.context().values()) {
+        if !memory_records_match_context(&records, frame.context()) {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
         let candidate_feature_digests = match recall
@@ -473,7 +525,12 @@ impl GpuMemoryContextUpload {
 
 // Compare the exact encoded lane sequence without temporary heap storage.
 // Iterator equality checks length and f32 equality; signed zeros compare equal.
-fn memory_records_match_context(records: &[GpuCandidateMemoryRecord], context: &[f32]) -> bool {
+fn memory_records_match_context(
+    records: &[GpuCandidateMemoryRecord],
+    block: &alife_core::PerceptionContextBlock,
+) -> bool {
+    let tail = block.research_drive_deltas().map_or(0, |rows| rows.len() * Large::DRIVE_COUNT);
+    let context = &block.values()[..block.values().len() - tail];
     records
         .iter()
         .flat_map(|row| {

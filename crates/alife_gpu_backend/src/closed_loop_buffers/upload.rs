@@ -260,15 +260,24 @@ impl GpuPhenotypeUpload {
             return Err(GpuClosedLoopError::NonFinitePayload);
         }
 
+        let upper_memory = crate::closed_loop_memory::drive_memory_sources(
+            u32::from(phenotype.brain_class_id().raw()),
+            neuron_count,
+            u32::from(phenotype.budgets().global.decoder_input_lanes),
+        )?;
         let decoder_eligibility_metadata = all_decoders
             .iter()
             .enumerate()
             .map(|(eligibility_local_index, (canonical_id, row, coordinate))| {
+                let drive_lane = upper_memory
+                    .as_ref()
+                    .filter(|_| coordinate.head() == alife_core::DecoderHeadKind::MemoryContext)
+                    .and_then(|upper| crate::closed_loop_memory::drive_memory_lane(upper, row.source()));
                 GpuDecoderEligibilityMetadata {
                     global_synapse_id: canonical_to_local[*canonical_id],
                     decoder_head: coordinate.head().raw(),
                     family: u32::from(coordinate.family().raw()),
-                    input_lane: u32::from(coordinate.input_lane()),
+                    input_lane: drive_lane.unwrap_or(u32::from(coordinate.input_lane())),
                     // Eligibility reads the final activation heap directly, so this
                     // runtime-local lane is the absolute compiled source neuron rather
                     // than the candidate decoder's lobe-local motor ordinal.

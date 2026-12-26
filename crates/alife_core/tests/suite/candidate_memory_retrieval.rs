@@ -603,6 +603,13 @@ fn portable_memory_assets_roundtrip_private_indices_and_reject_tampering() {
     assert_eq!(active.profile, profile);
     assert_eq!(active.records.len(), 1);
     assert_eq!(active.records[0].sealed_sequence_id_raw, 1);
+    // Existing checkpoint bytes must not acquire a null research extension.
+    let wire = serde_json::to_string(&active).unwrap();
+    assert!(!wire.contains("predicted_drive_delta_bits"));
+    let active: alife_core::PortableMemoryBankAssetV2 = serde_json::from_str(&wire).unwrap();
+    assert_eq!(active.schema_version, 2);
+    assert_eq!(active.records[0].predicted_drive_delta_bits, None);
+    assert_eq!(serde_json::to_string(&active).unwrap(), wire);
     let restored =
         MemorySidecarState::restore_portable(profile, *sidecar.compaction_checkpoint(), active.clone(), None).unwrap();
     assert_eq!(restored.recall_frame(&cyan_amber_family_draft()).unwrap().receipt().bank_digest, before);

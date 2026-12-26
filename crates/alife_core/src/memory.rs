@@ -25,6 +25,7 @@ pub const MEMORY_MERGE_SIMILARITY: f32 = 0.98;
 
 const CANDIDATE_MEMORY_BANK_DOMAIN: &[u8] = b"ALIFE-CANDIDATE-MEMORY-BANK-V2";
 
+mod drive_memory;
 mod joint_membership;
 pub use joint_membership::JointMembershipSourceV1;
 mod executed_action;
@@ -351,8 +352,9 @@ impl PreparedMemoryRecall {
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let expected_context_digest = self.context.to_perception_context_block()?.canonical_digest();
-        if self.receipt.context_digest != expected_context_digest {
+        if self.receipt.context_digest != self.encoded_context.canonical_digest()
+            || !drive_memory::matches_context(&self.context, &self.encoded_context)?
+        {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         for (index, (query, candidate)) in self.candidate_queries.iter().zip(draft.candidates()).enumerate() {
@@ -550,7 +552,7 @@ impl FinalizedMemoryRecall {
             || self.context.profile != frame.profile_provenance().identity()
             || self.context.candidates.len() != frame.candidates().len()
             || self.candidate_keys.len() != frame.candidates().len()
-            || self.context.to_perception_context_block()?.canonical_digest() != self.context_digest
+            || !drive_memory::matches_context(&self.context, frame.context())?
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
@@ -1521,6 +1523,12 @@ impl MemoryBank {
         } else {
             candidate_record_from_patch(candidate_memory_id, patch)?
         };
+        if (joint_membership
+            && (self.candidate_store.drive_records != 0 || candidate_record.predicted_drive_delta_bits.is_some()))
+            || (self.candidate_store.joint_records != 0 && candidate_record.predicted_drive_delta_bits.is_some())
+        {
+            return Err(ScaffoldContractError::MemoryModeConflict);
+        }
         if joint_membership {
             candidate_record.joint_event = joint_membership::CheckedJointEvent::capture(&candidate_record, patch)?;
             if candidate_record.joint_event.is_some() {

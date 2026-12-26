@@ -40,6 +40,8 @@ Why this order matters:
 
 ## 3. Forward Expansion Without Rollback (`N2048 → N4096` and Beyond)
 
+The [Large4096 drive memory experiment](architecture/large4096-drive-memory.md) documents the optional GPU readout, checkpoint boundary and controls for an admitted research scaffold.
+
 Post-RL brains do **not** need to roll back to a pre-RL checkpoint (`R62`) before expanding:
 
 - **Function-preserving lobe doubling:** `PhenotypeGrowthMigration::compile_n2048_to_n4096` in `crates/alife_core/src/phenotype/migration.rs` doubles every one of the 9 lobes. The lower half of each lobe preserves the exact trained `N2048` brain; the upper half adds `2,048` completely dormant (`0.0`-weight) neurons and `32,768` dormant synapses (including fresh `ActionCandidate` and `MemoryContext` decoder capacity).

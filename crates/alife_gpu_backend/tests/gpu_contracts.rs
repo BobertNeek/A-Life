@@ -6,6 +6,8 @@ mod support;
 mod checkpoint;
 #[path = "gpu_contracts/plasticity_memory.rs"]
 mod plasticity_memory;
+#[path = "gpu_contracts/research_drive_memory.rs"]
+mod research_drive_memory;
 #[path = "gpu_contracts/runtime_admission.rs"]
 mod runtime_admission;
 #[path = "gpu_contracts/sleep.rs"]

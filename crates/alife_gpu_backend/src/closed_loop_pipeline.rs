@@ -763,6 +763,8 @@ impl GpuActiveBatchUpload {
             // place instead of cloning its candidate/cognitive record buffers.
             if let Some(memory) = entry.memory_upload {
                 memory.validate_borrowed_for_batch(entry.frame, entry.slot)?;
+            } else if entry.phenotype.research_drive_memory_enabled() {
+                return Err(GpuClosedLoopError::MalformedUpload);
             }
             let memory_upload = entry.memory_upload;
 
@@ -3634,6 +3636,15 @@ fn validate_dispatch(max_neurons: u32, batch: &GpuActiveBatchUpload) -> Result<(
         }
         let candidate_count =
             usize::try_from(learning.candidate_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        let drive_memory =
+            learning.decoder_input_stride == u32::from(alife_core::N4096ResearchLayoutV1::DRIVE_LANE_END);
+        if drive_memory
+            && (memory_binding.is_none()
+                || header.class_id != u32::from(alife_core::BrainCapacityClass::N4096_RESEARCH_ID.raw())
+                || header.neuron_count != alife_core::N4096ResearchLayoutV1::NEURON_COUNT)
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
         for candidate_index in 0..candidate_count {
             let candidate_start = usize::try_from(learning.candidate_offset)
                 .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
@@ -3665,6 +3676,18 @@ fn validate_dispatch(max_neurons: u32, batch: &GpuActiveBatchUpload) -> Result<(
                 || candidate.feature_offset != expected_feature_offset
             {
                 return Err(GpuClosedLoopError::MalformedUpload);
+            }
+            if drive_memory {
+                let start = usize::from(alife_core::N4096ResearchLayoutV1::DRIVE_LANE_START);
+                let end = usize::from(alife_core::N4096ResearchLayoutV1::DRIVE_LANE_END);
+                let values = batch
+                    .frame_payload_words
+                    .get(expected_feature_offset as usize..)
+                    .and_then(|words| words.get(start..end))
+                    .ok_or(GpuClosedLoopError::MalformedUpload)?;
+                if values.iter().any(|&value| !(-1.0..=1.0).contains(&f32::from_bits(value))) {
+                    return Err(GpuClosedLoopError::MalformedUpload);
+                }
             }
         }
         let expected_outcome_offset = learning

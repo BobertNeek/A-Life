@@ -173,12 +173,18 @@ pub struct GpuBrainSlot {
     ranges: GpuSlotWordRanges,
     decoder_input_stride: u32,
     sensor_profile_raw: u32,
+    // Extra drive lanes may follow a reserved but inactive cognitive range.
+    cognitive_channels: bool,
     // Host-only immutable capability derived from the validated phenotype.
     grounded_orientation_repertoire: bool,
     brain_slot_index: u32,
     bucket_ownership_token: u64,
 }
 impl GpuBrainSlot {
+    pub(crate) const fn cognitive_channels(&self) -> bool {
+        self.cognitive_channels
+    }
+
     pub(crate) const fn grounded_orientation_repertoire(&self) -> bool {
         self.grounded_orientation_repertoire
     }
@@ -955,6 +961,13 @@ fn validate_learning_slot_layout(
         counts.memory_weight_indices,
     )?;
     let rows_per_family = counts.memory_weight_indices / 8;
+    let decoder: super::GpuDecoderPlanRecord =
+        read_pod_at(immutable_plan_words, immutable_plan_base, ranges.decoder_plan_words.start)?;
+    let upper_memory = crate::closed_loop_memory::drive_memory_sources(
+        record.class_id,
+        record.neuron_count,
+        decoder.flattened_input_lane_count,
+    )?;
     let mut seen_memory_rows = vec![false; decoder_count];
     for (map_index, global_synapse_id) in memory_map.iter().copied().enumerate() {
         let decoder_local = global_synapse_id
@@ -963,11 +976,20 @@ fn validate_learning_slot_layout(
             .ok_or(GpuClosedLoopError::MalformedUpload)?;
         let expected_family = map_index / rows_per_family;
         let metadata = decoder_metadata.get(decoder_local).ok_or(GpuClosedLoopError::MalformedUpload)?;
+        let drive_lane = if let Some(upper) = &upper_memory {
+            let source = synapse_metadata
+                .get(global_synapse_id as usize)
+                .ok_or(GpuClosedLoopError::MalformedUpload)?
+                .source_neuron;
+            crate::closed_loop_memory::drive_memory_lane(upper, source)
+        } else {
+            None
+        };
         if seen_memory_rows[decoder_local]
             || metadata.global_synapse_id != global_synapse_id
             || metadata.decoder_head != 2
             || metadata.family as usize != expected_family
-            || !(24..36).contains(&metadata.input_lane)
+            || drive_lane.map_or_else(|| !(24..36).contains(&metadata.input_lane), |lane| metadata.input_lane != lane)
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
@@ -2045,6 +2067,7 @@ impl GpuFixedClassArenaPlan {
             ranges: ranges.layout.clone(),
             decoder_input_stride: upload.decoder_plans[0].flattened_input_lane_count,
             sensor_profile_raw: upload.encoder_plans[0].sensor_profile_raw,
+            cognitive_channels: phenotype.cognitive_channel_plan().is_some(),
             grounded_orientation_repertoire: phenotype.cognitive_architecture().grounded_orientation_repertoire()
                 && phenotype.sensor_profile() == alife_core::SensorProfile::GroundedObjectSlotsV1,
             brain_slot_index: slot,

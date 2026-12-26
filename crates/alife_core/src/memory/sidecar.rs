@@ -39,6 +39,9 @@ pub struct PortableMemoryRecordV2 {
     pub executed_actions_json: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint_event_json: Option<Vec<u8>>,
+    /// Schema 4 only. Canonical f32 bits in DriveDelta order, excluding retired L10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_drive_delta_bits: Option<Box<[u32; crate::N4096ResearchLayoutV1::DRIVE_COUNT]>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -825,10 +828,13 @@ impl MemorySidecarState {
         active_asset: PortableMemoryBankAssetV2,
         staged_asset: Option<PortableMemoryBankAssetV2>,
     ) -> Result<Self, ScaffoldContractError> {
-        if active_asset.schema_version == 3 || staged_asset.as_ref().is_some_and(|asset| asset.schema_version == 3) {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Self::restore_portable_with_joint_membership(profile, checkpoint, active_asset, staged_asset)
+        Self::restore_portable_impl(
+            profile,
+            checkpoint,
+            active_asset,
+            staged_asset,
+            PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION,
+        )
     }
 
     /// Explicit research admission of joint-observed membership memory.
@@ -840,6 +846,39 @@ impl MemorySidecarState {
         active_asset: PortableMemoryBankAssetV2,
         staged_asset: Option<PortableMemoryBankAssetV2>,
     ) -> Result<Self, ScaffoldContractError> {
+        Self::restore_portable_impl(profile, checkpoint, active_asset, staged_asset, joint_membership::RECORD_SCHEMA)
+    }
+
+    /// Only an explicitly configured research phenotype may resume drive evidence.
+    /// Ordinary V2 memories from before growth are valid and contribute no vector.
+    pub fn restore_portable_with_drive_memory(
+        brain: &crate::BrainPhenotype,
+        profile: crate::SensorProfileIdentity,
+        checkpoint: MemoryCompactionCheckpoint,
+        active_asset: PortableMemoryBankAssetV2,
+        staged_asset: Option<PortableMemoryBankAssetV2>,
+    ) -> Result<Self, ScaffoldContractError> {
+        if !brain.research_drive_memory_enabled() {
+            return Err(ScaffoldContractError::UnsupportedProductionBrainClass);
+        }
+        if profile.profile()? != brain.sensor_profile() {
+            return Err(ScaffoldContractError::SensorProfileMismatch);
+        }
+        Self::restore_portable_impl(profile, checkpoint, active_asset, staged_asset, drive_memory::RECORD_SCHEMA)
+    }
+
+    fn restore_portable_impl(
+        profile: crate::SensorProfileIdentity,
+        checkpoint: MemoryCompactionCheckpoint,
+        active_asset: PortableMemoryBankAssetV2,
+        staged_asset: Option<PortableMemoryBankAssetV2>,
+        allowed_schema: u16,
+    ) -> Result<Self, ScaffoldContractError> {
+        if std::iter::once(&active_asset).chain(&staged_asset).any(|asset| {
+            asset.schema_version != PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION && asset.schema_version != allowed_schema
+        }) {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
         profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         checkpoint.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         if active_asset.profile != profile
@@ -1017,6 +1056,7 @@ impl PortableMemoryRecordV2 {
             event.validate_portable(self)?;
             joint_membership::digest(&mut digest, &Some(event));
         }
+        drive_memory::write_digest(&mut digest, self.predicted_drive_delta_bits.as_deref())?;
         Ok(digest.finish256())
     }
     fn validate_for(
@@ -1051,11 +1091,7 @@ impl PortableMemoryRecordV2 {
         let family_value = portable_floats(&self.family_value_bits)?;
         let confidence = portable_float(self.confidence_bits)?;
         if self.schema_version
-            != if self.joint_event_json.is_some() {
-                joint_membership::RECORD_SCHEMA
-            } else {
-                PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION
-            }
+            != drive_memory::record_schema(self.joint_event_json.is_some(), self.predicted_drive_delta_bits.is_some())?
             || self.organism_id_raw != organism_id_raw
             || record_profile != profile
             || self.first_tick_raw > self.last_tick_raw
@@ -1115,12 +1151,7 @@ impl PortableMemoryBankAssetV2 {
         self.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
         OrganismId(self.organism_id_raw).validate()?;
         let config = portable_memory_config(self)?;
-        if self.schema_version
-            != if self.records.iter().any(|r| r.joint_event_json.is_some()) {
-                joint_membership::RECORD_SCHEMA
-            } else {
-                PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION
-            }
+        if self.schema_version != portable_bank_schema(&self.records)?
             || self.records.len() > config.capacity
             || self.next_memory_id_raw == 0
             || (!self.records.is_empty() && self.last_observed_sequence_id_raw == 0)
@@ -1212,6 +1243,7 @@ fn portable_bank_from_memory(
             outcome_contact: record.outcome_contact,
             joint_event_json: record.joint_event.as_ref().map(|e| e.bytes().to_vec()),
             executed_actions_json: record.executed_actions_json.as_ref().map(|facts| facts.bytes().to_vec()),
+            predicted_drive_delta_bits: record.predicted_drive_delta_bits.clone(),
         };
         portable.canonical_digest = portable
             .recompute_digest_with_checked_facts(Some(&record.executed_actions_json), Some(&record.joint_event))?;
@@ -1229,11 +1261,7 @@ fn portable_bank_from_memory(
         return Err(ScaffoldContractError::InvalidMemoryQuery);
     }
     let mut asset = PortableMemoryBankAssetV2 {
-        schema_version: if records.iter().any(|r| r.joint_event_json.is_some()) {
-            joint_membership::RECORD_SCHEMA
-        } else {
-            PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION
-        },
+        schema_version: portable_bank_schema(&records)?,
         organism_id_raw: organism_id.raw(),
         profile,
         capacity: u32::try_from(bank.config.capacity).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
@@ -1255,6 +1283,13 @@ fn portable_bank_from_memory(
     asset.canonical_digest = asset.recompute_canonical_digest()?;
     asset.validate_with_checked_store(Some(&bank.candidate_store))?;
     Ok(asset)
+}
+
+fn portable_bank_schema(records: &[PortableMemoryRecordV2]) -> Result<u16, ScaffoldContractError> {
+    drive_memory::record_schema(
+        records.iter().any(|r| r.joint_event_json.is_some()),
+        records.iter().any(|r| r.predicted_drive_delta_bits.is_some()),
+    )
 }
 
 fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryBank, ScaffoldContractError> {
@@ -1287,6 +1322,7 @@ fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryB
             query_features,
             target_latent,
             family_value,
+            predicted_drive_delta_bits: portable.predicted_drive_delta_bits.clone(),
             confidence: portable_float(portable.confidence_bits)?,
             salience_q16: portable.salience_q16,
             observation_count: portable.observation_count,
@@ -1315,6 +1351,8 @@ fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryB
         merge_count: asset.merge_count,
         eviction_count: asset.eviction_count,
         records,
+        joint_records: 0,
+        drive_records: 0,
         digest_cache: candidate_index::DigestCache::default(),
         last_sequence_by_organism,
         joint_membership_index: Vec::new(),

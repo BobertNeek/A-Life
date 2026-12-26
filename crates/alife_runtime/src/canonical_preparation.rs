@@ -715,7 +715,7 @@ macro_rules! def_prepare_frame {
                 input: &CanonicalPreparationInput, memory: &MemorySidecarState,
                 topology: &TopologySidecar, predictor: &GroundedSuccessorPredictor, measure: bool,
             ) -> CanonicalPreparationOutcome {
-                prepare_canonical_frame_impl(input, memory, topology, predictor, measure, $family, $joint, $game)
+                prepare_canonical_frame_impl(input, memory, topology, predictor, measure, $family, $joint, $game, None)
             }
         )+
     };
@@ -739,6 +739,21 @@ def_prepare_frame! {
     prepare_canonical_frame_joint_ingest_direct2295 => (false, 14, false),
 }
 
+/// Prepare an explicitly grown drive-memory brain for the research GPU route.
+/// Attention, candidate routing, cognitive projection and finalization stay
+/// canonical. Attention still reads only the ordinary evidence.
+pub fn prepare_canonical_frame_with_drive_memory(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+    brain: &BrainPhenotype,
+    chemistry: &BiochemistryState,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, false, Some((brain, chemistry)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_canonical_frame_impl(
     input: &CanonicalPreparationInput,
@@ -749,6 +764,7 @@ fn prepare_canonical_frame_impl(
     family_sources: bool,
     joint: u8,
     game_choice: bool,
+    drive_memory: Option<(&BrainPhenotype, &BiochemistryState)>,
 ) -> CanonicalPreparationOutcome {
     let draft = &input.draft;
     let tick_before = draft.tick();
@@ -767,8 +783,19 @@ fn prepare_canonical_frame_impl(
         let t_ep = now();
         let seq = input.sequence_id;
         seq.validate()?;
+        // Share the ordinary draft reuse rule. An unchanged routed draft
+        // needs only one retrieval, even when drive evidence is requested.
+        let recall = |draft: &PerceptionFrameDraft| match drive_memory {
+            Some((brain, chemistry)) => {
+                if chemistry.homeostasis != input.homeostasis {
+                    return Err(ScaffoldContractError::LearningEvidenceMismatch);
+                }
+                memory.recall_frame_with_drive_memory(draft, brain, chemistry)
+            }
+            None => memory.recall_frame(draft),
+        };
         let t_b0 = now();
-        let prepared_recall = memory.recall_frame(draft)?;
+        let prepared_recall = recall(draft)?;
         let t_b1 = now();
         let (concept, gap) = active_topology(topology, input.context_limits)?;
         let t_b2 = now();
@@ -866,7 +893,7 @@ fn prepare_canonical_frame_impl(
             1 => memory.recall_frame_with_joint_membership(&routed_draft)?,
             0 if family_sources => memory.recall_frame_with_family_sources(&routed_draft)?,
             0 if routed_draft.base_digest() == draft.base_digest() => prepared_recall,
-            0 => memory.recall_frame(&routed_draft)?,
+            0 => recall(&routed_draft)?,
         };
         let t_r1 = now();
         let mut ctx = cognitive_memory_context_for_recall(draft.organism_id(), seq, &routed_recall)?;
