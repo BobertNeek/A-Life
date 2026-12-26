@@ -101,6 +101,10 @@ The following silent Vulkan test starts a four-founder world, sends a native clo
 cargo test --locked -p alife_game_app --features production-voxel-frontend --lib native_close_saves_and_reopens_live_gpu_world -- --ignored --nocapture --test-threads=1
 ```
 
+## Capturing gameplay after the loading screen
+
+Set `ALIFE_GRAPHICS_CAPTURE_DIR` to an empty output folder and `ALIFE_GRAPHICS_CAPTURE_AFTER_OPENING=1` to start the automatic capture delay when the island becomes visible. `ALIFE_GRAPHICS_CAPTURE_START_SECONDS` still sets the delay in seconds. By default the delay starts at launch, which also lets you record the opening. F12 screenshots and the action trace remain available throughout. Allow enough time for loading when setting `--smoke-seconds`.
+
 ## Headless production life trace (`headless-max`)
 
 `headless-max` runs the admitted production runtime across meals and sleep until `--smoke-seconds` or a `.stop` file, then writes/verifies its normal checkpoint.

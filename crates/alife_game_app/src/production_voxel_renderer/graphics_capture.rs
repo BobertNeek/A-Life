@@ -176,6 +176,7 @@ pub(super) struct CaptureSession {
     initialized: bool,
     directory: Option<PathBuf>,
     next_at: f64,
+    after_opening: bool,
     count: u32,
     action_trace: Option<ActionTraceWriter>,
     traced_tick: Option<u64>,
@@ -185,9 +186,24 @@ pub(super) struct CaptureSession {
     motion: Option<motion::Motion>,
 }
 
+impl CaptureSession {
+    fn automatic_capture_due(&mut self, now: f64, opening: bool) -> bool {
+        if self.after_opening {
+            if opening {
+                return false;
+            }
+            // Start the requested delay once, when the island cover has gone.
+            self.next_at += now;
+            self.after_opening = false;
+        }
+        now >= self.next_at
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct CaptureView<'w, 's> {
     island: Option<Res<'w, island::IslandAssets>>,
+    opening: Option<Res<'w, island::Opening>>,
     cameras: Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
     hand_pose: Query<'w, 's, (&'static Transform, &'static Visibility), With<god_hand::GodHand>>,
@@ -223,6 +239,7 @@ pub(super) fn capture_player_view(
 ) {
     let CaptureView {
         island,
+        opening,
         cameras,
         hand,
         hand_pose,
@@ -234,6 +251,7 @@ pub(super) fn capture_player_view(
     } = view;
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
+        session.after_opening = std::env::var("ALIFE_GRAPHICS_CAPTURE_AFTER_OPENING").as_deref() == Ok("1");
         if let Some(path) = std::env::var_os("ALIFE_ACTION_TRACE_PATH") {
             match ActionTraceWriter::create(path) {
                 Ok(file) => session.action_trace = Some(file),
@@ -338,7 +356,8 @@ pub(super) fn capture_player_view(
     let now = time.elapsed_secs_f64();
     // Ferracotta and the Shaper pose their own joints. An island with only
     // those rigs can be fully animated without any Bevy clip players.
-    let capture_due = now >= session.next_at && (!hand_player.is_empty() || !players.is_empty());
+    let capture_due =
+        session.automatic_capture_due(now, opening.is_some()) && (!hand_player.is_empty() || !players.is_empty());
     if capture_due {
         if let Some(rec) = &mut session.motion {
             if let Some(obs) = rec.sample(now) {
@@ -446,8 +465,27 @@ pub(super) fn capture_player_view(
         eprintln!("Player capture metadata could not be written: {err}");
     }
     screenshots.request().observe(write_png(directory.join(format!("{name}.png"))));
-    if session.motion.is_none() {
+    // A manual F12 screenshot has its own timestamp and does not spend a
+    // numbered frame or push back the scheduled start of a recording.
+    if automatic {
         session.count += 1;
         session.next_at = now + session.interval;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureSession;
+
+    #[test]
+    fn capture_delay_can_begin_after_the_island_is_visible() {
+        let mut game = CaptureSession { after_opening: true, next_at: 2.0, ..Default::default() };
+        assert!(!game.automatic_capture_due(75.0, true));
+        assert!(!game.automatic_capture_due(76.0, false));
+        assert!(!game.automatic_capture_due(77.9, false));
+        assert!(game.automatic_capture_due(78.0, false));
+        assert!(game.automatic_capture_due(79.0, false));
+        let mut boot = CaptureSession { next_at: 2.0, ..Default::default() };
+        assert!(boot.automatic_capture_due(2.0, true));
     }
 }

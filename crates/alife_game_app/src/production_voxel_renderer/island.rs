@@ -11,6 +11,7 @@ pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;
 mod opening;
+pub(super) use opening::Opening;
 mod rain;
 pub(super) mod sanctuary_render;
 mod shoreline;

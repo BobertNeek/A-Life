@@ -26,7 +26,7 @@ const FADE: f32 = 0.45;
 const STALL_TIMEOUT: f32 = 45.;
 
 #[derive(Clone, Resource, Deref)]
-struct Opening(Arc<OpeningState>);
+pub(in crate::production_voxel_renderer) struct Opening(Arc<OpeningState>);
 
 struct OpeningState {
     stage: AtomicU8,
