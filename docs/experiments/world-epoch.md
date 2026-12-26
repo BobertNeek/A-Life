@@ -116,6 +116,62 @@ A successful reopen alone establishes serialization integrity. A subsequent
 successful continuation establishes GPU restore and advancement. Neither
 constitutes a bitwise comparison against an uninterrupted future.
 
+## Ordinary R86 observations on 26 December 2026
+
+On the local RTX 3050, three uninterrupted New Games reached the 24-creature
+limit with 60 hatches, no deaths and no pre-puberty reproductive drive.
+After 18,000 ticks per world, all 72 living creatures were adults. Across the
+three worlds they took 633 bites and spent 203,490 creature-ticks in physical
+rest. They completed **zero** native sleep cycles. Their active fast banks had
+2,040,944 nonzero entries. All active lifetime weights were zero.
+
+| Seed | Highest living generation | Hatches | Genome mutations in offspring | Successful bites | Physical rest bouts | Nonzero learning receipts | Adults for review |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 21419 | 4 | 20 | 276 | 210 | 532 | 293,375 | 19 |
+| 53047 | 3 | 20 | 270 | 217 | 412 | 258,445 | 20 |
+| 240910 | 3 | 20 | 254 | 206 | 444 | 296,431 | 15 |
+
+The 54 adults qualify for inspection. These results establish neither a retained
+skill nor a promotion. In each world the founders were still alive at the end.
+The evidence covers early generations. It does not establish turnover or
+survival after the founders die.
+
+A separate continuation of seed 240910 from tick 3,000 also ended with 24
+residents. It reached generation 4, with 268 mutations, 213 bites and 17
+adults for review. It replaces none of the three uninterrupted observations.
+An independent comparison on this executable found different learning and
+topology updates on the very first resumed tick even though both fresh
+processes agreed with one another. A save that reopens and advances can
+still change the course of a creature's life.
+
+All four final snapshots were checked against their run records, observations,
+candidate inventories, recovery files and 312 referenced assets apiece. The
+runner was built from `f44de497939cf27a07537fef50ace800d4725b72`.
+Its executable SHA-256 was
+`eb2bfd2eaa1b5b575e1c89e1e724a5b584c935c80812f8f3348bb52fc91f898c`.
+The lab run directories are `world-epoch-1-20261226` and
+`qualia-integration-20261226/independent-epoch-audit`.
+
+## Check the first tick after loading
+
+```powershell
+python -B scripts/check_world_epoch_resume.py --binary $exe --seed 240910 --boundary 3000 --output D:\Qualia-Runs\first-tick
+```
+
+This command plays through tick 3,001 and starts two more processes from the
+same tick 3,000 snapshot. It verifies the files with the production loader,
+compares the world, each brain, the active assets and the full observations,
+and checks each candidate's admission in its own archive. The GPU duration
+measured during tick 3,001 feeds the *next* scheduling decision. The comparison
+records that duration separately and requires the schedule actually used at
+3,001 to match. A difference in committed state returns a nonzero exit status.
+
+The save now includes the creature's cached recall, attention evidence, concept
+summary and refresh times. A creature also retains which audible messages it
+has heard and when it last replied. An older save without these fields starts
+with empty caches. Saving again preserves the new state. These values belong
+to the individual and never enter an offspring's germline.
+
 ## Read the evidence
 
 - `plan.json` and `cohort.json` identify the binary and outcomes. Logs keep
