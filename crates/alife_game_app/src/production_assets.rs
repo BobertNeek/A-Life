@@ -195,11 +195,14 @@ fn validate_production_asset_entry(
     validate_production_asset_local_path(&entry.local_path)?;
     let path = root.join(&entry.local_path);
     if !path.is_file() {
-        return Err(invalid_asset("production asset local path is missing"));
+        return Err(invalid_asset(format!("missing production asset {} at {}", entry.asset_id, entry.local_path)));
     }
     let size = std::fs::metadata(&path)?.len();
     if size == 0 || size != entry.size_bytes {
-        return Err(invalid_asset("production asset size is invalid"));
+        return Err(invalid_asset(format!(
+            "invalid size for production asset {} at {}. Expected {} bytes, found {size}",
+            entry.asset_id, entry.local_path, entry.size_bytes
+        )));
     }
     let digest = PortableAssetDigest(entry.digest.clone());
     digest.validate_format()?;
@@ -207,8 +210,8 @@ fn validate_production_asset_entry(
     if actual_digest != digest {
         return Err(GameAppShellError::InvalidProductionFrontend {
             message: format!(
-                "digest mismatch for production asset {}: expected {}, got {}",
-                entry.asset_id, digest.0, actual_digest.0
+                "digest mismatch for production asset {} at {}. Expected {}, got {}",
+                entry.asset_id, entry.local_path, digest.0, actual_digest.0
             ),
         });
     }
@@ -293,8 +296,8 @@ fn validate_production_asset_local_path(relative: &str) -> Result<(), GameAppShe
     Ok(())
 }
 
-fn invalid_asset(message: &'static str) -> GameAppShellError {
-    GameAppShellError::InvalidProductionFrontend { message: message.to_string() }
+fn invalid_asset(message: impl Into<String>) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend { message: message.into() }
 }
 
 #[cfg(test)]
@@ -313,7 +316,16 @@ mod tests {
         let license = std::mem::replace(&mut entry.license, "unknown".into());
         assert!(check(&entry).is_err());
         entry.license = license;
+        let size_bytes = entry.size_bytes;
+        entry.size_bytes = 0;
+        let error = check(&entry).unwrap_err().to_string();
+        assert!(error.contains(&entry.local_path) && error.contains(&size_bytes.to_string()), "{error}");
+        entry.size_bytes = size_bytes;
         entry.digest = format!("fnv1a64:{:016x}", u64::from_str_radix(&entry.digest[8..], 16).unwrap() ^ 1);
-        assert!(check(&entry).unwrap_err().to_string().contains("digest mismatch"));
+        let error = check(&entry).unwrap_err().to_string();
+        assert!(error.contains("digest mismatch") && error.contains(&entry.local_path), "{error}");
+        entry.local_path = "crates/alife_world/assets/absent-island.bin".into();
+        let error = check(&entry).unwrap_err().to_string();
+        assert!(error.contains(&entry.asset_id) && error.contains(&entry.local_path), "{error}");
     }
 }
