@@ -152,6 +152,40 @@ Its executable SHA-256 was
 The lab run directories are `world-epoch-1-20261226` and
 `qualia-integration-20261226/independent-epoch-audit`.
 
+### Ordinary ageing and turnover
+
+Seed 21419 kept running without a player or teacher. At tick 42,000
+the four founders had died. All 24 residents were descendants, including
+20 adults, with a highest living generation of four. The world recorded
+24 hatches, 331 offspring mutations, 506 bites and no premature reproductive
+drive. Eleven adults met the review criteria. The snapshot, its recovery
+files and 317 assets were checked independently. This is one continuing
+colony on the original `f44de497` runner.
+
+A separate exact GPU checkpoint between milestones, at tick 40,692,
+preserves founder 1 awake after one completed cycle. Its scheduler recorded
+consolidated cycle 1. Its active fast and lifetime banks each held 28,520
+nonzero entries and it had one acquired connection. The founder died at
+tick 41,626. At 42,000 the surviving residents had zero completed cycles
+and zero nonzero lifetime entries. A survey of survivors alone would miss
+this example of natural consolidation. The intermediate file and its 317
+assets are evidence of that state only. It has no milestone observations or
+promotion decision.
+
+That runner counted 865,008 GPU actions and 865,008 learning receipts, but
+its per-life summaries recorded only 865,004 sealed actions. Each founder
+lost the presentation row for its final tick when the runtime removed it
+from the live roster. Preserve the original readings. In particular, the
+recorded bite count cannot rule out an extra bite on a terminal tick.
+
+The updated observer retains those final actions through the end of the
+tick and checks the total against GPU authority. New observations also
+record completed cycles and the last consolidated cycle for each creature,
+including retired ones. A missing count in an older file is unknown. The
+lab evidence is under `world-epoch-1-20261226/uninterrupted-72k`,
+`world-epoch-1-20261226/intermediate-authority` and
+`qualia-integration-20261226/independent-epoch-audit`.
+
 ## Check the first tick after loading
 
 ```powershell

@@ -848,9 +848,7 @@ pub fn install_production_conversation_lineage_ui(app: &mut App, summary: &Produ
     if let Some(owner) = app.world().get_non_send::<ProductionGpuBrainRuntimeResource>() {
         state.presentation.reset_for_reload(&owner.runtime.active_utterances());
     }
-    app.insert_resource(state)
-        .insert_non_send(ProductionSpeechTranslationWorker::default())
-        .insert_resource(layout);
+    app.insert_resource(state).insert_non_send(ProductionSpeechTranslationWorker::default()).insert_resource(layout);
     spawn_ui(app.world_mut(), layout);
     bubbles::install(app);
     kinship::install(app);
