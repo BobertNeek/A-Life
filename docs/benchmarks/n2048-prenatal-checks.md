@@ -6,7 +6,7 @@ This experiment asks whether a new brain mutation removes an expressed mechanism
 
 Pass `--guided-evolution` to `generational_survivor_eval` on the treatment run. For a matched control omit that flag and keep the checkpoint, seed, founders, supplies, habitat, horizon, hatch limit, backend and other settings fixed. Keep ordinary mutations enabled in both arms. The separate `--no-mutations` switch still controls spontaneous mutation in Island runs. It leaves crossover intact.
 
-The [standard Island benchmark](n2048-survival.md) suppresses spontaneous mutations. It cannot exercise these repairs. The experiment leaves that protocol and its scoring unchanged.
+The [standard Island benchmark](n2048-survival.md) suppresses spontaneous mutations. It cannot exercise these repairs. A guided cohort still reports the outcome of every survival criterion. Even if all criteria pass and no repair was needed, `graduation_passed` stays false and the standard scorer rejects the report.
 
 Code creating a fresh world can call `HeadlessWorld::enable_guided_evolution_for_new_game()` before the first tick, including before advancing the founders to adulthood. The rule is off by default. A world that opted in saves `guided_evolution_v1` and includes it in the canonical signature. Its presence also identifies treatment reports. A missing field retains the previous save encoding and behavior. Load never enrolls an existing pregnancy.
 

@@ -27,7 +27,7 @@ Options:
   --natural-supplies       Leave food and toy placement and renewal entirely to the Island.
   --hatch-limit <N>        Island living population limit for new hatches (0 pauses hatching)
   --no-mutations           Keep parental recombination without new mutations (Island only).
-  --guided-evolution       Check changed inherited circuits during pregnancy (experimental, off by default).
+  --guided-evolution       Check changed inherited circuits during pregnancy. Research only, no graduation.
   --stall-control <DIR>    Create a new directory for wait/stop decisions on GPU save timeouts.
   --ticks <T>              Simulation horizon in world ticks (default: 6000)
   --seed <S>               Deterministic world/founder seed (default: 2026120901)

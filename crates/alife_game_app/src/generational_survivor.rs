@@ -114,6 +114,13 @@ pub struct GenerationalSurvivorConfig {
 }
 
 impl GenerationalSurvivorConfig {
+    fn eligible_for_graduation(&self, world: &HeadlessWorld) -> bool {
+        !self.adult_founders
+            && !self.guided_evolution
+            && world.guided_evolution_stats().is_none()
+            && world.island_hatch_limit().is_none_or(|limit| limit == alife_world::DEFAULT_ISLAND_HATCH_LIMIT)
+    }
+
     fn validate_hatch_limit(&self) -> Result<(), String> {
         if let Some(limit) = self.hatch_limit {
             if self.habitat != GenerationalHabitat::Island {
@@ -1116,9 +1123,7 @@ impl CohortTracker {
             ecology,
             genetic_diversity_by_generation,
             runtime_errors: self.runtime_errors.clone(),
-            graduation_passed: graduation_passed
-                && !config.adult_founders
-                && world.island_hatch_limit().is_none_or(|limit| limit == alife_world::DEFAULT_ISLAND_HATCH_LIMIT),
+            graduation_passed: graduation_passed && config.eligible_for_graduation(world),
             thresholds: config.thresholds.clone(),
             criteria,
         }
@@ -2220,6 +2225,21 @@ mod tests {
         };
         let (passed, _) = evaluate_graduation_criteria(&thresholds, &passing_gens, &eco, &[]);
         assert!(passed);
+    }
+
+    #[test]
+    fn guided_pregnancy_is_research_even_if_no_repair_was_needed() {
+        let mut config = GenerationalSurvivorConfig::new(PathBuf::new());
+        let mut world = HeadlessWorld::new(21419);
+        world.enable_island_v2_for_new_game().unwrap();
+        assert!(config.eligible_for_graduation(&world));
+        config.guided_evolution = true;
+        assert!(!config.eligible_for_graduation(&world));
+        world.enable_guided_evolution_for_new_game().unwrap();
+        assert_eq!(world.guided_evolution_stats().unwrap().restored_circuits, 0);
+        assert!(!config.eligible_for_graduation(&world));
+        config.guided_evolution = false;
+        assert!(!config.eligible_for_graduation(&world));
     }
 
     #[test]
