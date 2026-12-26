@@ -59,6 +59,7 @@ struct Spec {
     start_red: bool,
     interval: usize,
     praise_only: bool,
+    spoken: bool,
     #[serde(default)]
     trace: bool,
 }
@@ -111,6 +112,7 @@ fn state(rt: &mut Runtime) -> Value {
     let learning = rt.learning_state_for_test(LEARNER).unwrap();
     let handle = rt.evidence_handle(LEARNER).unwrap();
     let neural = rt.backend.snapshot_brain(handle, rt.world.tick()).unwrap().canonical_digest();
+    let topology = rt.backend.checkpoint_live_topology(handle).unwrap().canonical_digest;
     let record = rt.world.organism_registry().get(LEARNER).unwrap();
     let bio = record.biochemistry();
     let body = rt.world.entity(record.world_entity_id()).unwrap();
@@ -121,7 +123,7 @@ fn state(rt: &mut Runtime) -> Value {
         "pos": body.position, "heading": body.body_yaw, "homeostasis": bio.homeostasis, "health": bio.body.health,
         "sleep": rt.sleep_state_for_test(LEARNER).unwrap(), "generation": learning.active_weight_generation,
         "replay_events": learning.replay_journal_event_count, "sleep_work": resident.last_sleep_work,
-        "checkpoint": neural, "phenotype": resident.phenotype.phenotype_hash(),
+        "checkpoint": neural, "phenotype": resident.phenotype.phenotype_hash(), "topology": topology,
         "world": rt.world.canonical_signature_digest().unwrap(),
     });
     snapshot["lifetime"] = bank(&rt.active_lifetime_weights_for_test(LEARNER).unwrap());
@@ -224,12 +226,10 @@ fn upload(rt: &Runtime) -> GpuPhenotypeUpload {
     GpuPhenotypeUpload::try_from(rt.residents[&LEARNER.raw()].phenotype.as_ref()).unwrap()
 }
 
-fn ingest_rows(upload: &GpuPhenotypeUpload) -> impl Iterator<Item = &GpuDecoderEligibilityMetadata> {
+fn is_ingest(row: &GpuDecoderEligibilityMetadata) -> bool {
     use alife_core::{CandidateActionFamily, DecoderHeadKind};
-    upload.decoder_eligibility_metadata.iter().filter(|row| {
-        row.decoder_head == DecoderHeadKind::ActionCandidate.raw()
-            && row.family == u32::from(CandidateActionFamily::Ingest.raw())
-    })
+    row.decoder_head == DecoderHeadKind::ActionCandidate.raw()
+        && row.family == u32::from(CandidateActionFamily::Ingest.raw())
 }
 
 fn trace_learner(rt: &mut Runtime, upload: &GpuPhenotypeUpload) -> Vec<Value> {
@@ -242,7 +242,10 @@ fn trace_learner(rt: &mut Runtime, upload: &GpuPhenotypeUpload) -> Vec<Value> {
     } else {
         &brain.decoder_eligibility_bank_1_bits
     };
-    ingest_rows(upload)
+    upload
+        .decoder_eligibility_metadata
+        .iter()
+        .filter(|row| is_ingest(row))
         .filter(|d| matches!(d.input_lane, 6 | 8))
         .map(|d| {
             let i = d.global_synapse_id as usize;
@@ -279,19 +282,11 @@ fn unpaired_care_covers_both_responses_on_each_side_for_each_color() {
     }
 }
 
-fn teach(
-    rt: &mut Runtime,
-    arm: Feedback,
-    trials: usize,
-    start_red: bool,
-    trace: bool,
-    interval: usize,
-    praise_only: bool,
-) -> Vec<Value> {
-    let diagnostic = trace.then(|| upload(rt));
+fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
+    let diagnostic = spec.trace.then(|| upload(rt));
     let mut log = Vec::new();
-    for i in 0..trials {
-        let (red, angle) = lesson_offer(i, start_red);
+    for i in 0..spec.trials {
+        let (red, angle) = lesson_offer(i, spec.start_red);
         let id = offer(rt, FoodVariety::Sunberry, red, angle, 0.48, 0.0);
         // Matched tasting portions. A regular meal would satisfy hunger before
         // the learner could sample the second color.
@@ -299,7 +294,7 @@ fn teach(
             .editor_set_food_consequences(&[FoodConsequence { object: id, nutrition: 0.002, ingestion_pain: 0.0 }])
             .unwrap();
         let source = position(rt, 0.0, 0.5);
-        let prompt = (arm != Feedback::Silent).then(|| {
+        let prompt = spec.spoken.then(|| {
             rt.emit_player_tokens(
                 Some(LEARNER),
                 source,
@@ -310,7 +305,7 @@ fn teach(
         let mut taken = false;
         let mut steps = Vec::new();
         let mut feedback = None;
-        for j in 0..interval {
+        for j in 0..spec.interval {
             let row = step(rt);
             let mut observation = describe(rt, &row);
             if let Some(upload) = &diagnostic {
@@ -319,9 +314,10 @@ fn teach(
             steps.push(observation);
             if !taken && bite(&row) == Some(id) {
                 taken = true;
-                if let Some(kind) = arm
+                if let Some(kind) = spec
+                    .feedback
                     .after_bite(red, i)
-                    .filter(|kind| j + 1 < interval && (!praise_only || *kind == PlayerInteractionV1::Praise))
+                    .filter(|kind| j + 1 < spec.interval && (!spec.praise_only || *kind == PlayerInteractionV1::Praise))
                 {
                     let origin = position(rt, 0.0, 0.5);
                     let queued = rt.provide_player_interaction_v1(LEARNER, origin, kind).unwrap();
@@ -370,16 +366,21 @@ fn first_ingest_contrast(
     let (red, blue) = (inputs(ids[0])?, inputs(ids[1])?);
     let mut rgb = [0.0_f64; 3];
     let mut other = [0.0_f64; 3];
-    let device = upload(rt);
-    for row in ingest_rows(&device) {
+    // Sleep can insert recurrent synapses before the decoder. Use the live
+    // device plan, including its new offsets, for the post-sleep readout.
+    let device = rt.backend.checkpoint_live_topology(handle).unwrap();
+    let width = std::mem::size_of::<GpuDecoderEligibilityMetadata>() / std::mem::size_of::<u32>();
+    let rows = device.decoder_eligibility_metadata_words.chunks_exact(width);
+    assert!(rows.remainder().is_empty());
+    for row in rows.map(|words| GpuDecoderEligibilityMetadata::from_words(words).unwrap()).filter(is_ingest) {
         let index = row.global_synapse_id as usize;
         let lane = row.input_lane as usize;
         let motor = f32::from_bits(activation[row.motor_index as usize]);
         let output = if (6..9).contains(&lane) { &mut rgb } else { &mut other };
         let activity = f64::from(motor) * (f64::from(red[lane]) - f64::from(blue[lane]));
-        output[0] += activity * f64::from(device.genetic_weights[index]);
+        output[0] += activity * f64::from(f32::from_bits(device.genetic_weight_bits[index]));
         output[1] += activity * f64::from(lifetime_before[index]);
-        output[2] += activity * f64::from(device.alpha[index] * fast_before[index]);
+        output[2] += activity * f64::from(f32::from_bits(device.alpha_bits[index]) * fast_before[index]);
     }
     Some(json!({"rgb":rgb, "other":other}))
 }
@@ -489,27 +490,26 @@ fn restored(root: &Path) -> Runtime {
 fn run_care_lesson() {
     let path = std::env::var_os("QUALIA_LESSON_DIR").unwrap();
     let root = Path::new(&path);
-    let Spec { seed, feedback, trials, first, probes, safe, start_red, trace, interval, praise_only } =
-        serde_json::from_slice(&fs::read(root.join("spec.json")).unwrap()).unwrap();
-    assert!(matches!(safe.as_str(), "red" | "blue"));
-    let safe_red = safe == "red";
+    let spec: Spec = serde_json::from_slice(&fs::read(root.join("spec.json")).unwrap()).unwrap();
+    assert!(matches!(spec.safe.as_str(), "red" | "blue"));
+    let safe_red = spec.safe == "red";
     let resume = std::env::var_os("QUALIA_LESSON_RESUME").is_some();
     if resume {
         // The first replay tests continuity in a separate process. Every transfer
         // trial branches from the very same pre-probe save, never the last bite.
         let mut log = Vec::new();
-        for offset in 0..probes {
+        for offset in 0..spec.probes {
             let mut rt = restored(root);
             if offset == 0 {
                 write(root, "resume-gpu.json", rt.backend.hardware_receipt());
             }
-            log.push(probe(&mut rt, (first + offset) % 8, safe_red));
+            log.push(probe(&mut rt, (spec.first + offset) % 8, safe_red));
         }
         write(root, "resume.json", &log);
         return;
     }
-    let mut rt = new_life(root, seed);
-    if trace {
+    let mut rt = new_life(root, spec.seed);
+    if spec.trace {
         let device = upload(&rt);
         let receptors: Vec<_> = device
             .plasticity_receptors
@@ -524,7 +524,7 @@ fn run_care_lesson() {
             .collect();
         write(root, "receptors.json", &receptors);
     }
-    let training = teach(&mut rt, feedback, trials, start_red, trace, interval, praise_only);
+    let training = teach(&mut rt, &spec);
     write(root, "training.json", &training);
     let telemetry = rt.authority_telemetry();
     eprintln!(
@@ -545,7 +545,7 @@ fn run_care_lesson() {
     write(root, "before-sleep.json", &before);
     let replay = rt.sleep_replay_for_test(LEARNER).unwrap();
     assert!(!replay.events.is_empty());
-    write(root, "replay.json", &replay);
+    write(root, "before-replay.json", &replay);
     let cycles = rt.sleep_state_for_test(LEARNER).unwrap().cycles_completed;
     let request = rt.request_recovery_sleep(LEARNER).unwrap();
     write(root, "sleep-request.json", &request);
@@ -554,6 +554,21 @@ fn run_care_lesson() {
         step(&mut rt);
         let sleep = rt.sleep_state_for_test(LEARNER).unwrap();
         phases.push(sleep);
+        if let ConsolidationState::Pending {
+            replay_digest, replay_event_count, replay_eligibility_sample_count, ..
+        } = sleep.consolidation
+        {
+            // Structural growth during recovery can remap local synapse IDs.
+            // Bind the digest to the batch actually admitted by the GPU. The
+            // driver also verifies each remapped span against both live plans.
+            let admitted = rt.sleep_replay_for_test(LEARNER).unwrap();
+            write(root, "replay.json", &admitted);
+            assert_eq!(admitted.canonical_digest, replay_digest);
+            assert_eq!(admitted.events.len(), replay_event_count as usize);
+            assert_eq!(admitted.eligibility_samples.len(), replay_eligibility_sample_count as usize);
+            assert_eq!(admitted.events, replay.events);
+            assert_eq!(admitted.eligibility_samples, replay.eligibility_samples);
+        }
         if matches!(sleep.consolidation, ConsolidationState::Completed { .. }) {
             // Wait for the production worker to persist this exact completed
             // cycle. Extra simulated ticks here would turn disk speed into a
@@ -574,16 +589,16 @@ fn run_care_lesson() {
     let wake = phases.last().unwrap();
     assert_eq!(wake.phase, SleepPhase::Awake);
     assert_eq!(wake.cycles_completed, cycles + 1);
-    assert!(phases.iter().any(|s| matches!(s.consolidation,
-        ConsolidationState::Pending {replay_digest, ..} if replay_digest == replay.canonical_digest)));
+    assert!(phases.iter().any(|s| matches!(s.consolidation, ConsolidationState::Pending { .. })));
     assert!(phases.iter().any(|s| matches!(s.consolidation, ConsolidationState::Submitted { .. })));
     assert!(phases.iter().any(|s| matches!(s.consolidation,
         ConsolidationState::Committed {cycle_id, ..} if cycle_id == wake.last_consolidated_cycle_id)));
     let after = state(&mut rt);
-    assert_ne!(before["lifetime"], after["lifetime"]);
+    assert_ne!(before["lifetime"]["blake3"], after["lifetime"]["blake3"]);
+    assert!(after["lifetime"]["nonzero"].as_u64().unwrap() > 0);
     assert_eq!(after["replay_events"], 0);
     save(&mut rt, root);
-    write(root, "post.json", &[probe(&mut rt, first, safe_red)]);
+    write(root, "post.json", &[probe(&mut rt, spec.first, safe_red)]);
 }
 
 fn new_life(root: &Path, seed: u64) -> Runtime {
@@ -608,20 +623,22 @@ fn new_life(root: &Path, seed: u64) -> Runtime {
     assert_eq!(start["lifetime"]["nonzero"], 0);
     assert_eq!(start["fast"]["nonzero"], 0);
     write(root, "start.json", &start);
-    // Clear the place setting once. Preserve all existing foods in the world
-    // and leave the learner free to walk away or eat any of them.
+    // The three grounded action slots include balls, tokens and toys. Clear
+    // loose objects once, preserving the terrain, landmarks and free movement.
+    use alife_world::WorldObjectKind::{ActivityToy, Ball, Food, Token};
     let origin = position(&rt, 0.0, 0.0);
     let mut moved = Vec::new();
-    for food in rt.world.object_snapshots() {
-        if food.kind != alife_world::WorldObjectKind::Food || food.consumed || food.carried_by.is_some() {
+    for item in rt.world.object_snapshots() {
+        if !matches!(item.kind, Food | Ball | ActivityToy | Token) || item.consumed || item.carried_by.is_some() {
             continue;
         }
-        let dx = food.position.x - origin.x;
-        let dz = food.position.z - origin.z;
+        let dx = item.position.x - origin.x;
+        let dz = item.position.z - origin.z;
         if dx.hypot(dz) < 12.0 {
-            let next = position(&rt, 2.5 + moved.len() as f32 * 0.19, 16.0);
-            rt.world.editor_move_object(food.id, next).unwrap();
-            moved.push((food.id, food.position, next));
+            let slot = moved.len();
+            let next = position(&rt, 2.5 + slot as f32 * 2.399_963, 16.0 + (slot % 5) as f32);
+            rt.world.editor_move_object(item.id, next).unwrap();
+            moved.push((item.id, item.kind, item.position, next));
         }
     }
     write(root, "place-setting.json", &moved);

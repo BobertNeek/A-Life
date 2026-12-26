@@ -40,7 +40,7 @@ def check(condition, reason):
         raise ValueError(reason)
 
 
-def design(cohort, pairs):
+def design(cohort, pairs, quiet_care=False):
     """Use a public, lesson-only stream, independently of qualification manifests."""
     for row in range(2 * pairs):
         key = f"R86/care-v1/{cohort}/{row}".encode()
@@ -53,7 +53,9 @@ def design(cohort, pairs):
         start_red = (row // 2) % 2 == 0
         for index in range(len(ARMS)):
             arm = ARMS[(row + index) % len(ARMS)]
-            yield dict(seed=seed, safe=safe, first=first, start_red=start_red, arm=arm, feedback=arms[arm])
+            spoken = arm == "cue" or (arm != "silent" and not quiet_care)
+            yield dict(seed=seed, safe=safe, first=first, start_red=start_red, arm=arm, feedback=arms[arm],
+                       spoken=spoken)
 
 
 def launch(exe, root, phase):
@@ -99,17 +101,17 @@ def sleep_observations(root, training):
     )
 
 
-def describe(root, spec):
-    training = read(root / "training.json")
+def describe_training(root, spec, training):
     check(len(training) == spec["trials"], f"incomplete training in {root}")
     exposures = Counter()
+    opportunities = Counter()
     feedback = Counter()
     cues = 0
     for index, row in enumerate(training):
         check(row["trial"] == index, f"out-of-order trial in {root}")
         hue = "red" if row["red"] else "blue"
         heard = [word for step in row["steps"] for word in step["heard"]]
-        check(bool(heard) == (spec["arm"] != "silent"), f"missing or unexpected prompt in {root}")
+        check(bool(heard) == spec["spoken"], f"missing or unexpected prompt in {root}")
         if heard:
             cue = row["prompt"]
             check(cue is not None and [word["token_id"] for word in heard] == [8, 1],
@@ -118,6 +120,8 @@ def describe(root, spec):
                       and word["confidence"] > 0 for word in heard), f"wrong heard utterance in {root}")
             cues += 1
         steps = row["steps"]
+        if any(c["target"] == row["id"] for step in steps for c in step["eat_candidates"]):
+            opportunities[hue] += 1
         bites = [i for i, step in enumerate(steps) if step["consumed"] == row["id"]]
         check(len(steps) == spec["interval"] and len(bites) == int(row["taken"]), f"incorrect bite count in {root}")
         if bites:
@@ -134,10 +138,67 @@ def describe(root, spec):
                 feedback[f"{hue}_{interaction}"] += 1
                 expected = "Praise" if positive else "Scold"
                 check(interaction == expected, f"incorrect care in {root}")
+    return dict(bites=dict(exposures), offers_in_candidates=dict(opportunities), doses=dict(feedback), cue_events=cues)
+
+
+def synapse_identity(plan, index):
+    """Identify the same connection across a structural insertion in a live GPU plan."""
+    check(0 <= index < plan["total_synapse_count"], "replay span outside the live plan")
+    # GpuSynapseLearningMetadata stores the physical row and trace offsets in
+    # words 0 and 5. Source, target, receptor and decoder coordinates are stable.
+    words = plan["synapse_learning_metadata_words"][8 * index:8 * (index + 1)]
+    check(len(words) == 8 and words[0] == index and words[7] == 0, "bad live synapse metadata")
+    if index < plan["recurrent_synapse_count"]:
+        route = plan["route_indices"][index]
+    else:
+        route = None
+    return (words[1:5], words[6], route, plan["genetic_weight_bits"][index], plan["alpha_bits"][index])
+
+
+def verify_replay(before, admitted, old_plan, new_plan, phases):
+    """Check both the admitted physical digest and stable pre-sleep credit assignments."""
+    for field in ("schema_version", "events", "eligibility_samples"):
+        check(before[field] == admitted[field], f"sleep changed replay {field}")
+    check(old_plan["phenotype_hash"] == new_plan["phenotype_hash"], "replay phenotype mismatch")
+    moved = 0
+    for old, new in zip(before["synapse_spans"], admitted["synapse_spans"], strict=True):
+        a, b = old["local_synapse_id"], new["local_synapse_id"]
+        check(dict(old, local_synapse_id=b) == new, "replay span changed samples")
+        check(synapse_identity(old_plan, a) == synapse_identity(new_plan, b), "replay moved to another synapse")
+        moved += int(a != b)
+    stages = {}
+    for phase in phases:
+        state = phase["consolidation"]
+        if isinstance(state, dict):
+            stages.update(state)
+    pending = stages["Pending"]
+    check(pending["replay_digest"] == admitted["canonical_digest"]
+          and pending["replay_event_count"] == len(admitted["events"])
+          and pending["replay_eligibility_sample_count"] == len(admitted["eligibility_samples"]),
+          "admitted replay mismatch")
+    request = stages["Prepared"]["request"]
+    check(request == stages["Submitted"]["request"] == stages["Completed"]["request"]
+          and request["replay_digest"] == pending["replay_digest"], "GPU replay request mismatch")
+    staged = stages["Completed"]["staged"]
+    committed = stages["Committed"]
+    check(stages["Submitted"]["job_id"] == staged["job_id"]
+          and committed["cycle_id"] == request["cycle_id"] == pending["intent"]["cycle_id"]
+          and committed["output_generation"] == staged["output_generation"] == request["expected_output_generation"]
+          and committed["output_digest"] == staged["output_digest"], "GPU replay commit mismatch")
+    return moved
+
+
+def describe(root, spec):
+    training = read(root / "training.json")
+    receipts = describe_training(root, spec, training)
     start = read(root / "start.json")
     before = read(root / "before-sleep.json")
     after = read(root / "awake-state.json")
     replay = read(root / "replay.json")
+    plans = {tuple(p["canonical_digest"]): p for p in
+             (read(f) for f in (root / "gpu-brain").glob("live-structural-topology-*.json"))}
+    moved = verify_replay(read(root / "before-replay.json"), replay, plans[tuple(before["topology"])],
+                          plans[tuple(after["topology"])], read(root / "sleep.json"))
     replay_sequences = {event["sequence_id"] for event in replay["events"]}
     taught = {s["seq"] for row in training for s in row["steps"] if s["seq"] is not None}
     check(replay_sequences and taught & replay_sequences, f"no training sequences replayed in {root}")
@@ -185,7 +246,7 @@ def describe(root, spec):
             ticks=len(steps), health=steps[-1]["health"], pain=steps[-1]["pain"], food=food,
         ))
     return dict(
-        **spec, bites=dict(exposures), doses=dict(feedback), cue_events=cues,
+        **spec, **receipts, remapped_replay_spans=moved,
         sleep_tick=before["tick"], awake_tick=after["tick"],
         sleep_protocol=sleep_observations(root, training),
         training_sequences=len(taught), training_in_replay=len(taught & replay_sequences),
@@ -281,13 +342,16 @@ def main():
     parser.add_argument("--trials", type=int, default=16)
     parser.add_argument("--interval", type=int, default=3, help="ticks between food offers")
     parser.add_argument("--scold", action="store_true", help="scold on negative trials instead of withholding praise")
+    parser.add_argument("--quiet-care", action="store_true",
+                        help="omit speech in feedback arms, keeping both silent and spoken no-care controls")
     parser.add_argument("--probes", type=int, default=8)
     parser.add_argument("--trace", action="store_true", help="record extra GPU trace and weight diagnostics during teaching")
     args = parser.parse_args()
     if not (args.pairs >= 1 and 1 <= args.probes <= 8 and args.trials > 0 and args.trials % 4 == 0 and args.interval >= 2):
         parser.error("use positive pairs, 1 to 8 probe layouts, full four-exposure blocks and at least two ticks per offer")
     plan = [dict(row, trials=args.trials, probes=args.probes, trace=args.trace,
-                 interval=args.interval, praise_only=not args.scold) for row in design(args.cohort, args.pairs)]
+                 interval=args.interval, praise_only=not args.scold)
+            for row in design(args.cohort, args.pairs, args.quiet_care)]
     check(len({r["seed"] for r in plan}) == 2 * args.pairs, "duplicate cohort seeds")
     out = args.out.resolve()
     out.mkdir(parents=True)

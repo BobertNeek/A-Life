@@ -1,11 +1,47 @@
 """Protocol and reporting checks that do not require a GPU."""
 from collections import Counter
+from copy import deepcopy
 import unittest
 
 import run_r86_care_lesson as care
 
 
 class CareProtocol(unittest.TestCase):
+    def test_structural_insertion_changes_addresses_without_changing_replay_credit(self):
+        def plan(sources):
+            records = [[i, 1, source, 7, 3, i, 2**32 - 1, 0] for i, source in enumerate(sources)]
+            return dict(phenotype_hash=[1] * 4, total_synapse_count=len(sources), recurrent_synapse_count=len(sources),
+                        synapse_learning_metadata_words=sum(records, []), route_indices=[2] * len(sources),
+                        genetic_weight_bits=[0] * len(sources), alpha_bits=[1] * len(sources))
+
+        old, new = plan([4, 5]), plan([4, 8, 5])
+        before = dict(schema_version=1, events=[dict(sequence_id=1)], eligibility_samples=[dict(eligibility_q15=2)],
+                      synapse_spans=[dict(local_synapse_id=1, sample_count=1, sample_start=0)], canonical_digest=[1] * 4)
+        admitted = deepcopy(before)
+        admitted["synapse_spans"][0]["local_synapse_id"] = 2
+        admitted["canonical_digest"] = [2] * 4
+        request = dict(cycle_id=1, replay_digest=[2] * 4, expected_output_generation=4)
+        pending = dict(intent=dict(cycle_id=1), replay_digest=[2] * 4, replay_event_count=1,
+                       replay_eligibility_sample_count=1)
+        output = dict(output_generation=4, output_digest=[3] * 4)
+        phases = [dict(consolidation=stage) for stage in [
+            dict(Pending=pending), dict(Prepared=dict(request=request)), dict(Submitted=dict(request=request, job_id=8)),
+            dict(Completed=dict(request=request, staged=dict(job_id=8, **output))),
+            dict(Committed=dict(cycle_id=1, **output)),
+        ]]
+        self.assertEqual(care.verify_replay(before, admitted, old, new, phases), 1)
+        for field in ("events", "eligibility_samples", "synapse_spans", "canonical_digest"):
+            broken = deepcopy(admitted)
+            if field == "synapse_spans":
+                broken[field][0]["local_synapse_id"] = 1  # Same row number now points at another source.
+            else:
+                broken[field].clear()
+            with self.assertRaises(ValueError):
+                care.verify_replay(before, broken, old, new, phases)
+        phases[-1]["consolidation"]["Committed"]["output_digest"] = [0] * 4
+        with self.assertRaises(ValueError):
+            care.verify_replay(before, admitted, old, new, phases)
+
     def test_design_matches_controls_and_balances_first_layout(self):
         rows = list(care.design("protocol-test", 8))
         self.assertEqual(len(rows), 16 * len(care.ARMS))
@@ -21,6 +57,14 @@ class CareProtocol(unittest.TestCase):
             trials = [r for r in rows if r["arm"] == "lesson" and r["safe"] == color]
             self.assertEqual(sorted(r["first"] for r in trials), list(range(8)))
             self.assertEqual(Counter(r["start_red"] for r in trials), {True: 4, False: 4})
+
+    def test_quiet_care_changes_only_teacher_speech_in_feedback_arms(self):
+        normal = list(care.design("cue-test", 1))
+        quiet = list(care.design("cue-test", 1, quiet_care=True))
+        for spoken, silent in zip(normal, quiet, strict=True):
+            self.assertEqual(spoken["spoken"], spoken["arm"] != "silent")
+            self.assertEqual(silent["spoken"], spoken["arm"] == "cue")
+            self.assertEqual(silent, dict(spoken, spoken=silent["spoken"]))
 
     @staticmethod
     def example():
