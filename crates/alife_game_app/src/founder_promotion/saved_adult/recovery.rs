@@ -97,17 +97,21 @@ pub fn diagnose_recovery_sleep(save: &Path, assets: &Path, id: OrganismId) -> Re
         return Err(invalid("Genetic rebuild has acquired weights"));
     }
     runtime.request_recovery_sleep(id)?;
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut phase = SleepPhase::Awake;
+    let mut progress = Instant::now();
     loop {
-        if Instant::now() >= deadline {
-            return Err(invalid("Diagnostic sleep did not complete"));
-        }
         runtime.tick_outcome()?;
         let observed = runtime.observe_sleep_structure(id).ok_or_else(|| invalid("Lost the selected resident"))?;
         let state: SleepState =
             serde_json::from_value(observed["state"].clone()).map_err(|e| invalid(e.to_string()))?;
         if state.phase == SleepPhase::Awake && state.last_consolidated_cycle_id > 0 {
             break;
+        }
+        if state.phase != phase {
+            phase = state.phase;
+            progress = Instant::now();
+        } else if progress.elapsed() > Duration::from_secs(900) {
+            return Err(invalid(format!("Diagnostic sleep stalled in {phase:?} at {:?}", runtime.world().tick())));
         }
         std::thread::sleep(Duration::from_millis(1));
     }

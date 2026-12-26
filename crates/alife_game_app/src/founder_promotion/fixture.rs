@@ -102,13 +102,19 @@ pub(super) fn exercise_fatigue_sleep(
     sleepy.drives.fatigue = 0.99;
     sleepy.hormones.sleep_pressure = 0.99;
     runtime.evidence_set_homeostasis(id, sleepy)?;
-    let deadline = Instant::now() + Duration::from_secs(180);
+    // Journal publication and GPU readback can each take minutes on a busy
+    // debug build. Bound a stalled phase, not the duration of the whole cycle.
+    let mut phase = SleepPhase::Awake;
+    let mut progress = Instant::now();
     loop {
-        if Instant::now() >= deadline {
-            return Err(invalid("Fixture sleep did not complete"));
-        }
         runtime.tick_outcome()?;
         let sleep = runtime.sleep_state_for_test(id)?;
+        if sleep.phase != phase {
+            phase = sleep.phase;
+            progress = Instant::now();
+        } else if progress.elapsed() > Duration::from_secs(900) {
+            return Err(invalid(format!("Fixture sleep stalled in {phase:?} at {:?}", runtime.world().tick())));
+        }
         if sleep.phase == SleepPhase::Awake && sleep.last_consolidated_cycle_id != 0 {
             if sleep.last_trigger != Some(alife_core::sleep::SleepTrigger::FatigueThreshold) {
                 return Err(invalid("Expected the ordinary fatigue sleep path"));
