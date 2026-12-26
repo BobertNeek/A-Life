@@ -120,36 +120,51 @@ mod tests {
         let id = OrganismId(1);
         let other = OrganismId(2);
         let tier = BrainScaleTier::Nano512;
-        let world = HeadlessScenarioBuilder::new(42)
-            .agent("first", id, Vec3f::ZERO)
-            .agent("second", other, Vec3f::new(2.0, 0.0, 0.0))
-            .build()
+        // Production disables the cognitive work debit. The fixed waking
+        // probe charges it. Feeding must preserve both policies.
+        for charged in [false, true] {
+            let world = HeadlessScenarioBuilder::new(42)
+                .agent("first", id, Vec3f::ZERO)
+                .agent("second", other, Vec3f::new(2.0, 0.0, 0.0))
+                .build()
+                .unwrap();
+            let backend = alife_gpu_backend::GpuClosedLoopBackend::new_test_session().unwrap();
+            let registered = register_founders(world, 42, tier).unwrap();
+            let mut runtime = if charged {
+                crate::GpuLiveBrainRuntime::new_causal_acceptance_profiled(
+                    backend,
+                    registered,
+                    42,
+                    tier,
+                    SensorProfile::PrivilegedAffordanceV1,
+                )
+            } else {
+                crate::GpuLiveBrainRuntime::new(backend, registered, 42, tier)
+            }
             .unwrap();
-        let mut runtime = crate::GpuLiveBrainRuntime::new(
-            alife_gpu_backend::GpuClosedLoopBackend::new_test_session().unwrap(),
-            register_founders(world, 42, tier).unwrap(),
-            42,
-            tier,
-        )
-        .unwrap();
-        runtime.tick().unwrap();
-        runtime
-            .evidence_world_mut()
-            .apply_organism_chemical_overrides(
-                id,
-                &alife_core::ChemicalOverrides { energy: Some(0.1), ..Default::default() },
-            )
-            .unwrap();
-        let before = runtime.world_snapshot();
-        let first = before.organism_registry().get(id).unwrap();
-        assert!(first.cognitive_energy_debit() > 0.0);
-        runtime.replenish_lab_energy().unwrap();
-        let registry = runtime.evidence_world().organism_registry();
-        let fed = registry.get(id).unwrap();
-        assert!((fed.biochemistry().body.energy - 0.75).abs() < 1e-6);
-        assert_eq!(fed.biochemistry().homeostasis, first.biochemistry().homeostasis);
-        assert_eq!(fed.cognitive_energy_debit(), first.cognitive_energy_debit());
-        assert_eq!(registry.get(other), before.organism_registry().get(other));
+            runtime.tick().unwrap();
+            runtime
+                .evidence_world_mut()
+                .apply_organism_chemical_overrides(
+                    id,
+                    &alife_core::ChemicalOverrides { energy: Some(0.1), ..Default::default() },
+                )
+                .unwrap();
+            let before = runtime.world_snapshot();
+            let first = before.organism_registry().get(id).unwrap();
+            if charged {
+                assert!(first.cognitive_energy_debit() > 0.0);
+            } else {
+                assert_eq!(first.cognitive_energy_debit(), 0.0);
+            }
+            runtime.replenish_lab_energy().unwrap();
+            let registry = runtime.evidence_world().organism_registry();
+            let fed = registry.get(id).unwrap();
+            assert!((fed.biochemistry().body.energy - 0.75).abs() < 1e-6);
+            assert_eq!(fed.biochemistry().homeostasis, first.biochemistry().homeostasis);
+            assert_eq!(fed.cognitive_energy_debit(), first.cognitive_energy_debit());
+            assert_eq!(registry.get(other), before.organism_registry().get(other));
+        }
     }
 
     #[test]
