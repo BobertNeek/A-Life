@@ -93,7 +93,7 @@ cargo test --locked -p alife_world --test integration generational_survivor_loop
 
 ## Saving on window close
 
-The Windows close button and Alt+F4 use the same checkpoint as Quit in the menu. A failed save keeps the window open for a retry. A timed graphical capture exits after its final screenshots and does not ask to save on quit.
+The Windows close button and Alt+F4 use the same checkpoint as Quit in the menu. The game waits for the requested save to finish, even on a busy drive. Choose **Stay in game** or press Esc to cancel the exit while the save continues. A failed save keeps the window open for a retry. A timed graphical capture exits after its final screenshots and does not ask to save on quit.
 
 The following silent Vulkan test starts a four-founder world, sends a native close request during play, then starts a separate process and verifies the saved tick and all four GPU brain checkpoints. It uses an isolated profile under `target/artifacts/native-close`.
 

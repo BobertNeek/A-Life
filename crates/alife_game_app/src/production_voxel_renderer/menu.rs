@@ -35,6 +35,7 @@ enum Screen {
     Garden,
     Map,
     ConfirmLoad,
+    QuitSaving,
     QuitFailed,
     Worlds,
     NewWorld,
@@ -135,6 +136,8 @@ const MAP: [(Action, &str); 5] = [
     (Action::Back, "Close"),
 ];
 const CONFIRM_LOAD: [(Action, &str); 2] = [(Action::CancelLoad, "Cancel"), (Action::ConfirmLoad, "Load")];
+const QUIT_SAVING: [(Action, &str); 1] = [(Action::Back, "Stay in game")];
+const QUIT_PROGRESS: &str = "Saving your world.\nThe game will close when the save finishes.";
 const QUIT_FAILED: [(Action, &str); 3] = [
     (Action::Back, "Stay in game"),
     (Action::Quit, "Retry save and quit"),
@@ -183,7 +186,6 @@ struct InputOutcome {
 struct QuitCheckpoint {
     destination: PathBuf,
     tick: alife_core::Tick,
-    started: std::time::Instant,
 }
 
 #[derive(Default, Resource)]
@@ -271,6 +273,15 @@ impl MenuState {
         self.pointer_confirm_armed = false;
         self.release_gate = true;
     }
+    #[cfg(feature = "gpu-runtime")]
+    fn wait_for_quit(&mut self, destination: PathBuf, tick: alife_core::Tick) {
+        self.quit = Some(QuitCheckpoint { destination, tick });
+        self.screen = Screen::QuitSaving;
+        self.selected = 0;
+        self.pending = None;
+        self.pointer_confirm_armed = false;
+        self.release_gate = true;
+    }
     #[cfg(any(feature = "gpu-runtime", test))]
     fn quit_failed(&mut self, message: &str) {
         eprintln!("Save on quit failed: {message}");
@@ -300,6 +311,7 @@ impl MenuState {
             Screen::Speed => &SPEED,
             Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => &self.sanctuary_rows,
             Screen::ConfirmLoad => &CONFIRM_LOAD,
+            Screen::QuitSaving => &QUIT_SAVING,
             Screen::QuitFailed => &QUIT_FAILED,
             Screen::Settings | Screen::Closed => &[],
         }
@@ -370,6 +382,9 @@ impl MenuState {
         self.pointer_confirm_armed = false;
         self.release_gate = true;
         self.back();
+    }
+    fn menu_input_blocked(&self) -> bool {
+        self.screen != Screen::QuitSaving && self.busy()
     }
     fn busy(&self) -> bool {
         #[cfg(feature = "gpu-runtime")]
@@ -509,7 +524,7 @@ impl MenuState {
             outcome.resume = self.cancel_load();
             return outcome;
         }
-        if self.busy() || gated || self.screen == Screen::Settings {
+        if self.menu_input_blocked() || gated || self.screen == Screen::Settings {
             return outcome;
         }
 
@@ -618,6 +633,17 @@ impl MenuState {
                     _ => {}
                 }
             }
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if self.screen == Screen::QuitSaving {
+            if action == Some(Action::Back) {
+                // Cancel only the pending exit. The runtime still owns the
+                // authorized save, including any write already in progress.
+                self.quit = None;
+                self.back();
+                self.release_gate = true;
+            }
+            return outcome;
         }
         match action {
             Some(Action::DiscardAndQuit) => outcome.discard_and_quit = self.screen == Screen::QuitFailed,
@@ -884,6 +910,7 @@ fn spawn_ui(world: &mut World) {
         (Screen::Garden, "Map of your planted garden", GARDEN.as_slice()),
         (Screen::Map, "Island map", MAP.as_slice()),
         (Screen::ConfirmLoad, LOAD_WARNING, CONFIRM_LOAD.as_slice()),
+        (Screen::QuitSaving, QUIT_PROGRESS, QUIT_SAVING.as_slice()),
         (Screen::QuitFailed, QUIT_WARNING, QUIT_FAILED.as_slice()),
     ] {
         world
@@ -925,9 +952,9 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
                         Screen::Photos => field_camera::paper(panel, &glyphs.shutter),
-                        Screen::QuitFailed => {
+                        Screen::QuitSaving | Screen::QuitFailed => {
                             panel.spawn((
-                                paper::text(QUIT_WARNING, 16.0),
+                                paper::text(title, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
                                 TextLayout::justify(Justify::Center),
                             ));
@@ -1455,7 +1482,7 @@ pub(super) fn begin_quit(
     };
     let (tick, destination) = (rt.world().tick(), PathBuf::from(&ux.settings.runtime_save_path));
     if save(ux, Some(rt)) {
-        state.quit = Some(QuitCheckpoint { destination, tick, started: std::time::Instant::now() });
+        state.wait_for_quit(destination, tick);
     } else {
         state.quit_failed(ux.last_error.as_deref().unwrap_or("Unable to queue save"));
     }
@@ -1464,8 +1491,7 @@ pub(super) fn begin_quit(
 #[cfg(feature = "gpu-runtime")]
 fn poll_quit(world: &mut World) {
     let Some(quit) = world.resource::<MenuState>().quit.as_ref() else { return };
-    let (destination, tick, timed_out) =
-        (quit.destination.clone(), quit.tick, quit.started.elapsed() >= std::time::Duration::from_secs(60));
+    let (destination, tick) = (quit.destination.clone(), quit.tick);
     let res = (|| -> Result<bool, String> {
         let mut rt = world
             .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()
@@ -1486,8 +1512,10 @@ fn poll_quit(world: &mut World) {
         ) {
             return Ok(true);
         }
-        if timed_out {
-            return Err(format!("Quit checkpoint timed out: {}", rt.runtime.persistence_shutdown_diagnostics()));
+        // A slow writer is still authoritative. Keep polling across frames until
+        // the exact save finishes, the player stays, or the runtime fails.
+        if rt.runtime.persistence_idle_for_shutdown() {
+            return Err("Save ended without confirming the requested world and tick".into());
         }
         Ok(false)
     })();
@@ -1585,7 +1613,7 @@ fn sync_ui(
             node.clear_hidden();
         }
         if let Some(b) = btn {
-            if state.busy() || state.conversation_capture || state.release_gate || !available(b.action) {
+            if state.menu_input_blocked() || state.conversation_capture || state.release_gate || !available(b.action) {
                 node.set_disabled();
             } else {
                 node.clear_disabled();
@@ -1835,7 +1863,13 @@ fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)
     let screen = world.resource::<MenuState>().screen;
     if matches!(
         screen,
-        Screen::Closed | Screen::Main | Screen::Speed | Screen::Settings | Screen::ConfirmLoad | Screen::QuitFailed
+        Screen::Closed
+            | Screen::Main
+            | Screen::Speed
+            | Screen::Settings
+            | Screen::ConfirmLoad
+            | Screen::QuitSaving
+            | Screen::QuitFailed
     ) {
         let key = (screen, menu_layout(world, size));
         if cached.as_ref() == Some(&key) {

@@ -80,6 +80,35 @@ fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
+fn native_close_allows_staying_while_a_save_is_pending_without_queuing_more_work() {
+    for cancel in [KeyCode::Escape, KeyCode::Enter] {
+        let mut state = MenuState::default();
+        state.open(false);
+        state.wait_for_quit(PathBuf::from("checkpoint.json"), alife_core::Tick(5));
+        assert!(state.busy());
+        assert_eq!(state.rows(), &QUIT_SAVING);
+        assert!(!state.menu_input_blocked());
+        // An Enter press which opened this screen cannot also cancel the exit.
+        key_frame(&mut state, &[KeyCode::Enter]);
+        assert!(state.quit.is_some());
+        release(&mut state);
+        for shortcut in [KeyCode::F5, KeyCode::F9] {
+            let out = key_frame(&mut state, &[shortcut]);
+            assert!(!out.discard_and_quit);
+            assert_eq!(state.screen, Screen::QuitSaving);
+            assert!(state.quit.is_some() && state.pending.is_none());
+            release(&mut state);
+        }
+        let out = key_frame(&mut state, &[cancel]);
+        assert!(!out.discard_and_quit && out.resume.is_none());
+        assert_eq!(state.screen, Screen::Main);
+        assert!(state.quit.is_none() && state.pending.is_none());
+        assert!(state.release_gate && state.captured);
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
 fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus() {
     use bevy::window::{ClosingWindow, WindowCloseRequested};
     let mut app = input_app();
