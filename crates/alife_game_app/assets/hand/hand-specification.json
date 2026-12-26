@@ -12,7 +12,7 @@
   "units": "metres",
   "palm_width_m": 0.99,
   "palm_depth_m": 0.33,
-  "overall_length_m": 2.544376,
+  "overall_length_m": 2.541388,
   "fingers_m": {
     "Index": 1.1,
     "Middle": 1.15,
@@ -54,7 +54,7 @@
         1.354,
         0.775
       ],
-      "pinch_gap_m": 0.635999
+      "pinch_gap_m": 0.636
     },
     "Release": {
       "glTF_model_contact_xyz": [

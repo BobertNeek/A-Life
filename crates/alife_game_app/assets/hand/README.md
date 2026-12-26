@@ -13,8 +13,10 @@ hand is visible to inspect those same joints in the world.
 Grab closes tip to tip. Carry spans a ball of radius 0.30 in hand space.
 The game solves intermediate grips from these two poses. At close zoom
 the pads rest higher on a large ball so the wrist keeps its screen size.
-The recorded gap measures bone ends. The builder also checks the actual
-posed skin for fingertip contact and clearance around the ball.
+The recorded gap measures bone ends. The builder checks the posed skin
+for fingertip contact and clearance around the ball. For every pose it
+also checks that each fingertip tapers in both width and depth and that
+the nail stays close to the skin.
 
 From the repository root, with Blender 5.2 and Python with NumPy and
 scikit-image on PATH, run the following commands.

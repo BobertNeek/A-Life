@@ -796,7 +796,7 @@
     {
       "asset_id": "approved-wizard-god-hand",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:493ff66ea539859b",
+      "digest": "fnv1a64:5aeabae81966fccc",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -811,7 +811,7 @@
       "local_path": "crates/alife_game_app/assets/hand/wizard-god-hand.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 1052868,
+      "size_bytes": 1067856,
       "source": "generated:approved-blender-model",
       "usage_category": "environment-dressing"
     },
