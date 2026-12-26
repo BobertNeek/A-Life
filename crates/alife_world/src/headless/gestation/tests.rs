@@ -322,23 +322,15 @@ fn guided_evolution_spontaneous_fast_interval_loss_during_gestation() {
     world.start_with_adult_founders().unwrap();
     treatment.start_with_adult_founders().unwrap();
     let (mother, father) = world.breeding_pair(OrganismId(1), OrganismId(2)).unwrap();
-    let delay = (0..1024)
-        .find(|_| {
-            let mut probe = world.clone();
-            probe.conceive(mother, father).unwrap();
-            let g = &pregnancy(&probe, mother).genome;
-            if g.express().unwrap().brain_genome.plasticity_parameters().fast_bounds().0 > 0. {
-                true
-            } else {
-                advance(&mut world, 1);
-                false
-            }
-        })
-        .unwrap();
+    // First observed spontaneous loss with this seed and margin. Replay the
+    // same conception directly, without building a search cohort in the test.
+    let delay = 68;
+    advance(&mut world, delay);
     advance(&mut treatment, delay);
     world.conceive(mother, father).unwrap();
     treatment.conceive(mother, father).unwrap();
     let original = pregnancy(&world, mother).clone();
+    assert_eq!(original.genome.conception_seed, 4_367_762_093_591_053_887);
     assert!(pregnancy(&treatment, mother) == &original);
     let before = original.genome.express().unwrap().brain_genome.plasticity_parameters().fast_bounds();
     assert!(before.0 > 0.);

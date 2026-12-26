@@ -46,7 +46,10 @@ $env:CARGO_TARGET_DIR = 'E:\Dev\cargo-target\qualia-night-core'
 cargo test --locked --offline -j 2 --release -p alife_core --lib -- prenatal --test-threads=1 --nocapture
 cargo test --locked --offline -j 2 --release -p alife_core --test integration -- evolutionary_genetics:: --test-threads=1
 cargo test --locked --offline -j 2 --release -p alife_world --lib -- guided_evolution managed_pairing_starts_one_pregnancy proximity_alone_never_conceives --test-threads=1 --nocapture
+cargo test --locked --offline -j 2 --release -p alife_world --lib -- guided_evolution_spontaneous_fast_interval_loss_during_gestation guided_evolution_r86_pregnancy_repair_resume_laying_and_hatch guided_evolution_r86_rebinds_the_recall_decoder same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards retire_dead_father_preserves_clay_form_for_pregnant_mother_until_delivery --test-threads=1 --nocapture
 cargo test --locked --offline -j 2 --release -p alife_world --lib -- guided_evolution_r86_mutation_cohort --ignored --test-threads=1 --nocapture
+cargo test --locked --offline -j 2 --release -p alife_world --test integration -- chemistry_breeds_share_identical_standard2048_brain headless_world_signature:: tiny_save_load_round_trip_restores_stable_world_and_summaries composite_genome_foundation_and_nonzero_lifetime_state_survive_portable_restore --test-threads=1
+cargo check --locked --offline -j 2 -p alife_world --lib
 cargo check --locked --offline -j 2 -p alife_game_app --features foundation-training --bin generational_survivor_eval
 ```
 
@@ -58,7 +61,7 @@ The control cohort uses 1,024 conceptions per pairing in seed order 1 through 4,
 
 ## Construction results on Windows
 
-The release control on base `ec60b8cff2a1` with these changes recorded 56,578 substitutions across 4,096 children. Of those, 5,396 were continuous brain substitutions. Every child expressed successfully and preserved the weight bits at all 32,768 trained addresses and the inherited wiring. No new setting was removed. The on-disk founder files were read only.
+The release control on base `ec60b8cff2a1` with these changes recorded 56,578 substitutions across 4,096 children. Every child had at least one mutation. The 2,962 children with a continuous brain substitution carried 5,396 such changes between them. Every child expressed successfully and preserved the weight bits at all 32,768 trained addresses and the inherited wiring. No new setting was removed. The on-disk founder files were read only.
 
 | Counted event | Observations |
 |---|---:|
@@ -70,6 +73,21 @@ The release control on base `ec60b8cff2a1` with these changes recorded 56,578 su
 | Opportunities skipped before expression | 13,378 |
 | Repaired circuits, reverted alleles, inconclusive checks | 0, 0, 0 |
 
-The first measurement on a shared Core i7-3770K took 2,387.34 s including reproduction, binding and assertions. The 2,457,600 scheduling calls took 21.38 ms in total. Per pregnancy the median was 4.9 µs, the 95th percentile 7.7 µs, the 99th percentile 9.8 µs and the maximum 380.8 µs. These are wall times under concurrent builds. They exclude renderer, simulation and gameplay neural work. No timing or aggregate count is a threshold for changing an allele.
+The same fixed seeds gave the same counts before and after reducing repair work. The two measurements are repeats of one control cohort. Wall times were measured under concurrent builds on a shared Core i7-3770K. Full loop time includes reproduction, binding and assertions. The schedule column totals 2,457,600 calls including the checks. The last four columns give time per pregnancy. The timers exclude renderer, simulation and gameplay neural work.
+
+| Release run | Full loop | Schedule | Median | p95 | p99 | Maximum |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial | 2,387.34 s | 21.38 ms | 4.9 µs | 7.7 µs | 9.8 µs | 380.8 µs |
+| Optimized repair path | 1,768.78 s | 23.60 ms | 5.1 µs | 8.1 µs | 9.9 µs | 894.7 µs |
+
+### What happened when a mechanism was actually lost
+
+In a matched Garden pair, parents with the R86 asset and a fast minimum of −0.001 conceived 68 ticks after adult initialization. Conception seed `4367762093591053887` produced the same child in both worlds. Its spontaneous lower-bound change left the expressed interval at [0.009969437, 2]. The control delivered that interval unchanged. The treatment ran one waking credit check, skipped the other three groups and restored one allele. The resulting interval was [−0.001, 2]. Everything else in the newborn genome matched, including the upper bound, wiring, scent and remaining mutations.
+
+In the Island damage fixture, valid substitutions outside the spontaneous mutation limits disabled motor width, eligibility, motor learning and sleep staging. The four checks at ages 30, 180, 330 and 480 restored eight alleles in total. A separate stale journal produced one inconclusive check and no replacement. The halfway portable reload and uninterrupted world reached the same canonical signature after hatching. The newborn had positive recurrent credit, motor learning and sleep staging, a zero prepuberty reproductive drive, the original 512 branches and unchanged trained weight bits. The independent predictor setting 0.017 survived into a further cross. Two simultaneous ordinary Garden births also matched the default and legacy-save paths byte for byte after removing the optional experiment counters.
+
+The final release replay measured 2.78, 1.45, 1.44 and 1.44 ms for the four repairs respectively. These single observations time inspection and replacement construction only. Full compiler admission after each repair was a separate test assertion. The original version had taken 304–397 ms for each of the same repairs by rebinding every time. Changing the optional recall gain still required a full decoder rebind and took 398 ms. An earlier shared-host observation reached 593 ms for recall and 4.72 s for a single sleep repair during heavy contention. Wall time includes any scheduling stalls. These measurements give no frame-time guarantee.
+
+The release genetics suite passed all 24 tests after updating two old fixtures to share wiring through `Arc`. The five world integration checks passed, including legacy recovery, nonzero lifetime state, kin scent and close-relative mating. The world library and evaluator compiled. A separate debug world test build picked up incompatible core objects from a concurrent worktree in the shared Cargo target. The release world test build compiled this checkout's core and passed all selected tests.
 
 These counts show selectivity under existing mutation limits. They cannot establish that each change helps, that no harmful change escaped, or that these offspring would acquire skills, survive or reproduce on the Island. Before changing the default, compare matched runs with observations of learning as well as survival and reproduction. A cohort with no interventions provides no estimate of benefit from repairs.
