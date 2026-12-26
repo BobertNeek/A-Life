@@ -43,7 +43,7 @@ fn worker_shortcuts_leave_shaper_rotate_resize_and_cancel_to_the_editor() {
 }
 
 fn release_at(x: f32, focused: bool) -> App {
-    use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+    use bevy::camera::{CameraProjection, ComputedCameraValues, PerspectiveProjection, RenderTargetInfo};
 
     let mut app = app();
     let w = app.world_mut();
@@ -56,7 +56,8 @@ fn release_at(x: f32, focused: bool) -> App {
         Camera {
             computed: ComputedCameraValues {
                 target_info: Some(RenderTargetInfo { physical_size: UVec2::new(1280, 720), scale_factor: 1. }),
-                clip_from_view: Mat4::perspective_infinite_reverse_rh(0.7, 16. / 9., 0.1),
+                clip_from_view: PerspectiveProjection { fov: 0.7, aspect_ratio: 16. / 9., near: 0.1, ..default() }
+                    .get_clip_from_view(),
                 ..default()
             },
             ..default()

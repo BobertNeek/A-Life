@@ -9,7 +9,7 @@ use crate::{
     default_environment_manifest_path, NewGameFounderSelection, ProductionFrontendProfileId,
     ProductionVoxelLaunchConfig, ProductionWorldSource,
 };
-use alife_core::{BodyEventDelta, BrainScaleTier, PassiveBodyUpkeepPolicy};
+use alife_core::{BodyEventDelta, BrainScaleTier, PassiveBodyUpkeepPolicy, SensorProfile, Validate};
 use alife_world::PortableSaveFile;
 use bevy::input::keyboard::{Key, NativeKey};
 use bevy::time::TimeUpdateStrategy;
@@ -196,6 +196,7 @@ fn assert_exact(app: &mut App, saved: &PortableSaveFile) {
     for (expected, actual) in saved.creatures.iter().zip(&restored.creatures) {
         let brain = expected.gpu_brain.as_ref().unwrap();
         assert_eq!(brain.checkpoint_tick, saved.world.tick);
+        assert_eq!(brain.sensor_profile.profile().unwrap(), SensorProfile::GroundedTerrainVisionV1);
         assert!(brain.exact_cognitive_state.is_some() && brain.life_statistics.is_some());
         assert_eq!(digest(expected), digest(actual), "acquired state changed for {:?}", expected.organism_id);
         let record = rt.world().organism_registry().get(expected.organism_id).unwrap();
@@ -287,7 +288,6 @@ fn hatch(root: &Path) {
     let saved = save(&mut app, &summary);
     assert!(saved.world.last_familiarity.keys().any(|id| *id > 4));
     assert_eq!(saved.config.brain_class, BrainScaleTier::Standard2048);
-    assert_eq!(saved.config.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
     assert!(
         saved
             .world

@@ -392,7 +392,7 @@ fn care_walkthrough() {
     } else {
         std::fs::create_dir(&folder).unwrap();
         std::fs::create_dir(&assets).unwrap();
-        let manifest = crate::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+        let manifest = alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
         manifest.validate_with_root(&launch.app_launch.asset_root).unwrap();
         for entry in &manifest.entries {
             let source = launch.app_launch.asset_root.join(&entry.relative_path);
