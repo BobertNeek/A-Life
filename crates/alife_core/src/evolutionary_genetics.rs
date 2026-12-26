@@ -71,7 +71,12 @@ impl Validate for KinScentLoci {
         Ok(())
     }
 }
-pub const MAX_MUTATION_RECORDS: usize = 4096;
+
+// Scent already mutated independently of the cap shared by chromosomes and
+// genetic weights. Logging those changes must never displace a weight draw.
+const SHARED_MUTATION_BUDGET: usize = 4096;
+/// Maximum birth journal length including one change per diploid scent allele.
+pub const MAX_MUTATION_RECORDS: usize = SHARED_MUTATION_BUDGET + 2 * KIN_SCENT_CHANNELS;
 
 // Ancestral neutral bands for Standard2048 allocation loci. Reused by founder
 // construction, signed allocation expression, and Standard2048 new-mutation floors.
@@ -237,6 +242,8 @@ pub enum ChromosomeKind {
     Development,
     Reproduction,
     Predisposition,
+    /// Independently sampled channels. Only mutation records use this tag.
+    KinScent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +285,12 @@ pub enum MutationRecord {
     },
 }
 
+impl MutationRecord {
+    pub(crate) fn is_kin_scent(&self) -> bool {
+        matches!(self, Self::Continuous { chromosome: ChromosomeKind::KinScent, .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneticLineageProvenance {
     pub conception_seed: u64,
@@ -287,6 +300,11 @@ pub struct GeneticLineageProvenance {
 }
 
 impl GeneticLineageProvenance {
+    /// Recorded substitutions only. Legacy histories cannot recover omitted scent changes.
+    pub fn kin_scent_mutations(&self) -> impl Iterator<Item = &MutationRecord> {
+        self.mutations.iter().filter(|record| record.is_kin_scent())
+    }
+
     fn founder(seed: u64) -> Self {
         Self { conception_seed: seed, ordinary_birth: false, recombination: Vec::new(), mutations: Vec::new() }
     }
@@ -310,6 +328,7 @@ impl Validate for GeneticLineageProvenance {
                 ChromosomeKind::Development => 3,
                 ChromosomeKind::Reproduction => 4,
                 ChromosomeKind::Predisposition => 5,
+                ChromosomeKind::KinScent => return Err(ScaffoldContractError::MutationOverflow),
             };
             if record.maternal_segments == 0
                 || record.paternal_segments == 0
@@ -321,9 +340,11 @@ impl Validate for GeneticLineageProvenance {
             }
             seen_chromosomes[chromosome_index] = true;
         }
+        let mut seen_scent = [[false; KIN_SCENT_CHANNELS]; 2];
+        let mut shared_records = self.mutations.len();
         for record in &self.mutations {
             match *record {
-                MutationRecord::Continuous { before, after, lower, upper, .. } => {
+                MutationRecord::Continuous { chromosome, locus_index, allele, before, after, lower, upper } => {
                     for value in [before, after, lower, upper] {
                         validate_finite(value)?;
                     }
@@ -334,8 +355,22 @@ impl Validate for GeneticLineageProvenance {
                     {
                         return Err(ScaffoldContractError::MutationOverflow);
                     }
+                    if chromosome == ChromosomeKind::KinScent {
+                        let side = match allele {
+                            AlleleSide::Maternal => 0,
+                            AlleleSide::Paternal => 1,
+                        };
+                        let channel = usize::from(locus_index);
+                        if lower != 0.0 || upper != 1.0 || channel >= KIN_SCENT_CHANNELS || seen_scent[side][channel] {
+                            return Err(ScaffoldContractError::MutationOverflow);
+                        }
+                        seen_scent[side][channel] = true;
+                        shared_records -= 1;
+                    }
                 }
-                MutationRecord::Discrete { before, after, .. } if before == after => {
+                MutationRecord::Discrete { chromosome, before, after, .. }
+                    if before == after || chromosome == ChromosomeKind::KinScent =>
+                {
                     return Err(ScaffoldContractError::MutationOverflow);
                 }
                 MutationRecord::Discrete { .. } => {}
@@ -347,6 +382,9 @@ impl Validate for GeneticLineageProvenance {
                     }
                 }
             }
+        }
+        if shared_records > SHARED_MUTATION_BUDGET {
+            return Err(ScaffoldContractError::MutationOverflow);
         }
         Ok(())
     }
@@ -1280,9 +1318,10 @@ impl CreatureGenome {
         let reproduction = recombine_reproduction(&maternal.reproduction, &paternal.reproduction, &mut context)?;
         let predisposition =
             recombine_predisposition(&maternal.predisposition, &paternal.predisposition, &mut context)?;
-        if context.mutations.len() > MAX_MUTATION_RECORDS {
-            return Err(ScaffoldContractError::MutationOverflow);
-        }
+        // Reserve the same weight budget as before kin scent was journalled.
+        let remaining_weight_records = SHARED_MUTATION_BUDGET
+            .checked_sub(context.mutations.len())
+            .ok_or(ScaffoldContractError::MutationOverflow)?;
         let id = GenomeId(nonzero_mix(mixed_seed ^ context.rng.next_u64() ^ 0xC41D_6E00_0000_0001));
         let lineage_id = if maternal.lineage_id == paternal.lineage_id {
             maternal.lineage_id
@@ -1374,7 +1413,8 @@ impl CreatureGenome {
             // Randomize the examination order: when the bounded provenance
             // budget is exhausted, every coordinate still has a fair chance.
             let mut mutation_order: Vec<usize> = (0..inherited_weights.len()).collect();
-            if context.settings.mutation_rate > 0.0 && genome.provenance.mutations.len() < MAX_MUTATION_RECORDS {
+            let record_limit = genome.provenance.mutations.len() + remaining_weight_records;
+            if context.settings.mutation_rate > 0.0 && remaining_weight_records > 0 {
                 for i in (1..mutation_order.len()).rev() {
                     let bound = (i as u64) + 1;
                     let threshold = bound.wrapping_neg() % bound;
@@ -1390,7 +1430,7 @@ impl CreatureGenome {
             for index in mutation_order {
                 let before = inherited_weights[index];
                 let mut after = before;
-                if genome.provenance.mutations.len() < MAX_MUTATION_RECORDS
+                if genome.provenance.mutations.len() < record_limit
                     && context.rng.next_unit() < context.settings.mutation_rate
                 {
                     let signed = context.rng.next_unit().mul_add(2.0, -1.0);
@@ -2397,7 +2437,7 @@ fn mutate_continuous_value(
     allele: AlleleSide,
     context: &mut ReproductionContext,
 ) -> Result<(), ScaffoldContractError> {
-    if context.mutations.len() >= MAX_MUTATION_RECORDS || context.rng.next_unit() >= context.settings.mutation_rate {
+    if context.mutations.len() >= SHARED_MUTATION_BUDGET || context.rng.next_unit() >= context.settings.mutation_rate {
         return Ok(());
     }
     let before = *value;
@@ -2550,7 +2590,7 @@ fn mutate_discrete_allele<T: DiscreteDomain + 'static>(
     context: &mut ReproductionContext,
 ) {
     let values = T::values();
-    if context.mutations.len() >= MAX_MUTATION_RECORDS
+    if context.mutations.len() >= SHARED_MUTATION_BUDGET
         || values.len() < 2
         || context.rng.next_unit() >= context.settings.discrete_mutation_rate
     {
@@ -2845,7 +2885,7 @@ fn inherited_parameter(
     // Count genes are discrete quantities: journal their applied integer change,
     // not a fractional mutation that disappears when construction rounds it.
     if chromosome == ChromosomeKind::Brain && (64..=72).contains(&index) {
-        if context.mutations.len() < MAX_MUTATION_RECORDS
+        if context.mutations.len() < SHARED_MUTATION_BUDGET
             && context.rng.next_unit() < context.settings.discrete_mutation_rate
         {
             let before = value;
@@ -3204,20 +3244,31 @@ fn recombine_kin_scent(
     let neutral = KinScentLoci { maternal: [0.5; KIN_SCENT_CHANNELS], paternal: [0.5; KIN_SCENT_CHANNELS] };
     let mat = maternal.unwrap_or(neutral);
     let pat = paternal.unwrap_or(neutral);
-    let mut pick_gamete = |parent: KinScentLoci| {
+    let mut pick_gamete = |parent: KinScentLoci, allele: AlleleSide| {
         let mut gamete = [0.0_f32; KIN_SCENT_CHANNELS];
-        for i in 0..KIN_SCENT_CHANNELS {
-            let mut val = if context.rng.next_u64() & 1 == 0 { parent.maternal[i] } else { parent.paternal[i] };
+        for (i, value) in gamete.iter_mut().enumerate() {
+            let before = if context.rng.next_u64() & 1 == 0 { parent.maternal[i] } else { parent.paternal[i] };
+            *value = before;
             if context.settings.mutation_rate > 0.0 && context.rng.next_unit() < context.settings.mutation_rate {
                 let signed = context.rng.next_unit().mul_add(2.0, -1.0);
-                val = (val + signed * context.settings.max_mutation_delta * 0.5).clamp(0.0, 1.0);
+                *value = (before + signed * context.settings.max_mutation_delta * 0.5).clamp(0.0, 1.0);
+                if *value != before {
+                    context.mutations.push(MutationRecord::Continuous {
+                        chromosome: ChromosomeKind::KinScent,
+                        locus_index: i as u16,
+                        allele,
+                        before,
+                        after: *value,
+                        lower: 0.0,
+                        upper: 1.0,
+                    });
+                }
             }
-            gamete[i] = val;
         }
         gamete
     };
-    let child_maternal = pick_gamete(mat);
-    let child_paternal = pick_gamete(pat);
+    let child_maternal = pick_gamete(mat, AlleleSide::Maternal);
+    let child_paternal = pick_gamete(pat, AlleleSide::Paternal);
     KinScentLoci::new(child_maternal, child_paternal).map(Some)
 }
 
@@ -3315,5 +3366,107 @@ fn nonzero_mix(mut value: u64) -> u64 {
         1
     } else {
         mixed
+    }
+}
+
+#[cfg(test)]
+mod kin_scent_tests {
+    use super::*;
+
+    fn parent(seed: u64) -> CreatureGenome {
+        let identity = FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap();
+        let mut genome = CreatureGenome::early_mammal_founder(seed, identity).unwrap();
+        genome.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        genome
+    }
+
+    #[test]
+    fn inheritance_and_neutral_fallback_are_distinct_from_spontaneous_change() {
+        let mut mother = parent(701);
+        let father = parent(702);
+        let unscented = CreatureGenome::reproduce(&mother, &father, 703).unwrap();
+        assert_eq!(unscented.kin_scent, None);
+        assert_eq!(unscented.provenance.kin_scent_mutations().count(), 0);
+        mother.kin_scent = Some(KinScentLoci::new([0.2; KIN_SCENT_CHANNELS], [0.8; KIN_SCENT_CHANNELS]).unwrap());
+        let parents = (mother.clone(), father.clone());
+
+        for seed in 703..711 {
+            let inherited = CreatureGenome::reproduce_with_mutation(&mother, &father, seed, false).unwrap();
+            let loci = inherited.kin_scent.unwrap();
+            assert!(loci.maternal.iter().all(|&v| v == 0.2 || v == 0.8));
+            assert_eq!(loci.paternal, [0.5; KIN_SCENT_CHANNELS]);
+            assert!(inherited.provenance.mutations.is_empty());
+
+            let child = CreatureGenome::reproduce(&mother, &father, seed).unwrap();
+            let loci = child.kin_scent.unwrap();
+            let changes: Vec<_> = child.provenance.kin_scent_mutations().collect();
+            assert_eq!(changes.len(), 2 * KIN_SCENT_CHANNELS);
+            for (slot, change) in changes.iter().enumerate() {
+                let MutationRecord::Continuous { allele, locus_index, before, after, lower, upper, .. } = **change
+                else {
+                    unreachable!()
+                };
+                let channel = slot % KIN_SCENT_CHANNELS;
+                assert_eq!(usize::from(locus_index), channel);
+                assert_eq!((lower, upper), (0.0, 1.0));
+                assert_ne!(before, after);
+                if slot < KIN_SCENT_CHANNELS {
+                    assert_eq!(allele, AlleleSide::Maternal);
+                    assert!(before == 0.2 || before == 0.8);
+                    assert_eq!(after, loci.maternal[channel]);
+                } else {
+                    assert_eq!(allele, AlleleSide::Paternal);
+                    assert_eq!(before, 0.5);
+                    assert_eq!(after, loci.paternal[channel]);
+                }
+            }
+            assert_eq!(child, CreatureGenome::reproduce(&mother, &father, seed).unwrap());
+            assert_eq!(child.express().unwrap().genetic_provenance, child.provenance);
+        }
+        assert_eq!((mother.clone(), father.clone()), parents);
+
+        // Turning scent on must leave the preceding chromosomes, their history and the ID untouched.
+        let mut scented = CreatureGenome::reproduce(&mother, &father, 703).unwrap();
+        scented.kin_scent = None;
+        scented.provenance.mutations.truncate(unscented.provenance.mutations.len());
+        assert_eq!(scented, unscented);
+    }
+
+    #[test]
+    fn only_applied_changes_are_recorded_and_legacy_offspring_keep_their_history() {
+        let mut mother = parent(801);
+        let mut father = parent(802);
+        for p in [&mut mother, &mut father] {
+            p.reproduction.max_mutation_delta = ContinuousLocus::mean(0.0, 0.0).unwrap();
+        }
+        mother.kin_scent = Some(KinScentLoci::homozygous([0.0; KIN_SCENT_CHANNELS]).unwrap());
+        father.kin_scent = Some(KinScentLoci::homozygous([1.0; KIN_SCENT_CHANNELS]).unwrap());
+        let zero_delta = CreatureGenome::reproduce(&mother, &father, 803).unwrap();
+        assert_eq!(zero_delta.provenance.kin_scent_mutations().count(), 0);
+        for p in [&mut mother, &mut father] {
+            p.reproduction.max_mutation_delta = ContinuousLocus::mean(0.1, 0.1).unwrap();
+        }
+        let mut child = CreatureGenome::reproduce(&mother, &father, 803).unwrap();
+        let loci = child.kin_scent.unwrap();
+        let changed =
+            loci.maternal.iter().filter(|&&v| v != 0.0).count() + loci.paternal.iter().filter(|&&v| v != 1.0).count();
+        assert!((1..2 * KIN_SCENT_CHANNELS).contains(&changed));
+        assert_eq!(child.provenance.kin_scent_mutations().count(), changed);
+        let mut invalid = child.provenance.clone();
+        invalid.mutations.push(child.provenance.kin_scent_mutations().next().unwrap().clone());
+        assert_eq!(invalid.validate_contract(), Err(ScaffoldContractError::MutationOverflow));
+
+        // A saved child from before this journal has the actual allele but no record.
+        child.provenance.mutations.truncate(child.provenance.mutations.len() - changed);
+        let old_json = serde_json::to_vec(&child).unwrap();
+        let restored: CreatureGenome = serde_json::from_slice(&old_json).unwrap();
+        restored.validate_contract().unwrap();
+        assert_eq!(restored, child);
+        assert_eq!(restored.provenance.kin_scent_mutations().count(), 0);
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), old_json);
+        assert_eq!(
+            CreatureGenome::reproduce(&child, &father, 804).unwrap(),
+            CreatureGenome::reproduce(&restored, &father, 804).unwrap()
+        );
     }
 }

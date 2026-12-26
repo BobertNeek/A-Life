@@ -286,6 +286,74 @@ fn death_and_retirement_with_pending_care_and_player_hold_restore_cleanly() {
 }
 
 #[test]
+fn kin_scent_history_survives_pregnancy_egg_and_hatch_after_resume() {
+    use alife_core::{ContinuousLocus, KinScentLoci, KIN_SCENT_CHANNELS};
+
+    // A small headless fixture forces a change on both sides of every channel.
+    let mut game = island_game(21419, 2);
+    let world = &mut game.world;
+    for (creature, value) in game.creatures.iter_mut().zip([0.25, 0.75]) {
+        let original = world.organism_registry().get(creature.organism_id).unwrap();
+        let mut genome = original.genome().clone();
+        genome.kin_scent = Some(KinScentLoci::homozygous([value; KIN_SCENT_CHANNELS]).unwrap());
+        genome.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        creature.weights.genetic_fixed_digest =
+            crate::PortableAssetDigest::for_bytes(&serde_json::to_vec(&genome).unwrap()).0;
+        let phenotype = genome.express().unwrap();
+        let mut record = WorldOrganismRecord::newborn(
+            creature.organism_id,
+            original.world_entity_id(),
+            genome,
+            phenotype,
+            Tick::ZERO,
+        )
+        .unwrap();
+        record.birth_appearance = original.birth_appearance();
+        world.replace_organism_record_exact(record).unwrap();
+    }
+    let (a, b) = (game.creatures[0].organism_id, game.creatures[1].organism_id);
+    assert!(world.breeding_pair(a, b).is_none());
+    world.start_with_adult_founders().unwrap();
+    let (mother, father) = world.breeding_pair(a, b).unwrap();
+
+    let mut control = world.clone();
+    control.disable_island_offspring_mutations().unwrap();
+    control.conceive(mother, father).unwrap();
+    let inherited = &control.organism_registry().get(mother).unwrap().pregnancy().unwrap().genome;
+    assert!(inherited.provenance.mutations.is_empty());
+
+    world.conceive(mother, father).unwrap();
+    let pregnancy = world.organism_registry().get(mother).unwrap().pregnancy().unwrap();
+    let due_at = pregnancy.due_at;
+    let genome = pregnancy.genome.clone();
+    assert_eq!(genome.parent_genome_ids, inherited.parent_genome_ids);
+    assert_eq!(genome.conception_seed, inherited.conception_seed);
+    assert_eq!(genome.provenance.kin_scent_mutations().count(), 2 * KIN_SCENT_CHANNELS);
+    assert_ne!(genome.kin_scent, inherited.kin_scent);
+
+    let mut resumed = roundtrip_portable(world, &game.creatures).unwrap();
+    assert_eq!(resumed.organism_registry().get(mother).unwrap().pregnancy().unwrap().genome, genome);
+    while world.tick() < due_at {
+        world.try_advance_tick().unwrap();
+        resumed.try_advance_tick().unwrap();
+    }
+    let egg = resumed.island_dressing_state().unwrap().eggs.values().next().unwrap();
+    assert_eq!(&egg.genome, genome.as_ref());
+    let hatch_at = egg.hatch_at;
+    resumed = roundtrip_portable(&resumed, &game.creatures).unwrap();
+    let newborn = OrganismId(world.next_organism_id);
+    while world.tick() < hatch_at {
+        world.try_advance_tick().unwrap();
+        resumed.try_advance_tick().unwrap();
+    }
+    let child = resumed.organism_registry().get(newborn).unwrap();
+    assert_eq!(child.genome(), genome.as_ref());
+    assert_eq!(child.phenotype().genetic_provenance, genome.provenance);
+    assert_eq!(child.biochemistry().homeostasis.drives.reproductive_drive, 0.0);
+    assert_eq!(resumed.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
+}
+
+#[test]
 fn retire_dead_father_preserves_clay_form_for_pregnant_mother_until_delivery() {
     let mut game = island_game(2026122206, 4);
     let world = &mut game.world;

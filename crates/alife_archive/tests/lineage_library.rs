@@ -370,8 +370,14 @@ fn composite_birth_round_trips_complete_creature_genome_provenance() {
     let foundation_identity =
         FoundationGeneticIdentity::new(0x4E32_3034_385F_5631, 1, 0x4E32_3034_385F_FA11, BrainCapacityClass::N2048_ID)
             .unwrap();
-    let maternal = CreatureGenome::early_mammal_founder(701, foundation_identity).unwrap();
-    let paternal = CreatureGenome::early_mammal_founder(702, foundation_identity).unwrap();
+    let parent = |seed, value| {
+        let mut genome = CreatureGenome::early_mammal_founder(seed, foundation_identity).unwrap();
+        genome.kin_scent = Some(alife_core::KinScentLoci::homozygous([value; alife_core::KIN_SCENT_CHANNELS]).unwrap());
+        genome.reproduction.mutation_rate = alife_core::ContinuousLocus::mean(1.0, 1.0).unwrap();
+        genome
+    };
+    let maternal = parent(701, 0.25);
+    let paternal = parent(702, 0.75);
     let child = CreatureGenome::reproduce(&maternal, &paternal, 703).unwrap();
     let expressed = child.express().unwrap();
     let development =
@@ -402,6 +408,8 @@ fn composite_birth_round_trips_complete_creature_genome_provenance() {
     assert_eq!(restored.parent_genome_ids, vec![maternal.id, paternal.id]);
     assert_eq!(restored.lineage_id, child.lineage_id);
     assert_eq!(restored.provenance, child.provenance);
+    assert_eq!(restored.provenance.kin_scent_mutations().count(), 2 * alife_core::KIN_SCENT_CHANNELS);
+    assert_eq!(restored.express().unwrap().genetic_provenance, child.provenance);
     assert_eq!(restored.foundation, foundation_identity);
     assert!(manifest.genetic.composite_genome_asset.is_some());
 

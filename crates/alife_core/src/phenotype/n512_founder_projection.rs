@@ -503,7 +503,16 @@ fn projection_material(
         foundation_abi.clone(),
     )?;
     let runtime_development_digest = digest_development(runtime_development_state)?;
-    let genetic_provenance_digest = digest_provenance(genetic_provenance)?;
+    let mutations = &genetic_provenance.mutations;
+    let genetic_provenance_digest = digest_provenance(genetic_provenance, mutations.iter())?;
+    // Keep the v1 overlay seed identical for the same conception. Scent
+    // substitutions were always applied, but absent from this seed's inputs.
+    // The projection receipt still binds the full birth journal.
+    let overlay_provenance_digest = if mutations.iter().any(MutationRecord::is_kin_scent) {
+        digest_provenance(genetic_provenance, mutations.iter().filter(|m| !m.is_kin_scent()))?
+    } else {
+        genetic_provenance_digest
+    };
     let mut digest = CanonicalDigestBuilder::new(OVERLAY_DOMAIN);
     digest.write_u16(N512_PROJECTION_SCHEMA_VERSION);
     write_digest4(&mut digest, source_inputs.canonical_digest());
@@ -513,7 +522,7 @@ fn projection_material(
     digest.write_u16(foundation.version);
     digest.write_u64(foundation.compatibility_family_id);
     digest.write_u16(foundation.brain_class_id.raw());
-    write_digest4(&mut digest, genetic_provenance_digest);
+    write_digest4(&mut digest, overlay_provenance_digest);
     write_digest4(&mut digest, runtime_development_digest);
     digest.write_u16(sensor_profile.raw());
     write_digest4(&mut digest, foundation_abi.selector_digest());
@@ -561,6 +570,33 @@ fn expected_foundation() -> FoundationGeneticIdentity {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn kin_scent_records_change_the_receipt_without_reseeding_the_nano512_brain() {
+    use crate::{ContinuousLocus, CreatureGenome, KinScentLoci, KIN_SCENT_CHANNELS};
+
+    let parent = |seed| {
+        let mut genome = CreatureGenome::early_mammal_founder(seed, expected_foundation()).unwrap();
+        genome.kin_scent = Some(KinScentLoci::homozygous([0.5; KIN_SCENT_CHANNELS]).unwrap());
+        genome.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        genome
+    };
+    let child = CreatureGenome::reproduce(&parent(701), &parent(702), 703).unwrap();
+    let mut old = child.clone();
+    old.provenance.mutations.retain(|record| !record.is_kin_scent());
+    let profile = SensorProfile::GroundedObjectSlotsV1;
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
+    let project = |genome: &CreatureGenome| {
+        N512FounderFoundationProjection::compile(&genome.express().unwrap(), profile, &foundation).unwrap()
+    };
+    let before = project(&old);
+    let after = project(&child);
+    assert_eq!(before.overlay_seed(), after.overlay_seed());
+    assert_eq!(before.compiled_phenotype(), after.compiled_phenotype());
+    assert_ne!(before.receipt().genetic_provenance_digest(), after.receipt().genetic_provenance_digest());
+    assert_eq!(after.genetic_provenance(), &child.provenance);
+}
+
 fn digest_development(state: &DevelopmentState) -> Result<[u64; 4], ScaffoldContractError> {
     let mut digest = CanonicalDigestBuilder::new(RUNTIME_DEVELOPMENT_DOMAIN);
     digest.write_u64(state.genome_id.0);
@@ -597,7 +633,10 @@ fn digest_development(state: &DevelopmentState) -> Result<[u64; 4], ScaffoldCont
     Ok(digest.finish256())
 }
 
-fn digest_provenance(provenance: &GeneticLineageProvenance) -> Result<[u64; 4], ScaffoldContractError> {
+fn digest_provenance<'a>(
+    provenance: &GeneticLineageProvenance,
+    mutations: impl Iterator<Item = &'a MutationRecord> + Clone,
+) -> Result<[u64; 4], ScaffoldContractError> {
     let mut digest = CanonicalDigestBuilder::new(PROVENANCE_DOMAIN);
     digest.write_u64(provenance.conception_seed);
     digest.write_bool(provenance.ordinary_birth);
@@ -607,8 +646,8 @@ fn digest_provenance(provenance: &GeneticLineageProvenance) -> Result<[u64; 4], 
         digest.write_u8(record.maternal_segments);
         digest.write_u8(record.paternal_segments);
     }
-    digest.write_sequence_len(provenance.mutations.len());
-    for mutation in &provenance.mutations {
+    digest.write_sequence_len(mutations.clone().count());
+    for mutation in mutations {
         match mutation {
             MutationRecord::Continuous { chromosome, locus_index, allele, before, after, lower, upper } => {
                 digest.write_u8(1);
@@ -659,6 +698,7 @@ fn chromosome_kind_raw(value: ChromosomeKind) -> u8 {
         ChromosomeKind::Development => 4,
         ChromosomeKind::Reproduction => 5,
         ChromosomeKind::Predisposition => 6,
+        ChromosomeKind::KinScent => 7,
     }
 }
 

@@ -180,6 +180,9 @@ pub struct PerGenerationCounts {
     pub matured_adult: usize,
     pub distinct_lineages: usize,
     pub total_mutations: usize,
+    /// Subset of total_mutations recorded at birth. Absent from older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kin_scent_mutations: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +282,9 @@ pub struct GenerationGeneticStats {
     pub organism_count: usize,
     pub distinct_lineages: usize,
     pub total_mutations: usize,
+    /// Subset of total_mutations recorded at birth. Absent from older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kin_scent_mutations: Option<usize>,
     pub chemistry: BTreeMap<String, TraitMeanStd>,
     pub predisposition: BTreeMap<String, TraitMeanStd>,
     pub body_and_reproduction: BTreeMap<String, TraitMeanStd>,
@@ -402,6 +408,7 @@ struct OrganismTelemetry {
     reference_lifespan_ticks: u64,
     lineage_id: u64,
     mutation_count: usize,
+    kin_scent_mutation_count: usize,
     phenotype: CreaturePhenotype,
 }
 
@@ -734,6 +741,7 @@ impl CohortTracker {
                         reference_lifespan_ticks: ref_life,
                         lineage_id: record.genome().lineage_id.0,
                         mutation_count: record.genome().provenance.mutations.len(),
+                        kin_scent_mutation_count: record.genome().provenance.kin_scent_mutations().count(),
                         phenotype: record.phenotype().clone(),
                     },
                 );
@@ -914,6 +922,7 @@ impl CohortTracker {
             let matured_adult = rows.iter().filter(|o| o.matured_adult).count();
             let lineages: BTreeSet<u64> = rows.iter().map(|o| o.lineage_id).collect();
             let total_mutations: usize = rows.iter().map(|o| o.mutation_count).sum();
+            let kin_scent_mutations = Some(rows.iter().map(|o| o.kin_scent_mutation_count).sum());
 
             by_generation.push(PerGenerationCounts {
                 generation: gen,
@@ -924,6 +933,7 @@ impl CohortTracker {
                 matured_adult,
                 distinct_lineages: lineages.len(),
                 total_mutations,
+                kin_scent_mutations,
             });
 
             let mut chemistry = BTreeMap::new();
@@ -976,6 +986,7 @@ impl CohortTracker {
                 organism_count: rows.len(),
                 distinct_lineages: lineages.len(),
                 total_mutations,
+                kin_scent_mutations,
                 chemistry,
                 predisposition,
                 body_and_reproduction,
@@ -2082,6 +2093,100 @@ mod tests {
             let prompt = fs::read_to_string(dir.path().join(format!("{request}.request"))).unwrap();
             assert_eq!(prompt.contains("wait or stop"), can_wait);
         }
+    }
+
+    #[test]
+    fn r86_kin_scent_counts_match_the_inherited_alleles_in_both_generation_reports() {
+        use alife_core::{CreatureGenome, OrganismId, Tick, Vec3f};
+        use alife_world::{
+            create_canonical_new_game_with_n2048_germline_and_breeds, FoundingBreedPlan, HabitatId, WorldOrganismRecord,
+        };
+
+        let certified = crate::certified_n2048_germline().unwrap();
+        let mut cfg = CanonicalNewGameConfig::phase3(21419, 4).unwrap();
+        cfg.brain_class = BrainScaleTier::Standard2048;
+        cfg.sensor_profile = certified.compiler_inputs.n2048_candidate_asset().unwrap().manifest().sensor_profile();
+        let founders = create_canonical_new_game_with_n2048_germline_and_breeds(
+            &cfg,
+            &certified.compiler_inputs,
+            Some(&certified.donor_genome),
+            Some(&certified.inherited_wiring),
+            FoundingBreedPlan::RivalLineages,
+            false,
+        )
+        .unwrap()
+        .world;
+        let mother = founders.organism_registry().get(OrganismId(1)).unwrap().genome();
+        let father = founders.organism_registry().get(OrganismId(3)).unwrap().genome();
+        let maternal = mother.kin_scent.unwrap().maternal;
+        let paternal = father.kin_scent.unwrap().paternal;
+        assert_eq!(maternal, mother.kin_scent.unwrap().paternal);
+        assert_eq!(paternal, father.kin_scent.unwrap().maternal);
+        let loaded = LoadedCheckpointGermline {
+            sha256: crate::CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256.to_owned(),
+            policy_version: 0,
+            compiler_inputs: certified.compiler_inputs.clone(),
+            sensor_profile: cfg.sensor_profile,
+            germline_v11: Some(certified.inherited_wiring.clone()),
+            germline_source: "test_fixture",
+            donor: Some(certified.donor_genome.clone()),
+            #[cfg(feature = "cpu-training")]
+            actor_config: Default::default(),
+        };
+        let mut config = GenerationalSurvivorConfig::new(PathBuf::new());
+        config.seed = cfg.world_seed;
+        config.habitat = GenerationalHabitat::Gardens;
+        // Replay the 128 conception seeds as small registry fixtures. No brain dispatch or trial.
+        let (mut affected, mut scent_changes, mut all_changes) = (0, 0, 0);
+        for start in (1..=128).step_by(16) {
+            let mut world = founders.clone();
+            let mut tracker = CohortTracker::new(&world);
+            let mut habitats = world.habitat_authority().clone();
+            let mut changed = 0;
+            for seed in start..start + 16 {
+                let child = CreatureGenome::reproduce(mother, father, seed).unwrap();
+                let loci = child.kin_scent.unwrap();
+                let changes = maternal
+                    .into_iter()
+                    .chain(paternal)
+                    .zip(loci.maternal.into_iter().chain(loci.paternal))
+                    .filter(|(before, after)| before != after)
+                    .count();
+                assert_eq!(child.provenance.kin_scent_mutations().count(), changes, "seed {seed}");
+                changed += changes;
+                affected += usize::from(changes != 0);
+                let id = OrganismId(seed + 4);
+                let entity = world.spawn_social_agent(&format!("child-{seed}"), id, Vec3f::ZERO, 0.0).unwrap();
+                let phenotype = child.express().unwrap();
+                let newborn = WorldOrganismRecord::newborn(id, entity, child, phenotype, Tick::ZERO).unwrap();
+                world.register_organism_record(newborn).unwrap();
+                habitats.register_creature(id, HabitatId::DEFAULT_WILD, Tick::ZERO).unwrap();
+            }
+            world.replace_habitat_authority(habitats).unwrap();
+            world.validate_organism_bindings().unwrap();
+            tracker.sync_world_organisms(&world, false);
+            tracker.sync_world_organisms(&world, false);
+            let report = tracker.finalize(&config, &loaded, &world, serde_json::Value::Null, 0, 0.0);
+            let counts = &report.generations.by_generation;
+            let stats = &report.genetic_diversity_by_generation;
+            assert_eq!(counts[0].kin_scent_mutations, Some(0));
+            assert_eq!(counts[1].born, 16);
+            assert_eq!(counts[1].kin_scent_mutations, Some(changed));
+            assert_eq!(stats[1].kin_scent_mutations, Some(changed));
+            assert_eq!(counts[1].total_mutations, stats[1].total_mutations);
+            scent_changes += changed;
+            all_changes += counts[1].total_mutations;
+
+            let mut legacy = serde_json::to_value(&report).unwrap();
+            legacy["generations"]["by_generation"][1].as_object_mut().unwrap().remove("kin_scent_mutations");
+            legacy["genetic_diversity_by_generation"][1].as_object_mut().unwrap().remove("kin_scent_mutations");
+            let restored: GenerationalSurvivorReport = serde_json::from_value(legacy).unwrap();
+            assert_eq!(restored.generations.by_generation[1].kin_scent_mutations, None);
+            assert_eq!(restored.genetic_diversity_by_generation[1].kin_scent_mutations, None);
+            assert_eq!(restored.generations.by_generation[1].total_mutations, counts[1].total_mutations);
+        }
+        // 25 of 128 offspring have 27 changed alleles, on top of 1,678 other genome changes.
+        assert_eq!((affected, scent_changes, all_changes), (25, 27, 1705));
     }
 
     #[test]

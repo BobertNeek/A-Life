@@ -869,8 +869,7 @@ fn gardens_sanctuary_live_birth_three_generations_mortality_and_determinism() {
     assert!(!after_death.organism_registry().get(doomed).unwrap().lifecycle().is_alive());
 }
 
-#[test]
-fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_generations() {
+fn anchored_n2048_game(founders: u16) -> alife_world::CanonicalNewGame {
     let seed = 2_026_120_903;
     let sensor_profile = SensorProfile::GroundedTerrainVisionV1;
 
@@ -894,10 +893,43 @@ fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_gen
     )
     .unwrap();
 
-    let mut config = CanonicalNewGameConfig::phase3(seed, 4).unwrap();
+    let mut config = CanonicalNewGameConfig::phase3(seed, founders).unwrap();
     config.brain_class = BrainScaleTier::Standard2048;
     config.sensor_profile = sensor_profile;
-    let game = create_canonical_new_game_with_n2048_experimental_candidate(&config, &foundation).unwrap();
+    create_canonical_new_game_with_n2048_experimental_candidate(&config, &foundation).unwrap()
+}
+
+#[test]
+fn kin_scent_history_preserves_the_saturated_weight_mutation_stream() {
+    use alife_core::{ContinuousLocus, KinScentLoci, MutationRecord, KIN_SCENT_CHANNELS, MAX_MUTATION_RECORDS};
+
+    let game = anchored_n2048_game(2);
+    let mut parents: Vec<_> = game.world.organism_registry().iter().map(|r| r.genome().clone()).collect();
+    parents.sort_by_key(|p| p.id.raw());
+    for parent in &mut parents {
+        parent.kin_scent = Some(KinScentLoci::homozygous([0.5; KIN_SCENT_CHANNELS]).unwrap());
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+    }
+    let child = CreatureGenome::reproduce(&parents[0], &parents[1], 712605).unwrap();
+    assert_eq!(child.provenance.kin_scent_mutations().count(), 2 * KIN_SCENT_CHANNELS);
+    assert_eq!(child.provenance.mutations.len(), MAX_MUTATION_RECORDS);
+    let inherited = parents[0].n2048_foundation_candidate.as_ref().unwrap().weights();
+    let stored = child.n2048_foundation_candidate.as_ref().unwrap().weights();
+    let mut indices = Vec::new();
+    for record in &child.provenance.mutations {
+        if let MutationRecord::GeneticWeight { index, before, after } = *record {
+            assert_eq!((before, after), (inherited[usize::from(index)], stored[usize::from(index)]));
+            indices.push(index);
+        }
+    }
+    // Before scent was journalled the shuffled stream reached these same two endpoints.
+    assert_eq!((indices.len(), indices.first(), indices.last()), (3407, Some(&25774), Some(&16170)));
+    assert_eq!(inherited.iter().zip(stored).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), indices.len());
+}
+
+#[test]
+fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_generations() {
+    let game = anchored_n2048_game(4);
     let mut world = game.world;
     let mut appearances: BTreeMap<u64, (GenomeId, CreatureAppearanceGenome)> =
         game.creatures.iter().map(|c| (c.organism_id.raw(), (c.genome_id, c.appearance))).collect();
