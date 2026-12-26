@@ -547,6 +547,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_game_defaults_to_two_rival_pairs_without_changing_other_founders() {
+        let args = ["--new-game", "--seed", "240824"].map(str::to_string);
+        let launch = parse_launch(&args).unwrap();
+        assert_eq!(launch.effective_population(), 4);
+
+        let args = ["--new-game", "--seed", "240824", "--founder", "builtin-nano512"].map(str::to_string);
+        assert_eq!(parse_launch(&args).unwrap().effective_population(), alife_world::PHASE3_DEFAULT_POPULATION);
+    }
+
+    #[test]
     fn production_cli_parses_canonical_new_game() {
         let args = ["--new-game", "--population", "6", "--seed", "240824"].map(str::to_string);
 

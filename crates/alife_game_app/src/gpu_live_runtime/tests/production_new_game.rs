@@ -72,7 +72,6 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
     let mut launch = isolated_launch(root);
     let fixture_save_path = launch.app_launch.save_path.clone();
     launch.world_source = ProductionWorldSource::NewGame { seed: 240_825 };
-    launch.population = Some(4);
     launch.disable_age_death = Some(true);
     launch.require_gpu = true;
     launch.dry_run = true;

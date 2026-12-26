@@ -92,7 +92,7 @@ impl Default for Shelf {
             delete: None,
             seed: random_seed(),
             edit_seed: false,
-            population: 4,
+            population: crate::NewGameFounderSelection::default().default_population(),
             founder: 0,
             breeds: Vec::new(),
             ageless: false,

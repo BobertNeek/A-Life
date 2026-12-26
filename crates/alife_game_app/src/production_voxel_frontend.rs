@@ -625,7 +625,7 @@ impl ProductionVoxelLaunchConfig {
     pub fn effective_population(&self) -> u16 {
         self.population.unwrap_or_else(|| match self.world_source {
             ProductionWorldSource::LoadExisting => self.profile_id.budget().default_population,
-            ProductionWorldSource::NewGame { .. } => alife_world::PHASE3_DEFAULT_POPULATION,
+            ProductionWorldSource::NewGame { .. } => self.new_game_founder.default_population(),
         })
     }
 

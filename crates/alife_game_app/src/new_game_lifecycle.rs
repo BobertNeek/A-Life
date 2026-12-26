@@ -66,6 +66,14 @@ pub enum NewGameFounderSelection {
 }
 
 impl NewGameFounderSelection {
+    pub(crate) fn default_population(&self) -> u16 {
+        match self {
+            // One juvenile pair from each rival lineage.
+            Self::CertifiedStandard2048 => 4,
+            _ => alife_world::PHASE3_DEFAULT_POPULATION,
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
         match value {
             "certified-standard2048" | "certified-n2048" | "standard-n2048-r86" => Ok(Self::CertifiedStandard2048),
