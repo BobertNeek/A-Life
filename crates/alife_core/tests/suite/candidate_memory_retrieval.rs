@@ -122,6 +122,43 @@ fn empty_bank() -> MemoryBank {
 }
 
 #[test]
+fn live_recall_checkpoint_preserves_warm_values_and_rejects_a_forged_listener_or_attention() {
+    use alife_core::{CognitiveConceptView, CognitiveGapView, RuntimeCognitionCheckpoint};
+    let mut bank = empty_bank();
+    bank.observe_sealed_patch_runtime(&sequenced_patch(1, 1, 71, 0.4, -0.6, 0.5)).unwrap();
+    let first = grounded_draft(0.4);
+    let (_, cached) = bank.recall_frame_runtime(&first, &Default::default(), true).unwrap();
+    let target = first.grounded_object_slots()[0].tracked_object_id;
+    let value = alife_core::NormalizedScalar::new(0.25).unwrap();
+    let state = RuntimeCognitionCheckpoint {
+        recall: cached.unwrap(),
+        last_full_recall_tick: Some(TICK),
+        last_summary_tick: Some(TICK),
+        last_topology_tick: Some(TICK),
+        targets: vec![target],
+        object_evidence: [(target, (value, value))].into_iter().collect(),
+        drives: DriveSnapshot::baseline().to_array(),
+        summary: Some((CognitiveConceptView::default(), CognitiveGapView::default())),
+        force_refresh: false,
+    };
+    state.validate_for(ORGANISM, TICK).unwrap();
+    let bytes = serde_json::to_vec(&state).unwrap();
+    let restored: RuntimeCognitionCheckpoint = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored, state);
+    assert_eq!(restored.profile(), Some(first.profile_provenance().identity()));
+    assert!(restored.validate_for(OrganismId(ORGANISM.raw() + 1), TICK).is_err());
+    let next = grounded_draft(0.48);
+    let (warm, _) = bank.recall_frame_runtime(&next, &state.recall, false).unwrap();
+    let (resumed, refreshed) = bank.recall_frame_runtime(&next, &restored.recall, false).unwrap();
+    assert!(refreshed.is_none());
+    assert_eq!(resumed.receipt(), warm.receipt());
+    let mut tampered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    tampered["recall"]["attention"][0]["tracked_object_id"] = serde_json::json!(9999);
+    let tampered: RuntimeCognitionCheckpoint = serde_json::from_value(tampered).unwrap();
+    assert!(tampered.validate_for(ORGANISM, TICK).is_err());
+}
+
+#[test]
 fn runtime_recall_reuses_values_but_rebinds_current_decision_keys() {
     let mut bank = empty_bank();
     bank.observe_sealed_patch_runtime(&sequenced_patch(1, 1, 71, 0.4, -0.6, 0.5)).unwrap();

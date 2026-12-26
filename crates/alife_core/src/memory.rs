@@ -608,7 +608,7 @@ pub use sidecar::{
 mod candidate_index;
 
 mod runtime;
-pub use runtime::{RuntimeMemoryRecallCache, RUNTIME_MEMORY_SEARCH_CAP};
+pub use runtime::{RuntimeCognitionCheckpoint, RuntimeMemoryRecallCache, RUNTIME_MEMORY_SEARCH_CAP};
 
 use candidate_index::{
     keys_for_query, CandidateMemoryRecordV2, CandidateMemoryStoreV2, MemoryBucketKey, TargetMemoryBucketKey,

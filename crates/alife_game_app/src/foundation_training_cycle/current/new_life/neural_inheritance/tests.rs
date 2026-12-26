@@ -72,6 +72,7 @@ pub(crate) fn complete_neural_metadata(
         structural_plasticity: top.v11_checkpoint.structural.clone(),
         structural_edit_receipts: Vec::new(),
         last_sleep_report: None,
+        runtime_cognition: None,
         private_semantic_prior: None,
         private_training_sampling: Some(serde_json::from_value(old_pkt["private_training_sampling"].clone()).unwrap()),
     };

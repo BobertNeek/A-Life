@@ -1539,6 +1539,7 @@ struct ExactRetainedLearningHostSnapshotV1 {
 struct ExactCognitiveHostSnapshotV1 {
     organism_id: OrganismId,
     checkpoint_tick: Tick,
+    approximate_cache: std::sync::Arc<approximate_cognition::ApproximateCognitionCache>,
     cognitive_context: CognitiveContextFrame,
     predictor: GroundedSuccessorPredictor,
     selected_motor_bundle: Option<MotorCommandBundle>,
@@ -1887,6 +1888,7 @@ impl ExactCognitiveHostSnapshotV1 {
             structural_plasticity: v11.structural.clone(),
             structural_edit_receipts: self.structural_edit_receipts,
             last_sleep_report: self.last_sleep_report,
+            runtime_cognition: self.approximate_cache.checkpoint(),
             private_semantic_prior: self.private_semantic_prior,
             private_training_sampling: self.private_training_sampling,
         };
@@ -6405,6 +6407,7 @@ impl GpuLiveBrainRuntime {
                     )?;
                     let ExactCognitiveCheckpointState {
                         cognitive_context,
+                        runtime_cognition,
                         predictor,
                         selected_motor_bundle,
                         cognitive_work,
@@ -6444,7 +6447,7 @@ impl GpuLiveBrainRuntime {
                             .candidate_decoder()
                             .factorized_motor_channels(&authority.phenotype)?
                             .into(),
-                        approximate_cache: Default::default(),
+                        approximate_cache: std::sync::Arc::new(runtime_cognition.map(Into::into).unwrap_or_default()),
                         phenotype: std::sync::Arc::new(authority.phenotype.clone()),
                         genome: std::sync::Arc::new(authority.genome.clone()),
                         verified_source_phenotype: None,
@@ -6687,6 +6690,7 @@ impl GpuLiveBrainRuntime {
         Ok(ExactCognitiveHostSnapshotV1 {
             organism_id,
             checkpoint_tick,
+            approximate_cache: resident.approximate_cache.clone(),
             cognitive_context,
             predictor: resident.predictor.clone(),
             selected_motor_bundle,

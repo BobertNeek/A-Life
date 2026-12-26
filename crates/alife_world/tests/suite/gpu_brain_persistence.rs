@@ -79,6 +79,7 @@ fn r06_exact_cognitive_checkpoint_preserves_acquired_predictor_and_rejects_legac
         structural_plasticity: StructuralPlasticityState::new(512, StructuralPlasticityConfig::default()).unwrap(),
         structural_edit_receipts: Vec::new(),
         last_sleep_report: None,
+        runtime_cognition: None,
         private_semantic_prior: None,
         private_training_sampling: None,
     };

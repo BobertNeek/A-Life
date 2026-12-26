@@ -1,7 +1,10 @@
 //! Bounded, deliberately approximate recall for ordinary live cognition.
-//! Cached values are somatic scratch state; decision queries are always fresh.
+//! A living creature resumes its cached values. Decision queries are always fresh.
 use super::candidate_recall::{recall_family_channel_with_budget, recall_target_channel_with_budget};
 use super::*;
+
+mod checkpoint;
+pub use checkpoint::RuntimeCognitionCheckpoint;
 
 pub const RUNTIME_MEMORY_SEARCH_CAP: usize = 16;
 
@@ -43,7 +46,7 @@ pub(super) fn retain_observed_social_recognition(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct RecallKey {
     target: Option<crate::TrackedObjectId>,
     untracked_entity: Option<crate::WorldEntityId>,
@@ -51,7 +54,7 @@ struct RecallKey {
     action: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct CachedCandidate {
     key: RecallKey,
     context: CandidateMemoryContextV1,
@@ -73,7 +76,7 @@ impl RecallKey {
 
 /// Small reusable value bank. It intentionally excludes exact query features:
 /// a cached expectancy may survive modest movement or drive changes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeMemoryRecallCache {
     owner: u64,
     profile: Option<crate::SensorProfileIdentity>,

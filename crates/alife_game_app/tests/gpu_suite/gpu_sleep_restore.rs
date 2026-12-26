@@ -101,6 +101,7 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
         structural_plasticity: canonical_v11.structural,
         structural_edit_receipts: Vec::new(),
         last_sleep_report: None,
+        runtime_cognition: None,
         private_semantic_prior: None,
         private_training_sampling: None,
     };

@@ -280,10 +280,10 @@ pub use memory::{
     MemoryRecallDegradation, MemoryRecallReceipt, MemoryRecord, MemorySidecarObservationUndo, MemorySidecarState,
     MemoryUpdateKind, MemoryUpdateReceipt, OrdinaryIngestOutcomeBasis2286, OrdinaryIngestOutcomeEvidence2286,
     OrdinaryIngestOutcomeRow2286, PortableMemoryBankAssetV2, PortableMemoryRecordV2, PreparedMemoryCompaction,
-    PreparedMemoryRecall, RuntimeMemoryRecallCache, TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY,
-    MEMORY_FAMILY_SEARCH_CAP, MEMORY_FEATURE_VECTOR_MAX_LEN, MEMORY_MERGE_SIMILARITY, MEMORY_MIN_SIMILARITY,
-    MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K, MEMORY_TARGET_SEARCH_CAP, MEMORY_TOTAL_SEARCH_CAP,
-    RUNTIME_MEMORY_SEARCH_CAP,
+    PreparedMemoryRecall, RuntimeCognitionCheckpoint, RuntimeMemoryRecallCache, TargetMemoryBucketReceiptKey,
+    MEMORY_BANK_MAX_CAPACITY, MEMORY_FAMILY_SEARCH_CAP, MEMORY_FEATURE_VECTOR_MAX_LEN, MEMORY_MERGE_SIMILARITY,
+    MEMORY_MIN_SIMILARITY, MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K, MEMORY_TARGET_SEARCH_CAP,
+    MEMORY_TOTAL_SEARCH_CAP, RUNTIME_MEMORY_SEARCH_CAP,
 };
 pub use memory_query::{
     finalized_memory_attention_evidence, CandidateMemoryContextV1, CandidateMemoryQueryV2, EpisodicDecisionKeyV2,

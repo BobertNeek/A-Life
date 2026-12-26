@@ -63,6 +63,10 @@ pub struct ExactCognitiveCheckpointState {
     pub structural_plasticity: StructuralPlasticityState,
     pub structural_edit_receipts: Vec<StructuralEditBatch>,
     pub last_sleep_report: Option<SleepConsolidationReport>,
+    /// The next live tick reuses these values until the creature's next refresh.
+    /// Older saves start with cold recall, as they did before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_cognition: Option<alife_core::RuntimeCognitionCheckpoint>,
     /// Bounded provider-private resume state. Never inherited into a founder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_semantic_prior: Option<Vec<u8>>,
@@ -97,6 +101,9 @@ impl ExactCognitiveCheckpointState {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
         }
         self.organism_id.validate()?;
+        if let Some(cognition) = &self.runtime_cognition {
+            cognition.validate_for(self.organism_id, self.checkpoint_tick)?;
+        }
         self.cognitive_context.validate_contract()?;
         if self.cognitive_context.organism_id != self.organism_id
             || self.cognitive_context.world_tick != self.checkpoint_tick

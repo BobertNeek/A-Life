@@ -1222,6 +1222,14 @@ impl GpuCheckpointAssetStore {
         fail_if!(
             exact_cognitive_state
                 .as_ref()
+                .and_then(|s| s.runtime_cognition.as_ref())
+                .and_then(alife_core::RuntimeCognitionCheckpoint::profile)
+                .is_some_and(|profile| profile != state.sensor_profile),
+            ScaffoldContractError::InvalidMemoryQuery
+        );
+        fail_if!(
+            exact_cognitive_state
+                .as_ref()
                 .is_some_and(|e| e.organism_id != state.organism_id || e.checkpoint_tick != state.checkpoint_tick),
             ScaffoldContractError::BrainOwnershipMismatch
         );

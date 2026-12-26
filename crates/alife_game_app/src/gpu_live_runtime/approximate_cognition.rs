@@ -10,7 +10,7 @@ pub(super) const CONCEPT_INTERVAL: u64 = 10;
 #[derive(Debug, Clone, Default)]
 pub(super) struct ApproximateCognitionCache {
     pub recall: Arc<alife_core::RuntimeMemoryRecallCache>,
-    pub summary: Option<Arc<CognitiveContextFrame>>,
+    pub summary: Option<Arc<(alife_core::CognitiveConceptView, alife_core::CognitiveGapView)>>,
     pub object_evidence: Arc<ObjectTopologyEvidence>,
     pub last_full_recall_tick: Option<Tick>,
     pub last_summary_tick: Option<Tick>,
@@ -18,6 +18,47 @@ pub(super) struct ApproximateCognitionCache {
     pub targets: Arc<[alife_core::TrackedObjectId]>,
     pub drives: [f32; alife_core::DriveSnapshot::CHANNEL_COUNT],
     pub force_refresh: bool,
+}
+
+impl ApproximateCognitionCache {
+    /// Capture only the values used on subsequent ticks. The checkpoint worker
+    /// materializes them from the same immutable snapshot as the neural assets.
+    pub(super) fn checkpoint(&self) -> Option<alife_core::RuntimeCognitionCheckpoint> {
+        if self.last_full_recall_tick.is_none()
+            && self.last_summary_tick.is_none()
+            && self.last_topology_tick.is_none()
+            && !self.force_refresh
+        {
+            return None;
+        }
+        Some(alife_core::RuntimeCognitionCheckpoint {
+            recall: (*self.recall).clone(),
+            summary: self.summary.as_deref().cloned(),
+            object_evidence: (*self.object_evidence).clone(),
+            last_full_recall_tick: self.last_full_recall_tick,
+            last_summary_tick: self.last_summary_tick,
+            last_topology_tick: self.last_topology_tick,
+            targets: self.targets.to_vec(),
+            drives: self.drives,
+            force_refresh: self.force_refresh,
+        })
+    }
+}
+
+impl From<alife_core::RuntimeCognitionCheckpoint> for ApproximateCognitionCache {
+    fn from(state: alife_core::RuntimeCognitionCheckpoint) -> Self {
+        Self {
+            recall: Arc::new(state.recall),
+            summary: state.summary.map(Arc::new),
+            object_evidence: Arc::new(state.object_evidence),
+            last_full_recall_tick: state.last_full_recall_tick,
+            last_summary_tick: state.last_summary_tick,
+            last_topology_tick: state.last_topology_tick,
+            targets: state.targets.into(),
+            drives: state.drives,
+            force_refresh: state.force_refresh,
+        }
+    }
 }
 
 fn due(last: Option<Tick>, now: Tick, interval: u64) -> bool {
@@ -89,7 +130,6 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         stage = "focused runtime recall";
         let t0 = measure.then(Instant::now);
         let (recall, refreshed) = memory.recall_frame_runtime(&routed, &old.recall, refresh_recall)?;
-        let recall_changed = refreshed.is_some();
         if let Some(refreshed) = refreshed {
             next.recall = Arc::new(refreshed);
             if refresh_recall {
@@ -105,16 +145,13 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
 
         let t0 = measure.then(Instant::now);
         let mut ctx = cognitive_memory_context_for_recall(owner, input.sequence_id, &recall)?;
-        if let Some((concept, gap)) = active {
+        if let Some(summary) = active {
             next.last_summary_tick = Some(tick);
-            ctx.concept = concept;
-            ctx.gap = gap;
-        } else if let Some(s) = &old.summary {
-            ctx.concept = s.concept.clone();
-            ctx.gap = s.gap.clone();
+            next.summary = Some(Arc::new(summary));
         }
-        if refresh_summary || recall_changed {
-            next.summary = Some(Arc::new(ctx.clone()));
+        if let Some(summary) = &next.summary {
+            ctx.concept = summary.0.clone();
+            ctx.gap = summary.1.clone();
         }
         let t1 = measure.then(Instant::now);
         let projection =
