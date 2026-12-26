@@ -1,6 +1,36 @@
-//! The child is determined at conception. Its mother carries it until delivery.
+//! The mother carries one recombined child from conception to delivery.
 use super::*;
 use crate::{AppearanceSex, Pregnancy, GESTATION_TICKS};
+use alife_core::{CreatureGenome, PrenatalCheck, PrenatalCircuit};
+
+#[cfg(test)]
+mod tests;
+
+/// Presence in a world opts future conceptions into prenatal checks. Counts
+/// are passive evidence only. No organism state or action reads their values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidedEvolutionStats {
+    pub motor_checks: u64,
+    pub waking_credit_checks: u64,
+    pub learning_checks: u64,
+    pub sleep_checks: u64,
+    pub skipped_circuits: u64,
+    pub restored_circuits: u64,
+    pub restored_alleles: u64,
+    pub inconclusive_checks: u64,
+}
+
+/// One opportunity per circuit in separate quarters of pregnancy. Offset
+/// simultaneous conceptions without drawing randomness or saving a cursor.
+/// No catch-up work at delivery, including a birth delayed by housing limits.
+fn scheduled_circuit(child: &Pregnancy, tick: Tick) -> Option<PrenatalCircuit> {
+    const INTERVAL: u64 = GESTATION_TICKS / PrenatalCircuit::ALL.len() as u64;
+    let age = tick.raw().checked_sub(child.conceived_at.raw())?;
+    if age >= GESTATION_TICKS || age % INTERVAL != 1 + child.genome.conception_seed % (INTERVAL - 1) {
+        return None;
+    }
+    PrenatalCircuit::ALL.get((age / INTERVAL) as usize).copied()
+}
 
 pub(super) fn parents(a: &WorldOrganismRecord, b: &WorldOrganismRecord) -> Option<(OrganismId, OrganismId)> {
     if !a.lifecycle().is_alive()
@@ -19,7 +49,54 @@ pub(super) fn parents(a: &WorldOrganismRecord, b: &WorldOrganismRecord) -> Optio
     }
 }
 
+impl GuidedEvolutionStats {
+    fn inspect(&mut self, child: &Pregnancy, tick: Tick) -> Option<Box<CreatureGenome>> {
+        let circuit = scheduled_circuit(child, tick)?;
+        let result = circuit.check(&child.genome);
+        if matches!(result, Ok(PrenatalCheck::Unchanged)) {
+            self.skipped_circuits = self.skipped_circuits.saturating_add(1);
+            return None;
+        }
+        let count = match circuit {
+            PrenatalCircuit::Motor => &mut self.motor_checks,
+            PrenatalCircuit::WakingCredit => &mut self.waking_credit_checks,
+            PrenatalCircuit::Learning => &mut self.learning_checks,
+            PrenatalCircuit::Sleep => &mut self.sleep_checks,
+        };
+        *count = count.saturating_add(1);
+        match result {
+            Ok(PrenatalCheck::Restored(genome)) => {
+                let restored = child.genome.provenance.mutations.len() - genome.provenance.mutations.len();
+                self.restored_circuits = self.restored_circuits.saturating_add(1);
+                self.restored_alleles = self.restored_alleles.saturating_add(restored as u64);
+                Some(genome)
+            }
+            // A stale journal or failed rebind cannot justify modifying the
+            // accepted conception. Ordinary birth validation still applies.
+            Err(_) => {
+                self.inconclusive_checks = self.inconclusive_checks.saturating_add(1);
+                None
+            }
+            Ok(_) => None,
+        }
+    }
+}
+
 impl HeadlessWorld {
+    /// An experimental world rule. Loading a running world never enrolls an
+    /// existing pregnancy or changes an individual's inherited settings.
+    pub fn enable_guided_evolution_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
+        if self.tick != Tick::ZERO {
+            return Err(ScaffoldContractError::NonMonotonicTick);
+        }
+        self.guided_evolution_v1.get_or_insert_default();
+        Ok(())
+    }
+
+    pub fn guided_evolution_stats(&self) -> Option<GuidedEvolutionStats> {
+        self.guided_evolution_v1
+    }
+
     /// The player may choose the parents in a managed habitat. Pregnancy and
     /// delivery follow the same clock and inheritance rules as wild pairings.
     pub fn begin_managed_pregnancy(
@@ -101,14 +178,24 @@ impl HeadlessWorld {
         self.replace_organism_record_exact(carrier)
     }
     pub(super) fn deliver_due_pregnancies(&mut self, vacancies: usize) -> Result<(), ScaffoldContractError> {
+        let mut repairs = Vec::new();
         let mut due: Vec<_> = self
             .organism_registry
             .iter()
             .filter_map(|mother| {
-                let due_at = mother.pregnancy()?.due_at;
-                (due_at <= self.tick).then_some((due_at, mother.organism_id()))
+                let child = mother.pregnancy()?;
+                if let Some(genome) = self.guided_evolution_v1.as_mut().and_then(|s| s.inspect(child, self.tick)) {
+                    let mut pregnancy = child.clone();
+                    pregnancy.genome = genome.into();
+                    repairs.push((mother.clone(), pregnancy));
+                }
+                (child.due_at <= self.tick).then_some((child.due_at, mother.organism_id()))
             })
             .collect();
+        for (mut carrier, pregnancy) in repairs {
+            carrier.set_pregnancy(Some(pregnancy))?;
+            self.replace_organism_record_exact(carrier)?;
+        }
         due.sort_unstable_by_key(|(at, id)| (at.raw(), id.raw()));
         let island = self.island_dressing_state().is_some();
         let mut remaining = vacancies;

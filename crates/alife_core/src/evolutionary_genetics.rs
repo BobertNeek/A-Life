@@ -1,5 +1,8 @@
 //! Diploid genomes, chromosomes, and allele expression.
 
+mod prenatal;
+pub use prenatal::{PrenatalCheck, PrenatalCircuit};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1765,6 +1768,40 @@ fn express_predisposition(
     })
 }
 
+impl BrainChromosome {
+    /// The same diploid expression and template fitting used at birth. This
+    /// does not construct synapses or touch the trained weight bank.
+    fn expressed_architecture(
+        &self,
+        seed: u64,
+        class: BrainClassId,
+        allocation: &mut crate::NeuralAllocationV1,
+    ) -> Result<crate::genome::CognitiveArchitectureGenomeParameters, ScaffoldContractError> {
+        let construction = &self.construction;
+        let (layout, other) = if seed & 1 == 0 {
+            (&construction.maternal_architecture, &construction.paternal_architecture)
+        } else {
+            (&construction.paternal_architecture, &construction.maternal_architecture)
+        };
+        let architecture = layout.map_inherited_parameters(other, class, |_, a, b, _, _| Ok((a + b) * 0.5))?;
+        match construction.n2048_germline_branches {
+            Some(required) => architecture.fit_n2048_germline(
+                required,
+                construction.inherited_wiring.as_ref().map_or(0, |w| w.vnext_sparse_edges.len()),
+                allocation,
+            ),
+            None => Ok(architecture),
+        }
+    }
+
+    fn expressed_learning(&self, seed: u64) -> Result<crate::PlasticityGenomeParameters, ScaffoldContractError> {
+        let left = &self.construction.maternal_learning;
+        let right = &self.construction.paternal_learning;
+        let learning = left.map_inherited_parameters(right, |_, a, b, _, _| Ok((a + b) * 0.5))?;
+        Ok(learning.with_inherited_decoder_policies_from(if seed & 1 == 0 { left } else { right }))
+    }
+}
+
 fn express_brain_genome(
     source: &CreatureGenome,
     body: &BodyPhenotype,
@@ -1781,31 +1818,14 @@ fn express_brain_genome(
     genome.neural_allocation = source.brain.neural_allocation()?;
     genome.inherited_wiring = construction.inherited_wiring.clone();
     genome.procedural_distance_gain = (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
-    let (layout, other) = if source.conception_seed & 1 == 0 {
-        (&construction.maternal_architecture, &construction.paternal_architecture)
-    } else {
-        (&construction.paternal_architecture, &construction.maternal_architecture)
-    };
-    let architecture = layout.map_inherited_parameters(other, brain_class_id, |a, b, _, _| Ok((a + b) * 0.5))?;
-    let architecture = match construction.n2048_germline_branches {
-        Some(required) => architecture.fit_n2048_germline(
-            required,
-            construction.inherited_wiring.as_ref().map_or(0, |w| w.vnext_sparse_edges.len()),
-            &mut genome.neural_allocation,
-        )?,
-        None => architecture,
-    };
+    let architecture =
+        source.brain.expressed_architecture(source.conception_seed, brain_class_id, &mut genome.neural_allocation)?;
     // Sleep maturation and the biological sleep-pressure setpoint are distinct.
     let sleep_threshold = (architecture.sleep_trigger_threshold()
         + (chemistry.sleep_threshold - ContinuousLocus::midpoint_value(0.72, 0.80)))
     .clamp(0.0, 1.0);
     genome = genome.with_cognitive_architecture(architecture.with_sleep_trigger(sleep_threshold)?)?;
-    let learning = construction
-        .maternal_learning
-        .map_inherited_parameters(&construction.paternal_learning, |a, b, _, _| Ok((a + b) * 0.5))?;
-    let credit_source =
-        if source.conception_seed & 1 == 0 { &construction.maternal_learning } else { &construction.paternal_learning };
-    genome = genome.with_plasticity_parameters(learning.with_inherited_decoder_policies_from(credit_source))?;
+    genome = genome.with_plasticity_parameters(source.brain.expressed_learning(source.conception_seed)?)?;
     if let Some(candidate) = &source.nano512_action_credit_candidate_v2 {
         let parameters =
             genome.plasticity_parameters().with_action_candidate_credit_profile(candidate.action_profile())?;
@@ -2913,24 +2933,16 @@ fn construction_gamete(
     } else {
         (&chromosome.maternal_architecture, &chromosome.paternal_architecture)
     };
-    let mut index = 64_u16;
-    let architecture = a.map_inherited_parameters(b, class, |left, right, lower, upper| {
+    let architecture = a.map_inherited_parameters(b, class, |locus, left, right, lower, upper| {
         let (left, right) = if reverse { (right, left) } else { (left, right) };
-        let locus = if index == 81 { 98 } else { index };
-        index += 1;
         inherited_parameter(left, right, lower, upper, None, selector, context, ChromosomeKind::Brain, locus, side)
     })?;
-    debug_assert_eq!(index, 81 + u16::from(a.has_explicit_memory_bound() || b.has_explicit_memory_bound()));
-    let mut index = 81_u16;
     let learning = chromosome.maternal_learning.map_inherited_parameters(
         &chromosome.paternal_learning,
-        |left, right, lower, upper| {
-            let locus = index;
-            index += 1;
+        |locus, left, right, lower, upper| {
             inherited_parameter(left, right, lower, upper, None, selector, context, ChromosomeKind::Brain, locus, side)
         },
     )?;
-    debug_assert_eq!(index, 98);
     // The selected motor layout and crossed fast-weight bounds can repair
     // an incompatible draw. Journal only the actual stored substitutions.
     context.mutations.retain_mut(|record| {

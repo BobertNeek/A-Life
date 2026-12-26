@@ -338,49 +338,59 @@ impl CognitiveArchitectureGenomeParameters {
         motor_learning_rate: f32,
         structural_learning_rate: f32,
     }
+    /// The first callback argument is the stable chromosome position. Crossover
+    /// and prenatal repair must agree even when optional extensions are absent.
     pub(crate) fn map_inherited_parameters(
         &self,
         other: &Self,
         class: BrainClassId,
-        mut map: impl FnMut(f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
+        mut map: impl FnMut(u16, f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
     ) -> Result<Self, ScaffoldContractError> {
         let capacity = crate::BrainCapacityClass::supported_for_id(class)?.execution().max_neurons();
         let mut child = *self;
         macro_rules! count {
-            ($field:ident,$lo:expr,$hi:expr,$ty:ty) => {
-                child.$field = map(self.$field as f32, other.$field as f32, $lo as f32, $hi as f32)?.round() as $ty;
+            ($index:expr,$field:ident,$lo:expr,$hi:expr,$ty:ty) => {
+                child.$field =
+                    map($index, self.$field as f32, other.$field as f32, $lo as f32, $hi as f32)?.round() as $ty;
             };
         }
-        count!(attention_capacity, 1, (capacity / 512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32), u8);
-        count!(active_concept_limit, 1, crate::cognitive_context::MAX_ACTIVE_CONCEPTS, u16);
-        count!(active_gap_limit, 1, crate::cognitive_context::MAX_ACTIVE_GAPS, u8);
-        count!(predictor_capacity, 8, capacity.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32), u16);
+        count!(64, attention_capacity, 1, (capacity / 512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32), u8);
+        count!(65, active_concept_limit, 1, crate::cognitive_context::MAX_ACTIVE_CONCEPTS, u16);
+        count!(66, active_gap_limit, 1, crate::cognitive_context::MAX_ACTIVE_GAPS, u8);
+        count!(67, predictor_capacity, 8, capacity.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32), u16);
         // Count is homologous across layouts. Both alleles must fit the
         // crossover interval, then the selected layout limits expression.
-        count!(motor_head_count, 1, self.motor_head_bound().max(other.motor_head_bound()), u8);
+        count!(68, motor_head_count, 1, self.motor_head_bound().max(other.motor_head_bound()), u8);
         child.motor_head_count = child.motor_head_count.min(child.motor_head_bound() as u8);
-        count!(motor_head_width, 1, 256, u16);
-        count!(dendritic_branch_capacity, 1, (capacity * 2).min(crate::dendritic::MAX_DENDRITIC_BRANCHES as u32), u16);
+        count!(69, motor_head_width, 1, 256, u16);
         count!(
+            70,
+            dendritic_branch_capacity,
+            1,
+            (capacity * 2).min(crate::dendritic::MAX_DENDRITIC_BRANCHES as u32),
+            u16
+        );
+        count!(
+            71,
             structural_candidate_budget,
             1,
             (capacity / 2).min(crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE as u32),
             u16
         );
-        count!(structural_edit_budget, 1, crate::structural_plasticity::MAX_ACCEPTED_PER_PHASE, u8);
+        count!(72, structural_edit_budget, 1, crate::structural_plasticity::MAX_ACCEPTED_PER_PHASE, u8);
         macro_rules! rate {
-            ($field:ident) => {
-                child.$field = map(self.$field, other.$field, 0.0, 1.0)?;
+            ($index:expr,$field:ident) => {
+                child.$field = map($index, self.$field, other.$field, 0.0, 1.0)?;
             };
         }
-        rate!(predictor_learning_rate);
-        rate!(sleep_trigger_threshold);
-        rate!(sleep_replay_rate);
-        rate!(sleep_consolidation_rate);
-        rate!(attention_learning_rate);
-        rate!(concept_learning_rate);
-        rate!(motor_learning_rate);
-        rate!(structural_learning_rate);
+        rate!(73, predictor_learning_rate);
+        rate!(74, sleep_trigger_threshold);
+        rate!(75, sleep_replay_rate);
+        rate!(76, sleep_consolidation_rate);
+        rate!(77, attention_learning_rate);
+        rate!(78, concept_learning_rate);
+        rate!(79, motor_learning_rate);
+        rate!(80, structural_learning_rate);
         if self.memory_candidate_bound.is_some() || other.memory_candidate_bound.is_some() {
             // A legacy allele contributes the legacy .5 value. Either parent's
             // explicit extension is inherited, without changing motor-layout
@@ -389,7 +399,7 @@ impl CognitiveArchitectureGenomeParameters {
             let right = other.memory_candidate_bound();
             let left_log = left.ln_1p();
             let right_log = right.ln_1p();
-            let mapped = map(left_log, right_log, 0.0, f32::MAX.ln_1p())?;
+            let mapped = map(98, left_log, right_log, 0.0, f32::MAX.ln_1p())?;
             if !mapped.is_finite() || mapped < 0.0 || mapped > f32::MAX.ln_1p() {
                 return Err(ScaffoldContractError::ScalarOutOfRange);
             }
@@ -472,10 +482,6 @@ impl CognitiveArchitectureGenomeParameters {
         self.validate_for_brain_class(crate::BrainCapacityClass::N2048_ID)?;
         Ok(self)
     }
-    pub(crate) fn has_explicit_memory_bound(&self) -> bool {
-        self.memory_candidate_bound.is_some()
-    }
-
     pub(crate) fn with_sleep_trigger(mut self, threshold: f32) -> Result<Self, ScaffoldContractError> {
         self.sleep_trigger_threshold = threshold;
         self.validate_contract()?;
@@ -1424,23 +1430,23 @@ impl PlasticityGenomeParameters {
     pub(crate) fn map_inherited_parameters(
         &self,
         other: &Self,
-        mut map: impl FnMut(f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
+        mut map: impl FnMut(u16, f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
     ) -> Result<Self, ScaffoldContractError> {
         let mut child = *self;
         macro_rules! rate {
-            ($field:ident,$lo:expr,$hi:expr) => {
-                child.$field = map(self.$field, other.$field, $lo, $hi)?;
+            ($index:expr,$field:ident,$lo:expr,$hi:expr) => {
+                child.$field = map($index, self.$field, other.$field, $lo, $hi)?;
             };
         }
-        rate!(eligibility_decay, 0.0, 1.0);
+        rate!(81, eligibility_decay, 0.0, 1.0);
         // The mutation scale has a conventional floor, while legal existing
         // alleles can be smaller. Segregation must accept either parent's value.
         let floor = |a: f32, b: f32| 0.000001_f32.min(a).min(b);
-        rate!(base_learning_rate, floor(self.base_learning_rate, other.base_learning_rate), 1.0);
-        rate!(normalization_rate, 0.0, 1.0);
-        rate!(sleep_replay_rate, 0.0, 1.0);
-        rate!(fast_min, -8.0, 8.0);
-        rate!(fast_max, -8.0, 8.0);
+        rate!(82, base_learning_rate, floor(self.base_learning_rate, other.base_learning_rate), 1.0);
+        rate!(83, normalization_rate, 0.0, 1.0);
+        rate!(84, sleep_replay_rate, 0.0, 1.0);
+        rate!(85, fast_min, -8.0, 8.0);
+        rate!(86, fast_max, -8.0, 8.0);
         // Preserve legal narrow intervals exactly, even at the endpoints.
         if child.fast_min > child.fast_max {
             std::mem::swap(&mut child.fast_min, &mut child.fast_max);
@@ -1451,12 +1457,12 @@ impl PlasticityGenomeParameters {
                 child.fast_min = 7.999;
             }
         }
-        rate!(sleep_staging_rate, 0.0, 1.0);
-        rate!(sleep_weight_limit, floor(self.sleep_weight_limit, other.sleep_weight_limit), 8.0);
-        rate!(sleep_fast_decay_rate, 0.0, 1.0);
+        rate!(87, sleep_staging_rate, 0.0, 1.0);
+        rate!(88, sleep_weight_limit, floor(self.sleep_weight_limit, other.sleep_weight_limit), 8.0);
+        rate!(89, sleep_fast_decay_rate, 0.0, 1.0);
         let mut weights = *self.receptor_profile.weights();
-        for (weight, other) in weights.iter_mut().zip(other.receptor_profile.weights()) {
-            *weight = map(*weight, *other, -2.0, 2.0)?;
+        for (index, (weight, other)) in weights.iter_mut().zip(other.receptor_profile.weights()).enumerate() {
+            *weight = map(90 + index as u16, *weight, *other, -2.0, 2.0)?;
         }
         child.receptor_profile = crate::PlasticityReceptorProfile::try_new(weights)?;
         // Named decoder policies are coherent inherited blocks, not averaged rates.

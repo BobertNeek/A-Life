@@ -211,9 +211,9 @@ pub use evolutionary_genetics::{
     ChromosomeRecombinationRecord, ContinuousLocus, CreatureGenome, CreaturePhenotype, DevelopmentChromosome,
     DevelopmentPhenotype, DiscreteAllele, DiscreteExpression, DiscreteLocus, FoundationGeneticIdentity,
     GeneticLineageProvenance, KinScentLoci, MatePreference, MutationRecord, PredispositionChromosome,
-    PredispositionPhenotype, ReproductionChromosome, ReproductionPhenotype, StarterVocabularyProfile,
-    CREATURE_GENOME_SCHEMA_VERSION, KIN_SCENT_CHANNELS, MAX_CROSSOVER_SEGMENTS, MAX_MUTATION_DELTA,
-    MAX_MUTATION_RECORDS,
+    PredispositionPhenotype, PrenatalCheck, PrenatalCircuit, ReproductionChromosome, ReproductionPhenotype,
+    StarterVocabularyProfile, CREATURE_GENOME_SCHEMA_VERSION, KIN_SCENT_CHANNELS, MAX_CROSSOVER_SEGMENTS,
+    MAX_MUTATION_DELTA, MAX_MUTATION_RECORDS,
 };
 pub use experience::{
     ConceptHint, DecisionEvidence, DecisionSnapshot, EvidenceKind, ExecutedChannelEvidenceV1, ExperiencePatch,

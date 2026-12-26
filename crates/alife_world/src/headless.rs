@@ -716,6 +716,7 @@ impl IngestionObservation {
 pub struct HeadlessWorld {
     seed: u64,
     disable_age_death: bool,
+    guided_evolution_v1: Option<GuidedEvolutionStats>,
     thermal_contact_candidate: Option<ThermalContactCandidate>,
     terrain: Option<crate::WorldTerrain>,
     island_climate: Option<crate::IslandClimate>,
@@ -922,6 +923,7 @@ pub use inspection_panel::{InspectionPanel, InspectionReveal};
 pub(crate) mod food_consequences;
 pub use food_consequences::FoodConsequence;
 mod gestation;
+pub use gestation::GuidedEvolutionStats;
 mod local_steering;
 mod mating_reach;
 pub use local_steering::LocalSteeringState;
@@ -1669,6 +1671,7 @@ impl HeadlessWorld {
         Self {
             seed,
             disable_age_death: false,
+            guided_evolution_v1: None,
             thermal_contact_candidate: None,
             terrain: None,
             island_climate: None,
@@ -3042,6 +3045,10 @@ impl HeadlessWorld {
         if self.disable_age_death {
             digest.write_bytes(b"alife.world.disable-age-death.v1");
         }
+        if let Some(stats) = &self.guided_evolution_v1 {
+            digest.write_bytes(b"alife.world.guided-evolution.v1");
+            digest_json!(stats);
+        }
         if let Some(climate) = self.island_climate {
             digest.write_bytes(b"alife.world.island-climate.v1");
             digest_json!(&climate);
@@ -3870,6 +3877,7 @@ impl HeadlessWorld {
         crate::WorldSaveState {
             seed: self.seed,
             disable_age_death: self.disable_age_death,
+            guided_evolution_v1: self.guided_evolution_v1,
             terrain: self.terrain_binding(),
             terrain_state: self.terrain.as_ref().map(crate::WorldTerrain::state),
             island_climate: self.island_climate,
@@ -4035,6 +4043,7 @@ impl HeadlessWorld {
             thermal_contact_candidate: None,
             seed: state.seed,
             disable_age_death: state.disable_age_death,
+            guided_evolution_v1: state.guided_evolution_v1,
             terrain,
             island_climate: state.island_climate,
             island_life: state.island_life.clone(),

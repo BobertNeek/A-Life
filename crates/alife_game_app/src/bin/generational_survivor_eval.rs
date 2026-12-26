@@ -27,6 +27,7 @@ Options:
   --natural-supplies       Leave food and toy placement and renewal entirely to the Island.
   --hatch-limit <N>        Island living population limit for new hatches (0 pauses hatching)
   --no-mutations           Keep parental recombination without new mutations (Island only).
+  --guided-evolution       Check changed inherited circuits during pregnancy (experimental, off by default).
   --stall-control <DIR>    Create a new directory for wait/stop decisions on GPU save timeouts.
   --ticks <T>              Simulation horizon in world ticks (default: 6000)
   --seed <S>               Deterministic world/founder seed (default: 2026120901)
@@ -66,6 +67,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     let mut adult_founders = false;
     let mut natural_supplies = false;
     let mut mutations_disabled = false;
+    let mut guided_evolution = false;
     let mut hatch_limit = None;
     let mut stall_control = None;
     let mut ticks: Option<u64> = None;
@@ -91,6 +93,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
                 hatch_limit = Some(raw.parse().map_err(|_| format!("invalid --hatch-limit {raw:?}"))?);
             }
             "--no-mutations" => mutations_disabled = true,
+            "--guided-evolution" => guided_evolution = true,
             "--stall-control" => {
                 stall_control = Some(PathBuf::from(next_value(&mut iter, "--stall-control")?));
             }
@@ -163,6 +166,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     config.adult_founders = adult_founders;
     config.natural_supplies = natural_supplies;
     config.mutations_disabled = mutations_disabled;
+    config.guided_evolution = guided_evolution;
     config.hatch_limit = hatch_limit;
     config.stall_control = stall_control;
     config.backend = backend;

@@ -345,7 +345,8 @@ mod arc_serde {
 pub const GESTATION_TICKS: u64 = 30 * alife_core::WORLD_TICKS_PER_SECOND as u64;
 
 /// A conceived child travels with its mother. No world object or population
-/// slot is allocated until delivery. Its inherited traits are already fixed.
+/// slot is allocated until delivery. Optional prenatal checks can undo a
+/// broken brain mutation without rerolling the conception.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pregnancy {
     pub father: OrganismId,

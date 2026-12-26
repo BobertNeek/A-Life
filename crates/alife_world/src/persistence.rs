@@ -976,6 +976,8 @@ pub struct WorldSaveState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_age_death: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guided_evolution_v1: Option<crate::GuidedEvolutionStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain: Option<crate::TerrainBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain_state: Option<crate::TerrainState>,
@@ -1187,6 +1189,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             disable_age_death: bool,
             #[serde(default)]
+            guided_evolution_v1: Option<crate::GuidedEvolutionStats>,
+            #[serde(default)]
             terrain: Option<crate::TerrainBinding>,
             #[serde(default)]
             terrain_state: Option<crate::TerrainState>,
@@ -1276,6 +1280,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
         let state = Self {
             seed: wire.seed,
             disable_age_death: wire.disable_age_death,
+            guided_evolution_v1: wire.guided_evolution_v1,
             terrain: wire.terrain,
             terrain_state: wire.terrain_state,
             island_climate: wire.island_climate,

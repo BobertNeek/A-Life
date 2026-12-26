@@ -103,6 +103,7 @@ pub struct GenerationalSurvivorConfig {
     pub adult_founders: bool,
     pub natural_supplies: bool,
     pub mutations_disabled: bool,
+    pub guided_evolution: bool,
     pub hatch_limit: Option<u8>,
     pub founders: u16,
     pub ticks: u64,
@@ -135,6 +136,7 @@ impl GenerationalSurvivorConfig {
             adult_founders: false,
             natural_supplies: false,
             mutations_disabled: false,
+            guided_evolution: false,
             hatch_limit: None,
             founders: 4,
             ticks: 6_000,
@@ -334,6 +336,8 @@ pub struct GenerationalSurvivorReport {
     pub natural_supplies: bool,
     #[serde(default)]
     pub mutations_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guided_evolution_v1: Option<alife_world::GuidedEvolutionStats>,
     pub requested_hatch_limit: Option<u8>,
     pub effective_hatch_limit: Option<u8>,
     #[serde(default)]
@@ -1079,6 +1083,7 @@ impl CohortTracker {
             adult_founders: config.adult_founders,
             natural_supplies: config.natural_supplies,
             mutations_disabled: config.mutations_disabled,
+            guided_evolution_v1: world.guided_evolution_stats(),
             requested_hatch_limit: config.hatch_limit,
             effective_hatch_limit: world.island_hatch_limit(),
             ticks_at_hatch_limit: self.ticks_at_hatch_limit,
@@ -1292,6 +1297,9 @@ pub(crate) fn build_cohort_world(
         }
     } else if config.mutations_disabled {
         return Err("--no-mutations requires the Island habitat".into());
+    }
+    if config.guided_evolution {
+        game.world.enable_guided_evolution_for_new_game()?;
     }
     if config.adult_founders {
         game.world.start_with_adult_founders()?;
