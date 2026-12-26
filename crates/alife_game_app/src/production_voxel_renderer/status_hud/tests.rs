@@ -110,6 +110,37 @@ fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
 }
 
 #[test]
+fn pregnancy_countdown_leaves_room_to_identify_a_founder() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(1280.0, 720.0));
+    let mut world = authoritative_world();
+    let id = world.entity_id("agent").unwrap();
+    world.rename_agent(id, "founder-01").unwrap();
+    app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap());
+    let w = app.world_mut();
+    spawn(w);
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: None,
+        chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+    });
+    sync(w);
+    set_text::<Stage>(w, "Pregnant");
+    set_text::<Age>(w, "Due in 30s");
+    // The layout harness has no font atlas. Reserve the two expected label
+    // widths so this catches the single-row layout even without text shaping.
+    let stage = w.query_filtered::<Entity, With<Stage>>().single(w).unwrap();
+    let age = w.query_filtered::<Entity, With<Age>>().single(w).unwrap();
+    w.get_mut::<Node>(stage).unwrap().min_width = Val::Px(58.0);
+    w.get_mut::<Node>(age).unwrap().min_width = Val::Px(72.0);
+    app.update();
+    let w = app.world_mut();
+    let rename = w.query_filtered::<&ComputedNode, With<RenameButton>>().single(w).unwrap();
+    assert!(rename.size().x >= 96.0, "name space {:?}", rename.size());
+    assert_eq!(w.query_filtered::<&Text, With<NameText>>().single(w).unwrap().0, "founder-01");
+}
+
+#[test]
 fn canonical_name_updates_while_paused_and_rejects_stale_targets() {
     let mut canonical = authoritative_world();
     let mut row = canonical.presentation_snapshot().organisms.remove(0);

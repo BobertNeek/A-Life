@@ -19,7 +19,7 @@ const PORTRAIT_FOV: f32 = 32_f32.to_radians();
 #[cfg(feature = "production-voxel-frontend")]
 mod portrait;
 const CARD_WIDTH: f32 = 248.0;
-const CARD_HEIGHT: f32 = 158.0;
+const CARD_HEIGHT: f32 = 166.0;
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 enum Quantity {
@@ -540,11 +540,11 @@ pub(super) fn spawn(world: &mut World) {
     let header = world
         .spawn((
             skin::label(Role::Group, "Creature identity"),
-            Node { height: Val::Px(30.0), align_items: AlignItems::Center, column_gap: Val::Px(5.0), ..default() },
+            Node { height: Val::Px(38.0), align_items: AlignItems::Center, column_gap: Val::Px(5.0), ..default() },
             ChildOf(card),
         ))
         .id();
-    world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 28.0), ChildOf(header)));
+    world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 36.0), ChildOf(header)));
     let rename = world
         .spawn((
             RenameButton,
@@ -554,8 +554,7 @@ pub(super) fn spawn(world: &mut World) {
             Node {
                 flex_grow: 1.0,
                 min_width: Val::Px(0.0),
-                max_width: Val::Px(102.0),
-                height: Val::Px(28.0),
+                height: Val::Px(36.0),
                 align_items: AlignItems::Center,
                 ..default()
             },
@@ -570,16 +569,30 @@ pub(super) fn spawn(world: &mut World) {
         ChildOf(rename),
     ));
     skin::tooltip(world, rename, "Rename", true);
+    // A pregnancy countdown used to squeeze even a default founder name
+    // down to its first five letters. Stack the stage and time in one column.
+    let life = world
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                row_gap: Val::Px(1.0),
+                ..default()
+            },
+            ChildOf(header),
+        ))
+        .id();
     let stage = world
         .spawn((
             Node { padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)), ..skin::border(1.0, 8.0) },
             BackgroundColor(skin::WELL),
             BorderColor::all(skin::SEAM),
-            ChildOf(header),
+            ChildOf(life),
         ))
         .id();
     world.spawn((Stage, skin::text("—", 12.0), TextLayout::no_wrap(), ChildOf(stage)));
-    world.spawn((Age, skin::text("—", 12.0), TextLayout::no_wrap(), ChildOf(header)));
+    world.spawn((Age, skin::text("—", 12.0), TextLayout::no_wrap(), ChildOf(life)));
 
     for pair in QUANTITIES.chunks(2) {
         let row = world
