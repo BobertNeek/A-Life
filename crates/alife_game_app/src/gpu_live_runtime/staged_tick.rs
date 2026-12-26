@@ -226,6 +226,21 @@ impl GpuLiveBrainRuntime {
                     .cloned()
                     .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
                 let sleep_config = sleep_consolidation_config_for(&resident.phenotype)?;
+                // Require the immediately preceding sealed action, including
+                // when an exact restore put it in the bounded replay window.
+                let rest_onset = if matches!(progress, SleepProgress::DeviceWithRestOnsetV1)
+                    && phase_before == SleepPhase::Awake
+                    && !retained_learning_pending
+                    && record.biochemistry().body.sleeping
+                    && record.biochemistry().homeostasis.hormones.sleep_pressure > 0.0
+                    && self.backend.has_bounded_sleep_phase_data(handle)?
+                {
+                    self.last_sealed_patches.iter().chain(self.restored_replay_patches.iter().rev()).find(|patch| {
+                        patch.header().organism_id == OrganismId(raw) && patch.outcome().outcome_tick == tick_before
+                    })
+                } else {
+                    None
+                };
                 let mut routed_driver = RoutedGpuSleepDriver {
                     authoritative: AuthoritativeGpuSleepDriver {
                         backend: &mut self.backend,
@@ -254,12 +269,13 @@ impl GpuLiveBrainRuntime {
                     timing: &mut sleep_timing,
                     measure,
                 };
-                let event = resident.sleep_scheduler.scheduled_tick_with_organism(
+                let event = resident.sleep_scheduler.scheduled_tick_with_rest_onset_v1(
                     &mut record,
                     homeostatic_parameters,
                     tick_before,
                     &mut routed_driver,
                     false,
+                    rest_onset,
                 )?;
                 self.world.replace_organism_record_exact(record)?;
                 if event.sleep_work_units > 0 {

@@ -221,6 +221,20 @@ impl GpuSleepScheduler {
         driver: &mut D,
         explicit_sleep_behavior: bool,
     ) -> Result<GpuSleepScheduleEvent, ScaffoldContractError> {
+        self.scheduled_tick_with_rest_onset_v1(organism, parameters, tick, driver, explicit_sleep_behavior, None)
+    }
+
+    /// An optional, already sealed outcome from the preceding world interval
+    /// can qualify a new voluntary sleep bout. No patch means ordinary entry.
+    pub fn scheduled_tick_with_rest_onset_v1<D: GpuSleepConsolidationDriver>(
+        &mut self,
+        organism: &mut WorldOrganismRecord,
+        parameters: HomeostaticParameters,
+        tick: Tick,
+        driver: &mut D,
+        explicit_sleep_behavior: bool,
+        rest_onset: Option<&alife_core::ExperiencePatch>,
+    ) -> Result<GpuSleepScheduleEvent, ScaffoldContractError> {
         let before = organism.authoritative_sleep_input()?;
         if !before.lifecycle.is_alive() {
             return Err(ScaffoldContractError::InvalidId);
@@ -235,7 +249,17 @@ impl GpuSleepScheduler {
             return Err(ScaffoldContractError::NonMonotonicTick);
         }
 
-        let transition = self.advance_authoritative(&input, parameters, tick)?;
+        let transition = if let Some(patch) = rest_onset.filter(|_| !recovering && input.body_sleeping) {
+            self.controller.evaluate_rest_onset_v1(
+                input.organism_id,
+                organism.biochemistry(),
+                organism.phenotype(),
+                parameters,
+                patch,
+            )?
+        } else {
+            self.advance_authoritative(&input, parameters, tick)?
+        };
         let st_before = self.controller.state();
         let (mut due_work, mut work_units) = (SleepWorkDue::empty(), 0);
         if st_before.phase == SleepPhase::Consolidating
@@ -276,8 +300,11 @@ impl GpuSleepScheduler {
         }
         let cfg = self.controller.config();
         let mut eff = *homeostasis;
-        eff.drives.fatigue = eff.drives.fatigue.max(cfg.fatigue_threshold.raw());
-        eff.hormones.sleep_pressure = eff.hormones.sleep_pressure.max(cfg.sleep_pressure_threshold.raw());
+        if state.last_trigger != Some(SleepTrigger::RestOnsetV1) {
+            // Preserve the existing driver input for all legacy triggers.
+            eff.drives.fatigue = eff.drives.fatigue.max(cfg.fatigue_threshold.raw());
+            eff.hormones.sleep_pressure = eff.hormones.sleep_pressure.max(cfg.sleep_pressure_threshold.raw());
+        }
         let receipt = driver
             .run_bounded_sleep_transaction(organism_id, state, &eff, tick, due_work)?
             .ok_or(ScaffoldContractError::MissingPhaseData)?;

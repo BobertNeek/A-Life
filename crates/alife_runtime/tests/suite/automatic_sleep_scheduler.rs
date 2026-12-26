@@ -10,6 +10,86 @@ use alife_core::{
 use alife_runtime::{GpuSleepConsolidationDriver, GpuSleepScheduler, SleepWorkDue};
 use alife_world::WorldOrganismRecord;
 
+#[test]
+fn only_an_admitted_voluntary_cycle_can_use_its_own_replay_tick() {
+    use alife_core::{SleepConsolidator, SleepController, SleepTrigger};
+
+    let config = SleepConsolidationConfig::reference();
+    let mut forced = SleepController::new(config).unwrap();
+    forced.force_sleep(Tick::new(1), SleepTrigger::RestOnsetV1).unwrap();
+    assert_eq!(forced.state().last_trigger, Some(SleepTrigger::ForcedRequest));
+    assert_eq!(forced.state().phase, SleepPhase::ForcedRecoverySleep);
+
+    let entry_tick = Tick::new(2);
+    let entering = SleepState {
+        phase: SleepPhase::EnteringSleep,
+        entered_sleep_tick: Some(entry_tick),
+        active_cycle_id: 1,
+        last_trigger: Some(SleepTrigger::RestOnsetV1),
+        ..SleepState::awake_at(entry_tick)
+    };
+    let mut controller = SleepController::restore(config, entering).unwrap();
+    let replay_tick = Tick::new(entry_tick.raw() + u64::from(config.entering_duration.raw()));
+    let early = Tick::new(replay_tick.raw() - 1);
+    assert!(controller.advance(early).unwrap().is_none());
+    assert!(SleepConsolidator::for_scheduled_work(config, controller.state(), early).is_err());
+    let premature = SleepState { phase: SleepPhase::Consolidating, phase_started_tick: early, ..entering };
+    assert!(SleepConsolidator::for_scheduled_work(config, premature, early).is_err());
+    controller.advance(replay_tick).unwrap().unwrap();
+    let state = controller.state();
+    assert_eq!(state.phase, SleepPhase::Consolidating);
+    assert!(SleepConsolidator::for_scheduled_work(config, state, Tick::new(replay_tick.raw() + 1)).is_err());
+    let admitted = SleepConsolidator::for_scheduled_work(config, state, replay_tick).unwrap();
+    let ordinary = SleepConsolidator::new(config).unwrap();
+    assert_ne!(admitted, ordinary);
+    // An object saved in isolation must never transfer permission to a later tick.
+    let saved = serde_json::to_vec(&admitted).unwrap();
+    assert_eq!(saved, serde_json::to_vec(&ordinary).unwrap());
+    assert_eq!(serde_json::from_slice::<SleepConsolidator>(&saved).unwrap(), ordinary);
+    let legacy = SleepState { last_trigger: Some(SleepTrigger::FatigueThreshold), ..state };
+    assert_eq!(SleepConsolidator::for_scheduled_work(config, legacy, replay_tick).unwrap(), ordinary);
+}
+
+#[test]
+fn rest_onset_appends_a_natural_journal_tag_without_changing_existing_v2_digests() {
+    use alife_core::SleepTrigger::*;
+    use alife_runtime::GpuSleepTransactionJournalEntryV2;
+
+    // V2 field order and trigger codes 1..=7 predate RestOnsetV1. Pin the
+    // actual entry digest, including the untriggered Awake source (code 0).
+    let cases = [
+        (FatigueThreshold, [0x7d0b649006675471, 0xd4b95221ce55aa6e, 0x22c00601056b0689, 0x8399bc871230a807]),
+        (ForcedRequest, [0xf86ab9e7833fbff3, 0xcb2bb2fd6c23c5ae, 0x089034699c460bb3, 0xbe7ec1892435990d]),
+        (RecoveryProtocol, [0xaa37a550b0feccdf, 0x63880979e1d3bae6, 0xed6ed47ce9ca8143, 0x8540d69b3ea625f0]),
+        (SeizureHyperactivity, [0x45356893cfe9820f, 0x8d34ffc0de57c111, 0x5bdaa553b25ba0c6, 0x2486187b63d4fab7]),
+        (CatatoniaEnergyHypoplasia, [0x759a7f33ee7ac27d, 0xbe0f785f2f436bc4, 0xd44566207c45a996, 0x41a197487093fcbf]),
+        (ExtremeFatigue, [0x107e00ae0940b8c0, 0xedd4873aad3df1a3, 0xf3e05d294d08a1c9, 0x46fbcef833e2009c]),
+        (UnsafeActiveState, [0x8ce5d5178928a225, 0x685738efc58093f6, 0x70e99d43761919ad, 0x43980a01f6699768]),
+        (RestOnsetV1, [0x2790660e683b70bf, 0x77a717eaf0779c5b, 0x431f63e855c6c2b0, 0xc6f93f601ef24888]),
+    ];
+    let awake = SleepState::awake_at(Tick::ZERO);
+    for (trigger, digest) in cases {
+        let natural = matches!(trigger, FatigueThreshold | RestOnsetV1);
+        let target = SleepState {
+            phase: if natural { SleepPhase::EnteringSleep } else { SleepPhase::ForcedRecoverySleep },
+            phase_started_tick: Tick::new(1),
+            entered_sleep_tick: Some(Tick::new(1)),
+            active_cycle_id: 1,
+            last_trigger: Some(trigger),
+            ..awake
+        };
+        let edge = |state| GpuSleepTransactionJournalEntryV2::try_new(OrganismId(1), Tick::new(2), awake, state);
+        let entry = edge(target).unwrap();
+        assert_eq!(entry.entry_digest, digest, "{trigger:?}");
+        let decoded: GpuSleepTransactionJournalEntryV2 =
+            serde_json::from_slice(&serde_json::to_vec(&entry).unwrap()).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(entry, decoded);
+        let other = if natural { SleepPhase::ForcedRecoverySleep } else { SleepPhase::EnteringSleep };
+        assert!(edge(SleepState { phase: other, ..target }).is_err());
+    }
+}
+
 struct RecordingConsolidationDriver {
     intents: Vec<ConsolidationIntent>,
     fail_first: bool,

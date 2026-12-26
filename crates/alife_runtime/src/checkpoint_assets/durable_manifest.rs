@@ -236,7 +236,7 @@ fn canonical_pre_pending_phase_edge(s: SleepState, t: SleepState) -> bool {
     match (s.phase, t.phase) {
         (Awake, EnteringSleep | ForcedRecoverySleep) => {
             let trigger_ok = if t.phase == EnteringSleep {
-                t.last_trigger == Some(SleepTrigger::FatigueThreshold)
+                matches!(t.last_trigger, Some(SleepTrigger::FatigueThreshold | SleepTrigger::RestOnsetV1))
             } else {
                 matches!(
                     t.last_trigger,
@@ -439,6 +439,7 @@ fn write_sleep_identity(d: &mut CanonicalDigestBuilder, s: SleepState) -> Result
         Some(SleepTrigger::CatatoniaEnergyHypoplasia) => 5,
         Some(SleepTrigger::ExtremeFatigue) => 6,
         Some(SleepTrigger::UnsafeActiveState) => 7,
+        Some(SleepTrigger::RestOnsetV1) => 8,
     });
     d.write_u64(s.active_cycle_id);
     d.write_u64(s.last_consolidated_cycle_id);

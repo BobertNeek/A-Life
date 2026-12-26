@@ -29,6 +29,8 @@ mod newborn_admission_tests;
 mod performance_accounting;
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_growth;
+#[cfg(all(test, feature = "gpu-tests"))]
+mod rest_onset_tests;
 mod restore_reconciliation;
 pub(crate) mod semantic_prior;
 #[cfg(all(test, feature = "gpu-tests"))]
@@ -2524,10 +2526,11 @@ fn run_authoritative_sleep_transaction_with_evidence(
     homeostasis: &HomeostaticSnapshot,
     tick: Tick,
     sleep_config: SleepConsolidationConfig,
+    state: SleepState,
     context: &mut AuthoritativeSleepContext<'_>,
     evidence: &SleepReplayEvidence,
 ) -> Result<SleepWorkReceipt, ScaffoldContractError> {
-    let consolidator = SleepConsolidator::new(sleep_config)?;
+    let consolidator = SleepConsolidator::for_scheduled_work(sleep_config, state, tick)?;
     context.staged_memories_rollback.record_replaced(context.organism_id_raw, Some(context.memory.clone()));
     context.memory.run_bounded_sleep_transaction(
         &consolidator,
@@ -2623,7 +2626,7 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
     fn run_bounded_sleep_transaction(
         &mut self,
         organism_id: OrganismId,
-        _state: SleepState,
+        state: SleepState,
         homeostasis: &HomeostaticSnapshot,
         tick: Tick,
         due_work: SleepWorkDue,
@@ -2648,6 +2651,7 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
             homeostasis,
             tick,
             self.sleep_config.ok_or(ScaffoldContractError::MissingPhaseData)?,
+            state,
             context,
             &evidence,
         )?;
@@ -2693,6 +2697,7 @@ type SleepFaultProgress<'a> = dyn FnMut(
 
 enum SleepProgress<'a> {
     Device,
+    DeviceWithRestOnsetV1,
     External(&'a mut dyn GpuSleepConsolidationDriver),
     #[cfg(all(test, feature = "gpu-tests"))]
     Fault(&'a mut SleepFaultProgress<'a>),
@@ -2738,7 +2743,9 @@ impl GpuSleepConsolidationDriver for RoutedGpuSleepDriver<'_, '_> {
             }
         }
         let result = match self.progress {
-            SleepProgress::Device => self.authoritative.progress(organism_id, state, intent),
+            SleepProgress::Device | SleepProgress::DeviceWithRestOnsetV1 => {
+                self.authoritative.progress(organism_id, state, intent)
+            }
             SleepProgress::External(driver) => driver.progress(organism_id, state, intent),
             #[cfg(all(test, feature = "gpu-tests"))]
             SleepProgress::Fault(progress) => {
@@ -7394,8 +7401,19 @@ impl GpuLiveBrainRuntime {
     }
 
     pub fn tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+        self.timed_device_tick(SleepProgress::Device)
+    }
+
+    /// Research opt-in for this tick only. A new, validated Rest bout with
+    /// residual pressure can start a normal GPU cycle. Ordinary ticks (also
+    /// after reload) finish an admitted cycle without opting into another.
+    pub fn tick_outcome_with_rest_onset_v1(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+        self.timed_device_tick(SleepProgress::DeviceWithRestOnsetV1)
+    }
+
+    fn timed_device_tick(&mut self, progress: SleepProgress<'_>) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         let started = self.performance_measurement_enabled.then(Instant::now);
-        let result = self.tick_with_sleep_progress_outcome(SleepProgress::Device);
+        let result = self.tick_with_sleep_progress_outcome(progress);
         self.performance_metrics.tick_calls = self.performance_metrics.tick_calls.saturating_add(1);
         record_optional_elapsed_ns(&mut self.performance_metrics.tick_wall_ns, started);
         result

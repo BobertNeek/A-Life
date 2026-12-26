@@ -54,6 +54,9 @@ pub enum SleepTrigger {
     CatatoniaEnergyHypoplasia,
     ExtremeFatigue,
     UnsafeActiveState,
+    /// Experimental voluntary entry. One validated Rest interval left
+    /// measurable sleep pressure in a developmentally ready organism.
+    RestOnsetV1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,10 @@ impl Validate for SleepState {
             Tick::validate_monotonic(entered, self.phase_started_tick)?;
         }
         if self.last_consolidated_cycle_id > u64::from(self.cycles_completed)
+            || (self.last_trigger == Some(SleepTrigger::RestOnsetV1)
+                && (self.phase == SleepPhase::ForcedRecoverySleep
+                    || (self.phase == SleepPhase::Awake && self.cycles_completed == 0)
+                    || (self.phase != SleepPhase::Awake && self.entered_sleep_tick.is_none())))
             || (self.phase == SleepPhase::Awake
                 && (self.active_cycle_id != 0 || self.consolidation != ConsolidationState::None))
             || (self.phase != SleepPhase::Awake && self.active_cycle_id == 0)
@@ -258,6 +265,69 @@ impl SleepController {
         };
         Ok(Some(self.transition_to(phase, tick, trigger)?))
     }
+
+    /// Opt in for this evaluation only. Standard threshold and emergency
+    /// transitions take precedence. Neither an attempted Rest nor repeated
+    /// recovery during an unbroken bout can start a voluntary cycle.
+    pub fn evaluate_rest_onset_v1(
+        &mut self,
+        organism_id: crate::OrganismId,
+        biology: &crate::BiochemistryState,
+        phenotype: &crate::CreaturePhenotype,
+        parameters: HomeostaticParameters,
+        patch: &crate::ExperiencePatch,
+    ) -> Result<Option<SleepTransition>, ScaffoldContractError> {
+        let tick = biology.tick;
+        let ordinary = self.evaluate_homeostasis(&biology.homeostasis, parameters, tick)?;
+        if ordinary.is_some() || self.state.phase != SleepPhase::Awake {
+            return Ok(ordinary);
+        }
+        let schedule = &phenotype.brain_genome.developmental_schedule;
+        let cadence = u64::from(schedule.consolidation_cadence_ticks);
+        let development = &biology.development;
+        if !biology.body.sleeping
+            || !development.sleep_maturation_ready
+            || development.maturation < schedule.sleep_pressure_maturation_gate.raw()
+            || development.age_ticks.raw() < cadence
+            || tick.raw().saturating_sub(self.state.phase_started_tick.raw()) < cadence
+            || biology.homeostasis.hormones.sleep_pressure <= 0.0
+        {
+            return Ok(None);
+        }
+
+        let header = patch.header();
+        let outcome = patch.outcome();
+        let Some(measured) = &outcome.measured_physiology else { return Ok(None) };
+        if header.organism_id != organism_id
+            || header.phase != crate::ExperiencePatchPhase::Sealed
+            || header.world_tick.raw().checked_add(1) != Some(tick.raw())
+            || outcome.outcome_tick != tick
+            || measured.before.tick != header.world_tick
+            || measured.before.body.sleeping
+            || measured.after.tick != tick
+            || !measured.after.body.sleeping
+            || measured.after.source_genome_id != biology.source_genome_id
+            || measured.after.development != *development
+            || measured.after.homeostasis != biology.homeostasis
+            || measured.before.homeostasis.hormones.sleep_pressure <= biology.homeostasis.hormones.sleep_pressure
+            || !outcome.joint.as_ref().is_some_and(|joint| {
+                joint.channel_outcomes.iter().any(|channel| {
+                    channel.channel == crate::MotorChannel::Posture
+                        && channel.execution_evidence.is_some_and(|e| {
+                            e.primitive == crate::ActionKind::Rest.canonical_id()
+                                && e.succeeded
+                                && e.body_inputs.sleep_recovery > 0.0
+                        })
+                })
+            })
+        {
+            return Ok(None);
+        }
+        patch.validate_contract()?;
+        biology.validate_against(phenotype)?;
+        Ok(Some(self.transition_to(SleepPhase::EnteringSleep, tick, SleepTrigger::RestOnsetV1)?))
+    }
+
     pub fn force_sleep(&mut self, tick: Tick, trigger: SleepTrigger) -> Result<SleepTransition, ScaffoldContractError> {
         Tick::validate_monotonic(self.state.phase_started_tick, tick)?;
         let trigger = match trigger {
@@ -267,7 +337,7 @@ impl SleepController {
             | SleepTrigger::SeizureHyperactivity
             | SleepTrigger::CatatoniaEnergyHypoplasia
             | SleepTrigger::ExtremeFatigue => trigger,
-            SleepTrigger::FatigueThreshold => SleepTrigger::ForcedRequest,
+            SleepTrigger::FatigueThreshold | SleepTrigger::RestOnsetV1 => SleepTrigger::ForcedRequest,
         };
         self.transition_to(SleepPhase::ForcedRecoverySleep, tick, trigger)
     }
@@ -758,12 +828,39 @@ impl Validate for SleepConsolidationReport {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SleepConsolidator {
     config: SleepConsolidationConfig,
+    // Re-derived from the sealed phase. Never persist permission for a later tick.
+    #[serde(skip)]
+    admitted_rest_tick: Option<Tick>,
 }
 
 impl SleepConsolidator {
     pub fn new(config: SleepConsolidationConfig) -> Result<Self, ScaffoldContractError> {
         config.validate_contract()?;
-        Ok(Self { config })
+        Ok(Self { config, admitted_rest_tick: None })
+    }
+    /// A voluntary cycle has already qualified at entry. By the time replay
+    /// runs, further recovery may have exhausted the remaining pressure. Keep
+    /// the actual concentrations in the work receipt even in that case.
+    pub fn for_scheduled_work(
+        config: SleepConsolidationConfig,
+        state: SleepState,
+        tick: Tick,
+    ) -> Result<Self, ScaffoldContractError> {
+        let mut value = Self::new(config)?;
+        if state.last_trigger == Some(SleepTrigger::RestOnsetV1) {
+            state.validate_contract()?;
+            if state.phase != SleepPhase::Consolidating
+                || state.consolidation != ConsolidationState::None
+                || state.phase_started_tick != tick
+                || !state.entered_sleep_tick.is_some_and(|entry| {
+                    tick.raw().saturating_sub(entry.raw()) >= u64::from(config.entering_duration.raw())
+                })
+            {
+                return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+            }
+            value.admitted_rest_tick = Some(tick);
+        }
+        Ok(value)
     }
     pub const fn config(&self) -> SleepConsolidationConfig {
         self.config
@@ -780,8 +877,16 @@ impl SleepConsolidator {
         homeostasis.validate_contract()?;
         let fatigue = NormalizedScalar::new(homeostasis.drives.fatigue)?;
         let sleep_pressure = NormalizedScalar::new(homeostasis.hormones.sleep_pressure)?;
-        let sleep_due = fatigue.raw() >= self.config.fatigue_threshold.raw()
-            || sleep_pressure.raw() >= self.config.sleep_pressure_threshold.raw();
+        let sleep_due = match self.admitted_rest_tick {
+            Some(admitted) if admitted != tick || homeostasis.tick != tick => {
+                return Err(ScaffoldContractError::NonMonotonicTick)
+            }
+            Some(_) => true,
+            None => {
+                fatigue.raw() >= self.config.fatigue_threshold.raw()
+                    || sleep_pressure.raw() >= self.config.sleep_pressure_threshold.raw()
+            }
+        };
         if !sleep_due {
             return SleepWorkReceipt::new(
                 tick,
