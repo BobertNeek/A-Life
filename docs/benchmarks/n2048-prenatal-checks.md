@@ -102,4 +102,25 @@ The final release replay measured 2.78, 1.45, 1.44 and 1.44 ms for the four repa
 
 The release genetics suite passed all 24 tests after updating two old fixtures to share wiring through `Arc`. The five world integration checks passed, including legacy recovery, nonzero lifetime state, kin scent and close-relative mating. The world library and evaluator compiled. A separate debug world test build picked up incompatible core objects from a concurrent worktree in the shared Cargo target. The release world test build compiled this checkout's core and passed all selected tests.
 
-These counts show selectivity under existing mutation limits. They cannot establish that each change helps, that no harmful change escaped, or that these offspring would acquire skills, survive or reproduce on the Island. Before changing the default, compare matched runs with observations of learning as well as survival and reproduction. A cohort with no interventions provides no estimate of benefit from repairs.
+These counts show selectivity under existing mutation limits. They cannot establish that each change helps, that no harmful change escaped, or that these offspring would acquire skills, survive or reproduce on the Island.
+
+## Matched Island results on 26 December 2026
+
+Three public seeds ran once with the checks disabled and once with them enabled. All six worlds used the same Windows release build of `generational_survivor_eval` from `4b63e95c`, an RTX 3050 via Vulkan, the certified R86 checkpoint, `GroundedTerrainVisionV1`, four juvenile founders, natural supplies and ordinary mutations. Each ran for 18,000 ticks with learning observation enabled. The command above with `--stall-control` reproduces the experiment.
+
+The two reports for each seed matched in every field except elapsed time, eligibility for graduation and the optional check counters. Each row gives the result **per world**. Counts include only that world's residents and descendants. The two runs of a seed represent the same history.
+
+| Seed | Alive | Deaths | Highest generation | Hatches | Meals | Mutations | Committed updates with a nonzero change | Checks run |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 21419 | 24 | 0 | 4 | 20 | 205 | 234 | 251,672 | 41 |
+| 53047 | 24 | 0 | 5 | 20 | 198 | 269 | 225,526 | 33 |
+| 240910 | 24 | 0 | 3 | 20 | 210 | 326 | 276,751 | 47 |
+
+Only the guided arm ran prenatal checks. Across the three worlds it made 2 motor, 62 waking credit, 31 learning and 26 sleep checks. It skipped 598 opportunities, had no inconclusive checks and restored no alleles. Every descendant recorded at least one nonzero weight change. No creature showed reproductive drive before puberty. No runtime or post-commit observation error was recorded.
+
+These runs show that the checks left these three histories intact. A benefit from repair remains unmeasured. A nonzero update alone cannot demonstrate what a creature learned. The experiment stays opt-in and separate from certification.
+
+The run archive is `qualia-integration-20261226/guided-4b63e95c`. The `mutations-on` directory contains the plan, paired reports and failure list. `independent-guidance-3-pairs.json` records the hashes of all six reports and the comparison against their individual histories.
+
+- Evaluator SHA-256 `4dba5d6e43df131c56f534d54ad9fafe5ab6170566f527af117aa26d800bfcb2`
+- Checkpoint SHA-256 `17ecdfcb365ebe75505839e132d3645245eecaf9c89ca34e731c4edc82b8c965`
