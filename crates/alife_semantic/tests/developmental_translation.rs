@@ -6,6 +6,84 @@ use alife_semantic::{BoundedSpeechTranslator, TranslationAssistance};
 use alife_semantic::{LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator};
 
 #[test]
+fn creature_english_exact_roots_and_phrasal_verbs_keep_their_codes() {
+    use alife_core::{creature_english_vocabulary_bindings, BASIC_VOCABULARY_V1, CREATURE_ENGLISH_VOCABULARY_V2};
+
+    let bindings = creature_english_vocabulary_bindings();
+    assert_eq!(&CREATURE_ENGLISH_VOCABULARY_V2[..18], BASIC_VOCABULARY_V1);
+    let translator = BoundedSpeechTranslator::new("test", TranslationAssistance::Disabled).unwrap();
+    let codes = |text: &str| {
+        let request = SpeechTranslationRequest::try_new(
+            UtteranceId::new(1).unwrap(),
+            None,
+            SpeechTranslationInput::PlayerText { text: text.into() },
+            bindings.clone(),
+        )
+        .unwrap();
+        let receipt = translator.translate_natural_english(&request).unwrap();
+        assert!(receipt.novel_tokens.is_empty(), "{text}");
+        receipt.literal_tokens.into_iter().map(|token| token.raw()).collect::<Vec<_>>()
+    };
+    assert_eq!(codes("Please close the door!"), [206, 31]);
+    assert_eq!(codes("Go left"), [233, 115]);
+    assert_eq!(codes("Go away"), [7]);
+    for &(root, code) in CREATURE_ENGLISH_VOCABULARY_V2 {
+        assert_eq!(codes(root), [code], "{root}");
+    }
+}
+
+#[test]
+fn creature_english_colliding_names_probe_free_slots_and_exhaust_without_remapping() {
+    use alife_core::creature_english_vocabulary_bindings;
+
+    let translator = BoundedSpeechTranslator::new("test", TranslationAssistance::Disabled).unwrap();
+    let request = |text: &str, bindings| {
+        SpeechTranslationRequest::try_new(
+            UtteranceId::new(2).unwrap(),
+            Some(OrganismId(1)),
+            SpeechTranslationInput::PlayerText { text: text.into() },
+            bindings,
+        )
+        .unwrap()
+    };
+    let mut bindings = creature_english_vocabulary_bindings();
+    let single =
+        |name: &str| translator.translate_natural_english(&request(name, bindings.clone())).unwrap().literal_tokens[0];
+    let first = single("glimmer");
+    assert_eq!(first.raw(), 181);
+    assert_eq!(single("name33"), first);
+    let text = "Glimmer name33 glimmer";
+    let receipt = translator.translate_natural_english(&request(text, bindings.clone())).unwrap();
+    assert_eq!(receipt.novel_tokens.len(), 2);
+    assert_eq!(receipt.literal_tokens[0], first);
+    assert_eq!(receipt.literal_tokens[2], first);
+    assert_ne!(receipt.literal_tokens[1], first);
+    let one_free = !(1_u64 << (first.raw() - 129));
+    assert!(translator
+        .translate_natural_english_with_reserved_mask(&request(text, bindings.clone()), one_free)
+        .is_err());
+    for novel in &receipt.novel_tokens {
+        bindings.push(SurfaceTokenBinding::try_new(&novel.surface, novel.token).unwrap());
+    }
+    let replay =
+        translator.translate_natural_english_with_reserved_mask(&request(text, bindings.clone()), u64::MAX).unwrap();
+    assert_eq!(replay.literal_tokens, receipt.literal_tokens);
+    assert!(replay.novel_tokens.is_empty());
+    for raw in 129..=192 {
+        let token = LanguageTokenId::new(raw).unwrap();
+        if !bindings.iter().any(|b| b.token == token) {
+            bindings.push(SurfaceTokenBinding::try_new(format!("word{raw}"), token).unwrap());
+        }
+    }
+    assert_eq!(bindings.len(), 255);
+    assert_eq!(
+        translator.translate_natural_english(&request(text, bindings.clone())).unwrap().literal_tokens,
+        receipt.literal_tokens
+    );
+    assert!(translator.translate_natural_english(&request("glimmer zibble", bindings)).is_err());
+}
+
+#[test]
 fn player_translation_is_bounded_preserves_addressee_and_marks_unknowns() {
     let known = SurfaceTokenBinding::try_new("come", LanguageTokenId::new(1).unwrap()).unwrap();
     let request = SpeechTranslationRequest::try_new(

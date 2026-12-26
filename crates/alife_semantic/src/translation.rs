@@ -211,6 +211,8 @@ pub fn normalize_creature_english_words_with_bindings(
     while idx < expanded.len() {
         let rep: Option<&[&str]> = if idx + 1 < expanded.len() {
             match (expanded[idx].as_str(), expanded[idx + 1].as_str()) {
+                ("hey" | "hello" | "hi", "buddy") => Some(&["friend"]),
+                ("close", "to") => Some(&["near"]),
                 ("pick" | "picked" | "picking", "up") => Some(&["get"]),
                 ("put" | "set", "down") | ("let", "go") | ("drop", "it") => Some(&["drop"]),
                 ("look" | "looking" | "looked", "at") | ("check", "out") => Some(&["look"]),
@@ -323,11 +325,14 @@ fn is_english_filler(w: &str) -> bool {
             | "ok"
             | "alright"
             | "over"
-            | "go"
     )
 }
 
 fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) -> String {
+    // An exact codebook spelling takes precedence over a synonym or inferred stem.
+    if is_known(w) {
+        return w.to_string();
+    }
     let direct = match w {
         "foods" | "snack" | "snacks" | "treat" | "treats" | "dinner" | "lunch" | "breakfast" | "yummy" | "yum"
         | "nibble" | "chomp" | "munch" => Some("food"),
@@ -376,7 +381,7 @@ fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) ->
         "thorns" | "spike" | "spikes" | "spiky" | "prickly" | "briar" => Some("thorn"),
         "toxins" | "toxic" | "venom" => Some("toxin"),
         "poisonous" | "poisons" => Some("poison"),
-        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "stung" | "shock" | "ache" | "aching" | "ached" => {
+        "pains" | "painful" | "ow" | "sting" | "stings" | "stung" | "shock" | "ache" | "aching" | "ached" => {
             Some("pain")
         }
         "hurts" | "hurting" | "wound" | "wounded" | "injured" => Some("hurt"),
@@ -429,7 +434,7 @@ fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) ->
         "unhappy" | "upset" => Some("sad"),
         "mad" | "furious" => Some("angry"),
         "creatures" | "critter" | "norn" | "pet" => Some("creature"),
-        "friends" | "pal" | "pals" | "buddy" | "buddies" | "mate" => Some("friend"),
+        "friends" | "pal" | "pals" | "buddies" | "mate" => Some("friend"),
         "peers" => Some("peer"),
         "teachers" | "mentor" => Some("teacher"),
         "babies" | "infant" | "little" => Some("baby"),
@@ -439,7 +444,7 @@ fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) ->
         "nice" | "great" | "awesome" | "well" | "better" | "best" => Some("good"),
         "wrong" | "nope" => Some("no"),
         "nothing" => Some("none"),
-        "nearby" | "close" => Some("near"),
+        "nearby" => Some("near"),
         "distant" | "further" | "furthest" => Some("far"),
         "ahead" | "front" => Some("forward"),
         "behind" => Some("back"),
@@ -459,9 +464,6 @@ fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) ->
 }
 
 fn resolve_known_english_inflection(w: &str, is_known: &impl Fn(&str) -> bool) -> Option<String> {
-    if is_known(w) {
-        return None;
-    }
     fn undoubled(stem: &str) -> Option<&str> {
         let bytes = stem.as_bytes();
         if bytes.len() >= 2
@@ -685,7 +687,12 @@ impl LlamaCppSpeechTranslator {
     ) -> Result<SpeechTranslationReceipt, String> {
         let unaided = BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled)
             .map_err(|e| format!("invalid unaided translator: {e:?}"))?;
-        let mut receipt = match &request.input {
+        let mut receipt = unaided
+            .translate_natural_english_with_reserved_mask(request, reserved_novel_mask)
+            .map_err(|e| format!("bounded translation failed: {e:?}"))?;
+        // A local model may confirm the bounded translation. Never replace the
+        // words, their order, or their uncertainty with a model-generated line.
+        match &request.input {
             SpeechTranslationInput::PlayerText { text } => {
                 let words = output.normalized_words.ok_or("player translation omitted normalized_words")?;
                 if output.rendered_words.is_some()
@@ -694,56 +701,25 @@ impl LlamaCppSpeechTranslator {
                 {
                     return Err("player translation returned the wrong bounded shape".into());
                 }
-                let raw_source = normalized_words(text);
-                let normalized_source = normalize_creature_english_words_with_bindings(text, &request.known_bindings);
-                let max_words = raw_source.len().max(normalized_source.len());
-                if words.len() > max_words {
-                    return Err("local model expanded player speech beyond source words".into());
-                }
-                let mut source: std::collections::BTreeSet<String> = raw_source.into_iter().collect();
-                source.extend(normalized_source.iter().cloned());
+                let mut source = normalize_creature_english_words_with_bindings(text, &request.known_bindings);
+                source.truncate(usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS));
                 let norm: Vec<_> = words.into_iter().map(|w| normalize_model_word(&w)).collect::<Result<_, _>>()?;
-                if norm.iter().any(|w| !source.contains(w)) {
-                    return Err("local model invented an ungrounded speech concept".into());
+                if norm != source {
+                    return Err("local model changed the player's words".into());
                 }
-                let has_negation = |list: &[String]| list.iter().any(|w| w == "no" || w == "not");
-                if has_negation(&normalized_source) && !has_negation(&norm) {
-                    return Err("local model dropped negation from player speech".into());
-                }
-                let req = SpeechTranslationRequest::try_new(
-                    request.utterance_id,
-                    request.addressee,
-                    SpeechTranslationInput::PlayerText { text: norm.join(" ") },
-                    request.known_bindings.clone(),
-                )
-                .map_err(|e| format!("invalid normalized speech request: {e:?}"))?;
-                unaided
-                    .translate_natural_english_with_reserved_mask(&req, reserved_novel_mask)
-                    .map_err(|e| format!("bounded translation failed: {e:?}"))?
             }
             SpeechTranslationInput::CreatureTokens { tokens } => {
                 let words = output.rendered_words.ok_or("creature translation omitted rendered_words")?;
                 if output.normalized_words.is_some() || words.len() != tokens.len() {
                     return Err("creature translation returned the wrong bounded shape".into());
                 }
-                let cb = LanguageCodebookV1::canonical();
                 let norm: Vec<_> = words.into_iter().map(|w| normalize_model_word(&w)).collect::<Result<_, _>>()?;
-                for (&token, word) in tokens.iter().zip(&norm) {
-                    let literal = cb.pronounceable_symbol(token).to_lowercase();
-                    let allowed =
-                        request.known_bindings.iter().any(|b| b.token == token && b.surface.eq_ignore_ascii_case(word));
-                    if word != &literal && !allowed {
-                        return Err("local model invented creature speech content".into());
-                    }
+                let expected = receipt.rendered_text.strip_prefix("[uncertain] ").unwrap_or(&receipt.rendered_text);
+                if norm.join(" ") != expected {
+                    return Err("local model changed the creature's words".into());
                 }
-                let mut receipt = unaided
-                    .translate_with_reserved_mask(request, reserved_novel_mask)
-                    .map_err(|e| format!("bounded translation failed: {e:?}"))?;
-                let rendered = norm.join(" ");
-                receipt.rendered_text = if receipt.uncertain { format!("[uncertain] {rendered}") } else { rendered };
-                receipt
             }
-        };
+        }
         receipt.model_identity = self.config.model.clone();
         receipt.assisted = true;
         receipt.validate_contract().map_err(|e| format!("invalid assisted speech receipt: {e:?}"))?;
@@ -826,6 +802,35 @@ impl LanguageEvaluationScores {
 mod tests {
     use super::*;
     use alife_core::{OrganismId, SurfaceTokenBinding, UtteranceId};
+
+    #[test]
+    fn assistance_cannot_swap_the_words_heard_or_rewrite_what_a_creature_said() {
+        let translator = LlamaCppSpeechTranslator::new(LlamaCppSpeechTranslationConfig::default()).unwrap();
+        let request = |input| {
+            SpeechTranslationRequest::try_new(
+                UtteranceId::new(9).unwrap(),
+                None,
+                input,
+                alife_core::creature_english_vocabulary_bindings(),
+            )
+            .unwrap()
+        };
+        let player = request(SpeechTranslationInput::PlayerText { text: "Please eat glimmer".into() });
+        for words in [vec!["glimmer", "eat"], vec!["eat"], vec!["eat", "eat"]] {
+            let output = SlmSpeechTranslationOutput {
+                normalized_words: Some(words.into_iter().map(String::from).collect()),
+                rendered_words: None,
+            };
+            assert!(translator.receipt_from_output(&player, output, 0).is_err());
+        }
+        let food = LanguageTokenId::new(1).unwrap();
+        let creature = request(SpeechTranslationInput::CreatureTokens { tokens: vec![food] });
+        let substitute = SlmSpeechTranslationOutput {
+            normalized_words: None,
+            rendered_words: Some(vec![LanguageCodebookV1::canonical().pronounceable_symbol(food)]),
+        };
+        assert!(translator.receipt_from_output(&creature, substitute, 0).is_err());
+    }
 
     #[test]
     fn assisted_player_translation_cannot_add_an_unspoken_known_word() {
