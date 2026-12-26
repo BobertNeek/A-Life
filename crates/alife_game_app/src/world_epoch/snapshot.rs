@@ -190,17 +190,11 @@ pub fn verify_snapshot(source: &Path) -> Result<Value> {
     Ok(receipt)
 }
 
-pub(super) fn resume(
-    source: &Path,
-    work: &Path,
-    until: u64,
-    protocol: Protocol,
-) -> Result<(GpuLiveBrainRuntime, Observations)> {
-    let (mut observations, save, receipt) = read_snapshot(source, Some(protocol))?;
-    check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
-    let assets = source.join("assets");
-    let save = &save;
-    copy_assets(save, &assets, work)?;
+#[cfg(test)]
+mod restart;
+
+fn restore_runtime(save: &PortableSaveFile, assets: &Path, work: &Path) -> Result<GpuLiveBrainRuntime> {
+    copy_assets(save, assets, work)?;
     let launch = AppShellLaunchConfig {
         fixture_root: work.to_owned(),
         asset_root: work.to_owned(),
@@ -221,6 +215,19 @@ pub(super) fn resume(
         LineageLibraryConfig::profile_default(work.join(".active.lineage")),
         ArchiveLearnedCapturePolicy::GeneticOnly,
     )?;
+    Ok(runtime)
+}
+
+pub(super) fn resume(
+    source: &Path,
+    work: &Path,
+    until: u64,
+    protocol: Protocol,
+) -> Result<(GpuLiveBrainRuntime, Observations)> {
+    let (mut observations, save, receipt) = read_snapshot(source, Some(protocol))?;
+    check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
+    let assets = source.join("assets");
+    let runtime = restore_runtime(&save, &assets, work)?;
     check(
         runtime.world().tick() == save.world.tick && runtime.world_seed() == observations.seed,
         "restored session differs from snapshot",

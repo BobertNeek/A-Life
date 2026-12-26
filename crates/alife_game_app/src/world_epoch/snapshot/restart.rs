@@ -1,0 +1,117 @@
+//! Compare live cognition across more than one recall and topology refresh.
+//! The first resumed tick uses the saved GPU pressure. Thereafter the child
+//! consumes only the parent's measured pressure inputs, never its decisions.
+use super::*;
+use crate::world_epoch::{advance, create, validate_runtime};
+use alife_core::GpuPressureSample;
+use std::{env, process::Command};
+
+const CHILD: &str = "QUALIA_TEST_CONTINUATION_DIR";
+const CASE: &str = "world_epoch::snapshot::restart::r86_replays_across_refreshes_in_a_new_process";
+const CUT: u64 = 13;
+const STEPS: usize = 24;
+
+fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
+    let rows = runtime.tick()?;
+    validate_runtime(runtime)?;
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.patch_sealed));
+    let authority: Vec<_> = runtime.last_gpu_authority_receipts().iter().map(|r| r.receipt_digest()).collect();
+    let updates: Vec<_> = runtime
+        .last_learning_receipts()
+        .iter()
+        .map(|r| (r.fast_weights_changed, r.max_abs_delta.to_bits(), r.output_fast_generation))
+        .collect();
+    assert_eq!(authority.len(), 4);
+    assert_eq!(updates.len(), 4);
+    Ok(json!({
+        "tick": runtime.world().tick().raw(),
+        "world": runtime.world().canonical_signature_digest()?.words,
+        "context": runtime.last_cognitive_context_digests(),
+        "authority": authority,
+        "learning": updates,
+    }))
+}
+
+fn exact_brains(runtime: &mut GpuLiveBrainRuntime, assets: &Path) -> Result<Vec<(u64, String)>> {
+    let save = runtime.capture_portable_checkpoint()?;
+    save.validate_with_asset_root(assets)?;
+    let mut result = Vec::new();
+    for creature in &save.creatures {
+        // Compare the validated data including all content-addressed banks.
+        // Only the last hardware duration, which has not affected a tick yet,
+        // and its derived checksum can vary between the two captures.
+        let mut view = serde_json::to_value(creature)?;
+        let replay = view
+            .pointer_mut("/gpu_brain/throttle_replay")
+            .and_then(Value::as_object_mut)
+            .ok_or("missing exact pressure")?;
+        replay.remove("next_completed_gpu_time_ns").ok_or("missing next duration")?;
+        replay.remove("sequence_digest").ok_or("missing sequence digest")?;
+        result.push((creature.organism_id.raw(), blake3::hash(&serde_json::to_vec(&view)?).to_hex().to_string()));
+    }
+    assert_eq!(result.len(), 4);
+    Ok(result)
+}
+
+fn replay(dir: &Path) -> Result<()> {
+    let source = dir.join("source");
+    let (_, loaded) = GpuDurableSaveManifest::open_loaded(source.join("cut.json"), &source)?;
+    let dest = dir.join("reloaded");
+    let mut runtime = restore_runtime(&loaded.save, &source, &dest)?;
+    assert_eq!(runtime.world().tick().raw(), CUT);
+    let inputs: Vec<Vec<GpuPressureSample>> = serde_json::from_slice(&fs::read(dir.join("pressure.json"))?)?;
+    assert_eq!(inputs.len(), STEPS - 1);
+    let mut actual = vec![observe(&mut runtime)?];
+    for samples in inputs {
+        assert_eq!(samples.len(), 4);
+        runtime.install_recorded_pressure_replay(samples)?;
+        actual.push(observe(&mut runtime)?);
+        assert_eq!(runtime.recorded_pressure_replay_remaining(), 0);
+    }
+    let brains = exact_brains(&mut runtime, &dest)?;
+    drain(&mut runtime)?;
+    write_json(&dir.join("observed.json"), &json!({"ticks":actual, "brains":brains}))
+}
+
+#[test]
+#[ignore = "requires a production Vulkan GPU and a second test process"]
+fn r86_replays_across_refreshes_in_a_new_process() -> Result<()> {
+    if let Some(dir) = env::var_os(CHILD) {
+        return replay(Path::new(&dir));
+    }
+    let scratch = alife_storage::TemporaryDirectory::new()?;
+    let dir = scratch.path();
+    let source = dir.join("source");
+    let (mut runtime, mut observations) = create(240910, &source)?;
+    for _ in 0..CUT {
+        advance(&mut runtime, &mut observations, Protocol::Ordinary)?;
+    }
+    let cut = runtime.capture_portable_checkpoint()?;
+    GpuDurableSaveManifest::publish_snapshot(source.join("cut.json"), &source, &cut)?;
+    let mut expected = Vec::new();
+    let mut inputs = Vec::new();
+    for step in 0..STEPS {
+        expected.push(observe(&mut runtime)?);
+        if step != 0 {
+            inputs.push(runtime.last_throttle_decisions().iter().map(|d| d.pressure).collect::<Vec<_>>());
+        }
+    }
+    let brains = exact_brains(&mut runtime, &source)?;
+    drain(&mut runtime)?;
+    drop(runtime);
+    write_json(&dir.join("pressure.json"), &inputs)?;
+    let status = Command::new(env::current_exe()?)
+        .args(["--ignored", "--exact", CASE, "--nocapture", "--test-threads=1"])
+        .env(CHILD, dir)
+        .status()?;
+    assert!(status.success(), "fresh GPU process failed: {status}");
+    let result: Value = serde_json::from_slice(&fs::read(dir.join("observed.json"))?)?;
+    let actual = result["ticks"].as_array().ok_or("missing child ticks")?;
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in expected.iter().zip(actual) {
+        assert_eq!(a, b, "uninterrupted and fresh-process states differ at tick {}", a["tick"]);
+    }
+    assert_eq!(json!(brains), result["brains"], "exact resident states changed after replay");
+    Ok(())
+}
