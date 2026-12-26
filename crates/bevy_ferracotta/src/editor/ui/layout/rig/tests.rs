@@ -131,6 +131,34 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     assert_ne!(after.design.rig.as_ref().unwrap().skin, skin);
     assert_eq!(after.design.source.as_ref().unwrap().colors, src.colors);
     after.validate().unwrap();
+    click(w, act(A::Mode(M::Finish)));
+    click(w, act(A::Mask(rigging::Scope::All)));
+    click(w, act(A::Material(Some(SurfaceTexture::Bark))));
+    click(w, act(A::Apply));
+    assert!(blueprint(w, actor).design.rig.as_ref().unwrap().surfaces.iter().all(|m| *m == Some(SurfaceTexture::Bark)));
+    click(w, act(A::Mode(M::Clips)));
+    click(w, act(A::Record));
+    click(w, act(A::Extend));
+    click(w, act(A::Record));
+    let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
+    assert_eq!(clip.keys.len(), 2);
+    click(w, act(A::StepKey(false)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
+    click(w, act(A::LoadPose));
+    assert!(w.get::<crate::runtime::RigPlayback>(actor).is_none());
+    click(w, act(A::Mode(M::Mesh)));
+    click(w, act(A::Gesture(G::Place(Primitive::Rod))));
+    click(w, act(A::Transform(1)));
+    click(w, act(A::Slide(F::Stretch(0))));
+    click(w, act(A::Transform(2)));
+    click(w, act(A::Center));
+    let n = blueprint(w, actor).design.source.as_ref().unwrap().vertices.len();
+    click(w, act(A::Mode(M::Reduce)));
+    click(w, act(A::Apply));
+    click(w, act(A::Confirm));
+    assert!(blueprint(w, actor).design.source.as_ref().unwrap().vertices.len() < n);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor).design.source.as_ref().unwrap().vertices.len(), n);
     click(w, act(A::Toggle));
     assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
     assert_eq!(w.get::<CreatureAnimationDriver>(actor).unwrap().paused, paused);
@@ -153,9 +181,13 @@ fn controls_are_visible_and_clickable_on_both_rails() {
             (M::Mesh, G::Place(Primitive::Rod)),
             (M::Weights, G::Move),
             (M::Pose, G::Move),
+            (M::Finish, G::Move),
+            (M::Clips, G::Move),
+            (M::Reduce, G::Move),
         ] {
             let mut state = w.resource_mut::<StudioState>();
             state.tools.rig.mode = mode;
+            state.tools.rig.tint = true;
             state.tools.rig.gesture = gesture;
             let cells = items(w, actor, size);
             let mut count = 0;

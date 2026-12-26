@@ -8,10 +8,12 @@ use std::sync::Arc;
 mod edit;
 mod inherit;
 mod motion;
-pub use edit::{apply, guide, Change, Primitive};
+mod poses;
+pub use edit::{apply, guide, Change, Mask, Primitive};
 pub(crate) use inherit::inherit;
 pub use motion::Transform;
 pub(crate) use motion::{Clip, Track};
+pub use poses::{PoseClip, PoseKey};
 
 type V = [f32; 3];
 type Q = [f32; 4];
@@ -100,11 +102,18 @@ pub struct Rig {
     pub bones: Vec<Bone>,
     /// Bend gestures and undo entries share vertex data until a brush or
     /// topology edit actually changes an influence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skin: Arc<Vec<Weights>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emission: Arc<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<PoseClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Arc<Vec<Option<crate::SurfaceTexture>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub procedural: bool,
 }
 
 impl Rig {
@@ -121,6 +130,13 @@ impl Rig {
             || self.emission.iter().any(|v| !v.is_finite() || *v < 0.)
         {
             return Err(format!("A rig needs 1–{MAX_BONES} bones and exactly one skin entry and pigment per vertex"));
+        }
+        if !self.surfaces.is_empty() && self.surfaces.len() != self.skin.len() {
+            return Err("Expected one finish per vertex".into());
+        }
+        let mut names = BTreeSet::new();
+        if self.animations.len() > 32 || self.animations.iter().any(|a| !a.valid(n) || !names.insert(&a.name)) {
+            return Err("Use up to 32 uniquely named clips, 1–64 bytes each, with up to 128 ordered keys per clip. Walk, Greet and Flex are reserved.".into());
         }
         let mut names = BTreeSet::new();
         for (i, b) in self.bones.iter().enumerate() {
@@ -205,6 +221,15 @@ impl Rig {
                 h.update(&x.to_le_bytes());
             }
         }
+        if self.procedural {
+            h.update(b"procedural_growth");
+        }
+        if !self.animations.is_empty() {
+            h.update(b"pose_keys");
+            for c in &self.animations {
+                c.hash(h);
+            }
+        }
         self.hash_skin(h);
         h.update(&(self.clips.len() as u32).to_le_bytes());
         for clip in &self.clips {
@@ -215,6 +240,12 @@ impl Rig {
     /// Only the vertex attributes require a different mesh. Rest pivots,
     /// hierarchy and bend angles are applied by the animation system.
     pub fn hash_skin(&self, h: &mut blake3::Hasher) {
+        if !self.surfaces.is_empty() {
+            h.update(b"rig_finishes");
+            for s in self.surfaces.iter() {
+                h.update(&[s.map_or(255, |v| v as u8)]);
+            }
+        }
         h.update(&(self.skin.len() as u32).to_le_bytes());
         for v in self.skin.iter() {
             for j in v.joints {

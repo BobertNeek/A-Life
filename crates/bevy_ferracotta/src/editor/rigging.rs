@@ -13,6 +13,9 @@ pub enum Mode {
     Mesh,
     Weights,
     Pose,
+    Finish,
+    Clips,
+    Reduce,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +41,12 @@ pub(super) enum Gesture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
     Name,
+    ClipName,
+    Seconds,
+    Retain,
+    Stretch(usize),
+    Turn(usize),
+    Channel(usize),
     Pivot(usize),
     Bend(usize),
     Radius,
@@ -54,6 +63,22 @@ pub(super) enum Field {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
+    Weld(bool),
+    Transform(usize),
+    Mask(Scope),
+    Material(Option<SurfaceTexture>),
+    Tint,
+    Coat,
+    Flood,
+    Record,
+    EraseKey,
+    LoadPose,
+    NewClip,
+    ShowPose,
+    Extend,
+    Play,
+    StepClip(bool),
+    StepKey(bool),
     Toggle,
     Bind(bool),
     New(Primitive),
@@ -76,13 +101,23 @@ pub(super) enum Action {
     Center,
 }
 
-pub(super) const PAGE: usize = 7;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    All,
+    Bone,
+    Shell,
+    Brush,
+}
+pub(super) const PAGE: usize = 6;
 
 pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
     let text = if bp.design.rig.is_none() {
         "Bind whole form captures the visible parts together.\nBind body only leaves the other parts separate.\nBall, Box and Rod start a fresh form."
     } else {
         match w.mode {
+            Mode::Clips=>"Save the current Pose at a time in seconds.\nScrub to preview. Load a key into Pose to edit its joints.\nRecord again to replace the key, or choose a different time.",
+            Mode::Finish=>"Choose a material or mix a pigment.\nDrag to brush, or fill one connected shell, a joint or the whole form.\nA bone mask follows its strongest influence on every shell.",
+            Mode::Reduce=>"Choose how much of the mesh to keep.\nSimplifying renumbers points and faces. Undo restores them.",
             Mode::Bones=>"Drag a joint to move its branch, or choose Pivot only.\nBranch adds a joint. Grow clay adds a joint and a sleeve.\nDrag from a parent twice to make two separate tips.\nReparent connects a joint to a different parent.",
             Mode::Pose=>"Choose X, Y or Z and scroll over a joint to bend it.\nDrag the ring for a continuous turn.\nPreview blends the resting shape into the pose.\nUse Local to isolate a joint or Hide to see the result.",
             Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nWarm areas follow it more than cool ones.\nSet Weight to zero to erase influence.\nChoose One point for individual vertices.",
@@ -119,6 +154,23 @@ pub(super) struct Workspace {
     pub page: usize,
     pub axis: usize,
     pub visibility: Visibility,
+    pub weld: bool,
+    pub transform: usize,
+    pub stretch: [f32; 3],
+    pub rotation: [f32; 3],
+    pub retain: f32,
+    pub channels: [u8; 3],
+    pub material: Option<SurfaceTexture>,
+    pub tint: bool,
+    pub coat: bool,
+    pub scope: Scope,
+    pub flood: bool,
+    pub shell: Option<usize>,
+    pub clip_name: String,
+    pub seconds: f32,
+    pub span: f32,
+    pub playing: bool,
+    pub preview_clip: bool,
     pub carry: bool,
     pub shape_center: [f32; 3],
     pub radius: f32,
@@ -154,6 +206,23 @@ impl Default for Workspace {
             page: 0,
             axis: 2,
             visibility: Visibility::All,
+            weld: false,
+            transform: 0,
+            stretch: [1.; 3],
+            rotation: [0.; 3],
+            retain: 0.42,
+            channels: [205, 128, 66],
+            material: Some(SurfaceTexture::Metal),
+            tint: false,
+            coat: true,
+            scope: Scope::Brush,
+            flood: false,
+            shell: None,
+            clip_name: String::new(),
+            seconds: 0.,
+            span: 1.,
+            playing: false,
+            preview_clip: false,
             carry: true,
             shape_center: [0.; 3],
             radius: 0.12,
@@ -182,6 +251,29 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    pub fn clip<'a>(&self, bp: &'a CreatureBlueprint) -> Option<&'a rig::PoseClip> {
+        bp.design.rig.as_ref()?.animations.iter().find(|c| c.name == self.clip_name)
+    }
+    pub fn timeline(&self, bp: &CreatureBlueprint) -> f32 {
+        self.clip(bp).map_or(1., |c| c.duration().ceil()).max(self.span)
+    }
+    fn finish(&self, bp: &CreatureBlueprint, index: usize) -> Option<Change> {
+        let mask = match self.scope {
+            Scope::Brush => rig::Mask::Brush,
+            Scope::Bone => rig::Mask::Bone(bp.design.rig.as_ref()?.bones.get(self.selected)?.name.clone()),
+            Scope::Shell => rig::Mask::Shell(self.shell.unwrap_or(index)),
+            Scope::All => rig::Mask::All,
+        };
+        let fill = self.flood && self.scope != Scope::Brush;
+        Some(Change::Finish {
+            mask,
+            vertex: (!fill).then_some(index),
+            radius: (!fill).then_some(self.brush()),
+            rgb: self.tint.then_some(self.channels),
+            surface: if self.coat { self.material } else { None },
+            strength: self.strength,
+        })
+    }
     pub fn cancel(&mut self) {
         self.drag = None;
         self.slider = None;
@@ -230,7 +322,10 @@ impl Workspace {
         self.wheel = None;
     }
     pub fn brush(&self) -> f32 {
-        if self.point && matches!(self.mode, Mode::Mesh | Mode::Weights) {
+        if self.point
+            && (matches!(self.mode, Mode::Mesh | Mode::Weights)
+                || self.mode == Mode::Finish && self.scope == Scope::Brush)
+        {
             0.
         } else {
             self.radius
@@ -239,7 +334,12 @@ impl Workspace {
     pub fn field_value(&self, bp: &CreatureBlueprint, f: Field) -> Option<f32> {
         let bone = || bp.design.rig.as_ref()?.bones.get(self.current(bp)?);
         Some(match f {
-            Field::Name => return None,
+            Field::Name | Field::ClipName => return None,
+            Field::Stretch(i) => self.stretch[i],
+            Field::Turn(i) => self.rotation[i],
+            Field::Retain => self.retain,
+            Field::Seconds => self.seconds,
+            Field::Channel(i) => self.channels[i] as f32,
             Field::Pivot(i) => bone()?.position[i],
             Field::Bend(i) => bone()?.flex[i],
             Field::VertexId => self.last.unwrap_or(0) as f32,
@@ -256,7 +356,11 @@ impl Workspace {
     }
     pub fn range(field: Field) -> (f32, f32) {
         match field {
-            Field::Bend(_) => (-180., 180.),
+            Field::Bend(_) | Field::Turn(_) => (-180., 180.),
+            Field::Channel(_) => (0., 255.),
+            Field::Retain => (0.05, 0.95),
+            Field::Seconds => (0., 60.),
+            Field::Stretch(_) => (0.05, 8.),
             Field::Pivot(_) | Field::Vertex(_) | Field::Center(_) => (-8., 8.),
             Field::VertexId | Field::FaceId => (0., (crate::ferracotta_core::MAX_SOURCE_VERTICES * 5) as f32),
             Field::Radius => (0., 2.),
@@ -321,6 +425,9 @@ impl Workspace {
         for (rgb, skin) in mesh.colors.iter_mut().zip(rig.skin.iter()) {
             *rgb = heat_color(skin.influence(self.selected as u16));
         }
+        if !rig.surfaces.is_empty() {
+            Arc::make_mut(v.design.rig.as_mut().unwrap()).surfaces = Arc::default();
+        }
         if !rig.emission.is_empty() {
             Arc::make_mut(v.design.rig.as_mut().unwrap()).emission = Arc::default();
         }
@@ -384,7 +491,20 @@ pub(super) fn change_field(
         return false;
     }
     match field {
-        Field::Name => return false,
+        Field::Name | Field::ClipName => return false,
+        Field::Stretch(i) => w.stretch[i] = value,
+        Field::Turn(i) => w.rotation[i] = value,
+        Field::Retain => w.retain = value,
+        Field::Channel(i) => {
+            w.channels[i] = value.round() as u8;
+            w.tint = true;
+        }
+        Field::Seconds => {
+            w.seconds = value;
+            w.span = w.span.max(value.ceil());
+            w.playing = false;
+            w.preview_clip = true;
+        }
         Field::VertexId | Field::FaceId => {
             let Some(s) = bp.blueprint.design.source.as_deref() else {
                 return false;
@@ -397,6 +517,9 @@ pub(super) fn change_field(
             }
             if field == Field::VertexId {
                 w.last = Some(value as usize);
+                if w.scope == Scope::Shell && (w.flood || w.shell.is_none()) {
+                    w.shell = w.last;
+                }
             } else {
                 w.last_face = Some(value as usize);
             }
@@ -494,12 +617,31 @@ pub(super) fn action(
             if let Some(pending) = w.prompt.take() {
                 edit = Some(pending);
                 w.select(0);
-                w.mode = Mode::Bones;
+                w.mode = if matches!(edit, Some(Change::Reduce { .. })) { Mode::Mesh } else { Mode::Bones };
+                w.last_face = None;
+                w.shell = None;
                 w.gesture = Gesture::Move;
                 w.last = None;
                 t.frame = true;
             } else if let Some(field) = w.field.take() {
-                if field.field == Field::Name {
+                if field.field == Field::ClipName {
+                    let name = field.buffer.trim();
+                    if name.is_empty()
+                        || name.len() > 64
+                        || ["walk", "greet", "flex"].iter().any(|n| n.eq_ignore_ascii_case(name))
+                    {
+                        t.notice = Some("Use 1–64 bytes. Walk, Greet and Flex are reserved.".into());
+                        w.field = Some(field);
+                        return;
+                    }
+                    if w.clip_name != name {
+                        w.seconds = 0.;
+                        w.span = 1.;
+                    }
+                    w.clip_name = name.into();
+                    w.preview_clip = false;
+                    w.playing = false;
+                } else if field.field == Field::Name {
                     if let Some(bone) = bone {
                         edit = Some(Change::Rename { bone: bone.name.clone(), name: field.buffer.trim().to_string() });
                     }
@@ -514,10 +656,120 @@ pub(super) fn action(
         }
         Action::Mode(mode) => {
             w.mode = mode;
+            w.playing = false;
+            w.preview_clip = false;
+            if mode == Mode::Clips && w.clip_name.is_empty() {
+                w.clip_name =
+                    rig.and_then(|r| r.animations.first()).map_or_else(|| "Clip 1".into(), |c| c.name.clone());
+            }
             w.gesture = Gesture::Move;
             w.field = None;
             w.prompt = None;
             driver.grip = if mode == Mode::Pose { w.grip } else { 0. };
+        }
+        Action::Weld(weld) => w.weld = weld,
+        Action::Transform(i) => w.transform = i,
+        Action::Mask(scope) => {
+            w.scope = scope;
+            w.shell = None;
+            w.flood = scope != Scope::Brush;
+        }
+        Action::Material(surface) => {
+            w.coat = true;
+            w.material = surface;
+            if surface.is_none() {
+                w.tint = false;
+            }
+        }
+        Action::Coat => {
+            w.coat = !w.coat;
+            if !w.coat {
+                w.tint = true;
+            }
+        }
+        Action::Tint => {
+            w.tint = !w.tint;
+            if !w.tint {
+                w.coat = true;
+            }
+        }
+        Action::Flood => w.flood = !w.flood,
+        Action::NewClip => {
+            let id = (1..)
+                .find(|i| !rig.is_some_and(|r| r.animations.iter().any(|c| c.name == format!("Clip {i}"))))
+                .unwrap();
+            w.field = Some(entry::TextEntry::selected(Field::ClipName, format!("Clip {id}")));
+            w.playing = false;
+            w.preview_clip = false;
+        }
+        Action::ShowPose => {
+            w.preview_clip = false;
+            w.playing = false;
+        }
+        Action::Extend => {
+            w.span = (w.timeline(&bp.blueprint) + 1.).min(60.);
+            w.seconds = w.span;
+            w.playing = false;
+            w.preview_clip = false;
+        }
+        Action::Play => {
+            if let Some(clip) = w.clip(&bp.blueprint) {
+                w.playing = !w.playing;
+                w.preview_clip = true;
+                if w.seconds >= clip.duration() {
+                    w.seconds = 0.;
+                }
+            } else {
+                t.notice = Some("Save a key first".into());
+            }
+        }
+        Action::StepClip(next) => {
+            if let Some(clips) = rig.map(|r| &r.animations).filter(|a| !a.is_empty()) {
+                let i = clips.iter().position(|c| c.name == w.clip_name);
+                let index =
+                    i.map_or(0, |i| if next { (i + 1) % clips.len() } else { (i + clips.len() - 1) % clips.len() });
+                w.clip_name = clips[index].name.clone();
+                w.span = 1.;
+                w.seconds = 0.;
+                w.preview_clip = true;
+                w.playing = false;
+            }
+        }
+        Action::StepKey(next) => {
+            if let Some(c) = w.clip(&bp.blueprint) {
+                let key = if next {
+                    c.keys.iter().find(|k| k.time > w.seconds).or(c.keys.first())
+                } else {
+                    c.keys.iter().rev().find(|k| k.time < w.seconds).or(c.keys.last())
+                };
+                if let Some(k) = key {
+                    w.seconds = k.time;
+                    w.preview_clip = true;
+                    w.playing = false;
+                }
+            }
+        }
+        Action::LoadPose | Action::Record | Action::EraseKey => {
+            w.playing = false;
+            let name = w.clip_name.clone();
+            let time = w.seconds;
+            edit = Some(match a {
+                Action::Record => {
+                    w.preview_clip = false;
+                    Change::Key { name, time }
+                }
+                Action::EraseKey => Change::DeleteKey { name, time },
+                _ => {
+                    if w.clip(&bp.blueprint).is_none() {
+                        t.notice = Some("Select a saved clip".into());
+                        return;
+                    }
+                    w.mode = Mode::Pose;
+                    w.grip = 1.;
+                    w.preview_clip = false;
+                    Change::Recall { name, time }
+                }
+            });
         }
         Action::Axis(axis) => w.axis = axis,
         Action::Show(visibility) => w.visibility = visibility,
@@ -542,7 +794,9 @@ pub(super) fn action(
             }
         }
         Action::Edit(field) => {
-            let text = if field == Field::Name {
+            let text = if field == Field::ClipName {
+                w.clip_name.clone()
+            } else if field == Field::Name {
                 bone.map(|b| b.name.clone()).unwrap_or_default()
             } else {
                 w.field_value(&bp.blueprint, field).unwrap_or_default().to_string()
@@ -567,22 +821,39 @@ pub(super) fn action(
         Action::Point => w.point = !w.point,
         Action::Center => {
             if let (Some(b), Gesture::Place(shape)) = (bone, w.gesture) {
-                edit = Some(Change::Shape { shape, bone: b.name.clone(), center: b.position, size: w.size });
+                edit = Some(Change::Shape {
+                    shape,
+                    bone: b.name.clone(),
+                    center: b.position,
+                    size: w.size,
+                    scale: w.stretch,
+                    rotation: w.rotation,
+                });
             }
         }
         Action::Apply => {
             let vertex = w.last.unwrap_or(0);
             let face = w.last_face.unwrap_or(0);
             edit = match (w.mode, w.gesture) {
+                (Mode::Reduce, _) => {
+                    w.prompt = Some(Change::Reduce { fraction: w.retain });
+                    None
+                }
+                (Mode::Finish, _) => w.finish(&bp.blueprint, vertex),
                 (Mode::Weights, _) => {
                     bone.map(|b| Change::Weight { vertex, bone: b.name.clone(), radius: w.brush(), value: w.weight })
                 }
                 (_, Gesture::Smooth) => Some(Change::Smooth { vertex, radius: w.brush(), strength: w.strength }),
                 (_, Gesture::Split) => Some(Change::Split { face }),
                 (_, Gesture::Extrude) => Some(Change::Extrude { face, distance: w.extrusion }),
-                (_, Gesture::Place(shape)) => {
-                    bone.map(|b| Change::Shape { shape, bone: b.name.clone(), center: w.shape_center, size: w.size })
-                }
+                (_, Gesture::Place(shape)) => bone.map(|b| Change::Shape {
+                    shape,
+                    bone: b.name.clone(),
+                    center: w.shape_center,
+                    size: w.size,
+                    scale: w.stretch,
+                    rotation: w.rotation,
+                }),
                 _ => None,
             }
         }
@@ -594,12 +865,49 @@ pub(super) fn action(
 
 pub(super) fn update(
     mut state: ResMut<StudioState>,
-    mut subject: Query<(&CreatureBlueprintComponent, &mut CreatureAnimationDriver), With<StudioCreatureRoot>>,
+    mut commands: Commands,
+    clock: Option<Res<Time>>,
+    mut subject: Query<
+        (Entity, &CreatureBlueprintComponent, &mut CreatureAnimationDriver, Option<&crate::runtime::RigPlayback>),
+        With<StudioCreatureRoot>,
+    >,
 ) {
+    let Ok((owner, bp, mut driver, playback)) = subject.single_mut() else {
+        return;
+    };
+    let visible = state.tools.rig.open
+        && state.active_tab == StudioTab::Sculpt
+        && !state.tools.gallery
+        && state.tools.import.is_none();
+    let w = &mut state.tools.rig;
+    if visible && w.mode == Mode::Clips {
+        if w.clip_name.is_empty() {
+            w.clip_name = bp
+                .blueprint
+                .design
+                .rig
+                .as_ref()
+                .and_then(|r| r.animations.first())
+                .map_or_else(|| "Clip 1".into(), |c| c.name.clone());
+            w.preview_clip = true;
+        }
+        if let Some(clip) = w.clip(&bp.blueprint).filter(|_| w.preview_clip) {
+            if w.playing {
+                w.seconds = (w.seconds + clock.as_ref().map_or(0., |t| t.delta_secs())).rem_euclid(clip.duration());
+            }
+            let next = crate::runtime::RigPlayback { name: clip.name.clone(), seconds: w.seconds };
+            if playback != Some(&next) {
+                commands.entity(owner).insert(next);
+            }
+        } else if playback.is_some() {
+            commands.entity(owner).remove::<crate::runtime::RigPlayback>();
+        }
+    } else if playback.is_some() {
+        commands.entity(owner).remove::<crate::runtime::RigPlayback>();
+    }
     if !state.tools.rig.open {
         return;
     }
-    let Ok((bp, mut driver)) = subject.single_mut() else { return };
     if state.active_tab != StudioTab::Sculpt || state.tools.gallery || state.tools.import.is_some() {
         state.tools.rig.close(&mut driver);
         return;
@@ -622,5 +930,9 @@ pub(super) fn update(
     w.heatmap(&bp.blueprint);
     driver.activity = AnimationActivity::Idle;
     driver.paused = true;
-    driver.grip = if w.mode == Mode::Pose { w.grip } else { 0. };
+    driver.grip = match w.mode {
+        Mode::Clips => 1.,
+        Mode::Pose => w.grip,
+        _ => 0.,
+    };
 }

@@ -98,9 +98,23 @@ ferracotta --open wave.png --rig-view pose
 ferracotta --open wave.png --export wave.glb
 ```
 
-Use `--rig-view joints|mesh|weights|pose` to open a panel directly. Add `--capture view.png` for a Studio screenshot. `--inspect` lists bone names, parents and pivots. Use `--export family.json` to inspect `design.source.vertices`, `design.source.triangles` and `design.rig.skin`. Indices start at zero. Joint positions are absolute rest coordinates in metres. Local `flex` angles use degrees. A rig can contain 256 joints, including its root.
+Use `--rig-view joints|mesh|weights|pose|finish|reduce|clips` to open a panel directly. Add `--capture view.png` for a Studio screenshot. `--inspect` lists bone names, parents and pivots. Use `--export family.json` to inspect `design.source.vertices`, `design.source.triangles` and `design.rig.skin`. Indices start at zero. Joint positions are absolute rest coordinates in metres. Local `flex` angles use degrees. A rig can contain 256 joints, including its root.
 
 For a new branch, use `{"op":"rig","edit":{"op":"add","parent":"Root","name":"Tip","position":[0.65,0.9,0],"radius":0.1,"grow":true}}` after `new` or `bind`. An ordinary branch transfers influence from a nearby connected patch of the parent. A radius of zero adds a pivot you can paint by hand. On a brush operation, a zero radius affects one vertex. `move` carries descendants and clay by default. Set `"carry":false` to move just the pivot.
+
+**Joints and Mesh.** Choose Grow clay and Weld to stitch a branch into a closed parent surface. Drag past the skin. Separate keeps its own sleeve. Scripts set `"grow":true,"weld":true` on `add`. In Mesh, select a shape and use Place, Scale and Turn before placing it. `shape` accepts a local `scale` per axis (0.05 to 8) and XYZ `rotation` in degrees (−180 to 180).
+
+**Finish.** Pick a joint, a connected shell, the entire mesh or a free brush. Toggle Fill to brush inside a region. Colour blends pigment at the selected opacity. Material assigns the chosen surface. Clear finish restores the coat material. In an edit program, wrap each of the following in `{"op":"rig","edit": ... }`.
+
+```json
+{"op":"finish","mask":{"bone":"Tip"},"surface":"metal","rgb":[194,135,55]}
+```
+
+Use `{"shell":7}` for the shell containing vertex 7, or `"all"` for the whole mesh. Add `"vertex":12,"radius":0.2` to brush within a mask. The `"brush"` mask requires a vertex. Omit both surface and rgb to clear a material. Strength ranges from 0 to 1 and affects colour.
+
+**Clips.** Bend the joints in Pose, then open Clips and save a key. Set a new time, adjust the pose and save again. Play or drag Time to preview. Edit pose brings a sampled frame back to Pose. Use New clip to record another motion. In scripts, set `flex` angles then use `{"op":"key","name":"Point","time":0.5}`. Use `recall` to sample or `delete_key` to remove a key with the same fields. Saving again at a time replaces its key. Deleting the last key removes the clip. Each rig can hold 32 named clips of up to 128 keys between 0 and 60 seconds. Walk, Greet and Flex are reserved. GLB exports include the clips.
+
+**Simplify mesh.** Use `{"op":"reduce","fraction":0.42}` to aim for 42% of the original triangles. Boundaries, material changes and strong weight changes may keep extra faces. Inspect vertex and triangle numbers again before the next edit. Use Apply to all ages (or `"regenerate":true` on an adult edit program) to propagate the result. Binding preserves procedural growth for procedural bodies. Family files share identical data inside one document, so load the entire family before extracting a stage.
 
 Breeding blends pivots, bends, vertex positions, pigments and weights when the rest cage, triangle order, joint names and parent indices agree. Different topologies inherit one complete rig and its matching mesh. A single rigged parent supplies the rig. Qualia applies these rules to each life stage as an appearance trait, separate from the simulation genome.
 

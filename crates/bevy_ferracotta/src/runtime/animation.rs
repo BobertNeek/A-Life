@@ -90,6 +90,7 @@ type AnimatedRoot<'a> = (
     Ref<'a, GlobalTransform>,
     Option<Ref<'a, CreatureGround>>,
     Option<&'a PlacementPreview>,
+    Option<&'a RigPlayback>,
 );
 
 pub(super) fn animate_creatures(
@@ -98,7 +99,7 @@ pub(super) fn animate_creatures(
     mut transforms: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs().min(0.08);
-    for (bp, mut driver, mut rig, world, ground, preview) in &mut roots {
+    for (bp, mut driver, mut rig, world, ground, preview, playback) in &mut roots {
         if !driver.time_sec.is_finite() {
             driver.time_sec = 0.;
         }
@@ -113,7 +114,8 @@ pub(super) fn animate_creatures(
             }
         }
         let target: f32 = if driver.activity == AnimationActivity::Sleeping { 1. } else { 0. };
-        if rig.sleep == target
+        if playback.is_none()
+            && rig.sleep == target
             && rig.last_driver.as_ref() == Some(&*driver)
             && rig.had_ground == ground.is_some()
             && !ground.as_ref().is_some_and(|g| g.is_changed() || world.is_changed())
@@ -176,7 +178,7 @@ pub(super) fn animate_creatures(
                 } else if matches!(key, PartKey::Body) {
                     // Welded selections already use these exact same joints.
                     if let Some(rig) = &bp.design.rig {
-                        skin.authored(rig, &driver, &mut transforms);
+                        skin.authored(rig, &driver, playback, &mut transforms);
                     } else {
                         skin.spine(&pose, &mut transforms);
                         skin.pivots(&pose, &mut transforms);
@@ -236,7 +238,7 @@ pub(super) fn animate_creatures(
             }
         }
         rig.last_pose = Some(pose);
-        rig.last_driver = Some(driver.clone());
+        rig.last_driver = playback.is_none().then(|| driver.clone());
         rig.had_ground = ground.is_some();
     }
 }

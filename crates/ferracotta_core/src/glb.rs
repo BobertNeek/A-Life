@@ -56,6 +56,7 @@ struct Scene {
     parents: Vec<Option<usize>>,
     pieces: Vec<Value>,
     materials: Vec<Value>,
+    surface_mask: std::sync::Arc<Vec<Option<SurfaceTexture>>>,
     // Stop before encoding when the Studio requests editable bind geometry.
     capture: Option<(SourceMesh, rig::Rig)>,
 }
@@ -147,6 +148,11 @@ impl Scene {
             }
             let start = mesh.vertices.len() as u32;
             mesh.vertices.extend(m.positions);
+            if start > 0 {
+                let finishes = std::sync::Arc::make_mut(&mut rig.surfaces);
+                finishes.resize(start as usize, None);
+                finishes.resize(mesh.vertices.len(), Some(surface));
+            }
             mesh.colors.extend(m.colors.iter().map(|c| std::array::from_fn(|i| (c[i] * 255.).round() as u8)));
             mesh.triangles.extend(m.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| start + i)));
             std::sync::Arc::make_mut(&mut rig.skin).extend(
@@ -180,34 +186,40 @@ impl Scene {
         for attribute in [pos, norm, color, js, ws] {
             b.target(attribute, ARRAY_BUFFER);
         }
-        let rough = if gloss {
-            0.15
-        } else {
-            match surface {
-                SurfaceTexture::Metal => 0.31,
-                SurfaceTexture::Slime => 0.19,
-                SurfaceTexture::Crystal => 0.23,
-                SurfaceTexture::Chitin => 0.36,
-                SurfaceTexture::Scales => 0.51,
-                SurfaceTexture::Fur | SurfaceTexture::Woolly => 0.94,
-                _ => 0.67,
+        let rough = |surface| {
+            if gloss {
+                0.15
+            } else {
+                match surface {
+                    SurfaceTexture::Metal => 0.31,
+                    SurfaceTexture::Slime => 0.19,
+                    SurfaceTexture::Crystal => 0.23,
+                    SurfaceTexture::Chitin => 0.36,
+                    SurfaceTexture::Scales => 0.51,
+                    SurfaceTexture::Fur | SurfaceTexture::Woolly => 0.94,
+                    _ => 0.67,
+                }
             }
         };
         // glTF has no vertex emissive channel. Share every vertex accessor
         // and partition just the index stream so a kiln keeps a cold frame,
         // embers, fire and bright cores, even in a generic Blender import.
-        let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        if m.emission.is_empty() {
-            groups[0] = m.indices;
-        } else {
-            for tri in m.indices.as_chunks::<3>().0 {
+        let mut groups = std::collections::BTreeMap::<(SurfaceTexture, usize), Vec<u32>>::new();
+        let finishes = std::mem::take(&mut self.surface_mask);
+        for tri in m.indices.as_chunks::<3>().0 {
+            let local = tri.map(|i| finishes.get(i as usize).copied().flatten().unwrap_or(surface));
+            let material = if local[1] == local[2] { local[1] } else { local[0] };
+            let band = if m.emission.is_empty() {
+                0
+            } else {
                 let heat = tri.iter().map(|&i| m.emission[i as usize]).sum::<f32>() / 3.;
-                let band = [0.11, 1.54, 3.06].partition_point(|&k| heat >= k);
-                groups[band].extend_from_slice(tri);
-            }
+                [0.11, 1.54, 3.06].partition_point(|&k| heat >= k)
+            };
+            groups.entry((material, band)).or_default().extend_from_slice(tri);
         }
-        let mut primitives = vec![];
-        for (band, indices) in groups.into_iter().enumerate().filter(|(_, g)| !g.is_empty()) {
+        let mut primitives = Vec::new();
+        for ((surface, band), indices) in groups {
+            let rough = rough(surface);
             let tris = b.append(indices.len(), "SCALAR", U32, indices.into_iter().flat_map(u32::to_le_bytes));
             b.target(tris, ELEMENT_ARRAY_BUFFER);
             let index = self.materials.len();
@@ -392,6 +404,9 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
             sdf.bind_collars(&mut body);
         }
         let map = if authored.is_empty() { &body_map } else { &authored };
+        if let Some(rig) = &bp.design.rig {
+            scene.surface_mask = rig.surfaces.clone();
+        }
         scene.piece("Body", body, map, bp.coat.surface, false)?;
     }
     for ((name, mesh, finish), bones) in shapes.into_iter().zip(&limb_bones) {
@@ -515,7 +530,60 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
     if bp.design.rig.as_ref().is_some_and(|r| r.bones.iter().any(|b| b.flex != [0.; 3])) {
         clips.push(rig.sample(&mut scene, bp, "Flex", AnimationActivity::Interacting, 0., 1.));
     }
+    if let Some(r) = &bp.design.rig {
+        for clip in &r.animations {
+            clips.push(encode_pose(&mut scene, &authored, clip));
+        }
+    }
     Ok((scene, clips))
+}
+
+// Preserve the exact key times. Split long Euler arcs so glTF shortest-arc
+// quaternion interpolation cannot reverse an artist's intended turn.
+fn encode_pose(scene: &mut Scene, bones: &[usize], clip: &rig::PoseClip) -> Value {
+    let mut times = vec![0.];
+    let mut prior = clip.sample(0.);
+    for key in &clip.keys {
+        if key.time == 0. {
+            continue;
+        }
+        let start = *times.last().unwrap();
+        let delta =
+            key.angles.iter().flatten().zip(prior.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
+        let steps = ((delta / 12.).ceil() as usize).max(1);
+        for i in 1..steps {
+            let t = lerp(start, key.time, i as f32 / steps as f32);
+            if t > *times.last().unwrap() && t < key.time {
+                times.push(t);
+            }
+        }
+        times.push(key.time);
+        prior.clone_from(&key.angles);
+    }
+    if *times.last().unwrap() < clip.duration() {
+        times.push(clip.duration());
+    }
+    let mut tracks = vec![Vec::<[f32; 4]>::new(); bones.len()];
+    for &time in &times {
+        for (track, angle) in tracks.iter_mut().zip(clip.sample(time)) {
+            let mut q = quat_from_euler_xyz(angle.map(f32::to_radians));
+            if track.last().is_some_and(|v| v.iter().zip(q).map(|(x, y)| x * y).sum::<f32>() < 0.) {
+                q = q.map(|v| -v);
+            }
+            track.push(q);
+        }
+    }
+    let input = scene.bin.floats(&times.into_iter().map(|t| [t]).collect::<Vec<_>>(), "SCALAR");
+    scene.bin.accessors[input]["min"] = json!([0.]);
+    scene.bin.accessors[input]["max"] = json!([clip.duration()]);
+    let mut samplers = vec![];
+    let mut channels = vec![];
+    for (&node, track) in bones.iter().zip(&tracks) {
+        let output = scene.bin.floats(track, "VEC4");
+        channels.push(json!({"sampler":samplers.len(),"target":{"node":node,"path":"rotation"}}));
+        samplers.push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
+    }
+    json!({"name":clip.name,"samplers":samplers,"channels":channels})
 }
 
 struct Motion<'a> {

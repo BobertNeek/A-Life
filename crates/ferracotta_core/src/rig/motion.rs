@@ -149,9 +149,24 @@ impl Rig {
             return Vec::new();
         }
         let Ok(order) = self.order() else { return Vec::new() };
-        let mut out = self.locals(rest, activity, time, flex);
-        for &i in &order {
-            if let Some(parent) = self.bones[i].parent {
+        let out = self.locals(rest, activity, time, flex);
+        Self::globalize(rest, &self.bones, &order, out)
+    }
+    pub fn clip_palette(&self, rest: &[V], name: &str, time: f32) -> Option<Vec<Transform>> {
+        if rest.len() != self.bones.len() || !time.is_finite() {
+            return None;
+        }
+        let clip = self.animations.iter().find(|c| c.name == name)?;
+        let order = self.order().ok()?;
+        let mut out = self.locals(rest, AnimationActivity::Idle, 0., 0.);
+        for (p, v) in out.iter_mut().zip(clip.sample(time)) {
+            p.rotation = quat_from_euler_xyz(v.map(f32::to_radians));
+        }
+        Some(Self::globalize(rest, &self.bones, &order, out))
+    }
+    fn globalize(rest: &[V], bones: &[Bone], order: &[usize], mut out: Vec<Transform>) -> Vec<Transform> {
+        for &i in order {
+            if let Some(parent) = bones[i].parent {
                 let p = out[parent as usize];
                 out[i].translation = p.point(out[i].translation);
                 out[i].rotation = quat_normalize(quat_mul(p.rotation, out[i].rotation));

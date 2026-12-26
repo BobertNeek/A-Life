@@ -236,3 +236,127 @@ fn primitive_faces_point_out_and_add_uses_auto_weights() {
         assert_eq!(bp.design.rig.as_ref().unwrap().skin[0].influence(1), 1.);
     }
 }
+
+#[test]
+fn binding_preserves_growth_and_reopens_shared_and_edited_stages() {
+    let mut bp = CreatureBlueprint::preset_biped();
+    let original = bp.clone();
+    apply(&mut bp, json!([{"op":"bind"}]));
+    for form in [CreatureFormId::Baby, CreatureFormId::Pregnant] {
+        let expected = original.generate_form(form);
+        let grown = bp.generate_form(form);
+        assert_eq!(grown.core, expected.core);
+        assert_eq!(grown.base_adult_from_form(form).core, expected.base_adult_from_form(form).core);
+    }
+    bp.auto_generate_variants();
+    let json = bp.to_json_pretty().unwrap();
+    assert_eq!(json.matches("\"triangles\"").count(), 1);
+    let mut opened = CreatureBlueprint::from_json(&json).unwrap();
+    assert_eq!(opened, bp);
+    let baby = &mut opened.variants.as_mut().unwrap().baby;
+    assert!(std::sync::Arc::ptr_eq(opened.design.rig.as_ref().unwrap(), baby.design.rig.as_ref().unwrap()));
+    let name = baby.design.rig.as_ref().unwrap().bones[0].name.clone();
+    rig::apply(baby, &Change::Flex { bone: name, degrees: [10., 0., 0.] }).unwrap();
+    let json = opened.to_json_pretty().unwrap();
+    assert_eq!(json.matches("\"skin\"").count(), 1);
+    assert_eq!(CreatureBlueprint::from_json(&json).unwrap(), opened);
+    let mut v: Value = serde_json::from_str(&json).unwrap();
+    v["shared_from_adult"][0] = json!(255);
+    assert!(serde_json::from_value::<CreatureBlueprint>(v).is_err());
+}
+fn closed_mesh(bp: &CreatureBlueprint) {
+    let s = bp.design.source.as_ref().unwrap();
+    let mut edges = std::collections::BTreeMap::new();
+    for &[a, b, c] in &s.triangles {
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            assert!(edges.insert((i, j), ()).is_none(), "duplicate edge {i} {j}");
+        }
+    }
+    for &(i, j) in edges.keys() {
+        assert!(edges.contains_key(&(j, i)), "boundary {i} {j}");
+    }
+    assert_eq!(s.vertices.len() + s.triangles.len(), edges.len() / 2 + 2);
+}
+#[test]
+fn welded_branch_is_closed_before_and_after_simplification() {
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(
+        &mut bp,
+        json!([{"op":"new","shape":"ball"},{"op":"add","name":"Tip","parent":"Root","position":[0,1.42,0],"radius":0.14,"grow":true,"weld":true}]),
+    );
+    closed_mesh(&bp);
+    let n = bp.design.source.as_ref().unwrap().triangles.len();
+    apply(&mut bp, json!([{"op":"reduce","fraction":0.55}]));
+    closed_mesh(&bp);
+    assert!(bp.design.source.as_ref().unwrap().triangles.len() < n);
+    assert!(bp.design.rig.as_ref().unwrap().skin.iter().any(|w| w.influence(1) > 0.9));
+}
+#[test]
+fn mask_transforms_and_named_keys_survive_export() {
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(
+        &mut bp,
+        json!([{"op":"new","shape":"box"},{"op":"add","name":"Leaf","parent":"Root","position":[0,1,0],"radius":0}]),
+    );
+    let base = bp.design.source.as_ref().unwrap().vertices.len();
+    apply(
+        &mut bp,
+        json!([
+          {"op":"shape","bone":"Leaf","shape":"box","center":[0,1,0],"size":0.2,"scale":[3,1,1],"rotation":[0,0,90]},
+          {"op":"finish","mask":{"bone":"Leaf"},"surface":"metal","rgb":[12,42,96]},
+          {"op":"finish","mask":{"shell":0},"surface":"bark"},
+
+          {"op":"key","name":"Wave","time":0},
+          {"op":"flex","bone":"Leaf","degrees":[0,0,80]},
+          {"op":"key","name":"Wave","time":1},
+          {"op":"recall","name":"Wave","time":0.5},
+          {"op":"key","name":"Curl","time":1}
+        ]),
+    );
+    let wrong =
+        serde_json::from_value(json!({"op":"finish","mask":{"shell":0},"vertex":base,"rgb":[252,52,10]})).unwrap();
+    assert!(rig::apply(&mut bp, &wrong).is_err());
+    let source = bp.design.source.as_ref().unwrap();
+    let r = bp.design.rig.as_ref().unwrap();
+    assert_eq!(r.bones[1].flex, [0., 0., 40.]);
+    assert_eq!(r.surfaces[0], Some(SurfaceTexture::Bark));
+    assert_eq!(r.surfaces[base], Some(SurfaceTexture::Metal));
+    assert_eq!(source.colors[base], [12, 42, 96]);
+    let width = |i: usize| {
+        source.vertices[base..].iter().map(|p| p[i]).fold(f32::NEG_INFINITY, f32::max)
+            - source.vertices[base..].iter().map(|p| p[i]).fold(f32::INFINITY, f32::min)
+    };
+    assert!((width(1) / width(0) - 3.).abs() < 0.001);
+    let doc = header(&bp);
+    assert!(doc["meshes"][0]["primitives"].as_array().unwrap().len() >= 2);
+    for name in ["Wave", "Curl"] {
+        assert!(doc["animations"].as_array().unwrap().iter().any(|c| c["name"] == name));
+    }
+    apply(&mut bp, json!([{"op":"delete_key","name":"Curl","time":1}]));
+    assert_eq!(bp.design.rig.as_ref().unwrap().animations.len(), 1);
+}
+
+#[test]
+fn malformed_edits_report_valid_bounds_and_part_segment_count() {
+    let mut bp = CreatureBlueprint::preset_biped();
+    let limb = bp.attachments.iter_mut().find(|a| a.limb_chain.is_some()).unwrap();
+    let n = limb.limb_chain.as_ref().unwrap().segments.len();
+    let id = limb.id;
+    limb.design.joint_directions = vec![[1., 0., 0.]; n + 1];
+    let error = bp.validate().unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("expected {n} unit vectors")) && error.contains(&format!("got {}", n + 1)),
+        "{error}"
+    );
+    let mut bp = CreatureBlueprint::preset_biped();
+    for op in [
+        json!({"op":"joint","target":id,"index":99,"delta":[0,0,0]}),
+        json!({"op":"segment","target":id,"index":99,"length":0.3}),
+    ] {
+        let recipe = json!({"version":1,"operations":[op]}).to_string();
+        let message = edit::apply(&bp, recipe.as_bytes(), |_| Err("unused".into())).err().unwrap().to_string();
+        assert!(message.contains(&format!("{n} segments")) && message.contains("got 99"), "{message}");
+    }
+    bp.attachments[0].scale = [10.; 3];
+    assert!(bp.validate().unwrap_err().to_string().contains("0.15 to 4"));
+}

@@ -175,6 +175,12 @@ fn stroke(
 ) -> bool {
     let w = &t.rig;
     let radius = w.brush();
+    if w.mode == Mode::Finish {
+        let Some(change) = w.finish(&bp.blueprint, v) else {
+            return false;
+        };
+        return commit(t, history, bp, change, first);
+    }
     let edit = if w.mode == Mode::Weights {
         let Some(b) = bp.blueprint.design.rig.as_ref().and_then(|r| r.bones.get(w.selected)) else {
             return false;
@@ -202,7 +208,7 @@ pub(in crate::editor) fn input(
     w.hover = None;
     w.vertex = None;
     w.face = None;
-    if w.prompt.is_some() || w.field.is_some() || w.slider.is_some() {
+    if matches!(w.mode, Mode::Clips | Mode::Reduce) || w.prompt.is_some() || w.field.is_some() || w.slider.is_some() {
         return;
     }
     let Some(frame) = Frame::new(cam, view, &bp.blueprint, driver) else {
@@ -272,13 +278,23 @@ pub(in crate::editor) fn input(
                     Kind::Shift { bone: b.name.clone(), p, dx, dy }
                 }
             }
-            Mode::Mesh | Mode::Weights => {
+            Mode::Clips | Mode::Reduce => return,
+            Mode::Mesh | Mode::Weights | Mode::Finish => {
                 let Some((vertex, face)) = w.vertex.zip(w.face) else {
                     return;
                 };
                 w.last = Some(vertex);
                 w.last_face = Some(face);
-                if w.mode == Mode::Weights || w.gesture == Gesture::Smooth {
+                if w.mode == Mode::Finish {
+                    if w.scope == Scope::Shell && (w.flood || w.shell.is_none()) {
+                        w.shell = Some(vertex);
+                    }
+                    if w.flood && w.scope != Scope::Brush {
+                        stroke(t, history, bp, vertex, true);
+                        return;
+                    }
+                }
+                if matches!(w.mode, Mode::Weights | Mode::Finish) || w.gesture == Gesture::Smooth {
                     let initial = bp.blueprint.clone();
                     let moved = stroke(t, history, bp, vertex, true);
                     t.rig.drag = Some(Drag { initial, start, moved, kind: Kind::Brush { last: vertex } });
@@ -293,6 +309,8 @@ pub(in crate::editor) fn input(
                         bone: rig.bones[w.selected].name.clone(),
                         center: p.to_array(),
                         size: w.size,
+                        scale: w.stretch,
+                        rotation: w.rotation,
                     }),
                     _ => None,
                 };
@@ -332,6 +350,7 @@ pub(in crate::editor) fn input(
                         position: end.to_array(),
                         radius: w.radius,
                         grow: *grow,
+                        weld: *grow && w.weld,
                     };
                     let next = rig.bones.len();
                     if commit(t, history, bp, change, true) {
@@ -433,7 +452,7 @@ pub(in crate::editor) fn draw(
     let Some(rig) = &bp.design.rig else {
         return;
     };
-    if w.prompt.is_some() || w.selected >= rig.bones.len() {
+    if matches!(w.mode, Mode::Clips | Mode::Reduce) || w.prompt.is_some() || w.selected >= rig.bones.len() {
         return;
     }
     let amber = Color::srgb(1., 0.68, 0.20);
@@ -497,8 +516,8 @@ pub(in crate::editor) fn draw(
             }
         }
     }
-    if let Some(p) =
-        pos(w.selected).filter(|_| w.mode == Mode::Weights || (w.mode != Mode::Mesh && w.shown(rig, w.selected)))
+    if let Some(p) = pos(w.selected)
+        .filter(|_| w.mode == Mode::Weights || (matches!(w.mode, Mode::Bones | Mode::Pose) && w.shown(rig, w.selected)))
     {
         marker(g, p, 7.5, amber);
         if w.mode == Mode::Pose {
@@ -518,7 +537,7 @@ pub(in crate::editor) fn draw(
             marker(g, on(angle, RING), 6.5, Color::WHITE);
         }
     }
-    if matches!(w.mode, Mode::Weights | Mode::Mesh) {
+    if matches!(w.mode, Mode::Weights | Mode::Mesh | Mode::Finish) {
         if let Some((geo, vertex)) = w.geometry.as_ref().zip(w.vertex) {
             let Some(&v) = geo.points.get(vertex) else {
                 return;

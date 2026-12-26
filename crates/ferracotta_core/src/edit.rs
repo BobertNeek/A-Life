@@ -344,6 +344,12 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                     .find(|l| l.attachment_id == id && l.mirrored == mirrored)
                     .ok_or("No limb on that side")?;
                 let part = self.bp.attachments.iter_mut().find(|a| a.id == id).ok_or("Missing limb")?;
+                let count = limb.joints.len().saturating_sub(1);
+                if !(1..=count).contains(&index) {
+                    return Err(format!(
+                        "Attachment {id} has {count} segments. Expected joint 1 through {count}, got {index}"
+                    ));
+                }
                 *part = part.with_joint_offset(limb, index, delta)?;
                 if delta != [0.; 3] {
                     self.changed.insert(id);
@@ -351,14 +357,15 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             }
             Edit::Segment { target, index, length, start_radius, end_radius } => {
                 let id = self.id(target)?;
-                let seg = self
+                let chain = self
                     .bp
                     .attachments
                     .iter_mut()
                     .find(|a| a.id == id)
                     .and_then(|a| a.limb_chain.as_mut())
-                    .and_then(|c| c.segments.get_mut(index))
-                    .ok_or("Missing limb segment")?;
+                    .ok_or_else(|| format!("Attachment {id} has no limb segments"))?;
+                let count = chain.segments.len();
+                let seg = chain.segments.get_mut(index).ok_or_else(||format!("Attachment {id} has {count} segments. Expected a zero-based segment index below {count}, got {index}"))?;
                 set(&mut seg.length, length);
                 set(&mut seg.start_radius, start_radius);
                 set(&mut seg.end_radius, end_radius);

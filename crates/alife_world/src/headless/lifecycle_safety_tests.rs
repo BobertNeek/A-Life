@@ -29,8 +29,24 @@ fn studio_rig_survives_firing_save_and_a_second_generation_without_genome_edits(
     let mut form = CreatureBlueprint::preset_blank();
     for edit in [
         Change::New { shape: Primitive::Ball },
-        Change::Add { name: "Fin".into(), parent: "Root".into(), position: [0.55, 0.78, 0.], grow: true, radius: 0.1 },
+        Change::Add {
+            name: "Fin".into(),
+            parent: "Root".into(),
+            position: [0.55, 0.78, 0.],
+            grow: true,
+            weld: true,
+            radius: 0.1,
+        },
         Change::Flex { bone: "Fin".into(), degrees: [0., 0., 30.] },
+        Change::Finish {
+            mask: ferracotta_core::rig::Mask::Bone("Fin".into()),
+            vertex: None,
+            radius: None,
+            surface: Some(ferracotta_core::SurfaceTexture::Metal),
+            rgb: Some([170, 105, 40]),
+            strength: 1.,
+        },
+        Change::Key { name: "Sway".into(), time: 0.5 },
     ] {
         apply(&mut form, &edit).unwrap();
     }
@@ -61,6 +77,9 @@ fn studio_rig_survives_firing_save_and_a_second_generation_without_genome_edits(
     for age in [inherited, &*inherited.variants.as_ref().unwrap().baby] {
         let rig = age.design.rig.as_deref().unwrap();
         assert_eq!(rig.bones[1].name, "Fin");
+        assert!(rig.surfaces.contains(&Some(ferracotta_core::SurfaceTexture::Metal)));
+        assert_eq!(rig.animations[0].name, "Sway");
+        assert_eq!(rig.animations[0].keys[0].angles[1][2], 30.);
         assert_eq!(rig.bones[1].parent, Some(0));
         assert!(rig.bones[1].flex[2] > 30. && rig.bones[1].flex[2] < 80.);
         assert_eq!(rig.skin.len(), age.design.source.as_ref().unwrap().vertices.len());

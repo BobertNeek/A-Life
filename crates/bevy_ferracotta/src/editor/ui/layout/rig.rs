@@ -3,6 +3,7 @@ use super::*;
 use ferracotta_core::rig::{Change, Primitive};
 use rigging::{Action as A, Field as F, Gesture as G, Mode as M, Workspace, PAGE};
 
+mod detail;
 #[cfg(test)]
 mod tests;
 
@@ -88,8 +89,11 @@ impl Pane<'_> {
     fn meter(&mut self, y: f32, field: F, name: &str) {
         let v = self.w.field_value(self.bp, field).unwrap_or_default();
         let text = match field {
-            F::Bend(_) => format!("{name}   {v:.1}°"),
-            F::Grip | F::Weight | F::Strength => format!("{name}   {:.0}%", v * 100.),
+            F::Seconds => format!("{name}   {v:.3} s"),
+            F::Channel(_) => format!("{name}   {v:.0}"),
+            F::Stretch(_) => format!("{name}   {v:.2}×"),
+            F::Bend(_) | F::Turn(_) => format!("{name}   {v:.1}°"),
+            F::Retain | F::Grip | F::Weight | F::Strength => format!("{name}   {:.0}%", v * 100.),
             _ => format!("{name}   {v:.3} m"),
         };
         self.l.add(
@@ -98,7 +102,11 @@ impl Pane<'_> {
             184.,
             43.,
             Shape::Tile,
-            Art::Meter(text, (1000. * Workspace::fraction(field, v)) as u16),
+            Art::Meter(
+                text,
+                (1000. * if field == F::Seconds { v / self.w.timeline(self.bp) } else { Workspace::fraction(field, v) })
+                    as u16,
+            ),
             act(A::Slide(field)),
             format!("Drag to change {name}"),
             false,
@@ -175,15 +183,16 @@ impl Pane<'_> {
         );
         if matches!(w.gesture, G::Grow | G::Branch) {
             self.meter(177., F::Radius, if w.gesture == G::Grow { "Thickness" } else { "Influence" });
-            caption(
-                self.l,
-                self.x,
-                self.y + 232.,
-                232.,
-                83.,
-                "Drag from a joint",
-                "Release at the new pivot. Drag from the same parent to start another branch.",
-            );
+            caption(self.l, self.x, self.y + 225., 232., 57., "Drag from a joint", "Release at the new pivot.");
+            if w.gesture == G::Grow {
+                self.pair(
+                    286.,
+                    [
+                        ("Weld", A::Weld(true), "Open the parent surface and stitch the new branch to it", w.weld),
+                        ("Separate", A::Weld(false), "Grow a separate rounded shell", !w.weld),
+                    ],
+                );
+            }
             self.row(334., choice("move", "Move joints"), A::Gesture(G::Move), "Finish adding branches", false);
         } else {
             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -357,26 +366,40 @@ impl Pane<'_> {
                 );
             }
             G::Place(_) => {
-                self.meter(178., F::Size, "Size");
-                for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
-                    self.meter(228. + axis as f32 * 50., F::Center(axis), label);
+                self.meter(169., F::Size, "Size");
+                for (i, name) in ["Place", "Scale", "Turn"].into_iter().enumerate() {
+                    self.l.add(
+                        self.x + 79. * i as f32,
+                        self.y + 219.,
+                        74.,
+                        39.,
+                        Shape::Tile,
+                        Art::Label(name.into()),
+                        act(A::Transform(i)),
+                        ["Position in metres", "Stretch along each local axis", "Rotate around the centre in degrees"]
+                            [i],
+                        w.transform == i,
+                    );
+                }
+                for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    self.meter(
+                        265. + i as f32 * 48.,
+                        match w.transform {
+                            1 => F::Stretch(i),
+                            2 => F::Turn(i),
+                            _ => F::Center(i),
+                        },
+                        label,
+                    );
                 }
                 self.pair(
-                    382.,
+                    411.,
                     [
                         ("Place here", A::Apply, "Use the coordinates above", false),
                         ("On joint", A::Center, "Centre on the selected joint", false),
                     ],
                 );
-                caption(
-                    self.l,
-                    self.x,
-                    self.y + 430.,
-                    232.,
-                    82.,
-                    "Add clay",
-                    "Or click the surface to place a shape that follows this joint.",
-                );
+                caption(self.l, self.x, self.y + 456., 232., 62., "Add clay", "Or click on the model.");
             }
             _ => {
                 self.meter(172., F::Radius, if w.point { "Brush off" } else { "Radius" });
@@ -420,6 +443,8 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             ("morph", "Mesh", M::Mesh, "Shape the surface"),
             ("brush", "Weights", M::Weights, "Control which joints move the clay"),
             ("rotate", "Pose", M::Pose, "Bend and test the joints"),
+            ("brush", "Finish", M::Finish, "Paint colour and material on the mesh"),
+            ("next", "Clips", M::Clips, "Record and play poses over time"),
         ]
         .into_iter()
         .enumerate()
@@ -436,14 +461,14 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                 w.mode == m,
             );
         }
-        l.line(x, y + 119., 232.);
+        l.line(x, y + 163., 232.);
         let n = rig.bones.len();
         let pages = n.div_ceil(PAGE);
         let page = w.page.min(pages.saturating_sub(1));
         for (i, icon) in ["back", "next"].into_iter().enumerate() {
             l.add(
                 x + i as f32 * 194.,
-                y + 130.,
+                y + 170.,
                 38.,
                 36.,
                 Shape::Flat,
@@ -454,7 +479,7 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             );
         }
         l.items.push(Cell {
-            rect: l.rect(x + 38., y + 130., 156., 36.),
+            rect: l.rect(x + 38., y + 170., 156., 36.),
             shape: Shape::Flat,
             art: Some(Art::Label(if pages > 1 {
                 format!("Joints   {} / {}", page + 1, pages)
@@ -479,7 +504,7 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                 .map_or_else(|| bone.name.clone(), |j| format!("{}  /  {}", rig.bones[j as usize].name, bone.name));
             l.add(
                 x + indent,
-                y + 174. + (i % PAGE) as f32 * 40.,
+                y + 212. + (i % PAGE) as f32 * 40.,
                 232. - indent,
                 36.,
                 Shape::Flat,
@@ -512,6 +537,42 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                     w.visibility == v,
                 );
             }
+        } else if w.mode == M::Clips {
+            l.add(
+                x,
+                y + 475.,
+                232.,
+                38.,
+                Shape::Tile,
+                choice("next", "Extend by 1 s"),
+                act(A::Extend),
+                "Add a second to the timeline and move to the end",
+                false,
+            );
+        } else if w.mode == M::Finish && !w.flood {
+            l.add(
+                x,
+                y + 475.,
+                232.,
+                38.,
+                Shape::Tile,
+                choice("target", format!("Vertex  {}", w.last.unwrap_or(0))),
+                act(A::Edit(F::VertexId)),
+                "Set the brush centre by vertex number",
+                false,
+            );
+        } else if w.mode == M::Mesh {
+            l.add(
+                x,
+                y + 475.,
+                232.,
+                38.,
+                Shape::Tile,
+                choice("morph", "Simplify mesh"),
+                act(A::Mode(M::Reduce)),
+                "Reduce triangle count while protecting seams",
+                false,
+            );
         } else {
             l.add(
                 x,
@@ -531,6 +592,9 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             M::Mesh => pane.mesh(),
             M::Pose => pane.pose(),
             M::Weights => pane.weights(),
+            M::Clips => pane.clips(),
+            M::Finish => pane.finish(),
+            M::Reduce => pane.reduce(),
         }
     } else {
         let mut p = Pane { l, w, bp, x, y };
@@ -579,6 +643,14 @@ fn confirm(l: &mut Rail, w: &Workspace) {
             "The body becomes an editable mesh. Limbs and other attached parts keep their usual controls.".to_string(),
             "Bind",
         ),
+        Some(Change::Reduce { fraction }) => (
+            "Simplify this mesh?",
+            format!(
+                "Aim to keep {:.0}% of faces. Vertex and triangle numbers will change. Undo restores the original.",
+                fraction * 100.
+            ),
+            "Simplify",
+        ),
         Some(Change::New { .. }) => (
             "Replace this form?",
             "Start with one shape and a root joint. Undo brings back the current form.".to_string(),
@@ -598,7 +670,12 @@ fn confirm(l: &mut Rail, w: &Workspace) {
                     F::Name => "Joint name",
                     F::VertexId => "Vertex number",
                     F::FaceId => "Face number",
-                    F::Bend(_) => "Angle in degrees",
+                    F::ClipName => "Clip name",
+                    F::Seconds => "Time in seconds (0 to 60)",
+                    F::Stretch(_) => "Axis scale",
+                    F::Channel(_) => "Colour channel (0 to 255)",
+                    F::Retain => "Fraction to keep (0.05 to 0.95)",
+                    F::Bend(_) | F::Turn(_) => "Angle in degrees",
                     F::Grip | F::Weight | F::Strength => "Value from 0 to 1",
                     _ => "Position or distance in metres",
                 },

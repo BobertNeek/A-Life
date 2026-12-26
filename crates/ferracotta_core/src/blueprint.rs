@@ -34,22 +34,26 @@ pub enum BlueprintError {
     InvalidName,
     #[error("spine must contain between {MIN_SPINE_NODES} and {MAX_SPINE_NODES} nodes, got {0}")]
     InvalidSpineNodeCount(usize),
-    #[error("spine node {index} has invalid {field}")]
+    #[error("spine node {index} has invalid {field}{}", field_hint(.field))]
     InvalidSpineNode { index: usize, field: &'static str },
     #[error("smooth blend factor {0} is out of bounds [{MIN_SMOOTH_K}, {MAX_SMOOTH_K}]")]
     InvalidSmoothK(f32),
     #[error("rigged base id must be non-empty and ASCII kebab/snake/alphanumeric")]
     InvalidRiggedBaseId,
-    #[error("rigged base bone scale for '{bone}' is out of bounds")]
+    #[error("rigged base bone scale for '{bone}' must be between 0.35 and 2.5 on each axis")]
     InvalidBoneScale { bone: String },
     #[error("too many attachments: {0} exceeds maximum {MAX_ATTACHMENTS}")]
     TooManyAttachments(usize),
     #[error("duplicate attachment id {0}")]
     DuplicateAttachmentId(u32),
-    #[error("attachment {id} has invalid {field}")]
+    #[error("attachment {id} has invalid {field}{}", field_hint(.field))]
     InvalidAttachment { id: u32, field: &'static str },
-    #[error("coat parameter '{field}' is out of bounds")]
+    #[error("coat parameter '{field}' must be between 0 and 1")]
     InvalidCoat { field: &'static str },
+    #[error("attachment {id} ({part}) has invalid design.joint_directions, expected {expected} unit vectors in segment order, got {count}")]
+    JointDirections { id: u32, part: String, expected: usize, count: usize },
+    #[error("attachment {id} has invalid {field} {index}, expected a zero-based index below {count}")]
+    SegmentIndex { id: u32, field: &'static str, index: usize, count: usize },
     #[error("nested creature variants are not supported")]
     NestedVariants,
     #[error("blueprint JSON error: {0}")]
@@ -248,7 +252,7 @@ impl LimbChain {
             {
                 return Err(BlueprintError::InvalidAttachment {
                     id: attachment_id,
-                    field: "limb_chain.segment_bounds",
+                    field: "limb_chain.segment_bounds (length 0.05–1.5 m, start radius 0.015–0.40 m, end radius 0.012–0.40 m)",
                 });
             }
         }
@@ -520,6 +524,7 @@ pub struct CreatureVariantSet {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "family::Document", try_from = "family::Document")]
 pub struct CreatureBlueprint {
     #[serde(default, skip_serializing_if = "crate::BodyDesign::is_empty")]
     pub design: crate::BodyDesign,
@@ -535,6 +540,24 @@ pub struct CreatureBlueprint {
     pub variants: Option<CreatureVariantSet>,
 }
 
+fn field_hint(field: &str) -> &'static str {
+    match field {
+        "position" | "anchor.local_offset" => ", expected −4 to 4 m per axis",
+        "radius" => ", expected 0.04 to 0.85 m",
+        "stretch" => ", expected 0.35 to 2.75 per axis",
+        "scale" => ", expected 0.15 to 4 per axis",
+        "roll_rad" => ", expected ±2π radians",
+        "rotation_xyz" => ", expected ±4π radians per axis",
+        "anchor.t" => ", expected 0 to 1",
+        "anchor.embed_depth" => ", expected −0.25 to 0.25 m",
+        "limb_chain.segments" => ", expected 1 to 4 segments",
+        "limb_chain.pole_dir" | "anchor.radial_dir" | "anchor.local_normal" => {
+            ", expected a finite direction of length at least 0.0001"
+        }
+        _ => "",
+    }
+}
+mod family;
 impl CreatureBlueprint {
     pub fn validate(&self) -> Result<(), BlueprintError> {
         if self.schema_version != CREATURE_BLUEPRINT_SCHEMA_VERSION {
@@ -594,7 +617,12 @@ impl CreatureBlueprint {
                 && (att.limb_chain.as_ref().is_none_or(|chain| chain.segments.len() != dirs.len())
                     || dirs.iter().any(|v| !(0.999..=1.001).contains(&len(*v))))
             {
-                return Err(BlueprintError::InvalidAttachment { id: att.id, field: "design.joint_directions" });
+                return Err(BlueprintError::JointDirections {
+                    id: att.id,
+                    part: att.part_id.clone(),
+                    expected: att.limb_chain.as_ref().map_or(0, |v| v.segments.len()),
+                    count: dirs.len(),
+                });
             }
             if vertex_count > crate::design::MAX_SOURCE_VERTICES {
                 return Err(BlueprintError::InvalidSource);
@@ -635,9 +663,11 @@ impl CreatureBlueprint {
                 AttachmentAnchor::SdfSurface { spine_segment, t, radial_dir, embed_depth } => {
                     if let Some(max_seg) = max_segment_index {
                         if *spine_segment > max_seg {
-                            return Err(BlueprintError::InvalidAttachment {
+                            return Err(BlueprintError::SegmentIndex {
                                 id: att.id,
                                 field: "anchor.spine_segment",
+                                index: usize::from(*spine_segment),
+                                count: usize::from(max_seg) + 1,
                             });
                         }
                     }
@@ -687,7 +717,12 @@ impl CreatureBlueprint {
                         });
                     };
                     if usize::from(*segment_index) >= chain.segments.len() {
-                        return Err(BlueprintError::InvalidAttachment { id: att.id, field: "anchor.segment_index" });
+                        return Err(BlueprintError::SegmentIndex {
+                            id: att.id,
+                            field: "anchor.segment_index",
+                            index: usize::from(*segment_index),
+                            count: chain.segments.len(),
+                        });
                     }
                     if !t.is_finite() || !(0.0..=1.0).contains(t) {
                         return Err(BlueprintError::InvalidAttachment { id: att.id, field: "anchor.t" });
@@ -1088,7 +1123,8 @@ impl CreatureBlueprint {
 
     pub fn to_json_pretty(&self) -> Result<String, BlueprintError> {
         self.validate()?;
-        serde_json::to_string_pretty(self).map_err(|e| BlueprintError::Json(e.to_string()))
+        (if self.design.rig.is_some() { serde_json::to_string(self) } else { serde_json::to_string_pretty(self) })
+            .map_err(|e| BlueprintError::Json(e.to_string()))
     }
 
     pub fn from_json(text: &str) -> Result<Self, BlueprintError> {
@@ -1133,7 +1169,7 @@ impl CreatureBlueprint {
         // an ear or wing, so it cannot safely stand in for a skull landmark.
         // Grow the whole cage and its loose pieces together. Welded regions
         // already move with their vertices and must not be scaled twice.
-        if self.design.source.is_some() {
+        if self.design.source.is_some() && !self.design.rig.as_ref().is_some_and(|r| r.procedural) {
             if let (BodyCore::SdfSpine { nodes: rest, .. }, BodyCore::SdfSpine { nodes, smooth_k }) =
                 (&self.core, &mut out.core)
             {
@@ -1360,7 +1396,7 @@ impl CreatureBlueprint {
             return out;
         }
 
-        if self.design.source.is_some() {
+        if self.design.source.is_some() && !self.design.rig.as_ref().is_some_and(|r| r.procedural) {
             if let (BodyCore::SdfSpine { nodes: rest, .. }, BodyCore::SdfSpine { nodes, smooth_k }) =
                 (&self.core, &mut out.core)
             {

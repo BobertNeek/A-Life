@@ -4,7 +4,10 @@ use std::f32::consts::{PI, TAU};
 /// Falloff is measured in rest space. Flood only connected triangles within
 /// the brush so nearby fingertips on a different surface stay untouched.
 pub(super) fn selection(s: &SourceMesh, vertex: usize, radius: f32) -> Result<Vec<(usize, f32)>, String> {
-    let &origin = s.vertices.get(vertex).ok_or("Unknown vertex")?;
+    let &origin = s
+        .vertices
+        .get(vertex)
+        .ok_or_else(|| format!("Unknown vertex {vertex}. Expected a zero-based index below {}", s.vertices.len()))?;
     if !(0.0..=2.).contains(&radius) {
         return Err("Use a brush radius from 0 to 2 m".into());
     }
@@ -85,10 +88,13 @@ pub(super) fn smooth(s: &mut SourceMesh, vertex: usize, strength: f32, radius: f
     Ok(())
 }
 
-fn push(s: &mut SourceMesh, r: &mut Rig, p: V, w: Weights, rgb: [u8; 3], heat: f32) -> u32 {
+pub(super) fn push(s: &mut SourceMesh, r: &mut Rig, p: V, w: Weights, rgb: [u8; 3], heat: f32) -> u32 {
     let id = s.vertices.len() as u32;
     s.vertices.push(p);
     s.colors.push(rgb);
+    if !r.surfaces.is_empty() {
+        Arc::make_mut(&mut r.surfaces).push(None);
+    }
     Arc::make_mut(&mut r.skin).push(w);
     if !r.emission.is_empty() {
         Arc::make_mut(&mut r.emission).push(heat);
@@ -97,13 +103,20 @@ fn push(s: &mut SourceMesh, r: &mut Rig, p: V, w: Weights, rgb: [u8; 3], heat: f
 }
 
 pub(super) fn split(s: &mut SourceMesh, r: &mut Rig, face: usize) -> Result<(), String> {
-    let tri = *s.triangles.get(face).ok_or("Unknown face")?;
+    let tri = *s
+        .triangles
+        .get(face)
+        .ok_or_else(|| format!("Unknown face {face}. Expected a zero-based index below {}", s.triangles.len()))?;
     let [a, b, c] = tri;
     let p = scale(tri.iter().fold([0.; 3], |p, &i| add(p, s.vertices[i as usize])), 1. / 3.);
     let rgb = std::array::from_fn(|k| (tri.iter().map(|&i| u32::from(s.colors[i as usize][k])).sum::<u32>() / 3) as u8);
     let w = Weights::combine(tri.iter().flat_map(|&i| r.skin[i as usize].iter()));
     let heat = tri.iter().map(|&i| r.emission.get(i as usize).copied().unwrap_or_default()).sum::<f32>() / 3.;
     let v = push(s, r, p, w, rgb, heat);
+    if !r.surfaces.is_empty() {
+        let m = r.surfaces[a as usize];
+        Arc::make_mut(&mut r.surfaces)[v as usize] = m;
+    }
     s.triangles[face] = [a, b, v];
     s.triangles.extend([[b, c, v], [c, a, v]]);
     Ok(())
@@ -113,7 +126,10 @@ pub(super) fn extrude(s: &mut SourceMesh, r: &mut Rig, face: usize, amount: f32)
     if !(0.0001..=2.).contains(&amount.abs()) {
         return Err("Use a nonzero extrusion up to 2 m".into());
     }
-    let tri = *s.triangles.get(face).ok_or("Unknown face")?;
+    let tri = *s
+        .triangles
+        .get(face)
+        .ok_or_else(|| format!("Unknown face {face}. Expected a zero-based index below {}", s.triangles.len()))?;
     let [a, b, c] = tri.map(|i| s.vertices[i as usize]);
     let n = normalize_or(cross(sub(b, a), sub(c, a)), [0.; 3]);
     if n == [0.; 3] {
@@ -130,6 +146,12 @@ pub(super) fn extrude(s: &mut SourceMesh, r: &mut Rig, face: usize, amount: f32)
             r.emission.get(i).copied().unwrap_or_default(),
         )
     });
+    if !r.surfaces.is_empty() {
+        let finishes = Arc::make_mut(&mut r.surfaces);
+        for (a, b) in tri.into_iter().zip(cap) {
+            finishes[b as usize] = finishes[a as usize];
+        }
+    }
     s.triangles[face] = cap;
     for i in 0..3 {
         let j = (i + 1) % 3;
@@ -238,4 +260,84 @@ fn loft(s: &mut SourceMesh, r: &mut Rig, profiles: Vec<(V, f32, Weights)>) {
         }
         last = start;
     }
+}
+
+// One mask controls both pigment and surface. A bone covers every shell
+// led by that bone. A shell follows connectivity even across joint borders.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish(
+    s: &mut SourceMesh,
+    r: &mut Rig,
+    mask: &Mask,
+    vertex: Option<usize>,
+    radius: Option<f32>,
+    surface: Option<SurfaceTexture>,
+    rgb: Option<[u8; 3]>,
+    strength: f32,
+) -> Result<(), String> {
+    if !(0.0..=1.).contains(&strength) {
+        return Err("Use a strength between 0 and 1".into());
+    }
+    let count = s.vertices.len();
+    let mut keep = vec![true; count];
+    match mask {
+        Mask::Brush if vertex.is_none() => return Err("Choose a vertex for the brush".into()),
+        Mask::Bone(name) => {
+            let id = r.index(name)? as u16;
+            for (k, w) in keep.iter_mut().zip(r.skin.iter()) {
+                *k = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)).is_some_and(|v| v.0 == id);
+            }
+        }
+        Mask::Shell(seed) => {
+            if *seed >= count {
+                return Err(format!("Shell vertex must be below {count}"));
+            }
+            keep.fill(false);
+            let mut neighbors = vec![Vec::new(); count];
+            for &[a, b, c] in &s.triangles {
+                for (j, k) in [(a, b), (b, c), (c, a)] {
+                    neighbors[j as usize].push(k as usize);
+                    neighbors[k as usize].push(j as usize);
+                }
+            }
+            let mut stack = vec![*seed];
+            while let Some(j) = stack.pop() {
+                if !std::mem::replace(&mut keep[j], true) {
+                    stack.extend_from_slice(&neighbors[j]);
+                }
+            }
+        }
+        _ => {}
+    }
+    let picked = if let Some(v) = vertex {
+        selection(s, v, radius.unwrap_or(0.))?
+    } else if radius.is_some() {
+        return Err("A radius needs a brush vertex".into());
+    } else {
+        (0..count).map(|i| (i, 1.)).collect()
+    };
+    let materials = Arc::make_mut(&mut r.surfaces);
+    if surface.is_some() {
+        materials.resize(count, None);
+    }
+    let mut hit = false;
+    for (i, t) in picked {
+        if !keep[i] || t <= 0. {
+            continue;
+        }
+        hit = true;
+        if !materials.is_empty() && (surface.is_some() || rgb.is_none()) {
+            materials[i] = surface;
+        }
+        if let Some(c) = rgb {
+            s.colors[i] = std::array::from_fn(|k| lerp(s.colors[i][k] as f32, c[k] as f32, t * strength).round() as u8);
+        }
+    }
+    if !hit {
+        return Err("No vertices in this mask at the chosen location".into());
+    }
+    if materials.iter().all(Option::is_none) {
+        materials.clear();
+    }
+    Ok(())
 }

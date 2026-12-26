@@ -56,7 +56,7 @@ pub(crate) fn lofted(m: SurfaceTexture) -> bool {
 
 fn painted_skin(field: &BakedMesh, masks: &[ferracotta_core::FinishMask], bp: &CreatureBlueprint) -> Mesh {
     let mut mesh = baked_skin_to_mesh(field);
-    let painted = bp.design.stamp_count() > 0;
+    let painted = bp.design.stamp_count() > 0 || bp.design.rig.as_ref().is_some_and(|r| !r.surfaces.is_empty());
     if painted {
         mesh = painted_mesh(mesh, field, masks, bp.coat.surface);
     }

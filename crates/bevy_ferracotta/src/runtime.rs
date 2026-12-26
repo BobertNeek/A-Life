@@ -3,6 +3,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 mod animation;
+/// Sample an authored clip at a specific time. Remove to restore activity motion.
+#[derive(Component, Clone, PartialEq, Debug)]
+pub struct RigPlayback {
+    pub name: String,
+    pub seconds: f32,
+}
 mod ground;
 pub use ground::{CreatureGround, GroundHit};
 mod rebuild;

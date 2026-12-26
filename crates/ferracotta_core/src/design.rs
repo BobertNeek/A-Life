@@ -113,6 +113,7 @@ pub struct Stamp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceMesh {
     pub vertices: Vec<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triangles: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<[u8; 3]>,
@@ -336,6 +337,14 @@ impl BodyDesign {
 
     pub fn paint_target(&self, mesh: &mut BakedMesh, target: Option<(u32, bool)>) -> Vec<FinishMask> {
         let mut masks = vec![FinishMask::default(); mesh.positions.len()];
+        if let Some(rig) = self.rig.as_ref().filter(|_| target.is_none()) {
+            for (mask, &material) in masks.iter_mut().zip(rig.surfaces.iter()) {
+                if material.is_some() {
+                    mask.material = material;
+                    mask.coverage = 1.;
+                }
+            }
+        }
         for id in self.style.order.map(usize::from) {
             if id >= 4 || self.style.hidden[id] {
                 continue;
