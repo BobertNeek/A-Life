@@ -1035,7 +1035,11 @@ fn build_production_voxel_frontend_app_shell_inner(
             })
             .set(RenderPlugin {
                 render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
-                synchronous_pipeline_compilation: false,
+                // PrimusVK can unload the NVIDIA driver at process exit
+                // while a background pipeline task drops its last device.
+                // Keep creation on the render thread only for this layer.
+                synchronous_pipeline_compilation: cfg!(target_os = "linux")
+                    && std::env::var("ENABLE_PRIMUS_LAYER").as_deref() == Ok("1"),
                 debug_flags: default(),
             })
             .set(production_window_plugin(review_window(
