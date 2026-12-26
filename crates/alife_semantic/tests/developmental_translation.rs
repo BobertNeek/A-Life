@@ -233,8 +233,7 @@ fn natural_english_resolves_inflections_and_negation_while_preserving_names_unkn
     );
 
     // Reserved learned token mask prevents reusing an already-learned token ID for an unrelated word
-    let translator =
-        BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled).unwrap();
+    let translator = BoundedSpeechTranslator::new("alife-bounded-unaided-v1", TranslationAssistance::Disabled).unwrap();
     let probe_req = SpeechTranslationRequest::try_new(
         UtteranceId::new(301).unwrap(),
         None,

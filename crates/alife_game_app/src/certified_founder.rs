@@ -11,7 +11,8 @@ use alife_core::{dendritic::InheritedNeuralWiring, CreatureGenome, PhenotypeComp
 use crate::GameAppShellError;
 
 const COMPILER_INPUTS_JSON: &[u8] = include_bytes!("../../../assets/founders/standard-n2048-r86/compiler-inputs.json");
-const INHERITED_WIRING_JSON: &[u8] = include_bytes!("../../../assets/founders/standard-n2048-r86/inherited-wiring.json");
+const INHERITED_WIRING_JSON: &[u8] =
+    include_bytes!("../../../assets/founders/standard-n2048-r86/inherited-wiring.json");
 const DONOR_GENOME_JSON: &[u8] = include_bytes!("../../../assets/founders/standard-n2048-r86/donor-genome.json");
 
 pub const CERTIFIED_N2048_CANDIDATE_ID: &str = "standard-n2048-r86";
@@ -34,7 +35,9 @@ fn verify_blake3(label: &str, bytes: &[u8], expected_hex: &str) -> Result<(), Ga
     let actual = blake3::hash(bytes).to_hex();
     if actual.as_str() != expected_hex {
         return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!("certified N2048 germline blake3 mismatch for {label}: expected {expected_hex}, got {actual}"),
+            message: format!(
+                "certified N2048 germline blake3 mismatch for {label}: expected {expected_hex}, got {actual}"
+            ),
         });
     }
     Ok(())
@@ -48,16 +51,18 @@ pub fn certified_n2048_germline() -> Result<&'static CertifiedN2048Germline, Gam
             verify_blake3("compiler-inputs.json", COMPILER_INPUTS_JSON, COMPILER_INPUTS_BLAKE3)?;
             verify_blake3("inherited-wiring.json", INHERITED_WIRING_JSON, INHERITED_WIRING_BLAKE3)?;
             verify_blake3("donor-genome.json", DONOR_GENOME_JSON, DONOR_GENOME_BLAKE3)?;
-            let compiler_inputs: PhenotypeCompilerInputs = serde_json::from_slice(COMPILER_INPUTS_JSON).map_err(|e| {
-                GameAppShellError::InvalidProductionFrontend {
-                    message: format!("failed to parse certified compiler-inputs.json: {e}"),
-                }
-            })?;
-            let inherited_wiring: InheritedNeuralWiring = serde_json::from_slice(INHERITED_WIRING_JSON).map_err(|e| {
-                GameAppShellError::InvalidProductionFrontend {
-                    message: format!("failed to parse certified inherited-wiring.json: {e}"),
-                }
-            })?;
+            let compiler_inputs: PhenotypeCompilerInputs =
+                serde_json::from_slice(COMPILER_INPUTS_JSON).map_err(|e| {
+                    GameAppShellError::InvalidProductionFrontend {
+                        message: format!("failed to parse certified compiler-inputs.json: {e}"),
+                    }
+                })?;
+            let inherited_wiring: InheritedNeuralWiring =
+                serde_json::from_slice(INHERITED_WIRING_JSON).map_err(|e| {
+                    GameAppShellError::InvalidProductionFrontend {
+                        message: format!("failed to parse certified inherited-wiring.json: {e}"),
+                    }
+                })?;
             let donor_genome: CreatureGenome = serde_json::from_slice(DONOR_GENOME_JSON).map_err(|e| {
                 GameAppShellError::InvalidProductionFrontend {
                     message: format!("failed to parse certified donor-genome.json: {e}"),

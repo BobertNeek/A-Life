@@ -193,12 +193,9 @@ fn run_continuous_tick_job(
             Ok(PreparedTick::new(out, rt))
         }))
         .unwrap_or_else(|_| {
-            Err(GameAppShellError::InvalidProductionFrontend {
-                message: "authoritative tick worker failed".into(),
-            })
+            Err(GameAppShellError::InvalidProductionFrontend { message: "authoritative tick worker failed".into() })
         });
-        let gpu_sample =
-            if attempt.collect_gpu_samples { rt.take_completed_neural_timing_sample() } else { None };
+        let gpu_sample = if attempt.collect_gpu_samples { rt.take_completed_neural_timing_sample() } else { None };
         let retirements = rt.take_presentation_retirements();
         let climate = rt.world().island_climate();
         let metrics = rt.performance_metrics();
@@ -222,8 +219,9 @@ fn run_continuous_tick_job(
                         }
                     }
                     Err(e) => {
-                        state.terminal =
-                            Some(MailboxTerminal::PresentationError(format!("live presentation frame publication failed: {e:?}")));
+                        state.terminal = Some(MailboxTerminal::PresentationError(format!(
+                            "live presentation frame publication failed: {e:?}"
+                        )));
                         stop = true;
                     }
                 },
@@ -361,7 +359,11 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
     key || mouse || (!camera_only && frame.wheel) || frame.window || pad
 }
 
-fn apply_mailbox_batch(world: &mut World, batch: DrainedMailbox, elapsed: f32) -> (bool, Option<LiveBrainPresentationFrame>) {
+fn apply_mailbox_batch(
+    world: &mut World,
+    batch: DrainedMailbox,
+    elapsed: f32,
+) -> (bool, Option<LiveBrainPresentationFrame>) {
     if batch.is_empty() {
         return (false, None);
     }
@@ -411,7 +413,8 @@ fn apply_mailbox_batch(world: &mut World, batch: DrainedMailbox, elapsed: f32) -
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(batch.attempts);
     }
     if tick_count > 0 {
-        let res = world.resource_mut::<ProductionGpuBrainTickScheduleResource>().scheduler.record_executed_ticks(tick_count);
+        let res =
+            world.resource_mut::<ProductionGpuBrainTickScheduleResource>().scheduler.record_executed_ticks(tick_count);
         if let Err(e) = res {
             fail_authority(world, format!("production scheduler accounting failed: {e}"));
         } else {
@@ -471,7 +474,9 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 let mailbox = Arc::clone(&worker.mailbox);
                 let since_last_update = worker.since_last_update;
                 if wait {
-                    if !frame.window && !frame.wheel && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
+                    if !frame.window
+                        && !frame.wheel
+                        && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
                     {
                         return;
                     }
@@ -494,9 +499,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                             cv.notify_all();
                             (true, None)
                         } else {
-                            if !state.ticks.is_empty()
-                                && since_last_update.elapsed() >= WORKER_UPDATE_SYNC_INTERVAL
-                            {
+                            if !state.ticks.is_empty() && since_last_update.elapsed() >= WORKER_UPDATE_SYNC_INTERVAL {
                                 state.yield_requested = true;
                                 cv.notify_all();
                             }

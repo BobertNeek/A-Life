@@ -69,7 +69,9 @@ impl NewGameFounderSelection {
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
         match value {
             "certified-standard2048" | "certified-n2048" | "standard-n2048-r86" => Ok(Self::CertifiedStandard2048),
-            "certified-hearthkin" => Ok(Self::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin)),
+            "certified-hearthkin" => {
+                Ok(Self::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin))
+            }
             "certified-bramblekin" => {
                 Ok(Self::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Bramblekin))
             }
@@ -820,9 +822,12 @@ mod cpu_sensory_profile_tests {
     #[test]
     fn fresh_builtin_island_founders_select_grounded_terrain_vision_and_compile_restorably() {
         // 1) BuiltinNano512 ordinary New Game (menu slot 0 / CLI default)
-        let n512_stage =
-            stage_new_game(request_for(240_901, 2, BrainScaleTier::Nano512), NewGameFounderSelection::BuiltinNano512, false)
-                .unwrap();
+        let n512_stage = stage_new_game(
+            request_for(240_901, 2, BrainScaleTier::Nano512),
+            NewGameFounderSelection::BuiltinNano512,
+            false,
+        )
+        .unwrap();
         assert_eq!(n512_stage.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
         assert_eq!(n512_stage.game.save.config.brain_class, BrainScaleTier::Nano512);
         let n512_restored = PortableSaveFile::from_json_str(&serde_json::to_string(&n512_stage.game.save).unwrap())
@@ -899,7 +904,12 @@ mod cpu_sensory_profile_tests {
         )
         .unwrap();
         assert_eq!(n2048_cohort.sensor_profile, SensorProfile::GroundedTerrainVisionV1);
-        assert!(n2048_cohort.game.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
+        assert!(n2048_cohort
+            .game
+            .world
+            .organism_registry()
+            .iter()
+            .all(|r| r.genome().n2048_foundation_candidate.is_none()));
     }
 
     #[test]
@@ -959,8 +969,14 @@ mod cpu_sensory_profile_tests {
             assert_eq!(rec.genome().n2048_foundation_candidate.as_ref().unwrap().weights(), weights);
             assert_eq!(rec.genome().brain.construction.n2048_germline_branches, Some(512));
         }
-        assert_eq!(records[0].phenotype().kin_scent, Some(alife_world::FoundingChemistryBreed::Hearthkin.kin_scent_signature()));
-        assert_eq!(records[2].phenotype().kin_scent, Some(alife_world::FoundingChemistryBreed::Bramblekin.kin_scent_signature()));
+        assert_eq!(
+            records[0].phenotype().kin_scent,
+            Some(alife_world::FoundingChemistryBreed::Hearthkin.kin_scent_signature())
+        );
+        assert_eq!(
+            records[2].phenotype().kin_scent,
+            Some(alife_world::FoundingChemistryBreed::Bramblekin.kin_scent_signature())
+        );
 
         let cohort = stage_new_game(
             request_for(240_911, 50, BrainScaleTier::Standard2048),

@@ -171,7 +171,8 @@ pub(super) fn worker_pool(workers: usize) -> Option<&'static rayon::ThreadPool> 
     }
     POOL.get_or_init(|| {
         let available = thread::available_parallelism().map_or(1, usize::from);
-        let max_workers = if cfg!(feature = "hot-weight-workbench") { 8 } else { available.saturating_sub(1).clamp(1, 7) };
+        let max_workers =
+            if cfg!(feature = "hot-weight-workbench") { 8 } else { available.saturating_sub(1).clamp(1, 7) };
         let budget = available.min(max_workers);
         if budget < 2 {
             return None;
@@ -195,13 +196,15 @@ pub(super) fn run_parallel_mut<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], w
     }
 }
 
-pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], workers: usize, func: F) -> Vec<R> {
+pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(
+    items: &[T],
+    workers: usize,
+    func: F,
+) -> Vec<R> {
     if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
         let grain = items.len().div_ceil(workers);
         let f = &func;
-        pool.install(|| {
-            items.par_chunks(grain).flat_map_iter(|chunk| chunk.iter().map(f)).collect()
-        })
+        pool.install(|| items.par_chunks(grain).flat_map_iter(|chunk| chunk.iter().map(f)).collect())
     } else {
         items.iter().map(func).collect()
     }

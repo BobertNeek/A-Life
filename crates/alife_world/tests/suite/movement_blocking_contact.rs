@@ -243,9 +243,7 @@ fn local_steering_avoids_obvious_pond_cliff_and_uphill_box_within_fov() {
             let x = origin + i as f32 * spacing;
             let z = origin + j as f32 * spacing;
             // Main pond right ahead at x in [0.05, 1.2], z in [-0.8, 0.25]; deeper cove on -Z.
-            if (x >= 0.05 && x <= 1.2 && z >= -0.8 && z <= 0.25)
-                || (x >= -0.3 && x <= 0.05 && z <= -0.25)
-            {
+            if (x >= 0.05 && x <= 1.2 && z >= -0.8 && z <= 0.25) || (x >= -0.3 && x <= 0.05 && z <= -0.25) {
                 heights[j * width + i] = -1.5;
             }
         }
@@ -392,8 +390,7 @@ fn deliberate_flee_from_hazard_ahead_retreats_physically_before_leaving_fov() {
                 .unwrap()],
             )
             .unwrap();
-            let receipt =
-                world.apply_registered_motor_bundle_with_shared_contact_priority(&bundle, body).unwrap();
+            let receipt = world.apply_registered_motor_bundle_with_shared_contact_priority(&bundle, body).unwrap();
             if !receipt.voluntary.succeeded {
                 break;
             }
@@ -621,13 +618,8 @@ fn slope_speed_blocked_energy_and_noop_turn_costs_are_consistent() {
     assert!((turn_world.entity(turn_body).unwrap().body_yaw.to_degrees() - 20.0).abs() < 1e-4);
 
     // No-op head look at swivel limit also pays zero energy.
-    let look_left = structured_cmd(
-        OrganismId(1),
-        HeadlessActionIds::LOOK_LEFT,
-        ActionKind::Look,
-        ActionTarget::NONE,
-        1.0,
-    );
+    let look_left =
+        structured_cmd(OrganismId(1), HeadlessActionIds::LOOK_LEFT, ActionKind::Look, ActionTarget::NONE, 1.0);
     for _ in 0..4 {
         assert!(turn_world.apply_command(&look_left).unwrap().execution.succeeded);
     }

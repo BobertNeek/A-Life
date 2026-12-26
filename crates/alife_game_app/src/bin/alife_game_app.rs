@@ -557,20 +557,18 @@ mod tests {
         assert_eq!(launch.disable_age_death, None);
         assert!(!launch.organ_aging_disabled_for_new_game());
         assert_eq!(launch.new_game_founder, alife_game_app::NewGameFounderSelection::CertifiedStandard2048);
-        let hearth = parse_launch(
-            &["--new-game", "--seed", "240824", "--founder", "certified-hearthkin"].map(str::to_string),
-        )
-        .unwrap();
+        let hearth =
+            parse_launch(&["--new-game", "--seed", "240824", "--founder", "certified-hearthkin"].map(str::to_string))
+                .unwrap();
         assert_eq!(
             hearth.new_game_founder,
             alife_game_app::NewGameFounderSelection::CertifiedStandard2048Breed(
                 alife_world::FoundingChemistryBreed::Hearthkin
             )
         );
-        let n512 = parse_launch(
-            &["--new-game", "--seed", "240824", "--founder", "builtin-nano512"].map(str::to_string),
-        )
-        .unwrap();
+        let n512 =
+            parse_launch(&["--new-game", "--seed", "240824", "--founder", "builtin-nano512"].map(str::to_string))
+                .unwrap();
         assert_eq!(n512.new_game_founder, alife_game_app::NewGameFounderSelection::BuiltinNano512);
         let candidate_args = [
             "--new-game",

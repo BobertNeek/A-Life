@@ -1409,10 +1409,7 @@ impl WorldOrganismRegistry {
         brain_digest: [u64; 4],
         memory_digest: [u64; 4],
     ) -> Result<WorldEntityId, ScaffoldContractError> {
-        let record = self
-            .records_by_organism
-            .get_mut(&organism_id.raw())
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        let record = self.records_by_organism.get_mut(&organism_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         let world_entity_id = record.world_entity_id;
         record.seal_cognitive_subsystems(tick, brain_digest, memory_digest)?;
         Ok(world_entity_id)

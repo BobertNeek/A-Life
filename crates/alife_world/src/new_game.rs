@@ -382,7 +382,14 @@ pub fn create_canonical_new_game_with_n2048_germline(
     donor: Option<&alife_core::CreatureGenome>,
     wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_canonical_new_game_with_n2048_germline_and_breeds(config, inputs, donor, wiring, FoundingBreedPlan::None, false)
+    create_canonical_new_game_with_n2048_germline_and_breeds(
+        config,
+        inputs,
+        donor,
+        wiring,
+        FoundingBreedPlan::None,
+        false,
+    )
 }
 
 /// Start a certified `Standard2048` sanctuary (or rendered performance cohort)

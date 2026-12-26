@@ -431,10 +431,10 @@ fn founder_display_label(shelf: &Shelf) -> String {
         i => {
             #[cfg(feature = "gpu-runtime")]
             {
-                shelf
-                    .breeds
-                    .get(i - 5)
-                    .map_or_else(|| "Certified · N2048 (Rival Clans)".into(), |b| format!("Promoted {} · {}", b.name, b.badge))
+                shelf.breeds.get(i - 5).map_or_else(
+                    || "Certified · N2048 (Rival Clans)".into(),
+                    |b| format!("Promoted {} · {}", b.name, b.badge),
+                )
             }
             #[cfg(not(feature = "gpu-runtime"))]
             {
@@ -461,12 +461,10 @@ fn selected_founder(shelf: &Shelf) -> (crate::NewGameFounderSelection, alife_cor
         ),
         3 => (crate::NewGameFounderSelection::BuiltinStandard2048, alife_core::BrainScaleTier::Standard2048),
         4 => (crate::NewGameFounderSelection::BuiltinNano512, alife_core::BrainScaleTier::Nano512),
-        i => shelf
-            .breeds
-            .get(i - 5)
-            .map_or((crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048), |b| {
-                (crate::NewGameFounderSelection::DurableLearnedFounder { manifest_path: b.path.clone() }, b.tier)
-            }),
+        i => shelf.breeds.get(i - 5).map_or(
+            (crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048),
+            |b| (crate::NewGameFounderSelection::DurableLearnedFounder { manifest_path: b.path.clone() }, b.tier),
+        ),
     }
 }
 

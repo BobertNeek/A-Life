@@ -1475,13 +1475,12 @@ fn run_cpu_cohort(
     use alife_core::{
         cognitive_work::CognitiveWorkCounters, factorized_motor_bundle_for_candidates_with_speech_flags,
         predictive::GroundedSuccessorPredictor, sleep::SleepController, speech_prompt_flags_for_frame, BrainPhenotype,
-        BrainTickStatus, Confidence,
-        DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState, JointActionSelectionV1,
-        JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition, MemoryBankConfig,
-        MemorySidecarState, NeuralActionSelection, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype,
-        NormalizedScalar, OrganismId, PhenotypeCompiler, PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt,
-        ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepPhase, Tick,
-        TopologicalMapConfig, TopologySidecar,
+        BrainTickStatus, Confidence, DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState,
+        JointActionSelectionV1, JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition,
+        MemoryBankConfig, MemorySidecarState, NeuralActionSelection, NeuralReceptorEffects, NeuralReceptorFrame,
+        NeuralReceptorPhenotype, NormalizedScalar, OrganismId, PhenotypeCompiler, PostActionOutcome, PreActionSnapshot,
+        PredictionTargetReceipt, ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SignedValence,
+        SleepPhase, Tick, TopologicalMapConfig, TopologySidecar,
     };
     use alife_runtime::canonical_preparation::{
         apply_prediction_evidence, attention_selection_policy_for, bound_alias_evidence,

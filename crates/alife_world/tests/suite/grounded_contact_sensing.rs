@@ -1,6 +1,4 @@
-use alife_core::{
-    CandidateObservationRef, HomeostaticSnapshot, OrganismId, SensorProfile, Tick, Vec3f,
-};
+use alife_core::{CandidateObservationRef, HomeostaticSnapshot, OrganismId, SensorProfile, Tick, Vec3f};
 use alife_world::{
     GroundedPhysicalProperties, HeadlessScenarioBuilder, HeadlessWorld, LocomotionLimits, TerrainData,
     WorldEditorSpawnSpec, WorldObjectKind, WorldTerrain,
@@ -48,7 +46,8 @@ fn small_visible_food_within_tactile_contact_radius_exposes_slot_contact_chemist
     let mut world = base_world();
     let chemical = [0.8, 0.4, 0.6];
     let temperature = 0.35;
-    let food = spawn_small(&mut world, "berry", WorldObjectKind::Food, Vec3f::new(0.5, 0.0, 0.0), 0.2, chemical, temperature);
+    let food =
+        spawn_small(&mut world, "berry", WorldObjectKind::Food, Vec3f::new(0.5, 0.0, 0.0), 0.2, chemical, temperature);
 
     for profile in [SensorProfile::GroundedTerrainVisionV1, SensorProfile::GroundedTerrainObjectPortsV2] {
         let mut canonical = world.clone();
@@ -58,7 +57,8 @@ fn small_visible_food_within_tactile_contact_radius_exposes_slot_contact_chemist
         let (frame, availability) =
             canonical.perception_frame_with_availability_v1(ORGANISM, profile, homeostasis).unwrap();
         let index = indexed.build_perception_batch_index().unwrap();
-        let indexed_draft = indexed.perception_frame_draft_indexed(ORGANISM, tick, profile, homeostasis, &index).unwrap();
+        let indexed_draft =
+            indexed.perception_frame_draft_indexed(ORGANISM, tick, profile, homeostasis, &index).unwrap();
         assert_eq!(indexed_draft.grounded_object_slots(), frame.grounded_object_slots());
         assert_eq!(indexed_draft.sensory(), frame.sensory());
 
@@ -139,19 +139,11 @@ fn occlusion_and_field_of_view_gate_slot_contact_without_leaking_blocked_or_behi
         0.4,
     );
     world.editor_set_optical_opacity(glass, 0.0).unwrap();
-    let behind_glass = spawn_small(
-        &mut world,
-        "berry",
-        WorldObjectKind::Food,
-        Vec3f::new(0.5, 0.0, 0.0),
-        0.2,
-        [0.9, 0.5, 0.7],
-        0.8,
-    );
+    let behind_glass =
+        spawn_small(&mut world, "berry", WorldObjectKind::Food, Vec3f::new(0.5, 0.0, 0.0), 0.2, [0.9, 0.5, 0.7], 0.8);
     let homeostasis = HomeostaticSnapshot::baseline(Tick::ZERO);
-    let frame = world
-        .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-        .unwrap();
+    let frame =
+        world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
     assert_eq!(frame.grounded_object_slots().len(), 2);
     let slot_for = |entity| {
         let slot_index = frame
@@ -190,9 +182,8 @@ fn occlusion_and_field_of_view_gate_slot_contact_without_leaking_blocked_or_behi
     .unwrap();
     curb_world.enable_terrain_for_new_game(terrain, Vec3f::ZERO).unwrap();
     spawn_small(&mut curb_world, "curbed", WorldObjectKind::Food, Vec3f::new(0.5, 0.0, 0.0), 0.2, [0.9, 0.4, 0.6], 0.5);
-    let curb_frame = curb_world
-        .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-        .unwrap();
+    let curb_frame =
+        curb_world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
     assert_eq!(curb_frame.sensory().channels.tactile_contact[0], 0.0);
     assert_eq!(curb_frame.grounded_object_slots().len(), 1);
     assert_eq!(curb_frame.grounded_object_slots()[0].contact, 0.0);
@@ -202,9 +193,8 @@ fn occlusion_and_field_of_view_gate_slot_contact_without_leaking_blocked_or_behi
     // Object behind the agent triggers body tactile contact but never leaks into visual slots.
     let mut rear_world = base_world();
     spawn_small(&mut rear_world, "rear", WorldObjectKind::Food, Vec3f::new(-0.5, 0.0, 0.0), 0.2, [0.9, 0.4, 0.6], 0.5);
-    let rear_frame = rear_world
-        .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-        .unwrap();
+    let rear_frame =
+        rear_world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
     assert_eq!(rear_frame.sensory().channels.tactile_contact[0], 1.0);
     assert!(rear_frame.grounded_object_slots().is_empty());
 }
@@ -234,17 +224,15 @@ fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing
         props.chemical = chem;
         props.surface_temperature = temp;
         world.set_grounded_physical_properties(id, props).unwrap();
-        let vision = world
-            .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-            .unwrap();
+        let vision =
+            world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
         assert_eq!(vision.grounded_object_slots()[0].contact, 1.0, "{label}");
         assert_eq!(vision.grounded_object_slots()[0].chemical, chem, "{label}");
         assert!((vision.grounded_object_slots()[0].temperature - temp).abs() < 1e-6, "{label}");
 
         // GroundedObjectSlotsV1 retains its raw-radius contact contract.
-        let legacy_slots = world
-            .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedObjectSlotsV1, homeostasis)
-            .unwrap();
+        let legacy_slots =
+            world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedObjectSlotsV1, homeostasis).unwrap();
         assert_eq!(legacy_slots.grounded_object_slots()[0].contact, 0.0, "{label} legacy profile");
     }
 
@@ -252,10 +240,17 @@ fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing
     // cleanly clear immediately clears both visible-slot and body tactile contact.
     for (x, expected_contact) in [(0.30_f32, 1.0_f32), (0.40_f32, 0.0_f32)] {
         let mut world = base_world();
-        spawn_small(&mut world, "spike", WorldObjectKind::Hazard, Vec3f::new(x, 0.0, 0.0), 0.35, [-0.8, 0.0, -0.5], 0.4);
-        let vision = world
-            .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-            .unwrap();
+        spawn_small(
+            &mut world,
+            "spike",
+            WorldObjectKind::Hazard,
+            Vec3f::new(x, 0.0, 0.0),
+            0.35,
+            [-0.8, 0.0, -0.5],
+            0.4,
+        );
+        let vision =
+            world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
         assert_eq!(vision.grounded_object_slots()[0].contact, expected_contact, "painful hazard at x={x}");
         assert_eq!(vision.sensory().channels.tactile_contact[0], expected_contact, "tactile at x={x}");
     }
@@ -266,9 +261,8 @@ fn nonfood_small_objects_share_physical_contact_and_other_profiles_keep_existing
     // outside a wall by swept-sphere collision still feel the wall ahead.
     let mut wall_world = base_world();
     spawn_small(&mut wall_world, "post", WorldObjectKind::Obstacle, Vec3f::new(0.72, 0.0, 0.0), 0.35, [0.0; 3], 0.0);
-    let wall_vision = wall_world
-        .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-        .unwrap();
+    let wall_vision =
+        wall_world.perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
     assert_eq!(wall_vision.grounded_object_slots()[0].contact, 0.0);
     assert_eq!(wall_vision.sensory().channels.tactile_contact[0], 1.0);
 }

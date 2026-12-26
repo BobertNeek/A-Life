@@ -1880,11 +1880,7 @@ impl HeadlessWorld {
                 soothe = soothe.max(dose);
             }
         }
-        BodyEventDelta {
-            social_disapproval_v1: rival_cue,
-            social_contact: soothe,
-            ..BodyEventDelta::zero()
-        }
+        BodyEventDelta { social_disapproval_v1: rival_cue, social_contact: soothe, ..BodyEventDelta::zero() }
     }
 
     /// Increment learned peer familiarity for living pairs carrying `kin_scent`
@@ -1915,11 +1911,8 @@ impl HeadlessWorld {
                         .get(&(obs, peer))
                         .copied()
                         .map_or(0.0, |rec| rec.at_tick(now).familiarity);
-                    let encounters = self
-                        .peer_scent_familiarity
-                        .get(&(obs, peer))
-                        .map_or(0, |rec| rec.encounters)
-                        .saturating_add(1);
+                    let encounters =
+                        self.peer_scent_familiarity.get(&(obs, peer)).map_or(0, |rec| rec.encounters).saturating_add(1);
                     self.peer_scent_familiarity.insert(
                         (obs, peer),
                         PeerScentFamiliarity {
@@ -4381,7 +4374,9 @@ impl HeadlessWorld {
                         )?;
                         (Some(observer), Some(cache), snapshot)
                     }
-                    (Some(index), false) => (None, None, self.physical_observation_snapshot_indexed(organism_id, tick, index)?),
+                    (Some(index), false) => {
+                        (None, None, self.physical_observation_snapshot_indexed(organism_id, tick, index)?)
+                    }
                     (None, false) => (None, None, self.physical_observation_snapshot(organism_id, tick)?),
                 };
                 let (mut grounded, tracked_update) =
@@ -4886,10 +4881,8 @@ impl HeadlessWorld {
                         for cz in min_cell.2..=max_cell.2 {
                             if let Some(ids) = index.obstacle_cells.get(&(cx, cy, cz)) {
                                 for id in ids {
-                                    let object = self
-                                        .objects
-                                        .get(id)
-                                        .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+                                    let object =
+                                        self.objects.get(id).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
                                     out.push(object);
                                 }
                             }
@@ -5442,7 +5435,8 @@ impl HeadlessWorld {
                     for _ in 0..8 {
                         let middle = (low + high) * 0.5;
                         let point = add(eye, scale(direction, middle));
-                        let surface = terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
+                        let surface =
+                            terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
                         if surface.is_some_and(|height| point.y <= height) {
                             high = middle;
                         } else {
@@ -11795,18 +11789,14 @@ mod eat_possession_tests {
             let mut uncached_receipts = Vec::new();
             for (_, wid, bundle, neural) in &actions {
                 uncached_receipts.push(
-                    uncached_world
-                        .apply_motor_with_perceived_novelty(bundle, *wid, neural, 0.25, &[], false)
-                        .unwrap(),
+                    uncached_world.apply_motor_with_perceived_novelty(bundle, *wid, neural, 0.25, &[], false).unwrap(),
                 );
             }
             let mut cached_receipts = Vec::new();
             {
                 let mut batch = cached_world.begin_registered_motor_batch().unwrap();
                 for (_, wid, bundle, neural) in &actions {
-                    cached_receipts.push(
-                        batch.apply_with_perceived_novelty(bundle, *wid, neural, 0.25, &[]).unwrap(),
-                    );
+                    cached_receipts.push(batch.apply_with_perceived_novelty(bundle, *wid, neural, 0.25, &[]).unwrap());
                 }
             }
             assert_eq!(uncached_receipts, cached_receipts, "{label} cached motor batch receipt mismatch");

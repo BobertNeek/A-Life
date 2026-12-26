@@ -183,9 +183,9 @@ impl FoundationFoodOutcome {
                 c.channel == Chan::Manipulation
                     && c.primitive == Id::GRAB
                     && c.target.and_then(|t| t.entity) == Some(self.target)
-                    && o.joint
-                        .as_ref()
-                        .is_some_and(|j| j.channel_outcomes.iter().any(|ch| ch.channel == c.channel && touch(&ch.physical)))
+                    && o.joint.as_ref().is_some_and(|j| {
+                        j.channel_outcomes.iter().any(|ch| ch.channel == c.channel && touch(&ch.physical))
+                    })
             })
         } else {
             d.selected_action.action_id == Id::GRAB

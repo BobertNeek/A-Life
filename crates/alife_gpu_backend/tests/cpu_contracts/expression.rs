@@ -135,7 +135,9 @@ fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_
                 .synapses()
                 .iter()
                 .enumerate()
-                .filter(|(id, s)| matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent) && expression.withdrawn(*id))
+                .filter(|(id, s)| {
+                    matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent) && expression.withdrawn(*id)
+                })
                 .map(|(_, s)| u32::from(s.route_index()))
                 .collect();
             for rm in &upload.route_metadata {

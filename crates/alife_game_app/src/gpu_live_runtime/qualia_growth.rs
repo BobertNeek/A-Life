@@ -95,7 +95,8 @@ fn restore_growth_activity(
             {
                 return Err(fail());
             }
-            let work = BrainWorkReceipt::try_new(&record_policy, &throttle, old_work.counters, old_work.atp_before_q16)?;
+            let work =
+                BrainWorkReceipt::try_new(&record_policy, &throttle, old_work.counters, old_work.atp_before_q16)?;
             if (work.neural_cost_q24, work.atp_debit_q16, work.atp_after_q16)
                 != (old_work.neural_cost_q24, old_work.atp_debit_q16, old_work.atp_after_q16)
             {

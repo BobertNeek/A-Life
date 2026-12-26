@@ -103,11 +103,7 @@ impl HeadlessWorld {
                 if !target_carried && closer_visible >= MAX_VISIBLE_ENTITIES {
                     return false;
                 }
-            } else if !target_carried
-                && !later_carried
-                && object.carried_by == Some(organism)
-                && is_visible(object)
-            {
+            } else if !target_carried && !later_carried && object.carried_by == Some(organism) && is_visible(object) {
                 later_carried = true;
             }
             true

@@ -379,8 +379,11 @@ fn builtin_n512_n2048_and_rendered_cohort_support_grounded_terrain_vision_while_
 }
 
 #[test]
-fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival_familiarity_work_and_allow_kin_mating() {
-    use alife_core::{BrainCapacityClass, BrainScaleTier, CreatureGenome, KinScentLoci, PhenotypeCompiler, Tick, Vec3f};
+fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival_familiarity_work_and_allow_kin_mating()
+{
+    use alife_core::{
+        BrainCapacityClass, BrainScaleTier, CreatureGenome, KinScentLoci, PhenotypeCompiler, Tick, Vec3f,
+    };
     use alife_world::{
         create_canonical_new_game_with_n2048_germline_and_breeds, AssetManifest, FoundingBreedPlan,
         FoundingChemistryBreed, PortableSaveFile, RuntimeConfig, RIVAL_DISLIKE_THRESHOLD,
@@ -413,12 +416,9 @@ fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival
     donor = donor.with_n2048_foundation_candidate(trained_asset.clone()).unwrap();
     donor.n2048_sensor_layout_seed = Some(donor_pheno.brain_genome.seeds.sensor_layout_seed);
     let donor_pheno = donor.express().unwrap();
-    let (_, inputs) = PhenotypeCompiler::compile_n2048_foundation_candidate(
-        donor_pheno.brain_genome.clone(),
-        dev,
-        trained_asset,
-    )
-    .unwrap();
+    let (_, inputs) =
+        PhenotypeCompiler::compile_n2048_foundation_candidate(donor_pheno.brain_genome.clone(), dev, trained_asset)
+            .unwrap();
 
     // Create a 6-founder rival-lineage sanctuary sharing the EXACT same trained brain.
     let mut cfg = CanonicalNewGameConfig::phase3(240_992, 6).unwrap();
@@ -456,14 +456,8 @@ fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival
         hearth_0.phenotype().brain_genome.neural_allocation,
         bramble_0.phenotype().brain_genome.neural_allocation
     );
-    assert_eq!(
-        hearth_0.phenotype().brain_genome.sensor_layout,
-        bramble_0.phenotype().brain_genome.sensor_layout
-    );
-    assert_eq!(
-        hearth_0.phenotype().brain_genome.inherited_wiring,
-        bramble_0.phenotype().brain_genome.inherited_wiring
-    );
+    assert_eq!(hearth_0.phenotype().brain_genome.sensor_layout, bramble_0.phenotype().brain_genome.sensor_layout);
+    assert_eq!(hearth_0.phenotype().brain_genome.inherited_wiring, bramble_0.phenotype().brain_genome.inherited_wiring);
 
     // 2. Distinct founding chemistry, temperament, appearance hue, lineage and rival kin scent.
     assert_eq!(hearth_0.genome().lineage_id, hearth_1.genome().lineage_id);
@@ -476,14 +470,10 @@ fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival
     assert_eq!(hearth_0.phenotype().kin_scent, Some(FoundingChemistryBreed::Hearthkin.kin_scent_signature()));
     assert_eq!(bramble_0.phenotype().kin_scent, Some(FoundingChemistryBreed::Bramblekin.kin_scent_signature()));
 
-    let kin_sim = KinScentLoci::similarity(
-        hearth_0.phenotype().kin_scent.unwrap(),
-        hearth_1.phenotype().kin_scent.unwrap(),
-    );
-    let rival_sim = KinScentLoci::similarity(
-        hearth_0.phenotype().kin_scent.unwrap(),
-        bramble_0.phenotype().kin_scent.unwrap(),
-    );
+    let kin_sim =
+        KinScentLoci::similarity(hearth_0.phenotype().kin_scent.unwrap(), hearth_1.phenotype().kin_scent.unwrap());
+    let rival_sim =
+        KinScentLoci::similarity(hearth_0.phenotype().kin_scent.unwrap(), bramble_0.phenotype().kin_scent.unwrap());
     assert!((kin_sim - 1.0).abs() < 1e-5);
     assert!(rival_sim < RIVAL_DISLIKE_THRESHOLD);
 
@@ -547,10 +537,7 @@ fn chemistry_breeds_share_identical_standard2048_brain_while_kin_scent_and_rival
     let learned = game.world.peer_scent_familiarity(h_id, b_id).expect("learned familiarity recorded");
     assert!(learned.familiarity > 0.25, "learned familiarity should accumulate ({})", learned.familiarity);
     let eff_after = game.world.effective_peer_scent_affinity(h_id, b_id, now).unwrap();
-    assert!(
-        eff_after >= RIVAL_DISLIKE_THRESHOLD,
-        "shared proximity should overcome rival dislike (eff={eff_after})"
-    );
+    assert!(eff_after >= RIVAL_DISLIKE_THRESHOLD, "shared proximity should overcome rival dislike (eff={eff_after})");
     let later_sense = game.world.sensory_report(h_id, now).unwrap();
     let rival_slot_after = later_sense
         .core_snapshot

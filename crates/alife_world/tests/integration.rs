@@ -36,11 +36,11 @@ mod terrain_sweep;
 #[path = "suite/cpu_policy_config.rs"]
 mod cpu_policy_config;
 
+#[path = "suite/gameplay_rules.rs"]
+mod gameplay_rules;
 #[path = "suite/generational_survivor_loop.rs"]
 mod generational_survivor_loop;
 #[path = "suite/grounded_contact_sensing.rs"]
 mod grounded_contact_sensing;
 #[path = "suite/sloped_carry_grip.rs"]
 mod sloped_carry_grip;
-#[path = "suite/gameplay_rules.rs"]
-mod gameplay_rules;

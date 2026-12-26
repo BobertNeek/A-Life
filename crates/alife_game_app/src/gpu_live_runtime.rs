@@ -432,7 +432,9 @@ fn retain_bounded_replay_patches(
             let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
             if capacity > 0
                 && cached_counts.as_ref().is_some_and(|counts| {
-                    counts.len() <= 1 && counts.keys().all(|&raw| raw == only_raw) && counts.get(&only_raw).copied().unwrap_or(0) == patches.len()
+                    counts.len() <= 1
+                        && counts.keys().all(|&raw| raw == only_raw)
+                        && counts.get(&only_raw).copied().unwrap_or(0) == patches.len()
                 })
                 && additions.iter().all(|patch| patch.header().organism_id.raw() == only_raw)
             {
@@ -479,9 +481,9 @@ fn retain_bounded_replay_patches(
     if additions.is_empty() {
         if let Some(counts) = cached_counts.as_ref() {
             let already_bounded = counts.iter().all(|(&raw, &count)| {
-                residents.get(&raw).is_some_and(|resident| {
-                    count <= resident.phenotype.replay_capture_plan().event_capacity() as usize
-                })
+                residents
+                    .get(&raw)
+                    .is_some_and(|resident| count <= resident.phenotype.replay_capture_plan().event_capacity() as usize)
             });
             if already_bounded {
                 return;
@@ -2904,10 +2906,8 @@ fn observe_sealed_topology_fields(
         if audited {
             return true;
         }
-        let cache = &mut residents
-            .get_mut(&organism_id.raw())
-            .expect("sealed resident remains owned")
-            .approximate_cache;
+        let cache =
+            &mut residents.get_mut(&organism_id.raw()).expect("sealed resident remains owned").approximate_cache;
         if !approximate_cognition::should_observe_topology(cache, patch.outcome()) {
             return false;
         }
@@ -8704,8 +8704,10 @@ impl GpuLiveBrainRuntime {
         if sel_workers > 1 {
             let residents_ref = &self.residents;
             let hardware_generation = self.backend.hardware_receipt().generation;
-            let mut work_slots: Vec<_> =
-                row_vec.into_iter().map(|pair| (Some(pair), None::<Result<PreparedLiveSelection, GameAppShellError>>)).collect();
+            let mut work_slots: Vec<_> = row_vec
+                .into_iter()
+                .map(|pair| (Some(pair), None::<Result<PreparedLiveSelection, GameAppShellError>>))
+                .collect();
             cpu_preparation::run_parallel_mut(&mut work_slots, sel_workers, |(pair, out)| {
                 let (frame, gpu_tick) = pair.take().expect("selection work item present");
                 *out = Some(Self::prepare_selection_core(residents_ref, hardware_generation, frame, gpu_tick));
@@ -9363,11 +9365,9 @@ impl GpuLiveBrainRuntime {
         // Developmental binding is part of the fallible learning attempt:
         // failures must retain eligibility and still reach both post-seal
         // sidecars, just like a rejected GPU learning dispatch.
-        let bind_result = sealed
-            .iter()
-            .try_for_each(|selection| {
-                self.bind_learning_development(selection.handle, selection.patch.outcome().outcome_tick)
-            });
+        let bind_result = sealed.iter().try_for_each(|selection| {
+            self.bind_learning_development(selection.handle, selection.patch.outcome().outcome_tick)
+        });
         let mut sidecar_outcomes: Option<(Vec<bool>, Vec<bool>)> = None;
         let learning_result = match bind_result {
             Ok(()) => {

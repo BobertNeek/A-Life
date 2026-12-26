@@ -1252,8 +1252,7 @@ impl GpuCheckpointAssetStore {
             !throttle_seq.windows(2).all(|p| {
                 p[0].sequence_cursor.checked_add(1) == Some(p[1].sequence_cursor)
                     && p[0].policy_version <= p[1].policy_version
-            })
-                || throttle_seq.last() != state.throttle_replay.last_checkpoint.as_ref()
+            }) || throttle_seq.last() != state.throttle_replay.last_checkpoint.as_ref()
                 || throttle_seq.is_empty() != state.throttle_replay.last_checkpoint.is_none(),
             ScaffoldContractError::BrainActivitySequenceMismatch
         );

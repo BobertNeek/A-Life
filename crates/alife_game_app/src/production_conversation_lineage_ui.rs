@@ -37,6 +37,9 @@ use bevy::{
     },
 };
 
+#[cfg(test)]
+#[cfg(test)]
+use crate::speech_presentation::named_addressee;
 use crate::{
     bevy_shell::{
         LiveBrainPresentationFrameResource, ProductionCuratedFounderResetCommand,
@@ -59,9 +62,6 @@ use crate::{
     BevyEntityMap, Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
     Fvr05ProductionUxStateResource, GameAppShellError, GpuLiveBrainRuntime, ProductionVoxelLaunchSummary,
 };
-#[cfg(test)]
-#[cfg(test)]
-use crate::speech_presentation::named_addressee;
 
 mod bubbles;
 pub(crate) mod composer;
@@ -98,7 +98,11 @@ impl SpeechRuntimeIdentity {
 
 #[derive(Debug, Clone)]
 enum SpeechTranslationJobContext {
-    Player { addressee: Option<OrganismId>, source_position: Vec3f, runtime_identity: SpeechRuntimeIdentity },
+    Player {
+        addressee: Option<OrganismId>,
+        source_position: Vec3f,
+        runtime_identity: SpeechRuntimeIdentity,
+    },
     Creature {
         utterance_id: UtteranceId,
         speaker_id: Option<OrganismId>,
@@ -1693,11 +1697,7 @@ fn complete_player_speech(
     receipt.validate_contract()?;
     let reserved_mask = rt.reserved_learned_alias_token_mask();
     if merge_novel_tokens(&mut state.bindings, &receipt.novel_tokens, reserved_mask) {
-        let save_id = rt
-            .live_save_authority_view()
-            .ok()
-            .map(|a| a.save_id)
-            .or_else(|| state.active_save_id.clone());
+        let save_id = rt.live_save_authority_view().ok().map(|a| a.save_id).or_else(|| state.active_save_id.clone());
         if let (Some(ux), Some(save_id)) = (ux, save_id) {
             ux.persist_speech_word_bindings(&save_id, &extract_persisted_novel_bindings(&state.bindings));
         }
@@ -1812,16 +1812,10 @@ fn refresh_creature_speech_receipt(
     if !has_unseen_creature {
         return;
     }
-    let selected =
-        selection.as_deref().zip(creatures.as_deref()).and_then(|(sel, cr)| selected_organism(sel, cr));
+    let selected = selection.as_deref().zip(creatures.as_deref()).and_then(|(sel, cr)| selected_organism(sel, cr));
     let state = &mut *state;
-    let accepted = state.presentation.ingest_world_utterances(
-        &utterances,
-        now_secs,
-        state.narration,
-        selected,
-        is_alive,
-    );
+    let accepted =
+        state.presentation.ingest_world_utterances(&utterances, now_secs, state.narration, selected, is_alive);
     state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
     for u in accepted {
         let req = match SpeechTranslationRequest::try_new(

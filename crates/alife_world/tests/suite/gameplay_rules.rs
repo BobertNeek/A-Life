@@ -35,7 +35,12 @@ fn register_organism(world: &mut HeadlessWorld, label: &str, id: OrganismId, see
     entity
 }
 
-fn structured(organism: OrganismId, action: ActionId, kind: ActionKind, target: Option<WorldEntityId>) -> ActionCommand {
+fn structured(
+    organism: OrganismId,
+    action: ActionId,
+    kind: ActionKind,
+    target: Option<WorldEntityId>,
+) -> ActionCommand {
     ActionCommand::structured(
         organism,
         action,
@@ -77,7 +82,13 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
     .unwrap();
     let silent = NeuralEmissionFrame::new(world.tick(), 1, Vec::new()).unwrap();
     let receipt = world
-        .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(&bundle, actor, &silent, 1.0, &[(ball, 1.0)])
+        .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(
+            &bundle,
+            actor,
+            &silent,
+            1.0,
+            &[(ball, 1.0)],
+        )
         .unwrap();
     assert!(receipt.succeeded);
     assert_eq!(receipt.channel_receipts[0].phase, ActionPhase::Completed);
@@ -139,8 +150,7 @@ fn same_tick_eat_consumption_does_not_invalidate_sibling_inspect() {
     assert!(receipt.succeeded);
     assert!(world.entity(berry).unwrap().consumed);
     assert!(receipt.body_event.nutrition > 0.0);
-    let inspect_ch =
-        receipt.joint.channel_outcomes.iter().find(|ch| ch.channel == MotorChannel::Posture).unwrap();
+    let inspect_ch = receipt.joint.channel_outcomes.iter().find(|ch| ch.channel == MotorChannel::Posture).unwrap();
     assert!(inspect_ch.execution_evidence.unwrap().succeeded);
 }
 
@@ -234,10 +244,20 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
     let draft_t1_peer = world
         .perception_frame_draft(PEER, t1, SensorProfile::GroundedObjectSlotsV1, HomeostaticSnapshot::baseline(t1))
         .unwrap();
-    assert!(
-        !draft_t1_actor.sensory().language_context.heard_tokens.iter().flatten().any(|t| t.utterance_id.raw() == 100)
-    );
-    assert!(draft_t1_peer.sensory().language_context.heard_tokens.iter().flatten().any(|t| t.utterance_id.raw() == 100));
+    assert!(!draft_t1_actor
+        .sensory()
+        .language_context
+        .heard_tokens
+        .iter()
+        .flatten()
+        .any(|t| t.utterance_id.raw() == 100));
+    assert!(draft_t1_peer
+        .sensory()
+        .language_context
+        .heard_tokens
+        .iter()
+        .flatten()
+        .any(|t| t.utterance_id.raw() == 100));
 
     // Peer-prompted reply allowed after 16 ticks, but rapid back-to-back peer chatter is rate-limited.
     let speak_bundle = |tick: Tick, seq: u64, flags: u32| {
@@ -267,17 +287,21 @@ fn spatial_speech_prefers_newest_deduplicates_across_ticks_and_gates_peer_replie
     }
     assert!(!world.apply_registered_motor_bundle(&speak_bundle(world.tick(), 2, 0), actor).unwrap().succeeded);
     world.try_advance_tick().unwrap();
-    assert!(world
-        .apply_registered_motor_bundle(&speak_bundle(world.tick(), 3, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1), actor)
-        .unwrap()
-        .succeeded);
+    assert!(
+        world
+            .apply_registered_motor_bundle(&speak_bundle(world.tick(), 3, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1), actor)
+            .unwrap()
+            .succeeded
+    );
     for _ in 0..16 {
         world.try_advance_tick().unwrap();
     }
-    assert!(!world
-        .apply_registered_motor_bundle(&speak_bundle(world.tick(), 4, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1), actor)
-        .unwrap()
-        .succeeded);
+    assert!(
+        !world
+            .apply_registered_motor_bundle(&speak_bundle(world.tick(), 4, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1), actor)
+            .unwrap()
+            .succeeded
+    );
 }
 
 #[test]
@@ -294,7 +318,12 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
     let _ = register_organism(&mut world, "actor", ACTOR, 0xA501);
     let tick = world.tick();
     let draft = world
-        .perception_frame_draft(ACTOR, tick, SensorProfile::GroundedTerrainVisionV1, HomeostaticSnapshot::baseline(tick))
+        .perception_frame_draft(
+            ACTOR,
+            tick,
+            SensorProfile::GroundedTerrainVisionV1,
+            HomeostaticSnapshot::baseline(tick),
+        )
         .unwrap();
     let left_nostril = draft.sensory().channels.smell_chemistry[0];
     let right_nostril = draft.sensory().channels.smell_chemistry[1];

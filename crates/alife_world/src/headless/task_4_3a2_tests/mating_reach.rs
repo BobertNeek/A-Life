@@ -141,8 +141,8 @@ fn managed_pairing_starts_one_pregnancy_and_does_not_require_the_father_at_deliv
 }
 
 fn hold_gaze_bundle(organism: OrganismId, tick: Tick, seq: u64) -> MotorCommandBundle {
-    let gaze = HeadlessWorldCommand::structured(organism, HeadlessActionIds::HOLD_GAZE, ActionKind::Look, None, None)
-        .unwrap();
+    let gaze =
+        HeadlessWorldCommand::structured(organism, HeadlessActionIds::HOLD_GAZE, ActionKind::Look, None, None).unwrap();
     MotorCommandBundle::new(
         organism,
         alife_core::ExperienceSequenceId::new(seq).unwrap(),
@@ -228,24 +228,14 @@ fn mirrored_same_tick_approach_and_push_conceives_regardless_of_acting_order() {
                 assert_eq!(low_after.homeostasis, low_before_advance.homeostasis);
                 assert_eq!(low_after.graph_state(), low_before_advance.graph_state());
                 assert_eq!(low_after.biochemical_work(), low_before_advance.biochemical_work());
-                assert_eq!(
-                    low_after.reproduction.last_update_tick,
-                    low_before_advance.reproduction.last_update_tick
-                );
+                assert_eq!(low_after.reproduction.last_update_tick, low_before_advance.reproduction.last_update_tick);
                 assert!(low_after.reproduction.mating_opportunity >= 0.50);
                 assert!(low_after.reproduction.ready);
             }
         }
-        let pregnancy = world
-            .organism_registry()
-            .get(mother_id)
-            .unwrap()
-            .pregnancy()
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected conception for swap_sexes={swap_sexes} lower_id_approaches={lower_id_approaches}"
-                )
-            });
+        let pregnancy = world.organism_registry().get(mother_id).unwrap().pregnancy().unwrap_or_else(|| {
+            panic!("expected conception for swap_sexes={swap_sexes} lower_id_approaches={lower_id_approaches}")
+        });
         assert_eq!(pregnancy.father, father_id);
         assert_eq!(pregnancy.conceived_at, next_tick);
         assert_eq!(pregnancy.due_at, Tick(next_tick.raw() + GESTATION_TICKS));
@@ -268,11 +258,17 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         let low_entity = world.agent_entity_id(MATERNAL_ID).unwrap();
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
-            .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)
+            .apply_registered_motor_bundle(
+                &approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true),
+                high_entity,
+            )
             .unwrap();
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
         assert!(world.organism_registry().iter().all(|r| r.pregnancy().is_none()));
-        assert_eq!(world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().reproduction.mating_opportunity, 0.0);
+        assert_eq!(
+            world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().reproduction.mating_opportunity,
+            0.0
+        );
     }
 
     // 2. Puberty lock on lower-ID partner blocks opportunity and conception.
@@ -300,7 +296,10 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
             .unwrap();
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
         assert!(world.organism_registry().iter().all(|r| r.pregnancy().is_none()));
-        assert_eq!(world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().reproduction.mating_opportunity, 0.0);
+        assert_eq!(
+            world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().reproduction.mating_opportunity,
+            0.0
+        );
         assert!(!world.organism_registry().get(MATERNAL_ID).unwrap().biochemistry().reproduction.ready);
     }
 
@@ -319,7 +318,10 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
-            .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)
+            .apply_registered_motor_bundle(
+                &approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true),
+                high_entity,
+            )
             .unwrap();
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
         assert!(world.organism_registry().iter().all(|r| r.pregnancy().is_none()));
@@ -348,7 +350,10 @@ fn same_tick_late_contact_preserves_barrier_puberty_energy_and_refractory_guards
         world.objects.get_mut(&high_entity.raw()).unwrap().body_yaw = std::f32::consts::PI;
         world.apply_registered_motor_bundle(&hold_gaze_bundle(MATERNAL_ID, tick, 1), low_entity).unwrap();
         world
-            .apply_registered_motor_bundle(&approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true), high_entity)
+            .apply_registered_motor_bundle(
+                &approach_and_push_bundle(PATERNAL_ID, low_entity, tick, 2, true),
+                high_entity,
+            )
             .unwrap();
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
         assert!(world.organism_registry().iter().all(|r| r.pregnancy().is_none()));
@@ -395,12 +400,8 @@ fn two_pair_world(positions: [Vec3f; 4]) -> (HeadlessWorld, [OrganismId; 4], Tic
 
 #[test]
 fn two_independent_adult_pairs_conceive_in_same_tick_deterministically() {
-    let positions = [
-        Vec3f::new(0.0, 0.0, 0.0),
-        Vec3f::new(0.5, 0.0, 0.0),
-        Vec3f::new(10.0, 0.0, 0.0),
-        Vec3f::new(10.5, 0.0, 0.0),
-    ];
+    let positions =
+        [Vec3f::new(0.0, 0.0, 0.0), Vec3f::new(0.5, 0.0, 0.0), Vec3f::new(10.0, 0.0, 0.0), Vec3f::new(10.5, 0.0, 0.0)];
     let (mut world, [m1, p1, m2, p2], next_tick) = two_pair_world(positions);
     let mut replay = world.clone();
     for sim in [&mut world, &mut replay] {
@@ -431,12 +432,8 @@ fn two_independent_adult_pairs_conceive_in_same_tick_deterministically() {
 #[test]
 fn shared_parent_cannot_conceive_twice_in_same_tick() {
     // All four adults within contact reach; test shared mother and shared father non-overlap.
-    let crowded = [
-        Vec3f::new(0.0, 0.0, 0.0),
-        Vec3f::new(0.4, 0.0, 0.0),
-        Vec3f::new(0.0, 0.0, 0.4),
-        Vec3f::new(0.4, 0.0, 0.4),
-    ];
+    let crowded =
+        [Vec3f::new(0.0, 0.0, 0.0), Vec3f::new(0.4, 0.0, 0.0), Vec3f::new(0.0, 0.0, 0.4), Vec3f::new(0.4, 0.0, 0.4)];
 
     // Shared mother: both P1 and P2 push M1 on the same tick.
     {

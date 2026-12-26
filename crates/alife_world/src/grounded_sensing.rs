@@ -286,7 +286,8 @@ impl GroundedSensorExtractor {
     pub(crate) fn extract_staged(
         snapshot: &PhysicalObservationSnapshot,
         tracker: &TrackedObjectRegistry,
-    ) -> Result<(GroundedSensingFrame, Option<crate::tracked_objects::OrganismTrackedObjects>), ScaffoldContractError> {
+    ) -> Result<(GroundedSensingFrame, Option<crate::tracked_objects::OrganismTrackedObjects>), ScaffoldContractError>
+    {
         snapshot.validate_contract()?;
         if tracker.world_seed()
             != snapshot.visible.first().map_or(tracker.world_seed(), |object| object.tracking_provenance.world_seed)

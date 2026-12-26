@@ -2639,9 +2639,7 @@ impl GpuComputePriorityGate {
     }
 
     pub(crate) fn enter_for_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
-        if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS
-            || self.starvation_cooldown.load(Ordering::Relaxed) > 0
-        {
+        if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS || self.starvation_cooldown.load(Ordering::Relaxed) > 0 {
             Some(self.enter())
         } else {
             None

@@ -519,7 +519,13 @@ impl GpuLiveBrainRuntime {
                 gp_workers,
                 |&(raw, handle, world_entity_id, forced_fail)| {
                     if forced_fail {
-                        return (raw, handle, world_entity_id, "receptors", Err(ScaffoldContractError::InvalidMemoryQuery));
+                        return (
+                            raw,
+                            handle,
+                            world_entity_id,
+                            "receptors",
+                            Err(ScaffoldContractError::InvalidMemoryQuery),
+                        );
                     }
                     let mut stage = "receptors";
                     let res = (|| -> Result<_, ScaffoldContractError> {

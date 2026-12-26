@@ -897,8 +897,7 @@ fn validate_learning_slot_layout(
             return Err(GpuClosedLoopError::MalformedUpload);
         }
         if recurrent && row.reserved != 0 {
-            let route_index =
-                *route_indices.get(index as usize).ok_or(GpuClosedLoopError::MalformedUpload)?;
+            let route_index = *route_indices.get(index as usize).ok_or(GpuClosedLoopError::MalformedUpload)?;
             let slot = route_metadata
                 .get(route_index as usize)
                 .filter(|entry| entry.route_index == route_index)

@@ -1070,14 +1070,12 @@ fn build_production_voxel_frontend_app_shell_inner(
             })?;
         let compute_gate = runtime.gpu_compute_priority_gate();
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-            render_app
-                .insert_resource(ComputeGpuPriorityGateResource(compute_gate))
-                .add_systems(
-                    bevy::render::Render,
-                    yield_render_for_compute_gpu
-                        .after(bevy::render::RenderSystems::Prepare)
-                        .before(bevy::render::RenderSystems::Render),
-                );
+            render_app.insert_resource(ComputeGpuPriorityGateResource(compute_gate)).add_systems(
+                bevy::render::Render,
+                yield_render_for_compute_gpu
+                    .after(bevy::render::RenderSystems::Prepare)
+                    .before(bevy::render::RenderSystems::Render),
+            );
         }
         app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry })
             .insert_resource(presentation)

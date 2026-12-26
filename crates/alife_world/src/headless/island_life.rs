@@ -1211,10 +1211,7 @@ impl HeadlessWorld {
             water == Some(IslandWater::Fresh) && (96. ..=193.).contains(&x) && (-249. ..=-163.).contains(&z);
         let near_hearth = self.village_warmth(position, PAVILION_HEARTH_WARMTH_RADIUS);
         let near_ember = match thermal_index {
-            Some(index) => index
-                .emberstones
-                .iter()
-                .any(|&pos| distance(position, pos) < EMBERSTONE_WARMTH_RADIUS),
+            Some(index) => index.emberstones.iter().any(|&pos| distance(position, pos) < EMBERSTONE_WARMTH_RADIUS),
             None => self.objects.values().any(|object| {
                 object.label.starts_with("island-landmark-volcanic_emberstone-")
                     && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
@@ -1281,10 +1278,7 @@ impl HeadlessWorld {
         body.shelter = site.shelter;
         let brambles = site.grounded
             && match thermal_index {
-                Some(index) => index
-                    .brambles
-                    .iter()
-                    .any(|&(xz, reach)| sanctuary::within(position, xz, reach)),
+                Some(index) => index.brambles.iter().any(|&(xz, reach)| sanctuary::within(position, xz, reach)),
                 None => self.objects.values().any(|object| {
                     object.label.starts_with("island-landmark-bramble_thicket-")
                         && sanctuary::within(position, [object.position.x, object.position.z], object.radius + 0.6)

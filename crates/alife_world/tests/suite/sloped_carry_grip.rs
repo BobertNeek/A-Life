@@ -147,9 +147,8 @@ fn assert_held_above_terrain_and_perceived(world: &mut HeadlessWorld, item: Worl
     let homeostasis = HomeostaticSnapshot::baseline(tick);
     let mut canonical = world.clone();
     let mut indexed = world.clone();
-    let frame = canonical
-        .perception_frame(ORGANISM, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
-        .unwrap();
+    let frame =
+        canonical.perception_frame(ORGANISM, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis).unwrap();
     let index = indexed.build_perception_batch_index().unwrap();
     let indexed_draft = indexed
         .perception_frame_draft_indexed(ORGANISM, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis, &index)

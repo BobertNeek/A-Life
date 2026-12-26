@@ -156,7 +156,9 @@ impl BoundedSpeechTranslator {
                 )?;
                 self.translate_with_reserved_mask(&req, reserved_novel_mask)
             }
-            SpeechTranslationInput::CreatureTokens { .. } => self.translate_with_reserved_mask(request, reserved_novel_mask),
+            SpeechTranslationInput::CreatureTokens { .. } => {
+                self.translate_with_reserved_mask(request, reserved_novel_mask)
+            }
         }
     }
 }
@@ -174,20 +176,15 @@ pub fn normalize_creature_english_words_with_bindings(
     for word in raw_words {
         match word.as_str() {
             "don't" | "dont" | "doesn't" | "doesnt" | "didn't" | "didnt" | "can't" | "cant" | "cannot" | "won't"
-            | "wont" | "wouldn't" | "wouldnt" | "shouldn't" | "shouldnt" | "couldn't" | "couldnt" | "isn't" | "isnt"
-            | "aren't" | "arent" | "wasn't" | "wasnt" | "weren't" | "werent" | "haven't" | "havent" | "hasn't"
-            | "hasnt" | "hadn't" | "hadnt" | "mustn't" | "mustnt" | "ain't" | "aint" | "never" | "nope" | "nah" => {
-                expanded.push("no".to_string())
-            }
-            "i'm" | "im" | "i" | "i've" | "ive" | "i'll" | "i'd" | "myself" | "mine" => {
-                expanded.push("me".to_string())
-            }
+            | "wont" | "wouldn't" | "wouldnt" | "shouldn't" | "shouldnt" | "couldn't" | "couldnt" | "isn't"
+            | "isnt" | "aren't" | "arent" | "wasn't" | "wasnt" | "weren't" | "werent" | "haven't" | "havent"
+            | "hasn't" | "hasnt" | "hadn't" | "hadnt" | "mustn't" | "mustnt" | "ain't" | "aint" | "never" | "nope"
+            | "nah" => expanded.push("no".to_string()),
+            "i'm" | "im" | "i" | "i've" | "ive" | "i'll" | "i'd" | "myself" | "mine" => expanded.push("me".to_string()),
             "you're" | "youre" | "you've" | "youve" | "you'll" | "you'd" | "yourself" | "yours" => {
                 expanded.push("you".to_string())
             }
-            "we're" | "we've" | "we'll" | "we'd" | "let's" | "lets" | "us" | "ours" => {
-                expanded.push("we".to_string())
-            }
+            "we're" | "we've" | "we'll" | "we'd" | "let's" | "lets" | "us" | "ours" => expanded.push("we".to_string()),
             "they're" | "they've" | "they'll" | "they'd" | "them" | "theirs" => expanded.push("they".to_string()),
             "what's" | "whats" => expanded.push("what".to_string()),
             "where's" | "wheres" => expanded.push("where".to_string()),
@@ -379,8 +376,9 @@ fn canonicalize_english_lemma_with(w: &str, is_known: &impl Fn(&str) -> bool) ->
         "thorns" | "spike" | "spikes" | "spiky" | "prickly" | "briar" => Some("thorn"),
         "toxins" | "toxic" | "venom" => Some("toxin"),
         "poisonous" | "poisons" => Some("poison"),
-        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "stung" | "shock" | "ache" | "aching"
-        | "ached" => Some("pain"),
+        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "stung" | "shock" | "ache" | "aching" | "ached" => {
+            Some("pain")
+        }
         "hurts" | "hurting" | "wound" | "wounded" | "injured" => Some("hurt"),
         "dangerous" | "hazard" | "hazards" | "unsafe" | "careful" | "beware" => Some("danger"),
         "rotten" | "spoiled" | "yuck" | "yucky" | "nasty" | "bitter" | "gross" | "worse" | "worst" => Some("bad"),
@@ -742,8 +740,7 @@ impl LlamaCppSpeechTranslator {
                     .translate_with_reserved_mask(request, reserved_novel_mask)
                     .map_err(|e| format!("bounded translation failed: {e:?}"))?;
                 let rendered = norm.join(" ");
-                receipt.rendered_text =
-                    if receipt.uncertain { format!("[uncertain] {rendered}") } else { rendered };
+                receipt.rendered_text = if receipt.uncertain { format!("[uncertain] {rendered}") } else { rendered };
                 receipt
             }
         };

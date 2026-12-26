@@ -112,7 +112,8 @@ impl HeadlessWorld {
         }
         if object.carried_by != Some(command.organism_id) {
             let grip = self.carry_grip(agent.position, agent.body_yaw);
-            if !self.physical_contact_reachable(agent.position, grip) || !self.solid_segment_clear(object.position, grip)
+            if !self.physical_contact_reachable(agent.position, grip)
+                || !self.solid_segment_clear(object.position, grip)
             {
                 return EatFailureReason::GripPathObstructed;
             }

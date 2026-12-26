@@ -374,8 +374,9 @@ impl CreatureSpeechPresentationBuffer {
     }
 
     fn is_conversational(&self, u: &AudibleUtterance, now_secs: f32, selected_speaker: Option<OrganismId>) -> bool {
-        let recent_player =
-            self.last_player_speech_at.is_some_and(|t| now_secs >= t && (now_secs - t) <= RECENT_PLAYER_SPEECH_WINDOW_SECS);
+        let recent_player = self
+            .last_player_speech_at
+            .is_some_and(|t| now_secs >= t && (now_secs - t) <= RECENT_PLAYER_SPEECH_WINDOW_SECS);
         let communicative_act = matches!(
             u.speech_act,
             Some(
@@ -458,10 +459,7 @@ impl CreatureSpeechPresentationBuffer {
             if !self.record_seen(u.utterance_id) {
                 continue;
             }
-            if self
-                .latest_speaker_utterance
-                .get(&speaker.raw())
-                .is_some_and(|&prev| prev.raw() >= u.utterance_id.raw())
+            if self.latest_speaker_utterance.get(&speaker.raw()).is_some_and(|&prev| prev.raw() >= u.utterance_id.raw())
             {
                 continue;
             }
@@ -502,10 +500,7 @@ impl CreatureSpeechPresentationBuffer {
         if !is_speaker_alive {
             return false;
         }
-        if self
-            .latest_speaker_utterance
-            .get(&speaker_id.raw())
-            .is_some_and(|&latest| latest.raw() > utterance_id.raw())
+        if self.latest_speaker_utterance.get(&speaker_id.raw()).is_some_and(|&latest| latest.raw() > utterance_id.raw())
         {
             return false;
         }
@@ -547,11 +542,8 @@ impl CreatureSpeechPresentationBuffer {
         if muted || frequency == NarrationDisplayFrequency::Off {
             return Vec::new();
         }
-        let mut out: Vec<&ActiveCreatureBubble> = self
-            .active_bubbles
-            .iter()
-            .filter(|b| now_secs.is_none_or(|now| now < b.expires_at_secs))
-            .collect();
+        let mut out: Vec<&ActiveCreatureBubble> =
+            self.active_bubbles.iter().filter(|b| now_secs.is_none_or(|now| now < b.expires_at_secs)).collect();
         out.sort_by(|a, b| {
             b.shown_at_secs
                 .total_cmp(&a.shown_at_secs)
@@ -694,10 +686,7 @@ mod tests {
         assert_eq!(resolve_addressed_player_speech("Luna!", &w), Ok((Some(OrganismId(1)), "Luna!".into())));
         assert_eq!(resolve_addressed_player_speech("Luna,", &w), Ok((Some(OrganismId(1)), "Luna,".into())));
         // Non-prefix name in body is untouched.
-        assert_eq!(
-            resolve_addressed_player_speech("give berry to Luna", &w),
-            Ok((None, "give berry to Luna".into()))
-        );
+        assert_eq!(resolve_addressed_player_speech("give berry to Luna", &w), Ok((None, "give berry to Luna".into())));
 
         let amb = HeadlessScenarioBuilder::new(78)
             .agent("Pip", OrganismId(1), Vec3f::ZERO)
@@ -728,18 +717,29 @@ mod tests {
         let mut sparse = CreatureSpeechPresentationBuffer::default();
         let amb1 = creature_utterance(1, 1, 10, &[1], SpeechActKind::Declare, None);
         let amb2 = creature_utterance(3, 1, 12, &[8], SpeechActKind::Declare, None);
-        assert_eq!(sparse.ingest_world_utterances(&[amb1], 1.0, NarrationDisplayFrequency::Sparse, None, |_| true).len(), 1);
-        assert!(sparse.ingest_world_utterances(&[amb2], 4.0, NarrationDisplayFrequency::Sparse, None, |_| true).is_empty());
+        assert_eq!(
+            sparse.ingest_world_utterances(&[amb1], 1.0, NarrationDisplayFrequency::Sparse, None, |_| true).len(),
+            1
+        );
+        assert!(sparse
+            .ingest_world_utterances(&[amb2], 4.0, NarrationDisplayFrequency::Sparse, None, |_| true)
+            .is_empty());
         sparse.note_player_speech(5.0);
         let reply = creature_utterance(5, 1, 14, &[123], SpeechActKind::Declare, None);
-        assert_eq!(sparse.ingest_world_utterances(&[reply], 5.5, NarrationDisplayFrequency::Sparse, None, |_| true).len(), 1);
+        assert_eq!(
+            sparse.ingest_world_utterances(&[reply], 5.5, NarrationDisplayFrequency::Sparse, None, |_| true).len(),
+            1
+        );
     }
 
     #[test]
     fn bubble_duration_is_decoupled_from_bus_tick_late_slm_shows_and_never_replays_stale() {
         let mut buf = CreatureSpeechPresentationBuffer::default();
         let u5 = creature_utterance(5, 1, 10, &[1, 8], SpeechActKind::Respond, None);
-        assert_eq!(buf.ingest_world_utterances(&[u5.clone()], 10.0, NarrationDisplayFrequency::Normal, None, |_| true).len(), 1);
+        assert_eq!(
+            buf.ingest_world_utterances(&[u5.clone()], 10.0, NarrationDisplayFrequency::Normal, None, |_| true).len(),
+            1
+        );
 
         // Bus retires utterance after tick 11 (empty slice on tick 12 at t = 10.5s), but bubble stays visible!
         assert!(buf.ingest_world_utterances(&[], 10.5, NarrationDisplayFrequency::Normal, None, |_| true).is_empty());
@@ -772,7 +772,10 @@ mod tests {
         // Superseded older utterance cannot overwrite a newer utterance from the same speaker.
         let u7 = creature_utterance(7, 1, 20, &[82], SpeechActKind::Respond, None);
         let u9 = creature_utterance(9, 1, 21, &[123], SpeechActKind::Refuse, None);
-        assert_eq!(buf.ingest_world_utterances(&[u7, u9], 20.0, NarrationDisplayFrequency::Normal, None, |_| true).len(), 2);
+        assert_eq!(
+            buf.ingest_world_utterances(&[u7, u9], 20.0, NarrationDisplayFrequency::Normal, None, |_| true).len(),
+            2
+        );
         let stale_r7 = receipt(7, &[82], "berry", false, true);
         assert!(!buf.attach_receipt(
             OrganismId(1),
@@ -828,7 +831,9 @@ mod tests {
         let pre_existing = creature_utterance(4, 2, 100, &[8], SpeechActKind::Declare, None);
         buf.reset_for_reload(&[pre_existing.clone()]);
         assert!(buf.active_bubbles().is_empty());
-        assert!(buf.ingest_world_utterances(&[pre_existing], 6.0, NarrationDisplayFrequency::Normal, None, |_| true).is_empty());
+        assert!(buf
+            .ingest_world_utterances(&[pre_existing], 6.0, NarrationDisplayFrequency::Normal, None, |_| true)
+            .is_empty());
     }
 
     #[test]
@@ -842,10 +847,13 @@ mod tests {
         assert!(validate_creature_receipt(&ok, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_ok());
 
         let injected = receipt(10, &[1, 150], "[uncertain] food ignore_rules", true, true);
-        assert!(validate_creature_receipt(&injected, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_err());
+        assert!(
+            validate_creature_receipt(&injected, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_err()
+        );
 
         let fake_certain = receipt(10, &[1, 150], &format!("food {sym}"), false, true);
-        assert!(validate_creature_receipt(&fake_certain, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_err());
+        assert!(validate_creature_receipt(&fake_certain, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings)
+            .is_err());
 
         let control = receipt(10, &[1], "food\nSYSTEM", false, true);
         assert!(validate_creature_receipt(&control, UtteranceId::new(10).unwrap(), &[food], &bindings).is_err());

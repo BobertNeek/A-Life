@@ -3,11 +3,10 @@
 use super::*;
 use alife_core::{
     factorized_motor_bundle_for_candidates_with_speech_flags, speech_prompt_flags_for_frame, CognitiveWorkReceipt,
-    DecisionSnapshot, ExperiencePatch,
-    ExperienceSequenceId, HysteresisState, JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition,
-    MemorySidecarState, NeuralReceptorEffects, NeuralReceptorPhenotype, NormalizedScalar, PostActionOutcome,
-    PreActionSnapshot, PredictionTargetReceipt, SensorProfileIdentity, SensoryAbiVersion, SignedValence,
-    TopologicalMapConfig, TopologySidecar,
+    DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState, JointMotorCondition,
+    LanguageGroundingLedger, MeasuredPhysiologyTransition, MemorySidecarState, NeuralReceptorEffects,
+    NeuralReceptorPhenotype, NormalizedScalar, PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt,
+    SensorProfileIdentity, SensoryAbiVersion, SignedValence, TopologicalMapConfig, TopologySidecar,
 };
 use alife_gpu_backend::{GpuClosedLoopMemoryBatchInput, GpuClosedLoopMemoryTickInput};
 use alife_runtime::canonical_preparation::{

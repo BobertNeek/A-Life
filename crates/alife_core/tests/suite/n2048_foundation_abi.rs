@@ -403,9 +403,12 @@ fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_f
     )
     .unwrap();
     let n512_expressed = CreatureGenome::early_mammal_founder(0x5120_7E57, n512_identity).unwrap().express().unwrap();
-    let n512_proj =
-        N512FounderFoundationProjection::compile(&n512_expressed, SensorProfile::GroundedTerrainVisionV1, &n512_terrain)
-            .unwrap();
+    let n512_proj = N512FounderFoundationProjection::compile(
+        &n512_expressed,
+        SensorProfile::GroundedTerrainVisionV1,
+        &n512_terrain,
+    )
+    .unwrap();
     n512_proj.validate().unwrap();
     let n512_phenotype = n512_proj.compiled_phenotype();
     assert_eq!(n512_phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
@@ -445,9 +448,9 @@ fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_f
         BrainCapacityClass::N2048_ID,
     )
     .unwrap();
-    let n2048_expressed =
-        CreatureGenome::early_mammal_founder(0x2048_7E57, n2048_identity).unwrap().express().unwrap();
-    let n2048_dev = DevelopmentState::new(n2048_expressed.brain_genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let n2048_expressed = CreatureGenome::early_mammal_founder(0x2048_7E57, n2048_identity).unwrap().express().unwrap();
+    let n2048_dev =
+        DevelopmentState::new(n2048_expressed.brain_genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
     let n2048_phenotype = PhenotypeCompiler::compile_from_foundation_asset(
         &n2048_expressed.brain_genome,
         &n2048_cap,

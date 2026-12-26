@@ -938,9 +938,7 @@ fn useful_success(
         && world.entity(target).is_some_and(|food| !food.consumed && food.carried_by == Some(step.frame.organism_id()));
     let nourished = command.primitive == alife_world::HeadlessActionIds::EAT
         && physical.contact == PhysicalContactKind::Consumed
-        && world
-            .entity(target)
-            .is_some_and(|food| food.consumed || food.carried_by == Some(step.frame.organism_id()))
+        && world.entity(target).is_some_and(|food| food.consumed || food.carried_by == Some(step.frame.organism_id()))
         && outcome.measured_physiology.is_some_and(|transition| {
             (transition.after.body.energy > transition.before.body.energy
                 || transition.after.homeostasis.drives.hunger < transition.before.homeostasis.drives.hunger)

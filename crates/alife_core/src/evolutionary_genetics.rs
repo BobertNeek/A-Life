@@ -407,11 +407,7 @@ pub struct BrainConstructionChromosome {
     /// Absent in earlier genomes so they re-express with their original layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n2048_germline_branches: Option<u16>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::dendritic::option_arc_wiring_serde"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::dendritic::option_arc_wiring_serde")]
     pub inherited_wiring: Option<std::sync::Arc<crate::dendritic::InheritedNeuralWiring>>,
     /// Opt-in independent storage gene. Log2 encoding allows small relative
     /// changes across the whole bank range. Legacy crosses consume no draw.

@@ -468,11 +468,7 @@ impl CurrentTrainingCheckpointV1 {
 
 fn calibration_wiring(
     life: &CurrentLifeCheckpointV1,
-) -> Result<(
-    alife_core::DendriticBranchSet,
-    alife_core::VNextNeuralConfig,
-    Vec<alife_gpu_backend::GpuV11SparseEdge>,
-)> {
+) -> Result<(alife_core::DendriticBranchSet, alife_core::VNextNeuralConfig, Vec<alife_gpu_backend::GpuV11SparseEdge>)> {
     let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
     let gpu = save
         .creatures

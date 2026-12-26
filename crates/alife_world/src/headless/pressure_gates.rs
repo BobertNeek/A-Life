@@ -172,7 +172,9 @@ impl HeadlessWorld {
             };
             // Verify an armed delayed latch still has its load resting on the plate.
             let armed = link.armed_at.filter(|armed| {
-                self.objects.get(&armed.load.raw()).is_some_and(|o| is_valid_load(o) && o.position == armed.load_position)
+                self.objects
+                    .get(&armed.load.raw())
+                    .is_some_and(|o| is_valid_load(o) && o.position == armed.load_position)
             });
             if link.armed_at.is_some() && armed.is_none() {
                 self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").armed_at = None;

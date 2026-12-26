@@ -147,12 +147,8 @@ fn sync_bubbles(
                 let Some(pos) = viewport.and_then(|r| bubble_position(screen, r, scale)) else { continue };
                 let primary = format_raw_creature_tokens(&b.tokens, &state.bindings);
                 if !primary.is_empty() {
-                    let gloss = bubble_gloss(
-                        state.rendered_translation_visible,
-                        b.receipt.as_ref(),
-                        b.utterance_id,
-                        &primary,
-                    );
+                    let gloss =
+                        bubble_gloss(state.rendered_translation_visible, b.receipt.as_ref(), b.utterance_id, &primary);
                     entries.push((pos, primary, gloss));
                 }
             }

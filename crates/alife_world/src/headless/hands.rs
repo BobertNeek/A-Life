@@ -864,7 +864,14 @@ mod tests {
         let actor_pos = world.entity(actor).unwrap().position;
         let memorial_pos = Vec3f::new(actor_pos.x + 0.6, actor_pos.y, actor_pos.z);
         let memorial = world
-            .spawn_island_care("test-memorial".into(), crate::island_dressing::IslandCareKind::Memorial, memorial_pos, 0.0, 1.0, 0)
+            .spawn_island_care(
+                "test-memorial".into(),
+                crate::island_dressing::IslandCareKind::Memorial,
+                memorial_pos,
+                0.0,
+                1.0,
+                0,
+            )
             .unwrap();
 
         for fixed in [incubator, dew_bowl, memorial] {
@@ -1010,10 +1017,8 @@ mod tests {
     fn same_target_grab_release_prevents_floating_and_wall_passthrough_and_defers_honestly() {
         // 1. Player-held creature (both Y-up terrain and legacy Z-up no-terrain): must defer, never float.
         for with_terrain in [true, false] {
-            let mut world = HeadlessScenarioBuilder::new(2026_0834)
-                .agent("actor", ORGANISM, Vec3f::ZERO)
-                .build()
-                .unwrap();
+            let mut world =
+                HeadlessScenarioBuilder::new(2026_0834).agent("actor", ORGANISM, Vec3f::ZERO).build().unwrap();
             if with_terrain {
                 world.terrain = Some(flat_terrain(vec![], None));
             }
@@ -1044,10 +1049,7 @@ mod tests {
         }
 
         // 2. Boxed in by walls: honest deferral with unchanged grip (no wall passthrough, no teleport).
-        let mut boxed = HeadlessScenarioBuilder::new(2026_0835)
-            .agent("actor", ORGANISM, Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let mut boxed = HeadlessScenarioBuilder::new(2026_0835).agent("actor", ORGANISM, Vec3f::ZERO).build().unwrap();
         let ball = boxed.spawn_toy("ball", Vec3f::new(0.5, 0.0, 0.0), true).unwrap();
         assert!(boxed.apply_command(&command(HeadlessActionIds::GRAB, ball)).unwrap().execution.succeeded);
         boxed.terrain = Some(flat_terrain(
@@ -1066,10 +1068,7 @@ mod tests {
         assert_eq!(boxed.entity(ball).unwrap().position, before_pos);
 
         // 3. Single forward wall: releases cleanly on the clear side without crossing the wall.
-        let mut walled = HeadlessScenarioBuilder::new(2026_0836)
-            .agent("actor", ORGANISM, Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let mut walled = HeadlessScenarioBuilder::new(2026_0836).agent("actor", ORGANISM, Vec3f::ZERO).build().unwrap();
         let ball = walled.spawn_toy("ball", Vec3f::new(0.5, 0.0, 0.0), true).unwrap();
         assert!(walled.apply_command(&command(HeadlessActionIds::GRAB, ball)).unwrap().execution.succeeded);
         walled.terrain = Some(flat_terrain(vec![[0.85, -2.0, 1.2, 2.0, -1.0, 2.0]], None));
@@ -1083,10 +1082,7 @@ mod tests {
     fn dense_grove_swaps_and_feet_release_and_dropped_protected_eggs_respect_terrain() {
         // Dense grove of narrow r=0.32 trees at radius 0.95 blocks all ring slots (0.45 <= 0.32+0.25)
         // while feet at (0,0,0) has 0.95 > 0.57 clearance.
-        let mut grove = HeadlessScenarioBuilder::new(2026_0837)
-            .agent("actor", ORGANISM, Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let mut grove = HeadlessScenarioBuilder::new(2026_0837).agent("actor", ORGANISM, Vec3f::ZERO).build().unwrap();
         grove.terrain = Some(flat_terrain(vec![], None));
         for (idx, deg) in [0.0_f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0].into_iter().enumerate() {
             let rad = deg.to_radians();
@@ -1193,8 +1189,14 @@ mod tests {
         assert!(terrain.walkable(egg_pos.x, egg_pos.z), "dropped egg must land on walkable ground: {egg_pos:?}");
         let expected_y = terrain.surface().height(egg_pos.x, egg_pos.z).unwrap();
         assert!((egg_pos.y - expected_y).abs() < 1e-4, "dropped egg must be grounded: {egg_pos:?} vs y={expected_y}");
-        assert!((egg_pos.y - actor_pos.y).abs() > 0.05, "dropped egg must follow slope height, not actor.y: {egg_pos:?}");
-        assert!(egg_world.egg_is_sheltered(egg_pos), "egg dropped beside deployed nest should be sheltered: {egg_pos:?}");
+        assert!(
+            (egg_pos.y - actor_pos.y).abs() > 0.05,
+            "dropped egg must follow slope height, not actor.y: {egg_pos:?}"
+        );
+        assert!(
+            egg_world.egg_is_sheltered(egg_pos),
+            "egg dropped beside deployed nest should be sheltered: {egg_pos:?}"
+        );
         // Verify hatching from the dropped grounded egg succeeds cleanly.
         egg_world.dressing_mut().eggs.get_mut(&egg.raw()).unwrap().hatch_at = Tick::ZERO;
         egg_world.hatch_island_eggs().unwrap();
