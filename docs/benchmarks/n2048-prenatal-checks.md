@@ -8,6 +8,8 @@ Pass `--guided-evolution` to `generational_survivor_eval` on the treatment run. 
 
 The [standard Island benchmark](n2048-survival.md) suppresses spontaneous mutations. It cannot exercise these repairs. A guided cohort still reports the outcome of every survival criterion. Even if all criteria pass and no repair was needed, `graduation_passed` stays false and the standard scorer rejects the report.
 
+Use `--observe-learning` for **both** runs on the same GPU. Compare the report's `gpu_learning_v1.by_organism` entries to the same IDs in `individuals`. The observer counts committed waking updates and the subset with a nonzero weight change. Repeated changes to a weight count each time. A creature without a receipt contributes no updates. The observer reads existing receipts after each completed tick and requests no new GPU transfers. A change in fast weights alone cannot establish a learned skill or lasting retention.
+
 Code creating a fresh world can call `HeadlessWorld::enable_guided_evolution_for_new_game()` before the first tick, including before advancing the founders to adulthood. The rule is off by default. A world that opted in saves `guided_evolution_v1` and includes it in the canonical signature. Its presence also identifies treatment reports. A missing field retains the previous save encoding and behavior. Load never enrolls an existing pregnancy.
 
 The report counts motor, waking credit, learning and sleep checks separately. A skipped circuit had no monitored mutation or used an unsupported brain. A restored circuit can involve several alleles. An inconclusive check could not validate a repair and kept the accepted conception. These counters never affect decisions, physiology, eligibility, time to birth or reproduction.

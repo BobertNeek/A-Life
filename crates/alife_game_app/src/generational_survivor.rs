@@ -35,6 +35,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary};
 
+mod learning;
+pub use learning::{GpuLearningEvidence, IndividualLearning};
+
 pub const GENERATIONAL_SURVIVOR_SCHEMA: &str = "alife.generational_survivor_graduation.v1";
 pub const GENERATIONAL_SURVIVOR_SCHEMA_VERSION: u16 = 1;
 
@@ -104,6 +107,7 @@ pub struct GenerationalSurvivorConfig {
     pub natural_supplies: bool,
     pub mutations_disabled: bool,
     pub guided_evolution: bool,
+    pub observe_learning: bool,
     pub hatch_limit: Option<u8>,
     pub founders: u16,
     pub ticks: u64,
@@ -144,6 +148,7 @@ impl GenerationalSurvivorConfig {
             natural_supplies: false,
             mutations_disabled: false,
             guided_evolution: false,
+            observe_learning: false,
             hatch_limit: None,
             founders: 4,
             ticks: 6_000,
@@ -345,6 +350,8 @@ pub struct GenerationalSurvivorReport {
     pub mutations_disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guided_evolution_v1: Option<alife_world::GuidedEvolutionStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_learning_v1: Option<GpuLearningEvidence>,
     pub requested_hatch_limit: Option<u8>,
     pub effective_hatch_limit: Option<u8>,
     #[serde(default)]
@@ -1091,6 +1098,7 @@ impl CohortTracker {
             natural_supplies: config.natural_supplies,
             mutations_disabled: config.mutations_disabled,
             guided_evolution_v1: world.guided_evolution_stats(),
+            gpu_learning_v1: None,
             requested_hatch_limit: config.hatch_limit,
             effective_hatch_limit: world.island_hatch_limit(),
             ticks_at_hatch_limit: self.ticks_at_hatch_limit,
@@ -1386,6 +1394,7 @@ fn run_gpu_cohort(
     runtime.rebind_durable_checkpoint_boundary(&save, &assets, &exact)?;
 
     let mut tracker = CohortTracker::new(runtime.live_world());
+    let mut learning = config.observe_learning.then(GpuLearningEvidence::default);
     let mut ticks_executed = 0u64;
     let mut requests = 0;
     let mut stop_requested = false;
@@ -1428,6 +1437,9 @@ fn run_gpu_cohort(
         match outcome {
             Ok(GpuLiveTickOutcome::Progressed(summaries)) => {
                 ticks_executed += 1;
+                if let Some(evidence) = &mut learning {
+                    evidence.observe(&runtime);
+                }
                 tracker.observe_tick(runtime.live_world(), &summaries);
                 tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
             }
@@ -1469,14 +1481,16 @@ fn run_gpu_cohort(
         }
     }
 
-    Ok(tracker.finalize(
+    let mut report = tracker.finalize(
         config,
         loaded,
         runtime.live_world(),
         hardware,
         ticks_executed,
         started.elapsed().as_secs_f64(),
-    ))
+    );
+    report.gpu_learning_v1 = learning;
+    Ok(report)
 }
 
 #[cfg(feature = "cpu-training")]
@@ -2013,6 +2027,9 @@ pub fn run_generational_survivor_eval(
     config: &GenerationalSurvivorConfig,
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
     config.validate_hatch_limit()?;
+    if config.observe_learning && config.backend != ExecutionBackendMode::GpuAuthoritative {
+        return Err("--observe-learning requires GPU authority".into());
+    }
     let loaded = load_checkpoint_germline(&config.checkpoint_path)?;
     let game = build_cohort_world(config, &loaded)?;
 
@@ -2240,6 +2257,16 @@ mod tests {
         assert!(!config.eligible_for_graduation(&world));
         config.guided_evolution = false;
         assert!(!config.eligible_for_graduation(&world));
+    }
+
+    #[test]
+    fn cpu_cohorts_cannot_claim_gpu_learning_evidence() {
+        let mut config = GenerationalSurvivorConfig::new(PathBuf::new());
+        assert!(!config.observe_learning);
+        config.backend = ExecutionBackendMode::CpuOptIn;
+        config.observe_learning = true;
+        let error = run_generational_survivor_eval(&config).unwrap_err();
+        assert_eq!(error.to_string(), "--observe-learning requires GPU authority");
     }
 
     #[test]
