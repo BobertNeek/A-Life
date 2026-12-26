@@ -2111,12 +2111,12 @@ impl WorldSaveState {
             return Ok(());
         }
         let messages: BTreeMap<_, _> = self.audible_utterances.iter().map(|u| (u.utterance_id, u)).collect();
-        let listeners: BTreeSet<_> = self.objects.iter().filter_map(|o| o.organism_id).collect();
+        let listeners: BTreeSet<_> = self.objects.iter().filter_map(|o| o.organism_id.map(OrganismId::raw)).collect();
         let mut seen = BTreeSet::new();
         for &(listener, id, heard) in &self.delivered_utterance_ticks {
             let utterance = messages.get(&id).ok_or(ScaffoldContractError::InvalidId)?;
-            if !listeners.contains(&listener)
-                || !seen.insert((listener, id))
+            if !listeners.contains(&listener.raw())
+                || !seen.insert((listener.raw(), id))
                 || utterance.speaker_id == Some(listener)
                 || utterance.addressee.is_some_and(|to| to != listener)
                 || heard.raw() < utterance.emitted_tick.raw()
