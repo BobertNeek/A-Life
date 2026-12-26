@@ -1,10 +1,10 @@
 """Check the first committed tick after two fresh-process reloads of a live GPU world.
 
 Both resumes consume the same saved scheduling sample as uninterrupted play.
-Only GPU duration measured *during* the final tick (input to the following tick)
-and the checksums derived from it can differ in the save. Each run's independent
-archive must attest its own admissions. Longer trajectories may see different
-hardware pressure.
+Only GPU duration measured during the final tick and its derived checksums
+can differ in the save. The next pressure sample includes this duration.
+Production v2 authenticates the sample but ignores hardware pressure when
+selecting work. Each run's archive must attest its own admissions.
 """
 
 from __future__ import annotations

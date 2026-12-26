@@ -195,10 +195,13 @@ python -B scripts/check_world_epoch_resume.py --binary $exe --seed 240910 --boun
 This command plays through tick 3,001 and starts two more processes from the
 same tick 3,000 snapshot. It verifies the files with the production loader,
 compares the world, each brain, the active assets and the full observations,
-and checks each candidate's admission in its own archive. The GPU duration
-measured during tick 3,001 feeds the *next* scheduling decision. The comparison
-records that duration separately and requires the schedule actually used at
-3,001 to match. A difference in committed state returns a nonzero exit status.
+and checks each candidate's admission in its own archive. It compares the
+schedule actually used at tick 3,001. The GPU duration measured during that
+tick is recorded separately for the following sample. It affects the sample's
+digest. The [production policy](../../crates/alife_core/src/activity.rs) ignores
+hardware pressure when choosing work. It retains the four-to-three microstep
+transition at 75% brain ATP. A difference in committed state returns a nonzero
+exit status.
 
 For a comparison with acquired connections, use `--sleep-arm rest-onset-v1`
 on the same command. Use `--sleep-arm matched-control` in a fresh directory
@@ -231,14 +234,39 @@ offspring. Each had 26 offspring mutations, no deaths and zero ticks of
 premature reproductive drive. The rest-onset world had two completed
 cycles, two acquired connections and 55,216 nonzero lifetime entries. The
 control had zero of each. This exercises recovery after structural learning.
-It does not show a survival benefit or guarantee that later GPU timing
-decisions will be identical.
+This short observation cannot establish a survival benefit. Later samples
+can differ even when the work selected by the scheduler agrees.
 
 The executable SHA-256 was
 `7de05ce651e64cf8b99084f7c75b1bc8352221be0acdff043894f704a7d6b497`.
 The lab directory `qualia-integration-20261226` holds the three
 `restore-probe-*` comparisons. The `independent-epoch-audit` directory holds
 the two `f0d-boundary-21419-*` inventories with 78 verified assets each.
+
+### Independent T4 restart
+
+On a Colab T4, the Linux build of `f0d09d9e` also passed the ordinary
+seed 240910 comparison from 3,000 to 3,001. All five residents matched
+between uninterrupted play and the two reloads on that machine. The three
+next duration samples were 9,120,352, 9,139,744 and 9,143,744 ns. The T4
+lab record is `colab-f0d09d9e/gpu-t4-std/receipts/epoch_resume/first-tick.json`
+under `qualia-integration-20261226`. Each device was compared with itself.
+The check makes no claim of equality across drivers.
+
+### Test several updates after a fresh launch
+
+```powershell
+cargo test --locked --release -j 2 -p alife_game_app --lib --features world-epoch -- --ignored --exact world_epoch::snapshot::restart::r86_replays_across_refreshes_in_a_new_process --test-threads=1
+```
+
+This [test](../../crates/alife_game_app/src/world_epoch/snapshot/restart.rs)
+saves the four founders at tick 13 on seed 240910. The child process uses
+the saved sample at tick 14. For ticks 15–37 it receives the first process's
+recorded pressure samples so even the timing inputs in the receipts
+match. It recomputes decisions, actions and learning from the restored state.
+The test compares world signatures, cognitive context, GPU receipts and
+learning changes on each tick, then checks the final resident states and
+asset references. Both processes validate the referenced assets.
 
 ## Read the evidence
 
@@ -263,9 +291,9 @@ the two `f0d-boundary-21419-*` inventories with 78 verified assets each.
 - A bite requires a completed `Eat` channel with `Consumed` contact and matching
   sealed experience. Energy gain and hunger relief count measured changes on
   that tick. Repeated feeding spans at least 120 ticks. Post-sleep feeding
-  requires sleep strictly between two bites. The runtime removes action
-  summaries for organisms retired during the tick. Their final archive is
-  authoritative for lifetime statistics.
+  requires sleep strictly between two bites. The observer retains the last
+  sealed action when the runtime removes a retired organism. The final
+  archive remains authoritative for lifetime statistics.
 - Peer records are directional. Rival exits count observer–peer pairs whose
   genetic similarity began below the rival threshold and whose effective
   affinity crossed it with learned familiarity. These are descriptive
