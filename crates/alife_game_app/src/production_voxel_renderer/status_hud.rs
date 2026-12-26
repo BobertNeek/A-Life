@@ -160,7 +160,7 @@ struct AlertName;
 #[derive(Component)]
 struct Portrait;
 #[derive(Component)]
-struct PortraitCamera;
+pub(super) struct PortraitCamera(Option<Entity>);
 #[derive(Component)]
 struct AlertIcon;
 #[derive(Component)]
@@ -1348,7 +1348,7 @@ pub(super) fn spawn_portrait(world: &mut World) {
     ));
     world.spawn((
         Name::new("Selected Hearthling portrait"),
-        PortraitCamera,
+        PortraitCamera(None),
         Camera3d::default(),
         Camera {
             is_active: false,
@@ -1367,13 +1367,30 @@ pub(super) fn spawn_portrait(world: &mut World) {
     }
 }
 
+// Only edit the thumbnail's visible set. The same animated meshes retain
+// their normal scene visibility, lights and Studio / Kiln render layers.
+pub(super) fn isolate_portrait(
+    parents: Query<&ChildOf>,
+    mut portraits: Query<(&PortraitCamera, &mut bevy::camera::visibility::VisibleEntities)>,
+) {
+    for (camera, mut visible) in &mut portraits {
+        let Some(root) = camera.0 else {
+            visible.clear_all();
+            continue;
+        };
+        for entities in visible.entities.values_mut() {
+            entities.retain(|&e| e == root || parents.iter_ancestors(e).any(|ancestor| ancestor == root));
+        }
+    }
+}
+
 fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
-    let framing = selected.and_then(|id| {
+    let subject = selected.and_then(|id| {
         let entity = world.get_resource::<BevyEntityMap>()?.bevy_entity(id)?;
         let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
-        if root.stable_id != id {
-            return None;
-        }
+        (root.stable_id == id).then_some(entity)
+    });
+    let framing = subject.and_then(|entity| {
         let tf = world.get::<Transform>(entity)?;
         #[cfg(feature = "production-voxel-frontend")]
         if let Some(shot) = portrait::ferracotta(world, entity, *tf) {
@@ -1387,9 +1404,12 @@ fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
             .looking_at(center, Vec3::Y);
         Some((shot, 0.08, 2.6))
     });
-    for (mut cam, mut pose, mut projection) in
-        world.query_filtered::<(&mut Camera, &mut Transform, &mut Projection), With<PortraitCamera>>().iter_mut(world)
+    for (mut portrait, mut cam, mut pose, mut projection) in
+        world.query::<(&mut PortraitCamera, &mut Camera, &mut Transform, &mut Projection)>().iter_mut(world)
     {
+        if portrait.0 != subject {
+            portrait.0 = subject;
+        }
         if cam.is_active != framing.is_some() {
             cam.is_active = framing.is_some();
         }

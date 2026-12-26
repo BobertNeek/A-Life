@@ -2,6 +2,34 @@ use super::*;
 use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, Tick, Vec3f};
 use alife_world::{HeadlessScenarioBuilder, PlayerCareKindSet, WorldOrganismRecord};
 
+#[test]
+fn portrait_shows_only_the_selected_rig_without_hiding_anything_in_the_world() {
+    use bevy::camera::visibility::VisibleEntities;
+    use std::any::TypeId;
+
+    let mut app = App::new();
+    app.add_systems(PostUpdate, isolate_portrait);
+    let world = app.world_mut();
+    let first = world.spawn_empty().id();
+    let rig = world.spawn(ChildOf(first)).id();
+    let face = world.spawn(ChildOf(rig)).id();
+    let second = world.spawn_empty().id();
+    let other_face = world.spawn(ChildOf(second)).id();
+    let foliage = world.spawn_empty().id();
+    let meshes = TypeId::of::<Mesh3d>();
+    let scene = [foliage, other_face, face, first];
+    let mut all = VisibleEntities::default();
+    all.get_mut(meshes).extend(scene);
+    let main = world.spawn(all.clone()).id();
+    let portrait = world.spawn((PortraitCamera(None), VisibleEntities::default())).id();
+    for (subject, expected) in [(Some(first), &[face, first][..]), (Some(second), &[other_face][..]), (None, &[][..])] {
+        app.world_mut().entity_mut(portrait).insert((PortraitCamera(subject), all.clone()));
+        app.update();
+        assert_eq!(app.world().get::<VisibleEntities>(portrait).unwrap().get(meshes), expected);
+        assert_eq!(app.world().get::<VisibleEntities>(main).unwrap().get(meshes), &scene);
+    }
+}
+
 fn authoritative_world() -> HeadlessWorld {
     let mut world = HeadlessScenarioBuilder::new(21)
         .agent("agent", OrganismId(1), Vec3f::ZERO)

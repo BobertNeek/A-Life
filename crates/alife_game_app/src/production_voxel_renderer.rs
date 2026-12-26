@@ -2109,6 +2109,10 @@ pub fn spawn_fvr03_production_voxel_scene(
             .chain()
             .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        status_hud::isolate_portrait.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+    );
     #[cfg(not(feature = "vfx-hanabi"))]
     app.add_systems(Update, animate_fvr07_production_vfx.in_set(ProductionVoxelPresentationSet::ProceduralAnimation));
     #[cfg(feature = "gpu-runtime")]
