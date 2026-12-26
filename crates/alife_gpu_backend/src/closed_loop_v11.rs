@@ -445,8 +445,8 @@ impl GpuV11CausalState {
         Ok(())
     }
 
-    /// Discovers and accepts bounded core candidates, then atomically replaces
-    /// only the sparse target spans touched by the bounded evidence set.
+    /// Discover and admit bounded core candidates, then atomically rebuild
+    /// the acquired spans, including candidates retained across phases.
     pub fn apply_structural_phase(
         &mut self,
         evidence: &[CoactivationEvidence],
@@ -461,60 +461,43 @@ impl GpuV11CausalState {
             .structural
             .discover_candidates(evidence)
             .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        let structural = next
+        let (structural, admitted) = next
             .structural
-            .apply_structural_phase()
+            .apply_structural_phase_with_admissions()
             .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
 
-        let mut indexed_pairs = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
-        for span in &self.sparse_spans {
-            for edge in &span.edges {
-                indexed_pairs.entry(edge.source).or_default().insert(edge.target, edge.route);
-            }
-        }
-        for item in evidence {
-            indexed_pairs.entry(item.source).or_default().entry(item.target).or_insert(u32::from(item.region));
+        // A winner may be absent from this replay, or another region may
+        // have proposed the same pair. Only the winning route is authoritative.
+        let mut routes: BTreeMap<_, _> = self
+            .sparse_spans
+            .iter()
+            .flat_map(|span| &span.edges)
+            .map(|edge| ((edge.source, edge.target), edge.route))
+            .collect();
+        for item in &admitted {
+            routes.insert((item.source, item.target), u32::from(item.region));
         }
 
         let mut rebuilt_by_target = BTreeMap::<u32, Vec<GpuV11SparseEdge>>::new();
         for (source, target, weight) in next.structural.connections() {
-            let Some(&route) = indexed_pairs.get(&source).and_then(|targets| targets.get(&target)) else {
-                continue;
-            };
             if weight == 0.0 {
                 continue;
             }
+            let &route = routes.get(&(source, target)).ok_or(ScaffoldContractError::InvalidSparseProjectionSchema)?;
             rebuilt_by_target.entry(target).or_default().push(GpuV11SparseEdge { source, target, route, weight });
         }
-        let rebuilt =
-            rebuilt_by_target.into_iter().map(|(target, edges)| GpuV11SparseSpan { target, edges }).collect::<Vec<_>>();
-        if structural.accepted_edges > 0 {
-            let accepted = evidence.iter().find_map(|item| {
-                let already_present = self.sparse_spans.iter().any(|span| {
-                    span.target == item.target
-                        && span.edges.iter().any(|edge| edge.source == item.source && edge.target == item.target)
-                });
-                if already_present {
-                    return None;
-                }
-                rebuilt
-                    .iter()
-                    .find(|span| span.target == item.target)
-                    .and_then(|span| {
-                        span.edges.iter().find(|edge| edge.source == item.source && edge.target == item.target)
-                    })
-                    .filter(|edge| edge.weight.is_finite() && edge.weight != 0.0)
-                    .map(|edge| AddLifetimeSynapse {
-                        source: item.source,
-                        target: item.target,
-                        route: edge.route,
-                        initial_weight: edge.weight,
-                        evidence: *item,
-                    })
-            });
-            next.pending_lifetime_synapse = accepted;
-        }
-        next.sparse_spans = rebuilt;
+        next.pending_lifetime_synapse = admitted.into_iter().find_map(|item| {
+            let edge = rebuilt_by_target.get(&item.target)?.iter().find(|edge| edge.source == item.source)?;
+            Some(AddLifetimeSynapse {
+                source: edge.source,
+                target: edge.target,
+                route: edge.route,
+                initial_weight: edge.weight,
+                evidence: item,
+            })
+        });
+        next.sparse_spans =
+            rebuilt_by_target.into_iter().map(|(target, edges)| GpuV11SparseSpan { target, edges }).collect();
         next.last_work.structural = structural;
         next.last_work.cognitive = next.make_cognitive_receipt()?;
         *self = next;
@@ -665,6 +648,85 @@ fn validate_dendritic_branches(neuron_count: u32, branches: &DendriticBranchSet)
 mod tests {
     use super::*;
     use alife_core::{DendriticBranch, DendriticInputRef};
+
+    #[test]
+    fn retained_candidate_reaches_the_sparse_plan_after_restore_without_new_evidence() {
+        // The first two ranked proposals from R86 seed 21419, resident 5,
+        // age 15. Only one edit fits in a phase. The second phase is a
+        // device-free contract probe, not an observed sleep cycle.
+        let proposal = |source, target| CoactivationEvidence {
+            region: 0,
+            source,
+            target,
+            coactivation: 1,
+            eligibility: 31_129,
+            concept_gap_support: 0,
+        };
+        let first = proposal(0, 1072);
+        let retained = proposal(256, 1776);
+        let mut state = GpuV11CausalState::new(
+            2048,
+            DendriticBranchSet::new(Vec::new()).unwrap(),
+            StructuralPlasticityConfig {
+                max_regions: 1,
+                max_accepted_per_phase: 1,
+                max_structural_edges: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work = state.apply_structural_phase(&[first, retained]).unwrap();
+        assert_eq!(work.structural.candidates_kept, 1);
+        let pending = state.pending_lifetime_synapse().unwrap();
+        assert_eq!(pending.evidence, first);
+        state.clear_pending_lifetime_synapse(&pending).unwrap();
+        let mut state = GpuV11CausalState::restore(state.checkpoint()).unwrap();
+        let work = state.apply_structural_phase(&[]).unwrap();
+        assert_eq!(work.structural.accepted_edges, 1);
+        assert_eq!(work.structural.active_edges, 2);
+        let edges = state.sparse_spans().iter().flat_map(|span| &span.edges).collect::<Vec<_>>();
+        assert_eq!(edges.len(), 2);
+        assert_eq!((edges[1].source, edges[1].target, edges[1].route), (256, 1776, 0));
+        assert_eq!(state.pending_lifetime_synapse().unwrap().evidence, retained);
+    }
+
+    #[test]
+    fn structural_routes_follow_winners_and_never_reassign_existing_edges() {
+        let mut state = GpuV11CausalState::new(
+            8,
+            DendriticBranchSet::new(Vec::new()).unwrap(),
+            StructuralPlasticityConfig::default(),
+        )
+        .unwrap();
+        let weaker = CoactivationEvidence {
+            region: 1,
+            source: 2,
+            target: 5,
+            coactivation: 1,
+            eligibility: 4,
+            concept_gap_support: 0,
+        };
+        let winner = CoactivationEvidence { region: 3, eligibility: 30, ..weaker };
+        let other = CoactivationEvidence { region: 2, source: 4, ..weaker };
+        let work = state.apply_structural_phase(&[weaker, other, winner]).unwrap();
+        assert_eq!(work.structural.accepted_edges, 2);
+        let pending = state.pending_lifetime_synapse().unwrap();
+        assert_eq!(pending.evidence, winner);
+        state.clear_pending_lifetime_synapse(&pending).unwrap();
+        assert_eq!(state.sparse_spans()[0].edges[0].route, 3);
+        assert_eq!(state.sparse_spans()[0].edges[1].route, 2);
+        let before = state.sparse_spans().to_vec();
+        state.apply_structural_phase(&[weaker]).unwrap();
+        assert_eq!(state.sparse_spans(), before);
+        assert!(state.pending_lifetime_synapse().is_none());
+
+        // An orphaned legacy connection has no authoritative route. Do not
+        // silently drop it or guess its route from unrelated fresh evidence.
+        state.sparse_spans.clear();
+        let original = state.checkpoint();
+        assert_eq!(state.apply_structural_phase(&[weaker]), Err(ScaffoldContractError::InvalidSparseProjectionSchema));
+        assert_eq!(state.checkpoint(), original);
+    }
 
     #[test]
     fn restore_rejects_dendritic_indices_outside_the_neuron_layout() {

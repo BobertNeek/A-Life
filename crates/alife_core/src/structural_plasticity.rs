@@ -328,13 +328,22 @@ impl StructuralPlasticityState {
         })
     }
     pub fn apply_structural_phase(&mut self) -> Result<StructuralWorkReceipt, StructuralPlasticityError> {
+        self.apply_structural_phase_with_admissions().map(|(work, _)| work)
+    }
+
+    /// Return the winning candidates in admission order, including any retained
+    /// across phases. Their region identifies the route for the live sparse
+    /// plan. This transient list is bounded by the phase's edit budget.
+    pub fn apply_structural_phase_with_admissions(
+        &mut self,
+    ) -> Result<(StructuralWorkReceipt, Vec<CoactivationEvidence>), StructuralPlasticityError> {
         let mut candidates: Vec<StructuralCandidate> =
             self.candidates.values().flat_map(|items| items.iter().copied()).collect();
         candidates.sort_unstable_by(candidate_order);
         let candidate_comparisons = self.last_candidate_comparisons;
-        let mut accepted = 0_usize;
+        let mut accepted = Vec::new();
         for candidate in candidates {
-            if accepted >= usize::from(self.config.max_accepted_per_phase)
+            if accepted.len() >= usize::from(self.config.max_accepted_per_phase)
                 || self.connection_count() >= usize::from(self.config.max_structural_edges)
             {
                 break;
@@ -355,18 +364,26 @@ impl StructuralPlasticityState {
                 age: candidate.age,
             })?;
             self.remove_candidate(candidate);
-            accepted += 1;
+            accepted.push(CoactivationEvidence {
+                region: candidate.region,
+                source: candidate.source,
+                target: candidate.target,
+                coactivation: candidate.coactivation,
+                eligibility: candidate.eligibility,
+                concept_gap_support: candidate.concept_gap_support,
+            });
         }
         let pruned = self.prune_weak_connections_internal();
         self.last_candidate_comparisons = 0;
-        Ok(StructuralWorkReceipt {
+        let receipt = StructuralWorkReceipt {
             candidate_comparisons,
             candidates_kept: self.candidate_count() as u16,
-            accepted_edges: accepted as u16,
+            accepted_edges: accepted.len() as u16,
             pruned_edges: pruned as u16,
             active_edges: self.connection_count() as u16,
             deterministic_digest: self.deterministic_digest(),
-        })
+        };
+        Ok((receipt, accepted))
     }
     pub fn record_edge_support(
         &mut self,
@@ -410,6 +427,10 @@ impl StructuralPlasticityState {
     /// Stored edges in target-major, then source order, without recomputing weights.
     pub fn connections(&self) -> impl Iterator<Item = (u32, u32, f32)> + '_ {
         self.connections.values().flatten().map(|edge| (edge.source, edge.target, edge.weight))
+    }
+    /// The actual inherited limits for this graph, including on exact resume.
+    pub const fn config(&self) -> StructuralPlasticityConfig {
+        self.config
     }
     pub fn candidate_count(&self) -> usize {
         self.candidates.values().map(Vec::len).sum()
@@ -508,6 +529,47 @@ fn mix_digest(mut digest: u64, value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_admission_carries_accumulated_support_and_survives_unsampled_phases() {
+        let mut state = StructuralPlasticityState::new(
+            16,
+            StructuralPlasticityConfig { max_accepted_per_phase: 1, ..Default::default() },
+        )
+        .unwrap();
+        let retained = CoactivationEvidence {
+            region: 3,
+            source: 2,
+            target: 4,
+            coactivation: 1,
+            eligibility: 7,
+            concept_gap_support: 2,
+        };
+        let first = CoactivationEvidence { source: 1, eligibility: 50, ..retained };
+        state.discover_candidates(&[first, retained, retained]).unwrap();
+        let (work, admitted) = state.apply_structural_phase_with_admissions().unwrap();
+        assert_eq!(admitted, [first]);
+        assert_eq!(work.candidates_kept, 1);
+        let saved = serde_json::to_vec(&state).unwrap();
+        let mut restored: StructuralPlasticityState = serde_json::from_slice(&saved).unwrap();
+        let (work, admitted) = restored.apply_structural_phase_with_admissions().unwrap();
+        assert_eq!(work, state.apply_structural_phase().unwrap());
+        assert_eq!(state, restored);
+        assert_eq!(
+            admitted,
+            [CoactivationEvidence { coactivation: 2, eligibility: 14, concept_gap_support: 4, ..retained }]
+        );
+
+        // The bounded replay is not an inventory of all used edges.
+        restored.discover_candidates(&[]).unwrap();
+        let (work, admitted) = restored.apply_structural_phase_with_admissions().unwrap();
+        assert!(admitted.is_empty());
+        assert_eq!(work.pruned_edges, 0);
+        assert_eq!(state, restored);
+        restored.record_edge_support(retained.source, retained.target, 0).unwrap();
+        assert_eq!(restored.apply_structural_phase().unwrap().pruned_edges, 1);
+        assert_eq!(restored.connections().collect::<Vec<_>>(), vec![(1, 4, 0.053)]);
+    }
 
     #[test]
     fn bounded_growth_changes_later_compute_and_pruning_removes_weak_edge() {
