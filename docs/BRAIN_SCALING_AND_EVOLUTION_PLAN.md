@@ -48,13 +48,14 @@ Post-RL brains do **not** need to roll back to a pre-RL checkpoint (`R62`) befor
 - **Clean post-RL hand-wiring:** New circuits can read from remapped lower-half sensory/executive/memory/reflex neurons and write cleanly into the dormant upper half of lobes (and fresh `ActionPlanning` decoder synapses) without disturbing trained lower-half weights.
 - **Cumulative framework masks (`qualia.framework_mask.v1`):** Each promoted tier freezes its proven circuits into a mask so the next round of RL trains in fresh plastic reserve rather than overwriting lower strata.
 
-### Engineering Prerequisites When Implementing `N2048 → N4096` Migration
+### Research migration from `N2048` to `N4096`
 
-Before migrating a promoted `N2048` checkpoint to `N4096`, update the migration pipeline for four concrete invariants:
-1. **Remap `v11_checkpoint` neuron IDs:** Apply `PhenotypeGrowthReceipt::source_to_target_neurons` to every `target` and `source` in `dendritic_branches`, `vnext_sparse_edges`, `vnext_config` gate neuron IDs (`kv_write_gate_neuron`, `kv_reset_gate_neuron`), and the framework mask (since doubling lobes shifts packed indices outside `PerceptualIntegration`).
-2. **Lift `v11` extension caps:** Raise the global dendritic branch (`512`) and sparse edge (`1,024`) ceilings proportionally (e.g., `1,024+` branches / `2,048+` sparse edges) so post-expansion hand-wiring and RL have room.
-3. **Audit `SpeechPayload` width:** `N4096ResearchLayoutV1` expands `ActionCandidate` and `MemoryContext` decoders but leaves `SpeechPayload` at `1,024` synapses; widen it if/when compositional multi-token speech outputs need new motor-speech banks.
-4. **Update cognitive architecture schema guard:** `compile_n2048_to_n4096` currently rejects cognitive architecture schema versions `4 | 5`; extend it to carry forward v11/vNext extensions explicitly instead of treating them as legacy scaffold mismatches.
+Run the [detached migration and cold verification](benchmarks/n4096-research-growth.md) on a research input. Live survivor expansion still requires the breed promotion gates above. The tool has no world, save writer, promotion command or production admission path.
+
+1. **Preserve addresses.** Each old neuron keeps its lobe and ordinal. The receipt maps the inherited template, expressed v11 topology, taps, sparse edges, structural history, KV gates, sensor targets, alpha overrides, replay and masks. Physical GPU bank offsets and canonical synapse IDs are separate coordinate systems.
+2. **Scale extension storage.** R86 has a 512-branch allowance within a 4,096-branch N2048 limit. Growth doubles the allowance to 1,024 without adding branches. The N4096 plan can hold 8,192 branches and 2,048 sparse edges. Per-neuron and per-branch bounds stay fixed.
+3. **Keep the speech ABI.** `SpeechPayload` reuses one 32 by 32 bank for up to six tokens. Its 1,024 synapses keep their motor-relative coordinates. Adding another bank would require new consumers and a versioned format.
+4. **Preserve architecture versions 1 through 5.** Versions 4 and 5 retain their inherited motor layout and explicit memory gain via memory plan v2. Version 5 also retains grip proprioception. Unsupported layouts and schemas fail closed.
 
 ---
 

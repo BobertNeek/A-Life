@@ -27,7 +27,13 @@ serde_json.workspace = true
 default = []
 receipt-lineage = ["dep:serde_json", "dep:sha2", "dep:base64", "serde_json/unbounded_depth"]
 cpu-backend = ["receipt-lineage", "dep:zstd"]
+research-growth = ["cpu-backend"]
 gpu-tests = ["alife_gpu_backend/gpu-tests", "alife_runtime/gpu-tests"]
+
+[[bin]]
+name = "n4096_growth"
+path = "src/bin/n4096_growth.rs"
+required-features = ["research-growth"]
 
 [[bin]]
 name = "train_cpu_foundation"
@@ -41,6 +47,14 @@ required-features = ["receipt-lineage"]
 
 [[test]]
 name = "default_suite"
+
+[[test]]
+name = "research_growth_cli"
+required-features = ["research-growth"]
+
+[[test]]
+name = "research_growth_gpu"
+required-features = ["research-growth", "gpu-tests"]
 
 [[test]]
 name = "cpu_suite"

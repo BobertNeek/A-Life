@@ -185,7 +185,7 @@ pub(super) fn append_regional_connections(
             }
         }
     }
-    if edges.len() > MAX_VNEXT_SPARSE_EDGES {
+    if edges.len() > alife_core::dendritic::max_vnext_sparse_edges(brain.neuron_count()) {
         return Err(INVALID);
     }
     Ok(())

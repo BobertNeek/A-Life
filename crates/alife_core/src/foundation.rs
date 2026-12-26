@@ -1156,10 +1156,10 @@ impl FoundationAbiBinding {
     }
     pub fn canonical_for_capacity(capacity: &BrainCapacityClass) -> Result<Self, ScaffoldContractError> {
         capacity.validate_contract()?;
-        let layout = if capacity.execution().max_neurons() == N2048FoundationLayoutV1::NEURON_COUNT {
-            N2048FoundationLayoutV1::lobe_layout()
-        } else {
-            LobeLayout::reference_for_neuron_count(capacity.execution().max_neurons())?
+        let layout = match capacity.id() {
+            BrainCapacityClass::N2048_ID => N2048FoundationLayoutV1::lobe_layout(),
+            BrainCapacityClass::N4096_RESEARCH_ID => crate::N4096ResearchLayoutV1::lobe_layout()?,
+            _ => LobeLayout::reference_for_neuron_count(capacity.execution().max_neurons())?,
         };
         Ok(Self {
             schema_version: 1,

@@ -11,7 +11,7 @@ mod fresh_founder;
 mod host;
 mod memory_binding;
 pub use memory_binding::{CpuMemoryReadoutReceiptV1, FrozenMemoryReadoutConstructionV1};
-mod input;
+pub(crate) mod input;
 mod objective;
 mod organism;
 mod private_checkpoint;

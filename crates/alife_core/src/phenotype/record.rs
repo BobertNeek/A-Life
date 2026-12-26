@@ -82,6 +82,9 @@ impl CognitiveArchitecturePlan {
         plan.validate_against(capacity)?;
         Ok(plan)
     }
+    pub(super) const fn parameters(&self) -> CognitiveArchitectureGenomeParameters {
+        self.parameters
+    }
     pub fn inherited_wiring(&self) -> Option<&crate::dendritic::InheritedNeuralWiring> {
         self.inherited_wiring.as_deref()
     }
@@ -780,9 +783,20 @@ impl BrainPhenotype {
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
-                if !self
-                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                    .accepts(synapse.genetic_weight())
+                // Only a completely silent, upper-to-upper research slot
+                // can be zero on a strictly inhibitory route. Preserve the
+                // production and inherited lower-half sign contracts.
+                let dormant_inhibitory = self.brain_class_id == BrainCapacityClass::N4096_RESEARCH_ID
+                    && projection.projection_type() == crate::ProjectionType::LateralInhibition
+                    && synapse.source() >= source_region.start + source_region.len / 2
+                    && synapse.target() >= target_region.start + target_region.len / 2
+                    && synapse.genetic_weight().to_bits() == 0
+                    && synapse.alpha().to_bits() == 0
+                    && synapse.receptor_index() == 0;
+                if !dormant_inhibitory
+                    && !self
+                        .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                        .accepts(synapse.genetic_weight())
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
@@ -906,9 +920,9 @@ impl BrainPhenotype {
                     || speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
                     || memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
             || (n4096
-                && (candidate_count != 7_168
-                    || speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
-                    || memory_count != 8_192))
+                && (candidate_count != super::N4096ResearchLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT
+                    || speech_count != super::N4096ResearchLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
+                    || memory_count != super::N4096ResearchLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
             || (!n2048 && !n4096 && self.speech_decoder.is_some())
             || (self.cognitive_decoder.is_some() != self.cognitive_channel_plan.is_some())
             || self.cognitive_decoder.as_ref().is_some_and(|plan| plan.validate_against(self).is_err())

@@ -496,15 +496,16 @@ fn encode_perception(@builtin(global_invocation_id) gid:vec3<u32>) {
     );
   }
   let vnext_cfg = load_vnext_config(brain.reserved[1]);
+  let summary_start = select(1952u, 3904u, brain.neuron_count == 4096u) + 64u;
   if ((vnext_cfg.flags & VNEXT_FLAG_SEMANTIC_ROLE_SUMMARY) != 0u
-      && index >= 2016u
-      && index < 2048u
+      && index >= summary_start
+      && index < summary_start + 32u
       && brain.neuron_count >= 2048u) {
     let decoder = load_decoder_plan(brain.decoder_plan_offset);
     let heard_base = header.sensory_offset + 77u
       + header.candidate_count * (decoder.flattened_input_lane_count + 4u);
     if (heard_base + 128u <= arrayLength(&frame_payload_words)) {
-      let summary_val = compute_semantic_role_summary_lane(heard_base, index - 2016u);
+      let summary_val = compute_semantic_role_summary_lane(heard_base, index - summary_start);
       value += bitcast<f32>(vnext_cfg.semantic_role_gain_bits) * summary_val;
     }
   }

@@ -617,9 +617,9 @@ impl GpuBrainCheckpointSnapshot {
     }
 
     /// Transport a sealed neural checkpoint into a checked larger layout. The
-    /// target template is captured from the actual initialized device slot so
-    /// dormant coordinates use the target platform's canonical defaults.
-    #[cfg(feature = "hot-weight-workbench")]
+    /// target template may come from a freshly initialized research slot or a
+    /// detached plan of the same shape. Unmapped state must be exactly zero.
+    #[cfg(feature = "training-rollout")]
     pub fn transport_growth_anchors(
         &self,
         target: &Self,
@@ -645,6 +645,13 @@ impl GpuBrainCheckpointSnapshot {
             || template.pending_eligibility.is_some()
             || template.last_learning_replay_key.is_some()
             || template.replay_journal_event_count != 0
+            || old.activation_a_bits.len() != source_phenotype.neuron_count() as usize
+            || template.activation_a_bits.len() != target_phenotype.neuron_count() as usize
+            || old.lifetime_bank_0_bits.len() != source_topology.total_synapse_count as usize
+            || template.lifetime_bank_0_bits.len() != target_topology.total_synapse_count as usize
+            || old.recurrent_eligibility_bank_0_bits.len() != source_topology.recurrent_synapse_count as usize
+            || template.recurrent_eligibility_bank_0_bits.len() != target_topology.recurrent_synapse_count as usize
+            || old.replay_events.len() != source_phenotype.replay_capture_plan().event_capacity() as usize
             || old.replay_events.len() != template.replay_events.len()
             || old.replay_samples.len() != template.replay_samples.len()
             || old.replay_spans.len() != template.replay_spans.len()
@@ -701,6 +708,14 @@ impl GpuBrainCheckpointSnapshot {
             span.local_synapse_id = *synapses.get(span.local_synapse_id as usize).ok_or_else(fail)?;
         }
         parts.replay_spans.sort_by_key(|span| span.local_synapse_id);
+        if parts
+            .replay_spans
+            .iter()
+            .map(|s| s.local_synapse_id)
+            .ne(template.replay_spans.iter().map(|s| s.local_synapse_id))
+        {
+            return Err(fail());
+        }
         let span_len = old.replay_events.len();
         for (slot, span) in parts.replay_spans.iter_mut().enumerate() {
             let source = span.sample_start as usize;
@@ -721,7 +736,7 @@ impl GpuBrainCheckpointSnapshot {
     }
 }
 
-#[cfg(feature = "hot-weight-workbench")]
+#[cfg(feature = "training-rollout")]
 fn growth_plane(old: &[u32], template: &[u32], map: &[u32]) -> Result<Vec<u32>, ScaffoldContractError> {
     let fail = || ScaffoldContractError::ConsolidationGenerationMismatch;
     if old.len() != map.len() || old.len() > template.len() {
@@ -737,10 +752,23 @@ fn growth_plane(old: &[u32], template: &[u32], map: &[u32]) -> Result<Vec<u32>, 
         }
         new[index] = value;
     }
+    if new.iter().zip(bound).any(|(&value, inherited)| !inherited && value != 0) {
+        return Err(fail());
+    }
     Ok(new)
 }
 
-#[cfg(feature = "hot-weight-workbench")]
+#[cfg(all(test, feature = "training-rollout"))]
+#[test]
+fn research_growth_plane_rejects_aliases_and_nonzero_reserve() {
+    let active = [0x8000_0000, 0x3f80_0000];
+    assert_eq!(growth_plane(&active, &[0; 4], &[1, 3]).unwrap(), vec![0, active[0], 0, active[1]]);
+    assert!(growth_plane(&active, &[1, 0, 0, 0], &[1, 3]).is_err());
+    assert!(growth_plane(&active, &[0; 4], &[2, 2]).is_err());
+    assert!(growth_plane(&active, &[0; 4], &[1, u32::MAX]).is_err());
+}
+
+#[cfg(feature = "training-rollout")]
 fn gpu_growth_synapse_anchors(
     growth: &alife_core::PhenotypeGrowthReceipt,
     source_phenotype: &BrainPhenotype,
@@ -755,7 +783,16 @@ fn gpu_growth_synapse_anchors(
     let invalid = || ScaffoldContractError::InvalidSparseProjectionSchema;
     source.validate_for_capacity(&BrainCapacityClass::n2048())?;
     target.validate_for_capacity(&BrainCapacityClass::n4096_research())?;
-    if source.phenotype_hash != growth.source_hash
+    growth.validate_embedding(source_phenotype, target_phenotype)?;
+    if source.v11_checkpoint.dendritic_branches.branches().len()
+        > usize::from(source_phenotype.cognitive_architecture().dendritic_branch_capacity())
+        || *source
+            != GpuLiveTopologyCheckpointV1::recompile_for_phenotype(source_phenotype, source.v11_checkpoint.clone())?
+        || *target
+            != GpuLiveTopologyCheckpointV1::recompile_n4096_research(target_phenotype, target.v11_checkpoint.clone())?
+        || source.v11_checkpoint.transport_growth_topology(&growth.source_to_target_neurons, target.neuron_count)?
+            != target.v11_checkpoint
+        || source.phenotype_hash != growth.source_hash
         || target.phenotype_hash != growth.target_hash
         || source.phenotype_hash != source_phenotype.phenotype_hash()
         || target.phenotype_hash != target_phenotype.phenotype_hash()

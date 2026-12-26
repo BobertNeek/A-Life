@@ -18,6 +18,8 @@ mod memory_binding;
 pub mod native_receipt;
 mod ppo;
 pub mod rehearsal;
+#[cfg(feature = "research-growth")]
+pub mod research_growth;
 mod trainer;
 mod types;
 pub use memory_binding::*;

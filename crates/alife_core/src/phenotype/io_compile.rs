@@ -742,7 +742,7 @@ const fn compile_error() -> ScaffoldContractError {
     ScaffoldContractError::PhenotypeCompile
 }
 
-fn memory_channel_for_genome(
+pub(super) fn memory_channel_for_genome(
     genome: &crate::BrainGenome,
     count: u32,
 ) -> Result<super::MemoryChannelPlan, ScaffoldContractError> {

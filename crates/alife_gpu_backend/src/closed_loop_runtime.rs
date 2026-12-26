@@ -2567,6 +2567,28 @@ impl GpuLiveTopologyCheckpointV1 {
         checkpoint: GpuV11Checkpoint,
     ) -> Result<Self, ScaffoldContractError> {
         let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())?;
+        Self::compile_for_capacity(phenotype, checkpoint, capacity)
+    }
+
+    /// Device-free research projection. No admission, selection or gameplay path.
+    #[cfg(feature = "training-rollout")]
+    pub fn recompile_n4096_research(
+        phenotype: &BrainPhenotype,
+        checkpoint: GpuV11Checkpoint,
+    ) -> Result<Self, ScaffoldContractError> {
+        if checkpoint.dendritic_branches.branches().len()
+            > usize::from(phenotype.cognitive_architecture().dendritic_branch_capacity())
+        {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        Self::compile_for_capacity(phenotype, checkpoint, BrainCapacityClass::n4096_research())
+    }
+
+    fn compile_for_capacity(
+        phenotype: &BrainPhenotype,
+        checkpoint: GpuV11Checkpoint,
+        capacity: BrainCapacityClass,
+    ) -> Result<Self, ScaffoldContractError> {
         phenotype.validate_against(&capacity)?;
         // One bounded CPU plan only; native admission still enforces its actual
         // device budget. This method creates no device or GPU allocation.

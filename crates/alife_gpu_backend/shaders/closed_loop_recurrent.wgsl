@@ -59,7 +59,8 @@ fn apply_dendritic_branches(
   let target_offset_count = brain.neuron_count + 1u;
   let target_offset_base = dendritic_plan_offset + 1u;
   let descriptor_base = target_offset_base + target_offset_count;
-  if (branch_count > MAX_DENDRITIC_BRANCHES_GPU
+  let branch_limit = select(MAX_DENDRITIC_BRANCHES_GPU, 2u * MAX_DENDRITIC_BRANCHES_GPU, brain.neuron_count == 4096u);
+  if (branch_count > branch_limit
       || !plan_span_within(target_offset_base, target_offset_count)
       || !plan_span_within(descriptor_base, branch_count * DENDRITIC_BRANCH_WORDS_GPU)) {
     atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
@@ -124,7 +125,9 @@ fn apply_vnext_sparse_edges(
   }
   let offsets_base = brain.reserved[1] + GPU_VNEXT_CONFIG_WORDS;
   let edges_base = offsets_base + brain.neuron_count + 1u;
-  if (!plan_span_within(offsets_base, brain.neuron_count + 1u)
+  let edge_limit = select(GPU_VNEXT_MAX_SPARSE_EDGES, 2u * GPU_VNEXT_MAX_SPARSE_EDGES, brain.neuron_count == 4096u);
+  if (vnext_cfg.sparse_edge_count > edge_limit
+      || !plan_span_within(offsets_base, brain.neuron_count + 1u)
       || !plan_span_within(edges_base, vnext_cfg.sparse_edge_count * GPU_VNEXT_SPARSE_EDGE_WORDS)) {
     return 0.0;
   }
@@ -215,39 +218,44 @@ fn recurrent_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
     target_index,
     gated_only_atp,
   );
+  // Research growth doubles lobe starts, never within-lobe offsets.
+  let lobe_scale = select(1u, 2u, brain.neuron_count == 4096u);
+  let query_start = 1600u * lobe_scale + 32u;
+  let readout_start = 1600u * lobe_scale + 64u;
+  let vocal_start = 1728u * lobe_scale + 128u;
   recurrent_sum += apply_vnext_sparse_edges(brain, vnext_cfg, source_base, target_index);
   if ((vnext_cfg.flags & VNEXT_FLAG_SILENT_INNER_SPEECH) != 0u
       && microstep_index >= 1u
       && microstep_index + 1u < header.microstep_count
-      && target_index >= 1632u
-      && target_index < 1648u
-      && brain.neuron_count >= 1648u) {
-    let lane = target_index - 1632u;
+      && target_index >= query_start
+      && target_index < query_start + 16u
+      && brain.neuron_count >= query_start + 16u) {
+    let lane = target_index - query_start;
     var social_sum = 0.0;
     for (var k = 0u; k < 16u; k++) {
-      social_sum += load_state_f32(source_base + 384u + lane * 16u + k);
+      social_sum += load_state_f32(source_base + 384u * lobe_scale + lane * 16u + k);
     }
     recurrent_sum += bitcast<f32>(vnext_cfg.inner_speech_gain_bits) * (social_sum * 0.0625);
   }
   if ((vnext_cfg.flags & VNEXT_FLAG_LEXICAL_MIRROR) != 0u
       && microstep_index >= 1u
       && microstep_index + 1u < header.microstep_count
-      && brain.neuron_count >= 1872u) {
+      && brain.neuron_count >= vocal_start + 16u) {
     let mirror_gain = bitcast<f32>(vnext_cfg.lexical_mirror_gain_bits);
-    if (target_index >= 1632u && target_index < 1648u) {
-      let lane = target_index - 1632u;
-      let vocal_excess = max(load_state_f32(source_base + 1856u + lane) - 0.55, 0.0);
+    if (target_index >= query_start && target_index < query_start + 16u) {
+      let lane = target_index - query_start;
+      let vocal_excess = max(load_state_f32(source_base + vocal_start + lane) - 0.55, 0.0);
       recurrent_sum -= mirror_gain * vocal_excess;
-    } else if (target_index >= 1864u && target_index < 1872u) {
+    } else if (target_index >= (vocal_start + 8u) && target_index < vocal_start + 16u) {
       var vocal_gate = 0.0;
       for (var k = 0u; k < 8u; k++) {
-        vocal_gate = max(vocal_gate, max(load_state_f32(source_base + 1856u + k) - 0.55, 0.0));
+        vocal_gate = max(vocal_gate, max(load_state_f32(source_base + vocal_start + k) - 0.55, 0.0));
       }
       if (vocal_gate > 0.0) {
-        let lane = target_index - 1864u;
+        let lane = target_index - (vocal_start + 8u);
         let readout = 0.5 * (
-          load_state_f32(source_base + 1664u + lane * 2u)
-          + load_state_f32(source_base + 1664u + lane * 2u + 1u)
+          load_state_f32(source_base + readout_start + lane * 2u)
+          + load_state_f32(source_base + readout_start + lane * 2u + 1u)
         );
         recurrent_sum += mirror_gain * vocal_gate * readout;
       }
@@ -255,15 +263,15 @@ fn recurrent_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
   }
   if ((vnext_cfg.flags & VNEXT_FLAG_KV_SCRATCHPAD) != 0u
       && brain.reserved[2] != 0u
-      && target_index >= 1664u
-      && target_index < 1680u
-      && brain.neuron_count >= 1680u) {
-    let row_i = target_index - 1664u;
+      && target_index >= readout_start
+      && target_index < readout_start + 16u
+      && brain.neuron_count >= readout_start + 16u) {
+    let row_i = target_index - readout_start;
     let kv_row_base = brain.reserved[2] + row_i * 16u;
     var kv_dot = 0.0;
     for (var col_j = 0u; col_j < 16u; col_j++) {
       let m_ij = load_state_f32(kv_row_base + col_j);
-      let q_j = load_state_f32(source_base + 1632u + col_j);
+      let q_j = load_state_f32(source_base + query_start + col_j);
       kv_dot += m_ij * q_j;
     }
     recurrent_sum += bitcast<f32>(vnext_cfg.kv_read_gain_bits) * kv_dot;
@@ -331,8 +339,9 @@ fn update_kv_scratchpad(@builtin(global_invocation_id) gid:vec3<u32>) {
   let old_m = load_state_f32(kv_offset);
   let write_act = load_state_f32(act_base + vnext_cfg.kv_write_gate_neuron);
   let write_g = max(write_act - 0.25, 0.0) * bitcast<f32>(vnext_cfg.kv_write_gain_bits);
-  let v_i = load_state_f32(act_base + 1616u + row_i);
-  let k_j = load_state_f32(act_base + 1600u + col_j);
+  let executive_start = select(1600u, 3200u, brain.neuron_count == 4096u);
+  let v_i = load_state_f32(act_base + executive_start + 16u + row_i);
+  let k_j = load_state_f32(act_base + executive_start + col_j);
   let decayed = old_m * bitcast<f32>(vnext_cfg.kv_decay_bits);
   let updated = clamp(decayed + write_g * v_i * k_j, -2.0, 2.0);
   if (is_finite(updated)) {

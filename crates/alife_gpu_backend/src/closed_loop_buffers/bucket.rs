@@ -5,8 +5,8 @@ use std::sync::mpsc;
 
 use crate::closed_loop_memory::GpuMemoryChannelPlan;
 use alife_core::{
-    BrainCapacityClass, BrainPhenotype, DendriticBranchSet, MAX_DENDRITIC_BRANCHES, MAX_DENDRITIC_BRANCHES_PER_NEURON,
-    MAX_DENDRITIC_INPUTS, MAX_REPLAY_CAPTURE_SYNAPSES,
+    BrainCapacityClass, BrainPhenotype, DendriticBranchSet, MAX_DENDRITIC_BRANCHES_PER_NEURON, MAX_DENDRITIC_INPUTS,
+    MAX_REPLAY_CAPTURE_SYNAPSES,
 };
 
 #[cfg(feature = "gpu-tests")]
@@ -22,7 +22,7 @@ use super::{
     GpuReplaySynapseSpanRecord, GpuSleepParameterRecord, GpuSlotLearningStateRecord, GpuSynapseLearningMetadata,
     GpuVNextConfigRecord, GpuVNextSparseEdgeRecord, GPU_CLOSED_LOOP_LAYOUT_VERSION, GPU_DENDRITIC_BRANCH_RECORD_WORDS,
     GPU_DENDRITIC_INPUT_RECORD_WORDS, GPU_NO_EXTENSION_SENTINEL, GPU_VNEXT_CONFIG_WORDS, GPU_VNEXT_KV_WORDS,
-    GPU_VNEXT_MAGIC_V1, GPU_VNEXT_MAX_SPARSE_EDGES, GPU_VNEXT_SPARSE_EDGE_WORDS, GPU_VNEXT_STATE_WORDS,
+    GPU_VNEXT_MAGIC_V1, GPU_VNEXT_SPARSE_EDGE_WORDS, GPU_VNEXT_STATE_WORDS,
 };
 
 const GPU_PENDING_ELIGIBILITY_RECORD_WORDS: u32 = 36;
@@ -31,7 +31,7 @@ const GPU_REPLAY_EVENT_RECORD_WORDS: u32 = (std::mem::size_of::<super::GpuReplay
 fn dendritic_branch_capacity(neuron_count: u32) -> Result<u32, GpuClosedLoopError> {
     neuron_count
         .checked_mul(MAX_DENDRITIC_BRANCHES_PER_NEURON as u32)
-        .map(|count| count.min(MAX_DENDRITIC_BRANCHES as u32))
+        .map(|count| count.min(alife_core::dendritic::max_dendritic_branches(neuron_count) as u32))
         .ok_or(GpuClosedLoopError::ArithmeticOverflow)
 }
 
@@ -53,7 +53,7 @@ fn dendritic_branch_plan_words(neuron_count: u32) -> Result<u32, GpuClosedLoopEr
 
 fn vnext_plan_words(neuron_count: u32) -> Result<u32, GpuClosedLoopError> {
     let target_offset_words = neuron_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let edge_words = GPU_VNEXT_MAX_SPARSE_EDGES
+    let edge_words = (alife_core::dendritic::max_vnext_sparse_edges(neuron_count) as u32)
         .checked_mul(GPU_VNEXT_SPARSE_EDGE_WORDS)
         .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
     GPU_VNEXT_CONFIG_WORDS
@@ -320,7 +320,7 @@ fn write_vnext_plan_words(
     sparse_edges: &[crate::GpuV11SparseEdge],
 ) -> Result<(), GpuClosedLoopError> {
     config.validate_for_neuron_count(neuron_count).map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-    if sparse_edges.len() > GPU_VNEXT_MAX_SPARSE_EDGES as usize {
+    if sparse_edges.len() > alife_core::dendritic::max_vnext_sparse_edges(neuron_count) {
         return Err(GpuClosedLoopError::CapacityExceeded);
     }
     let local_start = vnext_range.start.checked_sub(plan_base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;

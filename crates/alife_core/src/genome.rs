@@ -367,7 +367,7 @@ impl CognitiveArchitectureGenomeParameters {
             70,
             dendritic_branch_capacity,
             1,
-            (capacity * 2).min(crate::dendritic::MAX_DENDRITIC_BRANCHES as u32),
+            (capacity * 2).min(crate::dendritic::max_dendritic_branches(capacity) as u32),
             u16
         );
         count!(
@@ -482,6 +482,16 @@ impl CognitiveArchitectureGenomeParameters {
         self.validate_for_brain_class(crate::BrainCapacityClass::N2048_ID)?;
         Ok(self)
     }
+    /// Enlarge only the allowance. The growth transport carries the exact
+    /// expressed graph, without filling the reserve as a new birth would.
+    pub(crate) fn for_n4096_growth(mut self) -> Result<Self, ScaffoldContractError> {
+        self.validate_for_brain_class(crate::BrainCapacityClass::N2048_ID)?;
+        self.dendritic_branch_capacity =
+            self.dendritic_branch_capacity.checked_mul(2).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+        self.validate_for_brain_class(crate::BrainCapacityClass::N4096_RESEARCH_ID)?;
+        Ok(self)
+    }
+
     pub(crate) fn with_sleep_trigger(mut self, threshold: f32) -> Result<Self, ScaffoldContractError> {
         self.sleep_trigger_threshold = threshold;
         self.validate_contract()?;
@@ -530,8 +540,8 @@ impl CognitiveArchitectureGenomeParameters {
             capacity.execution().max_neurons().saturating_div(512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32);
         let max_predictor =
             capacity.execution().max_neurons().min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32).max(8);
-        let max_branches =
-            capacity.execution().max_neurons().saturating_mul(2).min(crate::dendritic::MAX_DENDRITIC_BRANCHES as u32);
+        let n = capacity.execution().max_neurons();
+        let max_branches = n.saturating_mul(2).min(crate::dendritic::max_dendritic_branches(n) as u32);
         let max_candidates = capacity
             .execution()
             .max_neurons()
@@ -582,7 +592,8 @@ impl CognitiveArchitectureGenomeParameters {
             || self.motor_head_width == 0
             || self.motor_head_width > 256
             || self.dendritic_branch_capacity == 0
-            || usize::from(self.dendritic_branch_capacity) > crate::dendritic::MAX_DENDRITIC_BRANCHES
+            || usize::from(self.dendritic_branch_capacity)
+                > crate::dendritic::max_dendritic_branches(crate::N4096ResearchLayoutV1::NEURON_COUNT)
             || self.structural_candidate_budget == 0
             || usize::from(self.structural_candidate_budget) > crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE
             || self.structural_edit_budget == 0
@@ -918,7 +929,8 @@ impl NeuralAllocationV1 {
     }
 
     pub(crate) fn validate_for_class(&self, class: BrainClassId) -> Result<(), ScaffoldContractError> {
-        if (class != crate::BrainCapacityClass::N2048_ID && self.has_regional_changes())
+        if (!matches!(class, crate::BrainCapacityClass::N2048_ID | crate::BrainCapacityClass::N4096_RESEARCH_ID)
+            && self.has_regional_changes())
             || [self.sensory, self.association, self.working_context]
                 .iter()
                 .any(|n| n.unsigned_abs() > Self::SITES_PER_REGION as u16)

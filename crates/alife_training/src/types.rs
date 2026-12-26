@@ -260,7 +260,7 @@ impl VNextReplayContext {
     pub fn validate_for(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         let n = phenotype.neuron_count();
         self.config.validate_for_neuron_count(n)?;
-        if self.sparse_edges.len() > alife_core::MAX_VNEXT_SPARSE_EDGES
+        if self.sparse_edges.len() > alife_core::dendritic::max_vnext_sparse_edges(n)
             || self.sparse_edges.iter().any(|&(s, t, w)| s >= n || t >= n || !w.is_finite())
             || (!self.initial_kv_scratchpad.is_empty()
                 && (self.initial_kv_scratchpad.len() != alife_core::VNEXT_KV_LEN
@@ -418,12 +418,15 @@ impl StageTrainableMask {
         p: &BrainPhenotype,
         trainable: impl Fn(usize, &alife_core::CompiledSynapse) -> bool,
     ) -> Result<Self, ScaffoldContractError> {
-        let words: Vec<_> =
+        let result = Self::permissions(p, trainable);
+        result.validate_for(p)?;
+        Ok(result)
+    }
+
+    fn permissions(p: &BrainPhenotype, trainable: impl Fn(usize, &alife_core::CompiledSynapse) -> bool) -> Self {
+        let words =
             p.synapses().iter().enumerate().map(|(index, synapse)| u32::from(trainable(index, synapse))).collect();
-        if !words.contains(&1) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(Self { words })
+        Self { words }
     }
 
     pub fn from_route_indices(p: &BrainPhenotype, routes: &[u16]) -> Result<Self, ScaffoldContractError> {
@@ -445,12 +448,32 @@ impl StageTrainableMask {
         mask_json: &str,
         unlock_approach_steer: bool,
     ) -> Result<Self, ScaffoldContractError> {
+        let mask = Self::framework_permissions(p, mask_json, unlock_approach_steer)?;
+        mask.validate_for(p)?;
+        Ok(mask)
+    }
+
+    /// Migration also needs to compare the policy of a fully frozen source.
+    /// An actual optimizer stage still requires at least one trainable row.
+    #[cfg(any(feature = "receipt-lineage", test))]
+    pub(crate) fn framework_permissions(
+        p: &BrainPhenotype,
+        mask_json: &str,
+        unlock_approach_steer: bool,
+    ) -> Result<Self, ScaffoldContractError> {
         let doc: serde_json::Value =
             serde_json::from_str(mask_json).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
         if doc.get("schema").and_then(|v| v.as_str()) != Some("qualia.framework_mask.v1") {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        let mut prot: std::collections::BTreeSet<u32> = (1728..1744).chain(1840..1888).collect();
+        // Framework v1 implicitly freezes Idle, Other and the speech
+        // source bank. The steering exception is also motor-relative.
+        let motor = if p.brain_class_id() == alife_core::BrainCapacityClass::N4096_RESEARCH_ID {
+            p.candidate_decoder().motor_start()
+        } else {
+            1728
+        };
+        let mut prot: std::collections::BTreeSet<u32> = (motor..motor + 16).chain(motor + 112..motor + 160).collect();
         let mut hard_motor = std::collections::BTreeSet::<u32>::new();
         if let Some(obj) = doc.get("protected_neurons").and_then(|v| v.as_object()) {
             if let Some(mp) = obj.get("motor_protected").and_then(|v| v.as_array()) {
@@ -461,7 +484,8 @@ impl StageTrainableMask {
             }
         }
         if unlock_approach_steer {
-            for n in [1776_u32, 1777, 1778, 1779, 1782, 1783, 1788, 1789] {
+            for offset in [48, 49, 50, 51, 54, 55, 60, 61] {
+                let n = motor + offset;
                 if !hard_motor.contains(&n) {
                     prot.remove(&n);
                 }
@@ -475,7 +499,7 @@ impl StageTrainableMask {
             .filter_map(|i| i.get("index").and_then(|v| v.as_u64()))
             .map(|v| v as usize)
             .collect();
-        Self::select(p, |i, s| {
+        Ok(Self::permissions(p, |i, s| {
             !locked.contains(&i)
                 && match s.kind() {
                     CompiledSynapseKind::Recurrent => !prot.contains(&s.target()),
@@ -485,7 +509,7 @@ impl StageTrainableMask {
                             && !prot.contains(&s.target())
                     }
                 }
-        })
+        }))
     }
 
     pub const fn len(&self) -> usize {

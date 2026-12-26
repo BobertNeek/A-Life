@@ -118,13 +118,24 @@ pub fn apply_vnext_semantic_role_summary_cpu(
     let language = frame.sensory().language_prior_neural_lanes();
     let mut heard = [0.0_f32; 128];
     heard.copy_from_slice(&language[..128]);
-    let summary = alife_core::compute_semantic_role_summary_32(&heard);
     let gate = (effects.structural_growth_gate + effects.sleep_gate + effects.consolidation_gate) / 3.0;
+    write_semantic_summary(encoded, &heard, effects.regional_excitability, gate, vnext_cfg);
+}
+
+pub(crate) fn write_semantic_summary(
+    encoded: &mut [f32],
+    heard: &[f32; 128],
+    excitability: f32,
+    gate: f32,
+    vnext_cfg: &VNextNeuralConfig,
+) {
+    let summary = alife_core::compute_semantic_role_summary_32(heard);
+    let summary_start =
+        if encoded.len() == alife_core::N4096ResearchLayoutV1::NEURON_COUNT as usize { 2 * 1952 + 64 } else { 2016 };
     for (lane, &s) in summary.iter().enumerate() {
         if s != 0.0 {
-            encoded[2016 + lane] = ((vnext_cfg.semantic_role_gain * s) * effects.regional_excitability
-                + (gate - 0.5) * 0.05)
-                .clamp(-1.0, 1.0);
+            encoded[summary_start + lane] =
+                ((vnext_cfg.semantic_role_gain * s) * excitability + (gate - 0.5) * 0.05).clamp(-1.0, 1.0);
         }
     }
 }
@@ -267,12 +278,25 @@ pub fn decode_cpu_speech(
     activations: &[f32],
     offsets: &[f32],
 ) -> Result<Option<SpeechMotorPayload>, TrainingError> {
-    let p = founder.phenotype();
-    if activations.len() != p.neuron_count() as usize || offsets.len() != p.synapses().len() {
+    decode_speech_weights(founder.phenotype(), founder.weights(), activations, offsets)
+}
+
+pub(crate) fn decode_speech_weights(
+    p: &alife_core::BrainPhenotype,
+    weights: &[f32],
+    activations: &[f32],
+    offsets: &[f32],
+) -> Result<Option<SpeechMotorPayload>, TrainingError> {
+    if activations.len() != p.neuron_count() as usize
+        || offsets.len() != p.synapses().len()
+        || weights.len() != p.synapses().len()
+    {
         return Err(invalid());
     }
-    let source = p.candidate_decoder().motor_start() as usize + 128;
-    let target = source + 32;
+    let source =
+        (p.candidate_decoder().motor_start() + alife_core::SpeechDecoderLayoutV1::MOTOR_SOURCE_OFFSET) as usize;
+    let target =
+        (p.candidate_decoder().motor_start() + alife_core::SpeechDecoderLayoutV1::MOTOR_TARGET_OFFSET) as usize;
     let ids: Vec<_> = p
         .synapses()
         .iter()
@@ -295,7 +319,7 @@ pub fn decode_cpu_speech(
         for &(i, s) in &ids {
             let out = (s.target() as usize).checked_sub(target).filter(|&x| x < 32).ok_or_else(invalid)?;
             let lane = (s.source() as usize).checked_sub(source).filter(|&x| x < 32).ok_or_else(invalid)?;
-            outputs[out] += inputs[lane] * (founder.weights()[i] + offsets[i]);
+            outputs[out] += inputs[lane] * (weights[i] + offsets[i]);
         }
         finite(&outputs)?;
         for x in &mut outputs {

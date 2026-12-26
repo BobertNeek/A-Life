@@ -1,9 +1,13 @@
 //! Research-gated function-preserving N2048 to N4096 phenotype growth.
 
+#[cfg(test)]
+mod tests;
+mod validation;
+
 use std::collections::BTreeSet;
 
 use crate::{
-    ActivationFunction, BrainGenome, CandidateActionFamily, LobeKind, LobeLayout, LobeRegion, ScaffoldContractError,
+    ActivationFunction, CandidateActionFamily, LobeKind, LobeLayout, N2048FoundationLayoutV1, ScaffoldContractError,
     CANDIDATE_FEATURE_COUNT,
 };
 
@@ -11,8 +15,8 @@ use super::learning::compute_plasticity_plan_digest;
 use super::{
     AuxiliaryDecoderPlan, BrainCapacityClass, BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan,
     CompiledBudgets, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
-    DecoderSynapseCoordinate, GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, NeuronDynamics, PhenotypeCompilerInputs,
-    ReplayCapturePlan, RouteBudgetReceipt, SensorEncoderAssignment, SensorEncoderPlan,
+    DecoderSynapseCoordinate, GlobalPhenotypeBudgetReceipt, NeuronDynamics, PhenotypeCompilerInputs, ReplayCapturePlan,
+    RouteBudgetReceipt, SensorEncoderAssignment, SensorEncoderPlan,
 };
 
 /// Frozen research layout, outside the production-class registry.
@@ -23,34 +27,81 @@ impl N4096ResearchLayoutV1 {
     pub const RECURRENT_SYNAPSE_COUNT: u32 = 49_152;
     pub const ACTION_DECODER_SYNAPSE_COUNT: u32 = 8_192;
     pub const CANDIDATE_DECODER_SYNAPSE_COUNT: u32 = 7_168;
-    pub const SPEECH_DECODER_SYNAPSE_COUNT: u32 = 1_024;
+    // One recurrent 32 x 32 motor bank emits up to six tokens. The codebook,
+    // step count and motor offsets are independent of the lobe's reserve.
+    pub const SPEECH_DECODER_SYNAPSE_COUNT: u32 =
+        crate::SpeechDecoderLayoutV1::INPUT_WIDTH as u32 * crate::SpeechDecoderLayoutV1::OUTPUT_WIDTH as u32;
     pub const MEMORY_DECODER_SYNAPSE_COUNT: u32 = 8_192;
+
     pub fn lobe_layout() -> Result<LobeLayout, ScaffoldContractError> {
-        // Growth doubles each frozen N2048 v2 lobe. This preserves every
-        // persistent source address and gives each old neuron one dormant peer.
-        let regions_and_lengths = [
-            (LobeKind::PerceptualIntegration, 512),
-            (LobeKind::InteroceptiveMotivational, 256),
-            (LobeKind::SocialCommunication, 512),
-            (LobeKind::MultimodalAssociation, 512),
-            (LobeKind::TemporalPredictive, 896),
-            (LobeKind::MemoryInterface, 512),
-            (LobeKind::WorkingContextExecutive, 256),
-            (LobeKind::ActionPlanning, 448),
-            (LobeKind::FlexibleReserve, 192),
-        ];
-        let mut cursor = 0_u32;
-        let mut regions = Vec::with_capacity(LobeKind::ALL.len());
-        for (kind, len) in regions_and_lengths {
-            regions.push(LobeRegion::enabled(kind, cursor, len));
-            cursor += len;
+        let mut layout = N2048FoundationLayoutV1::lobe_layout();
+        for region in &mut layout.regions {
+            region.start *= 2;
+            region.len *= 2;
         }
-        if cursor != Self::NEURON_COUNT {
-            return Err(ScaffoldContractError::LobeTotalMismatch);
-        }
-        let layout = LobeLayout { regions };
         layout.validate_for_neuron_count(Self::NEURON_COUNT)?;
         Ok(layout)
+    }
+    /// Canonical packed N2048 ID to the same (lobe, ordinal) in the lower
+    /// half. Used to check untrusted receipts and translate legacy defaults.
+    pub fn neuron_anchors() -> Vec<u32> {
+        let mut anchors = vec![u32::MAX; N2048FoundationLayoutV1::NEURON_COUNT as usize];
+        for region in N2048FoundationLayoutV1::lobe_layout().iter_regions() {
+            for old in region.start..region.end() {
+                anchors[old as usize] = region.start + old;
+            }
+        }
+        anchors
+    }
+
+    /// The expressed checkpoint and the inherited template are independent
+    /// copies. Transport both with the same address contract. A disabled gate
+    /// still has an identity and must be valid before it can be remapped.
+    pub fn transport_wiring(
+        anchors: &[u32],
+        branches: &crate::DendriticBranchSet,
+        config: crate::VNextNeuralConfig,
+        edges: &[crate::dendritic::SparseNeuralEdge],
+    ) -> Result<crate::dendritic::InheritedNeuralWiring, ScaffoldContractError> {
+        let invalid = || ScaffoldContractError::InvalidSparseProjectionSchema;
+        if anchors != Self::neuron_anchors() {
+            return Err(invalid());
+        }
+        let n = N2048FoundationLayoutV1::NEURON_COUNT;
+        branches.validate_for_neuron_count(n)?;
+        config.validate_for_neuron_count(n)?;
+        crate::dendritic::validate_sparse_edges(n, edges)?;
+        let gate = |id: u32| anchors.get(id as usize).copied().ok_or_else(invalid);
+        let vnext_config = crate::VNextNeuralConfig {
+            kv_write_gate_neuron: gate(config.kv_write_gate_neuron)?,
+            kv_reset_gate_neuron: gate(config.kv_reset_gate_neuron)?,
+            ..config
+        };
+        let map = |id: u32| anchors[id as usize];
+        let mut rows = branches.branches().to_vec();
+        for row in &mut rows {
+            row.target = map(row.target);
+            for tap in &mut row.inputs {
+                tap.source = map(tap.source);
+            }
+        }
+        let wiring = crate::dendritic::InheritedNeuralWiring {
+            dendritic_branches: crate::DendriticBranchSet::new_for_neuron_count(Self::NEURON_COUNT, rows)?,
+            vnext_config,
+            vnext_sparse_edges: edges
+                .iter()
+                .map(|edge| crate::dendritic::SparseNeuralEdge {
+                    source: map(edge.source),
+                    target: map(edge.target),
+                    ..*edge
+                })
+                .collect(),
+        };
+        wiring.validate(
+            BrainCapacityClass::N4096_RESEARCH_ID,
+            crate::dendritic::max_dendritic_branches(Self::NEURON_COUNT) as u16,
+        )?;
+        Ok(wiring)
     }
 }
 
@@ -80,33 +131,22 @@ impl PhenotypeGrowthMigration {
         source: &BrainPhenotype,
         source_inputs: &PhenotypeCompilerInputs,
     ) -> Result<Self, ScaffoldContractError> {
-        // This frozen growth recipe creates a legacy scaffold target. It cannot
-        // silently discard an inherited memory-bound extension.
-        if matches!(source.cognitive_architecture().schema_version(), 4 | 5) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
         let source_capacity = BrainCapacityClass::n2048();
         source_inputs.validate_against(&source_capacity)?;
         source.validate_against(&source_capacity)?;
         if source.compiler_inputs_digest() != source_inputs.canonical_digest()
-            || source.lobe_layout() != &crate::N2048FoundationLayoutV1::lobe_layout()
+            || source.lobe_layout() != &N2048FoundationLayoutV1::lobe_layout()
+            || source.neuron_count() != N2048FoundationLayoutV1::NEURON_COUNT
+            || source.projections().len() != N2048FoundationLayoutV1::route_specs().len() + 2
+            || source.foundation_abi().n2048_experimental_graph().is_some()
+            || source.cognitive_channel_plan().is_some()
+            || !matches!(source.cognitive_architecture().schema_version(), 1..=5)
+            || &super::PhenotypeCompiler::compile_validated(source_inputs, &source_capacity)? != source
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         let target_capacity = BrainCapacityClass::n4096_research();
         let target_layout = N4096ResearchLayoutV1::lobe_layout()?;
-        let mut target_genome =
-            BrainGenome::scaffold(source_inputs.genome().species_seed, BrainCapacityClass::N4096_RESEARCH_ID);
-        target_genome.parent_genome_ids = vec![source_inputs.genome().id];
-        target_genome.lineage_id = source_inputs.genome().lineage_id;
-        let mut target_development = source_inputs.development().clone();
-        target_development.genome_id = target_genome.id;
-        let target_inputs = PhenotypeCompilerInputs::try_new(
-            target_genome,
-            &target_capacity,
-            target_development,
-            source.sensor_profile(),
-        )?;
         // Persistent-address entries are ordered canonically by address, not
         // by packed neuron index. Build the receipt as an actual packed-index
         // lookup table so physical lobe order cannot silently rebind neurons.
@@ -121,9 +161,50 @@ impl PhenotypeGrowthMigration {
             }
             *mapped = target_index;
         }
-        if source_to_target_neurons.contains(&u32::MAX) {
+        if source_to_target_neurons != N4096ResearchLayoutV1::neuron_anchors() {
             return Err(compile_error());
         }
+
+        // Preserve the expressed genes, including bound, motor layout, grip,
+        // regional allocation and plasticity. Only the class identity and the
+        // packed addresses change. Never attach an N2048 asset to a new ABI.
+        let mut target_genome = source_inputs.genome().clone();
+        target_genome.brain_class_id = target_capacity.id();
+        target_genome.id = crate::GenomeId(
+            crate::GenomeSeedSet::from_species_seed(target_genome.species_seed, target_capacity.id()).genome_id_seed,
+        );
+        target_genome.parent_genome_ids = vec![source_inputs.genome().id];
+        for milestone in &mut target_genome.developmental_schedule.milestones {
+            if milestone.target_brain_class_id == Some(source_capacity.id()) {
+                milestone.target_brain_class_id = Some(target_capacity.id());
+            }
+        }
+        for row in &mut target_genome.alpha_mask.per_synapse_overrides {
+            for neuron in [&mut row.synapse.source, &mut row.synapse.target] {
+                neuron.0 = *source_to_target_neurons.get(neuron.0 as usize).ok_or_else(compile_error)?;
+            }
+        }
+        if let Some(wiring) = &target_genome.inherited_wiring {
+            target_genome.inherited_wiring = Some(
+                N4096ResearchLayoutV1::transport_wiring(
+                    &source_to_target_neurons,
+                    &wiring.dendritic_branches,
+                    wiring.vnext_config,
+                    &wiring.vnext_sparse_edges,
+                )?
+                .into(),
+            );
+        }
+        let architecture = source_inputs.genome().cognitive_architecture().for_n4096_growth()?;
+        target_genome = target_genome.with_cognitive_architecture(architecture)?;
+        let mut target_development = source_inputs.development().clone();
+        target_development.genome_id = target_genome.id;
+        let target_inputs = PhenotypeCompilerInputs::try_new(
+            target_genome,
+            &target_capacity,
+            target_development,
+            source.sensor_profile(),
+        )?;
         let mut source_to_target_synapses = vec![u32::MAX; source.synapses().len()];
         let mut projections = Vec::with_capacity(source.projections().len());
         let mut synapses = Vec::with_capacity(65_536);
@@ -143,11 +224,7 @@ impl PhenotypeGrowthMigration {
                 let mut dormant = CompiledSynapse::new(
                     offset_packed_neuron(old.source(), source.lobe_layout(), &target_layout, source_lobe_len)?,
                     offset_packed_neuron(old.target(), source.lobe_layout(), &target_layout, target_lobe_len)?,
-                    if projection.projection_type() == crate::ProjectionType::LateralInhibition {
-                        -0.000_1
-                    } else {
-                        0.0
-                    },
+                    0.0,
                     0.0,
                     route,
                     CompiledSynapseKind::Recurrent,
@@ -261,7 +338,10 @@ impl PhenotypeGrowthMigration {
                 ),
             );
         }
-        let memory_channel = MemoryChannelPlan::try_new_v1(8_192)?;
+        let memory_channel = super::io_compile::memory_channel_for_genome(
+            target_inputs.genome(),
+            N4096ResearchLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT,
+        )?;
         let candidate = CandidateDecoderPlan::try_new(
             target_motor.start,
             u16::try_from(target_motor.len).map_err(|_| compile_error())?,
@@ -447,6 +527,9 @@ impl PhenotypeGrowthMigration {
             budgets,
             Some((source, source_inputs)),
         )?;
+        if source.language_codebook() != phenotype.language_codebook() {
+            return Err(compile_error());
+        }
         let receipt = PhenotypeGrowthReceipt {
             source_hash: source.phenotype_hash(),
             target_hash: phenotype.phenotype_hash(),
@@ -459,6 +542,7 @@ impl PhenotypeGrowthMigration {
             language_codebook_preserved: source.language_codebook() == phenotype.language_codebook(),
             promoted: false,
         };
+        receipt.validate_embedding(source, &phenotype)?;
         Ok(Self { compiler_inputs: target_inputs, phenotype, receipt })
     }
 }
@@ -536,7 +620,9 @@ fn compile_dynamics(
         if ordinal < source_region.len {
             rows.push(source.neuron_dynamics()[(source_region.start + ordinal) as usize]);
         } else {
-            rows.push(NeuronDynamics::new(0.0, 1.0, ActivationFunction::Tanh, 1.0, 0.0, 0.0));
+            // Zero update gain keeps a zero opening state silent even under
+            // a nonzero global receptor threshold shift.
+            rows.push(NeuronDynamics::new(0.0, 0.0, ActivationFunction::Tanh, 1.0, 0.0, 0.0));
         }
     }
     Ok(rows)
