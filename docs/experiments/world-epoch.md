@@ -50,17 +50,26 @@ frontend, worker scheduling test, hardware speed claim or human interaction.
 ```powershell
 & $exe verify D:\Qualia-Runs\epoch-a\seed-21419\00018000
 python -B scripts/run_world_epoch.py --binary $exe --resume D:\Qualia-Runs\epoch-a --output D:\Qualia-Runs\epoch-b --until 72000 --every 6000
+python -B scripts/run_world_epoch.py --binary $exe --recover D:\Qualia-Runs\failed --output D:\Qualia-Runs\recovered --until 18000 --every 3000
 & $exe resume D:\Qualia-Runs\epoch-a\seed-21419\00018000 D:\Qualia-Runs\recovery-21419 24000 3000
 ```
 
 Ticks are absolute. Each invocation needs a **new** destination. A cohort resume
-requires observed outcomes for every source seed. To recover from a failed run,
-point the single-world command at its last complete numbered directory. Preserve
+requires observed outcomes for every source seed. A cohort recovery includes
+only failed attempts. It restores the most recent published nonzero snapshot,
+reuses the original resume source if no later snapshot was published, or restarts
+the same certified New Game seed if only tick zero was reached. The single-world
+command can recover a particular completed numbered directory. Preserve
 the failed directory, its log and the preceding source run. A publication hold
 does not consume a tick. The host logs pending work every minute and waits for
 the production writer to finish or report failure. A runtime error or inconsistent
 receipt ends that attempt. An error may follow a committed action. Never retry
 that tick against the failed session.
+
+On a busy Windows research host, `--above-normal` requests AboveNormal priority
+for the observation process so its background checkpoint writer gets CPU time.
+The wrapper records this choice in `plan.json`. This option affects host scheduling.
+Keep production worker code, in-world clocks and checkpoint transactions unchanged.
 
 Each numbered directory contains a complete `save.json` **and the sibling
 authority files**, `assets/`, `run.json`, `observations.json`, `candidates.json`
@@ -114,6 +123,14 @@ constitutes a bitwise comparison against an uninterrupted future.
   observations, with no causal attribution of cortisol changes or mating choices.
   Neural receipts with nonzero weight changes, sleep, memory and consolidation
   are reported separately. They do not prove a particular learned skill.
+- `experience.sleep_detail` records physical sleep ticks and bouts separately
+  from ticks in a non-awake native scheduler phase. They can overlap. The original
+  `sleep_ticks` is their union. Earlier receipts without detailed counts allow an
+  exact split only when the world still has a zero cycle ID. Otherwise new counts
+  start at `from_tick`. Check `gpu_brain.sleep.cycles_completed` and
+  `last_consolidated_cycle_id` in the exact save, and inspect the active fast and
+  lifetime weight banks separately. Resting bodies and fast learning alone cannot
+  establish durable consolidation.
 - `candidates.json` lists living, mature, post-puberty animals with positive
   health and energy, repeated and post-sleep feeding, a bite in the final
   quarter, measured energy gain or hunger relief, nonzero learning, and no

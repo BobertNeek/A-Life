@@ -65,6 +65,34 @@ class EpochTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             epoch.verify(root, 41, 18000)
 
+    def test_recovery_restarts_seed_zero_boundary_and_resumes_only_verified_milestones(self):
+        root = self.root
+        directory = root / "seed-41"
+        directory.mkdir()
+        epoch.write(root / "plan.json", {"commands": {"41": ["world_epoch", "new", "41"]}})
+        for name in ("00000000", ".00006000.partial", "work"):
+            (directory / name).mkdir()
+            epoch.write(directory / name / "receipt.json", {"snapshot_reopened": True})
+        self.assertEqual(epoch.recovery_input(root, 41, 18000), ["new", "41"])
+        snapshot = directory / "00003000"
+        snapshot.mkdir()
+        receipt = dict(snapshot_reopened=True, summary=dict(seed=41, tick=3000, extinct=False))
+        epoch.write(snapshot / "receipt.json", receipt)
+        expected = ["resume", str(snapshot.resolve())]
+        self.assertEqual(epoch.recovery_input(root, 41, 18000), expected)
+        # If the resumed process failed before its next checkpoint, continue
+        # from the original source again, never a fresh juvenile world.
+        retry = root / "retry"
+        retry.mkdir()
+        epoch.write(retry / "plan.json", {"commands": {"41": ["world_epoch", *expected]}})
+        self.assertEqual(epoch.recovery_input(retry, 41, 18000), expected)
+        with self.assertRaises(ValueError):
+            epoch.recovery_input(root, 41, 3000)
+        receipt["summary"]["seed"] = 42
+        (snapshot / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            epoch.recovery_input(root, 41, 18000)
+
 
 if __name__ == "__main__":
     unittest.main()

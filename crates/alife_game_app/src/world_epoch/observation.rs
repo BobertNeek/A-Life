@@ -79,6 +79,26 @@ struct Peer {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+struct SleepDetail {
+    from_tick: u64,
+    physical_ticks: u64,
+    physical_bouts: u64,
+    last_physical_sleep: Option<u64>,
+    scheduler_ticks: u64,
+}
+
+impl SleepDetail {
+    fn observe(&mut self, tick: u64, body_sleeping: bool, scheduled: bool) {
+        if body_sleeping {
+            self.physical_bouts += u64::from(self.last_physical_sleep != tick.checked_sub(1) || tick == 0);
+            self.last_physical_sleep = Some(tick);
+            self.physical_ticks += 1;
+        }
+        self.scheduler_ticks += u64::from(scheduled);
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct Experience {
     sealed: u64,
     learning_receipts: u64,
@@ -91,6 +111,8 @@ struct Experience {
     fast_memories: u32,
     sleep_ticks: u64,
     sleep_bouts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sleep_detail: Option<SleepDetail>,
     heard_tokens: u64,
     utterances: u64,
     peers: BTreeMap<u64, Peer>,
@@ -151,7 +173,13 @@ impl Life {
         if self.age_ticks >= u64::from(record.phenotype().development.maturation_duration_ticks) {
             self.adulthood.get_or_insert(tick);
         }
-        if record.sleep_phase() != SleepPhase::Awake || bio.body.sleeping {
+        let scheduled = record.sleep_phase() != SleepPhase::Awake;
+        let detail = self
+            .experience
+            .sleep_detail
+            .get_or_insert_with(|| SleepDetail { from_tick: tick, ..SleepDetail::default() });
+        detail.observe(tick, bio.body.sleeping, scheduled);
+        if scheduled || bio.body.sleeping {
             self.experience.sleep_bouts += u64::from(self.feeding.last_sleep != tick.checked_sub(1));
             self.experience.sleep_ticks += 1;
             self.feeding.last_sleep = Some(tick);
@@ -258,6 +286,27 @@ impl Observations {
 
     pub fn is_candidate(&self, id: OrganismId) -> bool {
         self.lives.get(&id.raw()).is_some_and(|l| l.candidate(self.tick))
+    }
+
+    // Earlier receipts combined physical sleep with non-awake scheduler phases.
+    // Cycle IDs never decrease and every native sleep phase has a positive ID.
+    // Only a zero seal therefore permits an exact historical split.
+    pub fn recover_sleep_detail(&mut self, world: &HeadlessWorld) {
+        for record in world.organism_registry().iter() {
+            if record.sleep_cycle_id() != 0 || record.sleep_phase() != SleepPhase::Awake {
+                continue;
+            }
+            if let Some(life) = self.lives.get_mut(&record.organism_id().raw()) {
+                let x = &mut life.experience;
+                x.sleep_detail.get_or_insert(SleepDetail {
+                    from_tick: life.birth_tick,
+                    physical_ticks: x.sleep_ticks,
+                    physical_bouts: x.sleep_bouts,
+                    last_physical_sleep: life.feeding.last_sleep,
+                    scheduler_ticks: 0,
+                });
+            }
+        }
     }
 
     pub fn match_world(&self, world: &HeadlessWorld) -> Result<()> {
@@ -506,6 +555,21 @@ impl Observations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_sleep_and_native_sleep_are_independent_and_can_overlap() {
+        let mut detail = SleepDetail::default();
+        detail.observe(0, false, false);
+        detail.observe(1, true, false);
+        detail.observe(2, true, true);
+        detail.observe(3, false, true);
+        let mut restored: SleepDetail = serde_json::from_slice(&serde_json::to_vec(&detail).unwrap()).unwrap();
+        restored.observe(4, true, false);
+        assert_eq!(restored.physical_ticks, 3);
+        assert_eq!(restored.physical_bouts, 2);
+        assert_eq!(restored.last_physical_sleep, Some(4));
+        assert_eq!(restored.scheduler_ticks, 2);
+    }
 
     #[test]
     fn counts_one_post_sleep_bite_per_intervening_sleep() {

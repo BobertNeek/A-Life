@@ -26,6 +26,28 @@ def digest(binary: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def recovery_input(cohort: Path, seed: int, until: int) -> list[str]:
+    """Choose only a published checkpoint. Never enter the failed live work directory."""
+    directory = cohort / f"seed-{seed}"
+    checkpoints = [p for p in directory.iterdir() if p.name.isascii() and p.name.isdigit() and p.is_dir()
+                   and (p / "receipt.json").is_file()] if directory.is_dir() else []
+    latest = max(checkpoints, key=lambda p: int(p.name), default=None)
+    command = read(cohort / "plan.json")["commands"][str(seed)]
+    if latest is not None and int(latest.name) > 0:
+        source = latest
+    elif command[1] == "resume":
+        source = Path(command[2])
+    elif command[1:3] == ["new", str(seed)]:
+        return ["new", str(seed)]
+    else:
+        raise ValueError(f"unrecognized starting point for seed {seed}")
+    receipt = read(source / "receipt.json")
+    if not (receipt["snapshot_reopened"] and receipt["summary"]["seed"] == seed
+            and receipt["summary"]["tick"] == int(source.name) < until and not receipt["summary"]["extinct"]):
+        raise ValueError(f"invalid or terminal checkpoint for seed {seed}")
+    return ["resume", str(source.resolve())]
+
+
 def verify(directory: Path, seed: int, until: int) -> dict:
     run = read(directory / "run.json")
     outcome = read(directory / "result.json")
@@ -72,18 +94,29 @@ def main() -> int:
     start = parser.add_mutually_exclusive_group()
     start.add_argument("--seeds", nargs="+", type=int, help="named research seeds, never blind qualification seeds")
     start.add_argument("--resume", type=Path, help="previous cohort directory with verified outcomes")
+    start.add_argument("--recover", type=Path, help="start failed attempts from the last published milestone")
+    parser.add_argument("--above-normal", action="store_true", help="Windows process priority for the observer")
     args = parser.parse_args()
+    if args.above_normal and os.name != "nt":
+        parser.error("--above-normal requires Windows")
     if args.every < 1 or args.until < 1:
         parser.error("positive interval and tick required")
     binary = args.binary.resolve(strict=True)
     output = args.output.resolve()
     previous = read(args.resume / "cohort.json")["worlds"] if args.resume else None
     seeds = [int(seed) for seed in previous] if previous is not None else (args.seeds or [21419, 53047, 240910])
+    if args.recover:
+        attempts = read(args.recover / "cohort.json")["worlds"]
+        seeds = [int(seed) for seed, result in attempts.items() if result["status"] == "failed"]
+        if not seeds:
+            parser.error("no failed attempts to recover")
     if not seeds or len(set(seeds)) != len(seeds) or min(seeds) < 1:
         parser.error("choose unique positive seeds")
     commands = {}
     for seed in seeds:
         source = ["new", str(seed)]
+        if args.recover:
+            source = recovery_input(args.recover, seed, args.until)
         if previous is not None:
             entry = previous[str(seed)]
             if entry["status"] != "observed" or entry["outcome"]["tick"] >= args.until:
@@ -92,7 +125,13 @@ def main() -> int:
         commands[seed] = [str(binary), *source, str(output / f"seed-{seed}"), str(args.until), str(args.every)]
     output.mkdir(parents=True)
     sha = digest(binary)
-    write(output / "plan.json", {"executable_sha256": sha, "commands": commands})
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if args.above_normal:
+        flags |= subprocess.ABOVE_NORMAL_PRIORITY_CLASS
+    write(output / "plan.json", {"executable_sha256": sha, "commands": commands,
+                                 "wrapper_sha256": digest(Path(__file__)),
+                                 "priority": "AboveNormal" if args.above_normal else "inherited",
+                                 "recovery_of": str(args.recover.resolve()) if args.recover else None})
     worlds = {}
     for seed, command in commands.items():
         print(f"Starting seed {seed} through tick {args.until}", flush=True)
@@ -102,7 +141,7 @@ def main() -> int:
             with (output / f"seed-{seed}.log").open("xb") as log:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
                                env={**os.environ, "ALIFE_SLM_PRIOR": "off"},
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                               creationflags=flags)
             worlds[seed] = verify(output / f"seed-{seed}", seed, args.until)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
             worlds[seed] = {"status": "failed", "error": str(error)}

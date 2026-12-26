@@ -185,7 +185,7 @@ pub fn verify_snapshot(source: &Path) -> Result<Value> {
 }
 
 pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveBrainRuntime, Observations)> {
-    let (observations, save, receipt) = read_snapshot(source)?;
+    let (mut observations, save, receipt) = read_snapshot(source)?;
     check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
     let assets = source.join("assets");
     let save = &save;
@@ -216,6 +216,7 @@ pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveB
     )?;
     observations.match_world(runtime.world())?;
     check(observations.summary(runtime.world()) == receipt["summary"], "restored ecology summary changed")?;
+    observations.recover_sleep_detail(runtime.world());
     for c in &save.creatures {
         let brain = c.gpu_brain.as_ref().ok_or("missing resident")?;
         check(
