@@ -204,7 +204,7 @@ fn render_hand_rig() {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
-            .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+            .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
             .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
             .set(WindowPlugin {
                 primary_window: Some(Window {

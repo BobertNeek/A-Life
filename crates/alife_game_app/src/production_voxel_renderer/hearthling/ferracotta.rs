@@ -228,6 +228,8 @@ fn crown(skin: &Skin, pose: &bevy_ferracotta::ferracotta_core::SolvedCreaturePos
 
 // Run after the walk cycle and surface contact have been solved. A short
 // arm or the next footfall must not break contact with the Shaper.
+type HandCameraFilter = (With<Fvr03ProductionVoxelCamera>, Without<Fvr04ProductionCreatureVisualMarker>);
+
 fn hand_contact(
     hand: Option<ResMut<god_hand::HandInteraction>>,
     mut actors: Query<(
@@ -238,10 +240,7 @@ fn hand_contact(
         &Skin,
     )>,
     transforms: Query<&Transform, Without<Fvr04ProductionCreatureVisualMarker>>,
-    cameras: Query<
-        (&Transform, &Projection),
-        (With<Fvr03ProductionVoxelCamera>, Without<Fvr04ProductionCreatureVisualMarker>),
-    >,
+    cameras: Query<(&Transform, &Projection), HandCameraFilter>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
 ) {
     let Some(mut hand) = hand else { return };
@@ -275,19 +274,21 @@ fn hand_contact(
     hand.position = Some(body.translation + offset);
 }
 
+type DressedActor<'a> = (
+    &'a Fvr04ProductionCreatureVisualMarker,
+    &'a HearthlingVisual,
+    &'a mut Dressed,
+    &'a mut Skin,
+    &'a mut Driver,
+    &'a mut RenderTier,
+    Option<&'a bevy_ferracotta::CreatureVisualRig>,
+);
+
 fn project(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    mut actors: Query<(
-        &Fvr04ProductionCreatureVisualMarker,
-        &HearthlingVisual,
-        &mut Dressed,
-        &mut Skin,
-        &mut Driver,
-        &mut RenderTier,
-        Option<&bevy_ferracotta::CreatureVisualRig>,
-    )>,
+    mut actors: Query<DressedActor<'_>>,
 ) {
     for (marker, v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
         // A loaded scene can be prepared before the new runtime is installed.
@@ -631,19 +632,11 @@ mod tests {
         );
 
         // Representative body-language poses: idle slouch, yawn stretch, cold shiver, moving limp, recoil hop.
-        let mut slouch = BodyLanguage::default();
-        slouch.fatigue_intensity = 0.90;
-        let mut yawn = BodyLanguage::default();
-        yawn.fatigue_intensity = 0.90;
-        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
-        let mut shiver = BodyLanguage::default();
-        shiver.cold_intensity = 1.0;
-        shiver.clock = 0.5;
-        let mut limp = BodyLanguage::default();
-        limp.limp_intensity = 1.0;
-        limp.fatigue_intensity = 0.85;
-        let mut recoil = BodyLanguage::default();
-        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+        let slouch = BodyLanguage { fatigue_intensity: 0.90, ..default() };
+        let yawn = BodyLanguage { fatigue_intensity: 0.90, yawn_remaining: YAWN_SECONDS * 0.5, ..default() };
+        let shiver = BodyLanguage { cold_intensity: 1.0, clock: 0.5, ..default() };
+        let limp = BodyLanguage { limp_intensity: 1.0, fatigue_intensity: 0.85, ..default() };
+        let recoil = BodyLanguage { recoil_remaining: RECOIL_HOP_SECONDS * 0.5, ..default() };
 
         for (label, body, anim, moving, stride, is_hop) in [
             ("slouch", slouch, CreatureAnimationState::Idle, false, 0.0, false),
@@ -706,7 +699,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(
             DefaultPlugins
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
                 .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
@@ -763,15 +756,10 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/artifacts/kilnkin-expressions");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut slouch = BodyLanguage::default();
-        slouch.fatigue_intensity = 0.90;
-        let mut yawn = BodyLanguage::default();
-        yawn.fatigue_intensity = 0.90;
-        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
-        let mut limp = BodyLanguage::default();
-        limp.limp_intensity = 0.90;
-        let mut recoil = BodyLanguage::default();
-        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+        let slouch = BodyLanguage { fatigue_intensity: 0.90, ..default() };
+        let yawn = BodyLanguage { fatigue_intensity: 0.90, yawn_remaining: YAWN_SECONDS * 0.5, ..default() };
+        let limp = BodyLanguage { limp_intensity: 0.90, ..default() };
+        let recoil = BodyLanguage { recoil_remaining: RECOIL_HOP_SECONDS * 0.5, ..default() };
 
         let shots: Vec<(&'static str, AnimationActivity, f32, f32, f32, Vec3, Quat)> = [
             ("01-neutral.png", BodyLanguage::default(), CreatureAnimationState::Idle, false, 0.0),

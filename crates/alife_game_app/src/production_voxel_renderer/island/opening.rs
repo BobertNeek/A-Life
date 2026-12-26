@@ -28,7 +28,7 @@ const STALL_TIMEOUT: f32 = 45.;
 #[derive(Clone, Resource, Deref)]
 pub(in crate::production_voxel_renderer) struct Opening(Arc<OpeningState>);
 
-struct OpeningState {
+pub(in crate::production_voxel_renderer) struct OpeningState {
     stage: AtomicU8,
     compiled: AtomicUsize,
     illustration: Handle<Image>,

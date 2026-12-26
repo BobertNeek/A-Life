@@ -754,9 +754,7 @@ pub(super) fn contextual_target(
             // Fall back from a bogus hover only when the player has explicitly
             // selected a living creature; never silently redirect explicit
             // ground placement or unguided hover.
-            if care_target(world, selected).is_none() {
-                return None;
-            }
+            care_target(world, selected)?;
         } else if let Some(pt) = selected.filter(ground) {
             return tile_accepts_offering(world, pt.tile?).then_some(pt);
         }

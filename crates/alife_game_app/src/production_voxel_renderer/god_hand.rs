@@ -1798,12 +1798,12 @@ mod tests {
         let grip = Vec3::new(91.0, 6.0, 178.0);
         let lens = bevy::camera::PerspectiveProjection::default();
         for (extent, fraction) in [(2.5, 1.0), (9.8, 1.0), (39.2, 0.5), (156.8, 0.25), (1600.0, 0.2)] {
-            for state in 0..5 {
+            for (state, anchor) in POSE_CONTACTS.into_iter().enumerate() {
                 let pose = pose_transform(Quat::IDENTITY, grip, extent, state);
                 let scale = extent * fraction / 24.0;
                 assert!((pose.scale.x - scale).abs() < 1e-5);
                 if matches!(state, 2 | 3) {
-                    assert!(pose.transform_point(POSE_CONTACTS[state]).distance(grip) < 1e-4);
+                    assert!(pose.transform_point(anchor).distance(grip) < 1e-4);
                 }
             }
             let depth = extent / (2.0 * (lens.fov * 0.5).tan());

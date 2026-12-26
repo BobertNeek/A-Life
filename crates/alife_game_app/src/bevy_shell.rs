@@ -1016,7 +1016,7 @@ fn build_production_voxel_frontend_app_shell_inner(
             )));
         // Hidden GPU interaction tests run on the Rust test runner's thread.
         #[cfg(all(test, feature = "production-voxel-frontend"))]
-        let plugins = plugins.set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() });
+        let plugins = plugins.set(bevy::winit::WinitPlugin { run_on_any_thread: true });
         #[cfg(feature = "production-voxel-frontend")]
         let plugins = {
             let capture_audio = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")

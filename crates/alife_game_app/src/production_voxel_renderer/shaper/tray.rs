@@ -484,7 +484,7 @@ mod tests {
                         continue;
                     }
                     let img = icons::image(b.icon);
-                    assert!(img.data.unwrap().chunks_exact(4).any(|c| c[3] > 0), "{}", b.icon);
+                    assert!(img.data.unwrap().as_chunks::<4>().0.iter().any(|c| c[3] > 0), "{}", b.icon);
                 }
                 t.act(Action::Page);
             }

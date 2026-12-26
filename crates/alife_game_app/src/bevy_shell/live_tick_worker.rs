@@ -436,7 +436,6 @@ fn apply_mailbox_batch(
                         schedule.step_pending = true;
                     } else if attempt.paced {
                         if let Err(e) = schedule.scheduler.preserve_unspent_planned_ticks(attempt.unspent) {
-                            drop(schedule);
                             fail_authority(world, format!("production scheduler debt preservation failed: {e}"));
                         } else {
                             schedule.deferred_catch_up_ticks =

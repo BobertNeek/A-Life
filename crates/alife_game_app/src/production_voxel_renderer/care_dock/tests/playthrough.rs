@@ -156,7 +156,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
     if frame < 4 {
         return;
     }
-    if frame % 5 == 0 {
+    if frame.is_multiple_of(5) {
         eprintln!(
             "playthrough {frame} at {p:.2?} {animation:?}, lead {lead:?}, held {held:?}, balls {eggs}, stored {stored}"
         );

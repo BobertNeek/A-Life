@@ -393,7 +393,7 @@ mod tests {
         app.add_plugins(
             DefaultPlugins
                 .set(AssetPlugin { file_path: root.join("assets").display().to_string(), ..default() })
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
                 .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
                 .set(WindowPlugin {
                     primary_window: Some(Window {

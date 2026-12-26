@@ -146,7 +146,7 @@ fn trim(mesh: &Mesh, tf: &GlobalTransform, s: &TerrainSurface, water: bool) -> O
     let Attr::Float32x3(pts) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
     let indices: Vec<_> = mesh.indices().map(|i| i.iter().collect()).unwrap_or_else(|| (0..pts.len()).collect());
     let mut keep = vec![];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let p = tf.transform_point((Vec3::from(pts[tri[0]]) + Vec3::from(pts[tri[1]]) + Vec3::from(pts[tri[2]])) / 3.);
         let k = grid::at(p.x, p.z);
         if if water {

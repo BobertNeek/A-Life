@@ -501,6 +501,7 @@ fn open_parts(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Bevy injects the independent birth system resources and queries")]
 fn unfold(
     mut commands: Commands,
     time: Res<Time>,
@@ -692,7 +693,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(
             DefaultPlugins
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
                 .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
                 .set(WindowPlugin {
                     primary_window: Some(Window {

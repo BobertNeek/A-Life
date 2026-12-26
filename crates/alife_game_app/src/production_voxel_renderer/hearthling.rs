@@ -1497,8 +1497,7 @@ mod tests {
             0.0,
             "acute fear must suppress sleepy posture"
         );
-        let mut tired_body = BodyLanguage::default();
-        tired_body.fatigue_intensity = 0.85;
+        let mut tired_body = BodyLanguage { fatigue_intensity: 0.85, ..default() };
         let (idle_off, idle_rot) = tired_body.model_pose(Idle, false, 0.0);
         let (walk_off, walk_rot) = tired_body.model_pose(Moving, true, 0.25);
         assert!(idle_off.y < 0.0 && idle_rot != Quat::IDENTITY);

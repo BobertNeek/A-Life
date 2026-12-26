@@ -56,7 +56,7 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
 
     // Frame both the awakening creature and the entire round turntable plinth
     // with margin inside the 3:2 kiln viewport so the disk never hard-crops.
-    let yaw = 0.27 + (half.y - half.x).max(0.).min(0.57) + 0.15 * (1. - turn);
+    let yaw = 0.27 + (half.y - half.x).clamp(0., 0.57) + 0.15 * (1. - turn);
     let at = ball.lerp(Vec3::new(center.x, height * 0.45, center.z), rise);
     let direction = Vec3::new(yaw.sin(), 0.21 + fall, yaw.cos()).normalize();
     let dy = direction.y;

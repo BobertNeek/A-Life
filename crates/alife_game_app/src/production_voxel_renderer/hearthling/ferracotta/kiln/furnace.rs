@@ -494,7 +494,7 @@ mod tests {
         app.add_plugins(
             DefaultPlugins
                 .set(AssetPlugin { file_path: root.join("assets").display().to_string(), ..default() })
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+                .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
                 .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
@@ -535,7 +535,7 @@ mod tests {
                         s.loaded = Some(id);
                     }
                 }
-                if [36, 55, 67, 84].contains(&*frame) || (56..=82).contains(&*frame) && *frame % 2 == 0 {
+                if [36, 55, 67, 84].contains(&*frame) || (56..=82).contains(&*frame) && (*frame).is_multiple_of(2) {
                     commands
                         .spawn(Screenshot::primary_window())
                         .observe(save_to_disk(dir.join(format!("kiln-{}.png", *frame))));
