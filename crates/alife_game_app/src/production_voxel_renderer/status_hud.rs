@@ -15,6 +15,9 @@ use bevy::{
 };
 
 const DAY_TICKS: u64 = 19_200;
+const PORTRAIT_FOV: f32 = 32_f32.to_radians();
+#[cfg(feature = "production-voxel-frontend")]
+mod portrait;
 const CARD_WIDTH: f32 = 248.0;
 const CARD_HEIGHT: f32 = 158.0;
 
@@ -1341,7 +1344,7 @@ pub(super) fn spawn_portrait(world: &mut World) {
             ..default()
         },
         RenderTarget::Image(texture.clone().into()),
-        Projection::Perspective(PerspectiveProjection { fov: 32_f32.to_radians(), near: 0.08, far: 2.6, ..default() }),
+        Projection::Perspective(PerspectiveProjection { fov: PORTRAIT_FOV, near: 0.08, far: 2.6, ..default() }),
         AmbientLight { color: skin::IVORY, brightness: 720.0, ..default() },
         Msaa::Off,
     ));
@@ -1355,24 +1358,36 @@ fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
     let framing = selected.and_then(|id| {
         let entity = world.get_resource::<BevyEntityMap>()?.bevy_entity(id)?;
         let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
+        if root.stable_id != id {
+            return None;
+        }
         let tf = world.get::<Transform>(entity)?;
+        #[cfg(feature = "production-voxel-frontend")]
+        if let Some(shot) = portrait::ferracotta(world, entity, *tf) {
+            return Some(shot);
+        }
         let scale = world
             .get::<super::hearthling::HearthlingVisual>(entity)
             .map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
-        (root.stable_id == id).then(|| {
-            let center = tf.translation + Vec3::Y * (0.92 * scale);
-            Transform::from_translation(center + tf.rotation * (Vec3::new(0.24, 0.08, 1.15) * scale))
-                .looking_at(center, Vec3::Y)
-        })
+        let center = tf.translation + Vec3::Y * (0.92 * scale);
+        let shot = Transform::from_translation(center + tf.rotation * (Vec3::new(0.24, 0.08, 1.15) * scale))
+            .looking_at(center, Vec3::Y);
+        Some((shot, 0.08, 2.6))
     });
-    for (mut cam, mut pose) in
-        world.query_filtered::<(&mut Camera, &mut Transform), With<PortraitCamera>>().iter_mut(world)
+    for (mut cam, mut pose, mut projection) in
+        world.query_filtered::<(&mut Camera, &mut Transform, &mut Projection), With<PortraitCamera>>().iter_mut(world)
     {
         if cam.is_active != framing.is_some() {
             cam.is_active = framing.is_some();
         }
-        if let Some(f) = framing {
+        if let Some((f, near, far)) = framing {
             pose.set_if_neq(f);
+            if matches!(&*projection, Projection::Perspective(lens) if lens.near != near || lens.far != far) {
+                if let Projection::Perspective(lens) = &mut *projection {
+                    lens.near = near;
+                    lens.far = far;
+                }
+            }
         }
     }
 }
