@@ -4,6 +4,7 @@ use alife_core::{
     BrainCapacityClass, ChromosomeKind, ContinuousLocus, CreatureGenome, FoundationGeneticIdentity, MutationRecord,
     ScaffoldContractError, Tick, Validate, MAX_CROSSOVER_SEGMENTS,
 };
+use std::sync::Arc;
 
 fn foundation(foundation_id: u64, family_id: u64, class_id: alife_core::BrainClassId) -> FoundationGeneticIdentity {
     FoundationGeneticIdentity::new(foundation_id, 1, family_id, class_id).unwrap()
@@ -595,7 +596,7 @@ fn expression_keeps_a_whole_wiring_template_and_rejects_invalid_addresses() {
     for (parent, site) in [(&mut a, 2), (&mut b, 4)] {
         let c = &mut parent.brain.construction;
         c.n2048_germline_branches = Some(1);
-        c.inherited_wiring = Some(std::sync::Arc::new(InheritedNeuralWiring {
+        c.inherited_wiring = Some(Arc::new(InheritedNeuralWiring {
             dendritic_branches: alife_core::DendriticBranchSet::new(vec![alife_core::DendriticBranch::new(
                 site,
                 0.,
@@ -624,11 +625,13 @@ fn expression_keeps_a_whole_wiring_template_and_rejects_invalid_addresses() {
         assert_eq!(restored.express().unwrap().brain_genome, genome);
     }
     assert_eq!(sites, [2, 4].into_iter().collect());
-    let wiring = std::sync::Arc::make_mut(a.brain.construction.inherited_wiring.as_mut().unwrap());
-    wiring.vnext_sparse_edges[0].source = 2048;
-    assert!(a.validate_contract().is_err());
+    let mut invalid = a.clone();
+    let wiring = invalid.brain.construction.inherited_wiring.as_mut().unwrap();
+    Arc::make_mut(wiring).vnext_sparse_edges[0].source = 2048;
+    assert_eq!(invalid.validate_contract(), Err(ScaffoldContractError::InvalidSparseProjectionSchema));
+    a.validate_contract().unwrap();
     b.brain.construction.n2048_germline_branches = Some(2);
-    assert!(b.validate_contract().is_err());
+    assert_eq!(b.validate_contract(), Err(ScaffoldContractError::IncompatibleGeneticClass));
 }
 
 #[test]
@@ -728,7 +731,7 @@ fn expression_custom_template_competes_for_slots_without_losing_requested_allele
     c.paternal_architecture = c.maternal_architecture;
     for slots in [1024, 900, 400, 53, 4, 1, 0] {
         let count = alife_core::MAX_VNEXT_SPARSE_EDGES - slots;
-        parent.brain.construction.inherited_wiring = Some(std::sync::Arc::new(InheritedNeuralWiring {
+        parent.brain.construction.inherited_wiring = Some(Arc::new(InheritedNeuralWiring {
             dendritic_branches: Default::default(),
             vnext_config: Default::default(),
             vnext_sparse_edges: (0..count as u32)
