@@ -171,6 +171,7 @@ dependencies = [
  "bytemuck",
  "image",
  "rayon",
+ "rodio",
  "serde",
  "serde_json",
  "sha2",

@@ -1628,6 +1628,7 @@ fn despawn_fvr04_runtime_scene(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 fn clear_production_load_focus(world: &mut World) {
+    spatial_audio::reset_after_load(world);
     god_hand::clear_chime_hand_on_load(world);
     #[cfg(feature = "production-voxel-frontend")]
     if world.contains_resource::<shaper::Tray>() {

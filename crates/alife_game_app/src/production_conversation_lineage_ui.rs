@@ -844,7 +844,11 @@ pub fn install_production_conversation_lineage_ui(app: &mut App, summary: &Produ
         .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .and_then(|r| r.runtime.player_lineage_archive())
         .map_or_else(default_lineage_root, |(library, _)| library.root().to_owned());
-    app.insert_resource(ProductionConversationLineageUiState::new(summary, lineage_root))
+    let mut state = ProductionConversationLineageUiState::new(summary, lineage_root);
+    if let Some(owner) = app.world().get_non_send::<ProductionGpuBrainRuntimeResource>() {
+        state.presentation.reset_for_reload(&owner.runtime.active_utterances());
+    }
+    app.insert_resource(state)
         .insert_non_send(ProductionSpeechTranslationWorker::default())
         .insert_resource(layout);
     spawn_ui(app.world_mut(), layout);
@@ -1775,7 +1779,7 @@ fn record_creature_receipt(
 
 #[allow(clippy::too_many_arguments)]
 fn refresh_creature_speech_receipt(
-    runtime: NonSend<ProductionGpuBrainRuntimeResource>,
+    mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
     frame: Res<LiveBrainPresentationFrameResource>,
     selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
     creatures: Option<Res<Fvr04ProductionCreatureSceneResource>>,
@@ -1785,6 +1789,9 @@ fn refresh_creature_speech_receipt(
     mut state: ResMut<ProductionConversationLineageUiState>,
 ) {
     let now_secs = time.as_deref().map_or(0.0, |t| t.elapsed_secs());
+    // The desktop worker can commit several ticks between presentation frames.
+    // Take the same calls as the audio system before their world records expire.
+    let utterances = std::mem::take(&mut runtime.audio.speech);
     let world = runtime.runtime.world();
     let is_alive = |sp: OrganismId| world.organism_registry().get(sp).is_some_and(|r| r.lifecycle().is_alive());
 
@@ -1812,13 +1819,12 @@ fn refresh_creature_speech_receipt(
         state.presentation.prune(now_secs, is_alive);
         state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
     }
-    if !frame.is_changed() {
+    if !frame.is_changed() && utterances.is_empty() {
         return;
     }
     if state.last_observed_tick != Some(current_tick) {
         state.last_observed_tick = Some(current_tick);
     }
-    let utterances = runtime.runtime.active_utterances();
     let has_unseen_creature = utterances.iter().any(|u| {
         u.source_kind == UtteranceSourceKind::Creature
             && !u.tokens.is_empty()

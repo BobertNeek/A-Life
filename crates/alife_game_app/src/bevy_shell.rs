@@ -323,6 +323,15 @@ fn yield_render_for_compute_gpu(gate: Res<ComputeGpuPriorityGateResource>) {
 #[cfg(feature = "gpu-runtime")]
 pub(crate) struct ProductionGpuBrainRuntimeResource {
     pub(crate) runtime: crate::GpuLiveBrainRuntime,
+    pub(crate) audio: crate::production_voxel_renderer::spatial_audio::CommittedSounds,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl ProductionGpuBrainRuntimeResource {
+    pub(crate) fn new(runtime: crate::GpuLiveBrainRuntime) -> Self {
+        let audio = crate::production_voxel_renderer::spatial_audio::CommittedSounds::seeded(runtime.world());
+        Self { runtime, audio }
+    }
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -336,14 +345,18 @@ enum PreparedTick {
 
 #[cfg(feature = "gpu-runtime")]
 impl PreparedTick {
-    fn new(outcome: crate::GpuLiveTickOutcome, runtime: &crate::GpuLiveBrainRuntime) -> Self {
+    fn new(outcome: crate::GpuLiveTickOutcome, owner: &mut ProductionGpuBrainRuntimeResource) -> Self {
         match outcome {
             crate::GpuLiveTickOutcome::NoProgress(reason) => Self::NoProgress(reason),
             crate::GpuLiveTickOutcome::Progressed(summaries) => {
                 let start = Instant::now();
+                let runtime = &owner.runtime;
                 let cognitive = runtime.live_cognitive_presentation_snapshots(&summaries);
                 let next =
                     LiveBrainPresentationFrameResource::prepare_tick(summaries, cognitive, runtime.world(), true);
+                if let Ok(Some(frame)) = &next {
+                    owner.audio.observe(runtime.world(), Some(frame));
+                }
                 Self::Progressed { next, preparation: start.elapsed() }
             }
         }
@@ -725,7 +738,7 @@ fn tick_production_gpu_brain(
         let elapsed = t0.elapsed();
         profile.runtime = runtime.runtime.performance_metrics();
         let displaced = match finish_gpu_tick(
-            outcome.map(|t| PreparedTick::new(t, &runtime.runtime)),
+            outcome.map(|t| PreparedTick::new(t, &mut runtime)),
             elapsed,
             live_tick_worker::TickAttempt {
                 step: consume_step,
@@ -909,6 +922,26 @@ pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
     }
 }
 
+// Muting the mixer still opens a system output device. Only interactive
+// play or an explicitly audible graphics capture should install AudioPlugin.
+fn frontend_audio_enabled(test: bool, measuring: bool, timed: bool, capture: Option<bool>) -> bool {
+    !test && !measuring && capture.unwrap_or(!timed)
+}
+
+#[test]
+fn automated_audio_modes_never_open_an_output_by_default() {
+    for capture in [None, Some(false), Some(true)] {
+        for timed in [false, true] {
+            assert!(!frontend_audio_enabled(true, false, timed, capture));
+            assert!(!frontend_audio_enabled(false, true, timed, capture));
+        }
+    }
+    assert!(!frontend_audio_enabled(false, false, true, None));
+    assert!(!frontend_audio_enabled(false, false, false, Some(false)));
+    assert!(frontend_audio_enabled(false, false, false, None));
+    assert!(frontend_audio_enabled(false, false, true, Some(true)));
+}
+
 fn review_window(mut window: Window, timed: bool, measuring: bool, background: bool) -> Window {
     if timed && measuring && background {
         window.mode = WindowMode::Windowed;
@@ -1020,14 +1053,13 @@ fn build_production_voxel_frontend_app_shell_inner(
         // Hidden GPU interaction tests run on the Rust test runner's thread.
         #[cfg(all(test, feature = "production-voxel-frontend"))]
         let plugins = plugins.set(bevy::winit::WinitPlugin { run_on_any_thread: true });
-        #[cfg(feature = "production-voxel-frontend")]
         let plugins = {
             let capture_audio = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
                 .map(|_| std::env::var("ALIFE_CAPTURE_AUDIO").ok().as_deref() == Some("1"));
-            if cfg!(test) || measuring || capture_audio == Some(false) {
-                plugins.disable::<bevy::audio::AudioPlugin>()
-            } else {
+            if frontend_audio_enabled(cfg!(test), measuring, launch.smoke_seconds.is_some(), capture_audio) {
                 plugins
+            } else {
+                plugins.disable::<bevy::audio::AudioPlugin>()
             }
         };
         app.add_plugins(plugins).add_plugins((
@@ -1094,7 +1126,7 @@ fn build_production_voxel_frontend_app_shell_inner(
                 initial_runtime_settings.0,
                 initial_runtime_settings.1,
             ))
-            .insert_non_send(ProductionGpuBrainRuntimeResource { runtime })
+            .insert_non_send(ProductionGpuBrainRuntimeResource::new(runtime))
             .add_systems(
                 Update,
                 tick_production_gpu_brain

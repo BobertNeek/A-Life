@@ -423,7 +423,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let manifest_path = directory.join("breed.json");
         let mut app = bevy::prelude::App::new();
-        app.insert_non_send(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
+        app.insert_non_send(crate::bevy_shell::ProductionGpuBrainRuntimeResource::new(runtime));
         crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
         let name_owned = breed_name.to_string();
         crate::bevy_shell::run_authoritative_command(app.world_mut(), move |rt| {

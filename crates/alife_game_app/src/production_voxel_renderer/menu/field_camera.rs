@@ -150,11 +150,34 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     }
     s.flight = Some(Flight { camera, texture, readiness, started: Instant::now(), shutter: None });
     s.failed = false;
+    shutter_feedback(world);
+    true
+}
+
+fn shutter_feedback(world: &mut World) {
     #[cfg(feature = "gpu-runtime")]
     if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
         world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Shutter));
+        return;
     }
-    true
+    if let Some(mut queue) = world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>() {
+        queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
+    }
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+#[test]
+fn shutter_uses_only_one_audio_path_per_exposure() {
+    use super::sanctuary_audio::{AudioCue, AudioEventQueue};
+    let mut world = World::new();
+    world.init_resource::<AudioEventQueue>();
+    shutter_feedback(&mut world);
+    assert_eq!(world.resource::<AudioEventQueue>().pending, [AudioCue::PhotoShutter]);
+    world.resource_mut::<AudioEventQueue>().pending.clear();
+    world.init_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>();
+    shutter_feedback(&mut world);
+    assert!(world.resource::<AudioEventQueue>().pending.is_empty());
+    assert_eq!(world.resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>().len(), 1);
 }
 fn received(shot: On<ScreenshotCaptured>, mut shelf: ResMut<Shelf>, mut commands: Commands) {
     if shelf.flight.as_ref().is_none_or(|s| s.shutter != Some(shot.entity)) {
@@ -195,13 +218,7 @@ fn develop(world: &mut World) {
         match action {
             Some(Action::Photos) => s.failed = refresh(&mut s).is_err(),
             Some(Action::Expose) if can_expose && s.flight.is_none() && s.write.is_none() => {
-                let fired = expose(world, &mut s);
-                s.failed = !fired;
-                if fired {
-                    if let Some(mut queue) = world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>() {
-                        queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
-                    }
-                }
+                s.failed = !expose(world, &mut s);
             }
             Some(Action::Older) => s.selected = (s.selected + 1).min(s.entries.len().saturating_sub(1)),
             Some(Action::Newer) => s.selected = s.selected.saturating_sub(1),

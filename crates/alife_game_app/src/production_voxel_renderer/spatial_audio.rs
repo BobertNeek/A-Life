@@ -1,4 +1,7 @@
 //! Bounded, presentation-only audio from committed events and island geometry.
+mod committed;
+pub(crate) use committed::CommittedSounds;
+
 use super::*;
 use alife_world::{DayPhase, IslandWeather};
 use bevy::audio::{
@@ -15,6 +18,7 @@ const SAMPLE_RATE: u32 = 22_050;
 const LOOP_SECONDS: f32 = 5.0;
 const MAX_CUES: usize = 24;
 const LISTENER_EAR_GAP: f32 = 0.24;
+const SPATIAL_SCALE: f32 = 0.10;
 
 #[derive(Asset, TypePath)]
 struct Samples(Arc<[f32]>);
@@ -102,7 +106,7 @@ const FOLEY: [Sound; 17] = [
     Sound::Shutter,
 ];
 
-#[derive(bevy::prelude::Message)]
+#[derive(bevy::prelude::Message, Clone, Copy, Debug)]
 pub(crate) struct Cue {
     pub(super) sound: Sound,
     pub(super) place: Option<Vec3>,
@@ -141,7 +145,7 @@ fn sound_bus(s: Sound) -> super::sanctuary_audio::AudioBus {
         AudioBus::Ambient
     } else if matches!(s, Sound::Voice | Sound::Purr) {
         AudioBus::Voice
-    } else if matches!(s, Sound::Paper | Sound::Shutter) {
+    } else if s == Sound::Paper {
         AudioBus::Ui
     } else {
         AudioBus::Sfx
@@ -257,8 +261,12 @@ fn path_volume(point: Vec2, path: &[Vec2], reach: f32) -> f32 {
 
 pub(super) fn install(app: &mut App) {
     app.add_message::<Cue>()
-        .add_systems(Update, collect.after(super::island_feedback::sync))
-        .add_systems(PostUpdate, mix.before(bevy::transform::TransformSystems::Propagate));
+        .init_resource::<Motion>()
+        .add_systems(Update, collect.after(super::god_hand::input).after(ProductionVoxelPresentationSet::LiveGpuTick))
+        .add_systems(
+            PostUpdate,
+            mix.after(island::constrain_camera).before(bevy::transform::TransformSystems::Propagate),
+        );
     if app.is_plugin_added::<AudioPlugin>() {
         app.add_audio_source::<Samples>().add_systems(Startup, prime);
     }
@@ -299,18 +307,51 @@ fn prime(mut commands: Commands, mut assets: ResMut<Assets<Samples>>) {
             Track { sound, gain: 0.0, expires: None },
         ));
     }
-    commands.spawn((SpatialListener::new(LISTENER_EAR_GAP), Listener));
+    // Rodio 0.22.2's pan term boosts the *farther* ear at gameplay distances.
+    // Swap its offsets to align the stereo image with camera-right. The sink
+    // regression exercises the actual backend so a future fix is detectable.
+    commands.spawn((SpatialListener::new(-LISTENER_EAR_GAP), Listener));
     commands.insert_resource(Bank(bank));
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 struct Motion {
     tick: Option<Tick>,
     steps: BTreeMap<u64, (Vec3, f32)>,
-    voices: BTreeSet<(u64, u64)>,
     caption: Option<(Entity, f32)>,
     cues: Vec<Cue>,
 }
+
+pub(super) fn reset_after_load(world: &mut World) {
+    use super::sanctuary_audio::{AudioCue, AudioEventQueue};
+    if let Some(mut owner) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
+        owner.audio = CommittedSounds::seeded(owner.runtime.world());
+    }
+    if let Some(mut hand) = world.get_resource_mut::<super::god_hand::HandInteraction>() {
+        let _ = hand.take_purr_cue();
+    }
+    if let Some(mut queue) = world.get_resource_mut::<AudioEventQueue>() {
+        queue.pending.retain(|cue| !cue.is_care());
+    }
+    if let Some(mut motion) = world.get_resource_mut::<Motion>() {
+        let old = std::mem::take(&mut *motion);
+        if let Some((caption, _)) = old.caption {
+            world.despawn(caption);
+        }
+    }
+    let mut stopped: Vec<_> = world
+        .query::<(Entity, &Track)>()
+        .iter(world)
+        .filter_map(|(entity, track)| track.expires.is_some().then_some(entity))
+        .collect();
+    stopped.extend(
+        world.query::<(Entity, &AudioCue)>().iter(world).filter_map(|(entity, cue)| cue.is_care().then_some(entity)),
+    );
+    for entity in stopped {
+        world.despawn(entity);
+    }
+}
+
 fn point(v: alife_core::Vec3f) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
@@ -356,22 +397,24 @@ fn collect(
     time: Res<Time<bevy::time::Real>>,
     bank: Option<Res<Bank>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    mut runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     mut hand: Option<ResMut<super::god_hand::HandInteraction>>,
     shakers: Query<(&super::hearthling::HearthlingVisual, &Transform)>,
     mut events: MessageReader<Cue>,
-    mut motion: Local<Motion>,
+    mut motion: ResMut<Motion>,
     ux: Res<Fvr05ProductionUxStateResource>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     motion.cues.clear();
-    for c in events.read().take(MAX_CUES) {
-        motion.cues.push(Cue { sound: c.sound, place: c.place, pitch: c.pitch });
+    if let Some(owner) = runtime.as_deref_mut() {
+        motion.cues.append(&mut owner.audio.pending);
     }
     if let Some(p) = hand.as_deref_mut().and_then(super::god_hand::HandInteraction::take_purr_cue) {
         motion.cues.push(Cue { sound: Sound::Purr, place: Some(p), pitch: 1.0 });
     }
+    motion.cues.extend(events.read().take(MAX_CUES).copied());
+    events.clear();
     for (v, pose) in &shakers {
         if v.wet_shake_started() {
             motion.cues.push(Cue { sound: Sound::Shake, place: Some(pose.translation), pitch: 1.0 });
@@ -389,36 +432,10 @@ fn collect(
         let tick = frame.current.authoritative_world_tick;
         if motion.tick.is_some_and(|old| old > tick) {
             motion.steps.clear();
-            motion.voices.clear();
         }
         if motion.tick != Some(tick) {
             motion.tick = Some(tick);
             let world = runtime.runtime.world();
-            motion.voices.retain(|(t, _)| tick.raw().saturating_sub(*t) < 8);
-            for voice in runtime.runtime.active_utterances() {
-                let Some(id) = voice.speaker_id else { continue };
-                if motion.voices.insert((voice.emitted_tick.raw(), voice.utterance_id.raw())) {
-                    let child_pitch = frame
-                        .current
-                        .objects()
-                        .find(|o| o.organism_id == Some(id))
-                        .and_then(|o| frame.current.organism(o.id))
-                        .and_then(|org| org.visible_life_stage(tick))
-                        .map_or(1.0, |st| match st {
-                            alife_core::DevelopmentStage::Hatchling => 1.42,
-                            alife_core::DevelopmentStage::Juvenile => 1.23,
-                            alife_core::DevelopmentStage::Adolescent => 1.11,
-                            alife_core::DevelopmentStage::Elder => 0.94,
-                            _ => 1.0,
-                        });
-                    let tok_pitch = voice.tokens.first().map_or(1.0, |w| 1.0 + (w.raw() % 5) as f32 * 0.04);
-                    motion.cues.push(Cue {
-                        sound: Sound::Voice,
-                        place: Some(point(voice.source_position)),
-                        pitch: child_pitch * tok_pitch,
-                    });
-                }
-            }
             let Motion { steps, cues, .. } = &mut *motion;
             for o in frame.current.objects().filter(|o| o.kind == WorldObjectKind::Agent) {
                 let pos = point(o.position);
@@ -488,17 +505,24 @@ fn collect(
     let focused = windows.iter().next().is_none_or(|w| w.focused);
     let player_audio = settings.as_deref().map(|s| &s.live_preview().audio);
     let allow_spatial = player_audio.is_none_or(|a| a.spatial_audio && !a.mono_audio);
+    // Calls queued by one render frame start in phase. Keep the original
+    // four-founder level even when a delayed frame delivers a larger chorus.
+    let voices = motion.cues.iter().take(MAX_CUES).filter(|c| c.sound == Sound::Voice).count();
+    let voice_gain = 0.26 * 4.0 / voices.max(4) as f32;
     for cue in motion.cues.drain(..).take(MAX_CUES) {
         let Some(index) = FOLEY.iter().position(|&s| s == cue.sound) else { continue };
-        let authored = if cue.sound == Sound::Voice { 0.26 } else { 0.20 };
+        let authored = if cue.sound == Sound::Voice { voice_gain } else { 0.20 };
         let cue_gain = spatial_track_gain(player_audio, ux.settings.preferences.volumes, cue.sound, authored, focused);
+        if cue_gain <= 0.0 {
+            continue;
+        }
         commands.spawn((
             AudioPlayer(bank.0[AMBIENCE.len() + index].clone()),
             PlaybackSettings::DESPAWN
                 .with_speed(cue.pitch.clamp(0.65, 1.85))
                 .with_volume(Volume::Linear(cue_gain))
                 .with_spatial(allow_spatial && cue.place.is_some())
-                .with_spatial_scale(SpatialScale::new(0.10)),
+                .with_spatial_scale(SpatialScale::new(SPATIAL_SCALE)),
             Transform::from_translation(cue.place.unwrap_or(Vec3::ZERO)),
             Track { sound: cue.sound, gain: authored, expires: Some(now + 1.0) },
         ));
@@ -514,8 +538,7 @@ fn mix(world: &mut World) {
     if legacy.mute_on_unfocus && !focused {
         legacy_volumes[0] = 0.0;
     }
-    let ear_gap =
-        if player_audio.as_ref().is_some_and(|a| !a.spatial_audio || a.mono_audio) { 0.0 } else { LISTENER_EAR_GAP };
+    let centered = player_audio.as_ref().is_some_and(|a| !a.spatial_audio || a.mono_audio);
     let (dt, now) = {
         let t = world.resource::<Time<bevy::time::Real>>();
         (t.delta_secs(), t.elapsed_secs())
@@ -569,16 +592,15 @@ fn mix(world: &mut World) {
         if night { 0.59 } else { 0.0 },
         birds,
     ];
-    for (mut listener, mut ear) in
-        world.query_filtered::<(&mut SpatialListener, &mut Transform), With<Listener>>().iter_mut(world)
-    {
-        *listener = SpatialListener::new(ear_gap);
-        ear.translation = focus + Vec3::Y * 1.5;
+    let listener = focus + Vec3::Y * 1.5;
+    for mut ear in world.query_filtered::<&mut Transform, With<Listener>>().iter_mut(world) {
+        ear.translation = listener;
         ear.rotation = camera.rotation;
     }
     let mut expired = Vec::new();
-    for (entity, mut track, sink, spatial) in
-        world.query::<(Entity, &mut Track, Option<&mut AudioSink>, Option<&mut SpatialAudioSink>)>().iter_mut(world)
+    for (entity, mut track, sink, spatial, pose) in world
+        .query::<(Entity, &mut Track, Option<&mut AudioSink>, Option<&mut SpatialAudioSink>, Option<&Transform>)>()
+        .iter_mut(world)
     {
         if track.expires.is_some_and(|t| now >= t) {
             expired.push(entity);
@@ -594,12 +616,25 @@ fn mix(world: &mut World) {
         }
         if let Some(mut s) = spatial {
             s.set_volume(v);
+            // Live mono toggles must also center tails already in flight.
+            // Coincident ears are invalid in Rodio (zero pan denominator).
+            if let Some(pose) = pose {
+                let p = if centered {
+                    listener + camera.forward() * pose.translation.distance(listener)
+                } else {
+                    pose.translation
+                };
+                s.set_emitter_position(p * SPATIAL_SCALE);
+            }
         }
     }
     for entity in expired {
         world.despawn(entity);
     }
 }
+
+#[cfg(test)]
+mod walkthrough;
 
 #[cfg(test)]
 mod tests {

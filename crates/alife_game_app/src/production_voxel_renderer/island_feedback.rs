@@ -1,7 +1,5 @@
 //! Brief, terrain-following feedback from physical placement and emitted speech.
-use super::spatial_audio::{Cue, Sound};
 use super::*;
-use alife_world::island_dressing::IslandCareKind;
 use alife_world::{WildlifeMode, DEFAULT_SPEECH_HEARING_RADIUS};
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::{light::NotShadowCaster, prelude::*, time::Real};
@@ -78,7 +76,6 @@ pub(super) fn sync(
     hand: Option<Res<god_hand::HandInteraction>>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    mut audio: MessageWriter<Cue>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pulses: Query<(Entity, &GroundPulse, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
@@ -134,19 +131,6 @@ pub(super) fn sync(
             if tick.saturating_sub(at) <= 4 && struck.insert(id, at) != Some(at) {
                 let p = Vec3::new(obj.position.x, obj.position.y, obj.position.z);
                 spawn_pulse(p, 2.9, 0.75, Color::srgba(1., 0.84, 0.50, 0.55));
-                let note = [261.63, 293.66, 329.63, 392.0, 440.0][usize::from(care.note) % 5];
-                let sound = match care.kind {
-                    IslandCareKind::Ball => Sound::Ball,
-                    IslandCareKind::BellWheel => Sound::Bell,
-                    IslandCareKind::Drum => Sound::Drum,
-                    IslandCareKind::WindChimes => Sound::Chime,
-                    _ => Sound::Stone,
-                };
-                audio.write(Cue {
-                    sound,
-                    place: Some(p),
-                    pitch: if sound == Sound::Drum { 1.0 } else { note / 261.63 },
-                });
             }
         }
     }

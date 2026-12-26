@@ -187,14 +187,14 @@ fn run_continuous_tick_job(
         }
         first = false;
 
-        let rt = &mut job.runtime.runtime;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let out = rt.tick_outcome()?;
-            Ok(PreparedTick::new(out, rt))
+            let out = job.runtime.runtime.tick_outcome()?;
+            Ok(PreparedTick::new(out, &mut job.runtime))
         }))
         .unwrap_or_else(|_| {
             Err(GameAppShellError::InvalidProductionFrontend { message: "authoritative tick worker failed".into() })
         });
+        let rt = &mut job.runtime.runtime;
         let gpu_sample = if attempt.collect_gpu_samples { rt.take_completed_neural_timing_sample() } else { None };
         let retirements = rt.take_presentation_retirements();
         let climate = rt.world().island_climate();
