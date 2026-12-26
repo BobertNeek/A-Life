@@ -211,7 +211,7 @@ fn detached_v5_keeps_physical_banks_masks_replay_and_optimizer_state() {
     let sealed = g.sealed_brain.as_ref().unwrap();
     assert_eq!(sealed.parts.activation_b_bits.len(), 4096);
     assert_eq!(sealed.parts.fast_bank_1_bits.len(), 65537);
-    assert!(sealed.parts.fast_bank_1_bits.contains(&(-0_f32).to_bits()));
+    assert!(sealed.parts.fast_bank_1_bits.contains(&(-1.0_f32 / 512.).to_bits()));
     assert_eq!(sealed.parts.replay_journal_event_count, 2);
     assert_eq!(sealed.parts.last_learning_replay_key.as_ref().unwrap().phenotype_hash, q.phenotype_hash());
     assert_eq!(sealed.parts.replay_events, source.sealed_brain.as_ref().unwrap().parts.replay_events);
@@ -287,6 +287,12 @@ fn invalid_v11_or_unsealed_snapshots_cannot_be_silently_repaired() {
     reject(|c| c.vnext_sparse_edges[0].source = 2048);
     assert!(cp.transport_growth_topology(&anchors[..2047], 4096).is_err());
     assert!(cp.transport_growth_topology(&anchors, 2048).is_err());
+    let mut bad_bits = s.sealed_brain.as_ref().unwrap().parts.clone();
+    bad_bits.fast_bank_1_bits[51] = (-0.0_f32).to_bits();
+    assert!(matches!(
+        alife_gpu_backend::GpuBrainCheckpointSnapshot::try_from_parts(bad_bits),
+        Err(alife_core::ScaffoldContractError::NonFiniteFloat)
+    ));
     let mut corrupt = s.clone();
     corrupt.sealed_brain.as_mut().unwrap().parts.fast_bank_0_bits[0] ^= 1;
     assert!(corrupt.migrate().is_err());

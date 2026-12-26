@@ -102,7 +102,9 @@ pub fn rich_fixture() -> Result<ResearchSource> {
             *value = (((i * 37 + bank * 17) % 257) as f32 / 65536.).to_bits();
         }
     }
-    parts.fast_bank_1_bits[51] = (-0.0_f32).to_bits();
+    // Signed zero is invalid in the native checkpoint. Use a negative,
+    // exactly representable fast weight as a bit-preservation witness.
+    parts.fast_bank_1_bits[51] = (-1.0_f32 / 512.).to_bits();
     parts.replay_journal_generation = 71;
     parts.replay_journal_event_count = 2;
     parts.replay_journal_cursor = 2;
