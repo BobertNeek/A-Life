@@ -31,6 +31,14 @@ def run(seed, ticks=FULL_TICKS):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_guidance_is_a_different_condition_even_without_repairs(self):
+        original = population(1)
+        baseline = grade_island(original, "brain", 1, FULL_TICKS)
+        self.assertEqual(grade_island(dict(original, guided_evolution_v1=None), "brain", 1, FULL_TICKS), baseline)
+        for stats in ({}, {"restored_circuits": 0}, {"restored_circuits": 1}):
+            with self.assertRaisesRegex(ValueError, "Guided evolution"):
+                grade_island(dict(original, guided_evolution_v1=stats), "brain", 1, FULL_TICKS)
+
     def test_hatch_limit_experiments_are_separate_from_standard_scoring(self):
         original = population(1)
         baseline = grade_island(original, "brain", 1, FULL_TICKS)
@@ -60,6 +68,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(pair["generations"][1]["failed_eat_attempts"], 2)
         self.assertEqual(pair["generations"][2]["fed"], 1)
         for changed in [dict(seed=2), dict(ticks_executed=4), dict(runtime_errors=["stalled"]),
+                        dict(guided_evolution_v1={}), dict(guided_evolution_v1={"restored_circuits": 1}),
                         dict(effective_hatch_limit=24), dict(mutations_disabled=True)]:
             with self.assertRaises(ValueError):
                 summarize(dict(report, **changed), 1, FULL_TICKS, 48, "brain", founders=4, no_mutations=False)

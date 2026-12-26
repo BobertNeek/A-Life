@@ -129,9 +129,10 @@ fn validate_runtime(runtime: &GpuLiveBrainRuntime) -> Result<()> {
     )?;
     check(
         !world.age_death_disabled()
+            && world.guided_evolution_stats().is_none()
             && world.island_hatch_limit() == Some(24)
             && world.island_dressing_state().is_some_and(|d| !d.offspring_mutations_disabled),
-        "expected ordinary Island aging, hatch limit and spontaneous mutations",
+        "expected ordinary Island aging, hatch limit and unguided spontaneous mutations",
     )?;
     let res = runtime.residency_summary();
     let count = world.organism_registry().len();
