@@ -7565,8 +7565,10 @@ impl GpuLiveBrainRuntime {
                 self.performance_metrics.rollback_clone_wall_ns.saturating_add(clone_sample.total_wall_ns);
             self.performance_metrics.rollback_world_clone_task_ns =
                 self.performance_metrics.rollback_world_clone_task_ns.saturating_add(clone_sample.world_task_ns);
-            self.performance_metrics.rollback_residents_clone_task_ns =
-                self.performance_metrics.rollback_residents_clone_task_ns.saturating_add(clone_sample.residents_task_ns);
+            self.performance_metrics.rollback_residents_clone_task_ns = self
+                .performance_metrics
+                .rollback_residents_clone_task_ns
+                .saturating_add(clone_sample.residents_task_ns);
         }
         self.performance_metrics.rollback_resident_rows =
             self.performance_metrics.rollback_resident_rows.saturating_add(clone_sample.resident_rows);
@@ -8756,10 +8758,7 @@ impl GpuLiveBrainRuntime {
                 }
             }
         }
-        record_optional_elapsed_ns(
-            &mut self.performance_metrics.selection_prepare_wall_ns,
-            selection_prepare_started,
-        );
+        record_optional_elapsed_ns(&mut self.performance_metrics.selection_prepare_wall_ns, selection_prepare_started);
 
         self.last_memory_recall_receipts
             .extend(prepared.iter().map(|selection| selection.memory_recall.receipt().clone()));

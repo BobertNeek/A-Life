@@ -569,18 +569,11 @@ impl GpuLiveBrainRuntime {
                     (raw, handle, world_entity_id, stage, res)
                 };
             let staged_results = if measure {
-                let merged_timing = std::sync::Mutex::new(&mut perception_timing);
                 cpu_preparation::run_parallel_map_with_chunk_local(
                     &pending_grounded,
                     gp_workers,
                     |row, local: &mut alife_world::HeadlessPerceptionTiming| stage_grounded(row, Some(local)),
-                    |local| {
-                        if !local.is_zero() {
-                            if let Ok(mut total) = merged_timing.lock() {
-                                total.accumulate(&local);
-                            }
-                        }
-                    },
+                    |local| perception_timing.accumulate(&local),
                 )
             } else {
                 cpu_preparation::run_parallel_map(&pending_grounded, gp_workers, |row| stage_grounded(row, None))

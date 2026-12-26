@@ -1000,10 +1000,6 @@ impl HeadlessPerceptionTiming {
         self.candidates_ns = self.candidates_ns.saturating_add(other.candidates_ns);
         self.terrain_vision_ns = self.terrain_vision_ns.saturating_add(other.terrain_vision_ns);
     }
-
-    pub const fn is_zero(&self) -> bool {
-        self.visibility_ns == 0 && self.candidates_ns == 0 && self.terrain_vision_ns == 0
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -11889,7 +11885,14 @@ mod eat_possession_tests {
                     let homeo = readonly_timed_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
                     let mut row_timing = HeadlessPerceptionTiming::default();
                     let staged = readonly_timed_world
-                        .perception_frame_draft_readonly(oid, Tick::ZERO, profile, homeo, &timed_index, Some(&mut row_timing))
+                        .perception_frame_draft_readonly(
+                            oid,
+                            Tick::ZERO,
+                            profile,
+                            homeo,
+                            &timed_index,
+                            Some(&mut row_timing),
+                        )
                         .unwrap();
                     readonly_timing.accumulate(&row_timing);
                     staged
@@ -11901,15 +11904,16 @@ mod eat_possession_tests {
             let staged_untimed: Vec<_> = positions
                 .iter()
                 .map(|&(oid, _, _)| {
-                    let homeo =
-                        readonly_untimed_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    let homeo = readonly_untimed_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
                     readonly_untimed_world
                         .perception_frame_draft_readonly(oid, Tick::ZERO, profile, homeo, &untimed_index, None)
                         .unwrap()
                 })
                 .collect();
-            let readonly_untimed_drafts: Vec<_> =
-                staged_untimed.into_iter().map(|s| readonly_untimed_world.commit_staged_perception_draft(s).0).collect();
+            let readonly_untimed_drafts: Vec<_> = staged_untimed
+                .into_iter()
+                .map(|s| readonly_untimed_world.commit_staged_perception_draft(s).0)
+                .collect();
 
             assert_eq!(serial_drafts, readonly_timed_drafts, "{profile:?} timed readonly draft parity mismatch");
             assert_eq!(serial_drafts, readonly_untimed_drafts, "{profile:?} untimed readonly draft parity mismatch");

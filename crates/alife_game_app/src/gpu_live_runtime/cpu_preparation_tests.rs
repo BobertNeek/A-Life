@@ -292,21 +292,24 @@ fn run_parallel_map_with_chunk_local_preserves_order_and_accumulates_all_items()
         let expected: Vec<u64> = items.iter().map(|v| v * 3 + 1).collect();
         let expected_sum: u64 = items.iter().sum();
         for workers in [1usize, 2, 4, 7] {
-            let total = std::sync::Mutex::new(0_u64);
+            let mut total = 0_u64;
+            let mut visited = Vec::new();
             let actual = run_parallel_map_with_chunk_local(
                 &items,
                 workers,
-                |&v, local: &mut u64| {
-                    *local = local.saturating_add(v);
+                |&v, local: &mut (u64, Vec<u64>)| {
+                    local.0 = local.0.saturating_add(v);
+                    local.1.push(v);
                     v * 3 + 1
                 },
-                |local| {
-                    let mut guard = total.lock().unwrap();
-                    *guard = guard.saturating_add(local);
+                |(sum, rows)| {
+                    total = total.saturating_add(sum);
+                    visited.extend(rows);
                 },
             );
             assert_eq!(actual, expected, "order mismatch for len={len} workers={workers}");
-            assert_eq!(*total.lock().unwrap(), expected_sum, "sum mismatch for len={len} workers={workers}");
+            assert_eq!(visited, items, "measurement order mismatch for len={len} workers={workers}");
+            assert_eq!(total, expected_sum, "sum mismatch for len={len} workers={workers}");
         }
     }
 }

@@ -218,38 +218,27 @@ pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(
     }
 }
 
-struct ChunkLocalGuard<'a, L: Default, F: Fn(L)> {
-    local: L,
-    finish: &'a F,
-}
-
-impl<L: Default, F: Fn(L)> Drop for ChunkLocalGuard<'_, L, F> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            (self.finish)(std::mem::take(&mut self.local));
-        }
-    }
-}
-
-pub(super) fn run_parallel_map_with_chunk_local<T: Sync, R: Send, L: Default>(
+/// Collect each chunk's measurements after all workers join, in input order.
+/// No worker needs to contend for a shared accumulator.
+pub(super) fn run_parallel_map_with_chunk_local<T: Sync, R: Send, L: Default + Send>(
     items: &[T],
     workers: usize,
     map_item: impl Fn(&T, &mut L) -> R + Sync,
-    finish_chunk: impl Fn(L) + Sync,
+    mut finish_chunk: impl FnMut(L),
 ) -> Vec<R> {
     if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
         let grain = items.len().div_ceil(workers);
         let map_item = &map_item;
-        let finish_chunk = &finish_chunk;
-        pool.install(|| {
+        let mut locals: Vec<L> = std::iter::repeat_with(L::default).take(items.len().div_ceil(grain)).collect();
+        let out = pool.install(|| {
             items
                 .par_chunks(grain)
-                .flat_map_iter(|chunk| {
-                    let mut guard = ChunkLocalGuard { local: L::default(), finish: finish_chunk };
-                    chunk.iter().map(move |item| map_item(item, &mut guard.local))
-                })
+                .zip(locals.par_iter_mut())
+                .flat_map_iter(|(chunk, local)| chunk.iter().map(move |item| map_item(item, local)))
                 .collect()
-        })
+        });
+        locals.into_iter().for_each(finish_chunk);
+        out
     } else {
         let mut local = L::default();
         let out = items.iter().map(|item| map_item(item, &mut local)).collect();
