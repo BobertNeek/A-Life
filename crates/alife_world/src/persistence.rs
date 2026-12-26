@@ -120,9 +120,15 @@ impl PortableAssetDigest {
     }
 
     pub fn for_file(path: &Path) -> Result<Self, PersistenceError> {
+        Self::for_open_file(path, fs::File::open(path)?)
+    }
+
+    fn for_open_file(path: &Path, file: fs::File) -> Result<Self, PersistenceError> {
         use std::io::{BufRead, BufReader};
         let mut hash = Fnv1aWriter::new();
-        let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
+        // Checkpoints contain many multi-megabyte, LF-only JSON banks. Read
+        // them in larger blocks and normalize only where a CR can occur.
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         if is_portable_text_asset(path) {
             // A CR at the buffer boundary belongs to a possible CRLF pair.
             let mut cr = false;
@@ -131,13 +137,17 @@ impl PortableAssetDigest {
                 if bytes.is_empty() {
                     break;
                 }
-                for &byte in bytes {
-                    if cr && byte != b'\n' {
-                        hash.push(b'\r');
-                    }
-                    cr = byte == b'\r';
-                    if !cr {
-                        hash.push(byte);
+                if !cr && !bytes.contains(&b'\r') {
+                    hash.update(bytes);
+                } else {
+                    for &byte in bytes {
+                        if cr && byte != b'\n' {
+                            hash.push(b'\r');
+                        }
+                        cr = byte == b'\r';
+                        if !cr {
+                            hash.push(byte);
+                        }
                     }
                 }
                 let len = bytes.len();
@@ -272,24 +282,29 @@ impl AssetManifestEntry {
         let relative = Path::new(&self.relative_path);
         validate_relative_path(&self.asset_id, relative)?;
         let path = root.join(relative);
-        if !path.exists() {
-            return match self.presence {
-                AssetPresence::Required => {
-                    Err(PersistenceError::MissingRequiredAsset { asset_id: self.asset_id.clone(), path })
-                }
-                AssetPresence::Optional => Ok(()),
-            };
-        }
+        // Size and contents must come from the same open file. Only a missing
+        // file permits an optional entry to skip validation.
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return match self.presence {
+                    AssetPresence::Required => {
+                        Err(PersistenceError::MissingRequiredAsset { asset_id: self.asset_id.clone(), path })
+                    }
+                    AssetPresence::Optional => Ok(()),
+                };
+            }
+            Err(error) => return Err(error.into()),
+        };
         if let Some(expected_size) = self.size_bytes {
-            let actual_size = fs::metadata(&path)?.len();
-            if actual_size != expected_size {
+            if file.metadata()?.len() != expected_size {
                 return Err(PersistenceError::InvalidAssetManifest {
                     asset_id: self.asset_id.clone(),
                     message: "asset size metadata does not match file",
                 });
             }
         }
-        let actual = PortableAssetDigest::for_file(&path)?;
+        let actual = PortableAssetDigest::for_open_file(&path, file)?;
         if actual != self.digest {
             return Err(PersistenceError::DigestMismatch {
                 asset_id: self.asset_id.clone(),

@@ -361,15 +361,26 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
     let root = temp_root("assets");
     let asset_path = root.join("assets/tiny_weights.json");
     fs::create_dir_all(asset_path.parent().unwrap()).unwrap();
-    let mut boundary = vec![b'x'; 64 * 1024 - 1];
-    boundary.extend_from_slice(b"\r\n\r\r\nend\r");
-    fs::write(&asset_path, &boundary).unwrap();
     let binary = root.join("raw.bin");
-    fs::write(&binary, &boundary).unwrap();
-    assert_eq!(PortableAssetDigest::for_file(&binary).unwrap(), PortableAssetDigest::for_bytes(&boundary));
-    boundary.truncate(64 * 1024 - 1);
-    boundary.extend_from_slice(b"\n\r\nend\r");
-    assert_eq!(PortableAssetDigest::for_file(&asset_path).unwrap(), PortableAssetDigest::for_bytes(&boundary));
+    for split in [64 * 1024, 256 * 1024, 2 * 256 * 1024] {
+        // A CR immediately before a buffer boundary must survive unless
+        // the next byte is LF. Also cover the final unpaired CR at EOF.
+        for (suffix, normalized) in [
+            (&b"\r\n\r\r\nend\r"[..], &b"\n\r\nend\r"[..]),
+            (b"\rplain\n", b"\rplain\n"),
+            (b"\r", b"\r"),
+            (b"x\n", b"x\n"),
+        ] {
+            let mut payload = vec![b'x'; split - 1];
+            payload.extend_from_slice(suffix);
+            fs::write(&asset_path, &payload).unwrap();
+            fs::write(&binary, &payload).unwrap();
+            assert_eq!(PortableAssetDigest::for_file(&binary).unwrap(), PortableAssetDigest::for_bytes(&payload));
+            payload.truncate(split - 1);
+            payload.extend_from_slice(normalized);
+            assert_eq!(PortableAssetDigest::for_file(&asset_path).unwrap(), PortableAssetDigest::for_bytes(&payload));
+        }
+    }
     let payload = br#"{"tiny":true}"#;
     fs::write(&asset_path, payload).unwrap();
     let digest = PortableAssetDigest::for_bytes(payload);
@@ -399,6 +410,14 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
             },
         ],
     };
+    manifest.validate_with_root(&root).unwrap();
+    let mut wrong_size = manifest.clone();
+    wrong_size.entries[0].size_bytes = Some(payload.len() as u64 + 1);
+    assert!(matches!(wrong_size.validate_with_root(&root), Err(PersistenceError::InvalidAssetManifest { .. })));
+    let optional = root.join(&manifest.entries[1].relative_path);
+    fs::write(&optional, br#"{"tiny":null}"#).unwrap();
+    assert!(matches!(manifest.validate_with_root(&root), Err(PersistenceError::DigestMismatch { .. })));
+    fs::write(&optional, payload).unwrap();
     manifest.validate_with_root(&root).unwrap();
     let mut missing_required = manifest.clone();
     missing_required.entries[0].relative_path = "assets/missing_required.json".to_string();
