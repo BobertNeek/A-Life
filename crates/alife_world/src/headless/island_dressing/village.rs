@@ -350,12 +350,7 @@ impl HeadlessWorld {
                 }
                 Arc::make_mut(&mut v.terrain).sculpt_masked(
                     s,
-                    tool,
-                    center,
-                    radius,
-                    strength,
-                    softness,
-                    target,
+                    crate::shaping::BrushStroke { tool, center, radius, strength, softness, target },
                     &mut v.clay,
                     water,
                     |_, [x, z]| protected_foundation(&old, x, z, None),
@@ -1042,11 +1037,11 @@ impl HeadlessWorld {
         Ok(())
     }
     pub(super) fn advance_village(&mut self) -> Result<(), ScaffoldContractError> {
-        if self.village().is_none() || self.tick.raw() % 3 != 0 {
+        if self.village().is_none() || !self.tick.raw().is_multiple_of(3) {
             return Ok(());
         }
         let mut v = self.village_snapshot();
-        if self.tick.raw() % 120 == 0 {
+        if self.tick.raw().is_multiple_of(120) {
             for (&id, p) in &v.pieces {
                 if p.plant() && !v.growth.contains_key(&id) {
                     self.grow_produce(id, p)?;

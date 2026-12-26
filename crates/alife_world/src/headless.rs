@@ -1025,9 +1025,11 @@ pub(super) struct IslandThermalIndex {
     pub(super) shade_obstacles: Vec<[f32; 2]>,
 }
 
+type SpatialCell<T> = ((i32, i32, i32), Vec<T>);
+
 #[derive(Debug, Clone)]
 pub(super) struct SpatialCellMap<T> {
-    slots: Vec<Option<((i32, i32, i32), Vec<T>)>>,
+    slots: Vec<Option<SpatialCell<T>>>,
     len: usize,
 }
 
@@ -1061,14 +1063,12 @@ impl<T> SpatialCellMap<T> {
         let mask = new_cap - 1;
         let mut next = Vec::with_capacity(new_cap);
         next.resize_with(new_cap, || None);
-        for slot in self.slots.drain(..) {
-            if let Some((key, val)) = slot {
-                let mut idx = Self::hash_cell(key) & mask;
-                while next[idx].is_some() {
-                    idx = (idx + 1) & mask;
-                }
-                next[idx] = Some((key, val));
+        for (key, val) in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash_cell(key) & mask;
+            while next[idx].is_some() {
+                idx = (idx + 1) & mask;
             }
+            next[idx] = Some((key, val));
         }
         self.slots = next;
     }

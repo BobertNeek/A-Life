@@ -112,12 +112,12 @@ impl HeadlessWorld {
         &self,
         v: &Village,
         piece: &Piece,
-        is_kiln: bool,
         station_xz: [f32; 2],
         ball_id: Option<WorldEntityId>,
         ball_radius: f32,
-        ignore_entity: Option<WorldEntityId>,
+        kiln_id: Option<WorldEntityId>,
     ) -> Option<Vec3f> {
+        let is_kiln = kiln_id.is_some();
         let terrain = self.terrain()?;
         let surface = terrain.surface();
         let valid_site = |x: f32, z: f32| -> Option<Vec3f> {
@@ -136,15 +136,15 @@ impl HeadlessWorld {
             let pos = Vec3f::new(x, y, z);
             if self.objects.values().any(|o| {
                 Some(o.id) != ball_id
-                    && Some(o.id) != ignore_entity
+                    && Some(o.id) != kiln_id
                     && !o.consumed
                     && matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
                     && (o.position.x - x).hypot(o.position.z - z) < o.radius + ball_radius
             }) {
                 return None;
             }
-            if is_kiln {
-                let kiln_pos = ignore_entity.and_then(|eid| self.entity(eid)).map(|o| o.position)?;
+            if let Some(id) = kiln_id {
+                let kiln_pos = self.entity(id)?.position;
                 if distance(pos, kiln_pos) >= 1.15 {
                     return None;
                 }
@@ -166,7 +166,7 @@ impl HeadlessWorld {
         let clear_of_loose = |x: f32, z: f32| {
             !self.objects.values().any(|o| {
                 Some(o.id) != ball_id
-                    && Some(o.id) != ignore_entity
+                    && Some(o.id) != kiln_id
                     && !o.consumed
                     && o.carried_by.is_none()
                     && Some(o.id) != self.player_held_object()
@@ -225,7 +225,7 @@ impl HeadlessWorld {
             "studio" => false,
             _ => return false,
         };
-        let (station_xz, ignore_entity) = if is_kiln {
+        let (station_xz, kiln_id) = if is_kiln {
             let label = super::village::piece_label(piece_id, piece);
             let Some(kiln_id) = self.entity_id(&label) else {
                 return false;
@@ -242,8 +242,7 @@ impl HeadlessWorld {
         } else {
             ([piece.x, piece.z], None)
         };
-        let Some(dest) = self.station_ball_spot(&v, piece, is_kiln, station_xz, Some(id), ball_radius, ignore_entity)
-        else {
+        let Some(dest) = self.station_ball_spot(&v, piece, station_xz, Some(id), ball_radius, kiln_id) else {
             return false;
         };
         let previous = self.entity(id).map(|o| (o.position, o.grounded_physical.velocity));
@@ -346,8 +345,7 @@ impl HeadlessWorld {
         if self.habitats.habitat(habitat).is_none() {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let Some(dest) = self.station_ball_spot(&v, piece, false, [piece.x, piece.z], None, CLAY_BALL_RADIUS, None)
-        else {
+        let Some(dest) = self.station_ball_spot(&v, piece, [piece.x, piece.z], None, CLAY_BALL_RADIUS, None) else {
             return Err(ScaffoldContractError::InvalidBounds);
         };
         let (genome, appearance) = self.studio_founder_genome(state, piece_id)?;

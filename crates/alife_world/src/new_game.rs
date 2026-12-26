@@ -227,14 +227,14 @@ impl FoundingBreedPlan {
                 0 | 1 => FoundingChemistryBreed::Hearthkin,
                 2 | 3 => FoundingChemistryBreed::Bramblekin,
                 4..=7 => {
-                    if slot % 2 == 0 {
+                    if slot.is_multiple_of(2) {
                         FoundingChemistryBreed::Hearthkin
                     } else {
                         FoundingChemistryBreed::Bramblekin
                     }
                 }
                 _ => {
-                    if (slot / 2) % 2 == 0 {
+                    if (slot / 2).is_multiple_of(2) {
                         FoundingChemistryBreed::Hearthkin
                     } else {
                         FoundingChemistryBreed::Bramblekin

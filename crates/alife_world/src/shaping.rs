@@ -127,7 +127,17 @@ impl TerrainSurface {
         (depth > 0.015).then(|| self.bed_height(a, b).unwrap_or(0.) + depth)
     }
 }
+pub(crate) struct BrushStroke {
+    pub(crate) tool: Brush,
+    pub(crate) center: [f32; 2],
+    pub(crate) radius: f32,
+    pub(crate) strength: f32,
+    pub(crate) softness: f32,
+    pub(crate) target: f32,
+}
+
 impl Relief {
+    #[expect(clippy::too_many_arguments, reason = "Keep the public unmasked sculpt API compatible")]
     pub fn sculpt(
         &mut self,
         s: &TerrainSurface,
@@ -140,22 +150,19 @@ impl Relief {
         clay: &mut f32,
         water: &mut Water,
     ) {
-        self.sculpt_masked(s, tool, p, r, amount, soft, target, clay, water, |_, _| false);
+        let stroke = BrushStroke { tool, center: p, radius: r, strength: amount, softness: soft, target };
+        self.sculpt_masked(s, stroke, clay, water, |_, _| false);
     }
 
     pub(crate) fn sculpt_masked(
         &mut self,
         s: &TerrainSurface,
-        tool: Brush,
-        p: [f32; 2],
-        r: f32,
-        amount: f32,
-        soft: f32,
-        target: f32,
+        stroke: BrushStroke,
         clay: &mut f32,
         water: &mut Water,
         mut protected: impl FnMut(u32, [f32; 2]) -> bool,
     ) {
+        let BrushStroke { tool, center: p, radius: r, strength: amount, softness: soft, target } = stroke;
         let height_tool = matches!(
             tool,
             Brush::Raise
@@ -328,7 +335,7 @@ impl Water {
             for n in [k - 1, k + 1, k - 1281, k + 1281] {
                 let [nx, nz] = point(n);
                 let nb = s.bed_height(nx, nz).unwrap_or(bed);
-                let bound = self.depth.get(&n).is_none();
+                let bound = !self.depth.contains_key(&n);
                 let natural = if bound {
                     base.as_ref().and_then(|b| crate::island_climate::fresh_stage(b, nx, nz))
                 } else {

@@ -46,6 +46,7 @@ impl HeadlessWorld {
     ///   manipulation interval (0.06 effort, -0.03 pickup energy/ATP). Remaining multi-bite
     ///   food stays held (`activity_hold = true`).
     /// - If already held, takes the next normal bite unchanged (0.03 effort, no pickup cost).
+    ///
     /// All validation and fallible receipt construction complete before mutating world state.
     pub(super) fn execute_eat_food(
         &mut self,
