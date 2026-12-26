@@ -523,6 +523,7 @@ impl HearthlingVisual {
     pub(super) fn wet_shake_started(&self) -> bool {
         self.body_language.wet_shake_just_started
     }
+    #[cfg(test)]
     pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
         Self::with_yawn_seed(appearance, u64::from(appearance.palette_family))
     }

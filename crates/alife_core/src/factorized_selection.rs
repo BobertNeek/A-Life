@@ -134,7 +134,6 @@ pub fn arbitrate_gpu_selected_command_into_factorized_bundle(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "shared motor ABI keeps neural evidence and speech flags explicit")]
 fn arbitrate_gpu_selected_command_into_factorized_bundle_with_flags(
     organism_id: OrganismId,
     sequence_id: ExperienceSequenceId,

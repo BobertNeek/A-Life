@@ -231,17 +231,16 @@ fn drowsy_lid_step(driver: &CreatureAnimationDriver) -> u8 {
 #[derive(Component)]
 pub(crate) struct PlacementPreview(pub std::sync::Arc<CreatureBlueprint>);
 
+type EyeAnimationRoot<'a> = (
+    &'a CreatureBlueprintComponent,
+    &'a CreatureAnimationDriver,
+    &'a CreatureVisualRig,
+    Option<&'a PlacementPreview>,
+    Option<&'a EyelidClosure>,
+);
+
 fn animate_eyes(
-    roots: Query<
-        (
-            &CreatureBlueprintComponent,
-            &CreatureAnimationDriver,
-            &CreatureVisualRig,
-            Option<&PlacementPreview>,
-            Option<&EyelidClosure>,
-        ),
-        Without<CreatureBuildError>,
-    >,
+    roots: Query<EyeAnimationRoot<'_>, Without<CreatureBuildError>>,
     mut cache: ResMut<CreatureMeshCache>,
     mut eyes: Query<(&CreatureAttachmentMesh, &mut Eyelids, &mut Mesh3d)>,
     mut meshes: ResMut<Assets<Mesh>>,
