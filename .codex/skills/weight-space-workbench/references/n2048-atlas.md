@@ -33,7 +33,7 @@ Authoritative source: `crates/alife_core/src/foundation.rs`, `phenotype/io_compi
 | `n263` | `brain_atp` (L6) | **Guard** | `n295` (`-2.0`) | Inverted: high = healthy, low = depleted |
 | `n264` | `reproductive_drive` (L8) | **P5** Breeding | `n296` (`+2.0`) | Adult-gated; never fires in juveniles |
 | `n265` | `boredom` (L9) | **P6** Play | `n297` (`+2.0`) | Play / toy engagement |
-| `n266` | `drive_ext1` (L10) | *Reserved* | `n298` (`+2.0`) | Thirst/drinking retired from N2048 |
+| `n266` | `drive_ext1` (L10) | *Reserved* | `n298` (`+2.0`) | Fixed at zero for N2048 checkpoint compatibility |
 | `n267..n271` | `adrenaline`, `cortisol`, `dopamine`, `oxytocin`, `serotonin` | Modulators | `n299..n303` | Excitability, aversive/appetitive plasticity, bonding, consolidation |
 
 - **Priority order:** `P1 (pain, fear) > P2 (temperature_stress) > P3 (hunger) > P4 (fatigue, low ATP) > P5 (reproductive_drive, loneliness) > P6 (curiosity, boredom)`.

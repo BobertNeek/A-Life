@@ -403,7 +403,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 ### Care, Shelter, Gardening & World Tools
 9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
 10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
-11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — Shallow mossy carved stone basin decorating the sanctuary (ordinary decorative prop; thirst/drinking mechanics have been removed).
+11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — A shallow, mossy stone basin decorates the sanctuary.
 12. **Studio** and **Kiln** are independently movable. Edit a clay ball in the Studio and load it into the Kiln to fire it.
 13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).

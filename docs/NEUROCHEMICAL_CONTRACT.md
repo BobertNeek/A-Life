@@ -37,7 +37,7 @@ Every contracted drive uses the same `[0.0, 1.0]` operating bands (matching `clo
 | **P1** | **`fear`** | `L2` | `n260` | `n292` | Bold | Keep distance, wary detour, heed scold | Flee to cover; blocks approaching unfamiliar objects | Hazard bearing, scold/disapproval cue, neg. smell |
 | **P2** | **`temperature_stress`** | `L7` | `n258` | `n290` | Comfortable | Leave hot/cold exposure; seek shelter/comfort | Urgent shelter-seeking; overrides play & foraging | `tactile[3]` (hot/radiant hearth/emberstone/lantern), `tactile[4]` (cold/ambient chill); visible hearth `[0.98,0.56,0.16]` / emberstone `[0.96,0.36,0.08]` |
 | **P3** | **`hunger`** | `L0` | `n256` | `n288` | Ignore food unless told | Approach visible food, follow L/R scent / explore patches, grab & eat | Urgent foraging + `"hungry"`; drops toys; beats fatigue | Visible food slots, L/R `chemical[0] > 0` smell, sweet `tactile[5]` |
-| **Reserved** | **`drive_ext1`** *(retired)* | `L10` | `n266` | `n298` | Unused (`0.0`) | Retired/reserved extension slot (thirst/drinking removed from game & benchmark; preserved for `N2048` checkpoint ABI compatibility) | — | None |
+| **Reserved** | **`drive_ext1`** *(retired)* | `L10` | `n266` | `n298` | Unused (`0.0`) | Reserved for `N2048` checkpoint compatibility | — | None |
 | **P4** | **`fatigue`** | `L1` | `n259` | `n291` | Alert | Slow down, head to safe ground/nest, enter `Rest` | Mandatory `Rest` + `"tired"` call | `Rest` action + visible nest/shelter |
 | **P5** | **`reproductive_drive`** | `L8` | `n264` | `n296` | Non-reproductive | Approach adult peer & court/mate (only when P1–P4 `< 0.55`) | Strong mate-seeking when fed & safe | Visible `Agent` slots + peer vocal calls |
 | **P5** | **`loneliness`** | `L4` | `n261` | `n293` | Fine alone | Move toward peer/caregiver, stay near group | Persistent peer-seeking / friendly call | Visible `Agent` slots + caregiver/peer calls |
@@ -92,7 +92,7 @@ In `R62`'s CSR synapse graph, `InteroceptiveMotivational` (`n256..n271`) project
 
 ## 6. Training, Bio-Steering Gate & Island Integration Rules
 
-The [N2048 survival benchmark](benchmarks/n2048-survival.md) defines the current deployment criteria. Low hunger is a comparison condition. Eating while full is allowed. Thirst/drinking has been removed from the game and benchmark (`drive_ext1` / `L10` / `n266` / `n298` remains a retired, reserved ABI channel).
+The [N2048 survival benchmark](benchmarks/n2048-survival.md) defines the current deployment criteria. Low hunger is a comparison condition. Eating while full is allowed. The reserved `drive_ext1` channel (`L10`, `n266`, `n298`) stays at zero to preserve checkpoint compatibility.
 
 1. **Harness-Only Chemical Overrides (`hot_weight_workbench`):**
    - Training and benchmark room specs may specify optional `initial_chemicals` (initial drives/hormones applied after spawn) and `chemical_clamp` (optional per-tick hold for clean dose-response measurement). Live gameplay never uses clamps.
