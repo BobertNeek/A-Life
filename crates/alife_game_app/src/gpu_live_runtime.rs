@@ -7,6 +7,8 @@ use alife_runtime::canonical_preparation::*;
 
 mod appearance;
 mod approximate_cognition;
+#[cfg(all(test, feature = "gpu-tests"))]
+mod care_lesson;
 mod checkpoint_poll;
 mod checkpoint_runtime;
 mod cpu_preparation;
@@ -2001,6 +2003,13 @@ fn assemble_checkpointed_save_from_immutable_capture(
 #[cfg(windows)]
 fn configure_persistence_worker_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+
+    // The headless lesson waits for durable completion with no render thread.
+    // Keep its worker at normal priority on a contended development machine.
+    #[cfg(all(test, feature = "gpu-tests"))]
+    if std::env::var_os("QUALIA_LESSON_DIR").is_some() {
+        return;
+    }
 
     // Persistence is durable background work. Prefer the render/update thread
     // when both are runnable without skipping or delaying any transaction.
