@@ -3132,6 +3132,17 @@ macro_rules! define_perf_metrics {
                     $( $field: define_perf_metrics!(@delta self, before, $field $( [$mode] )?), )*
                 }
             }
+
+            /// Measurement-off tests cover every duration, including newly added timers.
+            #[cfg(any(test, feature = "gpu-tests"))]
+            pub fn all_timing_fields_zero(&self) -> bool {
+                $(
+                    if stringify!($field).ends_with("_ns") && self.$field != 0 {
+                        return false;
+                    }
+                )*
+                true
+            }
         }
     };
     (@delta $self:ident, $before:ident, $field:ident [keep]) => { $self.$field };

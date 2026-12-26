@@ -94,99 +94,10 @@ impl GpuLivePerformanceMetrics {
             .saturating_sub(self.sidecar_overlapped_with_learning_wall_ns)
     }
 
-    /// Returns true when every clock-measured timing field (`*_wall_ns`, `*_task_ns`, `*_wait_ns`) is zero.
-    pub const fn all_timing_fields_zero(&self) -> bool {
-        self.tick_wall_ns == 0
-            && self.tick_preamble_wall_ns == 0
-            && self.rollback_clone_wall_ns == 0
-            && self.rollback_world_clone_task_ns == 0
-            && self.rollback_residents_clone_task_ns == 0
-            && self.exact_checkpoint_poll_wall_ns == 0
-            && self.exact_checkpoint_transaction_wall_ns == 0
-            && self.perception_sleep_preparation_wall_ns == 0
-            && self.preparation_sleep_eligibility_replay_wall_ns == 0
-            && self.preparation_sleep_phase_data_wall_ns == 0
-            && self.preparation_sleep_replay_progress_wall_ns == 0
-            && self.preparation_sleep_consolidation_wall_ns == 0
-            && self.perception_index_wall_ns == 0
-            && self.perception_visibility_task_ns == 0
-            && self.candidate_enumeration_task_ns == 0
-            && self.perception_terrain_vision_task_ns == 0
-            && self.preparation_grounded_perception_wall_ns == 0
-            && self.preparation_cpu_wall_ns == 0
-            && self.preparation_episodic_retrieval_task_ns == 0
-            && self.preparation_baseline_recall_task_ns == 0
-            && self.preparation_baseline_context_task_ns == 0
-            && self.preparation_baseline_attention_evidence_task_ns == 0
-            && self.preparation_routed_recall_task_ns == 0
-            && self.preparation_routed_context_task_ns == 0
-            && self.preparation_cognitive_projection_task_ns == 0
-            && self.preparation_routed_finalize_task_ns == 0
-            && self.preparation_routed_validate_task_ns == 0
-            && self.preparation_attention_context_task_ns == 0
-            && self.preparation_topology_concept_task_ns == 0
-            && self.preparation_gpu_upload_task_ns == 0
-            && self.preparation_checkpoint_publication_wall_ns == 0
-            && self.sleep_promotion_wall_ns == 0
-            && self.inference_transaction_wall_ns == 0
-            && self.neural_input_rows_wall_ns == 0
-            && self.neural_input_batch_validation_wall_ns == 0
-            && self.learning_transaction_wall_ns == 0
-            && self.selection_prepare_wall_ns == 0
-            && self.seal_world_body_biochemistry_wall_ns == 0
-            && self.sealed_commit_total_wall_ns == 0
-            && self.sidecar_memory_wall_ns == 0
-            && self.sidecar_topology_wall_ns == 0
-            && self.sidecar_overlapped_with_learning_wall_ns == 0
-            && self.sidecar_topology_observe_wall_ns == 0
-            && self.sidecar_topology_lifecycle_wall_ns == 0
-            && self.cognitive_authority_seal_wall_ns == 0
-            && self.ordinary_snapshot_poll_wait_ns == 0
-            && self.ordinary_snapshot_map_receive_wait_ns == 0
-            && self.ordinary_snapshot_wall_ns == 0
-            && self.state_reference_hash_wall_ns == 0
-            && self.world_authority_advance_wall_ns == 0
-            && self.world_ecology_wall_ns == 0
-            && self.resident_synchronize_wall_ns == 0
-            && self.passive_observation_wall_ns == 0
-            && self.population_reconcile_wall_ns == 0
-            && self.sleep_persistence_wall_ns == 0
-            && self.sleep_journal_current_load_validation_wall_ns == 0
-            && self.sleep_journal_merge_wall_ns == 0
-            && self.sleep_journal_sort_wall_ns == 0
-            && self.sleep_journal_build_validation_wall_ns == 0
-            && self.sleep_journal_input_validation_wall_ns == 0
-            && self.sleep_journal_cas_lock_wait_wall_ns == 0
-            && self.sleep_journal_cas_base_reload_wall_ns == 0
-            && self.sleep_journal_save_encode_wall_ns == 0
-            && self.sleep_journal_save_artifact_write_wall_ns == 0
-            && self.sleep_journal_encode_wall_ns == 0
-            && self.sleep_journal_artifact_write_wall_ns == 0
-            && self.sleep_journal_pointer_build_validation_wall_ns == 0
-            && self.sleep_journal_prepared_reload_validation_wall_ns == 0
-            && self.sleep_journal_manifest_encode_wall_ns == 0
-            && self.sleep_journal_manifest_write_wall_ns == 0
-            && self.sleep_journal_manifest_reload_validation_wall_ns == 0
-            && self.sleep_journal_final_reload_validation_wall_ns == 0
-            && self.sleep_journal_outer_manifest_reload_validation_wall_ns == 0
-            && self.sleep_journal_outer_reload_validation_wall_ns == 0
-            && self.sleep_journal_worker_poll_wall_ns == 0
-            && self.sleep_journal_worker_wall_ns == 0
-            && self.sleep_journal_update_thread_enqueue_wall_ns == 0
-            && self.sleep_checkpoint_capture_wall_ns == 0
-            && self.sleep_checkpoint_readback_poll_wait_ns == 0
-            && self.sleep_checkpoint_readback_map_receive_wait_ns == 0
-            && self.sleep_checkpoint_publish_wall_ns == 0
-            && self.sleep_promotion_publish_wall_ns == 0
-            && self.checkpoint_capture_wall_ns == 0
-            && self.checkpoint_snapshot_poll_wait_ns == 0
-            && self.checkpoint_snapshot_map_receive_wait_ns == 0
-    }
-
     /// Structured top-level wall-time decomposition of `tick_wall_ns` with nested stages separated.
     pub fn internal_tick_stages_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "accounting": "end_to_end_host_wall_ns; top-level stages are mutually disjoint children of runtime_tick_wall_ns; nested children are reported separately under nested_stages",
+            "accounting": "Top-level stages cover disjoint intervals within runtime_tick_wall_ns. See nested_stages for their components.",
             "sleep_journal_worker_poll_ns": self.sleep_journal_worker_poll_wall_ns,
             "exact_checkpoint_poll_ns": self.exact_checkpoint_poll_wall_ns,
             "rollback_clone_ns": self.rollback_clone_wall_ns,
@@ -206,7 +117,7 @@ impl GpuLivePerformanceMetrics {
             "sleep_persistence_ns": self.sleep_persistence_wall_ns,
             "other_and_uninstrumented_residual_ns": self.tick_residual_wall_ns(),
             "nested_stages": {
-                "accounting": "end_to_end_host_wall_ns already included in their enclosing top-level stage above; do not add to top-level stages",
+                "accounting": "Each interval is already included in a top-level stage.",
                 "perception_index_in_tick_preamble_ns": self.perception_index_wall_ns,
                 "learning_transaction_in_sealed_commit_ns": self.learning_transaction_wall_ns,
                 "sidecar_memory_in_sealed_commit_ns": self.sidecar_memory_wall_ns,
@@ -223,10 +134,10 @@ impl GpuLivePerformanceMetrics {
     /// Disjoint end-to-end host wall substages of `perception_sleep_preparation_wall_ns`.
     pub fn preparation_substages_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "accounting": "end_to_end_host_wall_ns; mutually disjoint children of perception_sleep_preparation_ns; summed parallel worker task durations are reported separately under preparation_task_durations",
+            "accounting": "These disjoint intervals are included in perception_sleep_preparation_ns. See preparation_task_durations for parallel work.",
             "sleep_eligibility_replay_wall_ns": self.preparation_sleep_eligibility_replay_wall_ns,
             "sleep_eligibility_replay_children": {
-                "accounting": "serial host wall_ns included in sleep_eligibility_replay_wall_ns",
+                "accounting": "These serial intervals are included in sleep_eligibility_replay_wall_ns.",
                 "sleep_phase_data_wall_ns": self.preparation_sleep_phase_data_wall_ns,
                 "sleep_replay_progress_wall_ns": self.preparation_sleep_replay_progress_wall_ns,
                 "sleep_consolidation_wall_ns": self.preparation_sleep_consolidation_wall_ns,
@@ -242,7 +153,7 @@ impl GpuLivePerformanceMetrics {
     /// Summed per-organism task durations across workers for grounded perception and CPU preparation.
     pub fn preparation_task_durations_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "accounting": "summed_per_organism_task_elapsed_ns; parallel workers may overlap so task sums can exceed enclosing *_wall_ns; never add to or subtract from end-to-end wall times",
+            "accounting": "Summed task durations may exceed elapsed time because workers run concurrently. Compute residuals from wall times alone.",
             "grounded_perception": {
                 "enclosing_wall_ns": self.preparation_grounded_perception_wall_ns,
                 "organisms": self.perception_grounded_organisms,
@@ -262,7 +173,7 @@ impl GpuLivePerformanceMetrics {
                 "gpu_upload_task_ns": self.preparation_gpu_upload_task_ns,
                 "measured_substage_task_sum_ns": self.cpu_preparation_substage_task_sum_ns(),
                 "leaf_stages": {
-                    "accounting": "summed_per_organism_task_elapsed_ns; each leaf group is included in its parent *_task_ns above",
+                    "accounting": "Each group of tasks is included in its parent task duration.",
                     "episodic_retrieval": {
                         "recall_task_ns": self.preparation_baseline_recall_task_ns,
                         "context_task_ns": self.preparation_baseline_context_task_ns,
@@ -283,7 +194,7 @@ impl GpuLivePerformanceMetrics {
     /// Wall-time breakdown of topology sidecar observation (nested inside `sidecar_topology_wall_ns`).
     pub fn topology_observation_substages_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "accounting": "end_to_end_host_wall_ns included in sidecar_topology_in_sealed_commit_ns; non-audited mode folds lifecycle advance into observe_sealed_patch_ns",
+            "accounting": "These intervals are included in sidecar_topology_in_sealed_commit_ns. With auditing off, observe_sealed_patch_ns includes lifecycle updates.",
             "observe_sealed_patch_ns": self.sidecar_topology_observe_wall_ns,
             "advance_lifecycle_ns": self.sidecar_topology_lifecycle_wall_ns
         })
@@ -292,7 +203,7 @@ impl GpuLivePerformanceMetrics {
     /// Wall time vs concurrent branch task durations for transactional rollback cloning.
     pub fn transactional_rollback_clone_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "accounting": "wall_ns is end-to-end host wall time; world_clone_task_ns and residents_clone_task_ns run concurrently via rayon::join when residents >= 4 and must not be summed as wall time",
+            "accounting": "Use wall_ns for elapsed time. With four or more residents the two clone tasks can run concurrently.",
             "calls": self.rollback_clone_calls,
             "wall_ns": self.rollback_clone_wall_ns,
             "world_clone_task_ns": self.rollback_world_clone_task_ns,

@@ -27,6 +27,13 @@ struct TempRuntimeFixture {
     _temp_dir: TempDirGuard,
 }
 
+fn expects_parallel_workers() -> bool {
+    // Gameplay reserves one thread for rendering. A two-thread runner still
+    // exercises the serial path unless it also enables the offline workbench.
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    available >= if cfg!(feature = "hot-weight-workbench") { 2 } else { 3 }
+}
+
 fn spawn_standard_island_runtime(seed: u64, population: u16) -> TempRuntimeFixture {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let seq = NONCE.fetch_add(1, Ordering::Relaxed);
@@ -71,15 +78,14 @@ fn disabled_measurement_keeps_all_timings_zero_while_tracking_parallel_counters(
     assert_eq!(delta.learning_batches, 2);
     assert_eq!(delta.learning_rows, 16);
     assert_eq!(delta.state_reference_hash_calls, 16);
-    if std::thread::available_parallelism().map_or(1, usize::from) >= 2 {
-        assert_eq!(delta.perception_grounded_parallel_batches, 2);
-        assert_eq!(delta.preparation_cpu_parallel_batches, 2);
-    }
+    let parallel_batches = if expects_parallel_workers() { 2 } else { 0 };
+    assert_eq!(delta.perception_grounded_parallel_batches, parallel_batches);
+    assert_eq!(delta.preparation_cpu_parallel_batches, parallel_batches);
 }
 
 #[test]
 fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metrics_with_parity() {
-    let multi_core = std::thread::available_parallelism().map_or(1, usize::from) >= 2;
+    let multi_core = expects_parallel_workers();
 
     // 1. Deterministic parity: measurement disabled vs enabled on identical 4-resident Standard2048 islands.
     let mut unmeasured = spawn_standard_island_runtime(98_602, 4);
@@ -101,10 +107,9 @@ fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metri
     assert_eq!(delta4.tick_calls, 3);
     assert_eq!(delta4.perception_grounded_organisms, 12);
     assert_eq!(delta4.preparation_cpu_organisms, 12);
-    if multi_core {
-        assert_eq!(delta4.perception_grounded_parallel_batches, 3);
-        assert_eq!(delta4.preparation_cpu_parallel_batches, 3);
-    }
+    let parallel_batches = if multi_core { 3 } else { 0 };
+    assert_eq!(delta4.perception_grounded_parallel_batches, parallel_batches);
+    assert_eq!(delta4.preparation_cpu_parallel_batches, parallel_batches);
     assert!(delta4.perception_visibility_task_ns > 0, "pop4 visibility reported zero: {delta4:?}");
     assert!(delta4.candidate_enumeration_task_ns > 0, "pop4 candidates reported zero: {delta4:?}");
     assert!(delta4.perception_terrain_vision_task_ns > 0, "pop4 terrain vision reported zero: {delta4:?}");
@@ -114,6 +119,7 @@ fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metri
     assert!(delta4.preparation_attention_context_task_ns > 0);
     assert!(delta4.preparation_topology_concept_task_ns > 0);
     assert!(delta4.preparation_gpu_upload_task_ns > 0);
+    drop((unmeasured, measured));
 
     // 2. Serial (pop=2, workers=1) vs parallel (pop=8, workers>1) accounting invariants.
     for (seed, population, expect_parallel) in [(98_603, 2_u16, false), (98_604, 8_u16, multi_core)] {
@@ -189,6 +195,14 @@ fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metri
         }
 
         let summary = delta.timing_summary_json();
+        eprintln!(
+            "population={population} ticks={ticks} parallel_batches={} perception_wall_ns={} perception_tasks_ns={} cpu_wall_ns={} cpu_tasks_ns={}",
+            delta.perception_grounded_parallel_batches,
+            delta.preparation_grounded_perception_wall_ns,
+            delta.grounded_perception_substage_task_sum_ns(),
+            delta.preparation_cpu_wall_ns,
+            delta.cpu_preparation_substage_task_sum_ns()
+        );
         assert_eq!(
             summary["preparation_task_durations"]["grounded_perception"]["organisms"].as_u64(),
             Some(expected_organisms)
