@@ -4485,6 +4485,10 @@ enum WorldMutationRollback {
     EnclosingStagedTick,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One stack-local selector per tick avoids a heap allocation on every multi-creature motor batch"
+)]
 enum MotorSealWorld<'a> {
     Single(&'a mut HeadlessWorld),
     Batch(alife_world::HeadlessMotorBatch<'a>),

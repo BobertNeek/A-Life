@@ -737,7 +737,14 @@ mod tests {
         let mut buf = CreatureSpeechPresentationBuffer::default();
         let u5 = creature_utterance(5, 1, 10, &[1, 8], SpeechActKind::Respond, None);
         assert_eq!(
-            buf.ingest_world_utterances(&[u5.clone()], 10.0, NarrationDisplayFrequency::Normal, None, |_| true).len(),
+            buf.ingest_world_utterances(
+                std::slice::from_ref(&u5),
+                10.0,
+                NarrationDisplayFrequency::Normal,
+                None,
+                |_| true
+            )
+            .len(),
             1
         );
 
@@ -829,7 +836,7 @@ mod tests {
         buf.ingest_world_utterances(&[old], 5.0, NarrationDisplayFrequency::Normal, None, |_| true);
         assert_eq!(buf.active_bubbles().len(), 1);
         let pre_existing = creature_utterance(4, 2, 100, &[8], SpeechActKind::Declare, None);
-        buf.reset_for_reload(&[pre_existing.clone()]);
+        buf.reset_for_reload(std::slice::from_ref(&pre_existing));
         assert!(buf.active_bubbles().is_empty());
         assert!(buf
             .ingest_world_utterances(&[pre_existing], 6.0, NarrationDisplayFrequency::Normal, None, |_| true)
