@@ -161,6 +161,12 @@ impl<'de> Deserialize<'de> for StructuralPlasticityState {
 }
 
 impl StructuralPlasticityState {
+    /// Accepted edges and their pruning scores belong to the learned graph.
+    /// Unaccepted proposals carry the previous life's eligibility traces.
+    pub fn for_promoted_founder(&self) -> Self {
+        Self { candidates: BTreeMap::new(), last_candidate_comparisons: 0, ..self.clone() }
+    }
+
     /// Move a retained graph into a larger topology without changing earned
     /// scores, ages, or the local search budget.
     pub fn remap_growth_anchors(&self, anchors: &[u32], target_count: u32) -> Result<Self, StructuralPlasticityError> {
@@ -611,6 +617,16 @@ mod tests {
         let after_growth = plasticity.compute(&input).unwrap();
         assert_ne!(before_growth[2], after_growth[2]);
         assert_eq!(plasticity.connections().collect::<Vec<_>>(), vec![(1, 2, after_growth[2])]);
+        let mut proposing = plasticity.clone();
+        proposing.discover_candidates(&evidence).unwrap();
+        let promoted = proposing.for_promoted_founder();
+        promoted.validate_contract().unwrap();
+        assert!(!proposing.candidates.is_empty());
+        assert!(promoted.candidates.is_empty());
+        assert_eq!(promoted.last_candidate_comparisons, 0);
+        assert_eq!(promoted.connections, plasticity.connections);
+        assert_eq!(promoted.compute(&input).unwrap(), after_growth);
+        assert_eq!(promoted.for_promoted_founder(), promoted);
         plasticity.record_edge_support(1, 2, 1).unwrap();
         let pruning = plasticity.apply_structural_phase().unwrap();
         assert_eq!(pruning.pruned_edges, 1);

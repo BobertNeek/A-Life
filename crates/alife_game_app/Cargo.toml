@@ -51,6 +51,11 @@ path = "src/bin/evaluate_saved_life_retention.rs"
 required-features = ["foundation-training"]
 
 [[bin]]
+name = "breed_promotion"
+path = "src/bin/breed_promotion.rs"
+required-features = ["gpu-runtime"]
+
+[[bin]]
 name = "generational_survivor_eval"
 path = "src/bin/generational_survivor_eval.rs"
 required-features = ["foundation-training"]

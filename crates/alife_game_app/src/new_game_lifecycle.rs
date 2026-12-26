@@ -87,6 +87,10 @@ impl NewGameFounderSelection {
             "builtin-standard2048" | "builtin-n2048" => Ok(Self::BuiltinStandard2048),
             "render-benchmark-nano512" => Ok(Self::RenderBenchmarkNano512),
             "scaled-choice-nociceptive-v1" => Ok(Self::ScaledChoiceNociceptiveV1),
+            #[cfg(feature = "gpu-runtime")]
+            _ if value.strip_prefix("breed:").is_some_and(|path| !path.is_empty()) => {
+                Ok(Self::DurableLearnedFounder { manifest_path: PathBuf::from(&value["breed:".len()..]) })
+            }
             _ => value
                 .strip_prefix("n2048-experimental:")
                 .filter(|p| !p.is_empty())
@@ -242,6 +246,7 @@ fn stage_new_game(
             let breed = crate::founder_promotion::read(&manifest_path)?;
             let tier = breed.brain_scale_tier()?;
             sensor_profile = breed.sensor_profile()?;
+            config.sensor_profile = sensor_profile;
             promotion = Some((manifest_path, breed));
             config.brain_class = tier;
             match tier {
@@ -464,7 +469,18 @@ fn create_canonical_new_game_runtime_using_backend(
     create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     // Use the same validated founder manifest for staging and GPU restoration.
-    let NewGameStage { game: staged, sensor_profile, promotion } = stage_new_game(request, founder, rendered_cohort)?;
+    let NewGameStage { game, sensor_profile, promotion } = stage_new_game(request, founder, rendered_cohort)?;
+    admit_staged_new_game(game, sensor_profile, promotion, force_late_failure_for_test, create_backend)
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn admit_staged_new_game(
+    staged: StagedCanonicalNewGame,
+    sensor_profile: SensorProfile,
+    promotion: Option<(std::path::PathBuf, crate::founder_promotion::Breed)>,
+    force_late_failure_for_test: bool,
+    create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
+) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     let brain_class = staged.save.config.brain_class;
     let staging_path = staging_save_path(&staged.save_path)?;
     let archive_root = lineage_archive_root(&staged.save_path)?;

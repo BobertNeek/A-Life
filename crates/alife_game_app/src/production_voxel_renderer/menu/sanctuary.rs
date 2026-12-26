@@ -796,10 +796,9 @@ pub(crate) fn promote_breed(
         if !is_plain_directory(&root) {
             return Err(inv("Breed catalog is unavailable"));
         }
-        let pending = root.join(format!(".pending-{token}"));
-        fs::create_dir(&pending)?;
-        crate::founder_promotion::promote(runtime, id, &name, &pending, src)?;
-        fs::rename(pending, root.join(format!("breed-{token}")))?;
+        let pending = alife_storage::TemporaryDirectory::new_in(&root)?;
+        crate::founder_promotion::promote(runtime, id, &name, pending.path(), src)?;
+        fs::rename(pending.path(), root.join(format!("breed-{token}")))?;
         Ok(())
     })
     .map_err(|e| e.to_string())

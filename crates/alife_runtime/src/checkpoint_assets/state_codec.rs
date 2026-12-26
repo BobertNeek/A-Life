@@ -603,6 +603,112 @@ impl GpuCheckpointAssetStore {
         Ok(candidate)
     }
 
+    /// Return the committed bank only, after checking its exact checkpoint
+    /// binding. This is also used to compare a promoted newborn with its donor.
+    pub fn active_lifetime_bits(
+        &self,
+        manifest: &AssetManifest,
+        brain: &GpuBrainSaveState,
+    ) -> Result<Vec<u32>, GameAppShellError> {
+        self.active_bank_bits(manifest, brain, true)
+    }
+
+    /// For before/after evidence. Never a fallback for a missing lifetime bank.
+    pub fn active_fast_bits(
+        &self,
+        manifest: &AssetManifest,
+        brain: &GpuBrainSaveState,
+    ) -> Result<Vec<u32>, GameAppShellError> {
+        self.active_bank_bits(manifest, brain, false)
+    }
+
+    fn active_bank_bits(
+        &self,
+        manifest: &AssetManifest,
+        brain: &GpuBrainSaveState,
+        lifetime: bool,
+    ) -> Result<Vec<u32>, GameAppShellError> {
+        let (reference, layer) = if lifetime {
+            (&brain.lifetime_weights, GPU_BRAIN_WEIGHT_LAYER_LIFETIME)
+        } else {
+            (&brain.fast_weights, GPU_BRAIN_WEIGHT_LAYER_FAST)
+        };
+        let bank: PortableDualWeightBankV1 = self.read_val(manifest, reference)?;
+        bank.validate()?;
+        fail_if!(
+            bank.layer_raw != layer
+                || bank.active_bank != brain.active_weight_bank
+                || bank.active_generation != brain.active_weight_generation
+                || bank.phenotype_hash != brain.phenotype_hash,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        Ok(if bank.active_bank == 0 { bank.bank_0_bits } else { bank.bank_1_bits })
+    }
+
+    /// Compare learned circuitry by its actual synapse addresses and retained
+    /// V11 state. Discard only scratch data and unaccepted structural edits.
+    pub fn promoted_topology(
+        &self,
+        manifest: &AssetManifest,
+        brain: &GpuBrainSaveState,
+    ) -> Result<GpuLiveTopologyCheckpointV1, GameAppShellError> {
+        let reference = brain.live_structural_topology.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        let mut graph: GpuLiveTopologyCheckpointV1 = self.read_val(manifest, reference)?;
+        graph.validate_for_capacity(&BrainCapacityClass::production_for_id(brain.capacity_class_id)?)?;
+        fail_if!(graph.phenotype_hash != brain.phenotype_hash, ScaffoldContractError::PhenotypeCompile);
+        let state = &mut graph.v11_checkpoint;
+        state.structural = state.structural.for_promoted_founder();
+        state.work = Default::default();
+        state.vnext_kv_scratchpad.fill(0.);
+        Ok(graph)
+    }
+
+    /// Check the *recorded* newborn banks, including the inactive copies.
+    /// A valid ExactResume checkpoint can contain nonzero traces in any of
+    /// these buffers, so ordinary checkpoint integrity alone is insufficient.
+    pub fn validate_promoted_banks(
+        &self,
+        manifest: &AssetManifest,
+        brain: &GpuBrainSaveState,
+        learned: &DurableFounderCognitiveState,
+    ) -> Result<(), GameAppShellError> {
+        let reference = brain.live_structural_topology.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        let graph: GpuLiveTopologyCheckpointV1 = self.read_val(manifest, reference)?;
+        graph.validate_for_capacity(&BrainCapacityClass::production_for_id(brain.capacity_class_id)?)?;
+        let state = &graph.v11_checkpoint;
+        let lifetime: PortableDualWeightBankV1 = self.read_val(manifest, &brain.lifetime_weights)?;
+        let fast: PortableDualWeightBankV1 = self.read_val(manifest, &brain.fast_weights)?;
+        let eligibility: PortableEligibilityBanksV1 = self.read_val(manifest, &brain.eligibility)?;
+        let activations: PortableActivationBanksV1 = self.read_val(manifest, &brain.activation_state)?;
+        lifetime.validate()?;
+        fast.validate()?;
+        eligibility.validate()?;
+        activations.validate()?;
+        let transient = [
+            &fast.bank_0_bits,
+            &fast.bank_1_bits,
+            &eligibility.recurrent_bank_0_bits,
+            &eligibility.recurrent_bank_1_bits,
+            &eligibility.decoder_bank_0_bits,
+            &eligibility.decoder_bank_1_bits,
+            &activations.activation_a_bits,
+            &activations.activation_b_bits,
+        ];
+        fail_if!(
+            graph.phenotype_hash != brain.phenotype_hash
+                || state.dendritic_branches != learned.dendritic_branches
+                || state.structural != learned.structural_plasticity
+                || state.structural != state.structural.for_promoted_founder()
+                || state.work != Default::default()
+                || state.vnext_kv_scratchpad.iter().any(|&v| v != 0.)
+                || lifetime.bank_0_bits != lifetime.bank_1_bits
+                || lifetime.synapse_count != graph.total_synapse_count
+                || transient.iter().any(|bank| bank.iter().any(|&v| v != 0)),
+            ScaffoldContractError::LearningEvidenceMismatch
+        );
+        Ok(())
+    }
+
     pub fn clone_durable_founder(
         &self,
         backend: &mut GpuAuthoritativeSession,
@@ -636,6 +742,56 @@ impl GpuCheckpointAssetStore {
         target_world_seed: u64,
         target_tick: Tick,
     ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
+        self.clone_founder_into(
+            destination,
+            backend,
+            manifest,
+            source_state,
+            target_organism_id,
+            target_world_seed,
+            target_tick,
+            false,
+        )
+    }
+
+    /// Breed promotion retains learned circuitry, but deliberately starts
+    /// empty autobiographical stores. Archive mind clones have a different
+    /// contract and still retain their rebound episodic memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_breed_into(
+        &self,
+        destination: &Self,
+        backend: &mut GpuAuthoritativeSession,
+        manifest: &AssetManifest,
+        source_state: &GpuBrainSaveState,
+        target_organism_id: OrganismId,
+        target_world_seed: u64,
+        target_tick: Tick,
+    ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
+        self.clone_founder_into(
+            destination,
+            backend,
+            manifest,
+            source_state,
+            target_organism_id,
+            target_world_seed,
+            target_tick,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clone_founder_into(
+        &self,
+        destination: &Self,
+        backend: &mut GpuAuthoritativeSession,
+        manifest: &AssetManifest,
+        source_state: &GpuBrainSaveState,
+        target_organism_id: OrganismId,
+        target_world_seed: u64,
+        target_tick: Tick,
+        breed: bool,
+    ) -> Result<GpuDurableFounderWrite, GameAppShellError> {
         target_organism_id.validate()?;
         fail_if!(
             target_world_seed == 0 || source_state.organism_id == target_organism_id,
@@ -646,6 +802,13 @@ impl GpuCheckpointAssetStore {
             !matches!(source_state.sleep.phase, alife_core::SleepPhase::Awake | alife_core::SleepPhase::Waking),
             ScaffoldContractError::ConsolidationGenerationMismatch
         );
+        fail_if!(
+            breed
+                && (source_state.pending_eligibility.is_some()
+                    || source_state.pending_experience_transaction.is_some()
+                    || source_state.memory.retained_learning.is_some()),
+            ScaffoldContractError::LearningEvidenceMismatch
+        );
         let restored = self.restore_brain(backend, manifest, source_state)?;
         let source_parts =
             snapshot_and_remove(backend, restored.receipt.handle, source_state.checkpoint_tick)?.into_parts();
@@ -654,8 +817,25 @@ impl GpuCheckpointAssetStore {
             .as_ref()
             .map(ExactCognitiveCheckpointState::to_durable_founder)
             .transpose()?;
-        let memory = restored.memory.durable_founder_clone(target_organism_id)?;
-        let topology = restored.topology.durable_founder_clone(target_organism_id)?;
+        let (memory, topology, language) = if breed {
+            // Concept maps and the utterance ledger mix general associations
+            // with personal facts, world IDs and sequence-bound receipts.
+            (
+                restored.memory.for_promoted_founder(target_organism_id)?,
+                TopologySidecar::new_profiled(
+                    target_organism_id,
+                    source_state.sensor_profile,
+                    *restored.topology.config(),
+                )?,
+                LanguageGroundingLedger::default(),
+            )
+        } else {
+            (
+                restored.memory.durable_founder_clone(target_organism_id)?,
+                restored.topology.durable_founder_clone(target_organism_id)?,
+                restored.language_grounding,
+            )
+        };
         let tracked_objects = TrackedObjectRegistrySaveState {
             schema_version: TRACKED_OBJECT_REGISTRY_SAVE_SCHEMA_VERSION,
             world_seed: target_world_seed,
@@ -677,19 +857,38 @@ impl GpuCheckpointAssetStore {
         let (phenotype, compiler_inputs) = (restored.phenotype, restored.compiler_inputs);
         let fresh_handle = backend.insert_brain(target_organism_id, phenotype.clone())?;
         let mut fresh_parts = snapshot_and_remove(backend, fresh_handle, target_tick)?.into_parts();
-        fail_if!(
-            fresh_parts.lifetime_bank_0_bits.len() != learned_lifetime.len(),
-            ScaffoldContractError::ConsolidationGenerationMismatch
-        );
+        let live_topology = if breed {
+            let graph = self.promoted_topology(manifest, source_state)?;
+            // A committed structural edit can change the physical width and
+            // ordering. Move the learned banks with that exact address map.
+            fail_if!(
+                learned_lifetime.len() != graph.total_synapse_count as usize,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+            fresh_parts.fast_bank_0_bits = vec![0; learned_lifetime.len()];
+            fresh_parts.fast_bank_1_bits = vec![0; learned_lifetime.len()];
+            fresh_parts.recurrent_eligibility_bank_0_bits = vec![0; graph.recurrent_synapse_count as usize];
+            fresh_parts.recurrent_eligibility_bank_1_bits = vec![0; graph.recurrent_synapse_count as usize];
+            fresh_parts.decoder_eligibility_bank_0_bits = vec![0; graph.decoder_synapse_count as usize];
+            fresh_parts.decoder_eligibility_bank_1_bits = vec![0; graph.decoder_synapse_count as usize];
+            Some(graph)
+        } else {
+            fail_if!(
+                fresh_parts.lifetime_bank_0_bits.len() != learned_lifetime.len(),
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+            None
+        };
         fresh_parts.lifetime_bank_0_bits.clone_from(&learned_lifetime);
         fresh_parts.lifetime_bank_1_bits = learned_lifetime;
-        let target_handle = backend
-            .restore_brain(
-                target_organism_id,
-                phenotype.clone(),
-                GpuBrainRestoreRequest::try_new(GpuBrainCheckpointSnapshot::try_from_parts(fresh_parts)?)?,
-            )?
-            .handle;
+        let request = GpuBrainRestoreRequest::try_new(GpuBrainCheckpointSnapshot::try_from_parts(fresh_parts)?)?;
+        let target_handle = match live_topology {
+            Some(graph) => {
+                backend.restore_brain_with_live_topology(target_organism_id, phenotype.clone(), graph, request)?
+            }
+            None => backend.restore_brain(target_organism_id, phenotype.clone(), request)?,
+        }
+        .handle;
 
         let checkpoint = destination.capture_brain(
             backend,
@@ -704,7 +903,7 @@ impl GpuCheckpointAssetStore {
                 memory: &memory,
                 topology: &topology,
                 tracked_objects,
-                language_grounding: &restored.language_grounding,
+                language_grounding: &language,
                 life_statistics: &statistics,
                 legacy_nano512_compatibility_receipt: restored.legacy_nano512_compatibility_receipt.as_ref(),
                 retained_learning: None,

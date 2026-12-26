@@ -148,9 +148,9 @@ impl ExactCognitiveCheckpointState {
             schema_version: V11_DURABLE_FOUNDER_COGNITIVE_STATE_SCHEMA_VERSION,
             source_organism_id: self.organism_id,
             source_checkpoint_tick: self.checkpoint_tick,
-            predictor: self.predictor.clone(),
+            predictor: self.predictor.for_promoted_founder(),
             dendritic_branches: self.dendritic_branches.clone(),
-            structural_plasticity: self.structural_plasticity.clone(),
+            structural_plasticity: self.structural_plasticity.for_promoted_founder(),
         })
     }
     pub const fn attention(&self) -> &AttentionFrame {

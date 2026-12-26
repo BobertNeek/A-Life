@@ -599,6 +599,9 @@ pub struct GroundedSuccessorPredictor {
     #[serde(skip_serializing_if = "Option::is_none")]
     inherited_capacity: Option<u8>,
     rows: Vec<PredictorWeightRow>,
+    /// A promoted coefficient table has no observation in this life yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    inherited_rows: bool,
     last_update: Option<PredictionUpdate>,
 }
 
@@ -625,6 +628,8 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
             #[serde(default)]
             inherited_capacity: Option<u8>,
             rows: Option<BoundedPredictorRows>,
+            #[serde(default)]
+            inherited_rows: bool,
             weights: Option<EmptyLegacyWeights>,
             #[serde(deserialize_with = "deserialize_optional_prediction_update")]
             last_update: Option<PredictionUpdate>,
@@ -644,10 +649,12 @@ impl<'de> Deserialize<'de> for GroundedSuccessorPredictor {
                     learning_rate: wire.learning_rate,
                     inherited_capacity: wire.inherited_capacity,
                     rows: wire.rows.ok_or_else(|| serde::de::Error::custom("missing predictor rows"))?.0,
+                    inherited_rows: wire.inherited_rows,
                     last_update: wire.last_update,
                 }
             }
-            None if wire.inherited_capacity.is_none()
+            None if !wire.inherited_rows
+                && wire.inherited_capacity.is_none()
                 && wire.semantic_state_abi == 0
                 && wire.semantic_state_count == 0
                 && wire.motor_condition_abi == 0
@@ -685,6 +692,7 @@ impl Default for GroundedSuccessorPredictor {
             learning_rate: DEFAULT_PREDICTOR_LEARNING_RATE,
             inherited_capacity: None,
             rows: Vec::new(),
+            inherited_rows: false,
             last_update: None,
         }
     }
@@ -886,7 +894,12 @@ impl GroundedSuccessorPredictor {
     /// An uninitialized predictor may still produce a zero forecast, but that
     /// forecast is not exposed as acquired cognitive state.
     pub const fn has_acquired_state(&self) -> bool {
-        self.semantic_state_abi != 0 && self.last_update.is_some()
+        self.semantic_state_abi != 0 && (self.inherited_rows || self.last_update.is_some())
+    }
+    /// Retain the fitted coefficients without copying a forecast, its target
+    /// digest, or the prediction error from the previous individual's life.
+    pub fn for_promoted_founder(&self) -> Self {
+        Self { inherited_rows: self.has_acquired_state(), last_update: None, ..self.clone() }
     }
     pub fn observe(&mut self, receipt: &PredictionTargetReceipt) -> Result<PredictionUpdate, ScaffoldContractError> {
         receipt.validate_contract()?;
@@ -1035,6 +1048,7 @@ impl GroundedSuccessorPredictor {
                 self.rows.insert(insert_idx, new_row);
             }
         }
+        self.inherited_rows = false;
         self.last_update = Some(update.clone());
         #[cfg(debug_assertions)]
         self.validate_contract()?;
@@ -1082,7 +1096,11 @@ impl Validate for GroundedSuccessorPredictor {
             return Err(ScaffoldContractError::ScalarOutOfRange);
         }
         if self.semantic_state_abi == 0 {
-            if self.semantic_state_count != 0 || !self.rows.is_empty() || self.last_update.is_some() {
+            if self.semantic_state_count != 0
+                || !self.rows.is_empty()
+                || self.last_update.is_some()
+                || self.inherited_rows
+            {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
             return Ok(());
@@ -1090,7 +1108,7 @@ impl Validate for GroundedSuccessorPredictor {
         if self.semantic_state_abi != SEMANTIC_STATE_VECTOR_ABI_V1
             || !(2..=MAX_SEMANTIC_STATE_VALUES).contains(&self.semantic_state_count)
             || self.rows.windows(2).any(|rows| rows[0].key >= rows[1].key)
-            || self.last_update.is_none()
+            || self.inherited_rows != self.last_update.is_none()
             || self.rows.first().is_none_or(|row| row.key != PredictionFeatureKey::Bias)
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -1480,6 +1498,25 @@ mod tests {
         let recovered: GroundedSuccessorPredictor =
             serde_json::from_str(&serde_json::to_string(&limited).unwrap()).unwrap();
         assert_eq!(limited, recovered);
+        // The founder gets the fitted model without the previous animal's
+        // most recent decision, world tick, or sealed observation receipt.
+        let inherited = limited.for_promoted_founder();
+        assert!(inherited.has_acquired_state());
+        assert_eq!(inherited.last_update(), None);
+        assert_eq!(inherited.predict(&source, &condition).unwrap(), limited_forecast);
+        let mut continued: GroundedSuccessorPredictor =
+            serde_json::from_slice(&serde_json::to_vec(&inherited).unwrap()).unwrap();
+        assert_eq!(continued, inherited);
+        continued.observe(&receipt).unwrap();
+        assert!(continued.last_update().is_some());
+        assert!(!continued.inherited_rows);
+        continued.validate_contract().unwrap();
+        let mut mixed = continued;
+        mixed.inherited_rows = true;
+        assert!(mixed.validate_contract().is_err());
+        let mut missing = inherited;
+        missing.inherited_rows = false;
+        assert!(missing.validate_contract().is_err());
         // Sleep calls observe, while waking decisions use observe_frozen.
         // The capacity must survive both paths and a save in between.
         let wide = SemanticStateVector::new(vec![0.5; 13]).unwrap();

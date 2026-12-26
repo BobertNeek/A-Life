@@ -11,6 +11,9 @@
 //! preserves real neural and learning semantics and labels all outputs explicitly
 //! as CPU results.
 
+#[cfg(feature = "hot-weight-workbench")]
+pub mod breed_island;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

@@ -207,7 +207,7 @@ impl Write for BoundedBuffer {
     }
 }
 
-fn write_success(w: &mut impl Write, id: &str, result: impl Serialize) -> Result<()> {
+pub(super) fn write_success(w: &mut impl Write, id: &str, result: impl Serialize) -> Result<()> {
     let tw = crate::gpu_live_runtime::workbench::workbench_profile_enabled().then(std::time::Instant::now);
     let mut buf = BoundedBuffer(Vec::new());
     serde_json::to_writer(&mut buf, &Success { schema: 1, id, ok: true, result })
@@ -223,7 +223,7 @@ fn write_success(w: &mut impl Write, id: &str, result: impl Serialize) -> Result
     Ok(())
 }
 
-fn write_error(w: &mut impl Write, id: Option<&str>, error: &Error) -> io::Result<()> {
+pub(super) fn write_error(w: &mut impl Write, id: Option<&str>, error: &Error) -> io::Result<()> {
     // Bound the error envelope independently of untrusted input.
     let msg: String = error.message.chars().take(1024).collect();
     serde_json::to_writer(

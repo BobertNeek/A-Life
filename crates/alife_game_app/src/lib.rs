@@ -76,6 +76,12 @@ mod founder_import;
 mod founder_promotion;
 #[cfg(feature = "gpu-runtime")]
 pub use founder_import::*;
+#[cfg(feature = "gpu-tests")]
+pub use founder_promotion::create_breeding_fixture;
+#[cfg(feature = "hot-weight-workbench")]
+pub use founder_promotion::diagnose_recovery_sleep;
+#[cfg(feature = "gpu-runtime")]
+pub use founder_promotion::{inspect_breeding_save, promote_saved_adult};
 
 mod runtime_prereq_diagnostics;
 pub use runtime_prereq_diagnostics::*;

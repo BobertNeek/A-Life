@@ -1,4 +1,5 @@
 //! Opt-in, saved-life calibration and independent GPU evaluation rooms.
+pub mod breed_panel;
 pub(crate) mod flat_fixture;
 mod patch;
 mod protocol;

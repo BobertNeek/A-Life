@@ -347,6 +347,12 @@ impl MemorySidecarState {
         self.bank.runtime_generation_binding(self.organism_id)
     }
 
+    /// A breed receives the evolved memory budget, never the previous owner's
+    /// episodes, joint events, compaction journal or experience sequence.
+    pub fn for_promoted_founder(&self, organism_id: OrganismId) -> Result<Self, ScaffoldContractError> {
+        Self::new_profiled(organism_id, self.profile, self.bank.config)
+    }
+
     /// Carries durable episodic learning into a new identity while discarding
     /// compaction staging and tracked-object bindings from the old world.
     pub fn durable_founder_clone(&self, organism_id: OrganismId) -> Result<Self, ScaffoldContractError> {

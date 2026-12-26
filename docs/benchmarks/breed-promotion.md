@@ -1,0 +1,82 @@
+# Breed promotion from a production save
+
+Use this opt-in path to select one adult at an exact published boundary. The catalog can found a new game. The public comparison is research evidence only. It cannot authorize a tier expansion, change the certified founder, or qualify a release.
+
+## Choose an adult
+
+Use an immutable colony snapshot with its original authority files, journal and asset tree. World Epoch snapshots put `save.json` beside `assets`. The CLI also accepts a direct portable save and its asset root. The reader verifies the sealed base and reports the number of journal entries after that base. It does not advance the source to a later tick. Prefer a new publication if a later consolidation matters.
+
+Run from the repository root in PowerShell. Use one build for the entire comparison.
+
+```powershell
+$env:TEMP = $env:TMP = 'E:\Dev\tmp'
+$env:CARGO_TARGET_DIR = 'E:\Dev\cargo-target\qualia-night-app'
+$env:ALIFE_AUDIO = 'off'
+$env:ALIFE_DISABLE_AUDIO = '1'
+$env:ALIFE_SLM_PRIOR = $env:ALIFE_SLM_PRIOR_BACKEND = 'off'
+cargo build --locked -j 2 -p alife_game_app --features hot-weight-workbench --bin breed_promotion
+$exe = Join-Path $env:CARGO_TARGET_DIR 'debug\breed_promotion.exe'
+$lab = 'D:\Qualia-Local-Lab-20261128'
+& $exe inspect-epoch $snapshot
+```
+
+Set `$snapshot` to the selected snapshot directory, keeping the run's `run.json` one directory above it. `inspect-epoch` verifies the receipt's BLAKE3 hashes and matches nominations to native brain references. It lists local IDs, age, ancestry, mutations, sleep and nonzero lifetime weights. Choose `$organismId` among the `world_epoch.reviewed_ids` that also have `eligible` set. Use the colony's independent survival and reproduction evidence to decide. Set `$verificationSeed` to a positive seed different from the source world. Use a new `$selectionDir` on a development drive.
+
+```powershell
+python -B scripts/check_breed_promotion.py --exe $exe --lab $lab `
+  --snapshot $snapshot --organism-id $organismId --name 'Meadow Line' `
+  --verification-seed $verificationSeed --output $selectionDir --select-only
+$breed = Join-Path $selectionDir 'breed-selected\breed.json'
+$receipt = Join-Path $selectionDir 'selection.json'
+```
+
+The wrapper uses the lab GPU queue. For a standalone production save, inspect with `& $exe inspect $save $assets` and replace `--snapshot $snapshot` with `--save $save --assets $assets`. Only the snapshot option verifies the World Epoch review. Outside the lab the native selection command is `breed_promotion select SAVE ASSET_ROOT ORGANISM_ID NAME NEW_DIRECTORY VERIFY_SEED`. Capture its JSON stdout separately from the new catalog directory.
+
+The selector requires a living adult or elder, a compatible exact GPU checkpoint, a completed consolidation, a nonzero active lifetime bank and no unfinished eligibility or experience transaction. It rejects requested recovery cycles. It verifies a new game, closes it, cold-restores the newborn and checks a sealed GPU tick. A changed source or an occupied destination aborts publication. Keep the entire resulting breed directory together. An explicit game launch can use `--new-game --founder "breed:$breed"` with a fresh destination. No installation into a player profile is needed for evaluation.
+
+### Read the sleep evidence
+
+A physical sleep bout and a meal after resting do not establish a GPU consolidation. Inspect `learning_evidence` for those observations alongside the completed GPU cycle count, trigger, fast weights and committed lifetime weights. The World Epoch reader compares active banks with the same founder's exact tick-zero snapshot. A null birth comparison means there was no recorded birth for this individual, as can happen with offspring. The separate GeneticRebuild check measures a fresh genetic baseline. It cannot establish what the original individual inherited from a previously promoted line.
+
+For an independently shortlisted adult with only fast changes, first check later published snapshots for a natural consolidation. The optional diagnostic below makes a disposable copy of the exact population and requests recovery sleep on that copy. Set `$diagnosticDir` to a new directory. It writes only an assisted before/after report. There is no breed or resumed save to select or score.
+
+```powershell
+python -B scripts/check_breed_promotion.py --exe $exe --lab $lab `
+  --snapshot $snapshot --organism-id $organismId --output $diagnosticDir --diagnose-recovery
+```
+
+## What survives
+
+| Mode | Genome and body | Learned and personal state |
+| --- | --- | --- |
+| GeneticRebuild | Inherited genome, newborn biology | Fresh lifetime weights and no adult observations |
+| DurableLearnedFounder | Selected genome including diploid alleles, lineage and mutation provenance, expressed in a newborn | Committed lifetime weights with their live synapse addresses, dendrites, accepted edges, vNext configuration and predictor coefficients |
+| ExactResume | Original individual and age at the saved boundary | Same-life continuation including pending work, personal history and private state supported by that checkpoint |
+
+The reset clears autobiographical memory, concept maps and language ledgers that mix associations with individual or place references. It also clears the last predictor observation, attention, actions, scratch state, chemistry, fast weights, eligibility, replay and unaccepted structural proposals. Source IDs and ticks are provenance only. The new world allocates its own local IDs. An organism number may recur in a different world. The learned neural weights can still encode incidental associations.
+
+## Compare with the certified parent
+
+Use another new directory, `$comparisonDir`. Add `--smoke` for focused execution checks without a score. Omitting it requests the full public comparison.
+
+```powershell
+python -B scripts/check_breed_promotion.py --exe $exe --lab $lab `
+  --breed $breed --selection $receipt --output $comparisonDir
+```
+
+The comparison verifies the R86 checkpoint against the compiled certificate and the lab's working base. It matches the source adult's ID and tick, the genome and the consolidated bank to the selection receipt at every admission. Both arms start at birth. The published room geometry and receiver position come from the pinned parent fixture at tick 3074. The fresh sampler starts at counter zero with the same seed and temperature in both arms. The prior and demonstrator are disabled. Plasticity is active, ATP is biochemical and controlled GPU time is zero in the room probes. The comparison requires the lab's physical NVIDIA Vulkan adapter throughout. These conditions differ from replaying a trained adult's private life.
+
+- Tier-0 runs the frozen 29, including its original visible openings, at the locked floor of 98.33. The lab's retention and successor panels add 63 probes.
+- Capability uses the locked development designs for 11 and 29 and the lab's calibrated judge. It includes the separate height diagnostic. Inspect speech, response to hazards and individual regressions even when totals improve.
+- [N2048 survival v2](n2048-survival.md) runs both orientations on both public seeds, plus four juvenile founders in each natural Island for 18,000 ticks or extinction. Offspring mutations are disabled and the hatch limit is 24. Biological parent IDs stay in the genome. The four starting lives count as generation one in this trial.
+- Each of three matched rounds alternates the order of the arms by seed and round. The output retains the source hashes, admitted subjects, hardware, individual suites, Island reports, per-round grades and paired differences. A paired difference is descriptive. It adds no points.
+
+Read `new_frozen_misses` and `capability_room_losses` alongside `observed_drops`. The first two reveal newly missed frozen rooms, lost judge observations (numbered from one) and newly forbidden responses, even when the suite total stays level. Unresolved cases are recorded as public issues. Consult the two per-suite files for the underlying observations.
+
+`comparison.json` records the holds. No private layout is opened. Long Gardens begins with a training-life retention stage requiring a living Current and actor/value state. A promoted catalog has no such training provenance. The script leaves that track ungraded and produces no overall capability percentage. Independent blind parity or improvement, private survival qualification and the official v3 operator process remain outstanding. A full public run exits 3 while held. A successful selection or smoke exits 0. A missing or failed run is unusable evidence.
+
+## Reproduce the focused check
+
+Build the same binary with `--features hot-weight-workbench,gpu-tests` to enable `fixture NEW_DIRECTORY`. The synthetic fixture creates one juvenile and one genetic descendant, uses the test age shortcut and sets high fatigue and sleep pressure after eight native GPU decisions. The native fatigue scheduler must complete a cycle and turn a zero lifetime bank into a nonzero one. Use organism 2 from `world.json` and `world-assets` with verification seed 61430. The full public comparison rejects this test fixture. The smoke checks Tier-0 and development admission, six mirrored 96-decision food, contact and speech rooms, then two Island ticks per arm. It cannot demonstrate deployment readiness or attribute a skill to learning alone.
+
+Run `python -B scripts/test_check_breed_promotion.py` for gate failure cases. Run the focused Rust fixture with `cargo test --locked -j 2 -p alife_game_app --features gpu-tests --lib founder_promotion -- --test-threads=1` when the local GPU is available. Keep automated runs silent and use the local lab GPU queue for shared hardware.
