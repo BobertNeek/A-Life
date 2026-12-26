@@ -12,6 +12,8 @@ python -B scripts/compare_island_guidance.py --evaluator $exe --checkpoint $chec
 
 The runner alternates which arm starts first. It keeps both raw reports, the input hashes, each pair summary and a file listing any failures. Check `any_repair` before interpreting a difference. A pair with no restored circuit cannot measure the benefit of a repair.
 
+For a supervised run, add `--stall-control`. A pending checkpoint after 60 seconds pauses the evaluator. Inspect the numbered request in the arm’s `.control` folder and use its reply file to wait or stop. Every timeout requires a separate decision. An errored GPU tick cannot be retried. Incomplete runs and runtime errors are recorded as failures. Early extinction is a valid result.
+
 Pass `--guided-evolution` to `generational_survivor_eval` on the treatment run. For a matched control omit that flag and keep the checkpoint, seed, founders, supplies, habitat, horizon, hatch limit, backend and other settings fixed. Keep ordinary mutations enabled in both arms. The separate `--no-mutations` switch still controls spontaneous mutation in Island runs. It leaves crossover intact.
 
 The [standard Island benchmark](n2048-survival.md) suppresses spontaneous mutations. It cannot exercise these repairs. A guided cohort still reports the outcome of every survival criterion. Even if all criteria pass and no repair was needed, `graduation_passed` stays false and the standard scorer rejects the report.

@@ -178,6 +178,34 @@ has heard and when it last replied. An older save without these fields starts
 with empty caches. Saving again preserves the new state. These values belong
 to the individual and never enter an offspring's germline.
 
+### Restart results on the RTX 3050
+
+The build from `f0d09d9e8768742f5f8b19575381a40a5e86d191` passed the
+following tests. In each row, the uninterrupted process and both processes
+that reloaded the boundary agreed on the first new tick. Each brain, the
+world, the applied schedule and the observations matched. The next GPU
+duration samples varied, so the files differ byte for byte.
+
+| Protocol | Seed | Saved tick | First tick compared | Creatures compared |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary R86 | 240910 | 3,000 | 3,001 | 5 |
+| Matched control | 21419 | 3,600 | 3,601 | 6 |
+| Rest onset v1 | 21419 | 3,600 | 3,601 | 6 |
+
+At tick 3,600, both worlds on seed 21419 had four founders and two
+offspring. Each had 26 offspring mutations, no deaths and zero ticks of
+premature reproductive drive. The rest-onset world had two completed
+cycles, two acquired connections and 55,216 nonzero lifetime entries. The
+control had zero of each. This exercises recovery after structural learning.
+It does not show a survival benefit or guarantee that later GPU timing
+decisions will be identical.
+
+The executable SHA-256 was
+`7de05ce651e64cf8b99084f7c75b1bc8352221be0acdff043894f704a7d6b497`.
+The lab directory `qualia-integration-20261226` holds the three
+`restore-probe-*` comparisons. The `independent-epoch-audit` directory holds
+the two `f0d-boundary-21419-*` inventories with 78 verified assets each.
+
 ## Read the evidence
 
 - `plan.json` and `cohort.json` identify the binary and outcomes. Logs keep
