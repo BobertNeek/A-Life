@@ -304,11 +304,7 @@ impl SleepController {
             || outcome.outcome_tick != tick
             || measured.before.tick != header.world_tick
             || measured.before.body.sleeping
-            || measured.after.tick != tick
-            || !measured.after.body.sleeping
-            || measured.after.source_genome_id != biology.source_genome_id
-            || measured.after.development != *development
-            || measured.after.homeostasis != biology.homeostasis
+            || measured.after != *biology
             || measured.before.homeostasis.hormones.sleep_pressure <= biology.homeostasis.hormones.sleep_pressure
             || !outcome.joint.as_ref().is_some_and(|joint| {
                 joint.channel_outcomes.iter().any(|channel| {

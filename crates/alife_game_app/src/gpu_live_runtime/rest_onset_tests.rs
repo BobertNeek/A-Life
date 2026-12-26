@@ -16,6 +16,41 @@ fn body(runtime: &GpuLiveBrainRuntime) -> &WorldOrganismRecord {
     runtime.world.organism_registry().get(ADULT).unwrap()
 }
 
+// Deny replay on copies of the genuine qualifying record and scheduler.
+// Nothing in this negative control changes the subsequent device run.
+fn check_missing_replay(runtime: &GpuLiveBrainRuntime, patch: &ExperiencePatch) {
+    struct Unavailable(bool);
+    impl GpuSleepConsolidationDriver for Unavailable {
+        fn has_bounded_sleep_phase_data(
+            &mut self,
+            owner: OrganismId,
+            state: SleepState,
+        ) -> Result<bool, ScaffoldContractError> {
+            assert_eq!(owner, ADULT);
+            assert_eq!(state.phase, SleepPhase::Awake);
+            self.0 = true;
+            Ok(false)
+        }
+        fn progress(&mut self, _: OrganismId, _: SleepState, _: Option<ConsolidationIntent>) -> SleepProgressResult {
+            panic!("attempted a cycle without replay");
+        }
+    }
+    let mut unavailable = Unavailable(false);
+    let mut scheduler = runtime.residents[&ADULT.raw()].sleep_scheduler;
+    let event = scheduler
+        .scheduled_tick_with_rest_onset_v1(
+            &mut body(runtime).clone(),
+            HomeostaticParameters::reference(),
+            runtime.world.tick(),
+            &mut unavailable,
+            false,
+            Some(patch),
+        )
+        .unwrap();
+    assert!(unavailable.0 && event.transition.is_none() && event.motor_eligible);
+    assert_eq!(scheduler.state(), sleep(runtime));
+}
+
 fn open(root: &Path, file: &str) -> GpuLiveBrainRuntime {
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(root.join(file), root).unwrap();
     let saved = loaded.save.creatures.iter().find(|c| c.organism_id == ADULT).unwrap().gpu_brain.as_ref().unwrap();
@@ -74,7 +109,7 @@ fn capture(runtime: &mut GpuLiveBrainRuntime, root: &Path, file: &str) -> Portab
     let exact = runtime.capture_portable_checkpoint().unwrap();
     GpuDurableSaveManifest::publish_snapshot(root.join(file), root, &exact).unwrap();
     let (_, reopened) = GpuDurableSaveManifest::open_loaded(root.join(file), root).unwrap();
-    assert_eq!(reopened.save, exact);
+    assert!(reopened.save == exact, "reopened checkpoint differs from {file}");
     exact
 }
 
@@ -117,9 +152,13 @@ fn active_slots(runtime: &mut GpuLiveBrainRuntime, root: &Path, save: &PortableS
 fn advance_admitted_in_fresh_process(root: &Path) {
     let mut runtime = open(root, "entered.json");
     assert_eq!(sleep(&runtime).phase, SleepPhase::EnteringSleep);
+    let replay = runtime.sleep_replay_for_test(ADULT).unwrap();
+    assert!(!replay.events.is_empty());
+    println!("retained replay events={}", replay.events.len());
     let mut stages = Vec::new();
     let mut billed = 0;
     while sleep(&runtime).phase != SleepPhase::Awake {
+        assert!(runtime.world.tick().raw() < 3040, "failed to wake: {:?}", sleep(&runtime));
         let measured = body(&runtime).biochemistry().homeostasis;
         let row = step(&mut runtime, false);
         let state = sleep(&runtime);
@@ -140,6 +179,7 @@ fn advance_admitted_in_fresh_process(root: &Path) {
         {
             work.validate_contract().unwrap();
             assert_eq!(work.status, SleepWorkStatus::Consolidated);
+            assert!(work.replay_event_count > 0 && work.replay_event_count as usize <= replay.events.len());
             assert_eq!(work.fatigue.raw(), measured.drives.fatigue);
             assert_eq!(work.sleep_pressure.raw(), measured.hormones.sleep_pressure);
             assert_eq!(billed, 0);
@@ -169,6 +209,9 @@ fn advance_admitted_in_fresh_process(root: &Path) {
     assert!(billed > 0);
     assert_eq!(sleep(&runtime).cycles_completed, 1);
     assert_eq!(sleep(&runtime).last_consolidated_cycle_id, 1);
+    let handle = runtime.evidence_handle(ADULT).unwrap();
+    assert!(!runtime.backend.has_bounded_sleep_phase_data(handle).unwrap());
+    assert!(runtime.active_lifetime_weights_for_test(ADULT).unwrap().iter().any(|w| *w != 0.0));
     assert!(step(&mut runtime, false).patch_sealed);
     assert!(runtime.last_learning_receipts().iter().any(|r| r.handle.organism_id() == ADULT));
     let after = capture(&mut runtime, root, "after.json");
@@ -192,7 +235,7 @@ fn check_rollback(root: &Path) {
         Err(ScaffoldContractError::InvalidMemoryQuery)
     }));
     assert!(reached_replay && result.is_err());
-    assert_eq!(sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime), before);
+    assert!(sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime) == before, "host state leaked");
     println!("voluntary replay failure rolled back");
 }
 
@@ -233,6 +276,7 @@ fn matched_rest_onset_and_cold_continuation() {
     assert_eq!(measured.after.body.health, 1.0);
     assert_eq!(measured.before.homeostasis.hormones.sleep_pressure, 0.101711325);
     assert_eq!(measured.after.homeostasis.hormones.sleep_pressure, 0.06327808);
+    check_missing_replay(&prefix, patch);
     let onset = capture(&mut prefix, root, "onset.json");
     let (fast, lifetime) = active_slots(&mut prefix, root, &onset);
     assert!(fast > 0 && lifetime == 0);

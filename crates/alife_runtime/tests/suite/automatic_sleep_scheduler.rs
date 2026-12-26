@@ -10,6 +10,60 @@ use alife_core::{
 use alife_runtime::{GpuSleepConsolidationDriver, GpuSleepScheduler, SleepWorkDue};
 use alife_world::WorldOrganismRecord;
 
+/// Each tuple is an unmodified resident phenotype and sealed replay patch
+/// from seed 21419. These are entry decisions only. The game runtime test
+/// separately replays the unscripted world through consolidation on device.
+#[test]
+#[ignore = "requires recorded Epoch 1 (CreaturePhenotype, ExperiencePatch) pairs"]
+fn rest_onset_checks_observed_first_intervals_and_rejects_continuing_bouts() {
+    use alife_core::{CreaturePhenotype, ExperiencePatch, SleepController, SleepTrigger};
+
+    let path = std::env::var_os("ALIFE_REST_ONSET_EPOCH_21419_EXAMPLES").expect("recorded examples");
+    let samples: Vec<(CreaturePhenotype, ExperiencePatch)> =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let expected = [
+        (4, 3001, false), // awake
+        (4, 3002, true),
+        (4, 3003, false), // still sleeping, still has pressure
+        (4, 3004, false),
+        (4, 3050, false),  // new bout, pressure cleared
+        (10, 5424, false), // positive residual but immature
+        (10, 5427, false),
+        (2, 14935, true),
+        (10, 14913, true), // same organism, now mature
+        (13, 17986, true),
+        (13, 17987, false),
+        (13, 17991, true), // considered alone with the real untreated history
+    ];
+    assert_eq!(samples.len(), expected.len());
+    for ((phenotype, patch), (id, tick, qualifies)) in samples.iter().zip(expected) {
+        patch.validate_contract().unwrap();
+        let biology = &patch.outcome().measured_physiology.as_ref().unwrap().after;
+        biology.validate_against(phenotype).unwrap();
+        assert_eq!((patch.header().organism_id, biology.tick), (OrganismId(id), Tick::new(tick)));
+        let architecture = serde_json::to_value(phenotype.brain_genome.cognitive_architecture()).unwrap();
+        let config = SleepConsolidationConfig {
+            sleep_pressure_threshold: serde_json::from_value(architecture["sleep_trigger_threshold"].clone()).unwrap(),
+            ..SleepConsolidationConfig::reference()
+        };
+        let parameters = HomeostaticParameters::reference();
+        let mut ordinary = SleepController::new(config).unwrap();
+        assert!(ordinary.evaluate_homeostasis(&biology.homeostasis, parameters, biology.tick).unwrap().is_none());
+        let evaluate = |owner, awake_since| {
+            let mut controller = SleepController::restore(config, SleepState::awake_at(awake_since)).unwrap();
+            controller.evaluate_rest_onset_v1(owner, biology, phenotype, parameters, patch).unwrap();
+            controller.state().last_trigger
+        };
+        assert_eq!(
+            evaluate(OrganismId(id), Tick::ZERO),
+            qualifies.then_some(SleepTrigger::RestOnsetV1),
+            "id={id} tick={tick}"
+        );
+        assert_eq!(evaluate(OrganismId(id + 1), Tick::ZERO), None);
+        assert_eq!(evaluate(OrganismId(id), Tick::new(tick - 1)), None);
+    }
+}
+
 #[test]
 fn only_an_admitted_voluntary_cycle_can_use_its_own_replay_tick() {
     use alife_core::{SleepConsolidator, SleepController, SleepTrigger};

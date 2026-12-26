@@ -250,13 +250,25 @@ impl GpuSleepScheduler {
         }
 
         let transition = if let Some(patch) = rest_onset.filter(|_| !recovering && input.body_sleeping) {
-            self.controller.evaluate_rest_onset_v1(
+            // Qualify voluntary entry without mutating the live controller
+            // until replay is available. Ordinary and emergency entry never
+            // depend on this extra query.
+            let mut candidate = self.controller;
+            let edge = candidate.evaluate_rest_onset_v1(
                 input.organism_id,
                 organism.biochemistry(),
                 organism.phenotype(),
                 parameters,
                 patch,
-            )?
+            )?;
+            if edge.is_some_and(|e| e.trigger == SleepTrigger::RestOnsetV1)
+                && !driver.has_bounded_sleep_phase_data(input.organism_id, self.controller.state())?
+            {
+                None
+            } else {
+                self.controller = candidate;
+                edge
+            }
         } else {
             self.advance_authoritative(&input, parameters, tick)?
         };

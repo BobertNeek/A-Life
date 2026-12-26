@@ -233,7 +233,6 @@ impl GpuLiveBrainRuntime {
                     && !retained_learning_pending
                     && record.biochemistry().body.sleeping
                     && record.biochemistry().homeostasis.hormones.sleep_pressure > 0.0
-                    && self.backend.has_bounded_sleep_phase_data(handle)?
                 {
                     self.last_sealed_patches.iter().chain(self.restored_replay_patches.iter().rev()).find(|patch| {
                         patch.header().organism_id == OrganismId(raw) && patch.outcome().outcome_tick == tick_before
