@@ -57,7 +57,7 @@ def material(name, tone, roughness, metal=0.0, vertex_color=False):
 
 
 slip = material("Kiln red | burnished slip", "c36943", .71, vertex_color=True)
-nails = material("Apricot slip", "d98259", .48)
+nails = material("Apricot slip", "d47e59", .54, vertex_color=True)
 oxide = material("Manganese glaze", "38232c", .31, .08)
 soot = material("Black clay | inside", "211723", .76)
 ochre = material("Old gold | line inlay", "dca352", .34, .56)
@@ -172,6 +172,16 @@ def bind(chains):
         ids, factors = zip(*nearby)
         average = np.average(before[list(ids)], axis=0, weights=factors)
         weights[v.index] += amount * (average - weights[v.index])
+    # Diffusion across the short last joint pulls the nail back when the
+    # finger curls. Keep the pad together and blend only at the knuckle.
+    for name, pts in chains.items():
+        group = groups[name + "_2"].index
+        axis = pts[3] - pts[2]
+        for i in np.flatnonzero(weights[:, group] > .2):
+            along = (body.data.vertices[int(i)].co - pts[2]).dot(axis) / axis.length_squared
+            lock = ease((along - .03) / .36)
+            weights[i] *= 1. - lock
+            weights[i, group] += lock
     for i, row in enumerate(weights):
         active = [j for j in np.argsort(-row)[:4] if row[j] > .0008]
         total = sum(row[j] for j in active)
@@ -218,30 +228,33 @@ def sculpt():
                                    [p.vertices[:] for p in body.data.polygons])
     for o in scene.objects:
         if o.name.startswith("WizardHand_Nail_"):
-            o.data.materials[0] = nails
-            # Seat each thin nail against its sculpted fingertip, including
-            # the oblique thumbnail. An embedded crescent instead of a disc.
             name = o.name.split("_")[-1]
             bone = rig.data.bones[name + "_2"]
             axis = (bone.tail_local - bone.head_local).normalized()
             width = Vector((axis.z, 0., -axis.x)).normalized()
             normal = axis.cross(width).normalized()
-            # A shallow dome following the tangent of the finger. Transfer the
-            # skin weights at every sample so the nail bed never floats or
-            # clips through during a blend, even on the much shorter pinkie.
-            size = {"Little": .83, "Thumb": 1.13}.get(name, 1.)
-            count, rings = 28, 6
-            verts, faces, skin = [], [], []
+            # Trim the nail well behind the pad. The rounded rectangle follows
+            # the nail bed, with a soft cuticle and an almost flush outer edge.
+            radius = bone.length * .37
+            count, rings = 28, 7
+            verts, faces, skin, tints = [], [], [], []
+            tone = rgb("d88361")
             for row in range(rings + 1):
                 r = row / rings
                 for col in range(count if row else 1):
-                    a = r * math.cos(TAU * col / count)
-                    b = r * math.sin(TAU * col / count)
-                    p = bone.tail_local - axis * size * (.109 - b * .074)
-                    p += width * size * (.068 * a * (1. + .07 * b))
+                    a, b = math.cos(TAU * col / count), math.sin(TAU * col / count)
+                    size = r / (abs(a)**3 + abs(b)**3)**(1 / 3)
+                    a, b = a * size, b * size
+                    p = bone.tail_local - axis * radius * (1.28 - b * .69 - .065 * a*a)
+                    p += width * radius * (.605 * a * (1. + .04 * b))
                     hit, _, face, _ = surface.ray_cast(p + normal * .25, -normal, .5)
                     assert hit is not None, name
-                    verts.append(hit + normal * (.012 - .017 * r ** 3))
+                    verts.append(hit + normal * radius * (.027 - .044 * r**10))
+                    # Burnish the free edge and shade the cuticle in the
+                    # slip itself, without adding a raised rim to the mesh.
+                    edge = max(0., (b + .23 * a*a - .68) / .32)
+                    shade = 1. - .48 * r**7 + .72 * edge
+                    tints.append((*[c * shade for c in tone], 1.))
                     tri = [body.data.vertices[k] for k in body.data.polygons[face].vertices]
                     abc = [v.co for v in tri]
                     w = [((abc[i-2] - hit).cross(abc[i-1] - hit)).length for i in range(3)]
@@ -259,6 +272,9 @@ def sculpt():
             o.data = bpy.data.meshes.new(name + " | slip")
             o.data.from_pydata(verts, [], faces)
             o.data.materials.append(nails)
+            color = o.data.color_attributes.new(name="ArtColor", type="BYTE_COLOR", domain="POINT")
+            for item, tint in zip(color.data, tints):
+                item.color = tint
             for face in o.data.polygons:
                 face.use_smooth = True
             for i, blend in enumerate(skin):
@@ -356,8 +372,8 @@ def precision_grip(carry):
     # pads to kiss in Grab, or to surround a 0.30-radius sphere in Carry.
     center = Vector((.477, 1.354, .775) if carry else (.412, 1.386, .716))
     half_span = .318 if carry else .012
-    index = direction(133 if carry else 154, -.03)
-    thumb = direction(32 if carry else 23, -.12)
+    index = direction(119 if carry else 137, .045)
+    thumb = direction(32 if carry else 24, -.08)
     axis = (thumb - index).normalized()
     for digit, sign, pad, pole, twist in [
         ("Index", 1., index, Vector((.32, 1., -.20)), .05),
@@ -471,6 +487,26 @@ def animate():
     scene.frame_set(1)
 
 
+def verify_fingertips(name):
+    """The width and depth must taper even after the joints bend."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    surface = BVHTree.FromObject(body, deps)
+    for digit in ("Index", "Middle", "Ring", "Little", "Thumb"):
+        bone = rig.pose.bones[digit + "_2"]
+        for direction in (bone.x_axis, bone.z_axis):
+            last = math.inf
+            for t in (.35, .54, .70, .86):
+                origin = bone.head.lerp(bone.tail, t)
+                distances = [surface.ray_cast(origin, sign * direction)[3] for sign in (-1., 1.)]
+                assert None not in distances, f"{name}: open {digit} pad"
+                diameter = sum(distances)
+                assert diameter < last, f"{name}: {digit} widens toward the fingertip at {t}"
+                last = diameter
+        nail = bpy.data.objects["WizardHand_Nail_" + digit].evaluated_get(deps)
+        lift = max(surface.find_nearest(v.co)[3] for v in nail.data.vertices)
+        assert lift < .02 * bone.length, f"{name}: raised {digit} nail"
+
+
 def verify_grip(name, center):
     """Measure the posed skin. A bone-end distance alone misses a folded pad."""
     skin = body.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
@@ -508,6 +544,7 @@ def export():
     for name, entry in data["pose_contacts"].items():
         rig.animation_data.action = bpy.data.actions[name]
         scene.frame_set(1)
+        verify_fingertips(name)
         tip = rig.pose.bones["Index_2"].tail
         grip = name in ("Carry", "Grab")
         other = rig.pose.bones["Thumb_2"].tail if grip else tip

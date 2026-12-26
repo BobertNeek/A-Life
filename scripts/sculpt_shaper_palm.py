@@ -26,6 +26,39 @@ def sculpt(chains, step=.013):
         d = np.sqrt((dx - t*vx)**2 + (dy - t*vy)**2 + (dz - t*vz)**2)
         return d - (r0 + t * (r1 - r0))
 
+    def fingertip(field, joint, end, radius):
+        """Taper from the last knuckle into a pad with a flatter nail side."""
+        # Work in the distal bone's frame so the oblique thumb gets the
+        # same profile as the fingers. Only sample the box around this tip.
+        end = np.asarray(end)
+        axis = end - joint
+        axis /= np.linalg.norm(axis)
+        across = np.array([axis[2], 0., -axis[0]])
+        across /= np.linalg.norm(across)
+        lo = np.maximum(0, np.floor((end - 4 * radius - origin) / step).astype(int))
+        hi = np.ceil((end + 4 * radius - origin) / step).astype(int)
+        box = tuple(slice(i, j) for i, j in zip(lo, hi))
+        offsets = [v.ravel()[s].astype("f") - float(p) for v, s, p in zip((x, y, z), box, end)]
+        dx, dy, dz = np.ix_(*offsets)
+
+        def project(v):
+            return (float(v[0])*dx + float(v[1])*dy + float(v[2])*dz) / radius
+
+        u = -project(axis)  # distance back from the fingertip, in pad radii
+        side, back = project(across), project(np.cross(axis, across))
+        # The pulp sits below the bone. Round off the end lengthwise and
+        # let the width increase continuously toward the joint.
+        taper = np.clip(u / 2.55, 0., 1.)
+        width = .79 + .23 * taper
+        cap = np.maximum(0., 1. - (u + .035) / 1.245)
+        pad = np.sqrt((side / width)**2 + ((back + .045) / (width*1.055))**2 + cap**2) - 1.
+        # A gently arched dorsal plane seats the nail clear of the round end.
+        bed = .76 + .145 * (u - 1.1) - .33 * side**2
+        pad = -merge(-pad, bed - back, .105)
+        blend = np.clip((2.7 - u) / 1.25, 0., 1.)
+        field[box] += blend * blend * (3. - 2. * blend) * (radius * pad - field[box])
+        return field
+
     # Taper at the heel, follow the arch of the knuckles and flatten toward
     # the little finger. The concavity opens toward the palm (-Y).
     s = np.clip((z - .05) / 1.16, 0., 1.)
@@ -46,7 +79,7 @@ def sculpt(chains, step=.013):
     last = (b - .107 * axis).tolist()
     d = merge(d, capsule(base, mcp, .197, .15), .14)
     d = merge(d, capsule(mcp, ip, .146, .123), .064)
-    d = merge(d, capsule(ip, last, .121, .108), .036)
+    d = merge(d, fingertip(capsule(ip, last, .121, .108), ip, tip, .116), .036)
     # Blend a low web into the first metacarpal. It follows both bones when
     # the thumb opposes the index instead of splitting along a hard seam.
     d = merge(d, capsule([.342,.006,1.124], [.612,-.112,.981], .133, .096, .76), .108)
@@ -59,9 +92,13 @@ def sculpt(chains, step=.013):
                     / np.linalg.norm(end-root), -.18, 1. - .82 * radius / np.linalg.norm(end-root))
         cx, cy, cz = (root[i] + t * (end[i] - root[i]) for i in range(3))
         r = radius * (1. - .20*t + .059*np.exp(-((t-.44)/.071)**2)
-                      + .055*np.exp(-((t-.755)/.072)**2) + .047*np.exp(-((t-.895)/.068)**2))
-        spread = np.sqrt((x-cx)**2 + ((y-cy+.014*np.sin(t*np.pi)) / 1.11)**2 + (z-cz)**2) - r
-        fingers = merge(fingers, spread, .006)
+                      + .045*np.exp(-((t-.755)/.072)**2))
+        # Leave the middle pad full on the palm side. It compresses where
+        # the last joint bends and gives the tip a distinct starting plane.
+        cushion = .009 * np.exp(-((t - .59) / .12)**2)
+        cy -= .014 * np.sin(t*np.pi) + cushion
+        spread = np.sqrt((x-cx)**2 + ((y-cy) / (1.11 + cushion/radius))**2 + (z-cz)**2) - r
+        fingers = merge(fingers, fingertip(spread, p2, end, .855 * radius), .006)
         d = merge(d, capsule([root[0] * .73,.04,.675], [root[0],.04,root[2]-.043],
                              .10,.119,1.035), .096)
     d = merge(d, fingers, .113)
