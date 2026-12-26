@@ -1,6 +1,6 @@
 //! A milestone is visible only after a full publication, independent asset copy,
 //! validated reopen, and matching observations. Resume always starts a new run.
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 use alife_archive::LineageLibraryConfig;
 use alife_core::{ArchiveLearnedCapturePolicy, BrainActivityPolicyV1, BrainScaleTier, PolicyBackend};
@@ -8,7 +8,7 @@ use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::PortableSaveFile;
 use serde_json::{json, Value};
 
-use super::{check, drain, hash, observation::Observations, write_json, Result};
+use super::{check, drain, hash, observation::Observations, validate_founders, write_json, Result};
 use crate::{AppShellLaunchConfig, GpuDurableSaveManifest, GpuLiveBrainRuntime};
 
 const SCHEMA: &str = "qualia.world_epoch.snapshot.v1";
@@ -100,6 +100,11 @@ pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observat
         }));
     }
     write_json(&partial.join("observations.json"), observations)?;
+    let run_bytes = fs::read(output.join("run.json"))?;
+    let mut run_copy = fs::File::create_new(partial.join("run.json"))?;
+    run_copy.write_all(&run_bytes)?;
+    run_copy.sync_all()?;
+    drop(run_copy);
     write_json(
         &partial.join("candidates.json"),
         &json!({
@@ -113,7 +118,7 @@ pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observat
         "exact_residents": exact.creatures.len(), "asset_entries": exact.assets.entries.len(),
         "save_blake3": hash(&path)?, "observations_blake3": hash(&partial.join("observations.json"))?,
         "candidates_blake3": hash(&partial.join("candidates.json"))?,
-        "run_blake3": hash(&output.join("run.json"))?,
+        "run_blake3": blake3::hash(&run_bytes).to_hex().to_string(),
     });
     write_json(&partial.join("receipt.json"), &receipt)?;
     fs::rename(partial, complete)?;
@@ -121,7 +126,7 @@ pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observat
     Ok(())
 }
 
-pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveBrainRuntime, Observations)> {
+fn read_snapshot(source: &Path) -> Result<(Observations, PortableSaveFile, Value)> {
     let receipt: Value = serde_json::from_slice(&fs::read(source.join("receipt.json"))?)?;
     check(receipt["schema"] == SCHEMA && receipt["snapshot_reopened"] == true, "not a published World Epoch snapshot")?;
     for file in ["save", "observations", "candidates"] {
@@ -130,13 +135,60 @@ pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveB
             "snapshot digest mismatch",
         )?;
     }
+    let mut run_path = source.join("run.json");
+    if !run_path.try_exists()? {
+        // The first runner wrote one shared run record in the seed directory.
+        run_path = source.parent().ok_or("missing source directory")?.join("run.json");
+    }
+    check(receipt["run_blake3"] == hash(&run_path)?, "run record digest mismatch")?;
+    let run: Value = serde_json::from_slice(&fs::read(run_path)?)?;
     let observations: Observations = serde_json::from_slice(&fs::read(source.join("observations.json"))?)?;
-    check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
+    check(
+        run["schema"] == "qualia.world_epoch.run.v1"
+            && run["seed"] == observations.seed
+            && run["selection"] == "CertifiedStandard2048"
+            && run["germline"] == crate::CERTIFIED_N2048_CANDIDATE_ID
+            && run["source_checkpoint_sha256"] == crate::CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256
+            && run["authority"] == "Gameplay"
+            && run["activity_policy"] == "production_v2"
+            && run["spontaneous_mutations"] == true
+            && run["organ_aging"] == true
+            && run["teacher"] == false
+            && run["player_input"] == false
+            && run["promotion"] == false,
+        "source run did not observe a certified colony",
+    )?;
     let assets = source.join("assets");
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(source.join("save.json"), &assets)?;
     check(manifest.load_sleep_transaction_journal(&loaded)?.entries.is_empty(), "snapshot has a later sleep journal")?;
     let save = &loaded.save;
     match_population(save, &observations)?;
+    let world = save.restore_headless_world()?;
+    if observations.tick == 0 {
+        validate_founders(&world)?;
+    }
+    observations.match_world(&world)?;
+    check(
+        observations.summary(&world) == receipt["summary"]
+            && receipt["exact_residents"] == save.creatures.len()
+            && receipt["asset_entries"] == save.assets.entries.len(),
+        "snapshot summary or inventory changed",
+    )?;
+    Ok((observations, loaded.save, receipt))
+}
+
+/// Reopen a published snapshot using the production loader without creating a
+/// GPU session or changing the save, archive, or observation history.
+pub fn verify_snapshot(source: &Path) -> Result<Value> {
+    let (_, _, receipt) = read_snapshot(source)?;
+    Ok(receipt)
+}
+
+pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveBrainRuntime, Observations)> {
+    let (observations, save, receipt) = read_snapshot(source)?;
+    check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
+    let assets = source.join("assets");
+    let save = &save;
     copy_assets(save, &assets, work)?;
     let launch = AppShellLaunchConfig {
         fixture_root: work.to_owned(),

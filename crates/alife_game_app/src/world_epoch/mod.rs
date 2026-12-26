@@ -3,6 +3,8 @@
 mod observation;
 mod snapshot;
 
+pub use snapshot::verify_snapshot;
+
 use std::{
     fs,
     io::Write,
@@ -127,34 +129,39 @@ fn create(seed: u64, work: &Path) -> Result<(GpuLiveBrainRuntime, Observations)>
     Ok((runtime, observations))
 }
 
-// Hold the world clock while completing already requested durable writes.
-// A failed or stalled tick must never be attempted twice.
-fn wait_for_publication(start: Instant, runtime: &GpuLiveBrainRuntime) -> Result<()> {
-    if runtime.persistence_failed_for_shutdown() || start.elapsed() >= Duration::from_secs(180) {
-        return Err(format!(
-            "persistence failed or stalled at {}: {}",
-            runtime.world().tick().raw(),
-            runtime.persistence_shutdown_diagnostics()
-        )
-        .into());
+// Large exact checkpoints can remain in the same stage while writing assets
+// for many residents. Only the production writer can declare a failed write.
+fn wait_for_publication(last_log: &mut Instant, runtime: &GpuLiveBrainRuntime) -> Result<()> {
+    if runtime.persistence_failed_for_shutdown() {
+        return Err(runtime.persistence_shutdown_diagnostics().into());
+    }
+    if last_log.elapsed() >= Duration::from_secs(60) {
+        println!(
+            "{}",
+            json!({
+                "publication_hold_tick": runtime.world().tick().raw(),
+                "persistence": runtime.persistence_shutdown_diagnostics(),
+            })
+        );
+        *last_log = Instant::now();
     }
     std::thread::sleep(Duration::from_millis(2));
     Ok(())
 }
 
 fn drain(runtime: &mut GpuLiveBrainRuntime) -> Result<()> {
-    let start = Instant::now();
+    let mut last_log = Instant::now();
     while !runtime.persistence_idle_for_shutdown() {
         runtime.poll_persistence_for_shutdown()?;
         if !runtime.persistence_idle_for_shutdown() {
-            wait_for_publication(start, runtime)?;
+            wait_for_publication(&mut last_log, runtime)?;
         }
     }
     Ok(())
 }
 
 fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations) -> Result<()> {
-    let start = Instant::now();
+    let mut last_log = Instant::now();
     loop {
         match runtime.tick_outcome()? {
             GpuLiveTickOutcome::Progressed(rows) => {
@@ -164,7 +171,7 @@ fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations) -
             }
             GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending) => {
                 check(runtime.world().tick().raw() == observations.tick, "world advanced on publication hold")?;
-                wait_for_publication(start, runtime)?;
+                wait_for_publication(&mut last_log, runtime)?;
             }
             GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointFailed) => {
                 return Err(runtime.persistence_shutdown_diagnostics().into());
@@ -288,6 +295,10 @@ mod tests {
         fs::write(path.join("observations.json"), "{\"tick\":42}").unwrap();
         let error = snapshot::resume(path, &path.join("work"), 100).err().unwrap();
         assert_eq!(error.to_string(), "snapshot digest mismatch");
+        fs::write(path.join("observations.json"), "{}").unwrap();
+        fs::write(path.join("run.json"), "{}").unwrap();
+        let error = verify_snapshot(path).unwrap_err();
+        assert_eq!(error.to_string(), "run record digest mismatch");
         assert!(!path.join("work").exists());
     }
 

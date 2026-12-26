@@ -17,7 +17,10 @@ $env:TEMP = $env:TMP = 'E:\Dev\tmp'
 $env:CARGO_TARGET_DIR = 'E:\Dev\cargo-target\qualia-night-epoch'
 $env:QUALIA_EPOCH_REVISION = git rev-parse HEAD
 cargo build --locked -j 2 --release -p alife_game_app --features world-epoch --bin world_epoch
-$exe = Join-Path $env:CARGO_TARGET_DIR 'release\world_epoch.exe'
+$bin = New-Item -ItemType Directory -Path "D:\Qualia-Runs\bin\$env:QUALIA_EPOCH_REVISION"
+$exe = Join-Path $bin.FullName 'world_epoch.exe'
+Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\world_epoch.exe') -Destination $exe
+Get-FileHash -LiteralPath $exe
 python -B scripts/run_world_epoch.py --binary $exe --output D:\Qualia-Runs\epoch-a --until 18000 --every 3000
 ```
 
@@ -45,6 +48,7 @@ frontend, worker scheduling test, hardware speed claim or human interaction.
 ## Resume and recover
 
 ```powershell
+& $exe verify D:\Qualia-Runs\epoch-a\seed-21419\00018000
 python -B scripts/run_world_epoch.py --binary $exe --resume D:\Qualia-Runs\epoch-a --output D:\Qualia-Runs\epoch-b --until 72000 --every 6000
 & $exe resume D:\Qualia-Runs\epoch-a\seed-21419\00018000 D:\Qualia-Runs\recovery-21419 24000 3000
 ```
@@ -53,19 +57,23 @@ Ticks are absolute. Each invocation needs a **new** destination. A cohort resume
 requires observed outcomes for every source seed. To recover from a failed run,
 point the single-world command at its last complete numbered directory. Preserve
 the failed directory, its log and the preceding source run. A publication hold
-does not consume a tick. A runtime error, inconsistent receipt or 180 seconds
-without publication progress ends that attempt. An error may follow a committed
-action. Never retry that tick against the failed session.
+does not consume a tick. The host logs pending work every minute and waits for
+the production writer to finish or report failure. A runtime error or inconsistent
+receipt ends that attempt. An error may follow a committed action. Never retry
+that tick against the failed session.
 
 Each numbered directory contains a complete `save.json` **and the sibling
-authority files**, `assets/`, `observations.json`, `candidates.json` and
-`receipt.json`. Keep them together. Partial publications have a separate name.
+authority files**, `assets/`, `run.json`, `observations.json`, `candidates.json`
+and `receipt.json`. Keep them together. Early snapshots share `run.json` in the
+parent directory. Partial publications have a separate name.
 The runner drains pending writes at fixed boundaries without advancing the clock,
 captures all residents, validates and copies only referenced assets, reopens the
 production manifest and compares the exact save. The receipt binds the public save
-file and observation files by BLAKE3. The production loader verifies the authority
+file, run provenance and observation files by BLAKE3. The production loader verifies the authority
 artifacts and referenced assets. Hashes detect drift and do not authenticate an
-untrusted source.
+untrusted source. The `verify` command repeats these checks and reconstructs the
+world and inventory without starting a GPU session. Resume runs the same checks
+before copying a single asset.
 
 A new process can resume the verified snapshot in a separate writable directory.
 It restores the gameplay GPU, checks tick, population, biological state, passive

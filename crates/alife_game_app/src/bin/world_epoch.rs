@@ -1,10 +1,11 @@
 //! Run one unattended, GPU-authoritative sanctuary, isolated from player profiles.
 use std::path::PathBuf;
 
-use alife_game_app::world_epoch::{run, Start};
+use alife_game_app::world_epoch::{run, verify_snapshot, Start};
 
 const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every>\n\
-                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every>";
+                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every>\n\
+                     world_epoch verify <snapshot-directory>";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -12,7 +13,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{USAGE}");
         return Ok(());
     }
-    let [mode, source, destination, until, interval] = args.as_slice() else {
+    std::thread::Builder::new()
+        .name("world-epoch".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || execute(&args).map_err(|err| err.to_string()))?
+        .join()
+        .map_err(|_| "world epoch worker panicked")??;
+    Ok(())
+}
+
+fn execute(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if let [mode, source] = args {
+        if mode == "verify" {
+            println!("{}", verify_snapshot(std::path::Path::new(source))?);
+            return Ok(());
+        }
+    }
+    let [mode, source, destination, until, interval] = args else {
         return Err(USAGE.into());
     };
     let number = |s: &std::ffi::OsString| -> Result<u64, &'static str> {
@@ -24,11 +41,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err(USAGE.into()),
     };
     let (output, until, interval) = (PathBuf::from(destination), number(until)?, number(interval)?);
-    std::thread::Builder::new()
-        .name("world-epoch".into())
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || run(start, &output, until, interval).map_err(|err| err.to_string()))?
-        .join()
-        .map_err(|_| "world epoch worker panicked")??;
-    Ok(())
+    run(start, &output, until, interval)
 }
