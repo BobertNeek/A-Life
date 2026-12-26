@@ -1,0 +1,115 @@
+"""Run named, unscored New Game colonies serially on the required gameplay GPU."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write(path: Path, data: dict) -> None:
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+
+
+def digest(binary: Path) -> str:
+    with binary.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify(directory: Path, seed: int, until: int) -> dict:
+    run = read(directory / "run.json")
+    outcome = read(directory / "result.json")
+    tick = outcome["tick"]
+    checkpoint = directory / f"{tick:08d}"
+    receipt = read(checkpoint / "receipt.json")
+    candidates = read(checkpoint / "candidates.json")
+    observations = read(checkpoint / "observations.json")
+    archive = read(directory / "archive.json")
+    if not (run["seed"] == outcome["seed"] == observations["seed"] == candidates["seed"] == seed
+            and run["until_tick"] == until and run["start_tick"] < tick <= until
+            and (tick == until or outcome["extinct"])
+            and tick == candidates["tick"] == observations["tick"]
+            and receipt["snapshot_reopened"] and receipt["summary"] == outcome
+            and run["selection"] == "CertifiedStandard2048" and run["activity_policy"] == "production_v2"
+            and run["authority"] == "Gameplay" and run["organ_aging"] and run["spontaneous_mutations"]
+            and not any(run[k] for k in ("teacher", "player_input", "promotion"))
+            and run["benchmark_score"] is None):
+        raise ValueError("wrong session, horizon or snapshot")
+    lives = list(observations["lives"].values())
+    living = {row["id"] for row in lives if row["death_tick"] is None}
+    deaths_here = sum(row["death_tick"] is not None and row["death_tick"] > run["start_tick"] for row in lives)
+    ids = [row["organism_id"] for row in candidates["living_adults"]]
+    if not (len(living) == outcome["alive"] == receipt["exact_residents"]
+            and len(lives) == 4 + outcome["hatches"] == len(living) + outcome["deaths"]
+            and outcome["eggs_laid"] == outcome["eggs"] + outcome["hatches"] + outcome["unhatched_losses"]
+            and deaths_here == archive["verified_deaths"]
+            and len(archive["admissions"]) == len(living) + deaths_here
+            and receipt["archive_manifests_this_run"] == len(living) + 2 * deaths_here
+            and sorted(ids) == sorted(outcome["candidates"]) and living.issuperset(ids)
+            and not candidates["promotion_performed"] and candidates["review_only"]
+            and (checkpoint / "save.json").is_file() and (checkpoint / "assets").is_dir()):
+        raise ValueError("population, candidate, archive or egg accounting mismatch")
+    return {"status": "extinct" if outcome["extinct"] else "observed", "outcome": outcome,
+            "snapshot": str(checkpoint), "archive": str(directory / run["archive"])}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="new cohort directory")
+    parser.add_argument("--until", type=int, default=18000, help="absolute ending world tick")
+    parser.add_argument("--every", type=int, default=3000, help="exact snapshot interval")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--seeds", nargs="+", type=int, help="named research seeds, never blind qualification seeds")
+    start.add_argument("--resume", type=Path, help="previous cohort directory with verified outcomes")
+    args = parser.parse_args()
+    if args.every < 1 or args.until < 1:
+        parser.error("positive interval and tick required")
+    binary = args.binary.resolve(strict=True)
+    output = args.output.resolve()
+    previous = read(args.resume / "cohort.json")["worlds"] if args.resume else None
+    seeds = [int(seed) for seed in previous] if previous is not None else (args.seeds or [21419, 53047, 240910])
+    if not seeds or len(set(seeds)) != len(seeds) or min(seeds) < 1:
+        parser.error("choose unique positive seeds")
+    commands = {}
+    for seed in seeds:
+        source = ["new", str(seed)]
+        if previous is not None:
+            entry = previous[str(seed)]
+            if entry["status"] != "observed" or entry["outcome"]["tick"] >= args.until:
+                parser.error(f"cannot continue seed {seed} to tick {args.until}")
+            source = ["resume", entry["snapshot"]]
+        commands[seed] = [str(binary), *source, str(output / f"seed-{seed}"), str(args.until), str(args.every)]
+    output.mkdir(parents=True)
+    sha = digest(binary)
+    write(output / "plan.json", {"executable_sha256": sha, "commands": commands})
+    worlds = {}
+    for seed, command in commands.items():
+        print(f"Starting seed {seed} through tick {args.until}", flush=True)
+        try:
+            if digest(binary) != sha:
+                raise ValueError("executable changed during cohort")
+            with (output / f"seed-{seed}.log").open("xb") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
+                               env={**os.environ, "ALIFE_SLM_PRIOR": "off"},
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            worlds[seed] = verify(output / f"seed-{seed}", seed, args.until)
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            worlds[seed] = {"status": "failed", "error": str(error)}
+        print(json.dumps(worlds[seed]), flush=True)
+    write(output / "cohort.json", {"executable_sha256": sha, "worlds": worlds})
+    return int(any(w["status"] == "failed" for w in worlds.values()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

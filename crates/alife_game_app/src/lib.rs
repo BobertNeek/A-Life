@@ -190,6 +190,9 @@ mod gpu_live_runtime;
 #[cfg(feature = "gpu-runtime")]
 pub use gpu_live_runtime::*;
 
+#[cfg(feature = "world-epoch")]
+pub mod world_epoch;
+
 #[cfg(feature = "gpu-runtime")]
 mod gpu_evidence;
 #[cfg(feature = "gpu-runtime")]

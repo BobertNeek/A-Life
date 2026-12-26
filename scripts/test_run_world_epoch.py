@@ -1,0 +1,70 @@
+"""Test World Epoch inventory and failure handling without starting a GPU."""
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import run_world_epoch as epoch
+
+
+class EpochTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_batch_records_all_failures_and_never_reuses_output(self):
+        binary = self.root / "world_epoch"
+        binary.write_bytes(b"test only")
+        destination = self.root / "cohort"
+        args = ["run_world_epoch", "--binary", str(binary), "--output", str(destination)]
+        with patch("sys.argv", args), patch("builtins.print"), patch.object(
+            subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")
+        ) as invoke:
+            self.assertEqual(epoch.main(), 1)
+            self.assertEqual(invoke.call_count, 3)
+            with self.assertRaises(FileExistsError):
+                epoch.main()
+            self.assertEqual(invoke.call_count, 3)
+        worlds = epoch.read(destination / "cohort.json")["worlds"]
+        self.assertEqual(list(worlds), ["21419", "53047", "240910"])
+        self.assertTrue(all(w["status"] == "failed" for w in worlds.values()))
+
+    def test_unhatched_losses_and_old_deaths_are_not_births_or_new_retirements(self):
+        root = self.root
+        checkpoint = root / "00018000"
+        (checkpoint / "assets").mkdir(parents=True)
+        (checkpoint / "save.json").touch()
+        run = dict(seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
+                   activity_policy="production_v2", authority="Gameplay", organ_aging=True,
+                   spontaneous_mutations=True, teacher=False, player_input=False, promotion=False,
+                   benchmark_score=None, archive="work/.active.lineage")
+        result = dict(seed=41, tick=18000, alive=3, deaths=2, hatches=1, eggs=3, eggs_laid=5,
+                      unhatched_losses=1, candidates=[2], extinct=False)
+        lives = {str(i): {"id": i, "death_tick": death}
+                 for i, death in enumerate([6000, None, 15000, None, None], 1)}
+        epoch.write(root / "run.json", run)
+        epoch.write(root / "result.json", result)
+        epoch.write(root / "archive.json", dict(verified_deaths=1, admissions={str(i): "" for i in range(2, 6)}))
+        epoch.write(checkpoint / "receipt.json", dict(summary=result, snapshot_reopened=True,
+                                                       exact_residents=3, archive_manifests_this_run=5))
+        epoch.write(checkpoint / "observations.json", dict(seed=41, tick=18000, lives=lives))
+        epoch.write(checkpoint / "candidates.json", dict(seed=41, tick=18000, living_adults=[{"organism_id": 2}],
+                                                          promotion_performed=False, review_only=True))
+        self.assertEqual(epoch.verify(root, 41, 18000)["status"], "observed")
+        for invalid in (dict(spontaneous_mutations=False), dict(teacher=True), dict(authority="Training")):
+            (root / "run.json").write_text(json.dumps({**run, **invalid}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                epoch.verify(root, 41, 18000)
+        (root / "run.json").write_text(json.dumps(run), encoding="utf-8")
+        lives["2"]["death_tick"], lives["3"]["death_tick"] = 15000, None
+        (checkpoint / "observations.json").write_text(json.dumps(dict(seed=41, tick=18000, lives=lives)), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            epoch.verify(root, 41, 18000)
+
+
+if __name__ == "__main__":
+    unittest.main()

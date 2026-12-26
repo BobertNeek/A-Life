@@ -56,6 +56,11 @@ path = "src/bin/generational_survivor_eval.rs"
 required-features = ["foundation-training"]
 
 [[bin]]
+name = "world_epoch"
+path = "src/bin/world_epoch.rs"
+required-features = ["world-epoch"]
+
+[[bin]]
 name = "qualia_v3_stage"
 path = "src/bin/qualia_v3_stage.rs"
 required-features = ["hot-weight-workbench"]
@@ -116,6 +121,7 @@ windows-sys = { version = "0.61.2", optional = true, features = [
 ] }
 
 [features]
+world-epoch = ["gpu-runtime"]
 hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]
 default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.

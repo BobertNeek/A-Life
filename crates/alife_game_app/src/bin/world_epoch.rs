@@ -1,0 +1,34 @@
+//! Run one unattended, GPU-authoritative sanctuary, isolated from player profiles.
+use std::path::PathBuf;
+
+use alife_game_app::world_epoch::{run, Start};
+
+const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every>\n\
+                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every>";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let [mode, source, destination, until, interval] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let number = |s: &std::ffi::OsString| -> Result<u64, &'static str> {
+        s.to_str().and_then(|n| n.parse::<u64>().ok()).filter(|&n| n != 0).ok_or(USAGE)
+    };
+    let start = match mode.to_str() {
+        Some("new") => Start::New(number(source)?),
+        Some("resume") => Start::Resume(PathBuf::from(source)),
+        _ => return Err(USAGE.into()),
+    };
+    let (output, until, interval) = (PathBuf::from(destination), number(until)?, number(interval)?);
+    std::thread::Builder::new()
+        .name("world-epoch".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || run(start, &output, until, interval).map_err(|err| err.to_string()))?
+        .join()
+        .map_err(|_| "world epoch worker panicked")??;
+    Ok(())
+}
