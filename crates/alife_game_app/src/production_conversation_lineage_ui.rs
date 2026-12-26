@@ -55,9 +55,9 @@ use crate::{
         ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
     },
     speech_presentation::{
-        extract_persisted_novel_bindings, merge_novel_tokens, resolve_addressed_player_speech,
-        trusted_bindings_for_save, validate_creature_receipt, CreatureSpeechPresentationBuffer,
-        NarrationDisplayFrequency,
+        creature_speech_request, emit_bound_player_speech, extract_persisted_novel_bindings,
+        resolve_addressed_player_speech, trusted_bindings_for_save, validate_creature_receipt,
+        CreatureSpeechPresentationBuffer, NarrationDisplayFrequency,
     },
     BevyEntityMap, Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
     Fvr05ProductionUxStateResource, GameAppShellError, GpuLiveBrainRuntime, ProductionVoxelLaunchSummary,
@@ -104,10 +104,9 @@ enum SpeechTranslationJobContext {
         runtime_identity: SpeechRuntimeIdentity,
     },
     Creature {
-        utterance_id: UtteranceId,
         speaker_id: Option<OrganismId>,
         emitted_tick: Tick,
-        tokens: Vec<LanguageTokenId>,
+        request: SpeechTranslationRequest,
         runtime_identity: SpeechRuntimeIdentity,
     },
 }
@@ -115,7 +114,7 @@ impl SpeechTranslationJobContext {
     const fn key(&self) -> SpeechTranslationJobKey {
         match self {
             Self::Player { .. } => SpeechTranslationJobKey::Player,
-            Self::Creature { utterance_id, .. } => SpeechTranslationJobKey::Creature(*utterance_id),
+            Self::Creature { request, .. } => SpeechTranslationJobKey::Creature(request.utterance_id),
         }
     }
     const fn runtime_identity(&self) -> &SpeechRuntimeIdentity {
@@ -1692,11 +1691,11 @@ fn complete_player_speech(
     warning: Option<String>,
     now_secs: f32,
 ) -> Result<(), GameAppShellError> {
-    let audible = rt.emit_player_tokens(addressee, pos, receipt.literal_tokens.clone())?;
-    receipt.utterance_id = audible.utterance_id;
-    receipt.validate_contract()?;
     let reserved_mask = rt.reserved_learned_alias_token_mask();
-    if merge_novel_tokens(&mut state.bindings, &receipt.novel_tokens, reserved_mask) {
+    let audible = emit_bound_player_speech(&mut state.bindings, &mut receipt, addressee, reserved_mask, |tokens| {
+        rt.emit_player_tokens(addressee, pos, tokens)
+    })?;
+    if !receipt.novel_tokens.is_empty() {
         let save_id = rt.live_save_authority_view().ok().map(|a| a.save_id).or_else(|| state.active_save_id.clone());
         if let (Some(ux), Some(save_id)) = (ux, save_id) {
             ux.persist_speech_word_bindings(&save_id, &extract_persisted_novel_bindings(&state.bindings));
@@ -1818,12 +1817,8 @@ fn refresh_creature_speech_receipt(
         state.presentation.ingest_world_utterances(&utterances, now_secs, state.narration, selected, is_alive);
     state.creature_utterance_active = !state.presentation.active_bubbles().is_empty();
     for u in accepted {
-        let req = match SpeechTranslationRequest::try_new(
-            u.utterance_id,
-            u.addressee,
-            SpeechTranslationInput::CreatureTokens { tokens: u.tokens.clone() },
-            state.bindings.clone(),
-        ) {
+        let ledger = u.speaker_id.and_then(|id| runtime.runtime.speech_grounding_for_presentation(id));
+        let req = match creature_speech_request(&u, &state.bindings, ledger) {
             Ok(r) => r,
             Err(e) => {
                 state.status = format!("Creature speech translation failed: {e}");
@@ -1833,7 +1828,7 @@ fn refresh_creature_speech_receipt(
         // Immediately attach bounded unaided rendering so the reply is readable even before/without SLM.
         match translate_speech_unaided(&req) {
             Ok(r) => {
-                if validate_creature_receipt(&r, u.utterance_id, &u.tokens, &state.bindings).is_ok() {
+                if validate_creature_receipt(&r, u.utterance_id, &u.tokens, &req.known_bindings).is_ok() {
                     record_creature_receipt(
                         state,
                         u.speaker_id,
@@ -1858,10 +1853,9 @@ fn refresh_creature_speech_receipt(
                 }
             };
             let ctx = SpeechTranslationJobContext::Creature {
-                utterance_id: u.utterance_id,
                 speaker_id: u.speaker_id,
                 emitted_tick: u.emitted_tick,
-                tokens: u.tokens,
+                request: req.clone(),
                 runtime_identity,
             };
             match worker.start_with_reserved_mask(&req, 0, ctx) {
@@ -1909,11 +1903,12 @@ fn poll_speech_translation_worker(
                     state.status = format!("Player speech failed after translation: {e}");
                 }
             }
-            (
-                SpeechTranslationJobContext::Creature { utterance_id, speaker_id, emitted_tick, tokens, .. },
-                Ok((r, w)),
-            ) => {
-                if let Err(err) = validate_creature_receipt(&r, utterance_id, &tokens, &state.bindings) {
+            (SpeechTranslationJobContext::Creature { speaker_id, emitted_tick, request, .. }, Ok((r, w))) => {
+                // Validate against the words the speaker knew at emission, even
+                // if the world learned a new spelling while the worker ran.
+                let utterance_id = request.utterance_id;
+                let tokens = request.raw_tokens();
+                if let Err(err) = validate_creature_receipt(&r, utterance_id, &tokens, &request.known_bindings) {
                     state.status = format!("Rejected untrusted creature speech translation: {err}");
                     continue;
                 }

@@ -210,6 +210,64 @@ fn worker_panic_is_reported_as_failure_without_losing_its_context() {
 }
 
 #[test]
+fn a_delayed_gloss_cannot_borrow_another_speakers_word_or_reappear_after_reload() {
+    let alias = LanguageTokenId::new(181).unwrap();
+    let mut bindings = alife_core::creature_english_vocabulary_bindings();
+    bindings.push(SurfaceTokenBinding::try_new("glimmer", alias).unwrap());
+    let speaker = OrganismId(2);
+    let utterance = alife_world::AudibleUtterance::from_creature(
+        UtteranceId::new(11).unwrap(),
+        speaker,
+        None,
+        Vec3f::ZERO,
+        alife_core::SpeechMotorPayload::try_new(
+            alife_core::SpeechActKind::Declare,
+            vec![alias],
+            alife_core::Confidence::new(0.9).unwrap(),
+        )
+        .unwrap(),
+        Tick::new(10),
+    )
+    .unwrap();
+    let request = creature_speech_request(&utterance, &bindings, Some(&Default::default())).unwrap();
+    assert!(request.known_bindings.is_empty());
+    let SpeechTranslationJobContext::Player { runtime_identity, .. } = synthetic_context("personal", None, Vec3f::ZERO)
+    else {
+        unreachable!()
+    };
+    let context = SpeechTranslationJobContext::Creature {
+        speaker_id: Some(speaker),
+        emitted_tick: utterance.emitted_tick,
+        request: request.clone(),
+        runtime_identity,
+    };
+    let mut worker = ProductionSpeechTranslationWorker::default();
+    let (mut gate, observed) = install_synthetic(&mut worker, false);
+    assert!(worker.start(&request, context).unwrap());
+    assert_eq!(observed.recv_timeout(WAIT_LIMIT).unwrap(), request);
+    let mut buffer = CreatureSpeechPresentationBuffer::default();
+    buffer.reset_for_reload(std::slice::from_ref(&utterance));
+    gate.release();
+    let completion = wait_completion(&mut worker);
+    let SpeechTranslationJobContext::Creature { request, .. } = completion.context else { unreachable!() };
+    let (receipt, _) = completion.result.unwrap();
+    assert!(receipt.uncertain);
+    assert!(!receipt.rendered_text.contains("glimmer"));
+    validate_creature_receipt(&receipt, request.utterance_id, &utterance.tokens, &request.known_bindings).unwrap();
+    assert!(!buffer.attach_receipt(
+        speaker,
+        request.utterance_id,
+        utterance.emitted_tick,
+        utterance.tokens,
+        receipt,
+        1.0,
+        true,
+        true,
+    ));
+    assert!(buffer.active_bubbles().is_empty());
+}
+
+#[test]
 fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_english() {
     let creature_req = SpeechTranslationRequest::try_new(
         UtteranceId::new(9).unwrap(),
@@ -224,10 +282,9 @@ fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_e
         unreachable!()
     };
     let creature_ctx = SpeechTranslationJobContext::Creature {
-        utterance_id: UtteranceId::new(9).unwrap(),
         speaker_id: Some(OrganismId(1)),
         emitted_tick: Tick::new(1),
-        tokens: vec![LanguageTokenId::new(1).unwrap()],
+        request: creature_req.clone(),
         runtime_identity,
     };
     let mut worker = ProductionSpeechTranslationWorker::default();

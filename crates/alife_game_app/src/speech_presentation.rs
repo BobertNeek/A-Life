@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use alife_core::{
-    creature_english_vocabulary_bindings, LanguageCodebookV1, LanguageTokenId, NovelLanguageToken, OrganismId,
-    SpeechActKind, SpeechTranslationReceipt, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Validate,
-    CREATURE_ENGLISH_VOCABULARY_V2, SPEECH_TRANSLATION_MAX_BINDINGS,
+    creature_english_vocabulary_bindings, LanguageCodebookV1, LanguageGroundingLedger, LanguageTokenId,
+    NovelLanguageToken, OrganismId, ScaffoldContractError, SpeechActKind, SpeechTranslationInput,
+    SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind,
+    Validate, CREATURE_ENGLISH_VOCABULARY_V2, SPEECH_TRANSLATION_MAX_BINDINGS,
 };
 use alife_world::{AudibleUtterance, HeadlessWorld, WorldObjectKind};
 
@@ -152,35 +153,83 @@ pub(crate) fn extract_persisted_novel_bindings(bindings: &[SurfaceTokenBinding])
     out
 }
 
-/// Safely merges newly allocated novel tokens from a validated player translation receipt into
-/// `bindings`, refusing to overwrite or reuse any bound or reserved learned token ID.
-pub(crate) fn merge_novel_tokens(
-    bindings: &mut Vec<SurfaceTokenBinding>,
+/// Stage the entire phrase against the current dictionary. A worker may have
+/// translated it before another utterance or a new grounding claimed a slot.
+fn stage_novel_tokens(
+    bindings: &[SurfaceTokenBinding],
     novel_tokens: &[NovelLanguageToken],
     reserved_learned_mask: u64,
-) -> bool {
-    let mut changed = false;
+) -> Result<Vec<SurfaceTokenBinding>, ScaffoldContractError> {
+    let mut pending = Vec::with_capacity(novel_tokens.len());
     for novel in novel_tokens {
-        if bindings.len() >= SPEECH_TRANSLATION_MAX_BINDINGS {
-            break;
+        let candidate = SurfaceTokenBinding::try_new(&novel.surface, novel.token)?;
+        if bindings.len() + pending.len() >= SPEECH_TRANSLATION_MAX_BINDINGS
+            || !is_novel_alias_token(novel.token)
+            || reserved_learned_mask & (1_u64 << (novel.token.raw() - 129)) != 0
+            || bindings.iter().chain(&pending).any(|b| b.token == candidate.token || b.surface == candidate.surface)
+        {
+            return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
-        if !is_novel_alias_token(novel.token) {
-            continue;
-        }
-        let bit = 1_u64 << (novel.token.raw() - 129);
-        if reserved_learned_mask & bit != 0 {
-            continue;
-        }
-        let Ok(candidate) = SurfaceTokenBinding::try_new(&novel.surface, novel.token) else {
-            continue;
-        };
-        if bindings.iter().any(|b| b.token == candidate.token || b.surface == candidate.surface) {
-            continue;
-        }
-        bindings.push(candidate);
-        changed = true;
+        pending.push(candidate);
     }
-    changed
+    validate_persisted_novel_bindings(&pending).map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    Ok(pending)
+}
+
+/// No world emission on a stale translation, no dictionary change on a failed emission.
+pub(crate) fn emit_bound_player_speech(
+    bindings: &mut Vec<SurfaceTokenBinding>,
+    receipt: &mut SpeechTranslationReceipt,
+    addressee: Option<OrganismId>,
+    reserved_learned_mask: u64,
+    emit: impl FnOnce(Vec<LanguageTokenId>) -> Result<AudibleUtterance, crate::GameAppShellError>,
+) -> Result<AudibleUtterance, crate::GameAppShellError> {
+    receipt.validate_contract()?;
+    let pending = stage_novel_tokens(bindings, &receipt.novel_tokens, reserved_learned_mask)?;
+    if receipt.addressee != addressee
+        || receipt.literal_tokens.iter().any(|token| !bindings.iter().chain(&pending).any(|b| b.token == *token))
+    {
+        return Err(ScaffoldContractError::InvalidPerceptionFrame.into());
+    }
+    let audible = emit(receipt.literal_tokens.clone())?;
+    receipt.utterance_id = audible.utterance_id;
+    bindings.extend(pending);
+    Ok(audible)
+}
+
+/// Canonical words are surface conventions. A save's spelling for a learned
+/// code can only gloss a speaker's own earlier, sealed exposure to that code.
+pub(crate) fn creature_speech_request(
+    utterance: &AudibleUtterance,
+    bindings: &[SurfaceTokenBinding],
+    ledger: Option<&LanguageGroundingLedger>,
+) -> Result<SpeechTranslationRequest, ScaffoldContractError> {
+    let speaker = utterance.speaker_id.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+    if utterance.source_kind != UtteranceSourceKind::Creature {
+        return Err(ScaffoldContractError::InvalidPerceptionFrame);
+    }
+    let known = bindings
+        .iter()
+        .filter(|b| utterance.tokens.contains(&b.token))
+        .filter(|b| {
+            !is_novel_alias_token(b.token)
+                || ledger.is_some_and(|ledger| {
+                    ledger.utterance_receipts_v2().iter().any(|r| {
+                        r.organism_id == speaker
+                            && r.token == b.token
+                            && r.utterance_id != utterance.utterance_id
+                            && r.outcome_tick <= utterance.emitted_tick
+                    })
+                })
+        })
+        .cloned()
+        .collect();
+    SpeechTranslationRequest::try_new(
+        utterance.utterance_id,
+        utterance.addressee,
+        SpeechTranslationInput::CreatureTokens { tokens: utterance.tokens.clone() },
+        known,
+    )
 }
 
 /// Validates a creature translation receipt before it can be rendered in UI bubbles or subtitles,
@@ -201,26 +250,28 @@ pub(crate) fn validate_creature_receipt(
     if receipt.literal_text.chars().any(char::is_control) || receipt.rendered_text.chars().any(char::is_control) {
         return Err("creature speech receipt contained control characters");
     }
-    let trimmed = receipt.rendered_text.trim();
-    let body = trimmed.strip_prefix("[uncertain] ").unwrap_or(trimmed);
-    let words: Vec<&str> = body.split_whitespace().collect();
-    if words.len() != expected_tokens.len() {
-        return Err("creature speech receipt word count did not match creature tokens");
+    if !receipt.novel_tokens.is_empty() {
+        return Err("creature speech cannot allocate word bindings");
     }
     let cb = LanguageCodebookV1::canonical();
     let mut any_unbound = false;
-    for (&token, &word) in expected_tokens.iter().zip(&words) {
+    let mut symbols = receipt.literal_text.split(' ');
+    let marked = receipt.rendered_text.strip_prefix("[uncertain] ");
+    let mut words = marked.unwrap_or(&receipt.rendered_text).split(' ');
+    for &token in expected_tokens {
         let literal = cb.pronounceable_symbol(token);
-        let bound_match = trusted_bindings.iter().any(|b| b.token == token && b.surface.eq_ignore_ascii_case(word));
-        if !trusted_bindings.iter().any(|b| b.token == token) {
-            any_unbound = true;
-        }
-        if !word.eq_ignore_ascii_case(&literal) && !bound_match {
+        let binding = trusted_bindings.iter().find(|b| b.token == token);
+        any_unbound |= binding.is_none();
+        let expected = binding.map_or(literal.as_str(), |b| b.surface.as_str());
+        if symbols.next() != Some(literal.as_str()) || words.next() != Some(expected) {
             return Err("creature speech receipt injected ungrounded text");
         }
     }
-    if any_unbound && !receipt.uncertain {
-        return Err("creature speech receipt hid uncertainty for unbound tokens");
+    if symbols.next().is_some() || words.next().is_some() {
+        return Err("creature speech receipt word count did not match creature tokens");
+    }
+    if any_unbound != receipt.uncertain || any_unbound != marked.is_some() {
+        return Err("creature speech receipt misrepresented uncertainty");
     }
     Ok(())
 }
@@ -302,7 +353,8 @@ fn match_case_insensitive_address_prefix(trimmed: &str, label: &str) -> Option<u
     let rest = &trimmed[end..];
     let valid_boundary = rest.is_empty()
         || rest.chars().next().is_some_and(|c| {
-            matches!(c, ',' | ':' | ' ')
+            c.is_whitespace()
+                || matches!(c, ',' | ':' | ';')
                 || (matches!(c, '!' | '?')
                     && rest[c.len_utf8()..].chars().next().is_none_or(|n| n.is_whitespace() || matches!(n, '!' | '?')))
         });
@@ -318,6 +370,20 @@ pub(crate) struct ActiveCreatureBubble {
     pub(crate) shown_at_secs: f32,
     pub(crate) expires_at_secs: f32,
     pub(crate) receipt: Option<SpeechTranslationReceipt>,
+}
+
+impl ActiveCreatureBubble {
+    /// Freeze the speaker's validated words at emission. Never retranslate a
+    /// bubble with the save dictionary as the player adds more names.
+    pub(crate) fn spoken_text(&self) -> String {
+        if let Some(receipt) =
+            self.receipt.as_ref().filter(|r| r.utterance_id == self.utterance_id && r.literal_tokens == self.tokens)
+        {
+            return receipt.rendered_text.strip_prefix("[uncertain] ").unwrap_or(&receipt.rendered_text).to_owned();
+        }
+        let codebook = LanguageCodebookV1::canonical();
+        self.tokens.iter().map(|&t| codebook.pronounceable_symbol(t)).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// UI-owned creature speech presentation cache decoupled from the world bus's short hearing lifetime.
@@ -497,7 +563,7 @@ impl CreatureSpeechPresentationBuffer {
         is_speaker_alive: bool,
         refresh_duration: bool,
     ) -> bool {
-        if !is_speaker_alive {
+        if !is_speaker_alive || receipt.utterance_id != utterance_id || receipt.literal_tokens != tokens {
             return false;
         }
         if self.latest_speaker_utterance.get(&speaker_id.raw()).is_some_and(|&latest| latest.raw() > utterance_id.raw())
@@ -505,28 +571,28 @@ impl CreatureSpeechPresentationBuffer {
             return false;
         }
         let target_expiry = now_secs + BUBBLE_DISPLAY_DURATION_SECS;
-        if let Some(bubble) =
-            self.active_bubbles.iter_mut().find(|b| b.speaker_id == speaker_id && b.utterance_id == utterance_id)
-        {
+        // A load can seed the seen-ID filter with the old utterance, but it
+        // must never let a delayed worker recreate an expired/pre-load bubble.
+        if let Some(bubble) = self.active_bubbles.iter_mut().find(|b| {
+            b.speaker_id == speaker_id
+                && b.utterance_id == utterance_id
+                && b.emitted_tick == emitted_tick
+                && b.tokens == tokens
+                && now_secs < b.expires_at_secs
+        }) {
+            if bubble.receipt.as_ref().is_some_and(|original| {
+                original.addressee != receipt.addressee
+                    || original.literal_text != receipt.literal_text
+                    || original.rendered_text != receipt.rendered_text
+                    || original.uncertain != receipt.uncertain
+            }) {
+                return false;
+            }
             bubble.receipt = Some(receipt);
             if refresh_duration {
                 bubble.shown_at_secs = now_secs;
                 bubble.expires_at_secs = bubble.expires_at_secs.max(target_expiry);
             }
-            self.active_subtitle_utterance = Some(utterance_id);
-            return true;
-        }
-        if self.latest_speaker_utterance.get(&speaker_id.raw()) == Some(&utterance_id) {
-            self.active_bubbles.retain(|b| b.speaker_id != speaker_id);
-            self.active_bubbles.push(ActiveCreatureBubble {
-                utterance_id,
-                speaker_id,
-                emitted_tick,
-                tokens,
-                shown_at_secs: now_secs,
-                expires_at_secs: target_expiry,
-                receipt: Some(receipt),
-            });
             self.active_subtitle_utterance = Some(utterance_id);
             return true;
         }
@@ -684,6 +750,7 @@ mod tests {
         // Bare name or name with punctuation only preserves the name so calling still works.
         assert_eq!(resolve_addressed_player_speech("Luna", &w), Ok((Some(OrganismId(1)), "Luna".into())));
         assert_eq!(resolve_addressed_player_speech("Luna!", &w), Ok((Some(OrganismId(1)), "Luna!".into())));
+        assert_eq!(resolve_addressed_player_speech("Luna; eat", &w), Ok((Some(OrganismId(1)), "eat".into())));
         assert_eq!(resolve_addressed_player_speech("Luna,", &w), Ok((Some(OrganismId(1)), "Luna,".into())));
         // Non-prefix name in body is untouched.
         assert_eq!(resolve_addressed_player_speech("give berry to Luna", &w), Ok((None, "give berry to Luna".into())));
@@ -815,19 +882,22 @@ mod tests {
         // Merging refuses to reuse an existing or reserved learned token ID for an unrelated word.
         let mut working = bindings_a.clone();
         let reserved_141 = 1_u64 << (141 - 129);
-        assert!(!merge_novel_tokens(
-            &mut working,
+        assert!(stage_novel_tokens(
+            &working,
             &[
                 NovelLanguageToken { token: glimmer_tok, surface: "sparkle".into() },
                 NovelLanguageToken { token: LanguageTokenId::new(141).unwrap(), surface: "pebble".into() },
             ],
             reserved_141,
-        ));
-        assert!(merge_novel_tokens(
-            &mut working,
+        )
+        .is_err());
+        let update = stage_novel_tokens(
+            &working,
             &[NovelLanguageToken { token: LanguageTokenId::new(142).unwrap(), surface: "sparkle".into() }],
             reserved_141,
-        ));
+        )
+        .unwrap();
+        working.extend(update);
         assert_eq!(extract_persisted_novel_bindings(&working).len(), 2);
 
         // Reload clears old bubbles and marks already-present bus utterances seen so they don't replay.
@@ -841,6 +911,39 @@ mod tests {
         assert!(buf
             .ingest_world_utterances(&[pre_existing], 6.0, NarrationDisplayFrequency::Normal, None, |_| true)
             .is_empty());
+    }
+
+    #[test]
+    fn a_late_reserved_collision_cannot_publish_half_a_phrase() {
+        let mut bindings = canonical_vocabulary_bindings();
+        let original = bindings.clone();
+        let mut proposed = receipt(1, &[129, 192], "test", true, false);
+        proposed.novel_tokens = vec![
+            NovelLanguageToken { token: LanguageTokenId::new(129).unwrap(), surface: "glimmer".into() },
+            NovelLanguageToken { token: LanguageTokenId::new(192).unwrap(), surface: "saffy".into() },
+        ];
+        assert!(emit_bound_player_speech(&mut bindings, &mut proposed, None, 1_u64 << 63, |_| {
+            panic!("must not emit a phrase with a stale alias")
+        })
+        .is_err());
+        assert_eq!(bindings, original);
+        assert!(emit_bound_player_speech(&mut bindings, &mut proposed, None, 0, |_| {
+            Err(ScaffoldContractError::InvalidId.into())
+        })
+        .is_err());
+        assert_eq!(bindings, original);
+    }
+
+    #[test]
+    fn a_bound_token_cannot_change_its_literal_or_hide_behind_a_different_gloss() {
+        let bindings = canonical_vocabulary_bindings();
+        let food = LanguageTokenId::new(1).unwrap();
+        let mut forged = receipt(10, &[1], "food", false, true);
+        forged.literal_text = "I want food".into();
+        assert!(validate_creature_receipt(&forged, forged.utterance_id, &[food], &bindings).is_err());
+        let symbol = LanguageCodebookV1::canonical().pronounceable_symbol(food);
+        let disguised = receipt(10, &[1], &symbol, false, true);
+        assert!(validate_creature_receipt(&disguised, disguised.utterance_id, &[food], &bindings).is_err());
     }
 
     #[test]
@@ -866,8 +969,7 @@ mod tests {
         assert!(validate_creature_receipt(&control, UtteranceId::new(10).unwrap(), &[food], &bindings).is_err());
     }
 
-    #[test]
-    fn ux_settings_speech_bindings_are_backwards_compatible_and_strictly_validated() {
+    pub(super) fn legacy_settings() -> crate::Fvr05ProductionUxSettings {
         let legacy_json = serde_json::json!({
             "schema": crate::FVR05_PRODUCTION_UX_SCHEMA,
             "schema_version": crate::FVR05_PRODUCTION_UX_SCHEMA_VERSION,
@@ -892,7 +994,12 @@ mod tests {
             "validation_receipt": "ok"
         })
         .to_string();
-        let mut settings = crate::Fvr05ProductionUxSettings::from_json_str(&legacy_json).unwrap();
+        crate::Fvr05ProductionUxSettings::from_json_str(&legacy_json).unwrap()
+    }
+
+    #[test]
+    fn ux_settings_speech_bindings_are_backwards_compatible_and_strictly_validated() {
+        let mut settings = legacy_settings();
         assert!(settings.speech_word_bindings_by_save.is_empty());
 
         settings.speech_word_bindings_by_save.insert(

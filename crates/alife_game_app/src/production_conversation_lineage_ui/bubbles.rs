@@ -57,20 +57,6 @@ fn spawn_pool(world: &mut World) {
     }
 }
 
-pub(super) fn format_raw_creature_tokens(
-    tokens: &[alife_core::LanguageTokenId],
-    bindings: &[SurfaceTokenBinding],
-) -> String {
-    let cb = LanguageCodebookV1::canonical();
-    tokens
-        .iter()
-        .map(|&t| {
-            bindings.iter().find(|b| b.token == t).map_or_else(|| cb.pronounceable_symbol(t), |b| b.surface.clone())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn bubble_gloss<'a>(
     visible: bool,
     receipt: Option<&'a SpeechTranslationReceipt>,
@@ -145,7 +131,7 @@ fn sync_bubbles(
                     continue;
                 };
                 let Some(pos) = viewport.and_then(|r| bubble_position(screen, r, scale)) else { continue };
-                let primary = format_raw_creature_tokens(&b.tokens, &state.bindings);
+                let primary = b.spoken_text();
                 if !primary.is_empty() {
                     let gloss =
                         bubble_gloss(state.rendered_translation_visible, b.receipt.as_ref(), b.utterance_id, &primary);
@@ -202,31 +188,24 @@ mod tests {
         assert_eq!(bubble_position(Vec2::new(100., 540.), vp, 1.5), None);
         assert!(bubble_position(Vec2::new(1650., 970.), vp, 1.5).is_some());
 
-        let (bound, unbound) =
-            (alife_core::LanguageTokenId::new(1).unwrap(), alife_core::LanguageTokenId::new(19).unwrap());
-        let bindings = vec![SurfaceTokenBinding::try_new("pear", bound).unwrap()];
-        assert_eq!(
-            format_raw_creature_tokens(&[bound, unbound], &bindings),
-            format!("pear {}", LanguageCodebookV1::canonical().pronounceable_symbol(unbound))
-        );
-
+        let bound = alife_core::LanguageTokenId::new(1).unwrap();
         let id = UtteranceId::new(7).unwrap();
         let r = SpeechTranslationReceipt {
             utterance_id: id,
             addressee: None,
             literal_tokens: vec![bound],
             novel_tokens: vec![],
-            literal_text: "food".into(),
-            rendered_text: "I want food".into(),
+            literal_text: LanguageCodebookV1::canonical().pronounceable_symbol(bound),
+            rendered_text: "food".into(),
             confidence: alife_core::Confidence::new(0.8).unwrap(),
             model_identity: "test-slm".into(),
             assisted: true,
             uncertain: false,
         };
-        assert_eq!(bubble_gloss(false, Some(&r), id, "food"), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, "food"), Some("I want food"));
-        assert_eq!(bubble_gloss(true, Some(&r), UtteranceId::new(8).unwrap(), "food"), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, "I want food"), None);
+        assert_eq!(bubble_gloss(false, Some(&r), id, &r.literal_text), None);
+        assert_eq!(bubble_gloss(true, Some(&r), id, &r.literal_text), Some("food"));
+        assert_eq!(bubble_gloss(true, Some(&r), UtteranceId::new(8).unwrap(), &r.literal_text), None);
+        assert_eq!(bubble_gloss(true, Some(&r), id, "food"), None);
 
         let mut world = World::new();
         spawn_pool(&mut world);

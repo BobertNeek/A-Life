@@ -4,6 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use alife_core::{GenomeId, OrganismId, ScaffoldContractError};
 use alife_world::{persistence::CreatureSaveState, CreatureAppearanceGenome, WorldOrganismRecord};
 
+#[cfg(feature = "bevy-app")]
+impl super::GpuLiveBrainRuntime {
+    /// Read only the speaker's saved associations. The population-wide mask is
+    /// for allocating codes and says nothing about an individual's vocabulary.
+    pub(crate) fn speech_grounding_for_presentation(
+        &self,
+        speaker: OrganismId,
+    ) -> Option<&alife_core::LanguageGroundingLedger> {
+        self.residents.get(&speaker.raw()).map(|resident| &resident.language_grounding)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CachedAppearance {
     genome_id: GenomeId,
