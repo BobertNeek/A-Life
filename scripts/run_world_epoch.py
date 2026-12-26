@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+SLEEP_ARMS = ("matched-control", "rest-onset-v1")
+
 
 def read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -51,10 +53,17 @@ def recovery_input(cohort: Path, seed: int, until: int) -> list[str]:
 def verify_protocol(run: dict, expected: str) -> None:
     hold = expected != "ordinary"
     schema = "qualia.world_epoch.run.v2" if hold else "qualia.world_epoch.run.v1"
-    if (expected not in ("ordinary", "matched-control", "rest-onset-v1")
+    if (expected not in ("ordinary", *SLEEP_ARMS)
             or run.get("protocol", "ordinary") != expected
             or run.get("schema") != schema or run.get("hold_completed", False) is not hold):
         raise ValueError("wrong sleep protocol or checkpoint policy")
+
+
+def reopen(binary: Path, checkpoint: Path, env: dict, flags: int) -> None:
+    """Verify the copied assets, committed save and journal using the production loader."""
+    raw = subprocess.check_output([binary, "verify", checkpoint], env=env, creationflags=flags)
+    if json.loads(raw) != read(checkpoint / "receipt.json"):
+        raise ValueError(f"published receipt changed at {checkpoint}")
 
 
 def verify(directory: Path, seed: int, until: int, protocol: str = "ordinary") -> dict:
@@ -73,6 +82,7 @@ def verify(directory: Path, seed: int, until: int, protocol: str = "ordinary") -
             and tick == candidates["tick"] == observations["tick"]
             and receipt["snapshot_reopened"] and receipt["summary"] == outcome
             and run["selection"] == "CertifiedStandard2048" and run["activity_policy"] == "production_v2"
+            and run.get("hatch_limit") == 24 and run.get("island") == "nursery-grove-v5"
             and run["authority"] == "Gameplay" and run["organ_aging"] and run["spontaneous_mutations"]
             and not any(run[k] for k in ("teacher", "player_input", "promotion"))
             and run["benchmark_score"] is None):
@@ -101,7 +111,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="new cohort directory")
     parser.add_argument("--until", type=int, default=18000, help="absolute ending world tick")
     parser.add_argument("--every", type=int, default=3000, help="exact snapshot interval")
-    parser.add_argument("--sleep-arm", choices=("matched-control", "rest-onset-v1"),
+    parser.add_argument("--sleep-arm", choices=SLEEP_ARMS,
                         help="paired experiment only, both arms hold time during completed sleep publication")
     start = parser.add_mutually_exclusive_group()
     start.add_argument("--seeds", nargs="+", type=int, help="named research seeds, never blind qualification seeds")
@@ -151,16 +161,19 @@ def main() -> int:
                                  "priority": "AboveNormal" if args.above_normal else "inherited",
                                  "recovery_of": str(args.recover.resolve()) if args.recover else None})
     worlds = {}
+    env = {**os.environ, "ALIFE_SLM_PRIOR": "off", "ALIFE_NO_AUDIO": "1"}
     for seed, command in commands.items():
         print(f"Starting seed {seed} through tick {args.until}", flush=True)
         try:
             if digest(binary) != sha:
                 raise ValueError("executable changed during cohort")
             with (output / f"seed-{seed}.log").open("xb") as log:
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
-                               env={**os.environ, "ALIFE_SLM_PRIOR": "off"},
-                               creationflags=flags)
-            worlds[seed] = verify(output / f"seed-{seed}", seed, args.until, protocol)
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, env=env, creationflags=flags)
+            if digest(binary) != sha:
+                raise ValueError("executable changed during run")
+            result = verify(output / f"seed-{seed}", seed, args.until, protocol)
+            reopen(binary, Path(result["snapshot"]), env, flags)
+            worlds[seed] = result
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
             worlds[seed] = {"status": "failed", "error": str(error)}
         print(json.dumps(worlds[seed]), flush=True)

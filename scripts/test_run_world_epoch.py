@@ -30,6 +30,16 @@ class EpochTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     epoch.verify_protocol({**record, **override}, arm)
 
+    def test_terminal_snapshot_must_reopen_with_the_same_receipt(self):
+        path = self.root / "receipt.json"
+        epoch.write(path, {"snapshot_reopened": True, "tick": 15})
+        with patch.object(subprocess, "check_output", return_value=path.read_bytes()) as loader:
+            epoch.reopen("world_epoch", self.root, {}, 0)
+        self.assertEqual(loader.call_args.args[0], ["world_epoch", "verify", self.root])
+        with patch.object(subprocess, "check_output", return_value=b'{"snapshot_reopened":true,"tick":14}'):
+            with self.assertRaisesRegex(ValueError, "receipt changed"):
+                epoch.reopen("world_epoch", self.root, {}, 0)
+
     def test_recovery_cannot_change_the_sleep_arm_at_tick_zero(self):
         binary = self.root / "world_epoch"
         binary.write_bytes(b"test only")
@@ -72,7 +82,7 @@ class EpochTests(unittest.TestCase):
         run = dict(schema="qualia.world_epoch.run.v1", seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
                    activity_policy="production_v2", authority="Gameplay", organ_aging=True,
                    spontaneous_mutations=True, teacher=False, player_input=False, promotion=False,
-                   benchmark_score=None, archive="work/.active.lineage")
+                   benchmark_score=None, archive="work/.active.lineage", hatch_limit=24, island="nursery-grove-v5")
         result = dict(seed=41, tick=18000, alive=3, deaths=2, hatches=1, eggs=3, eggs_laid=5,
                       unhatched_losses=1, candidates=[2], extinct=False)
         lives = {str(i): {"id": i, "death_tick": death}
@@ -86,7 +96,8 @@ class EpochTests(unittest.TestCase):
         epoch.write(checkpoint / "candidates.json", dict(seed=41, tick=18000, living_adults=[{"organism_id": 2}],
                                                           promotion_performed=False, review_only=True))
         self.assertEqual(epoch.verify(root, 41, 18000)["status"], "observed")
-        for invalid in (dict(spontaneous_mutations=False), dict(teacher=True), dict(authority="Training")):
+        for invalid in (dict(spontaneous_mutations=False), dict(teacher=True), dict(authority="Training"),
+                        dict(hatch_limit=48), dict(island="different")):
             (root / "run.json").write_text(json.dumps({**run, **invalid}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 epoch.verify(root, 41, 18000)

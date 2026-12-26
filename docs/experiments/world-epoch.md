@@ -166,6 +166,12 @@ measured during tick 3,001 feeds the *next* scheduling decision. The comparison
 records that duration separately and requires the schedule actually used at
 3,001 to match. A difference in committed state returns a nonzero exit status.
 
+For a comparison with acquired connections, use `--sleep-arm rest-onset-v1`
+on the same command. Use `--sleep-arm matched-control` in a fresh directory
+for its control. Each invocation applies one protocol to the uninterrupted
+world and both reloads. The cohort runner and this check reopen the final
+snapshot with the production loader in a separate process before accepting it.
+
 The save now includes the creature's cached recall, attention evidence, concept
 summary and refresh times. A creature also retains which audible messages it
 has heard and when it last replied. An older save without these fields starts

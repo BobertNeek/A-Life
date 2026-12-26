@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from run_world_epoch import digest, read, verify, write
+from run_world_epoch import SLEEP_ARMS, digest, read, reopen, verify, write
 
 
 def comparable_save(snapshot: Path) -> tuple[dict, dict]:
@@ -96,6 +96,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="new directory")
     parser.add_argument("--seed", type=int, default=240910)
     parser.add_argument("--boundary", type=int, default=3000, help="save here and compare one tick later")
+    parser.add_argument("--sleep-arm", choices=SLEEP_ARMS, help="use the same experimental arm for all three runs")
     parser.add_argument("--above-normal", action="store_true", help="Windows process priority")
     args = parser.parse_args()
     if min(args.boundary, args.seed) < 1 or (args.above_normal and os.name != "nt"):
@@ -107,17 +108,14 @@ def main() -> int:
     output = args.output.resolve()
     output.mkdir(parents=True)
     sha = digest(binary)
+    protocol = args.sleep_arm or "ordinary"
     until = args.boundary + 1
     cut = output / "continuous" / f"{args.boundary:08d}"
     env = {**os.environ, "ALIFE_SLM_PRIOR": "off", "ALIFE_NO_AUDIO": "1"}
     write(output / "plan.json", {"executable_sha256": sha, "binary": str(binary),
+                                 "protocol": protocol,
                                  "wrapper_sha256": digest(Path(__file__)), "seed": args.seed,
                                  "boundary": args.boundary, "until": until, "above_normal": args.above_normal})
-
-    def reopen(checkpoint: Path) -> None:
-        raw = subprocess.check_output([binary, "verify", checkpoint], env=env, creationflags=flags)
-        if json.loads(raw) != read(checkpoint / "receipt.json"):
-            raise ValueError(f"published receipt changed at {checkpoint}")
 
     def launch(label: str, resume: bool) -> tuple[Path, dict]:
         folder = output / label
@@ -125,23 +123,25 @@ def main() -> int:
         if digest(binary) != sha or (resume and digest(cut / "receipt.json") != cut_digest):
             raise ValueError("binary or checkpoint changed")
         print(f"Running {label} through tick {until}", flush=True)
+        command = [binary, *source, folder, str(until), str(args.boundary)]
+        if args.sleep_arm:
+            command.extend(["--sleep-arm", args.sleep_arm])
         with (output / f"{label}.log").open("xb") as log:
-            subprocess.run([binary, *source, folder, str(until), str(args.boundary)], check=True,
-                           env=env, creationflags=flags, stdout=log, stderr=subprocess.STDOUT)
-        result = verify(folder, args.seed, until)
+            subprocess.run(command, check=True, env=env, creationflags=flags, stdout=log, stderr=subprocess.STDOUT)
+        result = verify(folder, args.seed, until, protocol)
         outcome = result["outcome"]
         if (result["status"] != "observed" or outcome["post_seal_failures"]
                 or outcome["premature_drive_ticks"]):
             raise ValueError(f"invalid observation at {folder}")
         checkpoint = Path(result["snapshot"])
-        reopen(checkpoint)
+        reopen(binary, checkpoint, env, flags)
         run = read(checkpoint / "run.json")
         if run != read(folder / "run.json"):
             raise ValueError("wrong run manifest")
         return checkpoint, run_identity(run, args.boundary if resume else 0, args.boundary, cut)
 
     hot, identity = launch("continuous", False)
-    reopen(cut)
+    reopen(binary, cut, env, flags)
     cut_digest = digest(cut / "receipt.json")
     cold_a, first = launch("cold-a", True)
     cold_b, second = launch("cold-b", True)

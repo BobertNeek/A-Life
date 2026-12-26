@@ -119,6 +119,16 @@ fn validate_founders(world: &HeadlessWorld) -> Result<()> {
     check(females == [1, 1], "founding breeds require one female and one male each")
 }
 
+fn validate_ecology(world: &HeadlessWorld) -> Result<()> {
+    check(
+        !world.age_death_disabled()
+            && world.guided_evolution_stats().is_none()
+            && world.island_hatch_limit() == Some(24)
+            && world.island_dressing_state().is_some_and(|d| !d.offspring_mutations_disabled),
+        "expected ordinary Island aging, hatch limit and unguided spontaneous mutations",
+    )
+}
+
 fn validate_runtime(runtime: &GpuLiveBrainRuntime) -> Result<()> {
     let world = runtime.world();
     runtime.session_authority().ensure_neural_actions_available()?;
@@ -127,13 +137,7 @@ fn validate_runtime(runtime: &GpuLiveBrainRuntime) -> Result<()> {
             && runtime.activity_policy_digest() == BrainActivityPolicyV1::production_v2().policy_digest,
         "expected gameplay GPU authority and production_v2",
     )?;
-    check(
-        !world.age_death_disabled()
-            && world.guided_evolution_stats().is_none()
-            && world.island_hatch_limit() == Some(24)
-            && world.island_dressing_state().is_some_and(|d| !d.offspring_mutations_disabled),
-        "expected ordinary Island aging, hatch limit and unguided spontaneous mutations",
-    )?;
+    validate_ecology(world)?;
     let res = runtime.residency_summary();
     let count = world.organism_registry().len();
     check(
@@ -311,6 +315,19 @@ pub fn run_with_protocol(start: Start, output: &Path, until: u64, interval: u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_and_restored_worlds_require_ordinary_unguided_ecology() {
+        let mut world = HeadlessWorld::new(53047);
+        world.enable_island_v2_for_new_game().unwrap();
+        validate_ecology(&world).unwrap();
+        world.set_island_hatch_limit(48);
+        assert!(validate_ecology(&world).is_err());
+        world.set_island_hatch_limit(24);
+        validate_ecology(&world).unwrap();
+        world.enable_guided_evolution_for_new_game().unwrap();
+        assert!(validate_ecology(&world).is_err());
+    }
 
     #[test]
     fn protocol_requires_a_matched_checkpoint_policy_and_keeps_v1_history() {

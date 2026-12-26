@@ -152,6 +152,9 @@ fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observati
             && run["source_checkpoint_sha256"] == crate::CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256
             && run["authority"] == "Gameplay"
             && run["activity_policy"] == "production_v2"
+            && run["island"] == "nursery-grove-v5"
+            && run["hatch_limit"] == 24
+            && run.get("benchmark_score").is_some_and(Value::is_null)
             && run["spontaneous_mutations"] == true
             && run["organ_aging"] == true
             && run["teacher"] == false
@@ -165,6 +168,7 @@ fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observati
     let save = &loaded.save;
     match_population(save, &observations)?;
     let world = save.restore_headless_world()?;
+    super::validate_ecology(&world)?;
     if observations.tick == 0 {
         validate_founders(&world)?;
     }

@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import check_world_epoch_resume as runner
 from check_world_epoch_resume import compare, run_identity
 
 
@@ -44,6 +46,47 @@ class ResumeTests(unittest.TestCase):
         self.assertTrue(result["matches"])
         self.assertFalse(result["identical_save_bytes"])
         self.assertEqual(result["next_gpu_ns"], [{1: 100}, {1: 125}])
+
+    def test_all_processes_and_checks_keep_the_chosen_protocol(self):
+        root = self.left.parent.parent
+        binary = root / "world_epoch"
+        binary.write_bytes(b"test only")
+        for arm in ("ordinary", "matched-control", "rest-onset-v1"):
+            output = root / arm
+            extra = [] if arm == "ordinary" else ["--sleep-arm", arm]
+            argv = ["check", "--binary", str(binary), "--output", str(output), "--boundary", "4", *extra]
+
+            def play(command, **kwargs):
+                self.assertEqual(command[6:], extra)
+                self.assertEqual(command[4:6], ["5", "4"])
+                folder = command[3]
+                last = folder / "00000005"
+                last.mkdir(parents=True)
+                self.snapshot(last, 60)
+                cut = output / "continuous" / "00000004"
+                parent = None
+                if command[1] == "resume":
+                    self.assertEqual(Path(command[2]), cut)
+                    parent = {"snapshot": str(cut)}
+                else:
+                    cut.mkdir()
+                    (cut / "receipt.json").write_text("{}", encoding="utf-8")
+                record = dict(start_tick=4 if parent else 0, continuation_of=parent, snapshot_every=4, protocol=arm)
+                for path in (last, folder):
+                    (path / "run.json").write_text(json.dumps(record), encoding="utf-8")
+
+            def verified(folder, seed, tick, protocol):
+                self.assertEqual((seed, tick, protocol), (240910, 5, arm))
+                return {"snapshot": str(folder / "00000005"), "status": "observed",
+                        "outcome": {"post_seal_failures": 0, "premature_drive_ticks": 0}}
+
+            with patch("sys.argv", argv), patch("builtins.print"), patch.object(
+                runner.subprocess, "run", side_effect=play
+            ) as launch, patch.object(runner, "verify", side_effect=verified), patch.object(runner, "reopen") as load:
+                self.assertEqual(runner.main(), 0)
+            self.assertEqual([call.args[0][1] for call in launch.call_args_list], ["new", "resume", "resume"])
+            self.assertEqual(load.call_count, 4)
+            self.assertEqual(runner.read(output / "plan.json")["protocol"], arm)
 
     def test_same_population_is_insufficient(self):
         for edit in (dict(learning=41), dict(microsteps=2), dict(messages=1),
