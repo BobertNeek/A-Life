@@ -91,6 +91,16 @@ cargo test --locked -p alife_game_app --features production-voxel-frontend --tes
 cargo test --locked -p alife_world --test integration generational_survivor_loop::
 ```
 
+## Saving on window close
+
+The Windows close button and Alt+F4 use the same checkpoint as Quit in the menu. A failed save keeps the window open for a retry. A timed graphical capture exits after its final screenshots and does not ask to save on quit.
+
+The following silent Vulkan test starts a four-founder world, sends a native close request during play, then starts a separate process and verifies the saved tick and all four GPU brain checkpoints. It uses an isolated profile under `target/artifacts/native-close`.
+
+```powershell
+cargo test --locked -p alife_game_app --features production-voxel-frontend --lib native_close_saves_and_reopens_live_gpu_world -- --ignored --nocapture --test-threads=1
+```
+
 ## Headless production life trace (`headless-max`)
 
 `headless-max` runs the admitted production runtime across meals and sleep until `--smoke-seconds` or a `.stop` file, then writes/verifies its normal checkpoint.

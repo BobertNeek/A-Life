@@ -2,6 +2,10 @@
 mod field_camera;
 mod garden_survey;
 pub(super) mod island_map;
+#[cfg(feature = "gpu-runtime")]
+mod native_close;
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod native_close_playtest;
 pub(super) mod sanctuary;
 pub(super) mod settings_ui;
 use super::{
@@ -212,6 +216,8 @@ pub(crate) struct MenuState {
     pub(super) slot_to_load: Option<PathBuf>,
     #[cfg(feature = "gpu-runtime")]
     quit: Option<QuitCheckpoint>,
+    #[cfg(feature = "gpu-runtime")]
+    native_close_requested: bool,
 }
 
 impl MenuState {
@@ -469,6 +475,22 @@ impl MenuState {
         if !self.initialized {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if self.native_close_requested && !self.busy() {
+            // The OS can ask to close while focus is elsewhere or a modal owns the keyboard.
+            // Follow the menu's pause, hand release, save and failure path in all those cases.
+            self.native_close_requested = false;
+            self.open(paused);
+            self.back();
+            self.slot_to_load = None;
+            self.load_phase = LoadPhase::Idle;
+            self.pointer_confirm_armed = false;
+            self.release_gate = true;
+            self.captured = true;
+            self.pending = Some(Action::Quit);
+            outcome.opening = true;
+            return outcome;
         }
         if self.screen.confirmation() {
             if !confirm_hit || (self.screen == Screen::ConfirmLoad && availability != LoadAvailability::Ready) {
@@ -740,6 +762,10 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         .init_resource::<island_map::Glide>();
     spawn_ui(app.world_mut());
     field_camera::install(app);
+    #[cfg(feature = "gpu-runtime")]
+    if !summary.dry_run {
+        app.add_systems(PreUpdate, native_close::collect_requests);
+    }
     app.add_systems(Update, handle_input.in_set(ProductionVoxelPresentationSet::Input)).add_systems(
         Update,
         (sync_ui, (adapt_layout, island_map::sync).after(sync_ui)).in_set(ProductionVoxelPresentationSet::RootReaders),

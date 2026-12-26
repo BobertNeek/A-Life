@@ -78,6 +78,65 @@ fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
     app.update();
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus() {
+    use bevy::window::{ClosingWindow, WindowCloseRequested};
+    let mut app = input_app();
+    app.add_plugins(crate::bevy_shell::production_window_plugin(Window { focused: false, ..default() }))
+        .add_systems(PreUpdate, native_close::collect_requests);
+    let window = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>().single(app.world()).unwrap();
+    let auxiliary = app.world_mut().spawn(Window::default()).id();
+    app.world_mut().write_message(WindowCloseRequested { window: auxiliary });
+    frame(&mut app, &[], false);
+    assert!(app.world().get::<ClosingWindow>(auxiliary).is_some());
+    assert_eq!(app.world().resource::<MenuState>().pending, None);
+
+    for _ in 0..2 {
+        app.world_mut().write_message(WindowCloseRequested { window });
+    }
+    frame(&mut app, &[], false);
+    assert!(app.world().get_entity(auxiliary).is_err());
+    assert!(app.world().get::<ClosingWindow>(window).is_none());
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
+    assert_eq!(app.world_mut().resource_mut::<MenuState>().pending.take(), Some(Action::Quit));
+    let mut ui = ux();
+    begin_quit(&mut app.world_mut().resource_mut::<MenuState>(), &mut ui, None);
+    frame(&mut app, &[KeyCode::Enter], true);
+    let state = app.world().resource::<MenuState>();
+    assert_eq!(state.screen, Screen::QuitFailed);
+    assert_eq!(state.rows()[state.selected].0, Action::Back);
+    assert!(state.pending.is_none());
+    assert!(app.should_exit().is_none());
+    app.world_mut().write_message(WindowCloseRequested { window });
+    frame(&mut app, &[], false);
+    assert_eq!(app.world().resource::<MenuState>().pending, Some(Action::Quit));
+    assert!(app.world().get::<Window>(window).is_some());
+    assert!(app.should_exit().is_none());
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn native_close_waits_for_load_and_never_confirms_a_destructive_prompt() {
+    let mut state = prompt(Screen::Main, false);
+    release(&mut state);
+    assert!(state.queue_confirmed_load(LoadAvailability::Ready));
+    state.native_close_requested = true;
+    key_frame(&mut state, &[]);
+    assert!(state.native_close_requested);
+    assert_ne!(state.pending, Some(Action::Quit));
+    state.finish_load();
+    assert!(key_frame(&mut state, &[]).opening);
+    assert_eq!(state.pending.take(), Some(Action::Quit));
+    assert!(!state.native_close_requested);
+    state.quit_failed("storage unavailable");
+    state.selected = 2;
+    state.native_close_requested = true;
+    let outcome = key_frame(&mut state, &[KeyCode::Enter]);
+    assert!(!outcome.discard_and_quit);
+    assert_eq!(state.pending, Some(Action::Quit));
+}
+
 #[test]
 fn destructive_prompts_default_to_cancel_and_require_fresh_consent() {
     // QuitFailed defaults to staying, requires arrow up + fresh Enter to discard

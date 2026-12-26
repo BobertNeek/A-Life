@@ -896,6 +896,16 @@ pub fn build_production_voxel_frontend_app_shell_with_runtime(
     build_production_voxel_frontend_app_shell_inner(launch, summary, runtime)
 }
 
+pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
+    WindowPlugin {
+        primary_window: Some(window),
+        exit_condition: ExitCondition::OnPrimaryClosed,
+        // The live menu keeps the primary window alive until the exact quit checkpoint is durable.
+        close_when_requested: !cfg!(feature = "gpu-runtime"),
+        ..default()
+    }
+}
+
 fn review_window(mut window: Window, timed: bool, measuring: bool, background: bool) -> Window {
     if timed && measuring && background {
         window.mode = WindowMode::Windowed;
@@ -990,24 +1000,20 @@ fn build_production_voxel_frontend_app_shell_inner(
                 synchronous_pipeline_compilation: false,
                 debug_flags: default(),
             })
-            .set(WindowPlugin {
-                primary_window: Some(review_window(
-                    Window {
-                        title: summary.window_title.clone(),
-                        name: Some("alife.production_voxel_frontend".into()),
-                        resolution: summary.resolution.into(),
-                        mode: window_mode,
-                        present_mode,
-                        window_theme: Some(WindowTheme::Dark),
-                        ..default()
-                    },
-                    launch.smoke_seconds.is_some(),
-                    measuring,
-                    std::env::var("ALIFE_BACKGROUND_RENDER").as_deref() == Ok("1"),
-                )),
-                exit_condition: ExitCondition::OnPrimaryClosed,
-                ..default()
-            });
+            .set(production_window_plugin(review_window(
+                Window {
+                    title: summary.window_title.clone(),
+                    name: Some("alife.production_voxel_frontend".into()),
+                    resolution: summary.resolution.into(),
+                    mode: window_mode,
+                    present_mode,
+                    window_theme: Some(WindowTheme::Dark),
+                    ..default()
+                },
+                launch.smoke_seconds.is_some(),
+                measuring,
+                std::env::var("ALIFE_BACKGROUND_RENDER").as_deref() == Ok("1"),
+            )));
         // Hidden GPU interaction tests run on the Rust test runner's thread.
         #[cfg(all(test, feature = "production-voxel-frontend"))]
         let plugins = plugins.set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() });
