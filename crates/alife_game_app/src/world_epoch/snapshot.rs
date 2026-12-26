@@ -8,7 +8,7 @@ use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::PortableSaveFile;
 use serde_json::{json, Value};
 
-use super::{check, drain, hash, observation::Observations, validate_founders, write_json, Result};
+use super::{check, drain, hash, observation::Observations, validate_founders, write_json, Protocol, Result};
 use crate::{AppShellLaunchConfig, GpuDurableSaveManifest, GpuLiveBrainRuntime};
 
 const SCHEMA: &str = "qualia.world_epoch.snapshot.v1";
@@ -126,7 +126,7 @@ pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observat
     Ok(())
 }
 
-fn read_snapshot(source: &Path) -> Result<(Observations, PortableSaveFile, Value)> {
+fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observations, PortableSaveFile, Value)> {
     let receipt: Value = serde_json::from_slice(&fs::read(source.join("receipt.json"))?)?;
     check(receipt["schema"] == SCHEMA && receipt["snapshot_reopened"] == true, "not a published World Epoch snapshot")?;
     for file in ["save", "observations", "candidates"] {
@@ -142,10 +142,11 @@ fn read_snapshot(source: &Path) -> Result<(Observations, PortableSaveFile, Value
     }
     check(receipt["run_blake3"] == hash(&run_path)?, "run record digest mismatch")?;
     let run: Value = serde_json::from_slice(&fs::read(run_path)?)?;
+    let recorded = Protocol::from_run(&run)?;
+    check(expected.is_none_or(|protocol| protocol == recorded), "cannot change protocol on resume")?;
     let observations: Observations = serde_json::from_slice(&fs::read(source.join("observations.json"))?)?;
     check(
-        run["schema"] == "qualia.world_epoch.run.v1"
-            && run["seed"] == observations.seed
+        run["seed"] == observations.seed
             && run["selection"] == "CertifiedStandard2048"
             && run["germline"] == crate::CERTIFIED_N2048_CANDIDATE_ID
             && run["source_checkpoint_sha256"] == crate::CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256
@@ -180,12 +181,17 @@ fn read_snapshot(source: &Path) -> Result<(Observations, PortableSaveFile, Value
 /// Reopen a published snapshot using the production loader without creating a
 /// GPU session or changing the save, archive, or observation history.
 pub fn verify_snapshot(source: &Path) -> Result<Value> {
-    let (_, _, receipt) = read_snapshot(source)?;
+    let (_, _, receipt) = read_snapshot(source, None)?;
     Ok(receipt)
 }
 
-pub(super) fn resume(source: &Path, work: &Path, until: u64) -> Result<(GpuLiveBrainRuntime, Observations)> {
-    let (mut observations, save, receipt) = read_snapshot(source)?;
+pub(super) fn resume(
+    source: &Path,
+    work: &Path,
+    until: u64,
+    protocol: Protocol,
+) -> Result<(GpuLiveBrainRuntime, Observations)> {
+    let (mut observations, save, receipt) = read_snapshot(source, Some(protocol))?;
     check(!observations.extinct() && observations.tick < until, "no continuation requested or colony extinct")?;
     let assets = source.join("assets");
     let save = &save;

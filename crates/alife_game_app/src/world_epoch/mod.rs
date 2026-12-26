@@ -30,6 +30,39 @@ pub enum Start {
     Resume(PathBuf),
 }
 
+/// Both comparison arms stop world time while the same completed work
+/// waits for its durable checkpoint. Normal observation keeps gameplay timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protocol {
+    Ordinary,
+    MatchedControl,
+    RestOnsetV1,
+}
+
+impl Protocol {
+    fn schema(self) -> &'static str {
+        match self {
+            Self::Ordinary => "qualia.world_epoch.run.v1",
+            Self::MatchedControl | Self::RestOnsetV1 => "qualia.world_epoch.run.v2",
+        }
+    }
+
+    fn from_run(run: &serde_json::Value) -> Result<Self> {
+        let protocol: Self = match run.get("protocol") {
+            Some(value) => serde_json::from_value(value.clone())?,
+            None => Self::Ordinary,
+        };
+        check(run["schema"] == protocol.schema(), "epoch schema and sleep protocol disagree")?;
+        match run.get("hold_completed") {
+            None if protocol == Self::Ordinary => {}
+            Some(value) if *value == (protocol != Self::Ordinary) => {}
+            _ => return Err("epoch checkpoint policy mismatch".into()),
+        }
+        Ok(protocol)
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn check(condition: bool, message: &'static str) -> Result<()> {
@@ -160,10 +193,15 @@ fn drain(runtime: &mut GpuLiveBrainRuntime) -> Result<()> {
     Ok(())
 }
 
-fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations) -> Result<()> {
+fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations, protocol: Protocol) -> Result<()> {
     let mut last_log = Instant::now();
     loop {
-        match runtime.tick_outcome()? {
+        let outcome = match protocol {
+            Protocol::Ordinary => runtime.tick_outcome(),
+            Protocol::MatchedControl => runtime.survivor_tick_outcome(),
+            Protocol::RestOnsetV1 => runtime.survivor_tick_outcome_with_rest_onset_v1(),
+        }?;
+        match outcome {
             GpuLiveTickOutcome::Progressed(rows) => {
                 check(runtime.world().tick().raw() == observations.tick + 1, "tick skip or duplicate")?;
                 validate_runtime(runtime)?;
@@ -180,11 +218,11 @@ fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations) -
     }
 }
 
-fn execute(start: Start, output: &Path, until: u64, interval: u64) -> Result<()> {
+fn execute(start: Start, output: &Path, until: u64, interval: u64, protocol: Protocol) -> Result<()> {
     let work = output.join("work");
     let (mut runtime, mut observations) = match &start {
         Start::New(seed) => create(*seed, &work)?,
-        Start::Resume(path) => snapshot::resume(path, &work, until)?,
+        Start::Resume(path) => snapshot::resume(path, &work, until, protocol)?,
     };
     validate_runtime(&runtime)?;
     let resumed_at = matches!(start, Start::Resume(_)).then_some(observations.tick);
@@ -197,7 +235,8 @@ fn execute(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
     write_json(
         &output.join("run.json"),
         &json!({
-            "schema": "qualia.world_epoch.run.v1", "seed": observations.seed, "start_tick": observations.tick,
+            "schema": protocol.schema(), "protocol": protocol, "hold_completed": protocol != Protocol::Ordinary,
+            "seed": observations.seed, "start_tick": observations.tick,
             "until_tick": until, "snapshot_every": interval, "continuation_of": source,
             "source_revision": option_env!("QUALIA_EPOCH_REVISION"), "executable_blake3": hash(&std::env::current_exe()?)?,
             "selection": "CertifiedStandard2048", "germline": CERTIFIED_N2048_CANDIDATE_ID,
@@ -216,7 +255,7 @@ fn execute(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
             snapshot::capture(output, &mut runtime, &observations)?;
         }
         while observations.tick < until && !observations.extinct() {
-            advance(&mut runtime, &mut observations)?;
+            advance(&mut runtime, &mut observations, protocol)?;
             let tick = observations.tick;
             if tick % interval == 0 || tick == until || observations.extinct() {
                 snapshot::capture(output, &mut runtime, &observations)?;
@@ -245,6 +284,12 @@ fn execute(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
 
 /// Run to an absolute world tick or a natural extinction. Requires a fresh directory.
 pub fn run(start: Start, output: &Path, until: u64, interval: u64) -> Result<()> {
+    run_with_protocol(start, output, until, interval, Protocol::Ordinary)
+}
+
+/// Continue only a matching protocol. The default runner can never silently
+/// import observations made with a different sleep admission policy.
+pub fn run_with_protocol(start: Start, output: &Path, until: u64, interval: u64, protocol: Protocol) -> Result<()> {
     check(interval > 0 && until > 0, "positive horizon and snapshot interval required")?;
     for key in ["ALIFE_GRAPHICS_CAPTURE_DIR", "ALIFE_ACTION_TRACE_PATH", "ALIFE_LOCOMOTION_TRACE", "ALIFE_TRACE_SAVE"] {
         if std::env::var_os(key).is_some() {
@@ -252,7 +297,7 @@ pub fn run(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
         }
     }
     fs::create_dir(output)?;
-    if let Err(error) = execute(start, output, until, interval) {
+    if let Err(error) = execute(start, output, until, interval, protocol) {
         let _ = write_json(
             &output.join("failure.json"),
             &json!({"error": error.to_string(), "detail": format!("{error:?}")}),
@@ -265,6 +310,27 @@ pub fn run(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_requires_a_matched_checkpoint_policy_and_keeps_v1_history() {
+        let legacy = json!({"schema":"qualia.world_epoch.run.v1"});
+        assert_eq!(Protocol::from_run(&legacy).unwrap(), Protocol::Ordinary);
+        for protocol in [Protocol::Ordinary, Protocol::MatchedControl, Protocol::RestOnsetV1] {
+            let hold = protocol != Protocol::Ordinary;
+            let mut record = json!({"protocol":protocol,"hold_completed":hold,"schema":protocol.schema()});
+            assert_eq!(Protocol::from_run(&record).unwrap(), protocol);
+            record["hold_completed"] = json!(!hold);
+            assert!(Protocol::from_run(&record).is_err());
+        }
+        for record in [
+            json!({"schema":"qualia.world_epoch.run.v2","hold_completed":true}),
+            json!({"schema":"qualia.world_epoch.run.v1","protocol":"rest-onset-v1","hold_completed":true}),
+            json!({"schema":"qualia.world_epoch.run.v2","protocol":"unknown","hold_completed":true}),
+            json!({"schema":"qualia.world_epoch.run.v2","protocol":"matched-control"}),
+        ] {
+            assert!(Protocol::from_run(&record).is_err());
+        }
+    }
 
     #[test]
     fn refuses_an_existing_destination_before_starting_gpu_work() {
@@ -293,7 +359,7 @@ mod tests {
         )
         .unwrap();
         fs::write(path.join("observations.json"), "{\"tick\":42}").unwrap();
-        let error = snapshot::resume(path, &path.join("work"), 100).err().unwrap();
+        let error = snapshot::resume(path, &path.join("work"), 100, Protocol::Ordinary).err().unwrap();
         assert_eq!(error.to_string(), "snapshot digest mismatch");
         fs::write(path.join("observations.json"), "{}").unwrap();
         fs::write(path.join("run.json"), "{}").unwrap();

@@ -48,8 +48,18 @@ def recovery_input(cohort: Path, seed: int, until: int) -> list[str]:
     return ["resume", str(source.resolve())]
 
 
-def verify(directory: Path, seed: int, until: int) -> dict:
+def verify_protocol(run: dict, expected: str) -> None:
+    hold = expected != "ordinary"
+    schema = "qualia.world_epoch.run.v2" if hold else "qualia.world_epoch.run.v1"
+    if (expected not in ("ordinary", "matched-control", "rest-onset-v1")
+            or run.get("protocol", "ordinary") != expected
+            or run.get("schema") != schema or run.get("hold_completed", False) is not hold):
+        raise ValueError("wrong sleep protocol or checkpoint policy")
+
+
+def verify(directory: Path, seed: int, until: int, protocol: str = "ordinary") -> dict:
     run = read(directory / "run.json")
+    verify_protocol(run, protocol)
     outcome = read(directory / "result.json")
     tick = outcome["tick"]
     checkpoint = directory / f"{tick:08d}"
@@ -91,6 +101,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="new cohort directory")
     parser.add_argument("--until", type=int, default=18000, help="absolute ending world tick")
     parser.add_argument("--every", type=int, default=3000, help="exact snapshot interval")
+    parser.add_argument("--sleep-arm", choices=("matched-control", "rest-onset-v1"),
+                        help="paired experiment only, both arms hold time during completed sleep publication")
     start = parser.add_mutually_exclusive_group()
     start.add_argument("--seeds", nargs="+", type=int, help="named research seeds, never blind qualification seeds")
     start.add_argument("--resume", type=Path, help="previous cohort directory with verified outcomes")
@@ -101,6 +113,10 @@ def main() -> int:
         parser.error("--above-normal requires Windows")
     if args.every < 1 or args.until < 1:
         parser.error("positive interval and tick required")
+    protocol = args.sleep_arm or "ordinary"
+    parent = args.resume or args.recover
+    if parent and read(parent / "plan.json").get("protocol", "ordinary") != protocol:
+        parser.error("a continuation must keep the original sleep protocol")
     binary = args.binary.resolve(strict=True)
     output = args.output.resolve()
     previous = read(args.resume / "cohort.json")["worlds"] if args.resume else None
@@ -123,12 +139,14 @@ def main() -> int:
                 parser.error(f"cannot continue seed {seed} to tick {args.until}")
             source = ["resume", entry["snapshot"]]
         commands[seed] = [str(binary), *source, str(output / f"seed-{seed}"), str(args.until), str(args.every)]
+        if args.sleep_arm:
+            commands[seed] += ["--sleep-arm", args.sleep_arm]
     output.mkdir(parents=True)
     sha = digest(binary)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if args.above_normal:
         flags |= subprocess.ABOVE_NORMAL_PRIORITY_CLASS
-    write(output / "plan.json", {"executable_sha256": sha, "commands": commands,
+    write(output / "plan.json", {"executable_sha256": sha, "commands": commands, "protocol": protocol,
                                  "wrapper_sha256": digest(Path(__file__)),
                                  "priority": "AboveNormal" if args.above_normal else "inherited",
                                  "recovery_of": str(args.recover.resolve()) if args.recover else None})
@@ -142,11 +160,11 @@ def main() -> int:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
                                env={**os.environ, "ALIFE_SLM_PRIOR": "off"},
                                creationflags=flags)
-            worlds[seed] = verify(output / f"seed-{seed}", seed, args.until)
+            worlds[seed] = verify(output / f"seed-{seed}", seed, args.until, protocol)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
             worlds[seed] = {"status": "failed", "error": str(error)}
         print(json.dumps(worlds[seed]), flush=True)
-    write(output / "cohort.json", {"executable_sha256": sha, "worlds": worlds})
+    write(output / "cohort.json", {"executable_sha256": sha, "protocol": protocol, "worlds": worlds})
     return int(any(w["status"] == "failed" for w in worlds.values()))
 
 

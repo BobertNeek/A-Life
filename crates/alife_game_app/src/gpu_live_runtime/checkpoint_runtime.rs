@@ -32,19 +32,19 @@ fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpo
 impl GpuLiveBrainRuntime {
     /// Offline cohorts must not age while a completed sleep cycle waits on disk.
     /// The normal tick still owns the durable permit and commits the cycle.
-    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests", feature = "world-epoch"))]
     pub fn survivor_tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         self.survivor_device_tick(SleepProgress::Device)
     }
 
     /// Opt into voluntary entry for this offline tick, including the ordinary
     /// checkpoint hold when a completed cycle is waiting for publication.
-    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests", feature = "world-epoch"))]
     pub fn survivor_tick_outcome_with_rest_onset_v1(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         self.survivor_device_tick(SleepProgress::DeviceWithRestOnsetV1)
     }
 
-    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests", feature = "world-epoch"))]
     fn survivor_device_tick(&mut self, progress: SleepProgress<'_>) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         if self.residents.values().any(|resident| {
             matches!(resident.sleep_scheduler.state().consolidation, ConsolidationState::Completed { .. })

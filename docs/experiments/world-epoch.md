@@ -5,6 +5,31 @@ births, learning and mortality. It produces living adult records for review.
 It awards no benchmark points and never installs a founder. Continue using the
 [survival benchmark](../benchmarks/n2048-survival.md) for deployment decisions.
 
+## Comparing voluntary sleep
+
+Omit `--sleep-arm` to observe ordinary gameplay. For a paired experiment, run
+the same executable twice with identical seeds, snapshot intervals and horizons.
+Use fresh output directories and the same device. Keep both runs even if a
+population dies or a checkpoint fails.
+
+```powershell
+python -B scripts/run_world_epoch.py --binary $exe --output D:\Qualia-Runs\sleep-control --sleep-arm matched-control
+python -B scripts/run_world_epoch.py --binary $exe --output D:\Qualia-Runs\sleep-rest --sleep-arm rest-onset-v1
+```
+
+Both arms hold the world clock while completed sleep work waits for publication
+to disk. The control retains ordinary sleep thresholds. The experimental arm
+also permits a mature creature to begin a cycle after a successful Rest action
+lowers sleep pressure without clearing it. It uses the creature's inherited
+cooldown and the ordinary GPU replay and checkpoint paths.
+
+The runner records the arm in the plan, run and cohort records. Repeat the
+same option on resume and recovery. The signed-off gameplay baseline and
+paired data must stay separate. Compare hatches, deaths, resident generations,
+native sleep cycles, durable weight changes and successful cold reloads. A
+logged Rest action by itself establishes none of those learning outcomes.
+Neither arm promotes a founder or qualifies a brain.
+
 ## Run a cohort
 
 From the repository root, select a fresh output directory on a development

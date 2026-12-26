@@ -16,6 +16,37 @@ class EpochTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
+    def test_only_matched_arms_share_the_completed_hold(self):
+        epoch.verify_protocol(dict(schema="qualia.world_epoch.run.v1"), "ordinary")
+        for arm in ("matched-control", "rest-onset-v1"):
+            record = dict(schema="qualia.world_epoch.run.v2", protocol=arm, hold_completed=True)
+            epoch.verify_protocol(record, arm)
+            with self.assertRaises(ValueError):
+                epoch.verify_protocol(record, "ordinary")
+            with self.assertRaises(ValueError):
+                epoch.verify_protocol(record, "rest-onset-v1" if arm == "matched-control" else "matched-control")
+            for override in [dict(hold_completed=False), dict(hold_completed=None),
+                             dict(protocol=None), dict(schema="qualia.world_epoch.run.v1")]:
+                with self.assertRaises(ValueError):
+                    epoch.verify_protocol({**record, **override}, arm)
+
+    def test_recovery_cannot_change_the_sleep_arm_at_tick_zero(self):
+        binary = self.root / "world_epoch"
+        binary.write_bytes(b"test only")
+        failed = self.root / "failed"
+        args = ["world_epoch", "--binary", str(binary), "--output", str(failed),
+                "--seeds", "41", "--sleep-arm", "rest-onset-v1"]
+        with patch("sys.argv", args), patch("builtins.print"), patch.object(
+            subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")
+        ) as invoke:
+            self.assertEqual(epoch.main(), 1)
+            self.assertEqual(invoke.call_args.args[0][-2:], ["--sleep-arm", "rest-onset-v1"])
+        self.assertEqual(epoch.read(failed / "cohort.json")["protocol"], "rest-onset-v1")
+        with patch("sys.argv", [*args[:4], str(self.root / "retry"), "--recover", str(failed)]), \
+                patch("sys.stderr"), self.assertRaises(SystemExit):
+            epoch.main()
+        self.assertFalse((self.root / "retry").exists())
+
     def test_batch_records_all_failures_and_never_reuses_output(self):
         binary = self.root / "world_epoch"
         binary.write_bytes(b"test only")
@@ -38,7 +69,7 @@ class EpochTests(unittest.TestCase):
         checkpoint = root / "00018000"
         (checkpoint / "assets").mkdir(parents=True)
         (checkpoint / "save.json").touch()
-        run = dict(seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
+        run = dict(schema="qualia.world_epoch.run.v1", seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
                    activity_policy="production_v2", authority="Gameplay", organ_aging=True,
                    spontaneous_mutations=True, teacher=False, player_input=False, promotion=False,
                    benchmark_score=None, archive="work/.active.lineage")

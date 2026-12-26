@@ -1,10 +1,10 @@
 //! Run one unattended, GPU-authoritative sanctuary, isolated from player profiles.
 use std::path::PathBuf;
 
-use alife_game_app::world_epoch::{run, verify_snapshot, Start};
+use alife_game_app::world_epoch::{run_with_protocol, verify_snapshot, Protocol, Start};
 
-const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every>\n\
-                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every>\n\
+const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1]\n\
+                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1]\n\
                      world_epoch verify <snapshot-directory>";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,6 +29,17 @@ fn execute(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>
             return Ok(());
         }
     }
+    let (args, protocol) = match args {
+        [base @ .., flag, mode] if flag == "--sleep-arm" => {
+            let protocol = match mode.to_str() {
+                Some("matched-control") => Protocol::MatchedControl,
+                Some("rest-onset-v1") => Protocol::RestOnsetV1,
+                _ => return Err(USAGE.into()),
+            };
+            (base, protocol)
+        }
+        _ => (args, Protocol::Ordinary),
+    };
     let [mode, source, destination, until, interval] = args else {
         return Err(USAGE.into());
     };
@@ -41,5 +52,5 @@ fn execute(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>
         _ => return Err(USAGE.into()),
     };
     let (output, until, interval) = (PathBuf::from(destination), number(until)?, number(interval)?);
-    run(start, &output, until, interval)
+    run_with_protocol(start, &output, until, interval, protocol)
 }
