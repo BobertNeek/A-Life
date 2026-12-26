@@ -69,3 +69,45 @@ ceilings, architectural gains, eligibility, Oja normalization and weight
 bounds still apply. Adult learning continues. The inherited replay plan
 has no samples for new peers. Their waking deltas can consolidate during
 sleep without inventing replay history.
+
+## R86 audit and controls
+
+The starting revision is `ec60b8cff2a1a8336a1b6e999ff1738f03b60703`.
+The bundled compiler inputs produced 32,768 inherited rows. None used
+disabled receptor index zero. All 32,768 expansion rows began with zero
+alpha and receptor index zero. The exhaustive recruitment test found
+23,040 eligible recurrent peers and checked their endpoints, rates and
+identities against the original. The other 9,728 rows comprise decoder
+rows and inhibitory seeds. No rows are recruited implicitly.
+
+| Target lobe | Original neurons | Inbound rows | Recruitable peers |
+| --- | ---: | ---: | ---: |
+| PerceptualIntegration | 256 | 0 | 0 |
+| InteroceptiveMotivational | 128 | 0 | 0 |
+| SocialCommunication | 256 | 0 | 0 |
+| MultimodalAssociation | 256 | 2,048 | 2,048 |
+| TemporalPredictive | 448 | 16,384 | 12,288 |
+| MemoryInterface | 256 | 1,536 | 1,536 |
+| WorkingContextExecutive | 128 | 2,304 | 2,304 |
+| ActionPlanning | 224 | 9,472 | 3,840 |
+| FlexibleReserve | 96 | 1,024 | 1,024 |
+
+The [native tests](../../../crates/alife_gpu_backend/tests/gpu_contracts/selective_plasticity.rs)
+reconstruct the donor with 512 dendritic branches and 18 VNext edges.
+The R86 control records three full-workload terrain decisions, all four
+candidate logits, motor selections, waking receipts and weights, sleep
+promotion and replay, both active banks and a post-sleep checkpoint.
+The checkpoint is restored into a fresh GPU session.
+
+For the N4096 comparisons a validated checkpoint supplies matched eligibility
+traces of 0.625 after one sealed outcome. A second real measured outcome
+provides credit. The experiment varies receptor activation, the mask and
+developmental state while keeping the task fixed. These controls test the
+learning rule. They cannot establish that a dormant circuit produces its
+own eligibility, improves foraging, or passes survival qualification.
+
+```powershell
+cargo test --locked -j 2 -p alife_core --features n4096-selective-plasticity --lib selective_plasticity -- --nocapture --test-threads=1
+cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests --test gpu_contracts selective_plasticity -- --nocapture --test-threads=1
+cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts selective_plasticity -- --nocapture --test-threads=1
+```

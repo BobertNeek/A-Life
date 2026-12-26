@@ -437,8 +437,40 @@ mod tests {
         assert_ne!(plan.phenotype().phenotype_hash(), growth.phenotype.phenotype_hash());
         assert_eq!(plan.phenotype().persistent_address_map(), growth.phenotype.persistent_address_map());
         assert_eq!(plan.phenotype().replay_capture_plan(), growth.phenotype.replay_capture_plan());
-        let disabled = source.synapses().iter().position(|s| s.receptor_index() == 0).unwrap() as u32;
-        assert!(compile(&growth, &[disabled]).is_err());
+        // The actual R86 source has no disabled receptor rows. Compile a
+        // separate negative control with one genuinely disabled projection.
+        assert!(source.synapses().iter().all(|s| s.receptor_index() != 0));
+        let route = &source.projections()[source.synapses()[active as usize].route_index() as usize];
+        let mut genome = inputs.genome().clone();
+        genome.plasticity_mask.projection_masks.insert(
+            0,
+            crate::ProjectionPlasticityMask {
+                projection: crate::ProjectionKey::new(route.source_lobe(), route.target_lobe()),
+                learning_rate_scale: crate::NormalizedScalar::ZERO,
+                plasticity_enabled: false,
+            },
+        );
+        let capacity = BrainCapacityClass::n2048();
+        let fixed_inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
+            genome,
+            &capacity,
+            inputs.development().clone(),
+            inputs.sensor_profile(),
+            inputs.n2048_candidate_asset().unwrap().clone(),
+        )
+        .unwrap();
+        let fixed = PhenotypeCompiler::compile_validated(&fixed_inputs, &capacity).unwrap();
+        assert_eq!(fixed.synapses()[active as usize].receptor_index(), 0);
+        let fixed_growth = PhenotypeGrowthMigration::compile_n2048_to_n4096(&fixed, &fixed_inputs).unwrap();
+        assert!(SelectivePlasticityPlan::compile(
+            &fixed,
+            &fixed_inputs,
+            &fixed_growth,
+            SourceProtection::AllInherited,
+            None,
+            &[active],
+        )
+        .is_err());
         assert!(compile(&growth, &[active, active]).is_err());
         assert!(compile(&growth, &[u32::MAX]).is_err());
         let mask = serde_json::json!({
