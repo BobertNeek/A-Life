@@ -98,8 +98,24 @@ impl SleepDetail {
     }
 }
 
+// Read these counters from the scheduler itself. A creature can complete
+// a cycle and die between two population snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ObservedCycles {
+    completed: u32,
+    last_consolidated_cycle_id: u64,
+}
+
+impl From<alife_core::SleepState> for ObservedCycles {
+    fn from(state: alife_core::SleepState) -> Self {
+        Self { completed: state.cycles_completed, last_consolidated_cycle_id: state.last_consolidated_cycle_id }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Experience {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_cycles: Option<ObservedCycles>,
     sealed: u64,
     learning_receipts: u64,
     nonzero_learning_receipts: u64,
@@ -208,7 +224,12 @@ impl Life {
         }
     }
 
-    fn observe_action(&mut self, runtime: &GpuLiveBrainRuntime, row: &LiveBrainTickSummary, tick: u64) -> Result<()> {
+    fn observe_action(
+        &mut self,
+        patches: &[alife_core::ExperiencePatch],
+        row: &LiveBrainTickSummary,
+        tick: u64,
+    ) -> Result<()> {
         self.experience.sealed += u64::from(row.patch_sealed);
         self.experience.memory_updates += u64::from(row.memory_updates);
         self.experience.topology_updates += u64::from(row.topology_updates);
@@ -223,8 +244,7 @@ impl Life {
             if channel.phase != ActionPhase::Completed || channel.physical.contact != PhysicalContactKind::Consumed {
                 continue;
             }
-            let patch = runtime
-                .last_sealed_patches()
+            let patch = patches
                 .iter()
                 .find(|p| {
                     p.header().organism_id == row.organism_id
@@ -307,6 +327,12 @@ impl Observations {
                 });
             }
         }
+    }
+
+    pub fn match_sleep(&self, id: OrganismId, state: alife_core::SleepState) -> Result<()> {
+        let life = self.lives.get(&id.raw()).ok_or("unobserved resident")?;
+        // Older snapshots did not record these per-life counts.
+        check(life.experience.native_cycles.is_none_or(|cycles| cycles == state.into()), "sleep counter mismatch")
     }
 
     pub fn match_world(&self, world: &HeadlessWorld) -> Result<()> {
@@ -468,8 +494,22 @@ impl Observations {
         }
         for row in rows {
             let life = self.lives.get_mut(&row.organism_id.raw()).ok_or("unknown actor")?;
-            life.observe_action(runtime, row, self.tick)?;
+            check(life.death_tick.is_none(), "retired actor in live tick summary")?;
+            life.observe_action(runtime.last_sealed_patches(), row, self.tick)?;
         }
+        for terminal in &runtime.epoch_final_ticks {
+            let row = &terminal.summary;
+            let life = self.lives.get_mut(&row.organism_id.raw()).ok_or("unknown retiring actor")?;
+            check(life.death_tick == Some(self.tick), "stale final action")?;
+            check(!row.patch_sealed || terminal.patch.is_some(), "missing final sealed patch")?;
+            life.observe_action(terminal.patch.as_slice(), row, self.tick)?;
+            life.experience.native_cycles = Some(terminal.sleep.into());
+            life.experience.heard_tokens = terminal.heard_tokens;
+            life.experience.utterances = terminal.utterances;
+        }
+        let sealed = rows.iter().filter(|row| row.patch_sealed).count()
+            + runtime.epoch_final_ticks.iter().filter(|entry| entry.summary.patch_sealed).count();
+        check(sealed == runtime.last_gpu_authority_receipts().len(), "unaccounted GPU action")?;
         for receipt in runtime.last_learning_receipts() {
             let life = self.lives.get_mut(&receipt.handle.organism_id().raw()).ok_or("unknown learning recipient")?;
             life.experience.learning_receipts += 1;
@@ -492,6 +532,7 @@ impl Observations {
             let life = self.lives.get_mut(&id).ok_or("unknown resident")?;
             check(record.lifecycle().is_alive() && life.death_tick.is_none(), "dead resident in live population")?;
             let stats = runtime.passive_life_statistics(record.organism_id()).ok_or("missing passive statistics")?;
+            life.experience.native_cycles = Some(runtime.evidence_sleep_state(record.organism_id())?.into());
             life.experience.heard_tokens = stats.heard_token_exposures();
             life.experience.utterances = stats.narration_utterances();
             life.observe(world, record);
@@ -555,6 +596,71 @@ impl Observations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_observations_do_not_imply_zero_native_cycles() {
+        let mut saved = serde_json::to_value(Experience::default()).unwrap();
+        assert!(saved.get("native_cycles").is_none());
+        let old: Experience = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(old.native_cycles, None);
+        saved["native_cycles"] = json!({"completed": 1, "last_consolidated_cycle_id": 1});
+        let updated: Experience = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(updated.native_cycles.unwrap().completed, 1);
+        assert_eq!(serde_json::to_value(updated).unwrap(), saved);
+    }
+
+    #[test]
+    #[ignore = "Requires a hardware GPU and retires two actors in a disposable World Epoch"]
+    fn retiring_actors_keep_their_last_sealed_tick_and_leave_the_live_roster() {
+        use super::super::{advance, create, drain, Protocol};
+
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let (mut runtime, mut observations) = create(21419, &dir.path().join("work")).unwrap();
+        advance(&mut runtime, &mut observations, Protocol::Ordinary).unwrap();
+        let mut registry = runtime.world().organism_registry().clone();
+        let before = observations.gpu_authority_receipts;
+        // Fault fixture only. Terminal wear is injected while the two actors
+        // are still alive so that they act and retire on the very same tick.
+        for raw in [1, 4] {
+            let id = OrganismId(raw);
+            registry
+                .with_biology_mut(id, |bio| {
+                    bio.body.health = 0.;
+                    Ok(())
+                })
+                .unwrap();
+            runtime.world_mut().replace_organism_record_exact(registry.get(id).unwrap().clone()).unwrap();
+        }
+        advance(&mut runtime, &mut observations, Protocol::Ordinary).unwrap();
+        assert_eq!(observations.gpu_authority_receipts, before + 4);
+        assert_eq!(observations.living_ids().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(runtime.epoch_final_ticks.len(), 2);
+        for raw in [1, 4] {
+            let id = OrganismId(raw);
+            let life = &observations.lives[&raw];
+            assert_eq!(life.death_tick, Some(2));
+            assert_eq!(life.last_seen_alive, 1);
+            assert_eq!(life.experience.sealed, 2);
+            assert_eq!(life.experience.learning_receipts, 2);
+            assert!(life.life_manifest.is_some() && life.experience.native_cycles.is_some());
+            assert!(runtime.archive_retirement_receipt(id).is_some());
+            assert!(runtime.last_sealed_patches().iter().all(|p| p.header().organism_id != id));
+            assert!(!observations.is_candidate(id));
+        }
+        let saved = serde_json::to_vec(&observations).unwrap();
+        let mut observations: Observations = serde_json::from_slice(&saved).unwrap();
+        advance(&mut runtime, &mut observations, Protocol::Ordinary).unwrap();
+        assert!(runtime.epoch_final_ticks.is_empty());
+        assert_eq!(observations.lives[&1].experience.sealed, 2);
+        let sealed: u64 = observations.lives.values().map(|l| l.experience.sealed).sum();
+        assert_eq!(observations.gpu_authority_receipts, sealed);
+        let id = OrganismId(2);
+        let mut state = runtime.evidence_sleep_state(id).unwrap();
+        observations.match_sleep(id, state).unwrap();
+        state.cycles_completed += 1;
+        assert!(observations.match_sleep(id, state).is_err());
+        drain(&mut runtime).unwrap();
+    }
 
     #[test]
     fn body_sleep_and_native_sleep_are_independent_and_can_overlap() {

@@ -38,6 +38,17 @@ mod sleep_atomicity_tests;
 #[cfg(test)]
 mod sleeping_body_contact_tests;
 mod staged_tick;
+
+// Retired actors are intentionally absent from the live presentation. Keep their
+// committed final actions for the experiment, for just the tick that retired them.
+#[cfg(feature = "world-epoch")]
+pub(crate) struct EpochFinalTick {
+    pub(crate) summary: LiveBrainTickSummary,
+    pub(crate) patch: Option<ExperiencePatch>,
+    pub(crate) sleep: SleepState,
+    pub(crate) heard_tokens: u64,
+    pub(crate) utterances: u64,
+}
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) mod workbench;
 use cpu_preparation::{
@@ -3870,6 +3881,8 @@ pub struct GpuLiveBrainRuntime {
     retain_sealed_patch_history: bool,
     last_learning_receipts: Vec<GpuLearningReceipt>,
     last_gpu_authority_receipts: Vec<GpuAuthorityReceiptV1>,
+    #[cfg(feature = "world-epoch")]
+    pub(crate) epoch_final_ticks: Vec<EpochFinalTick>,
     last_activity_work_receipts: Vec<BrainWorkReceipt>,
     last_throttle_decisions: Vec<alife_core::NeuralThrottleDecision>,
     last_cognitive_work_receipts: Vec<CognitiveWorkReceipt>,
@@ -6038,6 +6051,8 @@ impl GpuLiveBrainRuntime {
             retain_sealed_patch_history: options.retain_sealed_patch_history,
             last_learning_receipts: Vec::new(),
             last_gpu_authority_receipts: Vec::new(),
+            #[cfg(feature = "world-epoch")]
+            epoch_final_ticks: Vec::new(),
             last_activity_work_receipts: Vec::new(),
             last_throttle_decisions: Vec::new(),
             last_cognitive_work_receipts: Vec::new(),
@@ -7585,6 +7600,8 @@ impl GpuLiveBrainRuntime {
                 self.training.recent_activity.clear();
                 self.training.terminal_biology.clear();
             }
+            #[cfg(feature = "world-epoch")]
+            self.epoch_final_ticks.clear();
             staged_sleep.restore(self);
         } else {
             self.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Inactive;
@@ -9716,7 +9733,7 @@ impl GpuLiveBrainRuntime {
         self.backend.completed_dispatch_count()
     }
 
-    #[cfg(feature = "gpu-tests")]
+    #[cfg(any(feature = "gpu-tests", feature = "world-epoch"))]
     pub(crate) fn evidence_sleep_state(&self, organism_id: OrganismId) -> Result<SleepState, ScaffoldContractError> {
         self.residents
             .get(&organism_id.raw())
@@ -10064,7 +10081,7 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(any(
-        all(test, any(feature = "gpu-tests", feature = "production-voxel-frontend")),
+        all(test, any(feature = "gpu-tests", feature = "production-voxel-frontend", feature = "world-epoch")),
         feature = "foundation-training"
     ))]
     pub(crate) fn world_mut(&mut self) -> &mut HeadlessWorld {

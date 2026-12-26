@@ -51,6 +51,7 @@ fn match_population(save: &PortableSaveFile, observations: &Observations) -> Res
     let policy = BrainActivityPolicyV1::production_v2();
     for creature in &save.creatures {
         let brain = creature.gpu_brain.as_ref().ok_or("resident without a GPU checkpoint")?;
+        observations.match_sleep(creature.organism_id, brain.sleep)?;
         check(
             brain.organism_id == creature.organism_id
                 && brain.checkpoint_tick == save.world.tick

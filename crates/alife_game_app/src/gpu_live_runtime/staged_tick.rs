@@ -8,7 +8,31 @@ fn add_ns(dst: &mut u64, delta: u64) {
 }
 
 impl GpuLiveBrainRuntime {
+    #[cfg(feature = "world-epoch")]
+    fn capture_epoch_final_ticks(&mut self, summaries: &BTreeMap<u64, LiveBrainTickSummary>) {
+        for record in self.world.organism_registry().iter().filter(|r| !r.lifecycle().is_alive()) {
+            let id = record.organism_id();
+            let Some(summary) = summaries.get(&id.raw()) else { continue };
+            let Some(resident) = self.residents.get(&id.raw()) else { continue };
+            let patch = summary.patch_sequence_id.and_then(|sequence| {
+                self.last_sealed_patches
+                    .iter()
+                    .find(|p| p.header().organism_id == id && p.header().sequence_id.raw() == sequence)
+                    .cloned()
+            });
+            self.epoch_final_ticks.push(EpochFinalTick {
+                summary: summary.clone(),
+                patch,
+                sleep: resident.sleep_scheduler.state(),
+                heard_tokens: resident.life_statistics.heard_token_exposures(),
+                utterances: resident.life_statistics.narration_utterances(),
+            });
+        }
+    }
+
     fn clear_last_tick_receipts(&mut self) {
+        #[cfg(feature = "world-epoch")]
+        self.epoch_final_ticks.clear();
         self.last_learning_receipts.clear();
         self.last_gpu_authority_receipts.clear();
         self.last_activity_work_receipts.clear();
@@ -964,6 +988,10 @@ impl GpuLiveBrainRuntime {
         add_ns(&mut self.performance_metrics.passive_observation_wall_ns, passive_t0.map_or(0, elapsed_ns));
 
         let rec_t0 = measure.then(Instant::now);
+        // Reconciliation archives the dead, evicts their GPU handles and drops
+        // their last patches. The observer reads this only after a successful tick.
+        #[cfg(feature = "world-epoch")]
+        self.capture_epoch_final_ticks(&summaries_by_organism);
         self.reconcile_population()?;
         summaries_by_organism.retain(|raw, _| self.handles.contains_key(raw));
         sleep_journal_entries.retain(|e| self.handles.contains_key(&e.organism_id.raw()));
