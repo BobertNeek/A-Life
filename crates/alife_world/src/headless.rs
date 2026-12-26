@@ -901,8 +901,8 @@ pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
 mod island_dressing;
 mod island_life;
 pub use island_dressing::{
-    IslandCare, IslandDressingState, IslandEgg, Piece, Shape, StoredItem, Village, Wildlife, WildlifeKind,
-    WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
+    IslandCare, IslandDressingState, IslandEgg, IslandMemorialArchive, Piece, Shape, StoredItem, Village, Wildlife,
+    WildlifeKind, WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
     ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL,
     ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
     ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL,
@@ -3347,6 +3347,17 @@ impl HeadlessWorld {
         candidate.last_creature_utterance_ticks.remove(&organism_id.raw());
         candidate.last_peer_reply_ticks.remove(&organism_id.raw());
         candidate.delivered_utterance_ticks.retain(|&(listener, _), _| listener != organism_id.raw());
+        if candidate.island_dressing_state().is_some_and(|state| state.memorials.contains(&organism_id.raw())) {
+            let memorial = IslandMemorialArchive {
+                name: final_object.label.clone(),
+                death_tick: final_record.lifecycle().death_tick().ok_or(ScaffoldContractError::InvalidId)?,
+                life_manifest_digest: final_record
+                    .archive()
+                    .life_manifest_digest()
+                    .ok_or(ScaffoldContractError::InvalidId)?,
+            };
+            candidate.dressing_mut().memorial_archives.insert(organism_id.raw(), memorial);
+        }
         candidate.retire_island_organism(organism_id);
         candidate.validate_organism_bindings()?;
         *self = candidate;

@@ -173,6 +173,72 @@ impl Album {
             })
             .collect()
     }
+    /// The island records a stone for every death, even without a retained
+    /// mind. Only an eligible checkpoint can become a breed selection.
+    pub(super) fn add_memorials(
+        rt: &crate::GpuLiveBrainRuntime,
+        members: &mut Vec<Member>,
+        archived: &mut BTreeMap<u64, super::ArchivedSelection>,
+    ) {
+        let world = rt.world();
+        let Some(island) = world.island_dressing_state() else { return };
+        let Some((library, run)) = rt.player_lineage_archive() else { return };
+        let mut eligible = None;
+        for &raw in &island.memorials {
+            let id = alife_core::OrganismId(raw);
+            if world.organism_registry().get(id).is_some() {
+                continue;
+            }
+            let link = island.memorial_archives.get(&raw);
+            let digest = match link {
+                Some(m) => m.life_manifest_digest,
+                None => {
+                    // Older stones have only an ID. Never guess between histories.
+                    let Ok(Some(digest)) = library.unique_life_for(run, id) else { continue };
+                    digest
+                }
+            };
+            let Ok(manifest) = library.load_manifest(digest) else { continue };
+            let Some(life) = &manifest.life else { continue };
+            if manifest.genetic.organism_id != id
+                || life.death_tick > world.tick()
+                || link.is_some_and(|m| m.death_tick != life.death_tick)
+            {
+                continue;
+            }
+            let Some(previous) = manifest.previous_manifest_digest else { continue };
+            let Ok(birth) = library.load_manifest(previous) else { continue };
+            if birth.life.is_some() || birth.genetic != manifest.genetic {
+                continue;
+            }
+            let Ok(genome) = library.load_brain_genome(&manifest) else { continue };
+            let Some(stone) = world.entity_id(&format!("memorial-{raw}")) else { continue };
+            let key = stone.raw();
+            let can_promote = matches!(life.checkpoint, alife_core::ArchiveCheckpointDisposition::Stored(_))
+                && eligible
+                    .get_or_insert_with(|| crate::founder_promotion::archived(rt))
+                    .iter()
+                    .any(|m| m.organism == id && m.digest == digest);
+            let promotion = if can_promote {
+                archived.insert(key, (id, digest));
+                PromotionEligibility::Eligible
+            } else {
+                PromotionEligibility::NoRetainedCheckpoint
+            };
+            members.push(Member {
+                id: key,
+                genome: genome.id.raw(),
+                parents: genome.parent_genome_ids.iter().map(|id| id.raw()).collect(),
+                founder: genome.parent_genome_ids.is_empty(),
+                born: manifest.genetic.birth_tick.raw(),
+                alive: false,
+                name: link.map_or_else(|| format!("Archived {raw}"), |m| m.name.clone()),
+                brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(genome.brain_class_id),
+                promotion,
+            });
+        }
+    }
+
     pub(super) fn new(members: impl IntoIterator<Item = Member>, selected: Option<u64>) -> Option<Self> {
         let members: BTreeMap<_, _> = members.into_iter().map(|m| (m.id, m)).collect();
         let focus = match selected {

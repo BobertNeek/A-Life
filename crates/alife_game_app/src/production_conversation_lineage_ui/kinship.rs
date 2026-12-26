@@ -353,25 +353,32 @@ fn input(world: &mut World) {
 
 fn open_album(world: &mut World, selected: Option<u64>) -> bool {
     let snapshot = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
-        let (mut members, mut archived, mut key) =
-            (Album::living_members(&r.runtime), std::collections::BTreeMap::new(), u64::MAX);
-        for m in crate::founder_promotion::archived(&r.runtime) {
-            while members.iter().any(|live| live.id == key) {
+        let mut members = Album::living_members(&r.runtime);
+        let mut archived = std::collections::BTreeMap::new();
+        if r.runtime.world().island_dressing_state().is_some() {
+            Album::add_memorials(&r.runtime, &mut members, &mut archived);
+        } else {
+            let mut key = u64::MAX;
+            for m in crate::founder_promotion::archived(&r.runtime) {
+                while members.iter().any(|live| live.id == key) {
+                    key -= 1;
+                }
+                archived.insert(key, (m.organism, m.digest));
+                members.push(Member {
+                    id: key,
+                    genome: m.genome.id.raw(),
+                    parents: m.genome.parent_genome_ids.iter().map(|id| id.raw()).collect(),
+                    founder: !m.genome.provenance.ordinary_birth,
+                    born: m.born.raw(),
+                    alive: false,
+                    name: format!("Archived {}", m.organism.raw()),
+                    brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(
+                        m.genome.foundation.brain_class_id,
+                    ),
+                    promotion: pedigree::PromotionEligibility::Eligible,
+                });
                 key -= 1;
             }
-            archived.insert(key, (m.organism, m.digest));
-            members.push(Member {
-                id: key,
-                genome: m.genome.id.raw(),
-                parents: m.genome.parent_genome_ids.iter().map(|id| id.raw()).collect(),
-                founder: !m.genome.provenance.ordinary_birth,
-                born: m.born.raw(),
-                alive: false,
-                name: format!("Archived {}", m.organism.raw()),
-                brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(m.genome.foundation.brain_class_id),
-                promotion: pedigree::PromotionEligibility::Eligible,
-            });
-            key -= 1;
         }
         Album::new(members, selected).map(|album| {
             let c = ColonyChronicle::from_runtime(&r.runtime, &album);
@@ -418,3 +425,6 @@ fn focus_appearance(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod live_lifecycle;

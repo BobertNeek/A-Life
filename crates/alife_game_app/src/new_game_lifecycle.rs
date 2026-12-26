@@ -638,7 +638,7 @@ fn staging_save_path(save_path: &Path) -> Result<PathBuf, GameAppShellError> {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn lineage_archive_root(save_path: &Path) -> Result<PathBuf, GameAppShellError> {
+pub(crate) fn lineage_archive_root(save_path: &Path) -> Result<PathBuf, GameAppShellError> {
     let parent = save_path.parent().ok_or_else(|| invalid_launch("canonical New Game save path requires a parent"))?;
     let stem = save_path
         .file_stem()

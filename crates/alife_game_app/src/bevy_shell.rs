@@ -880,7 +880,10 @@ fn prepare_production_runtime(
         crate::GpuLiveBrainRuntime::from_validated_launch_config(backend, &runtime_launch, &world_config)?;
     runtime.attach_lineage_archive(
         alife_archive::LineageLibraryConfig::profile_default(
-            crate::production_conversation_lineage_ui::default_lineage_root(),
+            crate::production_conversation_lineage_ui::lineage_root_for_save(
+                &summary.ui_settings_path,
+                &runtime_launch.save_path,
+            )?,
         ),
         alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
     )?;

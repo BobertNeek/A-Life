@@ -624,7 +624,7 @@ pub struct ProductionConversationLineageUiState {
 }
 
 impl ProductionConversationLineageUiState {
-    pub(crate) fn new(summary: &ProductionVoxelLaunchSummary) -> Self {
+    pub(crate) fn new(summary: &ProductionVoxelLaunchSummary, lineage_root: PathBuf) -> Self {
         let iface = &summary.player_settings.interface;
         let save_id = summary.save_metadata.save_id.clone();
         Self {
@@ -636,7 +636,7 @@ impl ProductionConversationLineageUiState {
             bindings: trusted_bindings_for_save(&save_id, &summary.ui_settings.speech_word_bindings_by_save),
             active_save_id: (!save_id.trim().is_empty()).then_some(save_id),
             status: "Lineage Library loads when opened".into(),
-            lineage_root: default_lineage_root(),
+            lineage_root,
             ..Default::default()
         }
     }
@@ -645,7 +645,18 @@ impl ProductionConversationLineageUiState {
         save_id: &str,
         saved_bindings_by_save: &std::collections::BTreeMap<String, Vec<SurfaceTokenBinding>>,
         already_on_bus: &[alife_world::AudibleUtterance],
+        lineage_root: Option<&Path>,
     ) {
+        if let Some(root) = lineage_root {
+            self.lineage_root = root.to_owned();
+        }
+        self.lineage_loaded = false;
+        self.lineage_open = false;
+        self.lineage_rows.clear();
+        self.lineage_indices.clear();
+        self.lineage_cursor = 0;
+        self.lineage_source_filter = LineageSourceFilter::All;
+        self.cohort.clear();
         self.input_open = false;
         self.naming = None;
         self.name_pointer_capture = false;
@@ -828,7 +839,12 @@ enum LineageLabTextRole {
 
 pub fn install_production_conversation_lineage_ui(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let layout = LineageLabLayout::for_resolution(summary.resolution.0, summary.resolution.1);
-    app.insert_resource(ProductionConversationLineageUiState::new(summary))
+    let lineage_root = app
+        .world()
+        .get_non_send::<ProductionGpuBrainRuntimeResource>()
+        .and_then(|r| r.runtime.player_lineage_archive())
+        .map_or_else(default_lineage_root, |(library, _)| library.root().to_owned());
+    app.insert_resource(ProductionConversationLineageUiState::new(summary, lineage_root))
         .insert_non_send(ProductionSpeechTranslationWorker::default())
         .insert_resource(layout);
     spawn_ui(app.world_mut(), layout);
@@ -1785,6 +1801,7 @@ fn refresh_creature_speech_receipt(
             current_save_id.as_deref().unwrap_or(""),
             saved_map,
             &runtime.runtime.active_utterances(),
+            runtime.runtime.player_lineage_archive().map(|(library, _)| library.root()),
         );
         state.last_observed_tick = Some(current_tick);
         return;
@@ -1984,6 +2001,7 @@ fn handle_lineage_input(
 ) {
     if kb.just_pressed(KeyCode::Escape) || kb.just_pressed(KeyCode::KeyY) {
         state.lineage_open = false;
+        state.lineage_loaded = false;
         state.status = "Lineage Library closed".into();
         return;
     }
@@ -2614,6 +2632,18 @@ fn load_lineage_rows(root: &Path) -> Result<Vec<LineageUiRow>, alife_archive::Ar
         });
     }
     Ok(rows)
+}
+
+/// Managed worlds keep immutable manifests next to their save. Standalone
+/// saves without a local archive still use the historical profile library.
+pub(crate) fn lineage_root_for_save(settings: &Path, save: &Path) -> Result<PathBuf, GameAppShellError> {
+    let sibling = crate::new_game_lifecycle::lineage_archive_root(save)?;
+    let profile = settings.parent().unwrap_or_else(|| Path::new("."));
+    if crate::production_voxel_frontend::managed_world_slot(profile, save) || sibling.try_exists()? {
+        Ok(sibling)
+    } else {
+        Ok(default_lineage_root())
+    }
 }
 
 pub(crate) fn default_lineage_root() -> PathBuf {

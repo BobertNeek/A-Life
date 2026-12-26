@@ -1693,13 +1693,12 @@ fn apply_production_runtime_load(world: &mut World) {
         let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
             crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root).map_err(Into::into)
         })?;
-        let population = if slot_path.is_some() {
-            loaded.save.creatures.len().try_into().map_err(|_| GameAppShellError::InvalidProductionFrontend {
-                message: "World slot has an unsupported population".into(),
-            })?
-        } else {
-            current_ux.population
-        };
+        // Both quick loads and slot loads can follow a birth or a retirement.
+        // The checkpoint owns the roster. The graphics profile still bounds it.
+        let population = u16::try_from(loaded.save.creatures.len()).map_err(|_| {
+            GameAppShellError::InvalidProductionFrontend { message: "Unsupported saved population".into() }
+        })?;
+        crate::production_voxel_frontend::validate_production_population_budget(current_ux.profile_id, population)?;
         let candidate_runtime_state = load_fvr04_runtime_state_from_save(
             &loaded.save,
             &current_ux.asset_root,
@@ -1707,6 +1706,9 @@ fn apply_production_runtime_load(world: &mut World) {
             population,
         )?;
         let loaded_save_id = loaded.save.save_id.clone();
+        let loaded_seed = loaded.save.deterministic_seed;
+        let loaded_tick = loaded.save.world.tick;
+        let loaded_class = loaded.save.config.brain_class;
         let candidate_world = loaded.save.restore_headless_world()?;
         let loaded_utterances = candidate_world.audible_utterances();
         let candidate_frame =
@@ -1757,7 +1759,7 @@ fn apply_production_runtime_load(world: &mut World) {
         };
         let mode = candidate_settings.playback_mode();
         let cross_world = slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
-        let cross_world_launch = cross_world.then(|| {
+        let cross_world_launch = if cross_world {
             let launch = crate::AppShellLaunchConfig {
                 fixture_root: current_ux.asset_root.clone(),
                 config_path: PathBuf::new(),
@@ -1767,9 +1769,15 @@ fn apply_production_runtime_load(world: &mut World) {
                 start_paused: true,
                 brain_policy: alife_core::PolicyBackend::NeuralClosedLoopGpu,
             };
-            (launch, menu::sanctuary::archive_path(&current_ux, &save_path), loaded.save.config)
-        });
-        crate::bevy_shell::run_authoritative_command(world, move |runtime| {
+            let archive = crate::production_conversation_lineage_ui::lineage_root_for_save(
+                &current_ux.ui_settings_path,
+                &save_path,
+            )?;
+            Some((launch, archive, loaded.save.config))
+        } else {
+            None
+        };
+        let (telemetry, lineage_root) = crate::bevy_shell::run_authoritative_command(world, move |runtime| {
             let staging = runtime.new_staging_like_live()?;
             if let Some((launch, archive, config)) = cross_world_launch {
                 let mut cand = crate::GpuLiveBrainRuntime::from_validated_launch_config(staging, &launch, &config)?;
@@ -1778,11 +1786,13 @@ fn apply_production_runtime_load(world: &mut World) {
                     alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
                 )?;
                 *runtime = cand;
-                Ok(())
             } else {
-                runtime.replace_from_durable_save(staging, durable)
+                runtime.replace_from_durable_save(staging, durable)?;
             }
+            let root = runtime.player_lineage_archive().map(|(library, _)| library.root().to_owned());
+            Ok((runtime.authority_telemetry(), root))
         })?;
+        world.insert_resource(ProductionGpuBrainAuthorityResource { telemetry });
 
         if let Some(mut m) = world.get_resource_mut::<menu::MenuState>() {
             m.note_loaded_pause(candidate_settings.paused);
@@ -1806,6 +1816,21 @@ fn apply_production_runtime_load(world: &mut World) {
             ux.settings.follow_selection = false;
             ux.source_save_path = save_path.clone();
             ux.population = population;
+            ux.last_manual_checkpoint_status = None;
+            ux.pending_food_move = None;
+            ux.save_metadata.save_id = loaded_save_id.clone();
+            ux.save_metadata.deterministic_seed = loaded_seed;
+            ux.save_metadata.creature_count = usize::from(population);
+            let label = format!("{}:GpuAuthoritative:checkpoint-tick={}", ux.profile_id.label(), loaded_tick.raw());
+            ux.save_metadata.gpu_runtime_checkpoint_label = label.clone();
+            let gpu = &mut ux.gpu_runtime_state;
+            gpu.last_safe_checkpoint.save_id = loaded_save_id.clone();
+            gpu.last_safe_checkpoint.world_tick = loaded_tick;
+            gpu.last_safe_checkpoint.checkpoint_label = label;
+            if let [bucket] = gpu.class_bucket_allocations.as_mut_slice() {
+                bucket.max_creatures = population.max(1);
+                bucket.brain_class = loaded_class;
+            }
             if slot_path.is_some() {
                 ux.settings.runtime_save_path = save_path.to_string_lossy().into_owned();
                 ux.settings.source_save_path = ux.settings.runtime_save_path.clone();
@@ -1816,7 +1841,12 @@ fn apply_production_runtime_load(world: &mut World) {
         let saved_bindings =
             world.resource::<Fvr05ProductionUxStateResource>().settings.speech_word_bindings_by_save.clone();
         if let Some(mut conv) = world.get_resource_mut::<ProductionConversationLineageUiState>() {
-            conv.reset_after_runtime_load(&loaded_save_id, &saved_bindings, &loaded_utterances);
+            conv.reset_after_runtime_load(
+                &loaded_save_id,
+                &saved_bindings,
+                &loaded_utterances,
+                lineage_root.as_deref(),
+            );
         }
         despawn_fvr04_runtime_scene(world);
         let assets = world.remove_resource::<Fvr04RuntimeSceneAssets>().expect("FVR04 scene assets validated");

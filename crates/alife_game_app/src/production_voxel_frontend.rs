@@ -20,6 +20,20 @@ fn invalid(message: impl Into<String>) -> GameAppShellError {
     GameAppShellError::InvalidProductionFrontend { message: message.into() }
 }
 
+/// Only the profile's numbered sanctuary slots are player-owned save targets.
+/// A copied fixture or a retired slot must keep using a separate runtime file.
+pub(crate) fn managed_world_slot(profile: &Path, save: &Path) -> bool {
+    let Some(folder) = save.parent() else { return false };
+    save.file_name().is_some_and(|s| s == "sanctuary.json")
+        && folder.parent() == Some(profile.join("world-slots").as_path())
+        && folder
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("world-"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|index| index > 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Fvr05ProductionOverlayKind {
     Resources,
@@ -157,8 +171,9 @@ impl Fvr05ProductionUxSettings {
         let artifact_dir = launch.world_data_directory();
         let profile = launch.profile_id.label();
         let canonical = artifact_dir.join(format!("phase3-new-game-{}.json", save_metadata.deterministic_seed));
-        let runtime_save = if launch.app_launch.save_path == canonical {
-            canonical
+        let source = &launch.app_launch.save_path;
+        let runtime_save = if *source == canonical || managed_world_slot(&artifact_dir, source) {
+            source.clone()
         } else {
             let id = blake3::hash(save_metadata.save_id.as_bytes()).to_hex();
             artifact_dir.join(format!("{profile}_{}_{}_runtime_save.json", save_metadata.deterministic_seed, &id[..16]))
@@ -806,6 +821,7 @@ fn fvr06_gpu_runtime_save_state(
     save: &PortableSaveFile,
 ) -> Result<GpuRuntimeSaveState, GameAppShellError> {
     let b = launch.profile_id.budget();
+    let population = launch_population(launch, save)?;
     let state = GpuRuntimeSaveState {
         schema: FVR06_GPU_RUNTIME_STATE_SCHEMA.to_string(),
         schema_version: FVR06_GPU_RUNTIME_STATE_SCHEMA_VERSION,
@@ -821,7 +837,7 @@ fn fvr06_gpu_runtime_save_state(
         validation_profile: format!(
             "FVR06:{}:population={}:graphics={}:mode={}",
             launch.profile_id.label(),
-            launch.effective_population(),
+            population,
             runtime.graphics_backend,
             runtime.requested_gpu_mode.label()
         ),
@@ -835,7 +851,7 @@ fn fvr06_gpu_runtime_save_state(
             hot_slots: b.hot_brain_slots,
             warm_slots: b.warm_brain_slots,
             cold_slots: b.cold_brain_slots,
-            max_creatures: launch.effective_population().max(1),
+            max_creatures: population.max(1),
         }],
         active_profile_caps: GpuRuntimeActiveProfileCaps {
             target_fps: b.target_fps,
@@ -1500,6 +1516,12 @@ mod tests {
         launch.app_launch.save_path = owned.clone();
         let s = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
         assert_eq!(PathBuf::from(s.runtime_save_path), owned);
+        let slot = chosen.join("world-slots/world-1/sanctuary.json");
+        launch.app_launch.save_path = slot.clone();
+        let settings = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
+        assert_eq!(Path::new(&settings.runtime_save_path), slot);
+        assert!(!managed_world_slot(&chosen, &chosen.join("world-slots/retired-1/sanctuary.json")));
+        assert!(!managed_world_slot(&chosen, &chosen.join("other/world-1/sanctuary.json")));
         launch.population = None;
         assert_eq!(launch_population(&launch, &empty).unwrap(), 0);
         assert_eq!(launch_population(&launch, &occupied).unwrap(), 1);

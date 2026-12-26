@@ -50,6 +50,15 @@ pub struct IslandCare {
     pub struck_at: Option<Tick>,
 }
 
+/// The immutable life selected when this individual retired. Older stones have
+/// only an organism ID. A later save or alternate history may reuse that ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandMemorialArchive {
+    pub name: String,
+    pub death_tick: Tick,
+    pub life_manifest_digest: alife_core::Blake3Digest,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandDressingState {
     #[serde(skip)]
@@ -72,6 +81,8 @@ pub struct IslandDressingState {
     pub offspring_mutations_disabled: bool,
     #[serde(default)]
     pub memorials: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memorial_archives: BTreeMap<u64, IslandMemorialArchive>,
     /// Visual forms only. Empty in simulations without player artwork.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clay_forms: BTreeMap<u64, std::sync::Arc<ferracotta_core::CreatureBlueprint>>,
@@ -412,6 +423,17 @@ impl HeadlessWorld {
             return false;
         }
         if !self.valid_satchel(state) || state.clay_forms.values().any(|bp| bp.validate().is_err()) {
+            return false;
+        }
+        if state.memorial_archives.iter().any(|(&id, memorial)| {
+            !state.memorials.contains(&id)
+                || OrganismId(id).validate().is_err()
+                || id >= self.next_organism_id
+                || self.organism_registry.get(OrganismId(id)).is_some()
+                || memorial.death_tick > self.tick
+                || memorial.name.is_empty()
+                || memorial.life_manifest_digest.bytes().iter().all(|&byte| byte == 0)
+        }) {
             return false;
         }
         let mut ids = BTreeSet::new();

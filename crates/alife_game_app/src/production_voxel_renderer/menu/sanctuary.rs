@@ -117,17 +117,6 @@ pub(super) fn directory(ux: &Fvr05ProductionUxStateResource) -> PathBuf {
     ux.ui_settings_path.with_file_name("world-slots")
 }
 
-#[cfg(feature = "gpu-runtime")]
-pub(in crate::production_voxel_renderer) fn archive_path(ux: &Fvr05ProductionUxStateResource, path: &Path) -> PathBuf {
-    let sibling =
-        path.with_file_name(format!(".{}.lineage", path.file_stem().and_then(|s| s.to_str()).unwrap_or("sanctuary")));
-    if path.starts_with(directory(ux)) || sibling.is_dir() {
-        sibling
-    } else {
-        crate::production_conversation_lineage_ui::default_lineage_root()
-    }
-}
-
 fn slot_dir(root: &Path, index: usize) -> PathBuf {
     root.join(format!("world-{}", index + 1))
 }

@@ -4244,47 +4244,47 @@ fn validate_replacement_policy(
     Ok(())
 }
 
-// Archive attachment validates and commits these distinct runtime authorities together.
-#[allow(clippy::too_many_arguments)]
-fn attach_lineage_archive_with_owned_authorities(
-    source_run_id: Option<String>,
+fn validate_archived_birth(
+    lineage_library: &LineageLibrary,
+    manifest: &alife_core::CreatureArchiveManifest,
+    organism_id: OrganismId,
+    birth_tick: Tick,
     sensor_profile: SensorProfile,
-    world_tick: Tick,
-    residents: &BTreeMap<u64, ResidentCognition>,
-    lineage_library: &mut Option<LineageLibrary>,
-    lineage_run_id: &mut Option<String>,
-    archive_learned_capture_policy: &mut ArchiveLearnedCapturePolicy,
-    archive_birth_manifests: &mut BTreeMap<u64, Blake3Digest>,
-    config: LineageLibraryConfig,
-    learned_capture_policy: ArchiveLearnedCapturePolicy,
+    resident: &ResidentCognition,
 ) -> Result<(), GameAppShellError> {
-    if lineage_library.is_some() || lineage_run_id.is_some() || !archive_birth_manifests.is_empty() {
+    if resident.phenotype.sensor_profile() != sensor_profile {
+        return Err(ScaffoldContractError::SensorProfileMismatch.into());
+    }
+    let source_run_id = &manifest.genetic.source_run_id;
+    let genetic = &manifest.genetic;
+    let abi = resident.phenotype.foundation_abi();
+    let language = resident.phenotype.language_codebook();
+    let archived_genome = lineage_library.load_brain_genome(manifest)?;
+    if manifest.life.is_some()
+        || manifest.previous_manifest_digest.is_some()
+        || archived_genome != *resident.genome
+        || genetic.organism_id != organism_id
+        || genetic.genome_id != resident.genome.id
+        || genetic.lineage_id != resident.genome.lineage_id
+        || genetic.brain_class_id != resident.phenotype.brain_class_id()
+        || genetic.birth_tick != birth_tick
+        || genetic.sensor_profile != resident.phenotype.sensor_profile()
+        || genetic.phenotype_hash != resident.phenotype.phenotype_hash()
+        || genetic.foundation_id != abi.foundation_id()
+        || genetic.foundation_version != abi.foundation_version()
+        || genetic.compatibility_family_id != abi.compatibility_family_id()
+        || genetic.foundation_payload_digest != abi.foundation_payload_digest()
+        || genetic.persistent_address_map_digest != resident.phenotype.persistent_address_map().digest()
+        || genetic.language_codebook_id != language.id()
+        || genetic.language_codebook_digest != language.canonical_digest()
+    {
         return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "lineage archive is already attached".to_string(),
+            message: format!(
+                "existing lineage birth target conflicts for source run {source_run_id}, organism {}",
+                organism_id.raw()
+            ),
         });
     }
-    let source_run_id = source_run_id.ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-        message: "lineage archive attachment requires the durable save boundary".to_string(),
-    })?;
-    let mut candidate_library = LineageLibrary::open(config)?;
-    let mut candidate_birth_manifests = BTreeMap::new();
-    for (&raw, resident) in residents {
-        let organism_id = OrganismId(raw);
-        let digest = archive_birth_into_library(
-            &mut candidate_library,
-            &source_run_id,
-            organism_id,
-            world_tick,
-            sensor_profile,
-            resident,
-        )?;
-        candidate_birth_manifests.insert(raw, digest);
-    }
-
-    *lineage_library = Some(candidate_library);
-    *lineage_run_id = Some(source_run_id);
-    *archive_learned_capture_policy = learned_capture_policy;
-    *archive_birth_manifests = candidate_birth_manifests;
     Ok(())
 }
 
@@ -4301,36 +4301,10 @@ fn archive_birth_into_library(
     }
     if let Some(existing_digest) = lineage_library.latest_manifest_for(source_run_id, organism_id)? {
         let manifest = lineage_library.load_manifest(existing_digest)?;
-        let genetic = &manifest.genetic;
-        let abi = resident.phenotype.foundation_abi();
-        let language = resident.phenotype.language_codebook();
-        let archived_genome = lineage_library.load_brain_genome(&manifest)?;
-        if manifest.life.is_some()
-            || manifest.previous_manifest_digest.is_some()
-            || archived_genome != *resident.genome
-            || genetic.source_run_id != source_run_id
-            || genetic.organism_id != organism_id
-            || genetic.genome_id != resident.genome.id
-            || genetic.lineage_id != resident.genome.lineage_id
-            || genetic.brain_class_id != resident.phenotype.brain_class_id()
-            || genetic.birth_tick != birth_tick
-            || genetic.sensor_profile != resident.phenotype.sensor_profile()
-            || genetic.phenotype_hash != resident.phenotype.phenotype_hash()
-            || genetic.foundation_id != abi.foundation_id()
-            || genetic.foundation_version != abi.foundation_version()
-            || genetic.compatibility_family_id != abi.compatibility_family_id()
-            || genetic.foundation_payload_digest != abi.foundation_payload_digest()
-            || genetic.persistent_address_map_digest != resident.phenotype.persistent_address_map().digest()
-            || genetic.language_codebook_id != language.id()
-            || genetic.language_codebook_digest != language.canonical_digest()
-        {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: format!(
-                    "existing lineage birth target conflicts for source run {source_run_id}, organism {}",
-                    organism_id.raw()
-                ),
-            });
+        if manifest.genetic.source_run_id != source_run_id {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
+        validate_archived_birth(lineage_library, &manifest, organism_id, birth_tick, sensor_profile, resident)?;
         return Ok(existing_digest);
     }
 
@@ -5121,7 +5095,6 @@ impl GpuLiveBrainRuntime {
         let loaded_save = durable_manifest.load()?;
         let deterministic_seed = self.deterministic_seed;
         let brain_class = self.brain_class;
-        let preserve_lineage_archive = self.lineage_library.is_some();
         let homeostatic_parameters = self.homeostatic_parameters;
         let cognitive_work_cost_policy = self.cognitive_work_cost_policy;
         let schedule_sleep = self.schedule_sleep;
@@ -5136,32 +5109,9 @@ impl GpuLiveBrainRuntime {
                 candidate.observe_sidecars = observe_sidecars;
                 candidate.retain_sealed_patch_history = retain_sealed_patch_history;
                 candidate.archive_learned_capture_policy = archive_learned_capture_policy;
-                candidate.lineage_run_id = if preserve_lineage_archive {
-                    candidate.published_lineage_boundary().map(derive_lineage_run_id)
-                } else {
-                    None
-                };
-                candidate.archive_birth_manifests = if preserve_lineage_archive {
-                    candidate
-                        .world
-                        .organism_registry()
-                        .iter()
-                        .map(|record| {
-                            let organism_id = record.organism_id();
-                            let digest = record.archive().birth_manifest_digest().ok_or_else(|| {
-                                GameAppShellError::InvalidProductionFrontend {
-                                    message: format!(
-                                        "loaded organism {} is missing persisted birth-manifest identity",
-                                        organism_id.raw()
-                                    ),
-                                }
-                            })?;
-                            Ok((organism_id.raw(), digest))
-                        })
-                        .collect::<Result<BTreeMap<_, _>, GameAppShellError>>()?
-                } else {
-                    BTreeMap::new()
-                };
+                if let Some(library) = self.lineage_library.as_mut() {
+                    candidate.restore_lineage_bindings(library)?;
+                }
                 Ok(candidate)
             });
 
@@ -7007,19 +6957,62 @@ impl GpuLiveBrainRuntime {
         config: LineageLibraryConfig,
         learned_capture_policy: ArchiveLearnedCapturePolicy,
     ) -> Result<(), GameAppShellError> {
-        let source_run_id = self.published_lineage_boundary().map(derive_lineage_run_id);
-        attach_lineage_archive_with_owned_authorities(
-            source_run_id,
-            self.sensor_profile,
-            self.world.tick(),
-            &self.residents,
-            &mut self.lineage_library,
-            &mut self.lineage_run_id,
-            &mut self.archive_learned_capture_policy,
-            &mut self.archive_birth_manifests,
-            config,
-            learned_capture_policy,
-        )
+        if self.lineage_library.is_some() || self.lineage_run_id.is_some() || !self.archive_birth_manifests.is_empty() {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "lineage archive is already attached".to_string(),
+            });
+        }
+        let mut library = LineageLibrary::open(config)?;
+        self.restore_lineage_bindings(&mut library)?;
+        self.lineage_library = Some(library);
+        self.archive_learned_capture_policy = learned_capture_policy;
+        Ok(())
+    }
+
+    /// Rebind saved births by digest. A later life can already exist for a
+    /// resident when the player returns to an earlier save.
+    fn restore_lineage_bindings(&mut self, library: &mut LineageLibrary) -> Result<(), GameAppShellError> {
+        let published =
+            self.published_lineage_boundary().ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
+                message: "lineage archive attachment requires the durable save boundary".to_string(),
+            })?;
+        let mut run = None;
+        let mut bindings = BTreeMap::new();
+        for (&raw, resident) in &self.residents {
+            let id = OrganismId(raw);
+            let record = self.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let Some(digest) = record.archive().birth_manifest_digest() else { continue };
+            let Some(birth) = library.load_manifest_if_present(digest)? else { continue };
+            validate_archived_birth(library, &birth, id, record.birth_tick(), self.sensor_profile, resident)?;
+            // In a branched save the most recently admitted resident owns the
+            // current run. Older residents keep their individual birth links.
+            run = Some(birth.genetic.source_run_id);
+            bindings.insert(raw, digest);
+        }
+        let mut run = run.unwrap_or_else(|| derive_lineage_run_id(published));
+        for (&raw, resident) in &self.residents {
+            if bindings.contains_key(&raw) {
+                continue;
+            }
+            let id = OrganismId(raw);
+            let record = self.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            let digest =
+                archive_birth_into_library(library, &run, id, record.birth_tick(), self.sensor_profile, resident)?;
+            bindings.insert(raw, digest);
+        }
+        // Never overwrite a later branch when this save issues its next ID.
+        if library.latest_manifest_for(&run, self.world.next_organism_id())?.is_some() {
+            let base = derive_lineage_run_id(published);
+            run = base.clone();
+            let mut branch = 0u32;
+            while library.latest_manifest_for(&run, self.world.next_organism_id())?.is_some() {
+                branch = branch.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+                run = format!("{base}-{branch}");
+            }
+        }
+        self.lineage_run_id = Some(run);
+        self.archive_birth_manifests = bindings;
+        Ok(())
     }
 
     fn published_lineage_boundary(&self) -> Option<&GpuLoadedSaveManifest> {
@@ -7120,6 +7113,12 @@ impl GpuLiveBrainRuntime {
             receipt
         };
 
+        // Saves predating archive support have no persisted birth link. Adopt
+        // the backfill only when retiring, preserving a pristine load exactly.
+        if record.archive().birth_manifest_digest().is_none() {
+            let birth = self.archive_birth_manifest(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+            self.world.link_birth_manifest(organism_id, birth)?;
+        }
         self.world.link_life_manifest(organism_id, receipt.committed_manifest_digest)?;
         #[cfg(test)]
         if self.forced_retirement_post_receipt_failure {
@@ -10064,7 +10063,10 @@ impl GpuLiveBrainRuntime {
         self.handles.get(&organism_id.raw()).copied()
     }
 
-    #[cfg(any(all(test, feature = "gpu-tests"), feature = "foundation-training"))]
+    #[cfg(any(
+        all(test, any(feature = "gpu-tests", feature = "production-voxel-frontend")),
+        feature = "foundation-training"
+    ))]
     pub(crate) fn world_mut(&mut self) -> &mut HeadlessWorld {
         &mut self.world
     }

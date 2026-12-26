@@ -164,7 +164,7 @@ fn retire_dead_organism_cleans_island_body_and_refs_without_pending_care_and_res
     world.link_birth_manifest(first, birth_digest).unwrap();
     world.link_life_manifest(first, life_digest).unwrap();
 
-    let (final_record, _) = world.retire_dead_organism(first).unwrap();
+    let (final_record, final_body) = world.retire_dead_organism(first).unwrap();
     assert_eq!(final_record.archive().birth_manifest_digest(), Some(birth_digest));
     assert_eq!(final_record.archive().life_manifest_digest(), Some(life_digest));
     assert!(world.island_vitals(first).is_none());
@@ -181,6 +181,20 @@ fn retire_dead_organism_cleans_island_body_and_refs_without_pending_care_and_res
     assert_eq!(restored.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
     assert_eq!(restored.save_state().next_organism_id, 3);
     assert!(restored.island_dressing_state().unwrap().memorials.contains(&first.raw()));
+    let memorial = &restored.island_dressing_state().unwrap().memorial_archives[&first.raw()];
+    assert_eq!(memorial.name, final_body.label);
+    assert_eq!(Some(memorial.death_tick), final_record.lifecycle().death_tick());
+    assert_eq!(memorial.life_manifest_digest, life_digest);
+
+    // A pre-link save retains its original stones and does not invent a life.
+    let mut legacy = restored.clone();
+    legacy.dressing_mut().memorial_archives.clear();
+    let old = roundtrip_portable(&legacy, &game.creatures).unwrap();
+    assert!(old.island_dressing_state().unwrap().memorial_archives.is_empty());
+    assert!(old.island_dressing_state().unwrap().memorials.contains(&first.raw()));
+    let mut invalid = restored.clone();
+    invalid.dressing_mut().memorial_archives.get_mut(&first.raw()).unwrap().death_tick = Tick(world.tick().raw() + 1);
+    assert!(HeadlessWorld::from_save_state(&invalid.save_state()).is_err());
     assert!(restored.entity(memorial_entity).is_some());
     assert!(restored.organism_registry().get(second).is_some());
 }

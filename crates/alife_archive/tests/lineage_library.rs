@@ -232,6 +232,9 @@ fn genetic_birth_life_checkpoint_and_rebuilt_index_are_durable() {
         })
         .unwrap();
     let birth_manifest = library.load_manifest(birth).unwrap();
+    assert_eq!(library.load_manifest_if_present(Blake3Digest::from_bytes([0; 32])).unwrap(), None);
+    assert_eq!(library.load_manifest_if_present(birth).unwrap(), Some(birth_manifest.clone()));
+    assert_eq!(library.unique_life_for("run-alpha", OrganismId(7)).unwrap(), None);
     assert_eq!(library.load_brain_genome(&birth_manifest).unwrap(), genome);
     assert_eq!(library.latest_manifest_digests().unwrap(), vec![birth]);
     let checkpoint_bytes = (0..(ARCHIVE_PAGE_BYTES * 2 + 137)).map(|index| (index % 251) as u8).collect::<Vec<_>>();
@@ -261,12 +264,31 @@ fn genetic_birth_life_checkpoint_and_rebuilt_index_are_durable() {
     drop(library);
 
     fs::remove_file(root.join("lineage.db")).unwrap();
-    let rebuilt = LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
+    let mut rebuilt = LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
     assert_eq!(rebuilt.manifest_count().unwrap(), 2);
     assert_eq!(
         rebuilt.latest_manifest_for("run-alpha", OrganismId(7)).unwrap(),
         Some(receipt.committed_manifest_digest)
     );
+    assert_eq!(rebuilt.unique_life_for("run-alpha", OrganismId(7)).unwrap(), Some(receipt.committed_manifest_digest));
+    assert_eq!(rebuilt.unique_life_for("another-run", OrganismId(7)).unwrap(), None);
+    assert_eq!(rebuilt.load_manifest_if_present(birth).unwrap(), Some(birth_manifest));
+    let mut other = PassiveLifeStatistics::new(OrganismId(7), Tick(4)).unwrap();
+    other.finalize(Tick(92), "alternate history").unwrap();
+    rebuilt
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth,
+            death_tick: Tick(92),
+            final_experience_sequence: None,
+            statistics_bytes: &serde_json::to_vec(&other).unwrap(),
+            learned_checkpoint_bytes: None,
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    assert_eq!(rebuilt.unique_life_for("run-alpha", OrganismId(7)).unwrap(), None);
+    assert!(rebuilt.load_manifest(receipt.committed_manifest_digest).is_ok());
+    fs::write(root.join("manifests").join(format!("{birth}.json")), b"damaged").unwrap();
+    assert!(rebuilt.load_manifest_if_present(birth).is_err());
     drop(rebuilt);
     fs::remove_dir_all(root).unwrap();
 }

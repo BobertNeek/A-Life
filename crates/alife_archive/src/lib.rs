@@ -1064,6 +1064,20 @@ impl LineageLibrary {
         Ok(receipt)
     }
 
+    /// A portable save may be opened without its original archive. A present
+    /// entry must still pass all content and asset checks, even after a rewind.
+    pub fn load_manifest_if_present(
+        &self,
+        digest: Blake3Digest,
+    ) -> Result<Option<CreatureArchiveManifest>, ArchiveError> {
+        let indexed: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manifests WHERE digest=?1)",
+            [digest.to_string()],
+            |row| row.get(0),
+        )?;
+        indexed.then(|| self.load_manifest(digest)).transpose()
+    }
+
     pub fn load_manifest(&self, digest: Blake3Digest) -> Result<CreatureArchiveManifest, ArchiveError> {
         let (_, manifest) = self.load_manifest_with_bytes(&canonical_archive_root(&self.config.root)?, digest)?;
         self.validate_manifest_assets(&manifest)?;
@@ -1276,6 +1290,25 @@ impl LineageLibrary {
 
     pub fn manifest_count(&self) -> Result<u64, ArchiveError> {
         Ok(self.connection.query_row("SELECT COUNT(*) FROM manifests", [], |r| r.get(0))?)
+    }
+
+    /// Pre-link memorials may only resolve an unambiguous life within a run.
+    pub fn unique_life_for(
+        &self,
+        source_run_id: &str,
+        organism_id: OrganismId,
+    ) -> Result<Option<Blake3Digest>, ArchiveError> {
+        validate_run_id(source_run_id)?;
+        organism_id.validate()?;
+        let mut stmt = self
+            .connection
+            .prepare("SELECT digest FROM manifests WHERE source_run_id=?1 AND organism_id=?2 AND is_life=1 LIMIT 2")?;
+        let mut rows = stmt.query(params![source_run_id, organism_id.raw().to_string()])?;
+        let first = rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?;
+        if rows.next()?.is_some() {
+            return Ok(None);
+        }
+        first.map(|s| parse_digest_hex(&s)).transpose()
     }
 
     pub fn latest_manifest_for(
