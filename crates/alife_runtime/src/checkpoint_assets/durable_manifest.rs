@@ -1177,12 +1177,26 @@ impl GpuDurableSaveManifest {
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
     ) -> Result<GpuSaveManifestCasOutcome, GameAppShellError> {
+        self.compare_and_swap_loaded(expected, replacement).map(|(outcome, _)| outcome)
+    }
+
+    /// Return the generation verified on disk while holding the manifest lock.
+    /// On retry this is the existing generation, including its current journal.
+    /// A separate load after unlocking could observe a subsequent publication.
+    pub fn compare_and_swap_loaded(
+        &self,
+        expected: &GpuSaveManifestDigest,
+        replacement: &PortableSaveFile,
+    ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         replacement.validate_with_asset_root(&self.asset_root)?;
         let encoded = EncodedArtifact::new(replacement)?;
         let _guard = lock_cas(&self.save_path)?;
         let current = self.load()?;
         if current.digest.save_content == encoded.digest {
-            return Ok(GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest });
+            return Ok((
+                GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest.clone() },
+                current,
+            ));
         }
         if &current.digest != expected {
             return Err(GameAppShellError::GpuCheckpointManifestConflict {
@@ -1191,7 +1205,7 @@ impl GpuDurableSaveManifest {
             });
         }
         let published = self.publish_replacement_under_lock(replacement, encoded, current.authority)?;
-        Ok(GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest })
+        Ok((GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest.clone() }, published))
     }
 }
 

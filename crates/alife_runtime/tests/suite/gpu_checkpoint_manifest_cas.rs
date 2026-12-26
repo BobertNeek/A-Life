@@ -87,19 +87,19 @@ fn save_manifest_compare_and_swap_is_atomic_idempotent_and_conflict_typed() {
     let mut replacement = loaded.save.clone();
     replacement.save_id = "gpu-cas-replacement".to_string();
 
-    let first = durable.compare_and_swap(&loaded.digest, &replacement).unwrap();
+    let (first, committed) = durable.compare_and_swap_loaded(&loaded.digest, &replacement).unwrap();
     let replacement_digest = match first {
         GpuSaveManifestCasOutcome::Replaced { replacement_digest } => replacement_digest,
         other => panic!("first CAS must replace, got {other:?}"),
     };
     let published = durable.load().unwrap();
+    assert_eq!(published, committed);
     assert_eq!(published.save, replacement);
     assert_eq!(published.authority_generation(), Some(1));
 
-    assert_eq!(
-        durable.compare_and_swap(&loaded.digest, &replacement).unwrap(),
-        GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: replacement_digest.clone() }
-    );
+    let (retry, existing) = durable.compare_and_swap_loaded(&loaded.digest, &replacement).unwrap();
+    assert_eq!(existing, published);
+    assert_eq!(retry, GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest });
 
     let mut conflicting = replacement.clone();
     conflicting.save_id = "gpu-cas-conflict".to_string();

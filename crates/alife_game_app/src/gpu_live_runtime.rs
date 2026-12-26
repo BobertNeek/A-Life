@@ -1992,7 +1992,9 @@ fn assemble_checkpointed_save_from_immutable_capture(
     }
     alife_runtime::retain_current_gpu_checkpoint_manifest_entries(&mut host.replacement);
     merge_gpu_checkpoint_manifest_entries(&mut host.replacement.assets, manifest_entries)?;
-    host.replacement.validate_with_asset_root(store.root())?;
+    // The worker validates the assembled save against this same asset root in
+    // prospective_durable_reference before sending ManifestPrepared. No disk
+    // state is trusted across the commit command. CAS validates it again.
     Ok((host.replacement, capture.rows().len() as u64))
 }
 
@@ -2418,8 +2420,7 @@ impl GpuLiveCheckpointDurability {
     }
 
     fn publish(&mut self, replacement: PortableSaveFile) -> Result<DurableGpuCheckpointRef, GameAppShellError> {
-        self.durable_manifest.compare_and_swap(&self.published.digest, &replacement)?;
-        let published = self.durable_manifest.load()?;
+        let (_, published) = self.durable_manifest.compare_and_swap_loaded(&self.published.digest, &replacement)?;
         if published.save != replacement {
             return Err(GameAppShellError::InvalidProductionFrontend {
                 message: "published GPU checkpoint save differs from its validated replacement".to_string(),
