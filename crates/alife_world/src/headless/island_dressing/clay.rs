@@ -770,7 +770,7 @@ mod tests {
             village.pieces.get_mut(&id).unwrap().yaw = yaw;
             let studio = &village.pieces[&id];
             let spot = world
-                .station_ball_spot(&village, studio, false, [studio.x, studio.z], None, CLAY_BALL_RADIUS, None)
+                .station_ball_spot(&village, studio, [studio.x, studio.z], None, CLAY_BALL_RADIUS, None)
                 .expect("a clear Studio doorstep");
             let edge = studio.distance(spot.x, spot.z);
             assert!(

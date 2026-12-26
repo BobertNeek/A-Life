@@ -468,6 +468,7 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
     .unwrap();
     let active_receipt = world.apply_registered_motor_bundle(&active_bundle, speaker_entity).unwrap();
     assert!(active_receipt.succeeded);
+    let last_utterance = world.tick().raw();
     assert!(world.entity(meal_2).unwrap().is_consumed());
     assert_eq!(heard_tokens_for(&world), vec![3, 33]);
     let vocal_outcome =
@@ -633,7 +634,8 @@ fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_pri
         };
         world.try_advance_tick_with_body_events(&events).unwrap();
     }
-    assert!(9 - 1 >= 8 && 9 - 1 < SPONTANEOUS_SPEECH_COOLDOWN_TICKS);
+    let elapsed = world.tick().raw() - last_utterance;
+    assert!((8..SPONTANEOUS_SPEECH_COOLDOWN_TICKS).contains(&elapsed));
     let pf9 = world
         .perception_frame_draft(
             speaker,

@@ -113,10 +113,8 @@ fn structured_cmd(
 }
 
 fn flat_terrain_with(
-    width: usize,
-    depth: usize,
-    origin_x: f32,
-    origin_z: f32,
+    [width, depth]: [usize; 2],
+    [origin_x, origin_z]: [f32; 2],
     spacing: f32,
     heights: Vec<f32>,
     obstacles: Vec<[f32; 6]>,
@@ -191,10 +189,8 @@ fn local_steering_detour_exhausts_when_pivoting_or_tapering_without_progress() {
         .build()
         .unwrap();
     let terrain = flat_terrain_with(
-        21,
-        21,
-        -10.0,
-        -10.0,
+        [21, 21],
+        [-10.0, -10.0],
         1.0,
         vec![0.0; 21 * 21],
         vec![[0.201, -8.0, 0.301, 8.0, 0.0, 0.2]],
@@ -243,7 +239,7 @@ fn local_steering_avoids_obvious_pond_cliff_and_uphill_box_within_fov() {
             let x = origin + i as f32 * spacing;
             let z = origin + j as f32 * spacing;
             // Main pond right ahead at x in [0.05, 1.2], z in [-0.8, 0.25]; deeper cove on -Z.
-            if (x >= 0.05 && x <= 1.2 && z >= -0.8 && z <= 0.25) || (x >= -0.3 && x <= 0.05 && z <= -0.25) {
+            if ((0.05..=1.2).contains(&x) && (-0.8..=0.25).contains(&z)) || ((-0.3..=0.05).contains(&x) && z <= -0.25) {
                 heights[j * width + i] = -1.5;
             }
         }
@@ -255,7 +251,7 @@ fn local_steering_avoids_obvious_pond_cliff_and_uphill_box_within_fov() {
         .unwrap();
     pond_world
         .enable_terrain_for_new_game(
-            flat_terrain_with(width, depth, origin, origin, spacing, heights, vec![], Some(0.0)),
+            flat_terrain_with([width, depth], [origin, origin], spacing, heights, vec![], Some(0.0)),
             Vec3f::ZERO,
         )
         .unwrap();
@@ -296,7 +292,7 @@ fn local_steering_avoids_obvious_pond_cliff_and_uphill_box_within_fov() {
         .unwrap();
     cliff_world
         .enable_terrain_for_new_game(
-            flat_terrain_with(width, depth, origin, origin, spacing, cliff_heights, vec![], None),
+            flat_terrain_with([width, depth], [origin, origin], spacing, cliff_heights, vec![], None),
             Vec3f::ZERO,
         )
         .unwrap();
@@ -327,10 +323,8 @@ fn local_steering_avoids_obvious_pond_cliff_and_uphill_box_within_fov() {
     uphill_world
         .enable_terrain_for_new_game(
             flat_terrain_with(
-                width,
-                depth,
-                origin,
-                origin,
+                [width, depth],
+                [origin, origin],
                 spacing,
                 slope_heights,
                 vec![[0.25, -0.15, 0.45, 0.15, 0.12, 0.30]],
@@ -437,7 +431,7 @@ fn deliberate_flee_from_hazard_ahead_retreats_physically_before_leaving_fov() {
 #[test]
 fn slope_speed_blocked_energy_and_noop_turn_costs_are_consistent() {
     // 1. Planar vs slope speed consistency on a 0.6 slope.
-    let slope_terrain = flat_terrain_with(2, 2, 0.0, 0.0, 10.0, vec![0.0, 6.0, 0.0, 6.0], vec![], None);
+    let slope_terrain = flat_terrain_with([2, 2], [0.0, 0.0], 10.0, vec![0.0, 6.0, 0.0, 6.0], vec![], None);
     let mut forward_world = HeadlessScenarioBuilder::new(4258).agent("a", OrganismId(1), Vec3f::ZERO).build().unwrap();
     forward_world.enable_terrain_for_new_game(slope_terrain.clone(), Vec3f::new(1.0, 0.0, 1.0)).unwrap();
     let mut move_world = forward_world.clone();

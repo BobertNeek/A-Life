@@ -403,9 +403,7 @@ fn care_walkthrough() {
             }
         }
         launch.world_source = ProductionWorldSource::NewGame { seed: SEED };
-        // Match the in-game New World screen. The standalone Phase 3 launcher
-        // uses its separate six-resident default when this is omitted.
-        launch.population = Some(4);
+        assert_eq!(launch.effective_population(), 4);
         assert_eq!(launch.new_game_founder, crate::NewGameFounderSelection::CertifiedStandard2048);
     }
     launch.app_launch.asset_root = assets;
