@@ -294,6 +294,34 @@ fn dragging_across_care_does_not_drop_the_item_and_inventory_owns_escape() {
 }
 
 #[test]
+#[cfg(feature = "gpu-runtime")]
+fn satchel_owns_escape_between_ticks_even_when_the_cursor_is_over_the_world() {
+    let mut app = input_app();
+    app.init_resource::<status_hud::HudInput>()
+        .add_message::<bevy::input::keyboard::KeyboardInput>()
+        .insert_resource(ProductionGpuBrainTickScheduleResource::new(0));
+    app.world_mut().spawn((Window { focused: true, ..default() }, PrimaryWindow));
+    let key = |app: &mut App, code| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(code);
+    };
+    key(&mut app, KeyCode::KeyX);
+    app.update();
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.update();
+    assert!(app.world().resource::<State>().drawer.open);
+    assert!(!app.world().resource::<State>().captured);
+    key(&mut app, KeyCode::Escape);
+    assert!(!try_hud_input_between_ticks(app.world_mut()), "menu took the satchel's Escape");
+    app.update();
+    assert!(!app.world().resource::<State>().drawer.open);
+    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
+    key(&mut app, KeyCode::Escape);
+    assert!(try_hud_input_between_ticks(app.world_mut()), "closed satchel still took Escape");
+}
+
+#[test]
 fn ceramic_controls_fit_small_and_large_viewports() {
     for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
         let mut app = layout_app(size);

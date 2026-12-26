@@ -66,7 +66,7 @@ fn toggle_simulation(
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn try_hud_input_between_ticks(world: &mut World) -> bool {
-    if station_open(world) {
+    if !ordinary_world_input(world) {
         return false;
     }
     world.run_system_cached(hud_input_during_tick).unwrap_or(false)
@@ -179,8 +179,7 @@ fn hud_input_during_tick(
             || mouse_busy()
             || hud.deferred_panel.is_some()
             || menu_state.deferred_shortcut.is_some()
-            || dock.as_ref().is_some_and(|s| s.garden_armed || s.hand_focus.is_some())
-            || !care_dock::world_input_allowed(dock)
+            || dock.is_some_and(|s| s.blocks_hud_shortcuts())
         {
             return false;
         }

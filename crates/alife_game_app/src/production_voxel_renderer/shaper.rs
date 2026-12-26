@@ -4,6 +4,8 @@ use alife_world::{shaping::Brush, Piece, Shape, Village, FLORA, STRUCTURES};
 use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use std::sync::Arc;
 mod icons;
+#[cfg(test)]
+mod input_tests;
 mod models;
 pub(super) mod notice;
 mod tray;
@@ -273,11 +275,7 @@ impl Tray {
         }
         self.redo.clear()
     }
-    fn aim(&mut self, world: &alife_world::HeadlessWorld, mut pos: Vec3, press: bool, alternate: bool) {
-        if self.grid {
-            pos.x = pos.x.round();
-            pos.z = pos.z.round();
-        }
+    fn aim(&mut self, world: &alife_world::HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
         self.pointer = Some(pos);
         let center = [pos.x, pos.z];
         if self.pending.is_some() {
@@ -431,10 +429,59 @@ fn input(
     let dt = t.last_update.replace(now).map_or(0., |last| (now - last).clamp(0., 0.25) as f32);
     t.elapsed = (t.elapsed + dt).min(0.6);
     t.hold -= dt;
-    if !win.focused || !mouse.pressed(MouseButton::Left) {
+    let left = mouse.pressed(MouseButton::Left);
+    let finishing = !left
+        && t.down
+        && mouse.just_released(MouseButton::Left)
+        && matches!(t.tool, Tool::Brush(b) if b != Brush::Ramp)
+        && t.last.is_some();
+    if !win.focused {
+        t.queued = None;
         t.reset();
+        return;
     }
-    if win.focused && t.open {
+    if !left {
+        t.down = false;
+        if !finishing && t.queued.is_none() {
+            t.reset();
+        }
+    }
+    if !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)) || hand.is_some_and(|h| h.held.is_some()) {
+        return;
+    }
+    if keys.clear_just_pressed(KeyCode::F9) {
+        t.act(Action::Toggle);
+        t.block = true;
+        return;
+    }
+    if t.open && (keys.clear_just_pressed(KeyCode::Escape) || mouse.just_pressed(MouseButton::Right)) {
+        t.act(Action::Cancel);
+        t.block = true;
+        return;
+    }
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if t.open {
+        if let Some(f) = follow.as_mut() {
+            f.enabled = false;
+        }
+        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+        for (key, a) in [
+            (KeyCode::BracketLeft, Action::Radius(-1.)),
+            (KeyCode::BracketRight, Action::Radius(1.)),
+            (KeyCode::KeyR, Action::Turn(if shift { -1. } else { 1. })),
+            (KeyCode::Delete, Action::Tool(Tool::Remove)),
+            (KeyCode::KeyG, Action::Grid),
+        ] {
+            if keys.clear_just_pressed(key) {
+                t.act(a)
+            }
+        }
+        if ctrl && keys.clear_just_pressed(KeyCode::KeyZ) {
+            t.act(Action::Undo)
+        }
+        if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
+            t.act(Action::Redo)
+        }
         if let Some(r) = runtime.as_ref() {
             if let Some((pos, shift)) = t.queued.take() {
                 let held = t.down;
@@ -447,10 +494,6 @@ fn input(
             }
         }
     }
-    if !win.focused || !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)) || hand.is_some_and(|h| h.held.is_some())
-    {
-        return;
-    }
     let Some(cursor) = win.cursor_position() else {
         t.reset();
         return;
@@ -460,16 +503,6 @@ fn input(
     let pressed = mouse.just_pressed(MouseButton::Left);
     let layout = tray::layout(&t, size);
     let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-    if keys.clear_just_pressed(KeyCode::F9) {
-        t.act(Action::Toggle);
-        t.block = true;
-        return;
-    }
-    if t.open && (keys.clear_just_pressed(KeyCode::Escape) || mouse.just_pressed(MouseButton::Right)) {
-        t.act(Action::Cancel);
-        t.block = true;
-        return;
-    }
     if let Some(button) = hit {
         t.block = true;
         if pressed {
@@ -503,27 +536,6 @@ fn input(
         }
         return;
     }
-    if let Some(f) = follow.as_mut() {
-        f.enabled = false;
-    }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    for (key, a) in [
-        (KeyCode::BracketLeft, Action::Radius(-1.)),
-        (KeyCode::BracketRight, Action::Radius(1.)),
-        (KeyCode::KeyR, Action::Turn(if keys.pressed(KeyCode::ShiftLeft) { -1. } else { 1. })),
-        (KeyCode::Delete, Action::Tool(Tool::Remove)),
-        (KeyCode::KeyG, Action::Grid),
-    ] {
-        if keys.clear_just_pressed(key) {
-            t.act(a)
-        }
-    }
-    if ctrl && keys.clear_just_pressed(KeyCode::KeyZ) {
-        t.act(Action::Undo)
-    }
-    if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
-        t.act(Action::Redo)
-    }
     if pressed {
         t.down = true;
         t.stroke = false;
@@ -543,12 +555,29 @@ fn input(
     ) else {
         return;
     };
-    let pos = Vec3::new(hit.x, hit.y, hit.z);
+    let mut pos = Vec3::new(hit.x, hit.y, hit.z);
+    if t.grid {
+        pos.x = pos.x.round();
+        pos.z = pos.z.round();
+    }
     t.pointer = Some(pos);
+    // A drag can end between periodic brush samples. Keep its previous
+    // point and undo snapshot until edit() has joined the last segment.
+    if finishing {
+        if t.last.is_none_or(|p| p.xz().distance(pos.xz()) < t.radius * 0.18) {
+            t.reset();
+            return;
+        }
+        t.hold = 0.;
+        t.down = true;
+    }
     if let Some(r) = runtime {
-        t.aim(r.runtime.world(), pos, pressed, keys.pressed(KeyCode::ShiftLeft));
-    } else if pressed {
-        t.queued = Some((pos, keys.pressed(KeyCode::ShiftLeft)));
+        t.aim(r.runtime.world(), pos, pressed, shift);
+    } else if pressed || finishing {
+        t.queued = Some((pos, shift));
+    }
+    if finishing {
+        t.down = false;
     }
 }
 

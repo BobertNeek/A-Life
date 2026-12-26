@@ -169,6 +169,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn blocks_hud_shortcuts(&self) -> bool {
+        // Escape closes an open satchel even with the cursor over the island.
+        self.captured || self.drawer.open || self.garden_armed || self.hand_focus.is_some()
+    }
+
     pub(super) fn camera_keys_allowed(&self) -> bool {
         !self.feed_open
     }

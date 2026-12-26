@@ -86,7 +86,7 @@ pub(super) fn zoom_camera(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
-    if station_open(world) {
+    if !ordinary_world_input(world) {
         return false;
     }
     use bevy::prelude::Query;
