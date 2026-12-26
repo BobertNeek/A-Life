@@ -1769,7 +1769,7 @@ mod tests {
         )));
 
         // Also verify pre-puberty reproductive clamping is surfaced cleanly and preserves exact conservation.
-        let mut primed_reproductive = initial.clone();
+        let mut primed_reproductive = initial;
         assert!(primed_reproductive
             .graph_state
             .set_target_concentration(
