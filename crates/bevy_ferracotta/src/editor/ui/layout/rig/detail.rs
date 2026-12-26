@@ -242,17 +242,36 @@ impl Pane<'_> {
                 false,
             );
         }
-        let hint = if w.preview_clip && clip.is_some() {
-            "Previewing the clip. Edit pose copies this frame to the joint controls. Your saved keys stay intact."
+        if let Some(clip) = clip {
+            self.pair(
+                355.,
+                [
+                    (if clip.eyelids { "Drives blink" } else { "Use to blink" }, A::Eyelids,
+                     if clip.eyelids { "Stop using this clip for blinking and sleep" }
+                     else { "Assign this clip to blinking and sleep. Start open and end closed. This replaces its use as a walk." },
+                     clip.eyelids),
+                    (if clip.walk { "Drives walk" } else { "Use to walk" }, A::Walk,
+                     if clip.walk { "Restore the original walk and keep this clip" }
+                     else { "Loop this clip while moving. Match the first and last pose. This replaces its use for blinking." },
+                     clip.walk),
+                ],
+            );
+        }
+        let hint = if clip.is_some_and(|c| c.eyelids) {
+            "Blink and sleep use this motion. The last pose closes the eyes."
+        } else if clip.is_some_and(|c| c.walk) {
+            "Walking loops this clip. Match the first and last pose for a smooth stride."
+        } else if w.preview_clip && clip.is_some() {
+            "Edit pose copies this frame to the joint controls. Saved keys stay intact."
         } else {
-            "Recording the working pose. Save a key, extend the time, then bend the joints for your next pose."
+            "Save a key, extend the time, then bend the joints for your next pose."
         };
         caption(
             self.l,
             self.x,
-            self.y + 362.,
+            self.y + if clip.is_some() { 401. } else { 362. },
             232.,
-            151.,
+            if clip.is_some() { 112. } else { 151. },
             format!(
                 "{count} {}  ·  {:.2} s",
                 if count == 1 { "key" } else { "keys" },
@@ -268,7 +287,7 @@ impl Pane<'_> {
         self.pair(
             12.,
             [
-                ("Simplify", A::Fuse(false), "Remove triangles while protecting seams", !fusing),
+                ("Simplify", A::Fuse(false), "Keep seams and the reach of each joint in rest and full bend", !fusing),
                 ("Fuse clay", A::Fuse(true), "Join overlapping pieces into a continuous surface", fusing),
             ],
         );

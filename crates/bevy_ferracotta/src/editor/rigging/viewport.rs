@@ -232,7 +232,7 @@ fn stroke(
     let w = &t.rig;
     let radius = w.brush();
     if w.mode == Mode::Finish {
-        let Some(change) = w.finish(&bp.blueprint, v) else {
+        let Some(change) = w.finish(&bp.blueprint, Some(v)) else {
             return false;
         };
         return commit(t, history, bp, change, first);
@@ -241,7 +241,7 @@ fn stroke(
         let Some(b) = bp.blueprint.design.rig.as_ref().and_then(|r| r.bones.get(w.selected)) else {
             return false;
         };
-        Change::Weight { vertex: v, bone: b.name.clone(), value: w.weight, radius }
+        w.weight_edit(v, b)
     } else {
         Change::Smooth { vertex: v, strength: w.strength, radius }
     };
@@ -381,6 +381,10 @@ pub(in crate::editor) fn input(
                 };
                 w.last = Some(vertex);
                 w.last_face = Some(face);
+                if w.softening_piece() {
+                    stroke(t, history, bp, vertex, true);
+                    return;
+                }
                 if w.mode == Mode::Mesh && w.gesture == Gesture::Reshape {
                     return;
                 }
@@ -687,6 +691,7 @@ pub(in crate::editor) fn draw(
                 let radius = match w.gesture {
                     Gesture::Place(_) => w.size * 0.5,
                     Gesture::Reshape => 0.,
+                    _ if w.softening_piece() => 0.,
                     _ => w.brush(),
                 };
                 let right = frame.visual.rotation.inverse() * *view.right();

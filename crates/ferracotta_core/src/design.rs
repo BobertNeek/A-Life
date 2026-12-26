@@ -554,11 +554,24 @@ impl SourceMesh {
         self.colors.get(vertex).is_some_and(|rgb| rgb[0] as f32 > rgb[2] as f32 * 1.25)
     }
 
+    /// Mark positions used by a face without renumbering the editable points.
+    /// Tessellated poles and a few importers leave unreferenced points behind.
+    pub fn surface_vertices(&self) -> Vec<bool> {
+        let mut used = vec![false; self.vertices.len()];
+        for &id in self.triangles.iter().flatten() {
+            if let Some(entry) = used.get_mut(id as usize) {
+                *entry = true;
+            }
+        }
+        used
+    }
+
     /// Refresh after changing bind vertices. Also useful for hand-built models.
     pub fn fit_contacts(&mut self) {
         self.contacts.clear();
+        let used = self.surface_vertices();
         if self.vertices.len() <= 48 {
-            self.contacts.extend(0..self.vertices.len() as u32);
+            self.contacts.extend((0..self.vertices.len() as u32).filter(|&i| used[i as usize]));
             return;
         }
         for i in -1..=1 {
@@ -572,6 +585,7 @@ impl SourceMesh {
                         .vertices
                         .iter()
                         .enumerate()
+                        .filter(|(index, _)| used[*index])
                         .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
                     {
                         self.contacts.push(index as u32);

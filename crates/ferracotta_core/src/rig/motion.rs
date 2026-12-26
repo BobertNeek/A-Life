@@ -1,6 +1,7 @@
 //! The GLB writer and Bevy use the same local poses. A track stores offsets
 //! from the bind pose so moving a pivot never snaps it back to its old rest.
 use super::*;
+mod gait;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,10 +71,14 @@ fn sample<const N: usize>(keys: &[[f32; N]], t: f32, default: [f32; N]) -> [f32;
 }
 
 impl Rig {
-    /// Length of the captured walk cycle. Hosts that drive steps by distance
+    /// Length of the active walk cycle. Hosts that drive steps by distance
     /// can advance both the feet and support sampling by the same phase.
     pub fn walk_duration(&self) -> Option<f32> {
-        self.clips.iter().find(|c| c.walk).map(|c| c.duration)
+        self.walk_cycle().map(PoseClip::duration).or_else(|| self.clips.iter().find(|c| c.walk).map(|c| c.duration))
+    }
+
+    pub(crate) fn walk_cycle(&self) -> Option<&PoseClip> {
+        self.animations.iter().find(|c| c.walk)
     }
 
     pub(crate) fn locals(&self, rest: &[V], activity: AnimationActivity, time: f32, flex: f32) -> Vec<Transform> {
@@ -86,7 +91,13 @@ impl Rig {
                 rotation: IDENTITY,
             })
             .collect();
-        if let Some(clip) = self.clips.iter().find(|c| {
+        if let Some(walk) = self.walk_cycle().filter(|_| activity == AnimationActivity::Moving) {
+            let t = time.rem_euclid(walk.duration());
+            for ((p, v), b) in result.iter_mut().zip(walk.sample(t)).zip(&self.bones) {
+                p.rotation = b.bend(v);
+            }
+            self.fit_walk(rest, &mut result);
+        } else if let Some(clip) = self.clips.iter().find(|c| {
             matches!((c.walk, activity), (true, AnimationActivity::Moving) | (false, AnimationActivity::Signaling))
         }) {
             let t = time.rem_euclid(clip.duration) / clip.duration;
@@ -113,49 +124,36 @@ impl Rig {
         result
     }
 
-    /// Measure support on the same weighted surface as the visible rig. The
-    /// generic cage can move independently of the captured legs and feet.
-    pub(crate) fn support(
-        &self,
-        source: &SourceMesh,
-        nodes: &[SpineNode],
-        up: V,
-        activity: AnimationActivity,
-        time: f32,
-    ) -> f32 {
-        let active = matches!(
-            activity,
-            AnimationActivity::Moving | AnimationActivity::Signaling | AnimationActivity::Interacting
-        );
-        let palette = if active {
-            let grip = if activity == AnimationActivity::Interacting { 0.8 } else { 0. };
-            self.palette(&self.rest(source, nodes), activity, time, grip)
-        } else {
-            vec![]
-        };
-        source
-            .contacts
-            .iter()
-            .filter_map(|&index| {
-                let i = index as usize;
-                let p = source.fitted_position(*source.vertices.get(i)?, nodes);
-                if palette.is_empty() {
-                    return Some(dot(p, up));
-                }
-                let skin = self.skin.get(i)?;
-                Some(skin.iter().map(|(joint, w)| w * dot(palette[joint as usize].point(p), up)).sum())
-            })
-            .fold(f32::INFINITY, f32::min)
-    }
-
     /// Evaluate one skin palette. Bevy uses this directly, and the Studio
     /// overlay uses it to draw handles in the animated position.
     pub fn palette(&self, rest: &[V], activity: AnimationActivity, time: f32, flex: f32) -> Vec<Transform> {
+        self.palette_with_eyelids(rest, activity, time, flex, 0.)
+    }
+    /// Layer an opt-in eyelid clip over the current walk and hand pose.
+    /// Explicit playback and exports can still inspect the unmodified keys.
+    pub fn palette_with_eyelids(
+        &self,
+        rest: &[V],
+        activity: AnimationActivity,
+        time: f32,
+        flex: f32,
+        closure: f32,
+    ) -> Vec<Transform> {
         if rest.len() != self.bones.len() || !time.is_finite() || !flex.is_finite() {
             return Vec::new();
         }
         let Ok(order) = self.order() else { return Vec::new() };
-        let out = self.locals(rest, activity, time, flex);
+        let mut out = self.locals(rest, activity, time, flex);
+        if closure.is_finite() && closure > 0. {
+            if let Some(clip) = self.animations.iter().find(|c| c.eyelids) {
+                let angles = clip.eyelid_bends(closure.min(1.));
+                for ((p, b), v) in out.iter_mut().zip(&self.bones).zip(angles) {
+                    if v != [0.; 3] {
+                        p.rotation = quat_normalize(quat_mul(p.rotation, b.bend(v)));
+                    }
+                }
+            }
+        }
         Self::globalize(rest, &self.bones, &order, out)
     }
     pub fn clip_palette(&self, rest: &[V], name: &str, time: f32) -> Option<Vec<Transform>> {

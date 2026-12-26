@@ -235,8 +235,9 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
     }
 
     fn run(&mut self, op: Edit) -> Result<(), String> {
+        let rig_edit = matches!(op, Edit::Rig { .. });
         match op {
-            Edit::Rig { edit } => crate::rig::apply(self.bp, &edit)?,
+            Edit::Rig { edit } => crate::rig::apply_to_validated(self.bp, &edit)?,
             Edit::Rename { name } => self.bp.name = name,
             Edit::Node { index, position, radius, stretch, roll } => {
                 let BodyCore::SdfSpine { nodes, .. } = &mut self.bp.core else {
@@ -429,7 +430,9 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             Edit::Paint { stamp } => self.bp.design.paint.push(stamp),
             Edit::ClearPaint => self.bp.design.clear_paint(),
         }
-        self.bp.validate().map_err(|e| e.to_string())?;
+        if !rig_edit {
+            self.bp.validate().map_err(|e| e.to_string())?;
+        }
         self.aliases.retain(|_, id| self.bp.attachments.iter().any(|a| a.id == *id));
         Ok(())
     }

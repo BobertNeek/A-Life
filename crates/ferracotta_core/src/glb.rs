@@ -22,6 +22,15 @@ struct Buffers {
     accessors: Vec<Value>,
 }
 impl Buffers {
+    fn indices(&mut self, indices: &[u32]) -> usize {
+        // glTF reserves the largest value of each index format for primitive restart.
+        if indices.iter().all(|&i| i < u32::from(u16::MAX)) {
+            self.append(indices.len(), "SCALAR", U16, indices.iter().flat_map(|&i| (i as u16).to_le_bytes()))
+        } else {
+            self.append(indices.len(), "SCALAR", U32, indices.iter().flat_map(|i| i.to_le_bytes()))
+        }
+    }
+
     fn append(&mut self, count: usize, ty: &str, format: u32, bytes: impl Iterator<Item = u8>) -> usize {
         let offset = self.data.len();
         self.data.extend(bytes);
@@ -237,7 +246,7 @@ impl Scene {
         let mut primitives = Vec::new();
         for ((surface, band), indices) in groups {
             let rough = rough(surface);
-            let tris = b.append(indices.len(), "SCALAR", U32, indices.into_iter().flat_map(u32::to_le_bytes));
+            let tris = b.indices(&indices);
             b.target(tris, ELEMENT_ARRAY_BUFFER);
             let index = self.materials.len();
             let heat = [[0., 0., 0.], [0.39, 0.041, 0.004], [1., 0.24, 0.007], [1., 0.67, 0.078]][band];
@@ -426,6 +435,11 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
             bones.push(parent);
         }
         body_map.push(bones[0]);
+        if l.role == PartRole::LocomotionLimb {
+            if let Some((_, rig)) = &mut scene.capture {
+                rig.feet.push(bones[l.joints.len() - 1] as u16);
+            }
+        }
         shapes.push((name, mesh, coat.surface));
         limb_bones.push(bones);
     }
@@ -556,13 +570,15 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
         ("Walk", AnimationActivity::Moving, 1., std::f32::consts::TAU / 7.2),
         ("Greet", AnimationActivity::Signaling, 0., 2.4),
     ] {
-        let clip = bp
-            .design
-            .rig
-            .as_ref()
-            .and_then(|r| r.clips.iter().find(|c| c.walk == (activity == AnimationActivity::Moving)));
-        if authored.is_empty() || !bp.attachments.is_empty() || clip.is_some() {
-            clips.push(rig.sample(&mut scene, bp, name, activity, speed, clip.map_or(duration, |c| c.duration)));
+        let period = bp.design.rig.as_ref().and_then(|r| {
+            if activity == AnimationActivity::Moving {
+                r.walk_duration()
+            } else {
+                r.clips.iter().find(|c| !c.walk).map(|c| c.duration)
+            }
+        });
+        if authored.is_empty() || !bp.attachments.is_empty() || period.is_some() {
+            clips.push(rig.sample(&mut scene, bp, name, activity, speed, period.unwrap_or(duration)));
         }
     }
     if bp.design.rig.as_ref().is_some_and(|r| r.bones.iter().any(|b| b.flex != [0.; 3])) {
@@ -574,6 +590,54 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
         }
     }
     Ok((scene, clips))
+}
+
+// Keep every channel, including explicit rest rotations consumed by the game.
+// Identical constant channels can refer to one glTF sampler. On a baked clock,
+// two equal endpoints describe a stationary channel for its full duration.
+struct Animation<'a> {
+    times: &'a [[f32; 1]],
+    baked: bool,
+    clocks: [Option<usize>; 2],
+    constants: std::collections::BTreeMap<Vec<u32>, usize>,
+    samplers: Vec<Value>,
+    channels: Vec<Value>,
+}
+
+impl<'a> Animation<'a> {
+    fn new(times: &'a [[f32; 1]], baked: bool) -> Self {
+        Self { times, baked, clocks: [None; 2], constants: Default::default(), samplers: vec![], channels: vec![] }
+    }
+
+    fn add<const N: usize>(&mut self, bin: &mut Buffers, node: usize, path: &str, keys: &[[f32; N]]) {
+        debug_assert_eq!(self.times.len(), keys.len());
+        let fixed = keys.iter().all(|key| key == &keys[0]);
+        let constant = fixed.then(|| keys[0].map(f32::to_bits).to_vec());
+        let sampler = if let Some(&id) = constant.as_ref().and_then(|k| self.constants.get(k)) {
+            id
+        } else {
+            let short = fixed && self.baked && keys.len() > 2;
+            let bounds = [self.times[0], self.times[self.times.len() - 1]];
+            let input = *self.clocks[usize::from(short)].get_or_insert_with(|| {
+                let clock = bin.floats(if short { &bounds } else { self.times }, "SCALAR");
+                bin.accessors[clock]["min"] = json!(bounds[0]);
+                bin.accessors[clock]["max"] = json!(bounds[1]);
+                clock
+            });
+            let output = bin.floats(if short { &keys[..2] } else { keys }, if N == 3 { "VEC3" } else { "VEC4" });
+            let id = self.samplers.len();
+            self.samplers.push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
+            if let Some(key) = constant {
+                self.constants.insert(key, id);
+            }
+            id
+        };
+        self.channels.push(json!({"sampler":sampler,"target":{"node":node,"path":path}}));
+    }
+
+    fn finish(self, name: &str) -> Value {
+        json!({"name":name,"samplers":self.samplers,"channels":self.channels})
+    }
 }
 
 // Preserve the exact key times. Split long Euler arcs so glTF shortest-arc
@@ -612,17 +676,12 @@ fn encode_pose(scene: &mut Scene, bones: &[usize], clip: &rig::PoseClip) -> Valu
             track.push(q);
         }
     }
-    let input = scene.bin.floats(&times.into_iter().map(|t| [t]).collect::<Vec<_>>(), "SCALAR");
-    scene.bin.accessors[input]["min"] = json!([0.]);
-    scene.bin.accessors[input]["max"] = json!([clip.duration()]);
-    let mut samplers = vec![];
-    let mut channels = vec![];
+    let times = times.into_iter().map(|t| [t]).collect::<Vec<_>>();
+    let mut animation = Animation::new(&times, false);
     for (&node, track) in bones.iter().zip(&tracks) {
-        let output = scene.bin.floats(track, "VEC4");
-        channels.push(json!({"sampler":samplers.len(),"target":{"node":node,"path":"rotation"}}));
-        samplers.push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
+        animation.add(&mut scene.bin, node, "rotation", track);
     }
-    json!({"name":clip.name,"samplers":samplers,"channels":channels})
+    animation.finish(&clip.name)
 }
 
 struct Motion<'a> {
@@ -719,15 +778,7 @@ impl Motion<'_> {
             rig.clips.push(rig::Clip { walk: activity == AnimationActivity::Moving, duration, tracks });
             return Value::Null;
         }
-        let input = scene.bin.floats(&times, "SCALAR");
-        scene.bin.accessors[input]["min"] = json!([0.]);
-        scene.bin.accessors[input]["max"] = json!([duration]);
-        let mut samplers = Vec::new();
-        let mut channels = Vec::new();
-        let mut push = |i: usize, path: &str, output: usize| {
-            channels.push(json!({"sampler":samplers.len(),"target":{"node":i,"path":path}}));
-            samplers.push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
-        };
+        let mut animation = Animation::new(&times, true);
         for (i, keys) in positions.iter_mut().enumerate() {
             if !keys.is_empty() {
                 let parent = scene.parent_inverse(i);
@@ -736,7 +787,7 @@ impl Motion<'_> {
                         *p = quat_rotate(parent, *p);
                     }
                 }
-                push(i, "translation", scene.bin.floats(keys, "VEC3"));
+                animation.add(&mut scene.bin, i, "translation", keys);
             }
         }
         for (i, keys) in rotations.iter_mut().enumerate() {
@@ -752,14 +803,50 @@ impl Motion<'_> {
                     keys[j] = keys[j].map(|v| -v);
                 }
             }
-            push(i, "rotation", scene.bin.floats(keys, "VEC4"));
+            animation.add(&mut scene.bin, i, "rotation", keys);
         }
-        json!({"name":name,"samplers":samplers,"channels":channels})
+        animation.finish(name)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_indices_stop_before_the_reserved_value() {
+        let mut bin = Buffers::default();
+        for (last, format, bytes) in [(65534, U16, 6), (65535, U32, 12), (70000, U32, 12)] {
+            let index = bin.indices(&[0, 1, last]);
+            assert_eq!(bin.accessors[index]["componentType"], format);
+            assert_eq!(bin.views[index]["byteLength"], bytes);
+        }
+    }
+
+    #[test]
+    fn stationary_bends_share_a_sampler_and_retain_their_channel() {
+        let times = [[0.], [0.125], [1.]];
+        for baked in [false, true] {
+            let mut bin = Buffers::default();
+            let mut motion = Animation::new(&times, baked);
+            for i in 0..3 {
+                motion.add(&mut bin, i, "rotation", &[ALIGNED; 3]);
+            }
+            motion.add(&mut bin, 3, "rotation", &[ALIGNED, [1., 0., 0., 0.], ALIGNED]);
+            let clip = motion.finish("Bend");
+            assert_eq!(clip["channels"].as_array().unwrap().len(), 4);
+            assert_eq!(clip["samplers"].as_array().unwrap().len(), 2);
+            for (i, c) in clip["channels"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(c["target"]["node"], i);
+                assert_eq!(c["sampler"], usize::from(i == 3));
+                let s = &clip["samplers"][usize::from(i == 3)];
+                for name in ["input", "output"] {
+                    let id = s[name].as_u64().unwrap() as usize;
+                    assert_eq!(bin.accessors[id]["count"], if baked && i < 3 { 2 } else { 3 });
+                }
+                assert_eq!(bin.accessors[s["input"].as_u64().unwrap() as usize]["max"], json!([1.]));
+            }
+        }
+    }
+
     #[test]
     fn kiln_exports_shared_skinned_geometry_with_dark_masonry_and_glowing_fire() {
         let data = export_glb(&CreatureBlueprint::default()).unwrap();

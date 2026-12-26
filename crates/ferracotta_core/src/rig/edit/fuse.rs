@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::HashMap;
 mod transfer;
+pub(super) use transfer::fit;
 
 pub(super) fn bounds(points: impl Iterator<Item = V>) -> (V, V) {
     points.fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(mut lo, mut hi), p| {

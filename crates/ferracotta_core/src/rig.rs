@@ -9,12 +9,15 @@ mod edit;
 mod inherit;
 mod motion;
 mod poses;
+mod support;
+pub(crate) use edit::apply_to_validated;
 pub use edit::{apply, guide, piece_mask, Change, Mask, Primitive};
 pub(crate) use inherit::inherit;
 pub use inherit::{inheritance, Inheritance};
 pub use motion::Transform;
 pub(crate) use motion::{Clip, Track};
 pub use poses::{PoseClip, PoseKey};
+pub use support::GroundSurface;
 
 type V = [f32; 3];
 type Q = [f32; 4];
@@ -145,6 +148,10 @@ pub struct Rig {
     pub surfaces: Arc<Vec<Option<crate::SurfaceTexture>>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub procedural: bool,
+    /// Ends of captured locomotion chains. Renaming an ankle must not
+    /// change the stance of a growing quadruped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) feet: Vec<u16>,
 }
 
 impl Rig {
@@ -165,7 +172,18 @@ impl Rig {
         if !self.surfaces.is_empty() && self.surfaces.len() != self.skin.len() {
             return Err("Expected one finish per vertex".into());
         }
+        let mut seen = BTreeSet::new();
+        if self.feet.iter().any(|&j| j == 0 || j as usize >= n || !seen.insert(j)) {
+            return Err("Each captured foot must identify a different limb joint.".into());
+        }
         let mut names = BTreeSet::new();
+        if self.animations.iter().filter(|a| a.eyelids).count() > 1 {
+            return Err("Only one clip can drive the eyelids.".into());
+        }
+        if self.animations.iter().filter(|a| a.walk).count() > 1 || self.animations.iter().any(|a| a.walk && a.eyelids)
+        {
+            return Err("Choose one walk cycle. Use a separate clip for the eyelids.".into());
+        }
         if self.animations.len() > 32 || self.animations.iter().any(|a| !a.valid(n) || !names.insert(&a.name)) {
             return Err("Use up to 32 uniquely named clips, 1–64 bytes each, with up to 128 ordered keys per clip. Walk, Greet and Flex are reserved.".into());
         }
@@ -260,6 +278,13 @@ impl Rig {
         }
         if self.procedural {
             h.update(b"procedural_growth");
+        }
+        if !self.feet.is_empty() {
+            h.update(b"foot_joints");
+            h.update(&(self.feet.len() as u32).to_le_bytes());
+            for j in &self.feet {
+                h.update(&j.to_le_bytes());
+            }
         }
         if !self.animations.is_empty() {
             h.update(b"pose_keys");

@@ -8,6 +8,7 @@ mod fuse;
 mod mesh;
 pub use mesh::piece_mask;
 mod reduce;
+mod spatial;
 fn unit_scale() -> V {
     [1.; 3]
 }
@@ -59,6 +60,8 @@ pub enum Change {
         scale: V,
         #[serde(default)]
         rotation: V,
+        #[serde(default)]
+        fit: bool,
     },
     Fuse {
         detail: u16,
@@ -122,6 +125,12 @@ pub enum Change {
         #[serde(default)]
         radius: f32,
     },
+    Soften {
+        vertex: usize,
+        passes: u8,
+        #[serde(default)]
+        radius: Option<f32>,
+    },
     Reduce {
         fraction: f32,
     },
@@ -145,6 +154,12 @@ pub enum Change {
     Recall {
         name: String,
         time: f32,
+    },
+    Eyelids {
+        name: Option<String>,
+    },
+    Walk {
+        name: Option<String>,
     },
     DeleteKey {
         name: String,
@@ -179,12 +194,14 @@ pub fn guide() -> Value {
             "bind":"body_only? false captures the whole form and Walk/Greet. True keeps procedural attachments separate.",
             "new":"shape. Replace this form with one primitive and a Root joint.",
             "shape":"shape, bone, center [x,y,z], size 0.01..2 m, optional scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180. replace? true starts new clay on the existing skeleton, preserving motion but clearing the old surface and skin.",
-            "reshape":"vertex on the connected piece. Optional offset [x,y,z] in metres, scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180 around its bounds centre. Pivots stay fixed.",
+            "reshape":"vertex on the connected piece. Optional offset [x,y,z] in metres, scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180 around its bounds centre. Pivots stay fixed. fit? true drapes a thin piece over the nearest other surface and copies its joint weights.",
             "fuse":"detail 24..192 samples along the longest side, smooth? 0..1. Optional pieces: one vertex ID per connected piece to fuse. Omit for the whole form. Transfers joint weights and paint. Small features may disappear. Reinspect point and face IDs.",
-            "reduce":"fraction 0.05..0.95 of triangles to retain. Protected edges may limit reduction. Reinspect vertex IDs afterwards.",
+            "reduce":"fraction 0.05..0.95 of triangles to retain. Seams and the outermost points of each joint at rest and full Flex are protected. Reinspect vertex IDs afterwards.",
             "finish":"mask is brush, all, {bone: name} or {shell: vertex}. Optional vertex and radius 0..2 limit paint to a brush. Set surface, rgb [r,g,b] or both. Neither resets the material. Strength 0..1 blends pigment.",
             "key":"name, time (0..60 seconds). Store current Flex angles as a pose key. Repeat with another time or name.",
             "recall":"name, time. Sample a clip into editable Flex angles.",
+            "eyelids":"name of one saved open-to-closed clip, or null to clear. A single key is the closed pose. With multiple keys, the change from time zero is layered over motion during a blink or sleep.",
+            "walk":"name of a saved clip to loop during locomotion, or null to restore the original walk. Match the first and last pose for a continuous stride. This clip can drive walking or eyelids, one at a time.",
             "delete_key":"name, time. Removing the last key removes the clip.",
             "add":"name, parent, position [x,y,z], radius? 0..2 (default 0.18), grow? false, weld? false bridges the growth into the parent mesh when enabled. Transfer local parent influence or grow a tapered segment.",
             "move":"bone, position [x,y,z] in rest space, carry? true moves descendants and weighted clay. False changes just the pivot.",
@@ -196,6 +213,7 @@ pub fn guide() -> Value {
             "sculpt":"vertex, delta [x,y,z], radius? 0..2",
             "smooth":"vertex, strength 0..1, radius? 0..2",
             "weight":"vertex, bone, value 0..1, radius? 0..2. Pin this influence, rebalance the others.",
+            "soften":"vertex, passes 1..96, radius? 0..2. Blend joint weights along the clay. Omit radius for the connected piece, use 0 for just this vertex.",
             "split":"face. Split into three triangles at their shared centroid.",
             "extrude":"face, distance ±2 along its normal"
         }
@@ -206,14 +224,26 @@ pub fn guide() -> Value {
 pub fn apply(form: &mut CreatureBlueprint, change: &Change) -> Result<(), String> {
     form.validate().map_err(|e| e.to_string())?;
     let mut work = form.clone();
-    apply_inner(&mut work, change)?;
+    apply_to_validated(&mut work, change)?;
+    *form = work;
+    Ok(())
+}
+
+/// The surrounding transaction owns a validated working copy and discards
+/// it on the first error. A keyframed gait may update hundreds of angles.
+/// Those two edits check their name and range in place and leave geometry,
+/// skin, hierarchy, clips and the other forms unchanged.
+pub(crate) fn apply_to_validated(work: &mut CreatureBlueprint, change: &Change) -> Result<(), String> {
+    apply_inner(work, change)?;
+    if matches!(change, Change::Flex { .. } | Change::Orient { .. }) {
+        return Ok(());
+    }
     if let Err(error) = work.validate() {
         if let Some((r, s)) = work.design.rig.as_deref().zip(work.design.source.as_deref()) {
             r.validate(s)?;
         }
         return Err(error.to_string());
     }
-    *form = work;
     Ok(())
 }
 
@@ -232,16 +262,23 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
         Fuse { detail, smooth, pieces } => {
             fuse::join(Arc::make_mut(src), Arc::make_mut(rig), *detail, *smooth, pieces)?
         }
-        Reshape { vertex, offset, scale: stretch, rotation } => {
+        Reshape { vertex, offset, scale: stretch, rotation, fit } => {
             let selection = mesh::shell(src, *vertex)?;
             let (lo, hi) =
                 fuse::bounds(src.vertices.iter().zip(&selection).filter_map(|(&p, &keep)| keep.then_some(p)));
             let center = scale(add(lo, hi), 0.5);
             let turn = shape_rotation(*stretch, *rotation)?;
-            for (v, keep) in Arc::make_mut(src).vertices.iter_mut().zip(selection) {
+            let src = Arc::make_mut(src);
+            for (v, &keep) in src.vertices.iter_mut().zip(&selection) {
                 if keep {
                     *v = add(add(center, *offset), quat_rotate(turn, mul_elem(sub(*v, center), *stretch)));
+                    if !all_finite(*v) {
+                        return Err("Choose a finite position for this piece".into());
+                    }
                 }
+            }
+            if *fit {
+                fuse::fit(src, Arc::make_mut(rig), &selection)?;
             }
         }
         Finish { mask, vertex, radius, surface, rgb, strength } => {
@@ -260,6 +297,26 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
             return Arc::make_mut(rig).key(name, *time, matches!(change, DeleteKey { .. }))
         }
         Recall { name, time } => return Arc::make_mut(rig).apply_pose(name, *time),
+        Eyelids { name } | Walk { name } => {
+            if name.as_ref().is_some_and(|name| !rig.animations.iter().any(|c| &c.name == name)) {
+                return Err("Select a saved clip first".into());
+            }
+            for c in &mut Arc::make_mut(rig).animations {
+                let selected = name.as_ref() == Some(&c.name);
+                if matches!(change, Walk { .. }) {
+                    c.walk = selected;
+                    if selected {
+                        c.eyelids = false;
+                    }
+                } else {
+                    c.eyelids = selected;
+                    if selected {
+                        c.walk = false;
+                    }
+                }
+            }
+            return Ok(());
+        }
         Shape { shape, bone, replace, center, size, scale: stretch, rotation } => {
             let turn = shape_rotation(*stretch, *rotation)?;
             let id = rig.index(bone)? as u16;
@@ -363,6 +420,10 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
             for v in Arc::make_mut(&mut r.skin) {
                 *v = Weights::combine(v.iter().map(|(j, w)| (remap(j), w)));
             }
+            r.feet.retain(|&j| j as usize != i);
+            for j in &mut r.feet {
+                *j = remap(*j);
+            }
             for clip in &mut r.clips {
                 clip.tracks.retain(|t| t.bone as usize != i && r.bones[t.bone as usize].parent != Some(i as u16));
                 for t in &mut clip.tracks {
@@ -377,13 +438,20 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
                 b.parent = b.parent.map(remap);
             }
         }
-        Orient { bone, degrees } => {
+        Orient { bone, degrees } | Flex { bone, degrees } => {
             let i = rig.index(bone)?;
-            Arc::make_mut(rig).bones[i].axes = *degrees;
+            if degrees.iter().any(|d| !(-180.0..=180.).contains(d)) {
+                return Err(format!("{bone} is outside the ±180° bend range"));
+            }
+            let target = &mut Arc::make_mut(rig).bones[i];
+            if matches!(change, Orient { .. }) {
+                target.axes = *degrees;
+            } else {
+                target.flex = *degrees;
+            }
         }
-        Flex { bone, degrees } => {
-            let i = rig.index(bone)?;
-            Arc::make_mut(rig).bones[i].flex = *degrees;
+        Soften { vertex, passes, radius } => {
+            return mesh::soften(src, Arc::make_mut(rig), *vertex, *passes, *radius);
         }
         Weight { bone, vertex, value, radius } => {
             if !(0.0..=1.).contains(value) {

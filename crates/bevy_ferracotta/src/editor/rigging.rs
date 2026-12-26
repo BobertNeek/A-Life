@@ -1,6 +1,7 @@
 //! A workspace inside Build, shared by the desktop and embedded Studio.
 //! The HUD, pointer tools and scripts all commit ferracotta_core::rig::Change.
 use super::*;
+use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use ferracotta_core::rig::{self, Change, Primitive};
 use std::sync::Arc;
 mod viewport;
@@ -54,6 +55,7 @@ pub(super) enum Field {
     Bend(usize),
     Radius,
     Weight,
+    Passes,
     Strength,
     Grip,
     Extrusion,
@@ -67,6 +69,7 @@ pub(super) enum Field {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
     Weld(bool),
+    Fit,
     Fuse(bool),
     ClearPieces,
     Orient(bool),
@@ -78,6 +81,8 @@ pub(super) enum Action {
     Flood,
     Record,
     EraseKey,
+    Eyelids,
+    Walk,
     LoadPose,
     NewClip,
     ShowPose,
@@ -106,6 +111,7 @@ pub(super) enum Action {
     Remove,
     Reset,
     Heat,
+    WholePiece,
     Point,
     Apply,
     ReplaceClay,
@@ -131,7 +137,8 @@ pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
             Mode::Reduce=>"Simplify removes triangles. Fuse clay joins overlapping pieces.\nUse high detail for narrow gaps. Both tools renumber points and faces.\nUndo restores the original.",
             Mode::Bones=>"Drag a joint to move its branch, or choose Pivot only.\nBranch adds a joint. Grow clay adds a joint and a sleeve.\nDrag from a parent twice to make two separate tips.\nReparent connects a joint to a different parent.",
             Mode::Pose=>"Choose X, Y or Z and scroll over a joint, or drag the ring.\nBend poses the joint. Set axes turns its frame on the resting model.\nRed, green and blue show X, Y and Z.\nUse Local to isolate a joint or Hide to see the result.",
-            Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nWarm areas follow it more than cool ones.\nSet Weight to zero to erase influence.\nChoose One point for individual vertices.",
+        Mode::Weights if w.gesture == Gesture::Smooth=>"Brush across a stiff bend to share influence between neighbours.\nIncrease Passes for a softer transition.\nWhole piece softens one connected surface per click.\nUndo a stroke to compare.",
+        Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nWarm areas follow it more than cool ones.\nSet Weight to zero to erase influence.\nSoften blends neighbouring weights.",
             Mode::Mesh=>"Move and Smooth follow the connected surface.\nSplit adds a vertex. Extrude pulls or recesses a face.\nClick a shape to add clay. Reshape moves one connected piece.\nUse Rebuild to join pieces or reduce the triangle count.",
         }
     };
@@ -155,11 +162,19 @@ pub(super) fn hover_tip(w: &Workspace, bp: &CreatureBlueprint) -> Option<String>
 
 struct MeshPreview {
     selected: usize,
+    error: Option<String>,
     reshape: Option<Change>,
     pieces: Vec<usize>,
     rig: Arc<rig::Rig>,
     source: Arc<ferracotta_core::SourceMesh>,
     view: Arc<CreatureBlueprint>,
+}
+
+// The worker owns a snapshot. Only the editor can publish the result into
+// the active age and its undo history. Dropping this handle discards it.
+struct Rebuild {
+    before: CreatureBlueprint,
+    task: Task<Result<CreatureBlueprint, String>>,
 }
 
 pub(super) struct Workspace {
@@ -173,6 +188,7 @@ pub(super) struct Workspace {
     pub picking: bool,
     focus: bool,
     pub weld: bool,
+    pub fit: bool,
     pub transform: usize,
     pub stretch: [f32; 3],
     pub rotation: [f32; 3],
@@ -200,12 +216,15 @@ pub(super) struct Workspace {
     pub radius: f32,
     pub point: bool,
     pub weight: f32,
+    pub passes: u8,
+    pub whole_piece: bool,
     pub strength: f32,
     pub grip: f32,
     pub extrusion: f32,
     pub size: f32,
     pub heat: bool,
     pub prompt: Option<Change>,
+    rebuild: Option<Rebuild>,
     pub field: Option<entry::TextEntry<Field>>,
     pub slider: Option<(Field, Rect, bool)>,
     pub hover: Option<usize>,
@@ -233,6 +252,7 @@ impl Default for Workspace {
             picking: false,
             focus: false,
             weld: true,
+            fit: false,
             transform: 0,
             stretch: [1.; 3],
             rotation: [0.; 3],
@@ -260,12 +280,15 @@ impl Default for Workspace {
             radius: 0.12,
             point: false,
             weight: 1.,
+            passes: 4,
+            whole_piece: false,
             strength: 0.5,
             grip: 1.,
             extrusion: 0.08,
             size: 0.24,
             heat: true,
             prompt: None,
+            rebuild: None,
             field: None,
             slider: None,
             hover: None,
@@ -295,17 +318,17 @@ impl Workspace {
         self.preview_clip = true;
         self.playing = false;
     }
-    fn finish(&self, bp: &CreatureBlueprint, index: usize) -> Option<Change> {
+    fn finish(&self, bp: &CreatureBlueprint, index: Option<usize>) -> Option<Change> {
         let mask = match self.scope {
             Scope::Brush => rig::Mask::Brush,
             Scope::Bone => rig::Mask::Bone(bp.design.rig.as_ref()?.bones.get(self.selected)?.name.clone()),
-            Scope::Shell => rig::Mask::Shell(self.shell.unwrap_or(index)),
+            Scope::Shell => rig::Mask::Shell(self.shell.or(index)?),
             Scope::All => rig::Mask::All,
         };
         let fill = self.flood && self.scope != Scope::Brush;
         Some(Change::Finish {
             mask,
-            vertex: (!fill).then_some(index),
+            vertex: if fill { None } else { Some(index?) },
             radius: (!fill).then_some(self.brush()),
             rgb: self.tint.then_some(self.channels),
             surface: if self.coat { self.material } else { None },
@@ -372,6 +395,45 @@ impl Workspace {
             self.radius
         }
     }
+    pub fn working(&self) -> bool {
+        self.rebuild.is_some()
+    }
+    fn begin_rebuild(&mut self, bp: &CreatureBlueprint, edit: &Change) -> bool {
+        let Some(pool) = AsyncComputeTaskPool::try_get() else { return false };
+        if cfg!(target_arch = "wasm32") || pool.thread_num() == 0 {
+            return false;
+        }
+        let mut result = bp.clone();
+        let change = edit.clone();
+        self.prompt = Some(edit.clone());
+        self.rebuild = Some(Rebuild {
+            before: bp.clone(),
+            task: pool.spawn(async move {
+                rig::apply(&mut result, &change)?;
+                Ok(result)
+            }),
+        });
+        true
+    }
+    fn after_topology_change(&mut self, mode: Mode) {
+        self.select(0);
+        self.mode = mode;
+        self.last_face = None;
+        self.shell = None;
+        self.gesture = Gesture::Move;
+        self.last = None;
+        self.pieces.clear();
+    }
+    fn softening_piece(&self) -> bool {
+        self.mode == Mode::Weights && self.gesture == Gesture::Smooth && self.whole_piece
+    }
+    fn weight_edit(&self, vertex: usize, bone: &rig::Bone) -> Change {
+        if self.gesture == Gesture::Smooth {
+            Change::Soften { vertex, passes: self.passes, radius: (!self.whole_piece).then(|| self.brush()) }
+        } else {
+            Change::Weight { vertex, bone: bone.name.clone(), value: self.weight, radius: self.brush() }
+        }
+    }
     pub fn field_value(&self, bp: &CreatureBlueprint, f: Field) -> Option<f32> {
         let bone = || bp.design.rig.as_ref()?.bones.get(self.current(bp)?);
         Some(match f {
@@ -387,9 +449,10 @@ impl Workspace {
             Field::Bend(i) => self.angles(bone()?)[i],
             Field::VertexId => self.last.unwrap_or(0) as f32,
             Field::FaceId => self.last_face.unwrap_or(0) as f32,
-            Field::Vertex(i) => bp.design.source.as_ref()?.vertices.get(self.last.unwrap_or(0))?[i],
+            Field::Vertex(i) => bp.design.source.as_ref()?.vertices.get(self.last?)?[i],
             Field::Radius => self.radius,
             Field::Weight => self.weight,
+            Field::Passes => self.passes as f32,
             Field::Strength => self.strength,
             Field::Grip => self.grip,
             Field::Extrusion => self.extrusion,
@@ -403,6 +466,7 @@ impl Workspace {
             Field::Channel(_) => (0., 255.),
             Field::Retain => (0.05, 0.95),
             Field::Detail => (24., 192.),
+            Field::Passes => (1., 96.),
             Field::Seconds => (0., 60.),
             Field::Stretch(_) => (0.05, 8.),
             Field::Pivot(_) | Field::Vertex(_) | Field::Center(_) => (-8., 8.),
@@ -417,7 +481,7 @@ impl Workspace {
         let (a, b) = Self::range(field);
         let v = ((value - a) / (b - a)).clamp(0., 1.);
         match field {
-            Field::Radius | Field::Size => v.sqrt(),
+            Field::Radius | Field::Size | Field::Passes => v.sqrt(),
             Field::Center(_) => 0.5 + 0.5 * (2. * v - 1.).cbrt(),
             Field::Stretch(_) => (value.clamp(a, b) / a).ln() / (b / a).ln(),
             _ => v,
@@ -427,12 +491,12 @@ impl Workspace {
         let (a, b) = Self::range(field);
         let t = t.clamp(0., 1.);
         let v = match field {
-            Field::Radius | Field::Size => a + (b - a) * t * t,
+            Field::Radius | Field::Size | Field::Passes => a + (b - a) * t * t,
             Field::Center(_) => b * (2. * t - 1.).powi(3),
             Field::Stretch(_) => a * (b / a).powf(t),
             _ => a + (b - a) * t,
         };
-        let scale = if matches!(field, Field::Bend(_) | Field::Detail) { 1. } else { 1000. };
+        let scale = if matches!(field, Field::Bend(_) | Field::Detail | Field::Passes) { 1. } else { 1000. };
         (v * scale).round() / scale
     }
 
@@ -456,7 +520,12 @@ impl Workspace {
             offset: self.shape_center,
             scale: self.stretch,
             rotation: self.rotation,
+            fit: self.fit,
         })
+    }
+
+    pub fn preview_error(&self) -> Option<&str> {
+        self.preview.as_ref()?.error.as_deref()
     }
 
     // Keep pending shape transforms and the weight overlay out of history,
@@ -494,7 +563,9 @@ impl Workspace {
         let mut v = bp.clone();
         v.variants = None;
         if let Some(change) = &reshape {
-            self.preview = rig::apply(&mut v, change).ok().map(|_| MeshPreview {
+            let error = rig::apply(&mut v, change).err();
+            self.preview = Some(MeshPreview {
+                error,
                 selected: self.selected,
                 reshape,
                 pieces: Vec::new(),
@@ -540,6 +611,7 @@ impl Workspace {
         }
         self.preview = Some(MeshPreview {
             selected: self.selected,
+            error: None,
             reshape: None,
             pieces: self.pieces.clone(),
             rig: rig.clone(),
@@ -570,6 +642,15 @@ fn commit(
     edit: Change,
     first: bool,
 ) -> bool {
+    if let Change::Soften { radius: None, passes, .. } = &edit {
+        // Keep individual brush strokes immediate. A whole model can
+        // require millions of blends and should leave Cancel available.
+        if bp.blueprint.design.source.as_ref().is_some_and(|s| s.vertices.len() * usize::from(*passes) > 200_000)
+            && tools.rig.begin_rebuild(&bp.blueprint, &edit)
+        {
+            return false;
+        }
+    }
     let before = bp.blueprint.clone();
     if let Err(e) = rig::apply(&mut bp.blueprint, &edit) {
         tools.notice = Some(e);
@@ -636,7 +717,10 @@ pub(super) fn change_field(
             }
         }
         Field::Vertex(i) => {
-            let vertex = w.last.unwrap_or_default();
+            let Some(vertex) = w.last else {
+                tools.notice = Some("Pick a point on the clay first".into());
+                return false;
+            };
             let Some(p) = bp.blueprint.design.source.as_deref().and_then(|s| s.vertices.get(vertex)) else {
                 return false;
             };
@@ -664,7 +748,9 @@ pub(super) fn change_field(
         Field::Radius => {
             w.radius = value;
             w.point = false;
+            w.whole_piece = false;
         }
+        Field::Passes => w.passes = value.round() as u8,
         Field::Strength => w.strength = value,
         Field::Weight => w.weight = value,
         Field::Grip => w.grip = value,
@@ -711,6 +797,13 @@ pub(super) fn action(
     if !w.open {
         return;
     }
+    if w.working() {
+        if a == Action::Cancel {
+            w.rebuild = None;
+            w.prompt = None;
+        }
+        return;
+    }
     let was_picking = w.picking;
     w.cancel();
     let rig = bp.blueprint.design.rig.as_deref();
@@ -734,18 +827,14 @@ pub(super) fn action(
         }
         Action::Confirm => {
             if let Some(pending) = w.prompt.take() {
-                edit = Some(pending);
-                w.select(0);
-                w.mode = if matches!(edit, Some(Change::Reduce { .. } | Change::Fuse { .. } | Change::Shape { .. })) {
-                    Mode::Mesh
-                } else {
-                    Mode::Bones
-                };
-                w.last_face = None;
-                w.shell = None;
-                w.gesture = Gesture::Move;
-                w.last = None;
+                let rebuild = matches!(pending, Change::Reduce { .. } | Change::Fuse { .. });
+                if rebuild && w.begin_rebuild(&bp.blueprint, &pending) {
+                    return;
+                }
+                let mesh = rebuild || matches!(pending, Change::Shape { .. });
+                w.after_topology_change(if mesh { Mode::Mesh } else { Mode::Bones });
                 t.frame = true;
+                edit = Some(pending);
             } else if let Some(field) = w.field.take() {
                 if field.field == Field::ClipName {
                     let name = field.buffer.trim();
@@ -780,6 +869,7 @@ pub(super) fn action(
         }
         Action::Mode(mode) => {
             w.mode = mode;
+            w.whole_piece = false;
             w.orienting = false;
             w.playing = false;
             w.preview_clip = false;
@@ -793,6 +883,7 @@ pub(super) fn action(
             driver.grip = if mode == Mode::Pose { w.grip } else { 0. };
         }
         Action::Weld(weld) => w.weld = weld,
+        Action::Fit => w.fit = !w.fit,
         Action::Fuse(fusing) => w.fusing = fusing,
         Action::ClearPieces => w.pieces.clear(),
         Action::Orient(orienting) => {
@@ -889,6 +980,17 @@ pub(super) fn action(
                 }
             }
         }
+        Action::Eyelids | Action::Walk => {
+            let Some(clip) = w.clip(&bp.blueprint) else {
+                t.notice = Some("Save a pose before assigning a clip".into());
+                return;
+            };
+            edit = Some(if a == Action::Walk {
+                Change::Walk { name: (!clip.walk).then(|| clip.name.clone()) }
+            } else {
+                Change::Eyelids { name: (!clip.eyelids).then(|| clip.name.clone()) }
+            });
+        }
         Action::LoadPose | Action::Record | Action::EraseKey => {
             w.playing = false;
             let name = w.clip_name.clone();
@@ -915,8 +1017,10 @@ pub(super) fn action(
         Action::Show(visibility) => w.visibility = visibility,
         Action::Carry(carry) => w.carry = carry,
         Action::Gesture(op) => {
+            w.whole_piece = false;
             if op == Gesture::Reshape {
                 w.last = None;
+                w.fit = false;
                 w.shape_center = [0.; 3];
                 w.stretch = [1.; 3];
                 w.rotation = [0.; 3];
@@ -968,7 +1072,14 @@ pub(super) fn action(
             }
         }
         Action::Heat => w.heat = !w.heat,
-        Action::Point => w.point = !w.point,
+        Action::Point => {
+            w.whole_piece = false;
+            w.point = !w.point;
+        }
+        Action::WholePiece => {
+            w.point = false;
+            w.whole_piece = !w.whole_piece;
+        }
         Action::Center | Action::ReplaceClay => {
             if let (Some(b), Gesture::Place(shape)) = (bone, w.gesture) {
                 let replace = a == Action::ReplaceClay;
@@ -989,8 +1100,11 @@ pub(super) fn action(
             }
         }
         Action::Apply => {
-            let vertex = w.last.unwrap_or(0);
-            let face = w.last_face.unwrap_or(0);
+            // Rebuilding discards point numbers. An unselected point must never silently
+            // target vertex zero when the panel switches back to Mesh.
+            let vertex = w.last.filter(|&i| bp.blueprint.design.source.as_ref().is_some_and(|s| i < s.vertices.len()));
+            let face =
+                w.last_face.filter(|&i| bp.blueprint.design.source.as_ref().is_some_and(|s| i < s.triangles.len()));
             edit = match (w.mode, w.gesture) {
                 (Mode::Reduce, _) => {
                     w.prompt = Some(if w.fusing {
@@ -1000,13 +1114,27 @@ pub(super) fn action(
                     });
                     None
                 }
-                (Mode::Finish, _) => w.finish(&bp.blueprint, vertex),
-                (Mode::Weights, _) => {
-                    bone.map(|b| Change::Weight { vertex, bone: b.name.clone(), radius: w.brush(), value: w.weight })
+                (Mode::Finish, _) => {
+                    let finish = w.finish(&bp.blueprint, vertex);
+                    if finish.is_none() {
+                        t.notice = Some("Click the clay to choose where to paint".into());
+                    }
+                    finish
                 }
-                (_, Gesture::Smooth) => Some(Change::Smooth { vertex, radius: w.brush(), strength: w.strength }),
-                (_, Gesture::Split) => Some(Change::Split { face }),
-                (_, Gesture::Extrude) => Some(Change::Extrude { face, distance: w.extrusion }),
+                (Mode::Weights, _) | (_, Gesture::Smooth) if vertex.is_none() => {
+                    t.notice = Some("Pick a point on the clay or enter its number".into());
+                    None
+                }
+                (Mode::Weights, _) => vertex.zip(bone).map(|(i, b)| w.weight_edit(i, b)),
+                (_, Gesture::Smooth) => {
+                    vertex.map(|vertex| Change::Smooth { vertex, radius: w.brush(), strength: w.strength })
+                }
+                (_, Gesture::Split | Gesture::Extrude) if face.is_none() => {
+                    t.notice = Some("Click a triangle or enter its number".into());
+                    None
+                }
+                (_, Gesture::Split) => face.map(|face| Change::Split { face }),
+                (_, Gesture::Extrude) => face.map(|face| Change::Extrude { face, distance: w.extrusion }),
                 (_, Gesture::Reshape) => {
                     if w.last.is_none() {
                         t.notice = Some("Click a piece of clay first".into());
@@ -1044,23 +1172,63 @@ pub(super) fn action(
     }
 }
 
+fn finish_rebuild(tools: &mut Tools, history: &mut StudioHistory, bp: &mut Mut<'_, CreatureBlueprintComponent>) {
+    let w = &mut tools.rig;
+    let Some(job) = w.rebuild.as_mut() else { return };
+    if w.prompt.is_none() {
+        // Switching form or restoring a document invalidates this edit.
+        w.rebuild = None;
+        return;
+    }
+    let Some(result) = block_on(poll_once(&mut job.task)) else { return };
+    let job = w.rebuild.take().unwrap();
+    let smoothing = matches!(w.prompt.take(), Some(Change::Soften { .. }));
+    if bp.blueprint != job.before {
+        tools.notice = Some("The form changed. Your newer edits were kept.".into());
+        return;
+    }
+    let result = match result {
+        Err(e) => {
+            tools.notice = Some(e);
+            return;
+        }
+        Ok(result) => result,
+    };
+    if result == job.before {
+        return;
+    }
+    if !smoothing {
+        let faces = |model: &CreatureBlueprint| model.design.source.as_ref().map_or(0, |s| s.triangles.len());
+        tools.notice = Some(format!("{} → {} faces. Undo to compare.", faces(&job.before), faces(&result)));
+        w.after_topology_change(Mode::Mesh);
+        tools.frame = true;
+    }
+    history.push(job.before);
+    bp.blueprint = result;
+    bp.mark_dirty();
+}
+
 pub(super) fn update(
     mut state: ResMut<StudioState>,
+    mut history: ResMut<StudioHistory>,
     mut commands: Commands,
     clock: Option<Res<Time>>,
     mut orbit: ResMut<StudioOrbitCamera>,
     mut subject: Query<
-        (Entity, &CreatureBlueprintComponent, &mut CreatureAnimationDriver, Option<&crate::runtime::RigPlayback>),
+        (Entity, &mut CreatureBlueprintComponent, &mut CreatureAnimationDriver, Option<&crate::runtime::RigPlayback>),
         With<StudioCreatureRoot>,
     >,
 ) {
-    let Ok((owner, bp, mut driver, playback)) = subject.single_mut() else {
+    let Ok((owner, mut bp, mut driver, playback)) = subject.single_mut() else {
         return;
     };
     let visible = state.tools.rig.open
         && state.active_tab == StudioTab::Sculpt
         && !state.tools.gallery
         && state.tools.import.is_none();
+    if visible && state.tools.rig.working() {
+        finish_rebuild(&mut state.tools, &mut history, &mut bp);
+    }
     let w = &mut state.tools.rig;
     if visible && w.mode == Mode::Clips {
         if w.clip_name.is_empty() {

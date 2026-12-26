@@ -53,6 +53,9 @@ pub(super) struct Locomotion {
     held: bool,
     initialized: bool,
     pub(super) gait: Option<usize>,
+    // Measured on the selected form after fitting it to the actor. A saved
+    // walk uses the same support distance at both walking and running speed.
+    pub(super) authored_stride: Option<f32>,
 }
 
 impl HearthlingVisual {
@@ -88,8 +91,11 @@ impl HearthlingVisual {
             let cycles = if motion.pivot {
                 shortest_turn(motion.shown.body - prev.body).abs() * PIVOT_RADIUS / WALK_STRIDE
             } else {
-                let travel =
-                    motion.shown.at.distance(prev.at) / (if gait == RUN { RUN_STRIDE } else { WALK_STRIDE } * scale);
+                let stride = motion.authored_stride.map_or_else(
+                    || (if gait == RUN { RUN_STRIDE } else { WALK_STRIDE }) * scale,
+                    |metres| (metres * transform.scale.z.abs()).max(f32::EPSILON),
+                );
+                let travel = motion.shown.at.distance(prev.at) / stride;
                 if motion.backing {
                     -travel
                 } else {
@@ -247,6 +253,28 @@ fn locomotion_gait_pivots_backing_turns_and_fade_lock_work() {
         head_yaw: 0.,
         phase: 0.,
     };
+    // An assigned walk is already measured in this form's model metres.
+    // Changing speed must not substitute the default run length halfway.
+    {
+        let mut v = HearthlingVisual::new(default());
+        let mut m = mk();
+        let mut r = Transform::from_scale(Vec3::splat(1.25));
+        let mut c = motion_clock::MotionClock::default();
+        v.motion.authored_stride = Some(0.28);
+        v.stage = "Baby";
+        let dt = 1. / 60.;
+        v.present(&m, &mut r, c.advance(1, dt, false), dt, false);
+        for tick in 2..=21 {
+            m.base_translation.x += if tick > 10 { 0.1 } else { 0.025 };
+            for _ in 0..3 {
+                let (x, start) = (r.translation.x, v.motion.phase);
+                v.present(&m, &mut r, c.advance(tick, dt, false), dt, false);
+                let expected = (start + (r.translation.x - x) / (0.28 * 1.25)).rem_euclid(1.);
+                assert!((v.motion.phase - expected).abs() < 1e-5);
+            }
+        }
+        assert!(r.translation.x > 0.5 && v.motion.running);
+    }
     for stage in stage_art().stages.keys() {
         for fps in [30, 60, 120] {
             let (mut v, mut m, mut r, mut c, dt) = (

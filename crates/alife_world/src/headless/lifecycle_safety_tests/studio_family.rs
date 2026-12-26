@@ -39,17 +39,27 @@ fn studio_family_in_the_kiln_and_nursery() {
     let mut at = world.building_position(Building::Kiln);
     at.x += 0.9;
     let first = world.lay_island_egg(at, habitat, genome.clone(), None, 0.).unwrap();
-    assert!(world.reserve_clay_ball(Some(first)));
-    tint(&mut form, &joint, -25., [61, 154, 143]);
-    world.accept_clay_form(first, form.clone()).unwrap();
+    let ready = world.save_state();
     let child = OrganismId(world.next_organism_id);
-    assert!(world.fire_clay_ball(first).unwrap());
-    assert!(world.reserve_clay_ball(None));
-    world.hatch_island_eggs().unwrap();
-    let state = serde_json::to_vec(&world.save_state()).unwrap();
-    let mut world = HeadlessWorld::from_save_state(&serde_json::from_slice(&state).unwrap()).unwrap();
-    assert_eq!(world.organism_registry.get(child).unwrap().genome(), &genome);
-    assert_eq!(*world.dressing_mut().clay_forms[&child.raw()], form);
+    let awaken = |card: &CreatureBlueprint| {
+        let mut island = HeadlessWorld::from_save_state(&ready).unwrap();
+        assert!(island.reserve_clay_ball(Some(first)));
+        island.accept_clay_form(first, card.clone()).unwrap();
+        assert!(island.fire_clay_ball(first).unwrap());
+        assert!(island.reserve_clay_ball(None));
+        island.hatch_island_eggs().unwrap();
+        let state = serde_json::to_vec(&island.save_state()).unwrap();
+        let mut loaded = HeadlessWorld::from_save_state(&serde_json::from_slice(&state).unwrap()).unwrap();
+        assert_eq!(loaded.organism_registry.get(child).unwrap().genome(), &genome);
+        assert!(loaded.dressing_mut().clay_forms[&child.raw()].as_ref() == card);
+        loaded
+    };
+    // First verify the exact Studio save, including changes made in one age
+    // only. The breeding experiment below deliberately regenerates all ages.
+    drop(awaken(&form));
+    println!("The original Studio family survived firing, awakening and reload unchanged");
+    tint(&mut form, &joint, -25., [61, 154, 143]);
+    world = awaken(&form);
     write("awakened", &form);
 
     let mut mate = form.clone();
@@ -143,5 +153,23 @@ fn studio_family_in_the_kiln_and_nursery() {
             inherited.design.rig.as_ref().unwrap().bones[index].flex[2]
         );
         write(&format!("{label}-offspring"), inherited);
+        if label == "extra" {
+            // Keep the egg and seed fixed. Reversing the parent order exercises
+            // the other whole surface, without searching for a favourable seed.
+            world.inherit_clay_form(next, OrganismId(2), child);
+            let reversed = &world.dressing_mut().eggs[&next.raw()];
+            assert_eq!(reversed.genome, genome);
+            let alternative = reversed.form.as_deref().unwrap();
+            alternative.validate().unwrap();
+            for age in ferracotta_core::CreatureFormId::ALL {
+                let stage = alternative.generate_form(age);
+                let rig = stage.design.rig.as_ref().unwrap();
+                assert_eq!(rig.bones.len() + n, count * 2 + 1);
+                assert_eq!(rig.bones[index].name, joint);
+                let bend = rig.bones[index].flex[2];
+                assert!(bend > -25. && bend < 35.);
+            }
+            write("extra-reversed", alternative);
+        }
     }
 }

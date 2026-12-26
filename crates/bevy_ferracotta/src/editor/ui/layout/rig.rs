@@ -90,7 +90,7 @@ impl Pane<'_> {
         let v = self.w.field_value(self.bp, field).unwrap_or_default();
         let text = match field {
             F::Seconds => format!("{name}   {v:.3} s"),
-            F::Channel(_) | F::Detail => format!("{name}   {v:.0}"),
+            F::Channel(_) | F::Detail | F::Passes => format!("{name}   {v:.0}"),
             F::Stretch(_) => format!("{name}   {v:.2}×"),
             F::Bend(_) | F::Turn(_) => format!("{name}   {v:.1}°"),
             F::Retain | F::Softness | F::Grip | F::Weight | F::Strength => format!("{name}   {:.0}%", v * 100.),
@@ -149,11 +149,11 @@ impl Pane<'_> {
         }
     }
     fn id(&mut self, y: f32, face: bool) {
-        let idx = if face { self.w.last_face } else { self.w.last }.unwrap_or(0);
+        let idx = if face { self.w.last_face } else { self.w.last };
         let label = if face { "Face" } else { "Vertex" };
         self.row(
             y,
-            choice("target", format!("{label}  {idx}")),
+            choice("target", idx.map_or_else(|| format!("{label} number"), |i| format!("{label}  {i}"))),
             A::Edit(if face { F::FaceId } else { F::VertexId }),
             "Select by number, including points inside the surface",
             false,
@@ -318,7 +318,14 @@ impl Pane<'_> {
     }
     fn weights(&mut self) {
         let w = self.w;
-        caption(self.l, self.x, self.y + 8., 232., 65., "Paint influence", "Drag on the mesh to paint.");
+        let soften = w.gesture == G::Smooth;
+        self.pair(
+            20.,
+            [
+                ("Paint", A::Gesture(G::Move), "Paint how much the clay follows the selected joint", !soften),
+                ("Soften", A::Gesture(G::Smooth), "Blend neighbouring weights across a stiff bend", soften),
+            ],
+        );
         self.pair(
             80.,
             [
@@ -326,8 +333,12 @@ impl Pane<'_> {
                 ("One point", A::Point, "Touch just the nearest vertex", w.point),
             ],
         );
-        self.meter(131., F::Weight, "Weight");
-        self.meter(182., F::Radius, if w.point { "Brush off" } else { "Radius" });
+        if soften {
+            self.meter(131., F::Passes, "Passes");
+        } else {
+            self.meter(131., F::Weight, "Weight");
+        }
+        self.meter(182., F::Radius, if w.point || w.whole_piece { "Brush off" } else { "Radius" });
         self.l.items.push(Cell {
             rect: self.l.rect(self.x + 2., self.y + 243., 228., 12.),
             shape: Shape::Divider,
@@ -337,22 +348,41 @@ impl Pane<'_> {
             active: false,
         });
         self.id(275., false);
-        self.row(322., choice("brush", "Apply weight"), A::Apply, "Paint the numbered vertex", false);
+        if soften {
+            self.pair(
+                322.,
+                [
+                    ("Apply", A::Apply, "Soften at the numbered vertex", false),
+                    ("Whole piece", A::WholePiece, "Click once to soften an entire connected surface", w.whole_piece),
+                ],
+            );
+        } else {
+            self.row(322., choice("brush", "Apply weight"), A::Apply, "Paint the numbered vertex", false);
+        }
         let value = self
             .bp
             .design
             .rig
             .as_ref()
-            .and_then(|r| r.skin.get(w.vertex.or(w.last).unwrap_or(0)))
-            .map_or(0., |v| v.influence(w.selected as u16));
+            .and_then(|r| r.skin.get(w.vertex.or(w.last)?))
+            .map(|v| v.influence(w.selected as u16));
         caption(
             self.l,
             self.x,
             self.y + 384.,
             232.,
             116.,
-            format!("{}   {:.1}%", if w.vertex.is_some() { "Under brush" } else { "Selected" }, 100. * value),
-            "Warm colours follow more. Paint at zero to release clay. Pick joint selects without painting.",
+            value.map_or_else(
+                || "Hover over clay".to_string(),
+                |v| format!("{}   {:.1}%", if w.vertex.is_some() { "Under brush" } else { "Selected" }, 100. * v),
+            ),
+            if soften && w.whole_piece {
+                "Click a piece to blend its weights. Separate pieces stay as they are."
+            } else if soften {
+                "Brush over a stiff bend. More passes spread the bend across more clay."
+            } else {
+                "Warm areas follow more. Brush at 0% to release. Pick joint to inspect."
+            },
         );
     }
     fn mesh(&mut self) {
@@ -452,7 +482,17 @@ impl Pane<'_> {
                             ("Cancel", A::Cancel, "Discard the preview", false),
                         ],
                     );
-                    caption(self.l, self.x, self.y + 456., 232., 62., "Reshape preview", "Joints stay in place.");
+                    self.row(
+                        467.,
+                        choice(
+                            "target",
+                            if w.fit && w.preview_error().is_some() { "Check fit" } else { "Fit to clay" },
+                        ),
+                        A::Fit,
+                        w.preview_error()
+                            .unwrap_or("Curve a thin piece over the nearest surface and follow its joints"),
+                        w.fit,
+                    );
                 } else {
                     self.pair(
                         411.,
@@ -477,6 +517,16 @@ impl Pane<'_> {
                 if w.gesture == G::Smooth {
                     self.meter(327., F::Strength, "Strength");
                     self.row(382., choice("check", "Smooth"), A::Apply, "Smooth around the selected vertex", false);
+                } else if w.field_value(self.bp, F::Vertex(0)).is_none() {
+                    caption(
+                        self.l,
+                        self.x,
+                        self.y + 333.,
+                        232.,
+                        147.,
+                        "Pick a point",
+                        "Drag the clay to shape it. Click a point to adjust its X, Y and Z here.",
+                    );
                 } else {
                     for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                         self.meter(323. + i as f32 * 50., F::Vertex(i), axis);
@@ -644,7 +694,7 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                 232.,
                 38.,
                 Shape::Tile,
-                choice("target", format!("Vertex  {}", w.last.unwrap_or(0))),
+                choice("target", w.last.map_or_else(|| "Vertex number".to_string(), |i| format!("Vertex  {i}"))),
                 act(A::Edit(F::VertexId)),
                 "Set the brush centre by vertex number",
                 false,
@@ -741,6 +791,35 @@ fn confirm(l: &mut Rail, w: &Workspace) {
         active: false,
     });
     l.panel(x, y, 498., 232.);
+    if w.working() {
+        let title = match w.prompt {
+            Some(Change::Soften { .. }) => "Softening joint weights…",
+            Some(Change::Reduce { .. }) => "Simplifying the mesh…",
+            _ => "Joining the clay…",
+        };
+        caption(
+            l,
+            x + 28.,
+            y + 18.,
+            442.,
+            111.,
+            title,
+            "This can take a moment on a detailed model. Cancel keeps the current form unchanged.",
+        );
+        l.line(x + 28., y + 138., 442.);
+        l.add(
+            x + 161.,
+            y + 158.,
+            176.,
+            50.,
+            Shape::Tile,
+            choice("close", "Cancel"),
+            act(A::Cancel),
+            "Keep the original form",
+            false,
+        );
+        return;
+    }
     let (title, body, ok) = match &w.prompt {
         Some(Change::Bind { body_only: false }) => (
             "Bind the whole form?",
@@ -795,6 +874,7 @@ fn confirm(l: &mut Rail, w: &Workspace) {
                     F::Seconds => "Time in seconds (0 to 60)",
                     F::Stretch(_) => "Axis scale",
                     F::Channel(_) => "Colour channel (0 to 255)",
+                    F::Passes => "Smoothing passes (1 to 96)",
                     F::Retain => "Fraction to keep (0.05 to 0.95)",
                     F::Bend(_) | F::Turn(_) => "Angle in degrees",
                     F::Grip | F::Weight | F::Strength => "Value from 0 to 1",

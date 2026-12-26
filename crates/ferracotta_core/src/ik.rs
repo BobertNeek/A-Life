@@ -438,6 +438,20 @@ pub fn solve_with_sleep(
     ground_y: f32,
     sleep: f32,
 ) -> SolvedCreaturePose {
+    solve_with_skin(blueprint, activity, time_sec, speed, ground_y, sleep, None)
+}
+
+/// Use the host's actual skin palette for floor contact, including keyed
+/// animation and manual grip. The surface and palette must match this form.
+pub fn solve_with_skin(
+    blueprint: &CreatureBlueprint,
+    activity: AnimationActivity,
+    time_sec: f32,
+    speed: f32,
+    ground_y: f32,
+    sleep: f32,
+    posed: Option<(&crate::rig::GroundSurface, &[crate::rig::Transform])>,
+) -> SolvedCreaturePose {
     let sleep = if sleep.is_finite() { sleep.clamp(0., 1.) } else { 0. };
     // Use spine-only SDF for root resolution so limb roots stay anchored cleanly inside the collars.
     let sdf = SpineSdf::from_blueprint_spine_only(blueprint);
@@ -487,7 +501,7 @@ pub fn solve_with_sleep(
     if sleep > 0. {
         sleep::bow(&mut spine_positions, seated, sleep);
     }
-    let root_rotation_xyz = match activity {
+    let mut root_rotation_xyz = match activity {
         AnimationActivity::Sleeping => [0.; 3],
         AnimationActivity::Resting => [-0.14, (t * 1.1).sin() * 0.03, 0.0],
         AnimationActivity::Afraid => [0.08, (t * 11.0).sin() * 0.08, (t * 11.0).cos() * 0.04],
@@ -502,12 +516,30 @@ pub fn solve_with_sleep(
     let mut limbs = Vec::new();
     let mut leg_ordinal = 0usize;
     // Measure support in the posed frame. Imported cages can end well above the visible feet.
+    if let Some((rig, source)) = blueprint.design.rig.as_deref().zip(blueprint.design.source.as_deref()) {
+        let authored = activity == AnimationActivity::Moving && rig.walk_cycle().is_some();
+        if authored {
+            // An authored stride includes the root pose and sets its own period.
+            // A second procedural lean would lift the feet and pop at the seam.
+            root_rotation_xyz = [0.; 3];
+        }
+        // Growth can change a pair of leg lengths even when the keys are
+        // unchanged. Keep the artist's original stance on the fitted form.
+        if !authored || nodes != source.rest {
+            rig.balance_stance(source, nodes, activity, t, posed, &mut root_rotation_xyz);
+        }
+    }
     let [x, y, z, w] = crate::math::quat_from_euler_xyz(root_rotation_xyz);
     let up = crate::math::quat_rotate([-x, -y, -z, w], [0., 1., 0.]);
     let mut lowest_point_y = f32::INFINITY;
-    if let Some(body) = blueprint.design.source.as_ref().filter(|s| !s.contacts.is_empty() && nodes.len() >= 2) {
+    if let Some(body) = blueprint
+        .design
+        .source
+        .as_ref()
+        .filter(|s| nodes.len() >= 2 && (!s.contacts.is_empty() || blueprint.design.rig.is_some()))
+    {
         if let Some(rig) = &blueprint.design.rig {
-            lowest_point_y = rig.support(body, nodes, up, activity, t);
+            lowest_point_y = rig.support(body, nodes, up, activity, t, posed);
         } else {
             for p in body.contact_points() {
                 let (bind, _, index, t) = body.bind_point(p, nodes);

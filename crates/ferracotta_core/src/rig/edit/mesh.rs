@@ -66,6 +66,71 @@ pub(super) fn auto_weight(src: &SourceMesh, r: &mut Rig, parent: u16, id: u16, r
     }
 }
 
+/// Blend the skin across edges. A brush can sample its immediate neighbours
+/// outside the stroke, but never writes to them or jumps a gap between pieces.
+pub(super) fn soften(
+    s: &SourceMesh,
+    rig: &mut Rig,
+    vertex: usize,
+    passes: u8,
+    radius: Option<f32>,
+) -> Result<(), String> {
+    if !(1..=96).contains(&passes) {
+        return Err("Choose from 1 to 96 smoothing passes".into());
+    }
+    let picked = match radius {
+        Some(radius) => selection(s, vertex, radius)?,
+        None => shell(s, vertex)?.into_iter().enumerate().filter_map(|(i, keep)| keep.then_some((i, 1.))).collect(),
+    };
+    let mut links = vec![Vec::new(); s.vertices.len()];
+    for &[a, b, c] in &s.triangles {
+        for (j, k) in [(a, b), (b, c), (c, a)] {
+            if j != k {
+                links[j as usize].push(k as usize);
+                links[k as usize].push(j as usize);
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    let mut rows = Vec::with_capacity(picked.len());
+    for (i, falloff) in picked {
+        let neighbors = &mut links[i];
+        if neighbors.is_empty() {
+            continue;
+        }
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        let start = edges.len();
+        let mut sum = 0.;
+        for &j in neighbors.iter() {
+            let w = 1. / distance(s.vertices[i], s.vertices[j]).max(1e-5);
+            sum += w;
+            edges.push((j, w));
+        }
+        // Keep some of the original influence to damp oscillation across
+        // narrow strips. Short edges have more say on irregular triangles.
+        let t = 0.78 * falloff;
+        for (_, w) in &mut edges[start..] {
+            *w *= t / sum;
+        }
+        edges.push((i, 1. - t));
+        rows.push((i, start..edges.len()));
+    }
+    let skin = Arc::make_mut(&mut rig.skin);
+    let mut next = Vec::with_capacity(rows.len());
+    for _ in 0..passes {
+        for (_, range) in &rows {
+            let values =
+                edges[range.clone()].iter().flat_map(|&(j, t)| skin[j].iter().map(move |(bone, w)| (bone, w * t)));
+            next.push(Weights::combine(values));
+        }
+        for ((i, _), value) in rows.iter().zip(next.drain(..)) {
+            skin[*i] = value;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn smooth(s: &mut SourceMesh, vertex: usize, strength: f32, radius: f32) -> Result<(), String> {
     if !(0.0..=1.).contains(&strength) {
         return Err("Use smoothing strength between 0 and 1".into());

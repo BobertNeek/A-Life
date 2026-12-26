@@ -13,8 +13,31 @@ pub struct PoseKey {
 pub struct PoseClip {
     pub name: String,
     pub keys: Vec<PoseKey>,
+    /// Drive this open-to-closed motion from the character's eyelids.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eyelids: bool,
+    /// Repeat this pose sequence during locomotion instead of the captured stride.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walk: bool,
 }
 impl PoseClip {
+    // Extra keys shape the motion. A single saved pose is the closed target.
+    // Differences from the opening key leave any stationary joints untouched.
+    pub(super) fn eyelid_bends(&self, amount: f32) -> Vec<V> {
+        let Some(last) = self.keys.last() else { return Vec::new() };
+        if self.keys.len() == 1 {
+            return last.angles.iter().map(|v| scale(*v, amount)).collect();
+        }
+        let first = &self.keys[0];
+        let mut pose = self.sample(last.time * amount);
+        if first.time == 0. {
+            for (angle, start) in pose.iter_mut().zip(&first.angles) {
+                *angle = sub(*angle, *start);
+            }
+        }
+        pose
+    }
+
     pub fn duration(&self) -> f32 {
         self.keys.last().map_or(0., |k| k.time).max(0.1)
     }
@@ -48,6 +71,12 @@ impl PoseClip {
     pub(super) fn hash(&self, h: &mut blake3::Hasher) {
         h.update(&[self.name.len() as u8, self.keys.len() as u8]);
         h.update(self.name.as_bytes());
+        if self.eyelids {
+            h.update(b"eyelid_driver");
+        }
+        if self.walk {
+            h.update(b"walk_driver");
+        }
         for k in &self.keys {
             h.update(&k.time.to_le_bytes());
             for x in k.angles.iter().flatten() {
@@ -75,7 +104,7 @@ impl Rig {
             Some(i) => i,
             None if remove => return Err("Unknown clip".into()),
             None => {
-                self.animations.push(PoseClip { name: name.into(), keys: vec![] });
+                self.animations.push(PoseClip { name: name.into(), keys: vec![], eyelids: false, walk: false });
                 self.animations.len() - 1
             }
         };

@@ -16,6 +16,18 @@ const THUMB: usize = 4;
 pub(super) const CARRY_RADIUS: f32 = 0.30;
 type Rotations = [Quat; 3];
 
+// Near parallel, a rounded dot product can report no rotation while the
+// cross product still has a measurable direction. Keep that small turn
+// through the end of a grip. The other hemisphere needs the antipodal case.
+fn align_axis(current: Vec3, target: Vec3) -> Quat {
+    let dot = current.dot(target);
+    if dot > 0. {
+        Quat::from_vec4(current.cross(target).extend(1. + dot)).normalize()
+    } else {
+        Quat::from_rotation_arc(current, target)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Finger {
     bones: [Entity; 3],
@@ -60,7 +72,7 @@ impl Finger {
         std::array::from_fn(|i| {
             initial *= pose[i];
             let axis = (p[i + 1] - p[i]).normalize_or(Vec3::Y);
-            let global = (Quat::from_rotation_arc(initial * Vec3::Y, axis) * initial).normalize();
+            let global = (align_axis(initial * Vec3::Y, axis) * initial).normalize();
             let rotation = parent.inverse() * global;
             parent = global;
             rotation
@@ -242,6 +254,15 @@ impl HandPlayer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn small_grip_corrections_survive_near_parallel_bones() {
+        for angle in [0., -0.0002, 0.00035, 0.0006, 0.001, 0.1, std::f32::consts::PI] {
+            let axis = Quat::from_rotation_z(angle) * Vec3::Y;
+            let corrected = align_axis(Vec3::Y, axis) * Vec3::Y;
+            assert!(corrected.distance(axis) < 1e-6, "{angle} {corrected:?} vs {axis:?}");
+        }
+    }
+
     fn bind() -> HandPlayer {
         let glb = gltf::Gltf::from_slice(include_bytes!("../../../assets/hand/wizard-god-hand.glb")).unwrap();
         HandPlayer::bind(&glb, |_| Some(Entity::PLACEHOLDER)).expect("Shaper's exported armature")
@@ -391,6 +412,8 @@ mod tests {
             let samples = [("live", bind()), ("candidate", candidate())].map(|(label, mut player)| {
                 let poses: Vec<_> = (0..=30)
                     .map(|i| i as f32 * 0.01)
+                    // Check intermediate sizes as well as the regular contact samples.
+                    .chain((1..30).map(|i| i as f32 * 0.01 + 0.005))
                     .chain([0.42, 0.8, 2.7])
                     .map(|radius| {
                         let action = if radius == 0. { 2 } else { 3 };

@@ -1,36 +1,20 @@
 //! Reproject the old skin and finish onto the fused surface. The nearest
 //! triangle, not the nearest corner, also handles the six broad sides of a box.
 use super::*;
+use crate::rig::edit::spatial::Tree;
 type Face = [u32; 3];
 
-struct Tree<'a> {
-    lo: V,
-    hi: V,
-    faces: &'a [Face],
-    children: Option<Box<[Tree<'a>; 2]>>,
-}
 struct Hit {
     distance: f32,
     face: Face,
     bary: V,
 }
 
-impl<'a> Tree<'a> {
-    fn new(p: &[V], faces: &'a mut [Face]) -> Self {
-        let (lo, hi) = bounds(faces.iter().flatten().map(|&i| p[i as usize]));
-        if faces.len() <= 8 {
-            return Self { lo, hi, faces, children: None };
-        }
-        let span = sub(hi, lo);
-        let axis = (0..3).max_by(|&i, &j| span[i].total_cmp(&span[j])).unwrap();
-        let center = |f: &Face| f.iter().map(|&i| p[i as usize][axis]).sum::<f32>();
-        let mid = faces.len() / 2;
-        faces.select_nth_unstable_by(mid, |a, b| center(a).total_cmp(&center(b)).then(a.cmp(b)));
-        let (a, b) = faces.split_at_mut(mid);
-        Self { lo, hi, faces: &[], children: Some(Box::new([Self::new(p, a), Self::new(p, b)])) }
-    }
-    fn distance(&self, p: V) -> f32 {
-        len_sq(std::array::from_fn(|i| p[i] - p[i].clamp(self.lo[i], self.hi[i])))
+impl Tree<'_> {
+    fn nearest(&self, p: V, vertices: &[V]) -> Hit {
+        let mut hit = Hit { distance: f32::INFINITY, face: [0; 3], bary: [0.; 3] };
+        self.closest(p, vertices, &mut hit);
+        hit
     }
     fn closest(&self, p: V, vertices: &[V], hit: &mut Hit) {
         if let Some(children) = &self.children {
@@ -75,6 +59,68 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The shortest principal axis of a thin piece, independent of the view or bone axes.
+/// Inverse iteration uses the adjugate, so it also works on a perfectly flat patch.
+fn thickness_axis(points: &[V], center: V, span: f32) -> V {
+    let mut m = [[0.; 3]; 3];
+    for &p in points {
+        let d = scale(sub(p, center), 1. / span);
+        for (row, v) in m.iter_mut().zip(d) {
+            *row = add(*row, scale(d, v));
+        }
+    }
+    let inverse = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])];
+    let mut axis = *inverse.iter().max_by(|&&a, &&b| len_sq(a).total_cmp(&len_sq(b))).unwrap();
+    for _ in 0..4 {
+        axis = normalize_or(inverse.map(|row| dot(row, axis)), [0.; 3]);
+    }
+    axis
+}
+
+/// Drape the middle of a separate detail onto one support. Both faces follow
+/// the same surface, so the piece keeps its thickness and bends with the host.
+pub(in crate::rig::edit) fn fit(s: &mut SourceMesh, r: &mut Rig, selection: &[bool]) -> Result<(), String> {
+    let ids: Vec<_> = selection.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i)).collect();
+    let points: Vec<_> = ids.iter().map(|&i| s.vertices[i]).collect();
+    let (lo, hi) = bounds(points.iter().copied());
+    let span = len(sub(hi, lo));
+    let center = scale(points.iter().copied().fold([0.; 3], add), 1. / points.len() as f32);
+    if span < 1e-6 || !span.is_finite() || !all_finite(center) {
+        return Err("Use a flat piece with a visible width".into());
+    }
+    let axis = thickness_axis(&points, center, span);
+    let height = |p| dot(sub(p, center), axis);
+    let (low, high) = points
+        .iter()
+        .map(|&p| height(p))
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)));
+    if len_sq(axis) < 0.5 || high - low > span * 0.4 {
+        return Err("Flatten the piece along one axis before fitting it".into());
+    }
+    let mut faces: Vec<_> = s.triangles.iter().copied().filter(|f| !selection[f[0] as usize]).collect();
+    if faces.is_empty() {
+        return Err("Fit needs a separate piece over another surface".into());
+    }
+    let near = Tree::new(&s.vertices, &mut faces).nearest(center, &s.vertices);
+    if near.distance > span * span {
+        return Err("Move this piece closer to the surface first".into());
+    }
+    // Stay on this shell even when another scale or claw is closer at one edge.
+    let support = mesh::shell(s, near.face[0] as usize)?;
+    faces.retain(|f| support[f[0] as usize]);
+    let tree = Tree::new(&s.vertices, &mut faces);
+    let skin = Arc::make_mut(&mut r.skin);
+    for (i, p) in ids.into_iter().zip(points) {
+        let h = height(p) - 0.5 * (low + high);
+        let hit = tree.nearest(sub(p, scale(axis, h)), &s.vertices);
+        let corners = || hit.face.into_iter().zip(hit.bary);
+        let base = corners().fold([0.; 3], |v, (j, w)| add(v, scale(s.vertices[j as usize], w)));
+        s.vertices[i] = add(base, scale(axis, h));
+        skin[i] = Weights::combine(corners().flat_map(|(k, t)| skin[k as usize].iter().map(move |(j, w)| (j, w * t))));
+    }
+    Ok(())
+}
+
 pub(super) fn paint(s: &mut SourceMesh, r: &mut Rig, points: &[V], adjacent: &[Vec<usize>], smooth: f32) {
     let mut faces = s.triangles.clone();
     let tree = Tree::new(&s.vertices, &mut faces);
@@ -83,8 +129,7 @@ pub(super) fn paint(s: &mut SourceMesh, r: &mut Rig, points: &[V], adjacent: &[V
     let mut surfaces = vec![];
     let mut emission = vec![];
     for &p in points {
-        let mut hit = Hit { distance: f32::INFINITY, face: [0; 3], bary: [0.; 3] };
-        tree.closest(p, &s.vertices, &mut hit);
+        let hit = tree.nearest(p, &s.vertices);
         let ids = hit.face.map(|i| i as usize);
         let corners = || ids.into_iter().zip(hit.bary);
         colors.push(std::array::from_fn(|k| {
