@@ -48,7 +48,7 @@ fn new_game_turnover_and_fresh_process_memorials() {
             .args(["new_game_turnover_and_fresh_process_memorials", "--ignored", "--nocapture", "--test-threads=1"])
             .current_dir(root)
             .env(PHASE, phase)
-            .env("ALIFE_DISABLE_AUDIO", "1")
+            .env("ALIFE_NO_AUDIO", "1")
             .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
             .env("LOCALAPPDATA", root.join("profile"))
             .env("APPDATA", root.join("roaming"))

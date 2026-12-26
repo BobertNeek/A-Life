@@ -107,10 +107,6 @@ sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 zstd = { workspace = true, optional = true }
 
-[dev-dependencies]
-# Feed Bevy's players to the same in-memory mixer without opening an output device.
-rodio = { version = "0.22", default-features = false }
-
 # The Windows overlay samples the process directly via windows-sys.
 [target.'cfg(not(windows))'.dependencies]
 bevy = { workspace = true, optional = true, features = ["sysinfo_plugin"] }
@@ -125,6 +121,8 @@ windows-sys = { version = "0.61.2", optional = true, features = [
 ] }
 
 [dev-dependencies]
+# Feed Bevy's players to the same in-memory mixer without opening an output device.
+rodio = { version = "0.22", default-features = false }
 # Run the actual speech parser and renderer with a headless world, without the GPU frontend.
 alife_semantic = { path = "../alife_semantic" }
 

@@ -924,8 +924,8 @@ pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
 
 // Muting the mixer still opens a system output device. Only interactive
 // play or an explicitly audible graphics capture should install AudioPlugin.
-fn frontend_audio_enabled(test: bool, measuring: bool, timed: bool, capture: Option<bool>) -> bool {
-    !test && !measuring && capture.unwrap_or(!timed)
+fn frontend_audio_enabled(silent: bool, measuring: bool, timed: bool, capture: Option<bool>) -> bool {
+    !silent && !measuring && capture.unwrap_or(!timed)
 }
 
 #[test]
@@ -1056,7 +1056,8 @@ fn build_production_voxel_frontend_app_shell_inner(
         let plugins = {
             let capture_audio = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
                 .map(|_| std::env::var("ALIFE_CAPTURE_AUDIO").ok().as_deref() == Some("1"));
-            if frontend_audio_enabled(cfg!(test), measuring, launch.smoke_seconds.is_some(), capture_audio) {
+            let silent = cfg!(test) || std::env::var("ALIFE_NO_AUDIO").as_deref() == Ok("1");
+            if frontend_audio_enabled(silent, measuring, launch.smoke_seconds.is_some(), capture_audio) {
                 plugins
             } else {
                 plugins.disable::<bevy::audio::AudioPlugin>()
