@@ -537,6 +537,32 @@ impl BrainPhenotype {
         Ok(self)
     }
 
+    /// Bind learning to explicitly recruited dormant peers only. Their addresses,
+    /// initial weights, receptor table and inherited replay coordinates stay put.
+    #[cfg(feature = "n4096-selective-plasticity")]
+    pub(super) fn recruit_research_peers(mut self, peers: &[(usize, usize)]) -> Result<Self, ScaffoldContractError> {
+        for &(inherited, reserve) in peers {
+            let template = &self.synapses[inherited];
+            let old = &self.synapses[reserve];
+            let mut row = CompiledSynapse::new(
+                old.source(),
+                old.target(),
+                old.genetic_weight(),
+                template.alpha(),
+                old.route_index(),
+                old.kind(),
+            );
+            row.set_receptor_index(template.receptor_index());
+            self.synapses[reserve] = row;
+        }
+        let capacity = BrainCapacityClass::n4096_research();
+        (self.route_abi_digest, self.plasticity_abi_digest) =
+            compute_abi_digests(&capacity, &self.foundation_abi_selection, &self.projections, &self.synapses);
+        self.phenotype_hash = self.recompute_phenotype_hash()?;
+        self.validate_against(&capacity)?;
+        Ok(self)
+    }
+
     pub fn recompute_phenotype_hash(&self) -> Result<PhenotypeHash, ScaffoldContractError> {
         let mut d = CanonicalDigestBuilder::new(PHENOTYPE_DOMAIN);
         d.write_u16(self.schema_version);

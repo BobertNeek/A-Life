@@ -230,8 +230,13 @@ fn evaluate_fast_plasticity_synapse(
   let metadata = load_synapse_learning_metadata(metadata_base);
   let receptor_base = load_state_u32(extension_base + 4u) + metadata.receptor_index*16u;
   let receptor = load_plasticity_receptor(receptor_base);
-  let learning_rate = developmental_plasticity_rate(brain, local_synapse, receptor.learning_rate, 1u, header.outcome_offset + 44u);
-  let normalization_rate = developmental_plasticity_rate(brain, local_synapse, receptor.normalization_rate, 3u, header.outcome_offset + 44u);
+  let development = header.outcome_offset + OUTCOME_CREDIT_WORDS;
+  let mode = plasticity_stratum(brain,local_synapse,development);
+  if (mode == STRATUM_INVALID) {
+    return FastPlasticitySynapseEvaluation(0u,0u,0.0,0.0,0.0,256u);
+  }
+  let learning_rate = developmental_plasticity_rate(brain, local_synapse, receptor.learning_rate, 1u, development);
+  let normalization_rate = developmental_plasticity_rate(brain, local_synapse, receptor.normalization_rate, 3u, development);
   let fast_min = receptor.fast_min;
   let fast_max = receptor.fast_max;
   let weight_pair = load_weight_bank_pair_direct(brain);
@@ -250,11 +255,13 @@ fn evaluate_fast_plasticity_synapse(
   let fast = load_state_f32(active_fast_index);
   let outcome = load_outcome_credit(header.outcome_offset);
   let credited_eligibility = eligibility_at_outcome(staging_eligibility, receptor.eligibility_decay, outcome);
-  let local_third_factor = project_third_factor(receptor,outcome);
+  let local_third_factor = selective_third_factor(brain,local_synapse,development,mode,receptor,
+    outcome.biochemical_appetitive,outcome.biochemical_aversive,project_third_factor(receptor,outcome));
   let effective = genetic + lifetime + alpha*fast;
   let delta = fast_plasticity_delta(learning_rate,normalization_rate,alpha,
     local_third_factor,credited_eligibility,post,effective);
-  let next_fast = select(clamp(fast+delta,fast_min,fast_max), fast, learning_rate == 0.0 && normalization_rate == 0.0);
+  let next_fast = select(clamp(fast+delta,fast_min,fast_max), fast,
+    mode == STRATUM_PROTECTED || (learning_rate == 0.0 && normalization_rate == 0.0));
   let guard =
       plasticity_guard_bit(0u, !finite_plasticity(staging_eligibility))
     | plasticity_guard_bit(1u, !finite_plasticity(post))
@@ -425,7 +432,9 @@ fn prepare_initialize_fast_plasticity(gid:vec3<u32>) -> vec2<u32> {
     | plasticity_guard_bit(22u, !immutable_weight_span_within(brain.genetic_weight_offset,brain.synapse_count))
     | plasticity_guard_bit(23u, !immutable_weight_span_within(brain.alpha_offset,brain.synapse_count))
     | plasticity_guard_bit(24u, !immutable_plan_span_within(extension.synapse_metadata_offset,brain.synapse_count*8u))
-    | plasticity_guard_bit(25u, !motor_matches);
+    | plasticity_guard_bit(25u, !motor_matches)
+    | plasticity_guard_bit(26u, selective_plasticity_enabled && brain.class_id == 4u
+        && !valid_plasticity_chemistry(outcome.biochemical_appetitive,outcome.biochemical_aversive));
   if (state_guard_lo != 0u || state_guard_hi != 0u) {
     publish_plasticity_rejection(receipt_base, PLASTICITY_GUARD_STATE_EVIDENCE, state_guard_lo, state_guard_hi, 0u); return vec2<u32>(0u);
   }

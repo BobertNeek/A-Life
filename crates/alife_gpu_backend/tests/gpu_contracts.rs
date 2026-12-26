@@ -10,6 +10,8 @@ mod plasticity_memory;
 mod research_drive_memory;
 #[path = "gpu_contracts/runtime_admission.rs"]
 mod runtime_admission;
+#[path = "gpu_contracts/selective_plasticity.rs"]
+mod selective_plasticity;
 #[path = "gpu_contracts/sleep.rs"]
 mod sleep;
 #[path = "gpu_contracts/v11_training.rs"]
@@ -33,10 +35,7 @@ fn sealed_reward(
     sequence_raw: u64,
     body_event: BodyEventDelta,
 ) -> (ExperiencePatch, alife_core::NeuralReceptorFrame) {
-    let sequence_id = ExperienceSequenceId(sequence_raw);
-    assert_eq!(handle.organism_id(), frame.organism_id());
     assert_eq!(handle.class_id(), brain.brain_class_id());
-    assert_eq!(handle.phenotype_hash(), brain.phenotype_hash());
 
     let capacity = BrainCapacityClass::n512();
     assert_eq!(capacity.id(), handle.class_id());
@@ -47,7 +46,35 @@ fn sealed_reward(
     let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
     let compiled = PhenotypeCompiler::compile(&genome, &capacity, &development, brain.sensor_profile()).unwrap();
     assert_eq!(compiled.phenotype_hash(), brain.phenotype_hash());
+    sealed_reward_for_development(
+        handle,
+        brain,
+        &genome,
+        development,
+        physiology,
+        frame,
+        tick,
+        sequence_raw,
+        body_event,
+    )
+}
 
+#[expect(clippy::too_many_arguments, reason = "the same sealed experience fixture serves compiled and grown brains")]
+fn sealed_reward_for_development(
+    handle: alife_gpu_backend::GpuBrainHandle,
+    brain: &alife_core::BrainPhenotype,
+    genome: &BrainGenome,
+    development: DevelopmentState,
+    physiology: &alife_core::CreaturePhenotype,
+    frame: &alife_core::PerceptionFrame,
+    tick: &alife_gpu_backend::GpuClosedLoopTick,
+    sequence_raw: u64,
+    body_event: BodyEventDelta,
+) -> (ExperiencePatch, alife_core::NeuralReceptorFrame) {
+    let sequence_id = ExperienceSequenceId(sequence_raw);
+    assert_eq!(handle.organism_id(), frame.organism_id());
+    assert_eq!(handle.phenotype_hash(), brain.phenotype_hash());
+    assert_eq!(genome.id, development.genome_id);
     let selection = NeuralActionSelection {
         candidate_index: tick.selection.candidate_index,
         logit: tick.selection.logit,
@@ -156,7 +183,11 @@ fn sealed_reward(
     .unwrap();
     let credit =
         OutcomeCreditPacket::from_sealed_patch(&patch).unwrap().with_biochemical_receptors(&receptors).unwrap();
-    assert!(credit.modulator().homeostatic_improvement() > 0.0);
+    if body_event.damage > 0.0 {
+        assert!(credit.modulator().pain() > 0.0 || credit.modulator().homeostatic_improvement() < 0.0);
+    } else {
+        assert!(credit.modulator().homeostatic_improvement() > 0.0);
+    }
     (patch, receptors)
 }
 

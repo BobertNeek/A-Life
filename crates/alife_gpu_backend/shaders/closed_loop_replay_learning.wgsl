@@ -89,6 +89,9 @@ fn replay_sleep_learning(@builtin(global_invocation_id) gid:vec3<u32>) {
       || receptor.fast_min >= receptor.fast_max || !sleep_finite(alpha)) {
     sleep_reject(completion); return;
   }
+  let development = header.replay_sample_offset + header.replay_sample_count;
+  let mode = plasticity_stratum(brain,span.local_synapse_id,development);
+  if (mode == STRATUM_INVALID) { sleep_reject(completion); return; }
   var replay_credit = 0.0;
   for (var index=0u; index<span.sample_count; index+=1u) {
     let sample_word_index = header.replay_sample_offset + span.sample_start + index;
@@ -107,17 +110,22 @@ fn replay_sleep_learning(@builtin(global_invocation_id) gid:vec3<u32>) {
       local += lanes[lane]*receptor.receptor_weights[lane];
       scale += abs(receptor.receptor_weights[lane]);
     }
-    if (!sleep_finite(unpacked.y) || !sleep_finite(local)) { sleep_reject(completion); return; }
+    if (!sleep_finite(unpacked.y) || !sleep_finite(local)
+        || (mode != 0u && !valid_plasticity_chemistry(event.biochemical_appetitive,event.biochemical_aversive))) {
+      sleep_reject(completion); return;
+    }
     if (scale != 0.0) {
-      replay_credit += unpacked.y*clamp(local/scale,-1.0,1.0);
+      replay_credit += unpacked.y*selective_third_factor(brain,span.local_synapse_id,development,mode,receptor,
+        event.biochemical_appetitive,event.biochemical_aversive,clamp(local/scale,-1.0,1.0));
     }
   }
   let direct_weight_banks = load_weight_bank_pair_direct(brain);
   let inactive = direct_weight_banks.staging_bases;
   let fast_index = inactive.fast+span.local_synapse_id;
   let previous = load_state_f32(fast_index);
-  let replay_rate = developmental_plasticity_rate(brain, span.local_synapse_id, receptor.sleep_replay_rate, 2u, header.replay_sample_offset + header.replay_sample_count);
-  let next = select(clamp(previous+replay_rate*alpha*replay_credit,receptor.fast_min,receptor.fast_max), previous, replay_rate == 0.0);
+  let replay_rate = developmental_plasticity_rate(brain, span.local_synapse_id, receptor.sleep_replay_rate, 2u, development);
+  let next = select(clamp(previous+replay_rate*alpha*replay_credit,receptor.fast_min,receptor.fast_max),
+    previous, mode == STRATUM_PROTECTED || replay_rate == 0.0);
   if (!sleep_finite(replay_credit) || !sleep_finite(previous) || !sleep_finite(next)) {
     sleep_reject(completion); return;
   }

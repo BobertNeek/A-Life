@@ -60,7 +60,7 @@ fn consolidate_reject(completion:u32) {
 // Match PlasticityReceptorPlan::is_delta_enabled on the immutable plan.
 // Current-age and biochemical modulation do not make a synapse born-fixed.
 // 0 = disabled, 1 = enabled, 2 = malformed plan (reject the transaction).
-fn consolidate_synapse_delta_mode(extension:GpuBrainSlotExtensionRecord, synapse:u32) -> u32 {
+fn consolidate_synapse_delta_mode(brain:GpuBrainSlotRecord, extension:GpuBrainSlotExtensionRecord, synapse:u32, development:u32) -> u32 {
   if (synapse > (0xffffffffu-extension.synapse_metadata_offset)/8u) { return 2u; }
   let metadata_base = extension.synapse_metadata_offset+synapse*8u;
   if (!consolidate_immutable_plan_span_within(metadata_base,8u)) { return 2u; }
@@ -81,6 +81,9 @@ fn consolidate_synapse_delta_mode(extension:GpuBrainSlotExtensionRecord, synapse
       || !sleep_parameter_ge_zero_bits(learning_rate_bits) || !sleep_parameter_le_positive_bits(learning_rate_bits,0x3f800000u)
       || !sleep_parameter_ge_zero_bits(sleep_replay_rate_bits) || !sleep_parameter_le_positive_bits(sleep_replay_rate_bits,0x3f800000u)
       || !sleep_parameter_ge_zero_bits(normalization_rate_bits) || !sleep_parameter_le_positive_bits(normalization_rate_bits,0x3f800000u)) { return 2u; }
+  let mode = plasticity_stratum(brain,synapse,development);
+  if (mode == STRATUM_INVALID) { return 2u; }
+  if (mode == STRATUM_PROTECTED) { return 0u; }
   return select(0u,1u,(learning_rate_bits & 0x7fffffffu) != 0u
       || (sleep_replay_rate_bits & 0x7fffffffu) != 0u || (normalization_rate_bits & 0x7fffffffu) != 0u);
 }
@@ -602,7 +605,8 @@ fn consolidate_fast_weights(@builtin(global_invocation_id) gid:vec3<u32>) {
       || load_state_u32(header.completion_offset+3u) != SLEEP_STATUS_PREPARED
       || gid.x >= header.synapse_count) { return; }
   let brain = brain_slots[header.brain_slot_index];
-  let delta_mode = consolidate_synapse_delta_mode(load_slot_extension(brain),gid.x);
+  let delta_mode = consolidate_synapse_delta_mode(brain,load_slot_extension(brain),gid.x,
+    header.replay_sample_offset+header.replay_sample_count);
   if (delta_mode == 2u) { consolidate_reject(header.completion_offset); return; }
   // The copy pass already staged both coefficients. Leave disabled rows intact.
   if (delta_mode == 0u) { return; }
@@ -650,7 +654,8 @@ fn prepare_finalize_sleep_staging(gid:vec3<u32>) -> vec2<u32> {
     let active_fast = load_state_f32(active_bases.fast+synapse);
     let staged_lifetime = load_state_f32(inactive_bases.lifetime+synapse);
     let staged_fast = load_state_f32(inactive_bases.fast+synapse);
-    let delta_mode = consolidate_synapse_delta_mode(extension,synapse);
+    let delta_mode = consolidate_synapse_delta_mode(brain,extension,synapse,
+      header.replay_sample_offset+header.replay_sample_count);
     if (delta_mode == 2u) { consolidate_reject(header.completion_offset); return vec2<u32>(0u); }
     let no_replay_fast = select(active_fast*(1.0-parameters.fast_decay_rate),active_fast,delta_mode == 0u);
     if (!consolidate_finite(active_lifetime) || !consolidate_finite(active_fast)

@@ -1509,6 +1509,12 @@ impl GpuFixedClassArenaPlan {
         // Perception and outcome learning reuse the frame buffer. Budget
         // for the larger row, including all route gains at full occupancy.
         let developmental_words = crate::GpuDevelopmentalPlasticity::payload_words(tiles as usize) as u64;
+        #[cfg(feature = "n4096-selective-plasticity")]
+        let developmental_words = if capacity.id() == BrainCapacityClass::N4096_RESEARCH_ID {
+            developmental_words + crate::GpuDevelopmentalPlasticity::SELECTIVE_WORDS as u64
+        } else {
+            developmental_words
+        };
         let frame_words_per_row = frame_words_per_row.max(crate::GPU_OUTCOME_CREDIT_WORDS as u64 + developmental_words);
         let active_frame_payload_words = checked_mul_bytes(
             slot_count,

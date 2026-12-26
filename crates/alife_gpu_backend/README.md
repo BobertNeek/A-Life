@@ -31,6 +31,10 @@ weight and eligibility banks become active together after the learning commit.
 causal state. A pending learning transaction must be committed or explicitly
 discarded before another tick or retirement.
 
+The [selective plasticity experiment](../../docs/experiments/learning/n4096-selective-plasticity.md)
+describes how to bind framework protection to a disposable N4096 research
+residence. The feature is off by default.
+
 ## Capture and diagnostics
 
 Selection and learning return bounded results. Explicit checkpoint and exact

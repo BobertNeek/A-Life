@@ -10,11 +10,19 @@ pub struct GpuDevelopmentalPlasticity {
     periods: Option<Vec<CriticalPeriod>>,
     phenotype_hash: Option<alife_core::PhenotypeHash>,
     words: Vec<u32>,
+    #[cfg(feature = "n4096-selective-plasticity")]
+    selective: Option<SelectiveMask>,
 }
 
 impl Default for GpuDevelopmentalPlasticity {
     fn default() -> Self {
-        Self { periods: None, phenotype_hash: None, words: vec![0, 0, 0, 0] }
+        Self {
+            periods: None,
+            phenotype_hash: None,
+            words: vec![0, 0, 0, 0],
+            #[cfg(feature = "n4096-selective-plasticity")]
+            selective: None,
+        }
     }
 }
 
@@ -39,7 +47,13 @@ impl GpuDevelopmentalPlasticity {
             .regional_learning_gain(alife_core::LobeKind::ActionPlanning, alife_core::LobeKind::ActionPlanning)
             .to_bits();
         words[5 + count * 2] = plan.replay_learning_gain().to_bits();
-        Self { periods: None, phenotype_hash: Some(phenotype.phenotype_hash()), words }
+        Self {
+            periods: None,
+            phenotype_hash: Some(phenotype.phenotype_hash()),
+            words,
+            #[cfg(feature = "n4096-selective-plasticity")]
+            selective: None,
+        }
     }
 
     /// CPU counterpart of developmental_plasticity_rate in closed_loop_abi.
@@ -69,6 +83,19 @@ impl GpuDevelopmentalPlasticity {
     ) -> Result<bool, ScaffoldContractError> {
         development.validate_contract()?;
         parameters.validate_contract()?;
+        #[cfg(feature = "n4096-selective-plasticity")]
+        if let Some(mask) = &self.selective {
+            if self.phenotype_hash != Some(phenotype.phenotype_hash())
+                || mask.genome != development.genome_id
+                || mask.parameters != *parameters
+                || development
+                    .open_critical_periods
+                    .iter()
+                    .any(|period| !(period.opens_at..=period.closes_at).contains(&development.age_ticks))
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile);
+            }
+        }
         let ceilings = [
             parameters.base_learning_rate().to_bits(),
             parameters.sleep_replay_rate().to_bits(),
@@ -78,6 +105,11 @@ impl GpuDevelopmentalPlasticity {
             && self.periods.as_ref() == Some(&development.open_critical_periods)
             && self.words[1..4] == ceilings
         {
+            #[cfg(feature = "n4096-selective-plasticity")]
+            if let Some(mask) = &mut self.selective {
+                let next = development.maturation.raw().to_bits();
+                return Ok(std::mem::replace(&mut mask.maturation, next) != next);
+            }
             return Ok(false);
         }
         let mut words = Self::for_phenotype(phenotype).words;
@@ -98,6 +130,10 @@ impl GpuDevelopmentalPlasticity {
         self.words = words;
         self.phenotype_hash = Some(phenotype.phenotype_hash());
         self.periods = Some(development.open_critical_periods.clone());
+        #[cfg(feature = "n4096-selective-plasticity")]
+        if let Some(mask) = &mut self.selective {
+            mask.maturation = development.maturation.raw().to_bits();
+        }
         Ok(true)
     }
 
@@ -105,6 +141,81 @@ impl GpuDevelopmentalPlasticity {
     /// architectural gain per route, decoder gain, then replay gain.
     pub fn words(&self) -> &[u32] {
         &self.words
+    }
+
+    fn append_to(&self, payload: &mut Vec<u32>) {
+        #[cfg(feature = "n4096-selective-plasticity")]
+        let start = payload.len();
+        payload.extend_from_slice(self.words());
+        #[cfg(feature = "n4096-selective-plasticity")]
+        if let Some(mask) = &self.selective {
+            payload[start] |= 0x5153_0000;
+            payload.push(mask.maturation);
+            payload.extend_from_slice(&mask.packed);
+        }
+    }
+}
+
+#[cfg(feature = "n4096-selective-plasticity")]
+#[derive(Debug, Clone, PartialEq)]
+struct SelectiveMask {
+    genome: alife_core::GenomeId,
+    parameters: PlasticityGenomeParameters,
+    maturation: u32,
+    packed: std::sync::Arc<[u32]>,
+}
+
+#[cfg(feature = "n4096-selective-plasticity")]
+impl GpuDevelopmentalPlasticity {
+    pub(crate) const SELECTIVE_WORDS: usize = 1 + 65_536 / 8;
+
+    pub(crate) fn is_selective(&self) -> bool {
+        self.selective.is_some()
+    }
+
+    #[cfg(feature = "gpu-tests")]
+    pub(crate) fn invalidate_first_stratum(&mut self) -> Result<(), ScaffoldContractError> {
+        let mask = self.selective.as_mut().ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
+        std::sync::Arc::make_mut(&mut mask.packed)[0] &= !0xf;
+        Ok(())
+    }
+
+    pub(crate) fn for_research(
+        plan: &alife_core::phenotype::selective_plasticity::SelectivePlasticityPlan,
+        development: &DevelopmentState,
+    ) -> Result<Self, ScaffoldContractError> {
+        use alife_core::phenotype::selective_plasticity::PlasticityStratum;
+        let invalid = ScaffoldContractError::GpuLayoutMismatch;
+        let phenotype = plan.phenotype();
+        let parameters = plan.parameters_for(development.genome_id)?;
+        let upload = crate::GpuPhenotypeUpload::try_from(phenotype).map_err(|_| invalid)?;
+        if plan.strata().len() != 65_536 || upload.canonical_to_local_synapse.len() != plan.strata().len() {
+            return Err(invalid);
+        }
+        // One-hot nibbles make missing rows and single-bit corruption invalid.
+        // The immutable upload is CSR-sorted, unlike the growth receipt.
+        let mut packed = vec![0u32; Self::SELECTIVE_WORDS - 1];
+        for (&local, stratum) in upload.canonical_to_local_synapse.iter().zip(plan.strata()) {
+            let word = packed.get_mut(local as usize / 8).ok_or(invalid)?;
+            let shift = (local % 8) * 4;
+            if (*word >> shift) & 15 != 0 {
+                return Err(invalid);
+            }
+            *word |= match stratum {
+                PlasticityStratum::Protected => 1,
+                PlasticityStratum::Inherited => 2,
+                PlasticityStratum::Reserve => 4,
+            } << shift;
+        }
+        let mut value = Self::for_phenotype(phenotype);
+        value.selective = Some(SelectiveMask {
+            genome: development.genome_id,
+            parameters: *parameters,
+            maturation: development.maturation.raw().to_bits(),
+            packed: packed.into(),
+        });
+        value.update(phenotype, development, parameters)?;
+        Ok(value)
     }
 }
 
@@ -116,7 +227,7 @@ pub(crate) fn append_developmental_outcome(
 ) -> Result<u32, crate::GpuClosedLoopError> {
     let offset = u32::try_from(payload.len()).map_err(|_| crate::GpuClosedLoopError::CapacityExceeded)?;
     payload.extend_from_slice(outcome.words());
-    payload.extend_from_slice(development.words());
+    development.append_to(payload);
     Ok(offset)
 }
 
@@ -131,6 +242,6 @@ pub(crate) fn append_sleep_development(
     if payload.len() != end as usize {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
-    payload.extend_from_slice(development.words());
+    development.append_to(payload);
     Ok(())
 }

@@ -15,3 +15,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 bincode.workspace = true
+
+[features]
+n4096-selective-plasticity = []

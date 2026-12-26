@@ -3438,6 +3438,14 @@ impl GpuClosedLoopBackend {
             self.class_buckets.get_mut(&handle.class_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let resident = pool.resident(handle)?;
         let (next, result) = update(resident)?;
+        #[cfg(feature = "n4096-selective-plasticity")]
+        if resident.developmental_plasticity.is_selective()
+            && (next.pending_lifetime_synapse().is_some() || next.sparse_spans().iter().any(|s| !s.edges.is_empty()))
+        {
+            // Both pending and already materialized CSR insertions would
+            // shift the immutable mask coordinates. VNext edges live apart.
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
         let bucket = pool.bucket_for_handle(handle)?;
         let compile = |state: &GpuV11CausalState| {
             compile_v11_slot_upload(&bucket.plan, &resident.brain_slot, &resident.phenotype, state)
@@ -3932,6 +3940,52 @@ impl GpuClosedLoopBackend {
             }
         }
         Ok(None)
+    }
+
+    /// Opt in once per research residence, before a decision or sleep job.
+    /// The mask is not save data. Reattach it after an ordinary checkpoint restore.
+    #[cfg(feature = "n4096-selective-plasticity")]
+    pub fn bind_selective_plasticity(
+        &mut self,
+        handle: GpuBrainHandle,
+        plan: &alife_core::phenotype::selective_plasticity::SelectivePlasticityPlan,
+        development: &alife_core::DevelopmentState,
+    ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.ensure_ready()?;
+        self.validate_handle_backend(handle)?;
+        if handle.class_id() != BrainCapacityClass::N4096_RESEARCH_ID
+            || self.sleep_jobs.values().any(|job| job.handle == handle)
+        {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+        }
+        let resident = self
+            .class_buckets
+            .get_mut(&handle.class_id().raw())
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
+            .resident_mut(handle)?;
+        if &resident.phenotype != plan.phenotype()
+            || resident.developmental_plasticity.is_selective()
+            || resident.pending_eligibility.is_some()
+            || resident.v11.pending_lifetime_synapse().is_some()
+            || resident.v11.sparse_spans().iter().any(|s| !s.edges.is_empty())
+            || resident.brain_slot.record().synapse_count as usize != plan.strata().len()
+        {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        resident.developmental_plasticity = crate::GpuDevelopmentalPlasticity::for_research(plan, development)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gpu-tests", feature = "n4096-selective-plasticity"))]
+    pub fn invalidate_first_stratum_for_test(&mut self, handle: GpuBrainHandle) -> Result<(), ScaffoldContractError> {
+        self.validate_handle_backend(handle)?;
+        self.class_buckets
+            .get_mut(&handle.class_id().raw())
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
+            .resident_mut(handle)?
+            .developmental_plasticity
+            .invalidate_first_stratum()
     }
 
     /// Bind derived current-age metadata for the next learning or replay submission.

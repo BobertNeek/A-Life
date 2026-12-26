@@ -2077,6 +2077,12 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let snapshot = self.sleep_slot_snapshot(handle)?;
+        // A restored staging receipt predates this residence's transient
+        // framework binding. Only locally staged selective work can commit.
+        #[cfg(feature = "n4096-selective-plasticity")]
+        if snapshot.developmental_plasticity.is_selective() {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
         staged.validate_against(
             request,
             snapshot.sleep_plan.eligibility_reset_policy_raw(),

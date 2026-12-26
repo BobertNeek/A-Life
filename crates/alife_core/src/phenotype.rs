@@ -23,6 +23,8 @@ mod migration;
 mod n512_founder_projection;
 mod persistent_address;
 mod record;
+#[cfg(feature = "n4096-selective-plasticity")]
+pub mod selective_plasticity;
 mod topology_compile;
 mod weight_edits;
 

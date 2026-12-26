@@ -1528,6 +1528,14 @@ impl GpuClosedLoopKernelSet {
         let pipe = |shader: &wgpu::ShaderModule, entry: &'static str| {
             create_compute_pipeline(device, &pipeline_layout, shader, entry, &[])
         };
+        let learning_pipe = |shader: &wgpu::ShaderModule, entry: &'static str| {
+            let constants: &[(&str, f64)] = if cfg!(feature = "n4096-selective-plasticity") {
+                &[("selective_plasticity_enabled", 1.0)]
+            } else {
+                &[]
+            };
+            create_compute_pipeline(device, &pipeline_layout, shader, entry, constants)
+        };
         let recurrent_pipelines = [0_u32, 1, 2, 3, 4, 5, 6, 7].map(|step| {
             create_compute_pipeline(
                 device,
@@ -1561,15 +1569,15 @@ impl GpuClosedLoopKernelSet {
                 &eligibility_shader,
                 "finalize_discard_pending_eligibility",
             ),
-            initialize_fast_plasticity_pipeline: pipe(&plasticity_shader, "initialize_fast_plasticity"),
-            apply_fast_plasticity_pipeline: pipe(&plasticity_shader, "apply_fast_plasticity"),
+            initialize_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "initialize_fast_plasticity"),
+            apply_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "apply_fast_plasticity"),
             capture_fast_plasticity_replay_pipeline: pipe(&plasticity_shader, "capture_fast_plasticity_replay"),
-            finalize_fast_plasticity_pipeline: pipe(&plasticity_shader, "finalize_fast_plasticity"),
+            finalize_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "finalize_fast_plasticity"),
             initialize_sleep_transaction_pipeline: pipe(&consolidate_shader, "initialize_sleep_transaction"),
             copy_sleep_weight_banks_pipeline: pipe(&consolidate_shader, "copy_sleep_weight_banks"),
-            replay_sleep_learning_pipeline: pipe(&replay_sleep_shader, "replay_sleep_learning"),
-            consolidate_fast_weights_pipeline: pipe(&consolidate_shader, "consolidate_fast_weights"),
-            finalize_sleep_staging_pipeline: pipe(&consolidate_shader, "finalize_sleep_staging"),
+            replay_sleep_learning_pipeline: learning_pipe(&replay_sleep_shader, "replay_sleep_learning"),
+            consolidate_fast_weights_pipeline: learning_pipe(&consolidate_shader, "consolidate_fast_weights"),
+            finalize_sleep_staging_pipeline: learning_pipe(&consolidate_shader, "finalize_sleep_staging"),
             reset_sleep_mutable_state_pipeline: pipe(&consolidate_shader, "reset_sleep_mutable_state"),
             finalize_sleep_commit_pipeline: pipe(&consolidate_shader, "finalize_sleep_commit"),
             #[cfg(feature = "hot-shaders")]

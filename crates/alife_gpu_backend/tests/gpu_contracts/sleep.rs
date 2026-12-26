@@ -76,7 +76,7 @@ fn learned_backend(
     (backend, handle, phenotype)
 }
 
-fn stage_sleep(
+pub(super) fn stage_sleep(
     backend: &mut GpuClosedLoopBackend,
     handle: alife_gpu_backend::GpuBrainHandle,
     cycle_id: u64,
