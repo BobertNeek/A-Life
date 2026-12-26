@@ -321,7 +321,7 @@ fn verify_speakers(
             None,
             |_| true,
         );
-        assert_eq!(accepted, [u.clone()]);
+        assert_eq!(accepted, std::slice::from_ref(&u));
         let request = creature_speech_request(&u, bindings, Some(ledger)).unwrap();
         let receipt = translator.translate(&request).unwrap();
         validate_creature_receipt(&receipt, u.utterance_id, &u.tokens, &request.known_bindings).unwrap();

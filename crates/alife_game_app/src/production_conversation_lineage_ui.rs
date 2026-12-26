@@ -13,8 +13,7 @@ use alife_core::{
     FoundationWeightAsset, FounderMode, FounderSelection, GenomeId, LanguageCodebookV1, LanguageTokenId, LineageId,
     MetricReading, N512FounderFoundationProjection, OrganismId, PassiveLifeStatistics, PassiveMetricKind,
     PolicyBackend, ScaffoldContractError, SensorProfile, SpeechTranslationInput, SpeechTranslationReceipt,
-    SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Validate, Vec3f,
-    WorldEntityId,
+    SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Vec3f, WorldEntityId,
 };
 use alife_semantic::{
     BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator, TranslationAssistance,
