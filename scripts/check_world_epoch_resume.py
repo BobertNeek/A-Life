@@ -2,8 +2,9 @@
 
 Both resumes consume the same saved scheduling sample as uninterrupted play.
 Only GPU duration measured *during* the final tick (input to the following tick)
-and the checksums derived from it can differ. Do not generalize this comparison
-to longer trajectories, which may see different hardware pressure.
+and the checksums derived from it can differ in the save. Each run's independent
+archive must attest its own admissions. Longer trajectories may see different
+hardware pressure.
 """
 
 from __future__ import annotations
@@ -44,6 +45,17 @@ def changed_fields(before: dict, after: dict) -> list[str]:
                   if k not in before or k not in after or before[k] != after[k])
 
 
+def comparable_candidates(snapshot: Path) -> dict:
+    # A resumed archive records new admissions for existing residents. The
+    # original birth history remains in observations and must still match.
+    candidates = read(snapshot / "candidates.json")
+    admissions = read(snapshot.parent / "archive.json")["admissions"]
+    for candidate in candidates["living_adults"]:
+        if candidate.pop("birth_manifest_in_this_run") != admissions[str(candidate["organism_id"])]:
+            raise ValueError("candidate has the wrong admission record for this archive")
+    return candidates
+
+
 def compare(before: Path, after: Path) -> dict:
     a, source_samples = comparable_save(before)
     b, resumed_samples = comparable_save(after)
@@ -56,7 +68,9 @@ def compare(before: Path, after: Path) -> dict:
         if fields:
             neural[identity] = fields
     left, right = [read(p / "receipt.json") for p in (before, after)]
-    receipts = [k for k in ("summary", "observations_blake3", "candidates_blake3") if left[k] != right[k]]
+    receipts = [k for k in ("summary", "observations_blake3") if left[k] != right[k]]
+    if comparable_candidates(before) != comparable_candidates(after):
+        receipts.append("candidates")
     return {"matches": not (diff or receipts), "changed_save_fields": diff,
             "changed_neural_fields": neural, "changed_receipt_fields": receipts,
             "identical_save_bytes": left["save_blake3"] == right["save_blake3"],

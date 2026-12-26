@@ -12,14 +12,15 @@ class ResumeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.left = Path(tmp.name) / "left"
-        self.right = Path(tmp.name) / "right"
-        self.left.mkdir()
-        self.right.mkdir()
+        self.left = Path(tmp.name) / "left" / "00000005"
+        self.right = Path(tmp.name) / "right" / "00000005"
+        self.left.mkdir(parents=True)
+        self.right.mkdir(parents=True)
         self.snapshot(self.left, 100)
 
     @staticmethod
-    def snapshot(folder, duration, *, learning=42, microsteps=3, messages=0, cycles=0, observations="same"):
+    def snapshot(folder, duration, *, learning=42, microsteps=3, messages=0, cycles=0, observations="same",
+                 pending_credit=False):
         sample = str(duration)
         reference = {"digest": sample, "file_name": "data", "size_bytes": len(sample)}
         authority = {"generation": 1, "authority_digest": sample, "save": reference,
@@ -31,7 +32,10 @@ class ResumeTests(unittest.TestCase):
         journal = {"exact_base_manifest_digest": sample, "journal_digest": sample, "entries": list(range(cycles))}
         receipt = {"summary": {"alive": 1}, "observations_blake3": observations,
                    "candidates_blake3": "candidates", "save_blake3": sample}
-        for name, payload in [("save", data), ("sleep", journal), ("receipt", receipt)]:
+        (folder.parent / "archive.json").write_text(json.dumps({"admissions": {"1": sample}}), encoding="utf-8")
+        candidates = {"living_adults": [{"organism_id": 1, "birth_manifest_in_this_run": sample,
+                                         "pending_credit": pending_credit}]}
+        for name, payload in [("save", data), ("sleep", journal), ("receipt", receipt), ("candidates", candidates)]:
             (folder / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
 
     def test_only_following_gpu_duration_can_change(self):
@@ -43,10 +47,16 @@ class ResumeTests(unittest.TestCase):
 
     def test_same_population_is_insufficient(self):
         for edit in (dict(learning=41), dict(microsteps=2), dict(messages=1),
-                     dict(cycles=1), dict(observations="changed")):
+                     dict(cycles=1), dict(observations="changed"), dict(pending_credit=True)):
             with self.subTest(edit=edit):
                 self.snapshot(self.right, 109, **edit)
                 self.assertFalse(compare(self.left, self.right)["matches"])
+
+    def test_each_candidate_requires_its_own_admission(self):
+        self.snapshot(self.right, 125)
+        (self.right.parent / "archive.json").write_text('{"admissions":{"1":"100"}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "admission"):
+            compare(self.left, self.right)
 
     def test_only_the_chosen_boundary_can_supply_the_reload(self):
         initial = dict(start_tick=0, continuation_of=None, snapshot_every=4, hardware="a")
