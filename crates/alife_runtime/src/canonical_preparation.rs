@@ -640,38 +640,51 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+fn span_ns(start: Option<std::time::Instant>, end: Option<std::time::Instant>) -> u64 {
+    match (start, end) {
+        (Some(start), Some(end)) => end.saturating_duration_since(start).as_nanos().min(u64::MAX as u128) as u64,
+        _ => 0,
+    }
+}
+
+/// Summed per-organism elapsed task nanoseconds for CPU cognition preparation stages.
+/// Parent stages (`episodic_retrieval_task_ns`, `attention_context_task_ns`,
+/// `topology_concept_task_ns`, `gpu_upload_task_ns`) are mutually disjoint within one task;
+/// `baseline_*` are included in `episodic_retrieval_task_ns` and
+/// `routed_*`/`cognitive_projection_task_ns` are included in `topology_concept_task_ns`.
+/// When rows run across parallel workers, summed task time can exceed enclosing wall time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CanonicalPreparationTiming {
-    pub episodic_retrieval_wall_ns: u64,
-    pub attention_context_wall_ns: u64,
-    pub topology_concept_wall_ns: u64,
-    pub gpu_upload_wall_ns: u64,
-    pub baseline_recall_wall_ns: u64,
-    pub baseline_context_wall_ns: u64,
-    pub baseline_attention_evidence_wall_ns: u64,
-    pub routed_recall_wall_ns: u64,
-    pub routed_context_wall_ns: u64,
-    pub cognitive_projection_wall_ns: u64,
-    pub routed_finalize_wall_ns: u64,
-    pub routed_validate_wall_ns: u64,
+    pub episodic_retrieval_task_ns: u64,
+    pub attention_context_task_ns: u64,
+    pub topology_concept_task_ns: u64,
+    pub gpu_upload_task_ns: u64,
+    pub baseline_recall_task_ns: u64,
+    pub baseline_context_task_ns: u64,
+    pub baseline_attention_evidence_task_ns: u64,
+    pub routed_recall_task_ns: u64,
+    pub routed_context_task_ns: u64,
+    pub cognitive_projection_task_ns: u64,
+    pub routed_finalize_task_ns: u64,
+    pub routed_validate_task_ns: u64,
 }
 
 impl CanonicalPreparationTiming {
     pub fn accumulate(&mut self, other: &Self) {
         macro_rules! add { ($($f:ident),+) => { $(self.$f = self.$f.saturating_add(other.$f);)+ }; }
         add!(
-            episodic_retrieval_wall_ns,
-            attention_context_wall_ns,
-            topology_concept_wall_ns,
-            gpu_upload_wall_ns,
-            baseline_recall_wall_ns,
-            baseline_context_wall_ns,
-            baseline_attention_evidence_wall_ns,
-            routed_recall_wall_ns,
-            routed_context_wall_ns,
-            cognitive_projection_wall_ns,
-            routed_finalize_wall_ns,
-            routed_validate_wall_ns
+            episodic_retrieval_task_ns,
+            attention_context_task_ns,
+            topology_concept_task_ns,
+            gpu_upload_task_ns,
+            baseline_recall_task_ns,
+            baseline_context_task_ns,
+            baseline_attention_evidence_task_ns,
+            routed_recall_task_ns,
+            routed_context_task_ns,
+            cognitive_projection_task_ns,
+            routed_finalize_task_ns,
+            routed_validate_task_ns
         );
     }
 }
@@ -754,22 +767,20 @@ fn prepare_canonical_frame_impl(
         let t_ep = now();
         let seq = input.sequence_id;
         seq.validate()?;
-        let t = now();
+        let t_b0 = now();
         let prepared_recall = memory.recall_frame(draft)?;
-        let baseline_recall_ns = t.map_or(0, elapsed_ns);
-        let t = now();
+        let t_b1 = now();
         let (concept, gap) = active_topology(topology, input.context_limits)?;
-        let baseline_context_ns = t.map_or(0, elapsed_ns);
+        let t_b2 = now();
         stage = "baseline attention evidence";
-        let t = now();
         let memory_evidence = prepared_recall.attention_evidence_for_validated_draft(draft)?;
+        let t_b3 = now();
         if measure {
-            timing.baseline_recall_wall_ns = baseline_recall_ns;
-            timing.baseline_context_wall_ns = baseline_context_ns;
-            timing.baseline_attention_evidence_wall_ns = t.map_or(0, elapsed_ns);
+            timing.baseline_recall_task_ns = span_ns(t_b0, t_b1);
+            timing.baseline_context_task_ns = span_ns(t_b1, t_b2);
+            timing.baseline_attention_evidence_task_ns = span_ns(t_b2, t_b3);
+            timing.episodic_retrieval_task_ns = timing.episodic_retrieval_task_ns.saturating_add(span_ns(t_ep, t_b3));
         }
-        timing.episodic_retrieval_wall_ns =
-            timing.episodic_retrieval_wall_ns.saturating_add(t_ep.map_or(0, elapsed_ns));
 
         let t_attn = now();
         let mut summaries = grounded_peripheral_summaries(draft.grounded_object_slots())?;
@@ -804,12 +815,11 @@ fn prepare_canonical_frame_impl(
         let (routed_draft, active_approach_opportunity) =
             route_observed_focal_candidates_with_active(draft, &attention, input.candidate_binding.as_ref())?;
         let routed_draft = routed_draft.with_remembered_novelty(selected_focal_novelty(&attention))?;
-        timing.attention_context_wall_ns =
-            timing.attention_context_wall_ns.saturating_add(t_attn.map_or(0, elapsed_ns));
+        timing.attention_context_task_ns =
+            timing.attention_context_task_ns.saturating_add(t_attn.map_or(0, elapsed_ns));
 
         let t_topo = now();
         stage = "routed recall";
-        let t = now();
         let (mut joint_comparison_sources, mut joint_ordinary_success2275, mut joint_ingest_outcome_basis2286) =
             (None, None, None);
         let routed_recall = match joint {
@@ -858,40 +868,37 @@ fn prepare_canonical_frame_impl(
             0 if routed_draft.base_digest() == draft.base_digest() => prepared_recall,
             0 => memory.recall_frame(&routed_draft)?,
         };
-        let routed_recall_ns = t.map_or(0, elapsed_ns);
-        let t = now();
+        let t_r1 = now();
         let mut ctx = cognitive_memory_context_for_recall(draft.organism_id(), seq, &routed_recall)?;
         ctx.concept = concept;
         ctx.gap = gap;
         let ctx = cognitive_context_with_attention(ctx, attention)?;
-        let routed_context_ns = t.map_or(0, elapsed_ns);
+        let t_r2 = now();
         stage = "cognitive projection";
-        let t = now();
         let mut proj = cognitive_projection_for_draft(&routed_draft, &routed_recall, seq, predictor, &topo_ev)?;
         if input.lookahead_enabled {
             extend_candidate_continuations(&mut proj, &routed_draft, predictor)?;
         }
         let ctx = cognitive_context_with_projection(ctx, proj)?;
-        let cognitive_projection_ns = t.map_or(0, elapsed_ns);
+        let t_r3 = now();
         stage = "routed finalization";
-        let t = now();
         let mut prepared_recall = routed_recall.with_cognitive_context(ctx)?;
         if game_choice {
             memory.bank().populate_blockage_support(&mut prepared_recall)?;
         }
         let (frame, memory_recall) = prepared_recall.finalize_validated(routed_draft)?;
-        let routed_finalize_ns = t.map_or(0, elapsed_ns);
-        let t = now();
+        let t_r4 = now();
         #[cfg(debug_assertions)]
         memory_recall.validate_for_frame(&frame)?;
+        let t_r5 = now();
         if measure {
-            timing.routed_recall_wall_ns = routed_recall_ns;
-            timing.routed_context_wall_ns = routed_context_ns;
-            timing.cognitive_projection_wall_ns = cognitive_projection_ns;
-            timing.routed_finalize_wall_ns = routed_finalize_ns;
-            timing.routed_validate_wall_ns = t.map_or(0, elapsed_ns);
+            timing.routed_recall_task_ns = span_ns(t_topo, t_r1);
+            timing.routed_context_task_ns = span_ns(t_r1, t_r2);
+            timing.cognitive_projection_task_ns = span_ns(t_r2, t_r3);
+            timing.routed_finalize_task_ns = span_ns(t_r3, t_r4);
+            timing.routed_validate_task_ns = span_ns(t_r4, t_r5);
+            timing.topology_concept_task_ns = timing.topology_concept_task_ns.saturating_add(span_ns(t_topo, t_r5));
         }
-        timing.topology_concept_wall_ns = timing.topology_concept_wall_ns.saturating_add(t_topo.map_or(0, elapsed_ns));
 
         Ok(CanonicalPreparedFrame {
             active_approach_opportunity,

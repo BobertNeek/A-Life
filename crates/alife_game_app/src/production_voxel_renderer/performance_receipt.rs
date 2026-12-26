@@ -66,16 +66,6 @@ pub(super) fn write_phase31_performance_receipt(
         .saturating_add(metrics.procedural_animation_cpu_ns)
         .saturating_add(metrics.ui_root_readers_cpu_ns);
     let renderer_present_residual_ns = frame_total_ns.saturating_sub(measured_update_ns);
-    let measured_preparation_ns = runtime_delta
-        .preparation_sleep_eligibility_replay_wall_ns
-        .saturating_add(runtime_delta.preparation_grounded_perception_wall_ns)
-        .saturating_add(runtime_delta.preparation_episodic_retrieval_wall_ns)
-        .saturating_add(runtime_delta.preparation_attention_context_wall_ns)
-        .saturating_add(runtime_delta.preparation_topology_concept_wall_ns)
-        .saturating_add(runtime_delta.preparation_gpu_upload_wall_ns)
-        .saturating_add(runtime_delta.preparation_checkpoint_publication_wall_ns);
-    let preparation_residual_ns =
-        runtime_delta.perception_sleep_preparation_wall_ns.saturating_sub(measured_preparation_ns);
     let sleep_journal_publication_stages = serde_json::json!({
         "current_journal_load_validation_ns": runtime_delta.sleep_journal_current_load_validation_wall_ns,
         "merge_ns": runtime_delta.sleep_journal_merge_wall_ns,
@@ -169,75 +159,11 @@ pub(super) fn write_phase31_performance_receipt(
             "runtime_tick_calls": runtime_delta.tick_calls,
             "runtime_tick_wall_ns": runtime_delta.tick_wall_ns
         },
-        "internal_tick_stages": {
-            "tick_preamble_ns": runtime_delta.tick_preamble_wall_ns,
-            "perception_sleep_preparation_ns": runtime_delta.perception_sleep_preparation_wall_ns,
-            "sleep_promotion_ns": runtime_delta.sleep_promotion_wall_ns,
-            "neural_input_rows_ns": runtime_delta.neural_input_rows_wall_ns,
-            "neural_input_batch_validation_ns": runtime_delta.neural_input_batch_validation_wall_ns,
-            "inference_transaction_ns": runtime_delta.inference_transaction_wall_ns,
-            "selection_prepare_ns": runtime_delta.selection_prepare_wall_ns,
-            "seal_world_body_biochemistry_ns": runtime_delta.seal_world_body_biochemistry_wall_ns,
-            "sealed_commit_total_ns": runtime_delta.sealed_commit_total_wall_ns,
-            "learning_transaction_ns": runtime_delta.learning_transaction_wall_ns,
-            "sidecar_memory_ns": runtime_delta.sidecar_memory_wall_ns,
-            "sidecar_topology_ns": runtime_delta.sidecar_topology_wall_ns,
-            "cognitive_authority_seal_ns": runtime_delta.cognitive_authority_seal_wall_ns,
-            "world_authority_advance_ns": runtime_delta.world_authority_advance_wall_ns,
-            "resident_synchronize_ns": runtime_delta.resident_synchronize_wall_ns,
-            "passive_observation_ns": runtime_delta.passive_observation_wall_ns,
-            "population_reconcile_ns": runtime_delta.population_reconcile_wall_ns,
-            "sleep_persistence_ns": runtime_delta.sleep_persistence_wall_ns
-        },
-        "preparation_substages": {
-            "sleep_eligibility_replay_ns": runtime_delta.preparation_sleep_eligibility_replay_wall_ns,
-            "sleep_phase_data_ns": runtime_delta.preparation_sleep_phase_data_wall_ns,
-            "sleep_replay_progress_ns": runtime_delta.preparation_sleep_replay_progress_wall_ns,
-            "sleep_consolidation_ns": runtime_delta.preparation_sleep_consolidation_wall_ns,
-            "sleep_scheduler_other_ns": runtime_delta
-                .preparation_sleep_eligibility_replay_wall_ns
-                .saturating_sub(
-                    runtime_delta
-                        .preparation_sleep_phase_data_wall_ns
-                        .saturating_add(runtime_delta.preparation_sleep_replay_progress_wall_ns)
-                        .saturating_add(runtime_delta.preparation_sleep_consolidation_wall_ns)
-                ),
-            "grounded_perception_ns": runtime_delta.preparation_grounded_perception_wall_ns,
-            "episodic_retrieval_ns": runtime_delta.preparation_episodic_retrieval_wall_ns,
-            "attention_context_ns": runtime_delta.preparation_attention_context_wall_ns,
-            "topology_concept_ns": runtime_delta.preparation_topology_concept_wall_ns,
-            "gpu_upload_preparation_ns": runtime_delta.preparation_gpu_upload_wall_ns,
-            "checkpoint_publication_preparation_ns": runtime_delta.preparation_checkpoint_publication_wall_ns,
-            "other_and_instrumentation_residual_ns": preparation_residual_ns
-        },
-        "preparation_leaf_stages": {
-            "accounting": "summed_per_owner_elapsed_ns; children are included in their preparation parents; workers may overlap",
-            "episodic_retrieval": {
-                "recall_ns": runtime_delta.preparation_baseline_recall_wall_ns,
-                "context_ns": runtime_delta.preparation_baseline_context_wall_ns,
-                "attention_evidence_ns": runtime_delta.preparation_baseline_attention_evidence_wall_ns
-            },
-            "topology_concept": {
-                "routed_recall_ns": runtime_delta.preparation_routed_recall_wall_ns,
-                "context_with_attention_ns": runtime_delta.preparation_routed_context_wall_ns,
-                "projection_with_context_ns": runtime_delta.preparation_cognitive_projection_wall_ns,
-                "finalize_ns": runtime_delta.preparation_routed_finalize_wall_ns,
-                "validate_ns": runtime_delta.preparation_routed_validate_wall_ns
-            }
-        },
-        "topology_observation_substages": {
-            "observe_sealed_patch_ns": runtime_delta.sidecar_topology_observe_wall_ns,
-            "advance_lifecycle_ns": runtime_delta.sidecar_topology_lifecycle_wall_ns
-        },
-        "transactional_rollback_clone": {
-            "calls": runtime_delta.rollback_clone_calls,
-            "world_clone_ns": runtime_delta.rollback_world_clone_wall_ns,
-            "residents_clone_ns": runtime_delta.rollback_residents_clone_wall_ns,
-            "resident_rows": runtime_delta.rollback_resident_rows,
-            "world_object_rows": runtime_delta.rollback_world_object_rows,
-            "successful_progress_calls": runtime_delta.rollback_clone_progress_calls,
-            "zero_progress_calls": runtime_delta.rollback_clone_zero_progress_calls
-        },
+        "internal_tick_stages": runtime_delta.internal_tick_stages_json(),
+        "preparation_substages": runtime_delta.preparation_substages_json(),
+        "preparation_task_durations": runtime_delta.preparation_task_durations_json(),
+        "topology_observation_substages": runtime_delta.topology_observation_substages_json(),
+        "transactional_rollback_clone": runtime_delta.transactional_rollback_clone_json(),
         "cpu_stages": {
             "input_ns": metrics.input_cpu_ns,
             "live_gpu_tick_ns": metrics.live_gpu_tick_cpu_ns,

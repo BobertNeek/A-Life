@@ -143,7 +143,7 @@ impl RuntimeMetrics {
             "committed_world_ticks":start_tick.and_then(|s| tick.checked_sub(s)),
             "cumulative_origin":"existing runtime-instance counters; initial snapshot is in this aggregate profile",
             "cumulative":snap,"delta":valid.then_some(delta),"delta_unavailable_fields":unavail,"delta_excludes":[PEAK],
-            "time_basis":"host wall nanoseconds around existing calls; inclusive and nested, not additive GPU kernel time"});
+            "time_basis":"*_wall_ns are host end-to-end wall nanoseconds (some nested inside enclosing *_wall_ns); *_task_ns are summed per-organism/per-branch task elapsed nanoseconds across workers and may exceed enclosing *_wall_ns; neither is additive GPU kernel time"});
         self.prev = Some((tick, snap));
         out
     }

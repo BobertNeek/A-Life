@@ -158,7 +158,7 @@ fn advance(
     selected: &BTreeSet<u64>,
 ) -> Result<(), ScaffoldContractError> {
     let next = Tick(owner.world.tick().raw() + 1);
-    advance_and_synchronize_authority(&mut owner.world, &mut owner.residents, next, events, selected)?;
+    advance_and_synchronize_authority(&mut owner.world, &mut owner.residents, next, events, selected, false)?;
     Ok(())
 }
 fn assert_round_trip(owner: &HostAuthority) {

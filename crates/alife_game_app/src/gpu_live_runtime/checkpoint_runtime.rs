@@ -182,7 +182,7 @@ impl GpuLiveBrainRuntime {
     pub fn capture_portable_checkpoint(&mut self) -> Result<PortableSaveFile, GameAppShellError> {
         self.backend.ensure_neural_actions_available()?;
         self.flush_sleep_journal_publication_blocking()?;
-        let started = Instant::now();
+        let started = self.performance_measurement_enabled.then(Instant::now);
         let before = self.backend.mutable_slot_readback_metrics();
         let durability = self
             .checkpoint_durability
@@ -195,7 +195,7 @@ impl GpuLiveBrainRuntime {
         let after = self.backend.mutable_slot_readback_metrics();
         let pm = &mut self.performance_metrics;
         pm.checkpoint_capture_calls = pm.checkpoint_capture_calls.saturating_add(1);
-        pm.checkpoint_capture_wall_ns = pm.checkpoint_capture_wall_ns.saturating_add(elapsed_ns(started));
+        record_optional_elapsed_ns(&mut pm.checkpoint_capture_wall_ns, started);
         pm.checkpoint_snapshot_calls =
             pm.checkpoint_snapshot_calls.saturating_add(after.calls.saturating_sub(before.calls));
         pm.checkpoint_snapshot_bytes =
@@ -708,12 +708,13 @@ impl GpuLiveBrainRuntime {
             self.performance_metrics.sleep_persistence_calls.saturating_add(1);
         let store = durability.store.clone();
         let before = self.backend.mutable_slot_readback_metrics();
-        let cap_t0 = Instant::now();
+        let measure = self.performance_measurement_enabled;
+        let cap_t0 = measure.then(Instant::now);
         let replacement = self.capture_checkpointed_save(durability.published.save.clone(), &store);
         let after = self.backend.mutable_slot_readback_metrics();
         let pm = &mut self.performance_metrics;
         pm.sleep_checkpoint_capture_calls = pm.sleep_checkpoint_capture_calls.saturating_add(1);
-        pm.sleep_checkpoint_capture_wall_ns = pm.sleep_checkpoint_capture_wall_ns.saturating_add(elapsed_ns(cap_t0));
+        record_optional_elapsed_ns(&mut pm.sleep_checkpoint_capture_wall_ns, cap_t0);
         pm.sleep_checkpoint_readback_calls =
             pm.sleep_checkpoint_readback_calls.saturating_add(after.calls.saturating_sub(before.calls));
         pm.sleep_checkpoint_readback_bytes =
@@ -729,12 +730,11 @@ impl GpuLiveBrainRuntime {
                 self.performance_metrics.sleep_exact_neural_capture_organisms.saturating_add(captures);
             let reference = durability.prospective_durable_reference(&rep)?;
             let permit = self.backend.prevalidate_durable_checkpoint(reference)?;
-            let pub_t0 = Instant::now();
+            let pub_t0 = measure.then(Instant::now);
             let res = durability.publish(rep).map(|_| permit);
             self.performance_metrics.sleep_checkpoint_publish_calls =
                 self.performance_metrics.sleep_checkpoint_publish_calls.saturating_add(1);
-            self.performance_metrics.sleep_checkpoint_publish_wall_ns =
-                self.performance_metrics.sleep_checkpoint_publish_wall_ns.saturating_add(elapsed_ns(pub_t0));
+            record_optional_elapsed_ns(&mut self.performance_metrics.sleep_checkpoint_publish_wall_ns, pub_t0);
             res
         });
         self.checkpoint_durability = Some(durability);

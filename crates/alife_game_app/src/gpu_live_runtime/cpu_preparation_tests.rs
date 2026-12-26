@@ -284,3 +284,95 @@ fn preparation_panics_roll_back_the_real_staged_tick_wrapper() {
         assert_eq!(authority.world.canonical_signature_digest().unwrap(), initial);
     }
 }
+
+#[test]
+fn run_parallel_map_with_chunk_local_preserves_order_and_accumulates_all_items() {
+    for len in [0usize, 1, 2, 3, 4, 7, 16, 50] {
+        let items: Vec<u64> = (1..=len as u64).collect();
+        let expected: Vec<u64> = items.iter().map(|v| v * 3 + 1).collect();
+        let expected_sum: u64 = items.iter().sum();
+        for workers in [1usize, 2, 4, 7] {
+            let total = std::sync::Mutex::new(0_u64);
+            let actual = run_parallel_map_with_chunk_local(
+                &items,
+                workers,
+                |&v, local: &mut u64| {
+                    *local = local.saturating_add(v);
+                    v * 3 + 1
+                },
+                |local| {
+                    let mut guard = total.lock().unwrap();
+                    *guard = guard.saturating_add(local);
+                },
+            );
+            assert_eq!(actual, expected, "order mismatch for len={len} workers={workers}");
+            assert_eq!(*total.lock().unwrap(), expected_sum, "sum mismatch for len={len} workers={workers}");
+        }
+    }
+}
+
+#[test]
+fn parallel_cpu_preparation_reports_task_timings_without_double_counts_and_matches_serial_outputs() {
+    for approximate in [false, true] {
+        let mut fixtures: Vec<_> = (0..8).map(|i| OwnerFixture::new(5 + i * 11)).collect();
+        if approximate {
+            for f in &mut fixtures {
+                f.input.approximate_cache = Some(std::sync::Arc::default());
+            }
+        }
+        let slots = canonical_slots(fixtures.len());
+        let jobs: Vec<_> = fixtures.iter().zip(&slots).map(|(f, s)| f.job(s)).collect();
+
+        let serial_off = prepare_cpu_rows(&jobs, 1, false).unwrap();
+        let serial_on = prepare_cpu_rows(&jobs, 1, true).unwrap();
+        let parallel_off = prepare_cpu_rows(&jobs, 4, false).unwrap();
+        let parallel_on = prepare_cpu_rows(&jobs, 4, true).unwrap();
+
+        for i in 0..jobs.len() {
+            assert_same_trace(&serial_off[i], &serial_on[i]);
+            assert_same_trace(&serial_off[i], &parallel_off[i]);
+            assert_same_trace(&serial_off[i], &parallel_on[i]);
+            assert_eq!(serial_off[i].timing, CpuPreparationTiming::default());
+            assert_eq!(parallel_off[i].timing, CpuPreparationTiming::default());
+        }
+
+        // Accumulate across multiple rounds so even sub-microsecond stages exceed coarse QPC ticks.
+        let mut parallel_sum = CpuPreparationTiming::default();
+        for _ in 0..8 {
+            let rows = prepare_cpu_rows(&jobs, 4, true).unwrap();
+            for row in &rows {
+                assert!(row.result.is_ok());
+                let t = &row.timing;
+                assert!(
+                    t.baseline_recall_task_ns
+                        .saturating_add(t.baseline_context_task_ns)
+                        .saturating_add(t.baseline_attention_evidence_task_ns)
+                        <= t.episodic_retrieval_task_ns,
+                    "episodic leaves exceeded parent: {t:?}"
+                );
+                assert!(
+                    t.routed_recall_task_ns
+                        .saturating_add(t.routed_context_task_ns)
+                        .saturating_add(t.cognitive_projection_task_ns)
+                        .saturating_add(t.routed_finalize_task_ns)
+                        .saturating_add(t.routed_validate_task_ns)
+                        <= t.topology_concept_task_ns,
+                    "topology leaves exceeded parent: {t:?}"
+                );
+                if approximate {
+                    // Single runtime recall belongs exclusively to episodic_retrieval, never routed_recall.
+                    assert_eq!(t.routed_recall_task_ns, 0, "approximate cognition double-counted routed_recall: {t:?}");
+                    assert_eq!(t.baseline_recall_task_ns, t.episodic_retrieval_task_ns);
+                }
+                parallel_sum.accumulate(t);
+            }
+        }
+        assert!(parallel_sum.episodic_retrieval_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.attention_context_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.topology_concept_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.gpu_upload_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.baseline_recall_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.cognitive_projection_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+        assert!(parallel_sum.routed_finalize_task_ns > 0, "approximate={approximate} {parallel_sum:?}");
+    }
+}

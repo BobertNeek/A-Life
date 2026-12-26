@@ -369,13 +369,20 @@ fn sample(
     #[cfg(feature = "gpu-runtime")]
     {
         let (p, b) = (recording.profile, recording.baseline);
-        evidence["runtime_stages"] = serde_json::json!(p.runtime.delta_from(b.runtime));
-        evidence["presentation_publication_ns"] = serde_json::json!(p.publication_ns.saturating_sub(b.publication_ns));
-        evidence["presentation_preparation_ns"] = serde_json::json!(p.preparation_ns.saturating_sub(b.preparation_ns));
+        let runtime_delta = p.runtime.delta_from(b.runtime);
+        let presentation_publication_ns = p.publication_ns.saturating_sub(b.publication_ns);
+        let presentation_preparation_ns = p.preparation_ns.saturating_sub(b.preparation_ns);
+        evidence["runtime_stages"] = serde_json::json!(runtime_delta);
+        evidence["runtime_timing_summary"] = runtime_delta.timing_summary_json();
+        evidence["presentation_publication_ns"] = serde_json::json!(presentation_publication_ns);
+        evidence["presentation_preparation_ns"] = serde_json::json!(presentation_preparation_ns);
+        evidence["presentation_publish_only_wall_ns"] =
+            serde_json::json!(presentation_publication_ns.saturating_sub(presentation_preparation_ns));
         evidence["worker_committed_ticks"] = serde_json::json!(p.worker_ticks.saturating_sub(b.worker_ticks));
-        evidence["neural_gpu_timestamp_samples"] = serde_json::json!(p.gpu_samples - b.gpu_samples);
-        evidence["neural_gpu_inference_ns"] = serde_json::json!(p.gpu_inference_ns - b.gpu_inference_ns);
-        evidence["neural_gpu_plasticity_ns"] = serde_json::json!(p.gpu_plasticity_ns - b.gpu_plasticity_ns);
+        evidence["neural_gpu_timestamp_samples"] = serde_json::json!(p.gpu_samples.saturating_sub(b.gpu_samples));
+        evidence["neural_gpu_inference_ns"] = serde_json::json!(p.gpu_inference_ns.saturating_sub(b.gpu_inference_ns));
+        evidence["neural_gpu_plasticity_ns"] =
+            serde_json::json!(p.gpu_plasticity_ns.saturating_sub(b.gpu_plasticity_ns));
     }
     if let Err(err) = fs::write(&recording.path, evidence.to_string()) {
         eprintln!("Renderer benchmark write failed: {err}");

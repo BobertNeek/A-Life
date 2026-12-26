@@ -26,6 +26,7 @@ mod locomotion_trace;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
+mod performance_accounting;
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_growth;
 mod restore_reconciliation;
@@ -795,8 +796,9 @@ impl StagedSleepAuthority {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RollbackCloneSample {
-    world_wall_ns: u64,
-    residents_wall_ns: u64,
+    total_wall_ns: u64,
+    world_task_ns: u64,
+    residents_task_ns: u64,
     resident_rows: u64,
     world_object_rows: u64,
 }
@@ -807,7 +809,8 @@ impl StagedLiveAuthority {
         residents: &BTreeMap<u64, ResidentCognition>,
         measure_wall_time: bool,
     ) -> (Self, RollbackCloneSample) {
-        let ((staged_world, world_wall_ns), (staged_residents, residents_wall_ns)) = if residents.len() >= 4 {
+        let total_started = measure_wall_time.then(Instant::now);
+        let ((staged_world, world_task_ns), (staged_residents, residents_task_ns)) = if residents.len() >= 4 {
             rayon::join(
                 || {
                     let world_started = measure_wall_time.then(Instant::now);
@@ -829,9 +832,11 @@ impl StagedLiveAuthority {
             let r_ns = residents_started.map_or(0, elapsed_ns);
             ((w, w_ns), (r, r_ns))
         };
+        let total_wall_ns = total_started.map_or(0, elapsed_ns);
         let sample = RollbackCloneSample {
-            world_wall_ns,
-            residents_wall_ns,
+            total_wall_ns,
+            world_task_ns,
+            residents_task_ns,
             resident_rows: u64::try_from(residents.len()).unwrap_or(u64::MAX),
             world_object_rows: u64::try_from(world.object_count()).unwrap_or(u64::MAX),
         };
@@ -1205,21 +1210,23 @@ fn advance_and_synchronize_authority(
     tick_after: Tick,
     body_events: &BTreeMap<u64, BodyEventDelta>,
     sleeping_body_contacts: &BTreeSet<u64>,
+    measure: bool,
 ) -> Result<AuthorityAdvanceTiming, ScaffoldContractError> {
-    let world_advance_started = Instant::now();
+    let world_advance_started = measure.then(Instant::now);
     let mut ecology_ns = 0;
-    let advanced_tick =
-        world.advance_selected_body_contacts(body_events, sleeping_body_contacts, Some(&mut ecology_ns))?.outcome_tick;
-    let world_advance_ns = elapsed_ns(world_advance_started);
+    let advanced_tick = world
+        .advance_selected_body_contacts(body_events, sleeping_body_contacts, measure.then_some(&mut ecology_ns))?
+        .outcome_tick;
+    let world_advance_ns = world_advance_started.map_or(0, elapsed_ns);
     if advanced_tick != tick_after {
         return Err(ScaffoldContractError::NonMonotonicTick);
     }
-    let resident_synchronize_started = Instant::now();
+    let resident_synchronize_started = measure.then(Instant::now);
     synchronize_residents_from_world(world, residents, tick_after)?;
     Ok(AuthorityAdvanceTiming {
         world_advance_ns,
         ecology_ns,
-        resident_synchronize_ns: elapsed_ns(resident_synchronize_started),
+        resident_synchronize_ns: resident_synchronize_started.map_or(0, elapsed_ns),
     })
 }
 
@@ -3120,8 +3127,7 @@ macro_rules! define_perf_metrics {
             $( pub $field: u64, )*
         }
         impl $name {
-            #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-            pub(crate) fn delta_from(self, before: Self) -> Self {
+            pub fn delta_from(self, before: Self) -> Self {
                 Self {
                     $( $field: define_perf_metrics!(@delta self, before, $field $( [$mode] )?), )*
                 }
@@ -3135,7 +3141,8 @@ macro_rules! define_perf_metrics {
 define_perf_metrics! {
     pub struct GpuLivePerformanceMetrics {
         tick_calls, tick_wall_ns, tick_preamble_wall_ns,
-        rollback_clone_calls, rollback_world_clone_wall_ns, rollback_residents_clone_wall_ns,
+        rollback_clone_calls, rollback_clone_wall_ns,
+        rollback_world_clone_task_ns, rollback_residents_clone_task_ns,
         rollback_resident_rows, rollback_world_object_rows,
         rollback_clone_progress_calls, rollback_clone_zero_progress_calls,
         exact_checkpoint_poll_calls, exact_checkpoint_poll_wall_ns,
@@ -3144,15 +3151,18 @@ define_perf_metrics! {
         perception_sleep_preparation_wall_ns, preparation_sleep_eligibility_replay_wall_ns,
         preparation_sleep_phase_data_wall_ns, preparation_sleep_replay_progress_wall_ns,
         preparation_sleep_consolidation_wall_ns,
-        perception_index_wall_ns, perception_visibility_wall_ns,
-        candidate_enumeration_wall_ns, perception_terrain_vision_wall_ns,
-        preparation_grounded_perception_wall_ns, preparation_episodic_retrieval_wall_ns,
-        preparation_baseline_recall_wall_ns, preparation_baseline_context_wall_ns,
-        preparation_baseline_attention_evidence_wall_ns,
-        preparation_routed_recall_wall_ns, preparation_routed_context_wall_ns,
-        preparation_cognitive_projection_wall_ns, preparation_routed_finalize_wall_ns,
-        preparation_routed_validate_wall_ns, preparation_attention_context_wall_ns,
-        preparation_topology_concept_wall_ns, preparation_gpu_upload_wall_ns,
+        perception_index_wall_ns,
+        perception_grounded_organisms, perception_grounded_parallel_batches,
+        perception_visibility_task_ns, candidate_enumeration_task_ns, perception_terrain_vision_task_ns,
+        preparation_grounded_perception_wall_ns,
+        preparation_cpu_wall_ns, preparation_cpu_organisms, preparation_cpu_parallel_batches,
+        preparation_episodic_retrieval_task_ns,
+        preparation_baseline_recall_task_ns, preparation_baseline_context_task_ns,
+        preparation_baseline_attention_evidence_task_ns,
+        preparation_routed_recall_task_ns, preparation_routed_context_task_ns,
+        preparation_cognitive_projection_task_ns, preparation_routed_finalize_task_ns,
+        preparation_routed_validate_task_ns, preparation_attention_context_task_ns,
+        preparation_topology_concept_task_ns, preparation_gpu_upload_task_ns,
         preparation_checkpoint_publication_wall_ns, sleep_promotion_wall_ns,
         inference_batches, inference_rows, inference_transaction_wall_ns,
         neural_input_rows_wall_ns, neural_input_batch_validation_wall_ns,
@@ -3161,6 +3171,7 @@ define_perf_metrics! {
         learning_readback_calls, learning_readback_bytes,
         selection_prepare_wall_ns, seal_world_body_biochemistry_wall_ns,
         sealed_commit_total_wall_ns, sidecar_memory_wall_ns, sidecar_topology_wall_ns,
+        sidecar_overlapped_with_learning_wall_ns,
         sidecar_topology_observe_wall_ns, sidecar_topology_lifecycle_wall_ns,
         cognitive_authority_seal_wall_ns,
         ordinary_snapshot_calls, ordinary_snapshot_bytes,
@@ -3237,6 +3248,13 @@ const fn no_progress_reason_for_checkpoint_stage(
 
 fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn span_ns(start: Option<Instant>, end: Option<Instant>) -> u64 {
+    match (start, end) {
+        (Some(start), Some(end)) => u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX),
+        _ => 0,
+    }
 }
 
 fn record_optional_elapsed_ns(field: &mut u64, started: Option<Instant>) {
@@ -7365,13 +7383,10 @@ impl GpuLiveBrainRuntime {
     }
 
     pub fn tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
-        let started = Instant::now();
+        let started = self.performance_measurement_enabled.then(Instant::now);
         let result = self.tick_with_sleep_progress_outcome(SleepProgress::Device);
         self.performance_metrics.tick_calls = self.performance_metrics.tick_calls.saturating_add(1);
-        self.performance_metrics.tick_wall_ns = self
-            .performance_metrics
-            .tick_wall_ns
-            .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        record_optional_elapsed_ns(&mut self.performance_metrics.tick_wall_ns, started);
         result
     }
 
@@ -7545,10 +7560,14 @@ impl GpuLiveBrainRuntime {
             self.staged_last_sealed_patches_rollback = StagedLastSealedPatchesRollback::Inactive;
         }
         self.performance_metrics.rollback_clone_calls = self.performance_metrics.rollback_clone_calls.saturating_add(1);
-        self.performance_metrics.rollback_world_clone_wall_ns =
-            self.performance_metrics.rollback_world_clone_wall_ns.saturating_add(clone_sample.world_wall_ns);
-        self.performance_metrics.rollback_residents_clone_wall_ns =
-            self.performance_metrics.rollback_residents_clone_wall_ns.saturating_add(clone_sample.residents_wall_ns);
+        if measure_clone_wall_time {
+            self.performance_metrics.rollback_clone_wall_ns =
+                self.performance_metrics.rollback_clone_wall_ns.saturating_add(clone_sample.total_wall_ns);
+            self.performance_metrics.rollback_world_clone_task_ns =
+                self.performance_metrics.rollback_world_clone_task_ns.saturating_add(clone_sample.world_task_ns);
+            self.performance_metrics.rollback_residents_clone_task_ns =
+                self.performance_metrics.rollback_residents_clone_task_ns.saturating_add(clone_sample.residents_task_ns);
+        }
         self.performance_metrics.rollback_resident_rows =
             self.performance_metrics.rollback_resident_rows.saturating_add(clone_sample.resident_rows);
         self.performance_metrics.rollback_world_object_rows =
@@ -8698,7 +8717,8 @@ impl GpuLiveBrainRuntime {
         rows: impl ExactSizeIterator<Item = (PreparedGpuBrainFrame, GpuClosedLoopTick)>,
         rollback: WorldMutationRollback,
     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        let selection_prepare_started = Instant::now();
+        let measure = self.performance_measurement_enabled;
+        let selection_prepare_started = measure.then(Instant::now);
         let row_vec: Vec<_> = rows.collect();
         let pending: Vec<_> =
             row_vec.iter().map(|(frame, gpu_tick)| (frame.handle, *gpu_tick.pending_eligibility.identity())).collect();
@@ -8736,13 +8756,15 @@ impl GpuLiveBrainRuntime {
                 }
             }
         }
-        self.performance_metrics.selection_prepare_wall_ns =
-            self.performance_metrics.selection_prepare_wall_ns.saturating_add(elapsed_ns(selection_prepare_started));
+        record_optional_elapsed_ns(
+            &mut self.performance_metrics.selection_prepare_wall_ns,
+            selection_prepare_started,
+        );
 
         self.last_memory_recall_receipts
             .extend(prepared.iter().map(|selection| selection.memory_recall.receipt().clone()));
 
-        let seal_started = Instant::now();
+        let seal_started = measure.then(Instant::now);
         let mut sealed = Vec::with_capacity(prepared.len());
         let seal_result = (|| -> Result<(), GameAppShellError> {
             if prepared.len() >= 4 && rollback == WorldMutationRollback::EnclosingStagedTick {
@@ -9125,12 +9147,10 @@ impl GpuLiveBrainRuntime {
             }
             return Err(error);
         }
-        self.performance_metrics.seal_world_body_biochemistry_wall_ns =
-            self.performance_metrics.seal_world_body_biochemistry_wall_ns.saturating_add(elapsed_ns(seal_started));
-        let commit_started = Instant::now();
+        record_optional_elapsed_ns(&mut self.performance_metrics.seal_world_body_biochemistry_wall_ns, seal_started);
+        let commit_started = measure.then(Instant::now);
         let result = self.commit_sealed_batch(sealed);
-        self.performance_metrics.sealed_commit_total_wall_ns =
-            self.performance_metrics.sealed_commit_total_wall_ns.saturating_add(elapsed_ns(commit_started));
+        record_optional_elapsed_ns(&mut self.performance_metrics.sealed_commit_total_wall_ns, commit_started);
         result
     }
 
@@ -9365,7 +9385,7 @@ impl GpuLiveBrainRuntime {
         } else {
             1
         };
-        let learning_started = Instant::now();
+        let learning_started = measure.then(Instant::now);
         // Developmental binding is part of the fallible learning attempt:
         // failures must retain eligibility and still reach both post-seal
         // sidecars, just like a rejected GPU learning dispatch.
@@ -9386,7 +9406,7 @@ impl GpuLiveBrainRuntime {
                 let performance_metrics = &mut self.performance_metrics;
                 backend.apply_sealed_outcome_batch_runtime_with_overlap(&learning_batch, || {
                     if observe_sidecars {
-                        let memory_started = Instant::now();
+                        let memory_started = measure.then(Instant::now);
                         let mem = observe_sealed_memory_fields(
                             residents,
                             memories,
@@ -9397,9 +9417,8 @@ impl GpuLiveBrainRuntime {
                             &sealed,
                             sidecar_workers,
                         );
-                        performance_metrics.sidecar_memory_wall_ns =
-                            performance_metrics.sidecar_memory_wall_ns.saturating_add(elapsed_ns(memory_started));
-                        let topology_started = Instant::now();
+                        let mem_ns = memory_started.map_or(0, elapsed_ns);
+                        let topology_started = measure.then(Instant::now);
                         let top = observe_sealed_topology_fields(
                             residents,
                             topologies,
@@ -9410,8 +9429,16 @@ impl GpuLiveBrainRuntime {
                             &sealed,
                             sidecar_workers,
                         );
-                        performance_metrics.sidecar_topology_wall_ns =
-                            performance_metrics.sidecar_topology_wall_ns.saturating_add(elapsed_ns(topology_started));
+                        let top_ns = topology_started.map_or(0, elapsed_ns);
+                        if measure {
+                            performance_metrics.sidecar_memory_wall_ns =
+                                performance_metrics.sidecar_memory_wall_ns.saturating_add(mem_ns);
+                            performance_metrics.sidecar_topology_wall_ns =
+                                performance_metrics.sidecar_topology_wall_ns.saturating_add(top_ns);
+                            performance_metrics.sidecar_overlapped_with_learning_wall_ns = performance_metrics
+                                .sidecar_overlapped_with_learning_wall_ns
+                                .saturating_add(mem_ns.saturating_add(top_ns));
+                        }
                         sidecar_outcomes = Some((mem, top));
                     }
                 })
@@ -9423,10 +9450,7 @@ impl GpuLiveBrainRuntime {
             .performance_metrics
             .learning_rows
             .saturating_add(u64::try_from(learning_batch.len()).unwrap_or(u64::MAX));
-        self.performance_metrics.learning_transaction_wall_ns = self
-            .performance_metrics
-            .learning_transaction_wall_ns
-            .saturating_add(u64::try_from(learning_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        record_optional_elapsed_ns(&mut self.performance_metrics.learning_transaction_wall_ns, learning_started);
         let learning = match learning_result {
             Ok(receipts) if receipts.len() == sealed.len() => {
                 self.post_irreversible_gpu_commit_fail_stop_armed = true;
@@ -9484,7 +9508,7 @@ impl GpuLiveBrainRuntime {
         let (memory_updates, topology_updates) = if let Some(outcomes) = sidecar_outcomes {
             outcomes
         } else if observe_sidecars {
-            let memory_started = Instant::now();
+            let memory_started = measure.then(Instant::now);
             let memory_updates = observe_sealed_memory_fields(
                 &mut self.residents,
                 &mut self.memories,
@@ -9495,9 +9519,8 @@ impl GpuLiveBrainRuntime {
                 &sealed,
                 sidecar_workers,
             );
-            self.performance_metrics.sidecar_memory_wall_ns =
-                self.performance_metrics.sidecar_memory_wall_ns.saturating_add(elapsed_ns(memory_started));
-            let topology_started = Instant::now();
+            record_optional_elapsed_ns(&mut self.performance_metrics.sidecar_memory_wall_ns, memory_started);
+            let topology_started = measure.then(Instant::now);
             let topology_updates = observe_sealed_topology_fields(
                 &mut self.residents,
                 &mut self.topologies,
@@ -9508,19 +9531,18 @@ impl GpuLiveBrainRuntime {
                 &sealed,
                 sidecar_workers,
             );
-            self.performance_metrics.sidecar_topology_wall_ns =
-                self.performance_metrics.sidecar_topology_wall_ns.saturating_add(elapsed_ns(topology_started));
+            record_optional_elapsed_ns(&mut self.performance_metrics.sidecar_topology_wall_ns, topology_started);
             (memory_updates, topology_updates)
         } else {
             (vec![false; sealed.len()], vec![false; sealed.len()])
         };
 
-        let cognitive_authority_seal_started = Instant::now();
+        let cognitive_authority_seal_started = measure.then(Instant::now);
         let audited_cognition = self.uses_audited_cognition();
         let mut authority_receipts = Vec::with_capacity(sealed.len());
         for (index, selection) in sealed.iter().enumerate() {
             let organism_id = selection.handle.organism_id();
-            let hash_started = Instant::now();
+            let hash_started = measure.then(Instant::now);
             let authority_receipt = if audited_cognition {
                 self.backend.authority_receipt_for_sealed_outcome(
                     selection.handle,
@@ -9554,8 +9576,7 @@ impl GpuLiveBrainRuntime {
             authority_receipts.push(authority_receipt);
             self.performance_metrics.state_reference_hash_calls =
                 self.performance_metrics.state_reference_hash_calls.saturating_add(1);
-            self.performance_metrics.state_reference_hash_wall_ns =
-                self.performance_metrics.state_reference_hash_wall_ns.saturating_add(elapsed_ns(hash_started));
+            record_optional_elapsed_ns(&mut self.performance_metrics.state_reference_hash_wall_ns, hash_started);
             let memory = self.memories.get(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let memory_digest = if self.uses_audited_cognition() {
                 memory.compaction_checkpoint().active_digest
@@ -9570,10 +9591,10 @@ impl GpuLiveBrainRuntime {
             )?;
         }
         self.last_gpu_authority_receipts.extend(authority_receipts);
-        self.performance_metrics.cognitive_authority_seal_wall_ns = self
-            .performance_metrics
-            .cognitive_authority_seal_wall_ns
-            .saturating_add(elapsed_ns(cognitive_authority_seal_started));
+        record_optional_elapsed_ns(
+            &mut self.performance_metrics.cognitive_authority_seal_wall_ns,
+            cognitive_authority_seal_started,
+        );
 
         let first_patch_count = self.sealed_patch_count;
         let mut summaries = Vec::with_capacity(sealed.len());

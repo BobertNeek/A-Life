@@ -39,7 +39,8 @@ impl GpuLiveBrainRuntime {
             self.training.steps.clear();
             self.training.terminal_biology.clear();
         }
-        let preamble_started = Instant::now();
+        let measure = self.performance_measurement_enabled;
+        let preamble_started = measure.then(Instant::now);
         let curated_first = match self.curated_first_tick_residency_gate() {
             Ok(receipt) => receipt.and_then(|r| r.ordered_residents.first().cloned()),
             Err(error) => {
@@ -146,15 +147,21 @@ impl GpuLiveBrainRuntime {
         let audited_cognition = self.uses_audited_cognition();
         let mut pending_grounded = Vec::with_capacity(if workers > 1 { scheduled_handles.len() } else { 0 });
         let mut captured_rows = Vec::with_capacity(if workers > 1 { scheduled_handles.len() } else { 0 });
-        let index_started = self.performance_measurement_enabled.then(Instant::now);
+        let index_started = measure.then(Instant::now);
         let perception_index = self.world.build_perception_batch_index()?;
         add_ns(&mut self.performance_metrics.perception_index_wall_ns, index_started.map_or(0, elapsed_ns));
         let mut perception_timing = alife_world::HeadlessPerceptionTiming::default();
-        add_ns(&mut self.performance_metrics.tick_preamble_wall_ns, elapsed_ns(preamble_started));
+        add_ns(&mut self.performance_metrics.tick_preamble_wall_ns, preamble_started.map_or(0, elapsed_ns));
 
-        let preparation_started = Instant::now();
-        let measure = self.performance_measurement_enabled;
-        let (mut sleep_elig_ns, mut grounded_perc_ns, mut cp_pub_ns) = (0_u64, 0_u64, 0_u64);
+        let preparation_started = measure.then(Instant::now);
+        let (mut sleep_elig_ns, mut grounded_perc_ns, mut cpu_prep_wall_ns, mut cp_pub_ns) =
+            (0_u64, 0_u64, 0_u64, 0_u64);
+        let (
+            mut grounded_organisms,
+            mut grounded_parallel_batches,
+            mut cpu_prep_organisms,
+            mut cpu_prep_parallel_batches,
+        ) = (0_u64, 0_u64, 0_u64, 0_u64);
         let mut sleep_timing = SleepPreparationTiming::default();
         let mut cpu_timing = cpu_preparation::CpuPreparationTiming::default();
 
@@ -429,12 +436,13 @@ impl GpuLiveBrainRuntime {
             }
 
             let mut stage = "receptors";
+            grounded_organisms = grounded_organisms.saturating_add(1);
+            let gp_t0 = measure.then(Instant::now);
             let preparation = (|| -> Result<CapturedLivePreparation, ScaffoldContractError> {
                 #[cfg(feature = "gpu-tests")]
                 if self.forced_memory_preparation_failures.remove(&raw) {
                     return Err(ScaffoldContractError::InvalidMemoryQuery);
                 }
-                let gp_t0 = measure.then(Instant::now);
                 let org = self
                     .world
                     .organism_registry()
@@ -469,7 +477,6 @@ impl GpuLiveBrainRuntime {
                 } else {
                     draft
                 };
-                add_ns(&mut grounded_perc_ns, gp_t0.map_or(0, elapsed_ns));
                 let alias_evidence =
                     alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &resident.language_grounding);
                 Ok(CapturedLivePreparation {
@@ -497,12 +504,16 @@ impl GpuLiveBrainRuntime {
                     },
                 })
             })();
+            add_ns(&mut grounded_perc_ns, gp_t0.map_or(0, elapsed_ns));
             match preparation {
                 Ok(captured) => {
+                    cpu_prep_organisms = cpu_prep_organisms.saturating_add(1);
+                    let cpu_t0 = measure.then(Instant::now);
                     let slot = self.capture_cpu_slot(&captured);
                     let mut outcome = self.cpu_job(&captured, &slot).prepare(measure)?;
                     readmit_preparation(self, &captured, slot, &mut outcome);
                     collect_preparation(self, captured, outcome, &mut collection)?;
+                    add_ns(&mut cpu_prep_wall_ns, cpu_t0.map_or(0, elapsed_ns));
                 }
                 Err(error) => collection.record_failure(self, raw, stage, error),
             }
@@ -510,14 +521,18 @@ impl GpuLiveBrainRuntime {
         if !pending_grounded.is_empty() {
             let gp_t0 = measure.then(Instant::now);
             let gp_workers = preparation_worker_count(pending_grounded.len(), available_threads);
+            grounded_organisms =
+                grounded_organisms.saturating_add(u64::try_from(pending_grounded.len()).unwrap_or(u64::MAX));
+            if cpu_preparation::will_run_parallel_map(pending_grounded.len(), gp_workers) {
+                grounded_parallel_batches = grounded_parallel_batches.saturating_add(1);
+            }
             let world_ref = &self.world;
             let residents_ref = &self.residents;
             let sensor_profile = self.sensor_profile;
             let perception_index_ref = &perception_index;
-            let staged_results = cpu_preparation::run_parallel_map(
-                &pending_grounded,
-                gp_workers,
-                |&(raw, handle, world_entity_id, forced_fail)| {
+            let stage_grounded =
+                |&(raw, handle, world_entity_id, forced_fail): &(u64, GpuBrainHandle, WorldEntityId, bool),
+                 timing: Option<&mut alife_world::HeadlessPerceptionTiming>| {
                     if forced_fail {
                         return (
                             raw,
@@ -547,13 +562,29 @@ impl GpuLiveBrainRuntime {
                             sensor_profile,
                             resident.homeostasis,
                             perception_index_ref,
-                            None,
+                            timing,
                         )?;
                         Ok((staged, neural_receptors, receptor_effects))
                     })();
                     (raw, handle, world_entity_id, stage, res)
-                },
-            );
+                };
+            let staged_results = if measure {
+                let merged_timing = std::sync::Mutex::new(&mut perception_timing);
+                cpu_preparation::run_parallel_map_with_chunk_local(
+                    &pending_grounded,
+                    gp_workers,
+                    |row, local: &mut alife_world::HeadlessPerceptionTiming| stage_grounded(row, Some(local)),
+                    |local| {
+                        if !local.is_zero() {
+                            if let Ok(mut total) = merged_timing.lock() {
+                                total.accumulate(&local);
+                            }
+                        }
+                    },
+                )
+            } else {
+                cpu_preparation::run_parallel_map(&pending_grounded, gp_workers, |row| stage_grounded(row, None))
+            };
             for (raw, handle, world_entity_id, stage, result) in staged_results {
                 match result {
                     Ok((staged, neural_receptors, receptor_effects)) => {
@@ -605,10 +636,16 @@ impl GpuLiveBrainRuntime {
             add_ns(&mut grounded_perc_ns, gp_t0.map_or(0, elapsed_ns));
         }
         if !captured_rows.is_empty() {
+            let cpu_t0 = measure.then(Instant::now);
             let workers = preparation_worker_count(captured_rows.len(), available_threads);
+            cpu_prep_organisms =
+                cpu_prep_organisms.saturating_add(u64::try_from(captured_rows.len()).unwrap_or(u64::MAX));
+            if cpu_preparation::will_run_parallel_cpu_rows(captured_rows.len(), workers) {
+                cpu_prep_parallel_batches = cpu_prep_parallel_batches.saturating_add(1);
+            }
             let slots: Vec<_> = captured_rows.iter().map(|r| self.capture_cpu_slot(r)).collect();
             let jobs: Vec<_> = captured_rows.iter().zip(&slots).map(|(r, slot)| self.cpu_job(r, slot)).collect();
-            let mut outcomes = prepare_cpu_rows(&jobs, workers, measure && workers == 1)?;
+            let mut outcomes = prepare_cpu_rows(&jobs, workers, measure)?;
             if outcomes.len() != captured_rows.len() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
@@ -619,36 +656,44 @@ impl GpuLiveBrainRuntime {
             for (captured, outcome) in captured_rows.into_iter().zip(outcomes) {
                 collect_preparation(self, captured, outcome, &mut collection)?;
             }
+            add_ns(&mut cpu_prep_wall_ns, cpu_t0.map_or(0, elapsed_ns));
         }
 
         let pm = &mut self.performance_metrics;
-        add_ns(&mut pm.perception_visibility_wall_ns, perception_timing.visibility_ns);
-        add_ns(&mut pm.candidate_enumeration_wall_ns, perception_timing.candidates_ns);
-        add_ns(&mut pm.perception_terrain_vision_wall_ns, perception_timing.terrain_vision_ns);
-        add_ns(&mut pm.perception_sleep_preparation_wall_ns, elapsed_ns(preparation_started));
-        add_ns(&mut pm.preparation_sleep_eligibility_replay_wall_ns, sleep_elig_ns);
-        add_ns(&mut pm.preparation_sleep_phase_data_wall_ns, sleep_timing.phase_data_wall_ns);
-        add_ns(&mut pm.preparation_sleep_replay_progress_wall_ns, sleep_timing.replay_progress_wall_ns);
-        add_ns(&mut pm.preparation_sleep_consolidation_wall_ns, sleep_timing.consolidation_wall_ns);
-        add_ns(&mut pm.preparation_grounded_perception_wall_ns, grounded_perc_ns);
-        add_ns(&mut pm.preparation_episodic_retrieval_wall_ns, cpu_timing.episodic_retrieval_wall_ns);
-        add_ns(&mut pm.preparation_attention_context_wall_ns, cpu_timing.attention_context_wall_ns);
-        add_ns(&mut pm.preparation_topology_concept_wall_ns, cpu_timing.topology_concept_wall_ns);
+        pm.perception_grounded_organisms = pm.perception_grounded_organisms.saturating_add(grounded_organisms);
+        pm.perception_grounded_parallel_batches =
+            pm.perception_grounded_parallel_batches.saturating_add(grounded_parallel_batches);
+        pm.preparation_cpu_organisms = pm.preparation_cpu_organisms.saturating_add(cpu_prep_organisms);
+        pm.preparation_cpu_parallel_batches =
+            pm.preparation_cpu_parallel_batches.saturating_add(cpu_prep_parallel_batches);
         if measure {
-            add_ns(&mut pm.preparation_baseline_recall_wall_ns, cpu_timing.baseline_recall_wall_ns);
-            add_ns(&mut pm.preparation_baseline_context_wall_ns, cpu_timing.baseline_context_wall_ns);
+            add_ns(&mut pm.perception_visibility_task_ns, perception_timing.visibility_ns);
+            add_ns(&mut pm.candidate_enumeration_task_ns, perception_timing.candidates_ns);
+            add_ns(&mut pm.perception_terrain_vision_task_ns, perception_timing.terrain_vision_ns);
+            add_ns(&mut pm.perception_sleep_preparation_wall_ns, preparation_started.map_or(0, elapsed_ns));
+            add_ns(&mut pm.preparation_sleep_eligibility_replay_wall_ns, sleep_elig_ns);
+            add_ns(&mut pm.preparation_sleep_phase_data_wall_ns, sleep_timing.phase_data_wall_ns);
+            add_ns(&mut pm.preparation_sleep_replay_progress_wall_ns, sleep_timing.replay_progress_wall_ns);
+            add_ns(&mut pm.preparation_sleep_consolidation_wall_ns, sleep_timing.consolidation_wall_ns);
+            add_ns(&mut pm.preparation_grounded_perception_wall_ns, grounded_perc_ns);
+            add_ns(&mut pm.preparation_cpu_wall_ns, cpu_prep_wall_ns);
+            add_ns(&mut pm.preparation_episodic_retrieval_task_ns, cpu_timing.episodic_retrieval_task_ns);
+            add_ns(&mut pm.preparation_attention_context_task_ns, cpu_timing.attention_context_task_ns);
+            add_ns(&mut pm.preparation_topology_concept_task_ns, cpu_timing.topology_concept_task_ns);
+            add_ns(&mut pm.preparation_baseline_recall_task_ns, cpu_timing.baseline_recall_task_ns);
+            add_ns(&mut pm.preparation_baseline_context_task_ns, cpu_timing.baseline_context_task_ns);
             add_ns(
-                &mut pm.preparation_baseline_attention_evidence_wall_ns,
-                cpu_timing.baseline_attention_evidence_wall_ns,
+                &mut pm.preparation_baseline_attention_evidence_task_ns,
+                cpu_timing.baseline_attention_evidence_task_ns,
             );
-            add_ns(&mut pm.preparation_routed_recall_wall_ns, cpu_timing.routed_recall_wall_ns);
-            add_ns(&mut pm.preparation_routed_context_wall_ns, cpu_timing.routed_context_wall_ns);
-            add_ns(&mut pm.preparation_cognitive_projection_wall_ns, cpu_timing.cognitive_projection_wall_ns);
-            add_ns(&mut pm.preparation_routed_finalize_wall_ns, cpu_timing.routed_finalize_wall_ns);
-            add_ns(&mut pm.preparation_routed_validate_wall_ns, cpu_timing.routed_validate_wall_ns);
+            add_ns(&mut pm.preparation_routed_recall_task_ns, cpu_timing.routed_recall_task_ns);
+            add_ns(&mut pm.preparation_routed_context_task_ns, cpu_timing.routed_context_task_ns);
+            add_ns(&mut pm.preparation_cognitive_projection_task_ns, cpu_timing.cognitive_projection_task_ns);
+            add_ns(&mut pm.preparation_routed_finalize_task_ns, cpu_timing.routed_finalize_task_ns);
+            add_ns(&mut pm.preparation_routed_validate_task_ns, cpu_timing.routed_validate_task_ns);
+            add_ns(&mut pm.preparation_gpu_upload_task_ns, cpu_timing.gpu_upload_task_ns);
+            add_ns(&mut pm.preparation_checkpoint_publication_wall_ns, cp_pub_ns);
         }
-        add_ns(&mut pm.preparation_gpu_upload_wall_ns, cpu_timing.gpu_upload_wall_ns);
-        add_ns(&mut pm.preparation_checkpoint_publication_wall_ns, cp_pub_ns);
 
         if !completed_promotions.is_empty()
             && self.exact_checkpoint_accepts_journal_entries()
@@ -658,7 +703,7 @@ impl GpuLiveBrainRuntime {
             journaled_recovery_edges.clear();
         }
 
-        let sleep_promo_t0 = Instant::now();
+        let sleep_promo_t0 = measure.then(Instant::now);
         let mut memory_commits = Vec::with_capacity(completed_promotions.len());
         for (oid, committed) in &completed_promotions {
             let ConsolidationState::Committed { cycle_id, .. } = committed.consolidation else {
@@ -689,7 +734,7 @@ impl GpuLiveBrainRuntime {
                 std::sync::Arc::make_mut(&mut self.restored_replay_patches).retain(|p| p.header().organism_id != oid);
             }
         }
-        add_ns(&mut self.performance_metrics.sleep_promotion_wall_ns, elapsed_ns(sleep_promo_t0));
+        add_ns(&mut self.performance_metrics.sleep_promotion_wall_ns, sleep_promo_t0.map_or(0, elapsed_ns));
 
         let awake_summaries = if batch.is_empty() {
             self.record_gpu_tick_metrics(&[])?;
@@ -724,7 +769,7 @@ impl GpuLiveBrainRuntime {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let inf_t0 = Instant::now();
+            let inf_t0 = measure.then(Instant::now);
             #[cfg(all(test, not(feature = "foundation-training")))]
             let gpu_ticks = locomotion_trace::infer(self, &batch, &memory_batch, trace_inputs)?;
             #[cfg(not(any(test, feature = "foundation-training")))]
@@ -772,7 +817,7 @@ impl GpuLiveBrainRuntime {
             self.performance_metrics.inference_batches = self.performance_metrics.inference_batches.saturating_add(1);
             self.performance_metrics.inference_rows =
                 self.performance_metrics.inference_rows.saturating_add(inference_rows);
-            add_ns(&mut self.performance_metrics.inference_transaction_wall_ns, elapsed_ns(inf_t0));
+            add_ns(&mut self.performance_metrics.inference_transaction_wall_ns, inf_t0.map_or(0, elapsed_ns));
             if gpu_ticks.len() != batch.len() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
@@ -894,28 +939,31 @@ impl GpuLiveBrainRuntime {
             tick_after,
             &scheduled_body_events,
             &sleeping_body_contacts,
+            measure,
         )?;
         #[cfg(any(test, feature = "gpu-tests"))]
         if std::mem::take(&mut self.forced_late_advance_failure) {
             return Err(ScaffoldContractError::NonMonotonicTick.into());
         }
-        add_ns(&mut self.performance_metrics.world_authority_advance_wall_ns, auth_t.world_advance_ns);
-        add_ns(&mut self.performance_metrics.world_ecology_wall_ns, auth_t.ecology_ns);
-        add_ns(&mut self.performance_metrics.resident_synchronize_wall_ns, auth_t.resident_synchronize_ns);
+        if measure {
+            add_ns(&mut self.performance_metrics.world_authority_advance_wall_ns, auth_t.world_advance_ns);
+            add_ns(&mut self.performance_metrics.world_ecology_wall_ns, auth_t.ecology_ns);
+            add_ns(&mut self.performance_metrics.resident_synchronize_wall_ns, auth_t.resident_synchronize_ns);
+        }
 
-        let passive_t0 = Instant::now();
+        let passive_t0 = measure.then(Instant::now);
         self.observe_passive_tick(tick_before, tick_after)?;
-        add_ns(&mut self.performance_metrics.passive_observation_wall_ns, elapsed_ns(passive_t0));
+        add_ns(&mut self.performance_metrics.passive_observation_wall_ns, passive_t0.map_or(0, elapsed_ns));
 
-        let rec_t0 = Instant::now();
+        let rec_t0 = measure.then(Instant::now);
         self.reconcile_population()?;
         summaries_by_organism.retain(|raw, _| self.handles.contains_key(raw));
         sleep_journal_entries.retain(|e| self.handles.contains_key(&e.organism_id.raw()));
-        add_ns(&mut self.performance_metrics.population_reconcile_wall_ns, elapsed_ns(rec_t0));
+        add_ns(&mut self.performance_metrics.population_reconcile_wall_ns, rec_t0.map_or(0, elapsed_ns));
 
         persist_exact_sleep_boundary |= self.live_policy_exact_base_required && !sleep_journal_entries.is_empty();
         if persist_exact_sleep_boundary {
-            let sp_t0 = Instant::now();
+            let sp_t0 = measure.then(Instant::now);
             self.request_exact_population_checkpoint()?;
             if self.exact_checkpoint_coordinator.is_active() {
                 self.live_policy_exact_base_required = false;
@@ -932,13 +980,13 @@ impl GpuLiveBrainRuntime {
                     enq_t0.map_or(0, elapsed_ns),
                 );
             }
-            add_ns(&mut self.performance_metrics.sleep_persistence_wall_ns, elapsed_ns(sp_t0));
+            add_ns(&mut self.performance_metrics.sleep_persistence_wall_ns, sp_t0.map_or(0, elapsed_ns));
         } else if !sleep_journal_entries.is_empty() {
             if self.exact_checkpoint_accepts_journal_entries() {
                 self.queue_exact_checkpoint_journal_entries(sleep_journal_entries)?;
                 return Ok(summaries_by_organism.into_values().collect());
             }
-            let sp_t0 = Instant::now();
+            let sp_t0 = measure.then(Instant::now);
             let durability = self.checkpoint_durability.take();
             let val = (|| -> Result<(), GameAppShellError> {
                 for entry in &sleep_journal_entries {
@@ -982,7 +1030,7 @@ impl GpuLiveBrainRuntime {
                 &mut self.performance_metrics.sleep_journal_update_thread_enqueue_wall_ns,
                 enq_t0.map_or(0, elapsed_ns),
             );
-            add_ns(&mut self.performance_metrics.sleep_persistence_wall_ns, elapsed_ns(sp_t0));
+            add_ns(&mut self.performance_metrics.sleep_persistence_wall_ns, sp_t0.map_or(0, elapsed_ns));
         }
         for raw in journaled_recovery_edges {
             self.pending_recovery_sleep_edges.remove(&raw);

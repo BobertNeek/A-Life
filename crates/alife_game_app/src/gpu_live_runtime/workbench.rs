@@ -481,6 +481,7 @@ impl WorkbenchRoom {
             tick,
             &BTreeMap::new(),
             &BTreeSet::new(),
+            false,
         )?;
         if let (Some(tf0), Some(tf1), Some(tf2), Some(tf3)) = (tf0, tf1, tf2, tf3) {
             add_atomic_ns(&WORKBENCH_PROFILE.fin_mem_ns, tf1.duration_since(tf0));

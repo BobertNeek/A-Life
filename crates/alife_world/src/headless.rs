@@ -980,8 +980,10 @@ impl GroundedTeacherActor {
     }
 }
 
-/// Wall times of the existing indexed observation and candidate stages.
-#[derive(Default)]
+/// Summed per-organism elapsed task nanoseconds for grounded perception stages.
+/// Equals host wall time on a single serial thread; when workers overlap,
+/// summed task durations can exceed the enclosing grounded-perception wall time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeadlessPerceptionTiming {
     pub visibility_ns: u64,
     pub candidates_ns: u64,
@@ -991,6 +993,16 @@ pub struct HeadlessPerceptionTiming {
 impl HeadlessPerceptionTiming {
     fn add(total: &mut u64, started: std::time::Instant) {
         *total = total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    pub fn accumulate(&mut self, other: &Self) {
+        self.visibility_ns = self.visibility_ns.saturating_add(other.visibility_ns);
+        self.candidates_ns = self.candidates_ns.saturating_add(other.candidates_ns);
+        self.terrain_vision_ns = self.terrain_vision_ns.saturating_add(other.terrain_vision_ns);
+    }
+
+    pub const fn is_zero(&self) -> bool {
+        self.visibility_ns == 0 && self.candidates_ns == 0 && self.terrain_vision_ns == 0
     }
 }
 
@@ -11805,6 +11817,120 @@ mod eat_possession_tests {
                 cached_world.canonical_signature_digest().unwrap(),
                 "{label} cached motor batch world signature mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn staged_readonly_perception_timing_matches_serial_profiled_parity_and_stays_zero_when_disabled() {
+        let mut builder = HeadlessScenarioBuilder::new(91_827);
+        let positions: Vec<_> = (0..8)
+            .map(|i| {
+                let x = 88.0 + (i as f32) * 1.4;
+                let z = 181.0 + ((i % 3) as f32) * 2.1;
+                (OrganismId((i + 1) as u64), Vec3f::new(x, 0.0, z), (i as f32) * 0.65 - 1.8)
+            })
+            .collect();
+        for (i, &(oid, pos, _)) in positions.iter().enumerate() {
+            builder = builder.agent(&format!("a{i}"), oid, pos);
+        }
+        for i in 0..16 {
+            let x = 87.5 + (i as f32) * 0.9;
+            let z = 180.5 + ((i % 4) as f32) * 1.9;
+            builder = builder.food(&format!("f{i}"), Vec3f::new(x, 0.0, z), 0.6);
+        }
+        for i in 0..6 {
+            let x = 89.0 + (i as f32) * 1.8;
+            let z = 182.0 + ((i % 2) as f32) * 3.0;
+            builder = builder.obstacle(&format!("obs{i}"), Vec3f::new(x, 0.0, z), 0.75);
+        }
+        let mut world = builder.build().unwrap();
+        world.enable_terrain_for_new_game(crate::island_v2_terrain(), Vec3f::new(92.0, 0.0, 185.0)).unwrap();
+        for (i, &(oid, pos, yaw)) in positions.iter().enumerate() {
+            let wid = world.entity_id(&format!("a{i}")).unwrap();
+            let h = world.terrain.as_ref().unwrap().surface().height(pos.x, pos.z).unwrap();
+            world.objects.get_mut(&wid.raw()).unwrap().position = Vec3f::new(pos.x, h, pos.z);
+            world.objects.get_mut(&wid.raw()).unwrap().body_yaw = yaw;
+            let genome = alife_core::CreatureGenome::early_mammal_founder(
+                200 + i as u64,
+                alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
+            )
+            .unwrap();
+            let phenotype = genome.express().unwrap();
+            let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
+            world
+                .register_organism_record(
+                    crate::WorldOrganismRecord::new(oid, wid, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
+                )
+                .unwrap();
+        }
+
+        for profile in [SensorProfile::GroundedTerrainVisionV1, SensorProfile::GroundedObjectSlotsV1] {
+            let mut serial_world = world.clone();
+            let mut readonly_timed_world = world.clone();
+            let mut readonly_untimed_world = world.clone();
+            let serial_index = serial_world.build_perception_batch_index().unwrap();
+            let timed_index = readonly_timed_world.build_perception_batch_index().unwrap();
+            let untimed_index = readonly_untimed_world.build_perception_batch_index().unwrap();
+
+            let mut serial_timing = HeadlessPerceptionTiming::default();
+            let mut serial_drafts = Vec::with_capacity(positions.len());
+            for &(oid, _, _) in &positions {
+                let homeo = serial_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                let (draft, _) = serial_world
+                    .perception_frame_draft_profiled(oid, Tick::ZERO, profile, homeo, &serial_index, &mut serial_timing)
+                    .unwrap();
+                serial_drafts.push(draft);
+            }
+
+            let mut readonly_timing = HeadlessPerceptionTiming::default();
+            let staged_timed: Vec<_> = positions
+                .iter()
+                .map(|&(oid, _, _)| {
+                    let homeo = readonly_timed_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    let mut row_timing = HeadlessPerceptionTiming::default();
+                    let staged = readonly_timed_world
+                        .perception_frame_draft_readonly(oid, Tick::ZERO, profile, homeo, &timed_index, Some(&mut row_timing))
+                        .unwrap();
+                    readonly_timing.accumulate(&row_timing);
+                    staged
+                })
+                .collect();
+            let readonly_timed_drafts: Vec<_> =
+                staged_timed.into_iter().map(|s| readonly_timed_world.commit_staged_perception_draft(s).0).collect();
+
+            let staged_untimed: Vec<_> = positions
+                .iter()
+                .map(|&(oid, _, _)| {
+                    let homeo =
+                        readonly_untimed_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    readonly_untimed_world
+                        .perception_frame_draft_readonly(oid, Tick::ZERO, profile, homeo, &untimed_index, None)
+                        .unwrap()
+                })
+                .collect();
+            let readonly_untimed_drafts: Vec<_> =
+                staged_untimed.into_iter().map(|s| readonly_untimed_world.commit_staged_perception_draft(s).0).collect();
+
+            assert_eq!(serial_drafts, readonly_timed_drafts, "{profile:?} timed readonly draft parity mismatch");
+            assert_eq!(serial_drafts, readonly_untimed_drafts, "{profile:?} untimed readonly draft parity mismatch");
+            assert_eq!(
+                serial_world.canonical_signature_digest().unwrap(),
+                readonly_timed_world.canonical_signature_digest().unwrap(),
+                "{profile:?} timed readonly world signature mismatch"
+            );
+            assert_eq!(
+                serial_world.canonical_signature_digest().unwrap(),
+                readonly_untimed_world.canonical_signature_digest().unwrap(),
+                "{profile:?} untimed readonly world signature mismatch"
+            );
+            assert!(serial_timing.visibility_ns > 0 && readonly_timing.visibility_ns > 0);
+            assert!(serial_timing.candidates_ns > 0 && readonly_timing.candidates_ns > 0);
+            if profile.has_terrain_vision() {
+                assert!(serial_timing.terrain_vision_ns > 0 && readonly_timing.terrain_vision_ns > 0);
+            } else {
+                assert_eq!(serial_timing.terrain_vision_ns, 0);
+                assert_eq!(readonly_timing.terrain_vision_ns, 0);
+            }
         }
     }
 }

@@ -84,7 +84,7 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
             input.candidate_binding.as_ref(),
             novelty,
         )?;
-        timing.attention_context_wall_ns = t0.map_or(0, elapsed_ns);
+        timing.attention_context_task_ns = t0.map_or(0, elapsed_ns);
 
         stage = "focused runtime recall";
         let t0 = measure.then(Instant::now);
@@ -96,8 +96,12 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
                 next.last_full_recall_tick = Some(tick);
             }
         }
-        timing.episodic_retrieval_wall_ns = t0.map_or(0, elapsed_ns);
-        timing.routed_recall_wall_ns = timing.episodic_retrieval_wall_ns;
+        let recall_ns = t0.map_or(0, elapsed_ns);
+        // Approximate cognition executes a single recall pass before topology/context assembly.
+        // Account it exclusively under episodic_retrieval (and its recall leaf), never also under
+        // topology_concept's routed_recall leaf.
+        timing.episodic_retrieval_task_ns = recall_ns;
+        timing.baseline_recall_task_ns = recall_ns;
 
         let t0 = measure.then(Instant::now);
         let mut ctx = cognitive_memory_context_for_recall(owner, input.sequence_id, &recall)?;
@@ -112,25 +116,28 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         if refresh_summary || recall_changed {
             next.summary = Some(Arc::new(ctx.clone()));
         }
-        timing.routed_context_wall_ns = t0.map_or(0, elapsed_ns);
-        let tp = measure.then(Instant::now);
+        let t1 = measure.then(Instant::now);
         let projection =
             cognitive_projection_for_draft(&routed, &recall, input.sequence_id, predictor, &next.object_evidence)?;
         ctx = alife_runtime::canonical_preparation::cognitive_context_with_attention_and_projection(
             ctx, attention, projection,
         )?;
-        timing.cognitive_projection_wall_ns = tp.map_or(0, elapsed_ns);
-        let tf = measure.then(Instant::now);
+        let t2 = measure.then(Instant::now);
         let mut recall = recall.with_validated_cognitive_context_runtime(ctx)?;
         memory.bank().populate_blockage_support(&mut recall)?;
         let (frame, memory_recall) = recall.finalize_validated(routed)?;
-        timing.routed_finalize_wall_ns = tf.map_or(0, elapsed_ns);
-        timing.topology_concept_wall_ns = t0.map_or(0, elapsed_ns);
+        let t3 = measure.then(Instant::now);
+        if measure {
+            timing.routed_context_task_ns = span_ns(t0, t1);
+            timing.cognitive_projection_task_ns = span_ns(t1, t2);
+            timing.routed_finalize_task_ns = span_ns(t2, t3);
+            timing.topology_concept_task_ns = span_ns(t0, t3);
+        }
 
         stage = "GPU memory upload";
         let tu = measure.then(Instant::now);
         let memory_upload = job.upload(&frame, &memory_recall)?;
-        timing.gpu_upload_wall_ns = tu.map_or(0, elapsed_ns);
+        timing.gpu_upload_task_ns = tu.map_or(0, elapsed_ns);
         if !slots.iter().map(|s| s.tracked_object_id).eq(old.targets.iter().copied()) {
             next.targets = slots.iter().map(|s| s.tracked_object_id).collect();
         }

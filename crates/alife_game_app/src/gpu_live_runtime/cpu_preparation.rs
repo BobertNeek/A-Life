@@ -134,7 +134,7 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
         let started = measure.then(Instant::now);
         stage = "GPU memory upload";
         let memory_upload = job.upload(&prepared.frame, &prepared.memory_recall)?;
-        timing.gpu_upload_wall_ns = timing.gpu_upload_wall_ns.saturating_add(started.map_or(0, elapsed_ns));
+        timing.gpu_upload_task_ns = timing.gpu_upload_task_ns.saturating_add(started.map_or(0, elapsed_ns));
         Ok(PreparedCpuFrame { frame: prepared.frame, memory_recall: prepared.memory_recall, memory_upload })
     });
     CpuPreparationOutcome { approximate_cache: None, result, stage, hysteresis: outcome.hysteresis, timing }
@@ -196,6 +196,14 @@ pub(super) fn run_parallel_mut<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], w
     }
 }
 
+pub(super) fn will_run_parallel_map(items_len: usize, workers: usize) -> bool {
+    worker_pool(workers.min(items_len / 2)).is_some()
+}
+
+pub(super) fn will_run_parallel_cpu_rows(jobs_len: usize, workers: usize) -> bool {
+    worker_pool(workers.min(jobs_len)).is_some()
+}
+
 pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(
     items: &[T],
     workers: usize,
@@ -207,6 +215,46 @@ pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(
         pool.install(|| items.par_chunks(grain).flat_map_iter(|chunk| chunk.iter().map(f)).collect())
     } else {
         items.iter().map(func).collect()
+    }
+}
+
+struct ChunkLocalGuard<'a, L: Default, F: Fn(L)> {
+    local: L,
+    finish: &'a F,
+}
+
+impl<L: Default, F: Fn(L)> Drop for ChunkLocalGuard<'_, L, F> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            (self.finish)(std::mem::take(&mut self.local));
+        }
+    }
+}
+
+pub(super) fn run_parallel_map_with_chunk_local<T: Sync, R: Send, L: Default>(
+    items: &[T],
+    workers: usize,
+    map_item: impl Fn(&T, &mut L) -> R + Sync,
+    finish_chunk: impl Fn(L) + Sync,
+) -> Vec<R> {
+    if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
+        let grain = items.len().div_ceil(workers);
+        let map_item = &map_item;
+        let finish_chunk = &finish_chunk;
+        pool.install(|| {
+            items
+                .par_chunks(grain)
+                .flat_map_iter(|chunk| {
+                    let mut guard = ChunkLocalGuard { local: L::default(), finish: finish_chunk };
+                    chunk.iter().map(move |item| map_item(item, &mut guard.local))
+                })
+                .collect()
+        })
+    } else {
+        let mut local = L::default();
+        let out = items.iter().map(|item| map_item(item, &mut local)).collect();
+        finish_chunk(local);
+        out
     }
 }
 
