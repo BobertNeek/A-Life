@@ -1,0 +1,435 @@
+//! A silent, real-input island test. Give QUALIA_CARE_RUN a new, absolute directory.
+//! Run the ignored test alone, then rerun the same executable with QUALIA_CARE_RELOAD=1.
+//! Only the camera is staged. All play goes through Bevy window and input messages.
+use super::*;
+use alife_world::HeadlessWorld;
+
+use bevy::{
+    input::{
+        keyboard::{Key, KeyboardInput, NativeKey},
+        mouse::MouseButtonInput,
+        ButtonState,
+    },
+    picking::PickingSystems,
+    window::{CursorMoved, WindowEvent},
+};
+
+mod garden_shaper;
+mod player;
+mod workshop;
+
+const SEED: u64 = 1797992995685;
+
+#[derive(Resource, Default)]
+struct Controls {
+    at: Vec2,
+    button: Option<MouseButton>,
+    keys: Vec<(KeyCode, Option<char>)>,
+}
+
+impl Controls {
+    fn tap(&mut self, code: KeyCode) {
+        self.keys.push((code, None));
+    }
+
+    fn click(&mut self, at: Vec2) {
+        self.at = at;
+        self.button = Some(MouseButton::Left);
+    }
+}
+
+// WindowEvent feeds Bevy picking. The corresponding typed messages feed
+// ButtonInput and the speech composer. Never set a widget's pressed state.
+fn send_input(
+    mut controls: ResMut<Controls>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    mut last: Local<(Option<MouseButton>, Vec<KeyCode>, Option<Vec2>)>,
+    mut events: MessageWriter<WindowEvent>,
+    mut mouse: MessageWriter<MouseButtonInput>,
+    mut keys: MessageWriter<KeyboardInput>,
+) {
+    let (window, mut primary) = windows.single_mut().unwrap();
+    let w = primary.bypass_change_detection();
+    assert!(!w.visible);
+    w.focused = true;
+    w.set_cursor_position(Some(controls.at));
+    if last.2 != Some(controls.at) {
+        let delta = last.2.replace(controls.at).map(|p| controls.at - p);
+        events.write(WindowEvent::CursorMoved(CursorMoved { window, position: controls.at, delta }));
+    }
+    if last.0 != controls.button {
+        for (button, state) in [(last.0, ButtonState::Released), (controls.button, ButtonState::Pressed)] {
+            if let Some(button) = button {
+                let msg = MouseButtonInput { button, state, window };
+                events.write(WindowEvent::MouseButtonInput(msg.clone()));
+                mouse.write(msg);
+            }
+        }
+        last.0 = controls.button;
+    }
+    let mut send = |key_code, state, ch: Option<char>| {
+        let msg = KeyboardInput {
+            key_code,
+            state,
+            window,
+            repeat: false,
+            logical_key: ch
+                .map_or(Key::Unidentified(NativeKey::Unidentified), |c| Key::Character(c.to_string().into())),
+            text: ch.map(|c| c.to_string().into()),
+        };
+        events.write(WindowEvent::KeyboardInput(msg.clone()));
+        keys.write(msg);
+    };
+    for code in last.1.drain(..) {
+        send(code, ButtonState::Released, None);
+    }
+    for (code, c) in controls.keys.drain(..) {
+        send(code, ButtonState::Pressed, c);
+        last.1.push(code);
+    }
+}
+
+fn runtime(w: &World) -> &crate::GpuLiveBrainRuntime {
+    &w.non_send::<ProductionGpuBrainRuntimeResource>().runtime
+}
+
+fn scene(w: &World) -> &HeadlessWorld {
+    runtime(w).world()
+}
+
+fn feet(w: &World, id: WorldEntityId) -> Vec3 {
+    let p = scene(w).entity(id).unwrap().position;
+    Vec3::new(p.x, p.y, p.z)
+}
+
+fn ground(w: &World, x: f32, z: f32) -> Vec3 {
+    Vec3::new(x, scene(w).terrain().unwrap().surface().height(x, z).unwrap(), z)
+}
+
+fn focus(w: &mut World, id: WorldEntityId) {
+    let p = feet(w, id) + Vec3::Y * 0.42;
+    aim(w, p, Vec3::new(0.3, 1.9, 4.3));
+}
+
+fn paused(w: &World) -> bool {
+    w.resource::<ProductionGpuBrainTickScheduleResource>().is_paused()
+}
+
+fn shot(w: &mut World, name: &'static str) {
+    let path = w.resource::<Run>().folder.join(format!("{name}.png"));
+    eprintln!("capture {} at tick {}", path.display(), scene(w).tick().raw());
+    w.resource_mut::<Run>().captures.push(path.clone());
+    w.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+}
+
+fn authority(w: &World) {
+    let t = runtime(w).authority_telemetry();
+    assert!(t.authoritative && t.unavailable_reason.is_none());
+    assert_eq!(t.capacity_class, "N2048");
+    assert_eq!(t.finite_rejections, 0);
+    assert!(runtime(w).last_post_seal_learning_failures().is_empty());
+    eprintln!(
+        "gpu {:?} {} {} residents={} tick={} sealed={} latest_updates={} latest_delta={}",
+        t.adapter,
+        t.selected_backend,
+        t.capacity_class,
+        runtime(w).residency_summary().resident_count,
+        scene(w).tick().raw(),
+        t.sealed_patches,
+        t.learning_updates,
+        t.last_learning_delta
+    );
+}
+
+fn button(w: &mut World, label: &str) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, parent, _) = w
+        .query::<(&Text, &ChildOf, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(t, _, v)| v.get() && t.0 == label)
+        .unwrap_or_else(|| panic!("no visible button labeled {label}"));
+    let transform = w.get::<bevy::ui::UiGlobalTransform>(parent.parent()).unwrap();
+    transform.affine().transform_point2(Vec2::ZERO) / scale
+}
+
+#[derive(Resource)]
+struct Run {
+    folder: PathBuf,
+    reload: bool,
+    captures: Vec<PathBuf>,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Menu,
+    Island,
+    Player(player::Step),
+    Garden(garden_shaper::Step),
+    Workshop(workshop::Step),
+    Save,
+    Saved,
+    Restored,
+    Resume,
+    Done,
+}
+
+#[derive(Default)]
+struct Walk {
+    stage: Stage,
+    entered: u64,
+    since: f64,
+    frames: u32,
+    who: Option<(OrganismId, WorldEntityId)>,
+    utterance: Option<alife_world::AudibleUtterance>,
+    food_spawn: u64,
+    route: player::Route,
+    corner: usize,
+    fruit: Option<WorldEntityId>,
+    building: u64,
+    height: f32,
+    before: Option<Arc<alife_world::Village>>,
+    ball: Option<WorldEntityId>,
+    birth: Option<OrganismId>,
+    design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
+    remaining: u64,
+    shots: usize,
+}
+
+fn walk(w: &mut World, mut s: Local<Walk>) {
+    if !w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned)
+        || (s.stage == Stage::Menu
+            && w.query_filtered::<&Name, With<ImageNode>>().iter(w).any(|n| n.as_str() == "First light"))
+    {
+        return;
+    }
+    let t = w.resource::<ProductionGpuBrainAuthorityResource>();
+    assert!(t.telemetry.unavailable_reason.is_none(), "{:?}", t.telemetry);
+    let now = w.resource::<Time<Real>>().elapsed_secs_f64();
+    let tick = scene(w).tick().raw();
+    let elapsed = now - s.since;
+    if s.frames % 60 == 0 {
+        let ux = w.resource::<Fvr05ProductionUxStateResource>();
+        eprintln!(
+            "{:?} tick={tick} paused={} hand={:?} hover={:?} action={} error={:?}",
+            s.stage,
+            paused(w),
+            scene(w).player_held_object(),
+            w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered,
+            ux.last_action,
+            ux.last_error
+        );
+    }
+    assert!(s.frames < 1800 && (s.stage == Stage::Menu || elapsed < 360.), "stuck in {:?}", s.stage);
+    let next = w.resource_scope(|w, mut c: Mut<Controls>| s.advance(w, &mut c, tick, elapsed));
+    if s.stage != next {
+        eprintln!("input {:?} -> {next:?} tick={tick} time={now:.2}", s.stage);
+        s.stage = next;
+        s.entered = tick;
+        s.since = now;
+        s.frames = 0;
+    } else {
+        s.frames += 1;
+    }
+}
+
+impl Walk {
+    fn advance(&mut self, w: &mut World, c: &mut Controls, tick: u64, elapsed: f64) -> Stage {
+        use Stage::*;
+        let wait = self.stage;
+        match self.stage {
+            Menu => {
+                authority(w);
+                assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                c.tap(KeyCode::Escape);
+                Island
+            }
+            Island => {
+                if menu::captures_input_state(w.resource::<menu::MenuState>()) || self.frames < 4 {
+                    return wait;
+                }
+                assert!(paused(w));
+                if w.resource::<Run>().reload {
+                    return Restored;
+                }
+                player::inspect_founders(w);
+                shot(w, "01-island");
+                Player(player::Step::Portrait)
+            }
+            Player(step) => self.player(step, w, c, tick, elapsed),
+            Garden(step) => self.garden_shaper(step, w, c),
+            Workshop(step) => self.workshop(step, w, c, tick),
+            Save => {
+                c.tap(KeyCode::KeyS);
+                Saved
+            }
+            Saved => {
+                use crate::GpuManualCheckpointStatus::*;
+                let rt = runtime(w);
+                match rt.manual_checkpoint_status() {
+                    Idle | Queued { .. } => return wait,
+                    Failed { message, .. } => panic!("saving failed {message}"),
+                    Complete { destination, checkpoint_tick } => {
+                        if !rt.persistence_idle_for_shutdown() {
+                            return wait;
+                        }
+                        assert_eq!(checkpoint_tick.raw(), tick);
+                        let folder = &w.resource::<Run>().folder;
+                        assert_eq!(destination, &folder.join(format!("phase3-new-game-{SEED}.json")));
+                        let file = PortableSaveFile::from_json_file(destination).unwrap();
+                        file.validate_with_asset_root(&folder.join("world-assets")).unwrap();
+                        assert_eq!(file.creatures.len(), 5);
+                        assert!(file
+                            .creatures
+                            .iter()
+                            .all(|r| r.gpu_brain.as_ref().unwrap().checkpoint_tick.raw() == tick));
+                        let receipt = checkpoint(w);
+                        std::fs::write(folder.join("state.json"), serde_json::to_vec_pretty(&receipt).unwrap())
+                            .unwrap();
+                        eprintln!("wrote and validated GPU checkpoint {} {receipt}", destination.display());
+                    }
+                }
+                Done
+            }
+            Restored => {
+                let folder = &w.resource::<Run>().folder;
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(folder.join("state.json")).unwrap()).unwrap();
+                let current = checkpoint(w);
+                assert_eq!(saved, current);
+                eprintln!("fresh-process reload matched {current}");
+                authority(w);
+                shot(w, "22-restored");
+                c.tap(KeyCode::Space);
+                Resume
+            }
+            Resume => {
+                if tick < self.entered + 5 {
+                    return wait;
+                }
+                assert!(!paused(w));
+                let patches = runtime(w).last_sealed_patches();
+                let residents = scene(w).organism_entity_ids();
+                assert_eq!(residents.len(), 5);
+                for (organism, _) in residents {
+                    let patch = patches.iter().find(|p| p.header().organism_id == organism).unwrap();
+                    assert!(patch.header().world_tick.raw() > self.entered);
+                    assert!(patch.decision().neural_evidence().is_ok());
+                    eprintln!("after reload {organism:?} selected {:?}", patch.decision().selected_action.kind);
+                }
+                authority(w);
+                shot(w, "23-resumed");
+                c.tap(KeyCode::Space);
+                Done
+            }
+            Done => {
+                let captures = &w.resource::<Run>().captures;
+                if !captures.iter().all(|p| p.metadata().is_ok_and(|m| m.len() > 0)) {
+                    return wait;
+                }
+                eprintln!("verified {} capture files", captures.len());
+                w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                w.write_message(AppExit::Success);
+                Done
+            }
+        }
+    }
+}
+
+fn checkpoint(w: &World) -> serde_json::Value {
+    let world = scene(w);
+    let island = world.island_dressing_state().unwrap();
+    assert!(world.led_creature().is_none() && world.player_held_object().is_none());
+    assert!(island.editing_ball.is_none() && island.eggs.is_empty());
+    assert_eq!(island.satchel.len(), 1);
+    let ids = world.organism_entity_ids();
+    let who = ids[0].0;
+    let village = world.village_snapshot();
+    assert_eq!(village.pieces[&village.latest()].kind, "wind_chime_arch");
+    assert_eq!(garden_shaper::finish(w, 92.), Some(1));
+    assert_eq!(runtime(w).residency_summary().resident_count, 5);
+    serde_json::json!({
+        "tick": world.tick().raw(),
+        "organisms": ids,
+        "care": world.last_player_care(who),
+        "familiarity": world.last_player_familiarity(who),
+        "garden": world.ecology().orchard_beds,
+        "satchel_ids": island.satchel.keys().collect::<Vec<_>>(),
+        "village": checksum(&*village),
+        "forms": checksum(&island.clay_forms),
+        "held": world.player_held_object(),
+        "led": world.led_creature(),
+        "terrain": ground(w, 91., 191.).y,
+    })
+}
+
+fn checksum(value: &impl serde::Serialize) -> String {
+    blake3::hash(&serde_json::to_vec(value).unwrap()).to_hex().to_string()
+}
+
+#[test]
+#[ignore = "Requires a fresh QUALIA_CARE_RUN, a real GPU and an isolated process. Run again with QUALIA_CARE_RELOAD=1."]
+fn care_walkthrough() {
+    let folder = PathBuf::from(std::env::var_os("QUALIA_CARE_RUN").expect("provide a new absolute run directory"));
+    assert!(folder.is_absolute());
+    let reload = std::env::var("QUALIA_CARE_RELOAD").as_deref() == Ok("1");
+    let mut launch = ProductionVoxelLaunchConfig::from_manifest(
+        crate::default_environment_manifest_path(),
+        None,
+        ProductionFrontendProfileId::Balanced1080p,
+    )
+    .unwrap();
+    launch.app_launch.start_paused = true;
+    launch.run_mode = Some(crate::ProductionRunMode::OneX);
+    launch.smoke_seconds = Some(2400);
+    launch.ui_settings_path = Some(folder.join("settings.json"));
+    let assets = folder.join("world-assets");
+    if reload {
+        assert!(folder.join("state.json").is_file());
+        launch.world_source = ProductionWorldSource::LoadExisting;
+        launch.app_launch.save_path = folder.join(format!("phase3-new-game-{SEED}.json"));
+    } else {
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&assets).unwrap();
+        let manifest = crate::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+        manifest.validate_with_root(&launch.app_launch.asset_root).unwrap();
+        for entry in &manifest.entries {
+            let source = launch.app_launch.asset_root.join(&entry.relative_path);
+            let target = assets.join(&entry.relative_path);
+            if source.try_exists().unwrap() && !target.try_exists().unwrap() {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::copy(source, target).unwrap();
+            }
+        }
+        launch.world_source = ProductionWorldSource::NewGame { seed: SEED };
+        // Match the in-game New World screen. The standalone Phase 3 launcher
+        // uses its separate six-resident default when this is omitted.
+        launch.population = Some(4);
+        assert_eq!(launch.new_game_founder, crate::NewGameFounderSelection::CertifiedStandard2048);
+    }
+    launch.app_launch.asset_root = assets;
+    let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    let world = app.world_mut();
+    let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
+    win.visible = false;
+    win.focused = false;
+    win.mode = bevy::window::WindowMode::Windowed;
+    let done = Finished::default();
+    app.insert_resource(done.clone())
+        .insert_resource(Run { folder, reload, captures: Vec::new() })
+        .init_resource::<Controls>()
+        .add_systems(First, send_input.before(PickingSystems::Input))
+        .add_systems(
+            Update,
+            walk.after(ProductionVoxelPresentationSet::Input).before(ProductionVoxelPresentationSet::LiveGpuTick),
+        )
+        .add_systems(Last, |mut windows: Query<&mut Window, With<PrimaryWindow>>| {
+            let mut primary = windows.single_mut().unwrap();
+            let w = primary.bypass_change_detection();
+            w.focused = false;
+            w.set_cursor_position(None);
+        });
+    assert!(app.run().is_success());
+    assert!(done.0.load(Ordering::Relaxed), "walkthrough did not finish");
+}

@@ -1,5 +1,7 @@
 //! Exercise the real frontend on an isolated new island. Run this ignored
 //! test alone. No desktop clicks, audio, saved settings or hand-built rigs.
+mod care;
+
 use super::super::*;
 use crate::{ProductionFrontendProfileId, ProductionVoxelLaunchConfig, ProductionWorldSource};
 use bevy::{

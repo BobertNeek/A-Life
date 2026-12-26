@@ -1,0 +1,263 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Studio,
+    OpenStudio,
+    Design,
+    Create,
+    Ball,
+    GrabBall,
+    BagBall,
+    WaitBag,
+    Retrieve,
+    Pin,
+    PlaceBall,
+    Kiln,
+    Load,
+    Fire,
+    Awaken,
+    Born,
+}
+
+fn station(w: &World, kind: &str) -> Vec3 {
+    let village = scene(w).village_snapshot();
+    let p = village.pieces.values().find(|p| p.kind == kind).unwrap();
+    ground(w, p.x, p.z)
+}
+
+fn control(w: &mut World, label: &str) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let node = w
+        .query::<(&AccessibilityNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(a, _, v)| v.get() && a.label().is_some_and(|s| s.contains(label)))
+        .unwrap_or_else(|| panic!("no visible control containing {label}"));
+    node.1.affine().transform_point2(Vec2::ZERO) / scale
+}
+
+impl Walk {
+    pub(super) fn workshop(&mut self, step: Step, w: &mut World, c: &mut Controls, tick: u64) -> Stage {
+        use Step::*;
+        let hover = w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered.and_then(|t| t.stable_id);
+        let hand = scene(w).player_held_object();
+        let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+        let dressing = scene(w).island_dressing_state().unwrap();
+        let kiln = w.resource::<hearthling::ferracotta::kiln::Kiln>().active();
+        let studio = w.resource::<bevy_ferracotta::StudioSession>().is_open();
+        let wait = self.stage;
+        let next = match step {
+            Studio => {
+                assert!(!w.resource::<shaper::Tray>().active());
+                assert!(!menu::is_open(w.resource::<menu::MenuState>()));
+                let here = station(w, "studio") + Vec3::Y * 1.1;
+                aim(w, here, Vec3::new(0.4, 5.1, 7.5));
+                OpenStudio
+            }
+            OpenStudio => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = position(w, station(w, "studio") + Vec3::Y * 1.1);
+                if self.frames == 4 {
+                    return wait;
+                }
+                c.click(c.at);
+                Design
+            }
+            Design => {
+                c.button = None;
+                if !studio || self.frames < 32 {
+                    return wait;
+                }
+                assert!(dressing.eggs.is_empty());
+                c.at = Vec2::new(229., 45.) * (size.x / 1280.).min(size.y / 760.);
+                shot(w, "13-studio");
+                Create
+            }
+            Create => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(c.at);
+                Ball
+            }
+            Ball => {
+                c.button = None;
+                if studio || kiln || dressing.eggs.is_empty() {
+                    return wait;
+                }
+                assert_eq!(dressing.eggs.len(), 1);
+                let (&key, egg) = dressing.eggs.first_key_value().unwrap();
+                self.ball = Some(WorldEntityId(key));
+                self.remaining = egg.hatch_at.raw() - tick;
+                self.design = Some(egg.form.clone().unwrap());
+                assert!(self.remaining > 8);
+                eprintln!(
+                    "created clay ball {key} at {:?}, {} ticks to awakening",
+                    feet(w, WorldEntityId(key)),
+                    self.remaining
+                );
+                focus(w, WorldEntityId(key));
+                GrabBall
+            }
+            GrabBall => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                let ball = self.ball.unwrap();
+                c.at = position(w, feet(w, ball) + Vec3::Y * 0.30);
+                if self.frames == 4 {
+                    return wait;
+                }
+                assert_eq!(hover, Some(ball));
+                shot(w, "14-clay-ball");
+                c.click(c.at);
+                BagBall
+            }
+            BagBall => {
+                if hand.is_none() {
+                    return wait;
+                }
+                assert_eq!(hand, self.ball);
+                c.tap(KeyCode::KeyX);
+                WaitBag
+            }
+            WaitBag => {
+                c.button = None;
+                let ball = self.ball.unwrap();
+                assert!(hand.is_none() && scene(w).entity(ball).is_none());
+                assert!(!dressing.eggs.contains_key(&ball.raw()));
+                assert_eq!(dressing.satchel[&ball.raw()].awakening_remaining(), Some(self.remaining));
+                if self.frames == 0 {
+                    c.tap(KeyCode::Space);
+                }
+                if tick < self.entered + 5 {
+                    return wait;
+                }
+                assert!(!paused(w));
+                c.tap(KeyCode::Space);
+                shot(w, "15-paused-ball");
+                Retrieve
+            }
+            Retrieve => {
+                assert!(paused(w));
+                let ball = self.ball.unwrap();
+                assert_eq!(dressing.satchel[&ball.raw()].awakening_remaining(), Some(self.remaining));
+                eprintln!("stored ball {ball:?} still has {} ticks at tick {tick}", self.remaining);
+                c.at = control(w, "Awakening paused");
+                if self.frames == 0 {
+                    return wait;
+                }
+                c.click(c.at);
+                Pin
+            }
+            Pin => {
+                c.button = None;
+                let ball = self.ball.unwrap();
+                assert_eq!(hand, Some(ball));
+                assert!(!dressing.satchel.contains_key(&ball.raw()));
+                assert_eq!(dressing.eggs[&ball.raw()].hatch_at.raw() - tick, self.remaining);
+                let destination = ground(w, 94., 194.);
+                if self.frames == 0 {
+                    aim(w, destination, Vec3::new(0.3, 4., 5.));
+                    return wait;
+                }
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = position(w, destination);
+                if self.frames < 6 {
+                    return wait;
+                }
+                c.click(c.at);
+                PlaceBall
+            }
+            PlaceBall => {
+                c.button = None;
+                assert!(hand.is_none());
+                let p = feet(w, self.ball.unwrap());
+                assert!(p.xz().distance(Vec2::new(94., 194.)) < 0.25);
+                eprintln!("retrieved and placed clay ball at {p:.3?}");
+                let here = station(w, "egg_incubator_cradle") + Vec3::Y * 0.7;
+                aim(w, here, Vec3::new(0.2, 3., 5.1));
+                Kiln
+            }
+            Kiln => {
+                if self.frames < 5 {
+                    return wait;
+                }
+                c.at = position(w, station(w, "egg_incubator_cradle") + Vec3::Y * 0.7);
+                if self.frames == 5 {
+                    return wait;
+                }
+                shot(w, "16-kiln");
+                c.click(c.at);
+                Load
+            }
+            Load => {
+                c.button = None;
+                if !kiln || self.frames < 6 {
+                    return wait;
+                }
+                assert!(!studio);
+                c.at = button(w, "Load ball");
+                if self.frames == 6 {
+                    return wait;
+                }
+                c.click(c.at);
+                Fire
+            }
+            Fire => {
+                c.button = None;
+                if dressing.editing_ball != self.ball || self.frames < 3 {
+                    return wait;
+                }
+                self.birth = Some(scene(w).next_organism_id());
+                c.at = button(w, "Fire");
+                if self.frames == 3 {
+                    return wait;
+                }
+                shot(w, "17-loaded");
+                c.click(c.at);
+                Awaken
+            }
+            Awaken => {
+                c.button = None;
+                let markers = [(0.28, "18-lit"), (2.8, "19-form"), (5.8, "20-awake")];
+                if let (Some(&(at, name)), Some(clock)) =
+                    (markers.get(self.shots), hearthling::ferracotta::birth::review_clock(w))
+                {
+                    if clock >= at {
+                        shot(w, name);
+                        self.shots += 1;
+                    }
+                }
+                if kiln || tick <= self.entered {
+                    return wait;
+                }
+                assert_eq!(self.shots, markers.len());
+                assert!(paused(w));
+                let dressing = scene(w).island_dressing_state().unwrap();
+                assert!(dressing.eggs.is_empty() && dressing.editing_ball.is_none());
+                let child = self.birth.unwrap();
+                assert_eq!(dressing.clay_forms.get(&child.raw()), self.design.as_ref());
+                assert_eq!(runtime(w).residency_summary().resident_count, 5);
+                eprintln!("fired {:?}, admitted GPU resident {child:?} with matching Studio form", self.ball);
+                let entity = scene(w).organism_entity_ids().into_iter().find(|(o, _)| *o == child).unwrap().1;
+                focus(w, entity);
+                Born
+            }
+            Born => {
+                if self.frames < 12 {
+                    return wait;
+                }
+                assert_eq!(w.query::<&Fvr04ProductionCreatureVisualMarker>().iter(w).count(), 5);
+                shot(w, "21-newborn");
+                authority(w);
+                return Stage::Save;
+            }
+        };
+        Stage::Workshop(next)
+    }
+}
