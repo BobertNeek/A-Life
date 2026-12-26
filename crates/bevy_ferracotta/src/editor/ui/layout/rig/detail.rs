@@ -118,6 +118,71 @@ impl Pane<'_> {
         }
     }
 
+    pub(super) fn key_list(&mut self) {
+        let w = self.w;
+        if let Some(clip) = w.clip(self.bp) {
+            let pages = clip.keys.len().div_ceil(PAGE);
+            let page = w.key_page.min(pages.saturating_sub(1));
+            for (i, icon) in ["back", "next"].into_iter().enumerate().filter(|_| pages > 1) {
+                self.l.add(
+                    self.x + 194. * i as f32,
+                    self.y + 170.,
+                    38.,
+                    36.,
+                    Shape::Flat,
+                    Art::Glyph(icon),
+                    act(A::KeyPage(if i == 0 { -1 } else { 1 })),
+                    "Browse saved keys",
+                    false,
+                );
+            }
+            self.l.items.push(Cell {
+                rect: self.l.rect(self.x + 38., self.y + 170., 156., 36.),
+                shape: Shape::Flat,
+                art: Some(Art::Label(if pages > 1 {
+                    format!("Keys   {} / {pages}", page + 1)
+                } else {
+                    "Saved poses".into()
+                })),
+                action: None,
+                tip: String::new(),
+                active: false,
+            });
+            for (i, key) in clip.keys.iter().enumerate().skip(page * PAGE).take(PAGE) {
+                self.l.add(
+                    self.x,
+                    self.y + 209. + (i % PAGE) as f32 * 41.,
+                    232.,
+                    37.,
+                    Shape::Tile,
+                    choice("rotate", format!("Key {}    {:.3} s", i + 1, key.time)),
+                    act(A::GoKey(i)),
+                    "Preview this exact pose. Edit pose opens its joints",
+                    (w.seconds - key.time).abs() < 0.0001,
+                );
+            }
+        } else {
+            caption(
+                self.l,
+                self.x,
+                self.y + 180.,
+                232.,
+                142.,
+                "First pose",
+                "Bend joints in Pose, then save a key here. Each key remembers all the joint angles.",
+            );
+            self.row(335., choice("rotate", "Bend joints"), A::Mode(M::Pose), "Edit the working pose", false);
+        }
+        self.l.line(self.x, self.y + 465., 232.);
+        self.row(
+            474.,
+            choice("next", "Extend by 1 s"),
+            A::Extend,
+            "Add a second to the timeline and move to the end",
+            false,
+        );
+    }
+
     pub(super) fn clips(&mut self) {
         let w = self.w;
         let clip = w.clip(self.bp);
@@ -177,22 +242,69 @@ impl Pane<'_> {
                 false,
             );
         }
-        caption(self.l,self.x,self.y+362.,232.,151.,format!("{count} keys  ·  {:.2} s",clip.map_or(0.,|c|c.duration())),"Bend joints in Pose. Set a time here and save a key. Drag Time to preview, or type a later time to extend the clip.");
+        let hint = if w.preview_clip && clip.is_some() {
+            "Previewing the clip. Edit pose copies this frame to the joint controls. Your saved keys stay intact."
+        } else {
+            "Recording the working pose. Save a key, extend the time, then bend the joints for your next pose."
+        };
+        caption(
+            self.l,
+            self.x,
+            self.y + 362.,
+            232.,
+            151.,
+            format!(
+                "{count} {}  ·  {:.2} s",
+                if count == 1 { "key" } else { "keys" },
+                clip.map_or(0., |c| c.duration())
+            ),
+            hint,
+        );
     }
     pub(super) fn reduce(&mut self) {
         let Some(mesh) = self.bp.design.source.as_ref() else { return };
         let n = mesh.triangles.len();
+        let fusing = self.w.fusing;
+        self.pair(
+            12.,
+            [
+                ("Simplify", A::Fuse(false), "Remove triangles while protecting seams", !fusing),
+                ("Fuse clay", A::Fuse(true), "Join overlapping pieces into a continuous surface", fusing),
+            ],
+        );
         caption(
             self.l,
             self.x,
-            self.y + 14.,
+            self.y + 60.,
             232.,
-            98.,
-            "Simplify mesh",
-            format!("{} vertices\n{n} triangles", mesh.vertices.len()),
+            67.,
+            format!("{n} triangles"),
+            format!("{} vertices", mesh.vertices.len()),
         );
-        self.meter(130., F::Retain, "Keep");
-        caption(
+        if fusing {
+            self.meter(133., F::Detail, "Detail");
+            self.meter(183., F::Softness, "Smooth");
+            let count = self.w.pieces.len();
+            self.row(
+                234.,
+                choice("target", if count == 0 { "All pieces".into() } else { format!("{count} picked   ·   Clear") }),
+                A::ClearPieces,
+                "Clear the selection to rebuild the whole surface",
+                count > 0,
+            );
+            caption(
+                self.l,
+                self.x,
+                self.y + 280.,
+                232.,
+                82.,
+                "Click clay to select",
+                "Only amber pieces join. More detail keeps fine gaps.",
+            );
+            self.row(367., choice("morph", "Fuse clay"), A::Apply, "Review before joining the clay", true);
+        } else {
+            self.meter(130., F::Retain, "Keep");
+            caption(
             self.l,
             self.x,
             self.y + 190.,
@@ -201,7 +313,8 @@ impl Pane<'_> {
             format!("Aim for {:.0} faces", n as f32 * self.w.retain),
             "Keep joints and animations. Fine detail may soften. Material edges and seams can keep the count higher.",
         );
-        self.row(367., choice("morph", "Simplify mesh"), A::Apply, "Review the change before simplifying", true);
+            self.row(367., choice("morph", "Simplify mesh"), A::Apply, "Review the change before simplifying", true);
+        }
         self.row(420., choice("back", "Back to Mesh"), A::Mode(M::Mesh), "Return to shape tools", false);
     }
 }

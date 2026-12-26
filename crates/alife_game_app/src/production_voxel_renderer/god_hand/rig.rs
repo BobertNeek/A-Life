@@ -249,7 +249,10 @@ mod tests {
 
     #[test]
     fn all_authored_poses_solve_to_the_measured_pointer_and_grip() {
-        let mut hand = bind();
+        check_poses(bind());
+    }
+
+    fn check_poses(mut hand: HandPlayer) {
         for (state, contact) in POSE_CONTACTS.iter().enumerate() {
             let anchor = hand.drive(state, CARRY_RADIUS, 1., 0., &Wrist::default());
             assert!(anchor.distance(*contact) < 0.0001, "pose {state} finger {anchor:?}, measured {contact:?}");
@@ -258,7 +261,10 @@ mod tests {
 
     #[test]
     fn pinch_meets_at_the_pads_and_carry_opens_along_the_same_axis() {
-        let mut hand = bind();
+        check_pinch(bind());
+    }
+
+    fn check_pinch(mut hand: HandPlayer) {
         let mut last_span = 0.;
         // Starting on an object must not turn an empty pinch into a grasp.
         hand.drive(1, 0.4, 1., 0., &Wrist::default());
@@ -292,7 +298,10 @@ mod tests {
 
     #[test]
     fn tilted_hands_clear_a_slope_with_each_pad_and_the_cuff() {
-        let mut hand = bind();
+        check_slope(bind());
+    }
+
+    fn check_slope(mut hand: HandPlayer) {
         let ground = Vec3::new(3.2, 7., -2.7);
         for state in [0, 1, 4] {
             hand.drive(state, 0., 1., 1.31, &Wrist::default());
@@ -317,7 +326,10 @@ mod tests {
 
     #[test]
     fn live_grip_adapts_to_radius_without_stretching_or_skipping_a_joint() {
-        let mut hand = bind();
+        check_reach(bind());
+    }
+
+    fn check_reach(mut hand: HandPlayer) {
         let mut old = hand.digits[THUMB].joints[3];
         let mut widths = vec![];
         for (action, radius) in [(1, 0.), (2, 0.), (3, 0.1), (3, 1.), (4, 0.)] {
@@ -340,5 +352,66 @@ mod tests {
             }
         }
         assert!(widths[1] > widths[0] + 0.24, "{widths:?}");
+    }
+
+    #[test]
+    #[ignore = "Use QUALIA_HAND_REVIEW_ROOT to check a separate hand against the production solver."]
+    fn ferracotta_candidate_matches_the_authored_hand_contract() {
+        let root = std::env::var_os("QUALIA_HAND_REVIEW_ROOT").expect("directory containing hand/wizard-god-hand.glb");
+        let bytes = std::fs::read(std::path::PathBuf::from(root).join(PATH)).unwrap();
+        let glb = gltf::Gltf::from_slice(&bytes).unwrap();
+        let candidate =
+            || HandPlayer::bind(&glb, |_| Some(Entity::PLACEHOLDER)).expect("five named fingers and five poses");
+        check_poses(candidate());
+        check_pinch(candidate());
+        check_slope(candidate());
+        check_reach(candidate());
+        // Catch a different joint frame even when two errors cancel out
+        // at the tip. The two rigs must follow the same motion between keys.
+        let (mut a, mut b) = (bind(), candidate());
+        let mut largest = 0_f32;
+        for (action, radius) in [(0, 0.), (1, 0.), (2, 0.), (3, 0.05), (3, 0.15), (3, 0.30), (4, 0.)] {
+            for frame in 0..36 {
+                let time = frame as f32 / 60.;
+                let wrist = Wrist::default();
+                a.drive(action, radius, 1. / 60., time, &wrist);
+                b.drive(action, radius, 1. / 60., time, &wrist);
+                for (left, right) in a.digits.iter().zip(&b.digits) {
+                    for (p, q) in left.joints.iter().zip(&right.joints) {
+                        largest = largest.max(p.distance(*q));
+                    }
+                }
+            }
+        }
+        println!("Maximum difference across the 252 hand frames was {largest:.8} m");
+        assert!(largest < 0.0001, "fingers deviate by {largest} m");
+        // Capture the actual solved joint transforms for checking the skin against
+        // sphere surfaces. The zero-width grasp and the wide carry share a rig.
+        if let Some(path) = std::env::var_os("QUALIA_HAND_CONTACTS") {
+            let samples = [("live", bind()), ("candidate", candidate())].map(|(label, mut player)| {
+                let poses: Vec<_> = (0..=30)
+                    .map(|i| i as f32 * 0.01)
+                    .chain([0.42, 0.8, 2.7])
+                    .map(|radius| {
+                        let action = if radius == 0. { 2 } else { 3 };
+                        let pivot = player.drive(action, radius, 1., 0., &Wrist::default());
+                        let mut joints = serde_json::Map::new();
+                        for (digit, name) in player.digits.iter().zip(DIGITS) {
+                            let mut rotation = Quat::IDENTITY;
+                            for (i, local) in digit.local.iter().enumerate() {
+                                rotation *= *local;
+                                let world = Mat4::from_rotation_translation(rotation, digit.joints[i]);
+                                joints.insert(format!("{name}_{i}"), serde_json::json!(world.to_cols_array()));
+                            }
+                        }
+                        let center = pivot - player.ball_lift(radius);
+                        serde_json::json!({"radius":radius, "center":center.to_array(), "joints":joints})
+                    })
+                    .collect();
+                serde_json::json!({"hand":label, "poses":poses})
+            });
+            let file = std::fs::File::create_new(path).expect("unused contact capture path");
+            serde_json::to_writer(file, &samples).unwrap();
+        }
     }
 }

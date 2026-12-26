@@ -667,7 +667,7 @@ fn shade_hand(
     use bevy_ferracotta::ferracotta_core::{CoatAppearance, SurfaceTexture};
     let (Some(lib), Some(mut materials)) = (textures, materials) else { return };
     for e in children.iter_descendants(event.entity) {
-        if parts.get(e).is_ok_and(|n| &**n == "Kiln red | burnished slip") {
+        if parts.get(e).is_ok_and(|n| matches!(&**n, "Kiln red | burnished slip" | "Body • Terracotta")) {
             let coat = CoatAppearance { surface: SurfaceTexture::Terracotta, ..default() };
             let mat = bevy_ferracotta::textures::create_surface_material(&coat, &lib, &mut materials);
             commands.entity(e).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(mat));
@@ -684,6 +684,11 @@ fn ready(
     names: Query<&Name>,
 ) {
     for entity in children.iter_descendants(event.entity) {
+        // Ferracotta's GLB wrapper turns its -Z front towards glTF +Z.
+        // The hand solver already operates in the artist's local frame.
+        if names.get(entity).is_ok_and(|n| n.as_str() == "Ferracotta Orientation") {
+            commands.entity(entity).insert(Transform::IDENTITY);
+        }
         // The pointer must remain readable against dark clay and under a
         // pavilion. Keep sunlight and material shading on the fingers.
         commands.entity(entity).insert((crate::terrain_lighting::player_guide_layer(), bevy::light::NotShadowReceiver));

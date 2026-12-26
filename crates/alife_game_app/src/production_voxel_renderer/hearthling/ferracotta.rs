@@ -2,6 +2,8 @@
 use std::sync::Arc;
 pub(in crate::production_voxel_renderer) mod birth;
 pub(in crate::production_voxel_renderer) mod kiln;
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod studio_review;
 use super::*;
 use bevy_ferracotta::{
     ferracotta_core::{AnimationActivity, CreatureBlueprint, CreatureFormId as Form, SpineSdf},
@@ -335,9 +337,7 @@ fn project(
         if next.activity == AnimationActivity::Moving {
             // Run the leg cycle at the distance already travelled by the
             // interpolated game root. Disable the independent preview clock.
-            next.speed = 0.75;
-            next.time_sec = v.motion.stride_phase() * std::f32::consts::TAU / (4.8 + next.speed * 2.4);
-            next.paused = true;
+            set_stride(&mut next, &skin.blueprint, v.motion.stride_phase());
         }
         let (body_offset, body_rotation) = v.body_language.terracotta_pose(
             marker.animation,
@@ -357,9 +357,36 @@ fn project(
     }
 }
 
+fn set_stride(driver: &mut Driver, bp: &CreatureBlueprint, phase: f32) {
+    // Bound legs were captured at unit speed. A procedural step at 0.75
+    // would replay the beginning of that clip before the phase wraps.
+    let period = bp.design.rig.as_ref().and_then(|rig| rig.walk_duration());
+    driver.speed = if period.is_some() { 1. } else { 0.75 };
+    driver.time_sec = phase * period.unwrap_or(std::f32::consts::TAU / (4.8 + driver.speed * 2.4));
+    driver.paused = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_legs_and_live_legs_each_complete_one_stride() {
+        use bevy_ferracotta::ferracotta_core::rig::{self, Change};
+        let mut bp = CreatureBlueprint::preset_kilnivore();
+        let mut driver = Driver::default();
+        set_stride(&mut driver, &bp, 0.5);
+        assert_eq!(driver.speed, 0.75);
+        assert!((driver.time_sec - std::f32::consts::PI / 6.6).abs() < 1e-6);
+        rig::apply(&mut bp, &Change::Bind { body_only: false }).unwrap();
+        let period = bp.design.rig.as_ref().unwrap().walk_duration().unwrap();
+        for step in 0..=24 {
+            let phase = step as f32 / 24.;
+            set_stride(&mut driver, &bp, phase);
+            assert!((driver.time_sec / period - phase).abs() < 1e-6);
+            assert!(driver.paused);
+        }
+    }
 
     #[test]
     fn studio_cards_preserve_forms_and_do_not_renumber_json_libraries() {

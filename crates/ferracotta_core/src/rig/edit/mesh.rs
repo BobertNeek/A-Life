@@ -186,6 +186,40 @@ pub(super) fn primitive(
                 s.triangles.extend([[start + a, start + b, start + c], [start + a, start + c, start + d]]);
             }
         }
+        Primitive::Ring => {
+            // A hollow band around Y. Rounded lips leave two continuous
+            // highlights even on a very short band or an elliptical cuff.
+            const SIDES: u32 = 40;
+            let profile = [
+                (1., -0.30),
+                (1., 0.30),
+                (0.988, 0.34),
+                (0.96, 0.369),
+                (0.92, 0.38),
+                (0.88, 0.38),
+                (0.84, 0.369),
+                (0.812, 0.34),
+                (0.8, 0.30),
+                (0.8, -0.30),
+                (0.812, -0.34),
+                (0.84, -0.369),
+                (0.88, -0.38),
+                (0.92, -0.38),
+                (0.96, -0.369),
+                (0.988, -0.34),
+            ];
+            for (i, (radius, y)) in profile.into_iter().enumerate() {
+                let row = start + i as u32 * SIDES;
+                let next = start + (i as u32 + 1) % profile.len() as u32 * SIDES;
+                for j in 0..SIDES {
+                    let (sin, cos) = (j as f32 * TAU / SIDES as f32).sin_cos();
+                    let p = add(center, scale([radius * cos, y, radius * sin], h));
+                    push(s, r, p, w, CLAY, 0.);
+                    let k = (j + 1) % SIDES;
+                    s.triangles.extend([[row + j, next + j, next + k], [row + j, next + k, row + k]]);
+                }
+            }
+        }
         Primitive::Ball | Primitive::Rod => {
             let rod = shape == Primitive::Rod;
             let rings = if rod { 8 } else { 14 };
@@ -262,6 +296,36 @@ fn loft(s: &mut SourceMesh, r: &mut Rig, profiles: Vec<(V, f32, Weights)>) {
     }
 }
 
+pub(super) fn shell(s: &SourceMesh, seed: usize) -> Result<Vec<bool>, String> {
+    piece_mask(s, &[seed])
+}
+
+/// Mark exactly the connected shells under the selected vertex IDs.
+pub fn piece_mask(s: &SourceMesh, seeds: &[usize]) -> Result<Vec<bool>, String> {
+    let count = s.vertices.len();
+    if seeds.iter().any(|&id| id >= count) {
+        return Err(format!("Shell vertex must be below {count}"));
+    }
+    let mut keep = vec![false; count];
+    let mut neighbors = vec![Vec::new(); count];
+    for &[a, b, c] in &s.triangles {
+        if a.max(b).max(c) as usize >= count {
+            return Err("Surface has an invalid triangle".into());
+        }
+        for (j, k) in [(a, b), (b, c), (c, a)] {
+            neighbors[j as usize].push(k as usize);
+            neighbors[k as usize].push(j as usize);
+        }
+    }
+    let mut stack = seeds.to_vec();
+    while let Some(j) = stack.pop() {
+        if !std::mem::replace(&mut keep[j], true) {
+            stack.extend_from_slice(&neighbors[j]);
+        }
+    }
+    Ok(keep)
+}
+
 // One mask controls both pigment and surface. A bone covers every shell
 // led by that bone. A shell follows connectivity even across joint borders.
 #[allow(clippy::too_many_arguments)]
@@ -285,28 +349,10 @@ pub(super) fn finish(
         Mask::Bone(name) => {
             let id = r.index(name)? as u16;
             for (k, w) in keep.iter_mut().zip(r.skin.iter()) {
-                *k = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)).is_some_and(|v| v.0 == id);
+                *k = w.dominant().is_some_and(|v| v.0 == id);
             }
         }
-        Mask::Shell(seed) => {
-            if *seed >= count {
-                return Err(format!("Shell vertex must be below {count}"));
-            }
-            keep.fill(false);
-            let mut neighbors = vec![Vec::new(); count];
-            for &[a, b, c] in &s.triangles {
-                for (j, k) in [(a, b), (b, c), (c, a)] {
-                    neighbors[j as usize].push(k as usize);
-                    neighbors[k as usize].push(j as usize);
-                }
-            }
-            let mut stack = vec![*seed];
-            while let Some(j) = stack.pop() {
-                if !std::mem::replace(&mut keep[j], true) {
-                    stack.extend_from_slice(&neighbors[j]);
-                }
-            }
-        }
+        Mask::Shell(seed) => keep = shell(s, *seed)?,
         _ => {}
     }
     let picked = if let Some(v) = vertex {

@@ -9,8 +9,9 @@ mod edit;
 mod inherit;
 mod motion;
 mod poses;
-pub use edit::{apply, guide, Change, Mask, Primitive};
+pub use edit::{apply, guide, piece_mask, Change, Mask, Primitive};
 pub(crate) use inherit::inherit;
+pub use inherit::{inheritance, Inheritance};
 pub use motion::Transform;
 pub(crate) use motion::{Clip, Track};
 pub use poses::{PoseClip, PoseKey};
@@ -27,9 +28,35 @@ pub struct Bone {
     pub parent: Option<u16>,
     /// Absolute pivot in the same space as SourceMesh::vertices.
     pub position: V,
+    /// Rest axes in the mesh frame, as XYZ angles in degrees. Zero means
+    /// the original mesh axes. Changing them never moves the rest surface.
+    #[serde(default, skip_serializing_if = "aligned")]
+    pub axes: V,
     /// Local XYZ bend in degrees when the host requests full grip.
     #[serde(default)]
     pub flex: V,
+}
+
+fn aligned(axes: &V) -> bool {
+    *axes == [0.; 3]
+}
+
+impl Bone {
+    pub fn basis(&self) -> Q {
+        quat_from_euler_xyz(self.axes.map(f32::to_radians))
+    }
+
+    // The native skin palette acts on absolute rest points. Express the
+    // local bend in that frame before combining it with parent motion.
+    fn bend(&self, degrees: V) -> Q {
+        let local = quat_from_euler_xyz(degrees.map(f32::to_radians));
+        if aligned(&self.axes) || degrees == [0.; 3] {
+            return local;
+        }
+        let frame = self.basis();
+        let [x, y, z, w] = frame;
+        quat_normalize(quat_mul(quat_mul(frame, local), [-x, -y, -z, w]))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -48,6 +75,10 @@ impl Weights {
     }
     pub fn iter(&self) -> impl Iterator<Item = (u16, f32)> {
         self.joints.into_iter().zip(self.weights).filter(|&(_, w)| w > 0.)
+    }
+    /// The joint and share used by both Studio's surface picker and the finish mask.
+    pub fn dominant(&self) -> Option<(u16, f32)> {
+        self.iter().max_by(|a, b| a.1.total_cmp(&b.1))
     }
     // Retain the four strongest distinct influences. The index breaks ties
     // so a child's document does not depend on platform or traversal order.
@@ -149,7 +180,7 @@ impl Rig {
             }
             if !all_finite(b.position)
                 || b.position.iter().any(|x| x.abs() > 8.)
-                || b.flex.iter().any(|x| !(-180.0..=180.).contains(x))
+                || b.flex.iter().chain(&b.axes).any(|x| !(-180.0..=180.).contains(x))
             {
                 return Err(format!("{} is outside the eight metre workspace or the ±180° bend range", b.name));
             }
@@ -219,6 +250,12 @@ impl Rig {
             h.update(&b.parent.unwrap_or(u16::MAX).to_le_bytes());
             for x in b.position.into_iter().chain(b.flex) {
                 h.update(&x.to_le_bytes());
+            }
+            if !aligned(&b.axes) {
+                h.update(b"rest_axes");
+                for x in b.axes {
+                    h.update(&x.to_le_bytes());
+                }
             }
         }
         if self.procedural {

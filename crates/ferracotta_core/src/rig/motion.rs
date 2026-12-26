@@ -70,6 +70,12 @@ fn sample<const N: usize>(keys: &[[f32; N]], t: f32, default: [f32; N]) -> [f32;
 }
 
 impl Rig {
+    /// Length of the captured walk cycle. Hosts that drive steps by distance
+    /// can advance both the feet and support sampling by the same phase.
+    pub fn walk_duration(&self) -> Option<f32> {
+        self.clips.iter().find(|c| c.walk).map(|c| c.duration)
+    }
+
     pub(crate) fn locals(&self, rest: &[V], activity: AnimationActivity, time: f32, flex: f32) -> Vec<Transform> {
         let mut result: Vec<_> = self
             .bones
@@ -100,7 +106,7 @@ impl Rig {
         }
         if flex > 0. {
             for (r, b) in result.iter_mut().zip(&self.bones) {
-                let bend = quat_from_euler_xyz(b.flex.map(|v| v.to_radians() * flex.min(1.)));
+                let bend = b.bend(b.flex.map(|v| v * flex.min(1.)));
                 r.rotation = quat_normalize(quat_mul(r.rotation, bend));
             }
         }
@@ -159,8 +165,8 @@ impl Rig {
         let clip = self.animations.iter().find(|c| c.name == name)?;
         let order = self.order().ok()?;
         let mut out = self.locals(rest, AnimationActivity::Idle, 0., 0.);
-        for (p, v) in out.iter_mut().zip(clip.sample(time)) {
-            p.rotation = quat_from_euler_xyz(v.map(f32::to_radians));
+        for ((p, v), b) in out.iter_mut().zip(clip.sample(time)).zip(&self.bones) {
+            p.rotation = b.bend(v);
         }
         Some(Self::globalize(rest, &self.bones, &order, out))
     }

@@ -37,6 +37,7 @@ pub(super) enum Gesture {
     Split,
     Extrude,
     Place(Primitive),
+    Reshape,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
@@ -44,6 +45,8 @@ pub(super) enum Field {
     ClipName,
     Seconds,
     Retain,
+    Detail,
+    Softness,
     Stretch(usize),
     Turn(usize),
     Channel(usize),
@@ -64,6 +67,9 @@ pub(super) enum Field {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
     Weld(bool),
+    Fuse(bool),
+    ClearPieces,
+    Orient(bool),
     Transform(usize),
     Mask(Scope),
     Material(Option<SurfaceTexture>),
@@ -79,11 +85,15 @@ pub(super) enum Action {
     Play,
     StepClip(bool),
     StepKey(bool),
+    GoKey(usize),
+    KeyPage(i32),
     Toggle,
     Bind(bool),
     New(Primitive),
     Confirm,
     Cancel,
+    Pick,
+    Focus,
     Select(usize),
     Page(i32),
     Mode(Mode),
@@ -98,6 +108,7 @@ pub(super) enum Action {
     Heat,
     Point,
     Apply,
+    ReplaceClay,
     Center,
 }
 
@@ -112,19 +123,19 @@ pub(super) const PAGE: usize = 6;
 
 pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
     let text = if bp.design.rig.is_none() {
-        "Bind whole form captures the visible parts together.\nBind body only leaves the other parts separate.\nBall, Box and Rod start a fresh form."
+        "Bind whole form captures the visible parts together.\nBind body only leaves the other parts separate.\nBall, Box, Rod and Ring start a fresh form."
     } else {
         match w.mode {
             Mode::Clips=>"Save the current Pose at a time in seconds.\nScrub to preview. Load a key into Pose to edit its joints.\nRecord again to replace the key, or choose a different time.",
             Mode::Finish=>"Choose a material or mix a pigment.\nDrag to brush, or fill one connected shell, a joint or the whole form.\nA bone mask follows its strongest influence on every shell.",
-            Mode::Reduce=>"Choose how much of the mesh to keep.\nSimplifying renumbers points and faces. Undo restores them.",
+            Mode::Reduce=>"Simplify removes triangles. Fuse clay joins overlapping pieces.\nUse high detail for narrow gaps. Both tools renumber points and faces.\nUndo restores the original.",
             Mode::Bones=>"Drag a joint to move its branch, or choose Pivot only.\nBranch adds a joint. Grow clay adds a joint and a sleeve.\nDrag from a parent twice to make two separate tips.\nReparent connects a joint to a different parent.",
-            Mode::Pose=>"Choose X, Y or Z and scroll over a joint to bend it.\nDrag the ring for a continuous turn.\nPreview blends the resting shape into the pose.\nUse Local to isolate a joint or Hide to see the result.",
+            Mode::Pose=>"Choose X, Y or Z and scroll over a joint, or drag the ring.\nBend poses the joint. Set axes turns its frame on the resting model.\nRed, green and blue show X, Y and Z.\nUse Local to isolate a joint or Hide to see the result.",
             Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nWarm areas follow it more than cool ones.\nSet Weight to zero to erase influence.\nChoose One point for individual vertices.",
-            Mode::Mesh=>"Move and Smooth follow the connected surface.\nSplit adds a vertex. Extrude pulls or recesses a face.\nChoose a shape and click to add clay.\nUse the pencils for exact coordinates.",
+            Mode::Mesh=>"Move and Smooth follow the connected surface.\nSplit adds a vertex. Extrude pulls or recesses a face.\nClick a shape to add clay. Reshape moves one connected piece.\nUse Rebuild to join pieces or reduce the triangle count.",
         }
     };
-    format!("Rig\n\n{text}\n\nRight drag to orbit. Middle drag to pan.\nScroll away from joints to zoom.\n\nF1, Esc or click to close")
+    format!("Rig\n\n{text}\n\nPick joint reads the clay without editing it.\nFocus zooms to that joint. Frame fits the whole model.\nRight drag to orbit. Middle drag to pan.\nScroll away from joints to zoom.\n\nF1, Esc or click to close")
 }
 
 pub(super) fn hover_tip(w: &Workspace, bp: &CreatureBlueprint) -> Option<String> {
@@ -132,15 +143,20 @@ pub(super) fn hover_tip(w: &Workspace, bp: &CreatureBlueprint) -> Option<String>
         return None;
     }
     let b = bp.design.rig.as_ref()?.bones.get(w.hover?)?;
-    Some(if w.mode == Mode::Pose {
+    Some(if w.picking {
+        let (_, weight) = bp.design.rig.as_ref()?.skin.get(w.vertex?)?.dominant()?;
+        format!("{}   •   {:.0}%   •   Click to select", b.name, weight * 100.)
+    } else if w.mode == Mode::Pose {
         format!("{}   •   {} {:.1}°   •   Scroll to bend", b.name, ["X", "Y", "Z"][w.axis], b.flex[w.axis])
     } else {
         b.name.clone()
     })
 }
 
-struct InfluencePreview {
+struct MeshPreview {
     selected: usize,
+    reshape: Option<Change>,
+    pieces: Vec<usize>,
     rig: Arc<rig::Rig>,
     source: Arc<ferracotta_core::SourceMesh>,
     view: Arc<CreatureBlueprint>,
@@ -154,11 +170,18 @@ pub(super) struct Workspace {
     pub page: usize,
     pub axis: usize,
     pub visibility: Visibility,
+    pub picking: bool,
+    focus: bool,
     pub weld: bool,
     pub transform: usize,
     pub stretch: [f32; 3],
     pub rotation: [f32; 3],
     pub retain: f32,
+    pub fusing: bool,
+    pub pieces: Vec<usize>,
+    pub orienting: bool,
+    pub detail: u16,
+    pub softness: f32,
     pub channels: [u8; 3],
     pub material: Option<SurfaceTexture>,
     pub tint: bool,
@@ -167,6 +190,7 @@ pub(super) struct Workspace {
     pub flood: bool,
     pub shell: Option<usize>,
     pub clip_name: String,
+    pub key_page: usize,
     pub seconds: f32,
     pub span: f32,
     pub playing: bool,
@@ -192,7 +216,7 @@ pub(super) struct Workspace {
     drag: Option<viewport::Drag>,
     geometry: Option<viewport::Geometry>,
     wheel: Option<(usize, usize, std::time::Duration)>,
-    preview: Option<InfluencePreview>,
+    preview: Option<MeshPreview>,
     restore: Option<(AnimationActivity, bool, f32, f32)>,
 }
 
@@ -206,11 +230,18 @@ impl Default for Workspace {
             page: 0,
             axis: 2,
             visibility: Visibility::All,
-            weld: false,
+            picking: false,
+            focus: false,
+            weld: true,
             transform: 0,
             stretch: [1.; 3],
             rotation: [0.; 3],
             retain: 0.42,
+            fusing: false,
+            pieces: Vec::new(),
+            orienting: false,
+            detail: 80,
+            softness: 0.5,
             channels: [205, 128, 66],
             material: Some(SurfaceTexture::Metal),
             tint: false,
@@ -219,6 +250,7 @@ impl Default for Workspace {
             flood: false,
             shell: None,
             clip_name: String::new(),
+            key_page: 0,
             seconds: 0.,
             span: 1.,
             playing: false,
@@ -257,6 +289,12 @@ impl Workspace {
     pub fn timeline(&self, bp: &CreatureBlueprint) -> f32 {
         self.clip(bp).map_or(1., |c| c.duration().ceil()).max(self.span)
     }
+    fn seek(&mut self, index: usize, seconds: f32) {
+        self.key_page = index / PAGE;
+        self.seconds = seconds;
+        self.preview_clip = true;
+        self.playing = false;
+    }
     fn finish(&self, bp: &CreatureBlueprint, index: usize) -> Option<Change> {
         let mask = match self.scope {
             Scope::Brush => rig::Mask::Brush,
@@ -275,6 +313,8 @@ impl Workspace {
         })
     }
     pub fn cancel(&mut self) {
+        self.picking = false;
+        self.focus = false;
         self.drag = None;
         self.slider = None;
         self.hover = None;
@@ -316,6 +356,7 @@ impl Workspace {
         self.select(bent.or_else(painted).unwrap_or(0));
     }
     pub fn select(&mut self, idx: usize) {
+        self.picking = false;
         self.selected = idx;
         self.page = idx / PAGE;
         self.field = None;
@@ -338,10 +379,12 @@ impl Workspace {
             Field::Stretch(i) => self.stretch[i],
             Field::Turn(i) => self.rotation[i],
             Field::Retain => self.retain,
+            Field::Detail => self.detail as f32,
+            Field::Softness => self.softness,
             Field::Seconds => self.seconds,
             Field::Channel(i) => self.channels[i] as f32,
             Field::Pivot(i) => bone()?.position[i],
-            Field::Bend(i) => bone()?.flex[i],
+            Field::Bend(i) => self.angles(bone()?)[i],
             Field::VertexId => self.last.unwrap_or(0) as f32,
             Field::FaceId => self.last_face.unwrap_or(0) as f32,
             Field::Vertex(i) => bp.design.source.as_ref()?.vertices.get(self.last.unwrap_or(0))?[i],
@@ -359,6 +402,7 @@ impl Workspace {
             Field::Bend(_) | Field::Turn(_) => (-180., 180.),
             Field::Channel(_) => (0., 255.),
             Field::Retain => (0.05, 0.95),
+            Field::Detail => (24., 192.),
             Field::Seconds => (0., 60.),
             Field::Stretch(_) => (0.05, 8.),
             Field::Pivot(_) | Field::Vertex(_) | Field::Center(_) => (-8., 8.),
@@ -372,24 +416,63 @@ impl Workspace {
     pub fn fraction(field: Field, value: f32) -> f32 {
         let (a, b) = Self::range(field);
         let v = ((value - a) / (b - a)).clamp(0., 1.);
-        if matches!(field, Field::Radius | Field::Size) {
-            v.sqrt()
-        } else {
-            v
+        match field {
+            Field::Radius | Field::Size => v.sqrt(),
+            Field::Center(_) => 0.5 + 0.5 * (2. * v - 1.).cbrt(),
+            Field::Stretch(_) => (value.clamp(a, b) / a).ln() / (b / a).ln(),
+            _ => v,
         }
     }
     pub fn measure(field: Field, t: f32) -> f32 {
         let (a, b) = Self::range(field);
         let t = t.clamp(0., 1.);
-        let v = a + (b - a) * if matches!(field, Field::Radius | Field::Size) { t * t } else { t };
-        let scale = if matches!(field, Field::Bend(_)) { 1. } else { 1000. };
+        let v = match field {
+            Field::Radius | Field::Size => a + (b - a) * t * t,
+            Field::Center(_) => b * (2. * t - 1.).powi(3),
+            Field::Stretch(_) => a * (b / a).powf(t),
+            _ => a + (b - a) * t,
+        };
+        let scale = if matches!(field, Field::Bend(_) | Field::Detail) { 1. } else { 1000. };
         (v * scale).round() / scale
     }
 
-    // A viewport-only copy. Its pigment is never put into the form bank,
-    // undo snapshots, exports, or the game's accepted result.
-    fn heatmap(&mut self, bp: &CreatureBlueprint) {
-        if self.mode != Mode::Weights || !self.heat {
+    fn angles(&self, bone: &rig::Bone) -> [f32; 3] {
+        if self.orienting {
+            bone.axes
+        } else {
+            bone.flex
+        }
+    }
+    fn turn(&self, bone: String, degrees: [f32; 3]) -> Change {
+        if self.orienting {
+            Change::Orient { bone, degrees }
+        } else {
+            Change::Flex { bone, degrees }
+        }
+    }
+    fn reshape(&self) -> Option<Change> {
+        Some(Change::Reshape {
+            vertex: self.last?,
+            offset: self.shape_center,
+            scale: self.stretch,
+            rotation: self.rotation,
+        })
+    }
+
+    // Keep pending shape transforms and the weight overlay out of history,
+    // the form bank, exports and the game's accepted result.
+    fn update_preview(&mut self, bp: &CreatureBlueprint) {
+        let reshape = if self.mode == Mode::Mesh && self.gesture == Gesture::Reshape { self.reshape() } else { None };
+        if self.mode != Mode::Reduce
+            || !self.fusing
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|p| !bp.design.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, &p.source)))
+        {
+            self.pieces.clear();
+        }
+        if self.pieces.is_empty() && reshape.is_none() && (self.mode != Mode::Weights || !self.heat) {
             self.preview = None;
             return;
         }
@@ -399,6 +482,8 @@ impl Workspace {
         };
         if self.preview.as_ref().is_some_and(|p| {
             p.selected == self.selected
+                && p.reshape == reshape
+                && p.pieces == self.pieces
                 && Arc::ptr_eq(rig, &p.rig)
                 && Arc::ptr_eq(source, &p.source)
                 && p.view.core == bp.core
@@ -408,6 +493,17 @@ impl Workspace {
         }
         let mut v = bp.clone();
         v.variants = None;
+        if let Some(change) = &reshape {
+            self.preview = rig::apply(&mut v, change).ok().map(|_| MeshPreview {
+                selected: self.selected,
+                reshape,
+                pieces: Vec::new(),
+                rig: rig.clone(),
+                source: source.clone(),
+                view: Arc::new(v),
+            });
+            return;
+        }
         v.design.clear_paint();
         v.design.style = default();
         v.coat = CoatAppearance {
@@ -422,8 +518,19 @@ impl Workspace {
             ..default()
         };
         let mesh = Arc::make_mut(v.design.source.as_mut().unwrap());
-        for (rgb, skin) in mesh.colors.iter_mut().zip(rig.skin.iter()) {
-            *rgb = heat_color(skin.influence(self.selected as u16));
+        if !self.pieces.is_empty() {
+            let Ok(mask) = rig::piece_mask(mesh, &self.pieces) else {
+                self.pieces.clear();
+                self.preview = None;
+                return;
+            };
+            for (rgb, selected) in mesh.colors.iter_mut().zip(mask) {
+                *rgb = if selected { [255, 172, 71] } else { [105, 124, 142] };
+            }
+        } else {
+            for (rgb, skin) in mesh.colors.iter_mut().zip(rig.skin.iter()) {
+                *rgb = heat_color(skin.influence(self.selected as u16));
+            }
         }
         if !rig.surfaces.is_empty() {
             Arc::make_mut(v.design.rig.as_mut().unwrap()).surfaces = Arc::default();
@@ -431,8 +538,10 @@ impl Workspace {
         if !rig.emission.is_empty() {
             Arc::make_mut(v.design.rig.as_mut().unwrap()).emission = Arc::default();
         }
-        self.preview = Some(InfluencePreview {
+        self.preview = Some(MeshPreview {
             selected: self.selected,
+            reshape: None,
+            pieces: self.pieces.clone(),
             rig: rig.clone(),
             source: source.clone(),
             view: Arc::new(v),
@@ -495,6 +604,8 @@ pub(super) fn change_field(
         Field::Stretch(i) => w.stretch[i] = value,
         Field::Turn(i) => w.rotation[i] = value,
         Field::Retain => w.retain = value,
+        Field::Detail => w.detail = value.round() as u16,
+        Field::Softness => w.softness = value,
         Field::Channel(i) => {
             w.channels[i] = value.round() as u8;
             w.tint = true;
@@ -540,9 +651,9 @@ pub(super) fn change_field(
             };
             let edit = if matches!(field, Field::Bend(_)) {
                 w.axis = i;
-                let mut degrees = bone.flex;
+                let mut degrees = w.angles(bone);
                 degrees[i] = value;
-                Change::Flex { bone: bone.name.clone(), degrees }
+                w.turn(bone.name.clone(), degrees)
             } else {
                 let mut position = bone.position;
                 position[i] = value;
@@ -600,12 +711,20 @@ pub(super) fn action(
     if !w.open {
         return;
     }
+    let was_picking = w.picking;
     w.cancel();
     let rig = bp.blueprint.design.rig.as_deref();
     let bone = rig.and_then(|r| r.bones.get(w.selected));
     let mut edit = None;
     match a {
         Action::Toggle | Action::Slide(_) => {}
+        Action::Pick => {
+            w.picking = !was_picking;
+            if w.gesture == Gesture::Reparent {
+                w.gesture = Gesture::Move;
+            }
+        }
+        Action::Focus => w.focus = true,
         Action::Bind(body_only) => w.prompt = Some(Change::Bind { body_only }),
         Action::New(shape) => w.prompt = Some(Change::New { shape }),
         Action::Cancel => {
@@ -617,7 +736,11 @@ pub(super) fn action(
             if let Some(pending) = w.prompt.take() {
                 edit = Some(pending);
                 w.select(0);
-                w.mode = if matches!(edit, Some(Change::Reduce { .. })) { Mode::Mesh } else { Mode::Bones };
+                w.mode = if matches!(edit, Some(Change::Reduce { .. } | Change::Fuse { .. } | Change::Shape { .. })) {
+                    Mode::Mesh
+                } else {
+                    Mode::Bones
+                };
                 w.last_face = None;
                 w.shell = None;
                 w.gesture = Gesture::Move;
@@ -635,6 +758,7 @@ pub(super) fn action(
                         return;
                     }
                     if w.clip_name != name {
+                        w.key_page = 0;
                         w.seconds = 0.;
                         w.span = 1.;
                     }
@@ -656,6 +780,7 @@ pub(super) fn action(
         }
         Action::Mode(mode) => {
             w.mode = mode;
+            w.orienting = false;
             w.playing = false;
             w.preview_clip = false;
             if mode == Mode::Clips && w.clip_name.is_empty() {
@@ -668,6 +793,12 @@ pub(super) fn action(
             driver.grip = if mode == Mode::Pose { w.grip } else { 0. };
         }
         Action::Weld(weld) => w.weld = weld,
+        Action::Fuse(fusing) => w.fusing = fusing,
+        Action::ClearPieces => w.pieces.clear(),
+        Action::Orient(orienting) => {
+            w.orienting = orienting;
+            driver.grip = if orienting { 0. } else { w.grip };
+        }
         Action::Transform(i) => w.transform = i,
         Action::Mask(scope) => {
             w.scope = scope;
@@ -707,8 +838,9 @@ pub(super) fn action(
             w.playing = false;
         }
         Action::Extend => {
-            w.span = (w.timeline(&bp.blueprint) + 1.).min(60.);
-            w.seconds = w.span;
+            let last = w.clip(&bp.blueprint).and_then(|c| c.keys.last()).map_or(0., |k| k.time);
+            w.seconds = (w.seconds.max(last) + 1.).min(60.);
+            w.span = w.span.max(w.seconds.ceil());
             w.playing = false;
             w.preview_clip = false;
         }
@@ -729,23 +861,31 @@ pub(super) fn action(
                 let index =
                     i.map_or(0, |i| if next { (i + 1) % clips.len() } else { (i + clips.len() - 1) % clips.len() });
                 w.clip_name = clips[index].name.clone();
+                w.key_page = 0;
                 w.span = 1.;
                 w.seconds = 0.;
                 w.preview_clip = true;
                 w.playing = false;
             }
         }
+        Action::KeyPage(delta) => {
+            let count = w.clip(&bp.blueprint).map_or(0, |c| c.keys.len());
+            w.key_page = w.key_page.saturating_add_signed(delta as isize).min(count.saturating_sub(1) / PAGE);
+        }
+        Action::GoKey(i) => {
+            if let Some(k) = w.clip(&bp.blueprint).and_then(|c| c.keys.get(i)) {
+                w.seek(i, k.time);
+            }
+        }
         Action::StepKey(next) => {
             if let Some(c) = w.clip(&bp.blueprint) {
                 let key = if next {
-                    c.keys.iter().find(|k| k.time > w.seconds).or(c.keys.first())
+                    c.keys.iter().position(|k| k.time > w.seconds).unwrap_or(0)
                 } else {
-                    c.keys.iter().rev().find(|k| k.time < w.seconds).or(c.keys.last())
+                    c.keys.iter().rposition(|k| k.time < w.seconds).unwrap_or(c.keys.len().saturating_sub(1))
                 };
-                if let Some(k) = key {
-                    w.seconds = k.time;
-                    w.preview_clip = true;
-                    w.playing = false;
+                if let Some(k) = c.keys.get(key) {
+                    w.seek(key, k.time);
                 }
             }
         }
@@ -775,8 +915,18 @@ pub(super) fn action(
         Action::Show(visibility) => w.visibility = visibility,
         Action::Carry(carry) => w.carry = carry,
         Action::Gesture(op) => {
+            if op == Gesture::Reshape {
+                w.last = None;
+                w.shape_center = [0.; 3];
+                w.stretch = [1.; 3];
+                w.rotation = [0.; 3];
+                w.transform = 1;
+            }
             if matches!(op, Gesture::Place(_)) && !matches!(w.gesture, Gesture::Place(_)) {
                 w.shape_center = bone.map_or([0.; 3], |b| b.position);
+                w.stretch = [1.; 3];
+                w.rotation = [0.; 3];
+                w.transform = 0;
             }
             if w.visibility == Visibility::Hidden && w.mode == Mode::Bones {
                 w.visibility = Visibility::All;
@@ -814,21 +964,28 @@ pub(super) fn action(
         }
         Action::Reset => {
             if let Some(b) = bone {
-                edit = Some(Change::Flex { bone: b.name.clone(), degrees: [0.; 3] });
+                edit = Some(w.turn(b.name.clone(), [0.; 3]));
             }
         }
         Action::Heat => w.heat = !w.heat,
         Action::Point => w.point = !w.point,
-        Action::Center => {
+        Action::Center | Action::ReplaceClay => {
             if let (Some(b), Gesture::Place(shape)) = (bone, w.gesture) {
-                edit = Some(Change::Shape {
+                let replace = a == Action::ReplaceClay;
+                let change = Change::Shape {
                     shape,
                     bone: b.name.clone(),
-                    center: b.position,
+                    replace,
+                    center: if replace { w.shape_center } else { b.position },
                     size: w.size,
                     scale: w.stretch,
                     rotation: w.rotation,
-                });
+                };
+                if replace {
+                    w.prompt = Some(change);
+                } else {
+                    edit = Some(change);
+                }
             }
         }
         Action::Apply => {
@@ -836,7 +993,11 @@ pub(super) fn action(
             let face = w.last_face.unwrap_or(0);
             edit = match (w.mode, w.gesture) {
                 (Mode::Reduce, _) => {
-                    w.prompt = Some(Change::Reduce { fraction: w.retain });
+                    w.prompt = Some(if w.fusing {
+                        Change::Fuse { detail: w.detail, smooth: w.softness, pieces: w.pieces.clone() }
+                    } else {
+                        Change::Reduce { fraction: w.retain }
+                    });
                     None
                 }
                 (Mode::Finish, _) => w.finish(&bp.blueprint, vertex),
@@ -846,8 +1007,15 @@ pub(super) fn action(
                 (_, Gesture::Smooth) => Some(Change::Smooth { vertex, radius: w.brush(), strength: w.strength }),
                 (_, Gesture::Split) => Some(Change::Split { face }),
                 (_, Gesture::Extrude) => Some(Change::Extrude { face, distance: w.extrusion }),
+                (_, Gesture::Reshape) => {
+                    if w.last.is_none() {
+                        t.notice = Some("Click a piece of clay first".into());
+                    }
+                    w.reshape()
+                }
                 (_, Gesture::Place(shape)) => bone.map(|b| Change::Shape {
                     shape,
+                    replace: false,
                     bone: b.name.clone(),
                     center: w.shape_center,
                     size: w.size,
@@ -859,7 +1027,20 @@ pub(super) fn action(
         }
     }
     if let Some(change) = edit {
-        commit(t, history, bp, change, true);
+        let reshape = matches!(change, Change::Reshape { .. });
+        if !commit(t, history, bp, change, true) {
+            return;
+        }
+        if reshape {
+            t.rig.gesture = Gesture::Move;
+            t.rig.preview = None;
+        }
+        if matches!(a, Action::Record | Action::EraseKey) {
+            let w = &mut t.rig;
+            w.key_page = w.clip(&bp.blueprint).map_or(0, |c| {
+                c.keys.partition_point(|k| k.time < w.seconds).min(c.keys.len().saturating_sub(1)) / PAGE
+            });
+        }
     }
 }
 
@@ -867,6 +1048,7 @@ pub(super) fn update(
     mut state: ResMut<StudioState>,
     mut commands: Commands,
     clock: Option<Res<Time>>,
+    mut orbit: ResMut<StudioOrbitCamera>,
     mut subject: Query<
         (Entity, &CreatureBlueprintComponent, &mut CreatureAnimationDriver, Option<&crate::runtime::RigPlayback>),
         With<StudioCreatureRoot>,
@@ -927,12 +1109,16 @@ pub(super) fn update(
         w.mode = Mode::Bones;
     }
     w.page = w.page.min(n.saturating_sub(1) / PAGE);
-    w.heatmap(&bp.blueprint);
+    w.update_preview(&bp.blueprint);
     driver.activity = AnimationActivity::Idle;
     driver.paused = true;
     driver.grip = match w.mode {
         Mode::Clips => 1.,
-        Mode::Pose => w.grip,
+        Mode::Pose if !w.orienting => w.grip,
         _ => 0.,
     };
+    if std::mem::take(&mut w.focus) && viewport::focus(&bp.blueprint, &driver, w.selected, &mut orbit) {
+        state.tools.frame = false;
+        state.tools.manual_view = true;
+    }
 }

@@ -12,6 +12,7 @@ const U16: u32 = 5123;
 const U32: u32 = 5125;
 const ARRAY_BUFFER: u32 = 34962;
 const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+const ALIGNED: [f32; 4] = [0., 0., 0., 1.];
 type V = [f32; 3];
 
 #[derive(Default)]
@@ -53,6 +54,7 @@ struct Scene {
     bin: Buffers,
     bones: Vec<Value>,
     bind: Vec<V>,
+    axes: Vec<[f32; 4]>,
     parents: Vec<Option<usize>>,
     pieces: Vec<Value>,
     materials: Vec<Value>,
@@ -70,6 +72,19 @@ fn linear(c: f32) -> f32 {
 }
 
 impl Scene {
+    fn parent_inverse(&self, i: usize) -> [f32; 4] {
+        self.parents[i].map_or(ALIGNED, |p| inverse(self.axes[p]))
+    }
+
+    fn local_rotation(&self, i: usize, rotation: [f32; 4]) -> [f32; 4] {
+        let parent = self.parent_inverse(i);
+        if parent == ALIGNED && self.axes[i] == ALIGNED {
+            rotation
+        } else {
+            quat_normalize(quat_mul(parent, quat_mul(rotation, self.axes[i])))
+        }
+    }
+
     fn joint(&mut self, name: String, point: V, parent: Option<usize>) -> usize {
         let index = self.bind.len();
         if let Some((_, rig)) = &mut self.capture {
@@ -77,6 +92,7 @@ impl Scene {
                 name: name.clone(),
                 parent: parent.map(|p| p as u16),
                 position: point,
+                axes: [0.; 3],
                 flex: [0.; 3],
             });
         }
@@ -92,6 +108,7 @@ impl Scene {
         };
         self.bones.push(json!({"name":name,"translation":local}));
         self.bind.push(point);
+        self.axes.push(ALIGNED);
         self.parents.push(parent);
         index
     }
@@ -235,6 +252,18 @@ impl Scene {
     }
 
     fn encode(mut self, name: &str, clips: Vec<Value>) -> Result<Vec<u8>, String> {
+        // glTF stores joint translations in the parent's frame. Build the
+        // inverse bind from the same absolute axes used by the native palette.
+        for (i, &axes) in self.axes.iter().enumerate() {
+            let parent = self.parent_inverse(i);
+            if parent != ALIGNED {
+                let pivot = self.bind[self.parents[i].unwrap()];
+                self.bones[i]["translation"] = json!(quat_rotate(parent, sub(self.bind[i], pivot)));
+            }
+            if axes != ALIGNED || parent != ALIGNED {
+                self.bones[i]["rotation"] = json!(self.local_rotation(i, ALIGNED));
+            }
+        }
         let mut nodes = self.bones;
         // Ferracotta looks down -Z. Align the whole rig to +Z for glTF and
         // Blender's front view (-Y). Keep skinned meshes at scene level.
@@ -248,7 +277,15 @@ impl Scene {
         let ibm = self
             .bind
             .iter()
-            .map(|&[x, y, z]| [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -x, -y, -z, 1.])
+            .zip(self.axes)
+            .map(|(&pivot, axes)| {
+                let inv = inverse(axes);
+                let [x, y, z] = quat_rotate(inv, [1., 0., 0.]);
+                let [a, b, c] = quat_rotate(inv, [0., 1., 0.]);
+                let [u, v, w] = quat_rotate(inv, [0., 0., 1.]);
+                let [px, py, pz] = quat_rotate(inv, pivot);
+                [x, y, z, 0., a, b, c, 0., u, v, w, 0., -px, -py, -pz, 1.]
+            })
             .collect::<Vec<[f32; 16]>>();
         let inv = self.bin.floats(&ibm, "MAT4");
         let mut root = json!({"asset":{"version":"2.0","generator":"Ferracotta"},"scene":0,"scenes":[{"name":name,"nodes":roots}],
@@ -353,6 +390,7 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
         for j in rig.order()? {
             let bone = &rig.bones[j];
             authored[j] = scene.joint(bone.name.clone(), rest[j], bone.parent.map(|p| authored[p as usize]));
+            scene.axes[authored[j]] = bone.basis();
         }
         authored[0]
     } else {
@@ -565,8 +603,9 @@ fn encode_pose(scene: &mut Scene, bones: &[usize], clip: &rig::PoseClip) -> Valu
     }
     let mut tracks = vec![Vec::<[f32; 4]>::new(); bones.len()];
     for &time in &times {
-        for (track, angle) in tracks.iter_mut().zip(clip.sample(time)) {
-            let mut q = quat_from_euler_xyz(angle.map(f32::to_radians));
+        for ((track, angle), &id) in tracks.iter_mut().zip(clip.sample(time)).zip(bones) {
+            let delta = quat_from_euler_xyz(angle.map(f32::to_radians));
+            let mut q = quat_normalize(quat_mul(scene.local_rotation(id, ALIGNED), delta));
             if track.last().is_some_and(|v| v.iter().zip(q).map(|(x, y)| x * y).sum::<f32>() < 0.) {
                 q = q.map(|v| -v);
             }
@@ -689,14 +728,23 @@ impl Motion<'_> {
             channels.push(json!({"sampler":samplers.len(),"target":{"node":i,"path":path}}));
             samplers.push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
         };
-        for (i, keys) in positions.iter().enumerate() {
+        for (i, keys) in positions.iter_mut().enumerate() {
             if !keys.is_empty() {
+                let parent = scene.parent_inverse(i);
+                if parent != ALIGNED {
+                    for p in keys.iter_mut() {
+                        *p = quat_rotate(parent, *p);
+                    }
+                }
                 push(i, "translation", scene.bin.floats(keys, "VEC3"));
             }
         }
         for (i, keys) in rotations.iter_mut().enumerate() {
             if keys.is_empty() {
                 continue;
+            }
+            for q in keys.iter_mut() {
+                *q = scene.local_rotation(i, *q);
             }
             for j in 1..keys.len() {
                 let dot: f32 = keys[j - 1].iter().zip(keys[j]).map(|(a, b)| *a * b).sum();

@@ -352,8 +352,19 @@ pub(super) fn apply(
             };
             history.push(bp.blueprint.clone());
             state.breed_counter = state.breed_counter.wrapping_add(1);
-            let child =
-                crossover_and_mutate(a, b, state.breed_counter.wrapping_mul(0x9e3779b9), BreedingConfig::default());
+            let seed = state.breed_counter.wrapping_mul(0x9e3779b9);
+            let child = ferracotta_core::genetics::crossover_family(a, b, seed, BreedingConfig::default());
+            use ferracotta_core::rig::{inheritance, Inheritance};
+            t.notice = inheritance(a, b).map(|kind| match kind {
+                Inheritance::Single => "One parent supplied the custom joints and clay.".into(),
+                Inheritance::Compatible => {
+                    "Blended both shapes and joints. Finishes and clips come from one parent.".into()
+                }
+                Inheritance::Shared { joints } => {
+                    format!("One parent's shape. Shared bends at {joints} joints and colour where the clay matches.")
+                }
+                Inheritance::Distinct => "Different anatomy. One parent supplied the shape, joints and clips.".into(),
+            });
             bank.load_from_blueprint(child);
             bp.blueprint = bank.female.clone();
             bp.mark_dirty();

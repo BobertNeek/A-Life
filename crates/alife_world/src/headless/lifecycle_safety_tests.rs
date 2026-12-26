@@ -8,6 +8,8 @@ use alife_core::{Blake3Digest, BrainScaleTier, FoundationWeightAsset};
 use ferracotta_core::CreatureBlueprint;
 use std::sync::Arc;
 
+mod studio_family;
+
 fn island_game(seed: u64, founders: u16) -> crate::CanonicalNewGame {
     let config = CanonicalNewGameConfig::phase3(seed, founders).unwrap();
     let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
@@ -83,6 +85,71 @@ fn studio_rig_survives_firing_save_and_a_second_generation_without_genome_edits(
         assert_eq!(rig.bones[1].parent, Some(0));
         assert!(rig.bones[1].flex[2] > 30. && rig.bones[1].flex[2] < 80.);
         assert_eq!(rig.skin.len(), age.design.source.as_ref().unwrap().vertices.len());
+    }
+
+    // One parent grows a second, welded branch. The inherited surface must
+    // stay whole, but the shared fin can still inherit its bend and pigment.
+    let mut different = (*world.dressing_mut().clay_forms[&2]).clone();
+    apply(
+        &mut different,
+        &Change::Add {
+            name: "Spur".into(),
+            parent: "Root".into(),
+            position: [-0.71, 0.8, 0.],
+            grow: true,
+            weld: true,
+            radius: 0.08,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut different,
+        &Change::Finish {
+            mask: ferracotta_core::rig::Mask::Bone("Fin".into()),
+            vertex: None,
+            radius: None,
+            surface: Some(ferracotta_core::SurfaceTexture::Metal),
+            rgb: Some([40, 170, 205]),
+            strength: 1.,
+        },
+    )
+    .unwrap();
+    different.auto_generate_variants();
+    apply(
+        &mut different.variants.as_mut().unwrap().baby,
+        &Change::Flex { bone: "Fin".into(), degrees: [0., 0., -60.] },
+    )
+    .unwrap();
+    world.dressing_mut().clay_forms.insert(2, Arc::new(different.clone()));
+    let crossed = world.lay_island_egg(at, habitat, genome.clone(), None, 0.).unwrap();
+    world.inherit_clay_form(crossed, child, OrganismId(2));
+    let state = serde_json::to_vec(&world.save_state()).unwrap();
+    let mut world = HeadlessWorld::from_save_state(&serde_json::from_slice(&state).unwrap()).unwrap();
+    let egg = &world.dressing_mut().eggs[&crossed.raw()];
+    assert_eq!(egg.genome, genome);
+    let offspring = egg.form.as_deref().unwrap();
+    offspring.validate().unwrap();
+    let donor = if offspring.design.rig.as_ref().unwrap().bones.len() == 3 { &different } else { &form };
+    let stages = offspring.variants.as_ref().unwrap();
+    for (age, baby) in [
+        (offspring, false),
+        (&stages.baby, true),
+        (&stages.elder, false),
+        (&stages.pregnant, false),
+        (&stages.male, false),
+    ] {
+        let rig = age.design.rig.as_ref().unwrap();
+        let mesh = age.design.source.as_ref().unwrap();
+        assert_eq!(rig.skin, donor.design.rig.as_ref().unwrap().skin);
+        assert_eq!(mesh.triangles, donor.design.source.as_ref().unwrap().triangles);
+        let z = rig.bones[1].flex[2];
+        assert!(if baby { z > -60. && z < 30. } else { z > 30. && z < 80. });
+        assert!(mesh
+            .colors
+            .iter()
+            .zip(rig.skin.iter())
+            .any(|(rgb, w)| w.influence(1) > 0.99 && rgb[0] > 40 && rgb[0] < 170));
+        assert_eq!(rig.animations[0].name, "Sway");
     }
 }
 

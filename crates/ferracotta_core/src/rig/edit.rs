@@ -4,7 +4,9 @@ use crate::{BodyCore, BodyDesign, CoatAppearance, CoatPattern, CreatureBlueprint
 use serde_json::{json, Value};
 use std::sync::Arc;
 mod bridge;
+mod fuse;
 mod mesh;
+pub use mesh::piece_mask;
 mod reduce;
 fn unit_scale() -> V {
     [1.; 3]
@@ -24,6 +26,7 @@ pub enum Primitive {
     Box,
     Ball,
     Rod,
+    Ring,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -39,12 +42,30 @@ pub enum Change {
     Shape {
         shape: Primitive,
         bone: String,
+        #[serde(default)]
+        replace: bool,
         center: V,
         size: f32,
         #[serde(default = "unit_scale")]
         scale: V,
         #[serde(default)]
         rotation: V,
+    },
+    Reshape {
+        vertex: usize,
+        #[serde(default)]
+        offset: V,
+        #[serde(default = "unit_scale")]
+        scale: V,
+        #[serde(default)]
+        rotation: V,
+    },
+    Fuse {
+        detail: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pieces: Vec<usize>,
+        #[serde(default)]
+        smooth: f32,
     },
     Add {
         name: String,
@@ -73,6 +94,10 @@ pub enum Change {
     },
     Remove {
         bone: String,
+    },
+    Orient {
+        bone: String,
+        degrees: V,
     },
     Flex {
         bone: String,
@@ -149,11 +174,13 @@ pub fn guide() -> Value {
         "format":{"op":"rig","edit":{"op":"bind"}},
         "space":"Bind coordinates in metres, Y up. All vertex and triangle IDs are zero based. Use the current form's source.vertices and source.triangles. A radius of zero targets one vertex.",
         "max_bones": MAX_BONES,
-        "shapes":["box","ball","rod"],
+        "shapes":["box","ball","rod","ring"],
         "edit":{
             "bind":"body_only? false captures the whole form and Walk/Greet. True keeps procedural attachments separate.",
             "new":"shape. Replace this form with one primitive and a Root joint.",
-            "shape":"shape, bone, center [x,y,z], size 0.01..2 m, optional scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180",
+            "shape":"shape, bone, center [x,y,z], size 0.01..2 m, optional scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180. replace? true starts new clay on the existing skeleton, preserving motion but clearing the old surface and skin.",
+            "reshape":"vertex on the connected piece. Optional offset [x,y,z] in metres, scale [x,y,z] 0.05..8 and rotation [x,y,z] in degrees ±180 around its bounds centre. Pivots stay fixed.",
+            "fuse":"detail 24..192 samples along the longest side, smooth? 0..1. Optional pieces: one vertex ID per connected piece to fuse. Omit for the whole form. Transfers joint weights and paint. Small features may disappear. Reinspect point and face IDs.",
             "reduce":"fraction 0.05..0.95 of triangles to retain. Protected edges may limit reduction. Reinspect vertex IDs afterwards.",
             "finish":"mask is brush, all, {bone: name} or {shell: vertex}. Optional vertex and radius 0..2 limit paint to a brush. Set surface, rgb [r,g,b] or both. Neither resets the material. Strength 0..1 blends pigment.",
             "key":"name, time (0..60 seconds). Store current Flex angles as a pose key. Repeat with another time or name.",
@@ -164,7 +191,8 @@ pub fn guide() -> Value {
             "parent":"bone, parent. Keep rest positions.",
             "rename":"bone, name",
             "remove":"bone. Children and weights return to its parent.",
-            "flex":"bone, degrees [x,y,z] in ±180 at full grip",
+            "orient":"bone, degrees [x,y,z] in ±180. Turn this joint's local axes in the resting mesh. Changes how bends and keys move the clay without moving the pivot.",
+            "flex":"bone, degrees [x,y,z] about the joint axes in ±180 at full grip",
             "sculpt":"vertex, delta [x,y,z], radius? 0..2",
             "smooth":"vertex, strength 0..1, radius? 0..2",
             "weight":"vertex, bone, value 0..1, radius? 0..2. Pin this influence, rebalance the others.",
@@ -201,6 +229,21 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
     match change {
         Bind { .. } | New { .. } => unreachable!(),
         Reduce { fraction } => reduce::reduce(Arc::make_mut(src), Arc::make_mut(rig), *fraction)?,
+        Fuse { detail, smooth, pieces } => {
+            fuse::join(Arc::make_mut(src), Arc::make_mut(rig), *detail, *smooth, pieces)?
+        }
+        Reshape { vertex, offset, scale: stretch, rotation } => {
+            let selection = mesh::shell(src, *vertex)?;
+            let (lo, hi) =
+                fuse::bounds(src.vertices.iter().zip(&selection).filter_map(|(&p, &keep)| keep.then_some(p)));
+            let center = scale(add(lo, hi), 0.5);
+            let turn = shape_rotation(*stretch, *rotation)?;
+            for (v, keep) in Arc::make_mut(src).vertices.iter_mut().zip(selection) {
+                if keep {
+                    *v = add(add(center, *offset), quat_rotate(turn, mul_elem(sub(*v, center), *stretch)));
+                }
+            }
+        }
         Finish { mask, vertex, radius, surface, rgb, strength } => {
             return mesh::finish(
                 Arc::make_mut(src),
@@ -217,18 +260,26 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
             return Arc::make_mut(rig).key(name, *time, matches!(change, DeleteKey { .. }))
         }
         Recall { name, time } => return Arc::make_mut(rig).apply_pose(name, *time),
-        Shape { shape, bone, center, size, scale: stretch, rotation } => {
-            if !stretch.iter().all(|x| (0.05..=8.).contains(x)) || !rotation.iter().all(|x| (-180.0..=180.).contains(x))
-            {
-                return Err("Shape scale must be 0.05–8 and rotation ±180 degrees on each axis".into());
+        Shape { shape, bone, replace, center, size, scale: stretch, rotation } => {
+            let turn = shape_rotation(*stretch, *rotation)?;
+            let id = rig.index(bone)? as u16;
+            if *replace {
+                *src = Arc::new(SourceMesh {
+                    rest: src.rest.clone(),
+                    vertices: Vec::new(),
+                    triangles: Vec::new(),
+                    colors: Vec::new(),
+                    contacts: Vec::new(),
+                });
+                let r = Arc::make_mut(rig);
+                r.skin = Arc::default();
+                r.surfaces = Arc::default();
+                r.emission = Arc::default();
             }
             let first = src.vertices.len();
-            let id = rig.index(bone)? as u16;
             mesh::primitive(Arc::make_mut(src), Arc::make_mut(rig), *shape, id, *center, *size)?;
-            let turn = quat_from_euler_xyz(rotation.map(f32::to_radians));
             for p in &mut Arc::make_mut(src).vertices[first..] {
-                let offset = sub(*p, *center);
-                *p = add(*center, quat_rotate(turn, std::array::from_fn(|i| offset[i] * stretch[i])));
+                *p = add(*center, quat_rotate(turn, mul_elem(sub(*p, *center), *stretch)));
             }
         }
         Add { name, parent, position, radius, grow, weld } => {
@@ -244,7 +295,13 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
             if !(0.0..=2.).contains(radius) || !all_finite(*position) {
                 return Err("Use a finite pivot and radius from 0 to 2 m".into());
             }
-            r.bones.push(Bone { name: name.clone(), parent: Some(parent), position: *position, flex: [0.; 3] });
+            r.bones.push(Bone {
+                name: name.clone(),
+                parent: Some(parent),
+                position: *position,
+                axes: [0.; 3],
+                flex: [0.; 3],
+            });
             for key in r.animations.iter_mut().flat_map(|c| &mut c.keys) {
                 key.angles.push([0.; 3]);
             }
@@ -320,6 +377,10 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
                 b.parent = b.parent.map(remap);
             }
         }
+        Orient { bone, degrees } => {
+            let i = rig.index(bone)?;
+            Arc::make_mut(rig).bones[i].axes = *degrees;
+        }
         Flex { bone, degrees } => {
             let i = rig.index(bone)?;
             Arc::make_mut(rig).bones[i].flex = *degrees;
@@ -359,6 +420,8 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
     if matches!(
         change,
         Shape { .. }
+            | Reshape { .. }
+            | Fuse { .. }
             | Add { grow: true, .. }
             | Move { carry: true, .. }
             | Reduce { .. }
@@ -408,9 +471,16 @@ fn bind(bp: &mut CreatureBlueprint, body_only: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn shape_rotation(stretch: V, rotation: V) -> Result<Q, String> {
+    if !stretch.iter().all(|x| (0.05..=8.).contains(x)) || !rotation.iter().all(|x| (-180.0..=180.).contains(x)) {
+        return Err("Shape scale must be 0.05–8 and rotation ±180 degrees on each axis".into());
+    }
+    Ok(quat_from_euler_xyz(rotation.map(f32::to_radians)))
+}
+
 fn new_shape(bp: &mut CreatureBlueprint, shape: Primitive) -> Result<(), String> {
     let mut rig = Rig::default();
-    rig.bones.push(Bone { name: "Root".into(), parent: None, position: [0., 0.5, 0.], flex: [0.; 3] });
+    rig.bones.push(Bone { name: "Root".into(), parent: None, position: [0., 0.5, 0.], axes: [0.; 3], flex: [0.; 3] });
     let mut source = SourceMesh {
         vertices: vec![],
         triangles: vec![],

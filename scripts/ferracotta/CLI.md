@@ -69,7 +69,9 @@ An edit program is UTF-8 JSON, up to 2 MiB and 512 operations. Use `--apply -` t
 
 Use **Build → Rig** in Studio. The same operations are available in both CLIs through `--apply`. Check `--schema` for `rig` before using an older binary. Keep an editable PNG card or family JSON. GLB is for playback and further work in 3D tools. Reimporting a model through the ordinary mesh importer does not restore all the native controls.
 
-**Bind whole form** turns the visible pieces of the current age into one fitted mesh. It captures the colours, emissive details, joint hierarchy, skin weights, Walk and Greet. The pieces then share a surface finish and lose their individual part controls. **Bind body only** leaves modular attachments editable. Use whole form for welded regions. **Ball**, **Box** and **Rod** replace the current age with a new mesh and a root joint. Studio asks before converting or replacing a form.
+**Bind whole form** turns the visible pieces of the current age into one fitted mesh. It captures the colours, emissive details, joint hierarchy, skin weights, Walk and Greet. The pieces then share a surface finish and lose their individual part controls. **Bind body only** leaves modular attachments editable. Use whole form for welded regions. **Ball**, **Box**, **Rod** and **Ring** start fresh with a root joint. Ring is hollow around Y. Scale Y to make a short rim or a long cuff. Studio asks before converting or replacing a form.
+
+On a crowded model, choose **Pick joint** and point at the surface. Studio shows the strongest joint and its influence. Click once to select it without changing the clay. **Focus** brings that joint closer. **Frame** fits the model again.
 
 * In **Joints**, select a joint on the model or in the list. Drag from any joint with **Branch** to add a pivot inside existing clay, or use **Grow clay** to extend the surface too. Start again at the same parent to make siblings. Use **Move clay** to take the branch and its weighted vertices with you. **Pivot only** changes the bend point. Select **Reparent** and click the new parent to change a connection.
 * In **Pose**, choose X, Y or Z. Scroll over a joint to bend it by five degrees per wheel step, or drag its ring. Scroll off the joints to zoom. **Local** shows the selected joint, its parent and its children. **Hide** clears the guides. **Preview** blends between the resting form and full bend. A saved bend becomes part of the Flex animation.
@@ -102,7 +104,24 @@ Use `--rig-view joints|mesh|weights|pose|finish|reduce|clips` to open a panel di
 
 For a new branch, use `{"op":"rig","edit":{"op":"add","parent":"Root","name":"Tip","position":[0.65,0.9,0],"radius":0.1,"grow":true}}` after `new` or `bind`. An ordinary branch transfers influence from a nearby connected patch of the parent. A radius of zero adds a pivot you can paint by hand. On a brush operation, a zero radius affects one vertex. `move` carries descendants and clay by default. Set `"carry":false` to move just the pivot.
 
-**Joints and Mesh.** Choose Grow clay and Weld to stitch a branch into a closed parent surface. Drag past the skin. Separate keeps its own sleeve. Scripts set `"grow":true,"weld":true` on `add`. In Mesh, select a shape and use Place, Scale and Turn before placing it. `shape` accepts a local `scale` per axis (0.05 to 8) and XYZ `rotation` in degrees (−180 to 180).
+**Growing fingers.** Choose Grow clay and Weld, then drag from the wrist past the surface. Start again on the wrist for each finger. Select Parent to step back up a branch. Separate keeps its own sleeve. Scripts set `"grow":true,"weld":true` on `add`.
+
+**Shaping clay.** In Mesh, choose a shape and use Place, Scale and Turn. **Replace clay** keeps the joints and their motion but replaces the entire editable surface, paint and weights with the chosen shape on one joint. Scripts use `"replace":true` on `shape` for that operation. Leave it out to add a piece.
+
+**Reshape** previews a change to one connected piece. Click it, adjust Move, Scale or Turn, then Apply or Cancel. Its pivot is the centre of its bounding box. The joints stay put. Both shape tools accept a per-axis `scale` from 0.05 to 8 and XYZ `rotation` in degrees from −180 to 180.
+
+**Rebuild → Fuse clay** creates a continuous outside surface. Click the closed pieces to join. Amber pieces are selected. Click again to remove one or clear the selection to work on the whole form. Leave eyes and open surfaces out of the selection. More detail preserves narrower gaps and uses more vertices. Smoothing rounds joins and blends skin weights along the new surface. Thin details can vanish. Keep an editable copy and check the result in Pose. Use Undo to go back.
+
+**Pose → Set axes** turns the local frame while the clay stays at rest. Red, green and blue show X, Y and Z. The wheel, ring and angle controls set the frame in mesh coordinates. Choose Bend to try the joint. Changing its axes also changes how existing keys bend it. A GLB export carries the rest axes into its joint transforms and inverse bind matrices.
+
+Each line below is a separate rig edit. Use a vertex on each desired piece from the current mesh. Recheck IDs after joining or simplifying.
+
+```jsonl
+{"op":"shape","shape":"ring","bone":"Wrist","center":[0,0.2,0],"size":0.7,"scale":[1,0.6,0.84]}
+{"op":"reshape","vertex":7,"offset":[0,0.03,0],"scale":[1.1,1,1],"rotation":[0,0,5]}
+{"op":"fuse","pieces":[0,262],"detail":112,"smooth":0.55}
+{"op":"orient","bone":"Thumb","degrees":[0,0,-48]}
+```
 
 **Finish.** Pick a joint, a connected shell, the entire mesh or a free brush. Toggle Fill to brush inside a region. Colour blends pigment at the selected opacity. Material assigns the chosen surface. Clear finish restores the coat material. In an edit program, wrap each of the following in `{"op":"rig","edit": ... }`.
 
@@ -116,7 +135,9 @@ Use `{"shell":7}` for the shell containing vertex 7, or `"all"` for the whole me
 
 **Simplify mesh.** Use `{"op":"reduce","fraction":0.42}` to aim for 42% of the original triangles. Boundaries, material changes and strong weight changes may keep extra faces. Inspect vertex and triangle numbers again before the next edit. Use Apply to all ages (or `"regenerate":true` on an adult edit program) to propagate the result. Binding preserves procedural growth for procedural bodies. Family files share identical data inside one document, so load the entire family before extracting a stage.
 
-Breeding blends pivots, bends, vertex positions, pigments and weights when the rest cage, triangle order, joint names and parent indices agree. Different topologies inherit one complete rig and its matching mesh. A single rigged parent supplies the rig. Qualia applies these rules to each life stage as an appearance trait, separate from the simulation genome.
+**Breeding.** A single rigged parent supplies the rig. Two compatible parents blend pivots, bends, vertex positions, pigments and weights. Joints match by name, parent chain and rest axes, even when siblings are stored in a different order. The rest cage, growth mode, vertex count and triangle order must also agree for full blending.
+
+An extra finger or a simpler mesh can change that match. The child keeps one parent's complete mesh, skeleton and weights. Matching branches with the same pivots can still share bends. Pigment blends at unambiguous, coincident points led by the same joint. Unrelated rigs stay intact. Materials and clips follow the chosen donor. Studio reports the kind of match. Qualia applies the rules to each life stage without changing the simulation genome. Save each parent's editable card to retain work the child did not inherit.
 
 ## Exchange parts and models
 
