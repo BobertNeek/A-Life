@@ -115,17 +115,28 @@ fn capture(runtime: &mut GpuLiveBrainRuntime, root: &Path, file: &str) -> Portab
 
 fn active_slots(runtime: &mut GpuLiveBrainRuntime, root: &Path, save: &PortableSaveFile) -> (usize, usize) {
     let brain = save.creatures.iter().find(|c| c.organism_id == ADULT).unwrap().gpu_brain.as_ref().unwrap();
-    let count = |id: &str, live: Vec<f32>| {
+    let asset = |id: &str| {
         let entry = save.assets.entries.iter().find(|e| e.asset_id == id).unwrap();
         let bytes = fs::read(root.join(&entry.relative_path)).unwrap();
         assert_eq!(PortableAssetDigest::for_bytes(&bytes), entry.digest);
-        let bank: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        bytes
+    };
+    // Sleep can grow or prune recurrent connections. Compare the banks to
+    // this resident's new execution plan, including after a cold load.
+    let topology: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
+        serde_json::from_slice(&asset(&brain.live_structural_topology.as_ref().unwrap().asset_id)).unwrap();
+    let handle = runtime.evidence_handle(ADULT).unwrap();
+    let live_topology = runtime.backend.checkpoint_live_topology(handle).unwrap();
+    assert!(topology == live_topology, "saved structural plan differs from the GPU");
+    let count = |id: &str, live: Vec<f32>| {
+        let bank: serde_json::Value = serde_json::from_slice(&asset(id)).unwrap();
         assert_eq!(bank["phenotype_hash"], serde_json::to_value(brain.phenotype_hash).unwrap());
         assert_eq!(bank["active_generation"], brain.active_weight_generation);
+        assert_eq!(bank["synapse_count"], topology.total_synapse_count);
         let side = bank["active_bank"].as_u64().unwrap();
-        assert!(side <= 1);
+        assert_eq!(side, u64::from(brain.active_weight_bank));
         let bits = bank[format!("bank_{side}_bits")].as_array().unwrap();
-        assert_eq!(bits.len(), 32_768);
+        assert_eq!(bits.len(), topology.total_synapse_count as usize);
         assert_eq!(bits.len(), live.len());
         for (saved, value) in bits.iter().zip(&live) {
             assert!(value.is_finite());
@@ -138,10 +149,11 @@ fn active_slots(runtime: &mut GpuLiveBrainRuntime, root: &Path, save: &PortableS
         count(&brain.lifetime_weights.asset_id, runtime.active_lifetime_weights_for_test(ADULT).unwrap()),
     );
     println!(
-        "tick={} cycle={} weight_generation={} fast={} lifetime={} compactions={}",
+        "tick={} cycle={} weight_generation={} synapses={} fast={} lifetime={} compactions={}",
         save.world.tick.raw(),
         brain.sleep.cycles_completed,
         brain.active_weight_generation,
+        topology.total_synapse_count,
         pair.0,
         pair.1,
         brain.memory.summary.compaction_count
