@@ -1,5 +1,6 @@
 //! CPU integration of the worker lifecycle, unaided translation, and world speech.
 use super::*;
+use alife_core::Validate;
 use alife_world::{HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord};
 use bevy::{
     ecs::message::{MessageCursor, Messages},
