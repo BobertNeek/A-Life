@@ -732,7 +732,7 @@ pub struct HeadlessWorld {
     ingestion_observations: BTreeMap<u64, IngestionObservation>,
     ecology: EcologyState,
     speech: SpatialSpeechBus,
-    delivered_utterance_ticks: BTreeMap<(u64, u64), Tick>,
+    delivered_utterance_ticks: BTreeMap<(u64, UtteranceId), Tick>,
     last_creature_utterance_ticks: BTreeMap<u64, Tick>,
     last_peer_reply_ticks: BTreeMap<u64, Tick>,
     peer_pushes: BTreeMap<u64, PeerPush>,
@@ -1149,7 +1149,7 @@ pub struct StagedPerceptionDraft {
     pub draft: PerceptionFrameDraft,
     pub candidate_binding: Option<GroundedCandidateBinding>,
     tracked_update: Option<crate::tracked_objects::OrganismTrackedObjects>,
-    delivered_utterances: Vec<(u64, Tick)>,
+    delivered_utterances: Vec<(UtteranceId, Tick)>,
 }
 
 pub(super) struct ObserverSightCache {
@@ -2498,9 +2498,7 @@ impl HeadlessWorld {
             candidate.advance_island_dressing()?;
         }
         candidate.speech.retire_expired(candidate.tick);
-        candidate
-            .delivered_utterance_ticks
-            .retain(|&(_, uid), _| UtteranceId::new(uid).is_ok_and(|id| candidate.speech.contains_utterance(id)));
+        candidate.delivered_utterance_ticks.retain(|&(_, uid), _| candidate.speech.contains_utterance(uid));
         let _ = candidate.advance_ecology();
         if let (Some(started), Some(total)) = (ecology_started, ecology_ns) {
             *total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2980,6 +2978,23 @@ impl HeadlessWorld {
         for (organism_id, tick) in &self.last_creature_utterance_ticks {
             digest.write_u64(*organism_id);
             digest.write_u64(tick.raw());
+        }
+        if !self.delivered_utterance_ticks.is_empty() {
+            digest.write_bytes(b"utterance-deliveries-v1");
+            digest.write_sequence_len(self.delivered_utterance_ticks.len());
+            for (&(listener, utterance), tick) in &self.delivered_utterance_ticks {
+                digest.write_u64(listener);
+                digest.write_u64(utterance.raw());
+                digest.write_u64(tick.raw());
+            }
+        }
+        if !self.last_peer_reply_ticks.is_empty() {
+            digest.write_bytes(b"peer-replies-v1");
+            digest.write_sequence_len(self.last_peer_reply_ticks.len());
+            for (&speaker, tick) in &self.last_peer_reply_ticks {
+                digest.write_u64(speaker);
+                digest.write_u64(tick.raw());
+            }
         }
         if !self.ingestion_observations.is_empty() {
             digest.write_bytes(b"ingestion-observations-v1");
@@ -3868,6 +3883,16 @@ impl HeadlessWorld {
             last_touched_entities: self.last_touched_entities.clone(),
             ecology: self.ecology.clone(),
             audible_utterances: self.speech.snapshot(),
+            delivered_utterance_ticks: self
+                .delivered_utterance_ticks
+                .iter()
+                .map(|(&(listener, utterance), &tick)| (OrganismId(listener), utterance, tick))
+                .collect(),
+            last_peer_reply_ticks: self
+                .last_peer_reply_ticks
+                .iter()
+                .map(|(&speaker, &tick)| (OrganismId(speaker), tick))
+                .collect(),
             peer_pushes: self.peer_pushes.clone(),
             pending_player_care: self.pending_player_care.clone(),
             last_player_care: self.last_player_care.clone(),
@@ -4025,7 +4050,11 @@ impl HeadlessWorld {
             ingestion_observations: state.ingestion_observations.clone(),
             ecology: state.ecology.clone(),
             speech: SpatialSpeechBus::restore(state.audible_utterances.clone(), state.tick)?,
-            delivered_utterance_ticks: BTreeMap::new(),
+            delivered_utterance_ticks: state
+                .delivered_utterance_ticks
+                .iter()
+                .map(|&(listener, utterance, tick)| ((listener.raw(), utterance), tick))
+                .collect(),
             peer_pushes: state.peer_pushes.clone(),
             pending_player_care: state.pending_player_care.clone(),
             last_player_care: state.last_player_care.clone(),
@@ -4055,7 +4084,11 @@ impl HeadlessWorld {
                 .iter()
                 .map(|(organism, tick)| (organism.raw(), *tick))
                 .collect(),
-            last_peer_reply_ticks: BTreeMap::new(),
+            last_peer_reply_ticks: state
+                .last_peer_reply_ticks
+                .iter()
+                .map(|&(speaker, tick)| (speaker.raw(), tick))
+                .collect(),
             tracked_objects: TrackedObjectRegistry::new(state.seed, DEFAULT_TRACKED_OBJECT_CAPACITY_PER_ORGANISM)?,
             habitats: state.habitats.clone(),
             organism_registry,
@@ -4601,7 +4634,7 @@ impl HeadlessWorld {
                 let heard = if hearing_gain > 0.0 {
                     self.speech.heard_tokens_filtered(organism_id, body.pose.translation, tick, |utterance_id| {
                         self.delivered_utterance_ticks
-                            .get(&(organism_id.raw(), utterance_id.raw()))
+                            .get(&(organism_id.raw(), utterance_id))
                             .is_some_and(|heard_tick| heard_tick.raw() < tick.raw())
                     })?
                 } else {
@@ -4610,8 +4643,8 @@ impl HeadlessWorld {
                 let mut delivered_utterances = Vec::new();
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
-                    if !self.delivered_utterance_ticks.contains_key(&(organism_id.raw(), token.utterance_id.raw())) {
-                        delivered_utterances.push((token.utterance_id.raw(), tick));
+                    if !self.delivered_utterance_ticks.contains_key(&(organism_id.raw(), token.utterance_id)) {
+                        delivered_utterances.push((token.utterance_id, tick));
                     }
                     if terrain_vision {
                         token.confidence = Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;

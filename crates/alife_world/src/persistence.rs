@@ -13,7 +13,8 @@ use alife_core::{
     require_complete_v3_organism_state, require_version, ArchitectureMigrationError, BodyEventDelta,
     BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset, GenomeId, HomeostaticSnapshot, MemoryId,
     OrganismId, PhenotypeCompiler, PhenotypeHash, PolicyBackend, ScaffoldContractError, SchemaKind, SchemaVersions,
-    SensorProfile, TeacherPerceptionChannel, Tick, Validate, Vec3f, WorldEntityId, PACKED_EXPERIENCE_SCHEMA_VERSION,
+    SensorProfile, TeacherPerceptionChannel, Tick, UtteranceId, Validate, Vec3f, WorldEntityId,
+    PACKED_EXPERIENCE_SCHEMA_VERSION,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -993,6 +994,12 @@ pub struct WorldSaveState {
     pub audible_utterances: Vec<AudibleUtterance>,
     #[serde(default)]
     pub last_creature_utterance_ticks: Vec<(OrganismId, Tick)>,
+    /// A live sound can still reach other listeners after a save. Preserve
+    /// who already heard it so the same listener gets no second exposure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_utterance_ticks: Vec<(OrganismId, UtteranceId, Tick)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_peer_reply_ticks: Vec<(OrganismId, Tick)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_pushes: BTreeMap<u64, crate::PeerPush>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1202,6 +1209,10 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             last_creature_utterance_ticks: Vec<(OrganismId, Tick)>,
             #[serde(default)]
+            delivered_utterance_ticks: Vec<(OrganismId, UtteranceId, Tick)>,
+            #[serde(default)]
+            last_peer_reply_ticks: Vec<(OrganismId, Tick)>,
+            #[serde(default)]
             peer_pushes: BTreeMap<u64, crate::PeerPush>,
             #[serde(default)]
             pending_player_care: BTreeMap<u64, BodyEventDelta>,
@@ -1278,6 +1289,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             last_touched_entities: wire.last_touched_entities,
             audible_utterances: wire.audible_utterances,
             last_creature_utterance_ticks: wire.last_creature_utterance_ticks,
+            delivered_utterance_ticks: wire.delivered_utterance_ticks,
+            last_peer_reply_ticks: wire.last_peer_reply_ticks,
             peer_pushes: wire.peer_pushes,
             pending_player_care: wire.pending_player_care,
             last_player_care: wire.last_player_care,
@@ -2081,11 +2094,35 @@ impl WorldSaveState {
         Ok(())
     }
     pub(crate) fn validate_speech_cooldowns(&self) -> Result<(), ScaffoldContractError> {
-        let mut cooldown_organisms = BTreeSet::new();
+        let mut last_spoken = BTreeMap::new();
         for (organism, tick) in &self.last_creature_utterance_ticks {
             organism.validate()?;
-            if tick.raw() > self.tick.raw() || !cooldown_organisms.insert(organism.raw()) {
+            if tick.raw() > self.tick.raw() || last_spoken.insert(organism.raw(), tick.raw()).is_some() {
                 return Err(ScaffoldContractError::InvalidId);
+            }
+        }
+        let mut replies = BTreeSet::new();
+        for &(speaker, tick) in &self.last_peer_reply_ticks {
+            if last_spoken.get(&speaker.raw()).is_none_or(|&last| tick.raw() > last) || !replies.insert(speaker.raw()) {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+        }
+        if self.delivered_utterance_ticks.is_empty() {
+            return Ok(());
+        }
+        let messages: BTreeMap<_, _> = self.audible_utterances.iter().map(|u| (u.utterance_id, u)).collect();
+        let listeners: BTreeSet<_> = self.objects.iter().filter_map(|o| o.organism_id).collect();
+        let mut seen = BTreeSet::new();
+        for &(listener, id, heard) in &self.delivered_utterance_ticks {
+            let utterance = messages.get(&id).ok_or(ScaffoldContractError::InvalidId)?;
+            if !listeners.contains(&listener)
+                || !seen.insert((listener, id))
+                || utterance.speaker_id == Some(listener)
+                || utterance.addressee.is_some_and(|to| to != listener)
+                || heard.raw() < utterance.emitted_tick.raw()
+                || heard.raw() > self.tick.raw()
+            {
+                return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
         }
         Ok(())

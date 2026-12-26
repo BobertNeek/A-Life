@@ -182,6 +182,130 @@ fn active_spatial_speech_and_cooldown_roundtrip_with_the_world_save() {
 }
 
 #[test]
+fn save_preserves_each_listeners_delivery_tick_until_the_sound_expires() {
+    use alife_core::{HomeostaticSnapshot, SensorProfile, Tick};
+
+    fn heard(world: &mut alife_world::HeadlessWorld, listener: OrganismId) -> Vec<u32> {
+        let tick = world.tick();
+        world
+            .perception_frame_draft(
+                listener,
+                tick,
+                SensorProfile::GroundedObjectSlotsV1,
+                HomeostaticSnapshot::baseline(tick),
+            )
+            .unwrap()
+            .sensory()
+            .language_context
+            .heard_tokens
+            .iter()
+            .flatten()
+            .map(|word| word.token_id)
+            .collect()
+    }
+
+    let a = OrganismId(1);
+    let b = OrganismId(2);
+    let mut world = HeadlessScenarioBuilder::new(71_005)
+        .agent("first", a, Vec3f::ZERO)
+        .agent("second", b, Vec3f::new(2.0, 0.0, 0.0))
+        .build()
+        .unwrap();
+    let id = UtteranceId::new(1).unwrap();
+    world
+        .emit_player_utterance(
+            PlayerUtterance::try_new(id, None, Vec3f::new(1.0, 0.0, 0.0), vec![token(1), token(25)]).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(heard(&mut world, a), [1, 25]);
+    let save = |world: &alife_world::HeadlessWorld| {
+        PortableSaveFile::from_headless_world(
+            "heard",
+            world,
+            RuntimeConfig::deterministic_default(71_005, BrainScaleTier::Nano512),
+            AssetManifest::empty(),
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let saved = save(&world);
+    assert_eq!(saved.world.delivered_utterance_ticks, [(a, id, Tick::ZERO)]);
+    let mut restored = PortableSaveFile::from_json_str(&saved.to_json_string_pretty().unwrap())
+        .unwrap()
+        .restore_headless_world()
+        .unwrap();
+    // Repeating a draft for the same tick must be stable. The following
+    // tick can still deliver this utterance to the second listener only.
+    assert_eq!(heard(&mut restored, a), [1, 25]);
+    for w in [&mut world, &mut restored] {
+        w.advance_tick();
+        assert!(heard(w, a).is_empty());
+        assert_eq!(heard(w, b), [1, 25]);
+        w.advance_tick();
+        assert!(save(w).world.delivered_utterance_ticks.is_empty());
+    }
+    for invalid in [
+        (a, id, Tick::ZERO),
+        (b, UtteranceId::new(2).unwrap(), Tick::ZERO),
+        (OrganismId(99), id, Tick::ZERO),
+        (b, id, world.tick()),
+    ] {
+        let mut bad = saved.clone();
+        bad.world.delivered_utterance_ticks.push(invalid);
+        assert!(bad.validate_with_asset_root(".").is_err());
+    }
+}
+
+#[test]
+fn save_does_not_reopen_the_short_peer_reply_window() {
+    let speaker = OrganismId(1);
+    let mut world = HeadlessScenarioBuilder::new(71_006)
+        .agent("speaker", speaker, Vec3f::ZERO)
+        .agent("listener", OrganismId(2), Vec3f::new(2.0, 0.0, 0.0))
+        .build()
+        .unwrap();
+    let command = HeadlessWorldCommand::vocalize(speaker).unwrap();
+    let payload =
+        SpeechMotorPayload::try_new(SpeechActKind::Respond, vec![token(7)], Confidence::new(1.0).unwrap()).unwrap();
+    let reply = |w: &mut alife_world::HeadlessWorld| {
+        w.apply_neural_command_with_peer_prompt(&command, Some(payload.clone()), false, true)
+            .unwrap()
+            .execution
+            .succeeded
+    };
+    assert!(reply(&mut world));
+    for _ in 0..16 {
+        world.advance_tick();
+    }
+    assert!(reply(&mut world));
+    let save = PortableSaveFile::from_headless_world(
+        "peer-reply",
+        &world,
+        RuntimeConfig::deterministic_default(71_006, BrainScaleTier::Nano512),
+        AssetManifest::empty(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut restored = PortableSaveFile::from_json_str(&save.to_json_string_pretty().unwrap())
+        .unwrap()
+        .restore_headless_world()
+        .unwrap();
+    for w in [&mut world, &mut restored] {
+        for _ in 0..16 {
+            w.advance_tick();
+        }
+        assert!(!reply(w));
+        for _ in 0..16 {
+            w.advance_tick();
+        }
+        assert!(reply(w));
+    }
+    let mut invalid = save;
+    invalid.world.last_peer_reply_ticks.push((speaker, world.tick()));
+    assert!(invalid.validate_with_asset_root(".").is_err());
+}
+
+#[test]
 fn ancillary_vocal_silent_and_cooldown_preserve_joint_meal_real_failures_and_primary_semantics() {
     use alife_core::{
         factorized_motor_bundle_for_candidates, ActionCommand, ActionKind, ActionTarget, BiochemistryState,
