@@ -212,11 +212,14 @@ impl GpuLiveBrainRuntime {
             pm.checkpoint_snapshot_calls.saturating_add(after.calls.saturating_sub(before.calls));
         pm.checkpoint_snapshot_bytes =
             pm.checkpoint_snapshot_bytes.saturating_add(after.bytes.saturating_sub(before.bytes));
-        pm.checkpoint_snapshot_poll_wait_ns =
-            pm.checkpoint_snapshot_poll_wait_ns.saturating_add(after.poll_wait_ns.saturating_sub(before.poll_wait_ns));
-        pm.checkpoint_snapshot_map_receive_wait_ns = pm
-            .checkpoint_snapshot_map_receive_wait_ns
-            .saturating_add(after.map_receive_wait_ns.saturating_sub(before.map_receive_wait_ns));
+        if self.performance_measurement_enabled {
+            pm.checkpoint_snapshot_poll_wait_ns = pm
+                .checkpoint_snapshot_poll_wait_ns
+                .saturating_add(after.poll_wait_ns.saturating_sub(before.poll_wait_ns));
+            pm.checkpoint_snapshot_map_receive_wait_ns = pm
+                .checkpoint_snapshot_map_receive_wait_ns
+                .saturating_add(after.map_receive_wait_ns.saturating_sub(before.map_receive_wait_ns));
+        }
         result
     }
 
@@ -731,12 +734,14 @@ impl GpuLiveBrainRuntime {
             pm.sleep_checkpoint_readback_calls.saturating_add(after.calls.saturating_sub(before.calls));
         pm.sleep_checkpoint_readback_bytes =
             pm.sleep_checkpoint_readback_bytes.saturating_add(after.bytes.saturating_sub(before.bytes));
-        pm.sleep_checkpoint_readback_poll_wait_ns = pm
-            .sleep_checkpoint_readback_poll_wait_ns
-            .saturating_add(after.poll_wait_ns.saturating_sub(before.poll_wait_ns));
-        pm.sleep_checkpoint_readback_map_receive_wait_ns = pm
-            .sleep_checkpoint_readback_map_receive_wait_ns
-            .saturating_add(after.map_receive_wait_ns.saturating_sub(before.map_receive_wait_ns));
+        if measure {
+            pm.sleep_checkpoint_readback_poll_wait_ns = pm
+                .sleep_checkpoint_readback_poll_wait_ns
+                .saturating_add(after.poll_wait_ns.saturating_sub(before.poll_wait_ns));
+            pm.sleep_checkpoint_readback_map_receive_wait_ns = pm
+                .sleep_checkpoint_readback_map_receive_wait_ns
+                .saturating_add(after.map_receive_wait_ns.saturating_sub(before.map_receive_wait_ns));
+        }
         let result = replacement.and_then(|(rep, captures)| {
             self.performance_metrics.sleep_exact_neural_capture_organisms =
                 self.performance_metrics.sleep_exact_neural_capture_organisms.saturating_add(captures);

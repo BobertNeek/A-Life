@@ -10043,6 +10043,21 @@ impl GpuLiveBrainRuntime {
         )
     }
 
+    /// Replay just the measured pressure inputs. Both worlds still execute
+    /// inference, choose actions, learn, and seal their own receipts on GPU.
+    #[cfg(feature = "gpu-tests")]
+    pub fn tick_with_recorded_pressure_for_test(
+        &mut self,
+        samples: Vec<alife_core::GpuPressureSample>,
+    ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
+        self.install_recorded_pressure_replay(samples)?;
+        let summaries = self.tick()?;
+        if self.recorded_pressure_replay_remaining() != 0 {
+            return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into());
+        }
+        Ok(summaries)
+    }
+
     #[cfg(feature = "gpu-tests")]
     pub fn active_fast_weights_for_test(&mut self, organism_id: OrganismId) -> Result<Vec<f32>, ScaffoldContractError> {
         let handle = self.evidence_handle(organism_id)?;

@@ -61,7 +61,10 @@ fn disabled_measurement_keeps_all_timings_zero_while_tracking_parallel_counters(
     let mut fixture = spawn_standard_island_runtime(98_601, 8);
     // Performance measurement defaults to disabled.
     let before = fixture.runtime.performance_metrics();
-    assert!(before.all_timing_fields_zero());
+    assert!(before.all_timing_fields_zero(), "initial checkpoint leaked timings: {before:?}");
+    assert!(before.checkpoint_capture_calls > 0);
+    assert!(before.checkpoint_snapshot_calls > 0);
+    assert!(before.checkpoint_snapshot_bytes > 0);
 
     for _ in 0..2 {
         let summaries = fixture.runtime.tick().unwrap();
@@ -92,16 +95,24 @@ fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metri
     let mut measured = spawn_standard_island_runtime(98_602, 4);
     measured.runtime.set_performance_measurement_enabled(true);
     let measured_before = measured.runtime.performance_metrics();
-    for _ in 0..3 {
+    for tick in 1..=3 {
         let s_off = unmeasured.runtime.tick().unwrap();
-        let s_on = measured.runtime.tick().unwrap();
-        assert_eq!(s_off, s_on, "performance measurement altered live tick summaries");
+        // The previous hardware duration is authenticated in the pressure
+        // receipt even when production_v2 makes no scheduling decision from
+        // it. Feed identical evidence to both runs before comparing digests.
+        let decisions = unmeasured.runtime.last_throttle_decisions();
+        assert_eq!(decisions.len(), 4);
+        let samples = decisions.iter().map(|d| d.pressure).collect();
+        let s_on = measured.runtime.tick_with_recorded_pressure_for_test(samples).unwrap();
+        assert_eq!(s_off, s_on, "performance measurement altered live tick summaries at tick {tick}");
+        assert_eq!(decisions, measured.runtime.last_throttle_decisions());
+        assert_eq!(unmeasured.runtime.last_cognitive_work_receipts(), measured.runtime.last_cognitive_work_receipts());
+        assert_eq!(
+            unmeasured.runtime.world_snapshot().canonical_signature_digest().unwrap(),
+            measured.runtime.world_snapshot().canonical_signature_digest().unwrap(),
+            "performance measurement altered authoritative world state at tick {tick}"
+        );
     }
-    assert_eq!(
-        unmeasured.runtime.world_snapshot().canonical_signature_digest().unwrap(),
-        measured.runtime.world_snapshot().canonical_signature_digest().unwrap(),
-        "performance measurement altered authoritative world state"
-    );
     assert!(unmeasured.runtime.performance_metrics().all_timing_fields_zero());
     let delta4 = measured.runtime.performance_metrics().delta_from(measured_before);
     assert_eq!(delta4.tick_calls, 3);
