@@ -171,8 +171,8 @@ pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
             }
             Mode::Weights => {
                 "Choose a joint, then paint its influence on the surface.\n\
-                An amber ring spans more than one joint. Check the names\n\
-                under the brush settings and reduce Radius for a tighter stroke.\n\
+                An amber ring spans more than one joint. Reduce Radius for a tighter stroke.\n\
+                Whole piece sets one weight on all connected clay, including the back.\n\
                 Set Weight to zero to erase influence."
             }
             Mode::Mesh => {
@@ -206,6 +206,7 @@ struct MeshPreview {
     error: Option<String>,
     edit: Option<Change>,
     pieces: Vec<usize>,
+    weight_piece: Option<usize>,
     rig: Arc<rig::Rig>,
     source: Arc<ferracotta_core::SourceMesh>,
     view: Arc<CreatureBlueprint>,
@@ -518,12 +519,14 @@ impl Workspace {
         self.last = None;
         self.pieces.clear();
     }
-    fn softening_piece(&self) -> bool {
-        self.mode == Mode::Weights && self.gesture == Gesture::Smooth && self.whole_piece
+    fn targets_piece(&self) -> bool {
+        self.mode == Mode::Weights && self.whole_piece
     }
     fn weight_edit(&self, vertex: usize, bone: &rig::Bone) -> Change {
         if self.gesture == Gesture::Smooth {
             Change::Soften { vertex, passes: self.passes, radius: (!self.whole_piece).then(|| self.brush()) }
+        } else if self.whole_piece {
+            Change::WeightPiece { vertex, bone: bone.name.clone(), value: self.weight }
         } else {
             Change::Weight { vertex, bone: bone.name.clone(), value: self.weight, radius: self.brush() }
         }
@@ -649,10 +652,13 @@ impl Workspace {
             self.preview = None;
             return;
         };
+        let piece = self.hovered_weight_piece(source);
+        let weight_piece = piece.map(|(id, _)| id);
         if self.preview.as_ref().is_some_and(|p| {
             p.selected == self.selected
                 && p.edit == edit
                 && p.pieces == self.pieces
+                && p.weight_piece == weight_piece
                 && Arc::ptr_eq(rig, &p.rig)
                 && Arc::ptr_eq(source, &p.source)
                 && p.view.core == bp.core
@@ -669,6 +675,7 @@ impl Workspace {
                 selected: self.selected,
                 edit,
                 pieces: Vec::new(),
+                weight_piece: None,
                 rig: rig.clone(),
                 source: source.clone(),
                 view: Arc::new(v),
@@ -699,8 +706,12 @@ impl Workspace {
                 *rgb = if selected { [255, 172, 71] } else { [105, 124, 142] };
             }
         } else {
-            for (rgb, skin) in mesh.colors.iter_mut().zip(rig.skin.iter()) {
-                *rgb = heat_color(skin.influence(self.selected as u16));
+            for (i, (rgb, skin)) in mesh.colors.iter_mut().zip(rig.skin.iter()).enumerate() {
+                *rgb = if piece.is_some_and(|(_, active)| !active[i]) {
+                    [66, 73, 78]
+                } else {
+                    heat_color(skin.influence(self.selected as u16))
+                };
             }
         }
         if !rig.surfaces.is_empty() {
@@ -714,6 +725,7 @@ impl Workspace {
             error: None,
             edit: None,
             pieces: self.pieces.clone(),
+            weight_piece,
             rig: rig.clone(),
             source: source.clone(),
             view: Arc::new(v),

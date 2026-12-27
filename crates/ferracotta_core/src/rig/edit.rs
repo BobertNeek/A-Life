@@ -125,6 +125,11 @@ pub enum Change {
         #[serde(default)]
         radius: f32,
     },
+    WeightPiece {
+        vertex: usize,
+        bone: String,
+        value: f32,
+    },
     Soften {
         vertex: usize,
         passes: u8,
@@ -224,6 +229,7 @@ pub fn guide() -> Value {
             "sculpt":"vertex, delta [x,y,z], radius? 0..2",
             "smooth":"vertex, strength 0..1, radius? 0..2",
             "weight":"vertex, bone, value 0..1, radius? 0..2. Pin this influence, rebalance the others.",
+            "weight_piece":"vertex, bone, value 0..1. Set this influence uniformly across one connected piece, including its back. Separate surfaces stay unchanged.",
             "soften":"vertex, passes 1..96, radius? 0..2. Blend joint weights along the clay. Omit radius for the connected piece, use 0 for just this vertex.",
             "split":"face. Split into three triangles at their shared centroid.",
             "extrude":"face, distance ±2 along its normal"
@@ -478,7 +484,7 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
         Soften { vertex, passes, radius } => {
             return mesh::soften(src, Arc::make_mut(rig), *vertex, *passes, *radius);
         }
-        Weight { bone, vertex, value, radius } => {
+        Weight { bone, vertex, value, .. } | WeightPiece { bone, vertex, value } => {
             if !(0.0..=1.).contains(value) {
                 return Err("Use influence between 0 and 1".into());
             }
@@ -489,10 +495,18 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
                 return Err("Add a child joint before reducing the root influence".into());
             }
             let skin = Arc::make_mut(&mut r.skin);
-            mesh::paint(&src.vertices, &src.triangles, *vertex, *radius, via, |v, t| {
-                let w = &mut skin[v];
-                w.paint(i, fallback, lerp(w.influence(i), *value, t));
-            })?;
+            if let Weight { radius, .. } = change {
+                mesh::paint(&src.vertices, &src.triangles, *vertex, *radius, via, |v, t| {
+                    let w = &mut skin[v];
+                    w.paint(i, fallback, lerp(w.influence(i), *value, t));
+                })?;
+            } else {
+                for (w, included) in skin.iter_mut().zip(mesh::shell(src, *vertex)?) {
+                    if included {
+                        w.paint(i, fallback, *value);
+                    }
+                }
+            }
             return Ok(());
         }
         Sculpt { vertex, delta, radius } => {

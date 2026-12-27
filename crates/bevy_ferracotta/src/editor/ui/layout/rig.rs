@@ -452,17 +452,21 @@ impl Pane<'_> {
             active: false,
         });
         self.id(275., false);
-        if soften {
-            self.pair(
-                322.,
-                [
-                    ("Apply", A::Apply, "Soften at the numbered vertex", false),
-                    ("Whole piece", A::WholePiece, "Click once to soften an entire connected surface", w.whole_piece),
-                ],
-            );
+        let apply_tip = match (soften, w.whole_piece) {
+            (false, false) => "Paint the numbered vertex",
+            (false, true) => "Set the weight on the whole piece containing this vertex",
+            (true, false) => "Soften at the numbered vertex",
+            (true, true) => "Soften the whole piece containing this vertex",
+        };
+        let piece_tip = if soften {
+            "Click once to soften an entire connected surface"
         } else {
-            self.row(322., choice("brush", "Apply weight"), A::Apply, "Paint the numbered vertex", false);
-        }
+            "Click once to set the weight on a connected piece, including its back"
+        };
+        self.pair(
+            322.,
+            [("Apply", A::Apply, apply_tip, false), ("Whole piece", A::WholePiece, piece_tip, w.whole_piece)],
+        );
         let value = self
             .bp
             .design
@@ -491,6 +495,8 @@ impl Pane<'_> {
             }
         } else if soften && w.whole_piece {
             "Click a piece to blend its weights. Separate pieces stay as they are.".into()
+        } else if w.whole_piece {
+            "Click to set this weight on the entire piece. Welded clay counts as one piece.".into()
         } else if soften {
             "Brush over a stiff bend. More passes spread the bend across more clay.".into()
         } else {
@@ -504,7 +510,19 @@ impl Pane<'_> {
             116.,
             value.map_or_else(
                 || "Hover over clay".to_string(),
-                |v| format!("{}   {:.1}%", if w.vertex.is_some() { "Under brush" } else { "Selected" }, 100. * v),
+                |v| {
+                    format!(
+                        "{}   {:.1}%",
+                        if w.vertex.is_none() {
+                            "Selected"
+                        } else if w.whole_piece {
+                            "At pointer"
+                        } else {
+                            "Under brush"
+                        },
+                        100. * v
+                    )
+                },
             ),
             hint,
         );

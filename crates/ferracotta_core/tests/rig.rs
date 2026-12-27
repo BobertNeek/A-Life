@@ -636,6 +636,32 @@ fn pose_and_weight_edits_change_digests_and_are_transactional() {
 }
 
 #[test]
+fn a_whole_piece_takes_one_weight_even_where_it_touches_another_surface() {
+    let mut bp = hand();
+    let first = bp.design.source.as_ref().unwrap().vertices.len();
+    let center = bp.design.source.as_ref().unwrap().vertices[7];
+    apply(&mut bp, json!([{"op":"shape","bone":"Root","shape":"ball","size":0.2,"center":center}]));
+    let old = bp.clone();
+    let count = bp.design.source.as_ref().unwrap().vertices.len();
+    apply(&mut bp, json!([{"op":"weight_piece","bone":"Thumb","vertex":first+5,"value":0.625}]));
+    let weights = &bp.design.rig.as_ref().unwrap().skin;
+    assert_eq!(weights[..first], old.design.rig.as_ref().unwrap().skin[..first]);
+    assert!(weights[first..].iter().all(|w| w.influence(2) == 0.625 && w.influence(0) == 0.375));
+    assert_eq!(bp.design.source.as_ref().unwrap().vertices, old.design.source.as_ref().unwrap().vertices);
+    let piece = |vertex, value| Change::WeightPiece { vertex, value, bone: "Thumb".into() };
+    rig::apply(&mut bp, &piece(first, 1.)).unwrap();
+    assert!(bp.design.rig.as_ref().unwrap().skin[first..].iter().all(|w| w.influence(2) == 1.));
+    let digest = bp.visual_digest();
+    for bad in [piece(count, 1.), piece(first, -0.2), piece(first, f32::NAN)] {
+        assert!(rig::apply(&mut bp, &bad).is_err());
+    }
+    assert!(rig::apply_stroke(&mut bp, &piece(first, 0.), &[7]).is_err());
+    assert_eq!(bp.visual_digest(), digest);
+    rig::apply(&mut bp, &piece(first, 0.)).unwrap();
+    assert!(bp.design.rig.as_ref().unwrap().skin[first..].iter().all(|w| w.influence(1) == 1.));
+}
+
+#[test]
 fn soften_blends_joint_weights_only_on_the_requested_clay() {
     let mut bp = hand();
     let first = bp.design.source.as_ref().unwrap().vertices.len();

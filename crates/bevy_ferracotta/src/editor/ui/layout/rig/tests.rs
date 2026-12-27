@@ -290,6 +290,62 @@ fn finish_pending(w: &mut World, update: bevy::ecs::system::SystemId) {
 }
 
 #[test]
+fn whole_piece_preview_and_click_rebind_a_small_ornament_without_painting_the_body() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let tap = |w: &mut World, p| {
+        step(w, p, true);
+        step(w, p, false);
+    };
+    let click = |w: &mut World, action| tap(w, button(w, actor, action));
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    let p = joint_pixel(w, actor, 0);
+    let tip = p + Vec2::new(155., -94.);
+    click(w, act(A::Gesture(G::Grow)));
+    step(w, p, true);
+    step(w, tip, true);
+    step(w, tip, false);
+    click(w, act(A::Select(0)));
+    click(w, act(A::Mode(M::Mesh)));
+    let first = blueprint(w, actor).design.source.as_ref().unwrap().vertices.len();
+    click(w, act(A::Gesture(G::Place(Primitive::Ball))));
+    tap(w, p);
+    click(w, act(A::Mode(M::Weights)));
+    click(w, act(A::Select(1)));
+    click(w, act(A::WholePiece));
+    let old = blueprint(w, actor).clone();
+    step(w, p, false);
+    let state = w.resource::<StudioState>();
+    let (points, joints) = state.tools.rig.brush_area().unwrap();
+    assert_eq!(points, old.design.source.as_ref().unwrap().vertices.len() - first);
+    assert_eq!(joints, &[0]);
+    let preview = rigging::overlay(state).unwrap();
+    let colors = &preview.design.source.as_ref().unwrap().colors;
+    assert!(colors[..first].iter().all(|&c| c == [66, 73, 78]));
+    assert!(colors[first..].iter().all(|&c| c != [66, 73, 78]));
+    assert_eq!(blueprint(w, actor), &old);
+    // Dragging off the ornament must not start a second fill.
+    step(w, p, true);
+    step(w, p + Vec2::X * 49., true);
+    step(w, p + Vec2::X * 49., false);
+    let after = blueprint(w, actor).clone();
+    let skin = &after.design.rig.as_ref().unwrap().skin;
+    assert_eq!(skin[..first], old.design.rig.as_ref().unwrap().skin[..first]);
+    assert!(skin[first..].iter().all(|w| w.influence(1) == 1.));
+    assert_eq!(old.design.source, after.design.source);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &old);
+    click(w, Act::RedoEdit);
+    assert_eq!(blueprint(w, actor), &after);
+    click(w, act(A::Point));
+    step(w, p, false);
+    assert_eq!(w.resource::<StudioState>().tools.rig.brush_area().unwrap().0, 1);
+}
+
+#[test]
 fn mouse_previews_one_piece_then_fuses_and_undoes_it() {
     let (mut app, win, actor, _) = pointer_fixture();
     let w = app.world_mut();
@@ -438,7 +494,9 @@ fn five_welded_fingers_can_be_picked_shaped_painted_keyed_and_reopened_by_mouse(
     assert_eq!(*blueprint(w, actor), weighted);
     click(w, act(A::WholePiece));
     step(w, q, false);
-    assert!(w.resource::<StudioState>().tools.rig.brush_area().is_none());
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert_eq!(points, weighted.design.source.as_ref().unwrap().vertices.len());
+    assert!(joints.len() > 1);
     tap(w, q);
     assert_ne!(blueprint(w, actor).design.rig, weighted.design.rig);
     click(w, Act::UndoEdit);

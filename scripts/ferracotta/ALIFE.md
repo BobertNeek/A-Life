@@ -18,6 +18,8 @@ cargo run --locked --release -p ferracotta --bin ferracotta-studio
 
 Hover over icons to see the controls. The [Studio guide](README.md) covers editing, importing a model, and exporting to Blender. Use **Ctrl + S** for a JSON blueprint or **Ctrl + Shift + S** for an editable PNG card. Screenshots and re-encoded images lack the embedded creature data.
 
+If an ornament slips off during a bend, select its joint in Studio. [Weights → Paint → Whole piece](CLI.md#edit-a-skeleton-and-its-mesh) assigns the entire ornament in one click. Check the highlighted area first because welded clay counts as one piece.
+
 ## Pass a Studio edit to offspring
 
 Open the **Studio** building to edit a clay ball. To bring in a standalone design, drop its original Ferracotta PNG onto the editor or use the folder at the top left. The editor keeps the current age selected. Use the adult icon to see a change made only to the adult. **Undo** restores the previous family. The upward arrow saves all five forms to a new card.

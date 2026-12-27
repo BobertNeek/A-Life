@@ -15,19 +15,39 @@ pub(super) struct Geometry {
 // Count only connected points, using the same falloff as the next dab.
 struct Coverage {
     vertex: usize,
-    radius: f32,
+    radius: Option<f32>,
+    piece: Option<Vec<bool>>,
     skin: Arc<Vec<rig::Weights>>,
     points: usize,
     joints: Vec<usize>,
 }
 
+impl Coverage {
+    fn covers(&self, vertex: usize, radius: Option<f32>) -> bool {
+        self.radius == radius && self.piece.as_ref().map_or(self.vertex == vertex, |m| m.get(vertex) == Some(&true))
+    }
+}
+
 impl Workspace {
-    pub(in crate::editor) fn brush_area(&self) -> Option<(usize, &[usize])> {
-        if self.mode != Mode::Weights || self.picking || self.softening_piece() {
+    fn coverage(&self) -> Option<&Coverage> {
+        if self.mode != Mode::Weights || self.picking {
             return None;
         }
         let area = self.geometry.as_ref()?.coverage.as_ref()?;
-        (self.vertex? == area.vertex && self.brush() == area.radius).then_some((area.points, area.joints.as_slice()))
+        area.covers(self.vertex?, (!self.whole_piece).then(|| self.brush())).then_some(area)
+    }
+
+    pub(in crate::editor) fn brush_area(&self) -> Option<(usize, &[usize])> {
+        let area = self.coverage()?;
+        Some((area.points, &area.joints))
+    }
+
+    pub(super) fn hovered_weight_piece(&self, source: &Arc<SourceMesh>) -> Option<(usize, &[bool])> {
+        let area = self.coverage()?;
+        if !Arc::ptr_eq(source, &self.geometry.as_ref()?.source) {
+            return None;
+        }
+        Some((area.vertex, area.piece.as_deref()?))
     }
 }
 const CHUNK: usize = 64;
@@ -56,25 +76,40 @@ impl Geometry {
             .collect();
         Self { source: src.clone(), nodes: nodes.to_vec(), posed, points, boxes, coverage: None }
     }
-    fn preview_brush(&mut self, rig: &rig::Rig, vertex: usize, radius: f32) {
-        if self
-            .coverage
-            .as_ref()
-            .is_some_and(|area| area.vertex == vertex && area.radius == radius && Arc::ptr_eq(&area.skin, &rig.skin))
+    fn preview_brush(&mut self, rig: &rig::Rig, vertex: usize, radius: Option<f32>) {
+        if self.coverage.as_ref().is_some_and(|area| area.covers(vertex, radius) && Arc::ptr_eq(&area.skin, &rig.skin))
         {
             return;
         }
-        self.coverage = rig::brush_selection(&self.source, vertex, radius).ok().map(|picked| {
-            let mut reach = vec![0.; rig.bones.len()];
-            for &(i, falloff) in &picked {
-                if let Some((id, _)) = rig.skin[i].dominant() {
-                    reach[id as usize] += falloff;
+        self.coverage = None;
+        let mut reach = vec![0.; rig.bones.len()];
+        let mut points = 0;
+        let mut count = |i: usize, falloff: f32| {
+            if let Some((id, _)) = rig.skin[i].dominant() {
+                reach[id as usize] += falloff;
+            }
+            points += 1;
+        };
+        let piece = if let Some(radius) = radius {
+            let Ok(picked) = rig::brush_selection(&self.source, vertex, radius) else { return };
+            for (i, falloff) in picked {
+                count(i, falloff);
+            }
+            None
+        } else {
+            // A single mask serves the click preview, the joint counts and every
+            // hover on this connected piece until the clay or weights change.
+            let Ok(mask) = rig::piece_mask(&self.source, &[vertex]) else { return };
+            for (i, &included) in mask.iter().enumerate() {
+                if included {
+                    count(i, 1.);
                 }
             }
-            let mut joints: Vec<_> = (0..reach.len()).filter(|&i| reach[i] > 0.).collect();
-            joints.sort_by(|&a, &b| reach[b].total_cmp(&reach[a]));
-            Coverage { vertex, radius, skin: rig.skin.clone(), points: picked.len(), joints }
-        });
+            Some(mask)
+        };
+        let mut joints: Vec<_> = (0..reach.len()).filter(|&i| reach[i] > 0.).collect();
+        joints.sort_by(|&a, &b| reach[b].total_cmp(&reach[a]));
+        self.coverage = Some(Coverage { vertex, radius, piece, skin: rig.skin.clone(), points, joints });
     }
     // Retain original face numbers, including after a degenerate triangle.
     // A renderer may have discarded or rearranged those triangles.
@@ -347,8 +382,8 @@ pub(in crate::editor) fn input(
         } else if let Some((face, v)) = frame.surface(src, rig, w, cursor) {
             w.face = Some(face);
             w.vertex = Some(v);
-            if w.mode == Mode::Weights && !w.softening_piece() {
-                let radius = w.brush();
+            if w.mode == Mode::Weights {
+                let radius = (!w.whole_piece).then(|| w.brush());
                 if let Some(geo) = w.geometry.as_mut() {
                     geo.preview_brush(rig, v, radius);
                 }
@@ -428,7 +463,7 @@ pub(in crate::editor) fn input(
                 };
                 w.last = Some(vertex);
                 w.last_face = Some(face);
-                if w.softening_piece() {
+                if w.targets_piece() {
                     stroke(t, history, bp, vertex, true, &[]);
                     return;
                 }
@@ -767,7 +802,7 @@ pub(in crate::editor) fn draw(
                 let radius = match w.gesture {
                     Gesture::Place(_) => w.size * 0.5,
                     Gesture::Reshape => 0.,
-                    _ if w.softening_piece() => 0.,
+                    _ if w.targets_piece() => 0.,
                     _ => w.brush(),
                 };
                 let right = frame.visual.rotation.inverse() * *view.right();
