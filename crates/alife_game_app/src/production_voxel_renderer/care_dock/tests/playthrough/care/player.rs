@@ -16,11 +16,13 @@ pub(super) enum Step {
     Send,
     Listen,
     Lift,
+    Grab,
     Carry,
     Position,
     SetDown,
     StartLead,
     Lead,
+    PointAcross,
     Blocked,
     Around,
     LetGo,
@@ -52,6 +54,39 @@ pub(super) struct Route {
     center: Vec3,
     clearance: f32,
     points: [Vec3; 4],
+    contact: Option<(u64, Vec3)>,
+}
+
+impl Route {
+    fn frame(&self, w: &mut World) {
+        let r = self.clearance + 0.8;
+        aim(w, self.center, Vec3::new(0., r * 5., r * 2.));
+    }
+
+    fn blocked(&mut self, tick: u64, p: Vec3) -> bool {
+        if p.distance(self.center) > self.clearance + 0.06 {
+            self.contact = None;
+            return false;
+        }
+        // A near sample can still be a walking step. Keep pointing through
+        // the obstacle until a later world tick leaves the feet in place.
+        if let Some((since, at)) = self.contact {
+            if at == p {
+                return tick > since;
+            }
+        }
+        self.contact = Some((tick, p));
+        false
+    }
+}
+
+fn target_lift(w: &mut World, c: &mut Controls, p: Vec3) {
+    // A natural drop restores the follow state recorded at pickup. Leave
+    // portrait follow before Shift+right so it can't take the route offscreen.
+    if w.resource::<Fvr04ProductionCreatureFollowResource>().enabled {
+        c.tap(KeyCode::KeyF);
+    }
+    c.at = position(w, p + Vec3::Y * 0.4);
 }
 
 fn route(w: &World, origin: Vec3) -> Route {
@@ -85,7 +120,7 @@ fn route(w: &World, origin: Vec3) -> Route {
                 .all(|pair| (0..=32).all(|i| clear(pair[0].lerp(pair[1], i as f32 / 32.))))
             {
                 eprintln!("lead around {:?} center={center:.3?} clearance={clearance:.3} via {points:.3?}", object.id);
-                return Route { center, clearance, points };
+                return Route { center, clearance, points, contact: None };
             }
         }
     }
@@ -288,7 +323,12 @@ impl Walk {
             }
             Lift => {
                 assert!(paused(w));
-                c.at = position(w, p + Vec3::Y * 0.4);
+                target_lift(w, c, p);
+                Grab
+            }
+            Grab => {
+                assert_eq!(hover, Some(id));
+                assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
                 c.tap(KeyCode::ShiftLeft);
                 c.button = Some(MouseButton::Right);
                 Carry
@@ -297,8 +337,7 @@ impl Walk {
                 assert_eq!(hand, Some(id));
                 c.button = None;
                 self.route = route(w, p);
-                let r = self.route.clearance + 0.8;
-                aim(w, self.route.center, Vec3::new(0., r * 5., r * 2.));
+                self.route.frame(w);
                 Position
             }
             Position => {
@@ -312,6 +351,7 @@ impl Walk {
             SetDown => {
                 c.button = None;
                 assert!(hand.is_none() && p.distance(self.route.points[0]) < 0.15, "landed at {p:?}");
+                assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
                 if self.frames < 3 {
                     return wait;
                 }
@@ -326,17 +366,31 @@ impl Walk {
             Lead => {
                 assert_eq!(scene(w).led_creature(), Some(id));
                 c.at = position(w, self.route.points[3]);
-                c.tap(KeyCode::Space);
-                Blocked
+                PointAcross
             }
-            Blocked | Around => {
+            PointAcross | Blocked | Around => {
+                let hand = w.resource::<god_hand::HandInteraction>();
+                let goal = self.route.points[if step == Around { self.corner } else { 3 }];
+                assert!(
+                    hand.ground.is_some_and(|hit| hit.xz().distance(goal.xz()) < 0.12),
+                    "cursor {:?} hit {:?}, expected {goal:?}",
+                    c.at,
+                    hand.ground
+                );
+                assert_eq!(hand.leading, Some(id));
                 assert_eq!(scene(w).led_creature(), Some(id));
+                if step == PointAcross {
+                    assert!(paused(w));
+                    eprintln!("pointing through obstacle at {goal:.3?} via {:?}", c.at);
+                    c.tap(KeyCode::Space);
+                    return Stage::Player(Blocked);
+                }
                 assert!(!paused(w));
                 let distance = p.distance(self.route.center);
                 assert!(distance + 1e-4 >= self.route.clearance, "crossed obstacle at {p:.3?}");
                 assert!((ground(w, p.x, p.z).y - p.y).abs() < 0.01);
                 if step == Blocked {
-                    if distance > self.route.clearance + 0.06 {
+                    if !self.route.blocked(tick, p) {
                         return wait;
                     }
                     eprintln!("blocked at {p:.3?} distance={distance:.4}");
@@ -382,4 +436,81 @@ impl Walk {
         };
         Stage::Player(next)
     }
+}
+
+#[test]
+fn lift_leaves_portrait_follow_before_framing_the_starter_obstacle() {
+    use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+
+    // The starter baby and the four terrain hits around obstacle 1278.
+    let route = Route {
+        center: Vec3::new(95., 9.934, 182.99),
+        clearance: 0.85,
+        points: [
+            Vec3::new(93.35, 9.917, 182.99),
+            Vec3::new(93.35, 9.822, 184.64),
+            Vec3::new(96.65, 9.862, 184.64),
+            Vec3::new(96.65, 9.954, 182.99),
+        ],
+        ..default()
+    };
+    let start = route.points[0];
+    let lens = PerspectiveProjection { fov: 0.68, aspect_ratio: 16. / 9., ..default() };
+    let portrait = field_portrait(island::field_view(start), start, 0.43, 0.58, portrait_zoom(lens.fov));
+    let mut app = App::new();
+    app.add_plugins(bevy::input::InputPlugin)
+        .add_message::<WindowEvent>()
+        .init_resource::<Controls>()
+        .insert_resource(Fvr03ProductionVoxelSelectionResource { selected: None, hovered: None })
+        .insert_resource(Fvr04ProductionCreatureFollowResource {
+            enabled: true,
+            target_stable_id: Some(WorldEntityId(1)),
+        })
+        .add_systems(First, send_input)
+        .add_systems(Update, handle_fvr04_camera_follow_input);
+    let w = app.world_mut();
+    let window = w.spawn((Window { visible: false, resolution: (1920, 1080).into(), ..default() }, PrimaryWindow)).id();
+    let camera = w
+        .spawn((
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo { physical_size: UVec2::new(1920, 1080), scale_factor: 1. }),
+                    clip_from_view: lens.get_clip_from_view(),
+                    ..default()
+                },
+                ..default()
+            },
+            Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
+            Projection::Perspective(lens),
+            portrait,
+            GlobalTransform::from(portrait),
+        ))
+        .id();
+    let far = position(w, route.points[3]);
+    assert!(far.x >= w.get::<Window>(window).unwrap().width(), "{far:?}");
+    for _ in 0..2 {
+        // Use the production binding. A second lift with follow already off
+        // must not turn it back on.
+        app.world_mut().resource_scope(|w, mut c: Mut<Controls>| target_lift(w, &mut c, start));
+        app.update();
+        assert!(!app.world().resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+    }
+    let w = app.world_mut();
+    route.frame(w);
+    let pose = GlobalTransform::from(*w.get::<Transform>(camera).unwrap());
+    let size = w.get::<Window>(window).unwrap().size();
+    for point in route.points {
+        let at = w.get::<Camera>(camera).unwrap().world_to_viewport(&pose, point).unwrap();
+        assert!(at.cmpge(Vec2::ZERO).all() && at.cmplt(size).all(), "{point:?} projected to {at:?}");
+    }
+}
+
+#[test]
+fn near_contact_requires_stationary_feet_across_distinct_world_ticks() {
+    let mut route = Route { clearance: 0.85, ..default() };
+    assert!(!route.blocked(27, Vec3::X * 0.90));
+    assert!(!route.blocked(28, Vec3::X * 0.88));
+    assert!(!route.blocked(28, Vec3::X * 0.88));
+    assert!(!route.blocked(29, Vec3::X * 0.86));
+    assert!(route.blocked(30, Vec3::X * 0.86));
 }
