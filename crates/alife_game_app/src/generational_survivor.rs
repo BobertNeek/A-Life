@@ -2069,6 +2069,9 @@ pub fn run_generational_survivor_eval(
 #[cfg(test)]
 mod expression;
 
+#[cfg(all(test, feature = "hot-weight-workbench", feature = "world-epoch"))]
+mod public_approach;
+
 #[cfg(test)]
 mod tests {
     use super::*;
