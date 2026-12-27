@@ -1,5 +1,7 @@
 //! Exact portable checkpoint construction and validated GPU restore.
 
+use std::sync::Arc;
+
 use alife_core::{
     BoundedReplayBatch, BrainActivityPolicyV1, BrainCapacityClass, BrainPhenotype, ConsolidationState, ExperiencePatch,
     ExperiencePatchBuilder, FoundationWeightApplication, FoundationWeightAsset, LanguageGroundingLedger,
@@ -37,6 +39,7 @@ use crate::{GameAppShellError, GpuAuthoritativeSession, GpuSessionFailStopCause}
 
 use super::{
     content_store::GpuCheckpointAssetStore,
+    phenotype_cache::{serialized_json_equals, Source},
     replay_codec::{decode_physical_replay, encode_portable_replay},
 };
 
@@ -941,8 +944,7 @@ impl GpuCheckpointAssetStore {
         self.capture_brain_inner(
             Some(backend),
             handle,
-            phenotype,
-            compiler_inputs,
+            Source::Borrowed(phenotype, compiler_inputs),
             sleep,
             checkpoint_tick,
             pending_transaction,
@@ -957,8 +959,8 @@ impl GpuCheckpointAssetStore {
         &self,
         backend: &mut GpuAuthoritativeSession,
         handle: GpuBrainHandle,
-        phenotype: &BrainPhenotype,
-        compiler_inputs: &PhenotypeCompilerInputs,
+        phenotype: &Arc<BrainPhenotype>,
+        compiler_inputs: &Arc<PhenotypeCompilerInputs>,
         sleep: SleepState,
         checkpoint_tick: Tick,
         pending_transaction: Option<&ExperiencePatchBuilder>,
@@ -968,8 +970,7 @@ impl GpuCheckpointAssetStore {
         self.capture_brain_inner(
             Some(backend),
             handle,
-            phenotype,
-            compiler_inputs,
+            Source::Shared(phenotype, compiler_inputs),
             sleep,
             checkpoint_tick,
             pending_transaction,
@@ -983,8 +984,8 @@ impl GpuCheckpointAssetStore {
     pub fn capture_brain_from_exact_population_capture(
         &self,
         handle: GpuBrainHandle,
-        phenotype: &BrainPhenotype,
-        compiler_inputs: &PhenotypeCompilerInputs,
+        phenotype: &Arc<BrainPhenotype>,
+        compiler_inputs: &Arc<PhenotypeCompilerInputs>,
         sleep: SleepState,
         checkpoint_tick: Tick,
         pending_transaction: Option<&ExperiencePatchBuilder>,
@@ -996,8 +997,7 @@ impl GpuCheckpointAssetStore {
         self.capture_brain_inner(
             None,
             handle,
-            phenotype,
-            compiler_inputs,
+            Source::Shared(phenotype, compiler_inputs),
             sleep,
             checkpoint_tick,
             pending_transaction,
@@ -1012,8 +1012,7 @@ impl GpuCheckpointAssetStore {
         &self,
         mut backend: Option<&mut GpuAuthoritativeSession>,
         handle: GpuBrainHandle,
-        phenotype: &BrainPhenotype,
-        compiler_inputs: &PhenotypeCompilerInputs,
+        source: Source<'_>,
         sleep: SleepState,
         checkpoint_tick: Tick,
         pending_transaction: Option<&ExperiencePatchBuilder>,
@@ -1022,15 +1021,9 @@ impl GpuCheckpointAssetStore {
         captured: Option<(&GpuExactPopulationCaptureRowV1, &GpuExactCheckpointTransactionContextV1)>,
     ) -> Result<GpuBrainCheckpointWrite, GameAppShellError> {
         sleep.validate_contract()?;
+        let (phenotype, compiler_inputs) = source.parts();
         let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())?;
-        compiler_inputs.validate_against(&capacity)?;
-        phenotype.validate_against(&capacity)?;
-        let recompiled = PhenotypeCompiler::compile_validated(compiler_inputs, &capacity)?;
-        let phenotype_bytes = serde_json::to_vec(phenotype)?;
-        fail_if!(
-            recompiled != *phenotype || serde_json::to_vec(&recompiled)? != phenotype_bytes,
-            ScaffoldContractError::PhenotypeCompile
-        );
+        let immutable = source.prepare(self, &capacity)?;
         validate_nano512_foundation_authority(
             phenotype,
             compiler_inputs,
@@ -1100,9 +1093,10 @@ impl GpuCheckpointAssetStore {
         }
 
         let mut entries = Vec::with_capacity(16);
-        let (immutable_phenotype, entry) = self.write_serialized_json("phenotype", &phenotype_bytes)?;
-        entries.push(entry);
-        let phenotype_compiler_inputs = self.put_json("compiler-inputs", compiler_inputs, &mut entries)?;
+        let assets = immutable.write(self)?;
+        let (immutable_phenotype, phenotype_entry) = assets.phenotype;
+        let (phenotype_compiler_inputs, inputs_entry) = assets.inputs;
+        entries.extend([phenotype_entry, inputs_entry]);
         let live_structural_topology = self.put_json("live-structural-topology", &live_topology, &mut entries)?;
 
         let p_hash = phenotype.phenotype_hash();
@@ -1474,7 +1468,7 @@ impl GpuCheckpointAssetStore {
                 || phenotype.brain_class_id() != state.capacity_class_id
                 || phenotype.compiler_inputs_digest() != compiler_inputs.canonical_digest()
                 || recompiled != phenotype
-                || serde_json::to_vec(&recompiled)? != phenotype_bytes,
+                || !serialized_json_equals(&recompiled, &phenotype_bytes)?,
             ScaffoldContractError::PhenotypeCompile
         );
         validate_nano512_foundation_authority(

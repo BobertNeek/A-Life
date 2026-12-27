@@ -119,6 +119,12 @@ impl PortableAssetDigest {
         Self(format!("fnv1a64:{:016x}", hash.finish()))
     }
 
+    pub fn for_pretty_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
+        let mut hash = Fnv1aWriter::new();
+        serde_json::to_writer_pretty(&mut hash, value)?;
+        Ok(Self(format!("fnv1a64:{:016x}", hash.finish())))
+    }
+
     pub fn for_file(path: &Path) -> Result<Self, PersistenceError> {
         Self::for_open_file(path, fs::File::open(path)?)
     }

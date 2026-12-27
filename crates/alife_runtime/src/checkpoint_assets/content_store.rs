@@ -3,10 +3,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use super::phenotype_cache::PhenotypeCache;
 use alife_world::persistence::{
     AssetKind, AssetManifest, AssetManifestEntry, AssetPresence, GpuBrainAssetRef, PersistenceError,
     PortableAssetDigest, PortableSaveFile, GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
@@ -21,11 +23,20 @@ fn invalid(msg: impl Into<String>) -> GameAppShellError {
     GameAppShellError::InvalidProductionFrontend { message: msg.into() }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GpuCheckpointAssetStore {
     root: PathBuf,
     _output_budget: Option<alife_storage::OutputBudget>,
+    pub(super) phenotypes: PhenotypeCache,
 }
+
+impl PartialEq for GpuCheckpointAssetStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self._output_budget == other._output_budget
+    }
+}
+
+impl Eq for GpuCheckpointAssetStore {}
 
 impl GpuCheckpointAssetStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, GameAppShellError> {
@@ -34,7 +45,7 @@ impl GpuCheckpointAssetStore {
             return Err(invalid("GPU checkpoint asset root is empty"));
         }
         let output_budget = alife_storage::budget_for(&root)?;
-        Ok(Self { root, _output_budget: output_budget })
+        Ok(Self { root, _output_budget: output_budget, phenotypes: PhenotypeCache::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -200,16 +211,48 @@ fn validate_kind(kind: &str) -> Result<(), GameAppShellError> {
     Ok(())
 }
 
+pub(super) fn file_equals_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    file_handle_equals_bytes(&mut file, bytes)
+}
+
+fn file_handle_equals_bytes(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<bool> {
+    if file.metadata()?.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+        return Ok(false);
+    }
+    let mut buf = [0_u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => return Ok(offset == bytes.len()),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(end) = offset.checked_add(read) else {
+            return Ok(false);
+        };
+        if end > bytes.len() || buf[..read] != bytes[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
+    }
+}
+
 fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if path.exists() {
-        return if fs::read(path)? == bytes {
-            Ok(())
-        } else {
-            Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display())))
-        };
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            return if file_handle_equals_bytes(&mut file, bytes)? {
+                Ok(())
+            } else {
+                Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display())))
+            };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let name = path
@@ -231,14 +274,14 @@ fn publish_temporary_content_addressed(temp: &Path, path: &Path, bytes: &[u8]) -
             sync_parent(path)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = fs::read(path);
+            let matches = file_equals_bytes(path, bytes);
             let cleanup = alife_storage::remove_file(temp);
-            match existing {
-                Ok(ex) if ex == bytes => {
+            match matches {
+                Ok(true) => {
                     cleanup?;
                     Ok(())
                 }
-                Ok(_) => Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display()))),
+                Ok(false) => Err(invalid(format!("content-addressed GPU checkpoint collision at {}", path.display()))),
                 Err(re) => Err(re.into()),
             }
         }

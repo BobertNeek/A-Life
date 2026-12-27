@@ -438,6 +438,10 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
         ],
     };
     manifest.validate_with_root(&root).unwrap();
+    assert_eq!(
+        PortableAssetDigest::for_pretty_json(&manifest).unwrap(),
+        PortableAssetDigest::for_bytes(&serde_json::to_vec_pretty(&manifest).unwrap())
+    );
     let mut wrong_size = manifest.clone();
     wrong_size.entries[0].size_bytes = Some(payload.len() as u64 + 1);
     assert!(matches!(wrong_size.validate_with_root(&root), Err(PersistenceError::InvalidAssetManifest { .. })));

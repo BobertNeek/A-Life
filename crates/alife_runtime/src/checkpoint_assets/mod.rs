@@ -5,6 +5,7 @@
 
 mod content_store;
 mod durable_manifest;
+mod phenotype_cache;
 mod replay_codec;
 mod state_codec;
 
