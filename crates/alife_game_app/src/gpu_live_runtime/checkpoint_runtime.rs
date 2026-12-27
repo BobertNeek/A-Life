@@ -5,6 +5,11 @@ use super::*;
 pub(super) type ExactCheckpointJournalWritesV1 =
     (Vec<ExactPopulationCheckpointJournalPromotionV1>, Vec<(u64, SleepJournalNeuralAuthority)>);
 
+enum CompletedSleepAction<'a> {
+    Drain,
+    Promote(&'a [(OrganismId, SleepState)]),
+}
+
 fn durable_world_snapshots_match(
     base: &alife_world::persistence::WorldSaveState,
     mut normalized: alife_world::persistence::WorldSaveState,
@@ -27,6 +32,37 @@ fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpo
     let store = GpuCheckpointAssetStore::new(durable_manifest.asset_root().to_path_buf())?;
     let sleep_journal_entry_count = durable_manifest.load_sleep_transaction_journal(&published)?.entries.len();
     Ok(GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count })
+}
+
+impl GpuLiveCheckpointDurability {
+    // Only an independent copy may fail without stopping the live writer.
+    // Reopen the exact generation and journal on the worker before allowing
+    // another request. A conflict or an uncertain commit is always terminal.
+    pub(super) fn manual_copy_failure_is_recoverable(
+        &self,
+        destination: &Path,
+        error: &alife_runtime::GpuRuntimeError,
+    ) -> bool {
+        use alife_runtime::GpuRuntimeError;
+        let live = self.durable_manifest.save_path();
+        if matches!(
+            error,
+            GpuRuntimeError::GpuCheckpointManifestConflict { .. }
+                | GpuRuntimeError::GpuCheckpointAuthorityPostCommitValidation { .. }
+        ) || destination == live
+            || std::fs::canonicalize(destination).is_ok_and(|path| path == live)
+        {
+            return false;
+        }
+        self.durable_manifest.load().is_ok_and(|current| {
+            current.digest == self.published.digest
+                && current.same_exact_save(&self.published)
+                && self
+                    .durable_manifest
+                    .load_sleep_transaction_journal(&current)
+                    .is_ok_and(|journal| journal.entries.len() == self.sleep_journal_entry_count)
+        })
+    }
 }
 
 impl GpuLiveBrainRuntime {
@@ -136,8 +172,7 @@ impl GpuLiveBrainRuntime {
         }
         if let Some(permit) = self.paused_completed_sleep_permit.take() {
             if let Err(error) = self.resume_paused_completed_sleep(*permit) {
-                self.exact_checkpoint_coordinator.fail_stop();
-                self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
+                self.fail_checkpoint_publication(&error);
                 return Err(error);
             }
         }
@@ -458,7 +493,7 @@ impl GpuLiveBrainRuntime {
         self.exact_checkpoint_waiting_for_sleep_journal = false;
         if let Some(dest) = self.manual_checkpoint_waiting_for_sleep_journal.take() {
             // The manual request starts its own capture after the drain.
-            self.request_manual_checkpoint(dest)?;
+            self.request_manual_checkpoint(dest).inspect_err(|error| self.fail_queued_manual_checkpoint(error))?;
         } else {
             self.request_exact_population_checkpoint()?;
         }
@@ -482,8 +517,9 @@ impl GpuLiveBrainRuntime {
             SleepJournalPublicationWorkerPollV1::Panicked => {
                 self.performance_metrics.sleep_journal_worker_failures =
                     self.performance_metrics.sleep_journal_worker_failures.saturating_add(1);
-                self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-                return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
+                let error = ScaffoldContractError::NeuralBackendUnavailable.into();
+                self.fail_checkpoint_publication(&error);
+                return Err(error);
             }
             SleepJournalPublicationWorkerPollV1::Ready(final_res) => {
                 self.admit_sleep_journal_publication(final_res)?;
@@ -511,11 +547,15 @@ impl GpuLiveBrainRuntime {
             Err(e) => {
                 self.performance_metrics.sleep_journal_worker_failures =
                     self.performance_metrics.sleep_journal_worker_failures.saturating_add(1);
-                self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
+                self.fail_checkpoint_publication(&e);
                 return Err(e);
             }
         };
-        let d = self.checkpoint_durability.as_mut().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        let Some(d) = self.checkpoint_durability.as_mut() else {
+            let error = ScaffoldContractError::MissingPhaseData.into();
+            self.fail_checkpoint_publication(&error);
+            return Err(error);
+        };
         let expected_gen = final_res.expected_base_generation.map_or(Some(1), |g| g.checked_add(1));
         let entry_count = usize::try_from(final_res.entry_count)
             .ok()
@@ -527,8 +567,9 @@ impl GpuLiveBrainRuntime {
             || !d.published.same_exact_save(&published)
             || entry_count.is_none()
         {
-            self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+            let error = ScaffoldContractError::ConsolidationGenerationMismatch.into();
+            self.fail_checkpoint_publication(&error);
+            return Err(error);
         }
         d.published = published;
         d.sleep_journal_entry_count = entry_count.unwrap();
@@ -597,6 +638,11 @@ impl GpuLiveBrainRuntime {
 
     #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn poll_persistence_for_shutdown(&mut self) -> Result<(), GameAppShellError> {
+        if self.persistence_failed_for_shutdown() {
+            // A retained ticket or join can still need cleanup. Never start
+            // queued journal or manual work against a failed publication.
+            return self.poll_exact_population_checkpoint();
+        }
         if self.sleep_journal_publication_worker.is_none()
             && self.checkpoint_durability.is_some()
             && !self.exact_checkpoint_coordinator.is_active()
@@ -608,7 +654,7 @@ impl GpuLiveBrainRuntime {
         self.poll_sleep_journal_publication()?;
         self.poll_exact_population_checkpoint()?;
         if matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { .. }) {
-            self.finalize_awaiting_exact_checkpoint(&[])?;
+            self.finalize_awaiting_exact_checkpoint(CompletedSleepAction::Drain)?;
         }
         Ok(())
     }
@@ -618,7 +664,8 @@ impl GpuLiveBrainRuntime {
             if let Some(worker) = self.sleep_journal_publication_worker.take() {
                 let res = worker
                     .finish()
-                    .map_err(|_| GameAppShellError::from(ScaffoldContractError::NeuralBackendUnavailable))?;
+                    .map_err(|_| GameAppShellError::from(ScaffoldContractError::NeuralBackendUnavailable))
+                    .inspect_err(|error| self.fail_checkpoint_publication(error))?;
                 self.admit_sleep_journal_publication(res)?;
             }
             if self.pending_sleep_journal_entries.is_empty() {
@@ -695,11 +742,7 @@ impl GpuLiveBrainRuntime {
             }
             Ok::<_, GameAppShellError>(())
         })();
-        if result.is_err() {
-            self.exact_checkpoint_coordinator.fail_stop();
-            self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
-        }
-        result
+        result.inspect_err(|error| self.fail_checkpoint_publication(error))
     }
 
     pub(super) fn queue_exact_checkpoint_journal_entries(
@@ -770,8 +813,7 @@ impl GpuLiveBrainRuntime {
         worker: ExactPopulationCheckpointWorkerOwnerV1,
         error: GameAppShellError,
     ) {
-        self.exact_checkpoint_coordinator.fail_stop();
-        self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
+        self.fail_checkpoint_publication(&error);
         self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::FailedJoining {
             transaction_id,
             failed: worker.abort_and_retain(error),
@@ -784,8 +826,7 @@ impl GpuLiveBrainRuntime {
         ticket: GpuExactPopulationCaptureTicketV1,
         error: GameAppShellError,
     ) {
-        self.exact_checkpoint_coordinator.fail_stop();
-        self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
+        self.fail_checkpoint_publication(&error);
         self.exact_checkpoint_work =
             ExactPopulationCheckpointRuntimeWorkV1::CaptureFailed { transaction_id, ticket, error: Some(error) };
     }
@@ -833,14 +874,78 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
+    // A missing sleeper is only accounted for once its archive transaction
+    // and removal both completed after this exact capture.
+    pub(super) fn validate_checkpoint_retirement(
+        &self,
+        id: OrganismId,
+        checkpoint_tick: Tick,
+    ) -> Result<(), ScaffoldContractError> {
+        let receipt = self.archive_retirement_receipt(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        receipt.validate_contract()?;
+        if receipt.organism_id != id
+            || receipt.death_tick < checkpoint_tick
+            || receipt.death_tick > self.world.tick()
+            || self.handles.contains_key(&id.raw())
+            || self.residents.contains_key(&id.raw())
+            || self.world.organism_registry().get(id).is_some()
+        {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+        }
+        Ok(())
+    }
+
+    fn completed_sleep_needs_tick(
+        &self,
+        permit: &DurableCompletedCheckpointPermitV1,
+    ) -> Result<bool, ScaffoldContractError> {
+        let mut live = false;
+        for creature in &permit.published().save.creatures {
+            let Some(brain) = &creature.gpu_brain else { continue };
+            if !matches!(brain.sleep.consolidation, ConsolidationState::Completed { .. }) {
+                continue;
+            }
+            let id = creature.organism_id;
+            let raw = id.raw();
+            let Some(handle) = self.handles.get(&raw) else {
+                self.validate_checkpoint_retirement(id, permit.checkpoint_tick())?;
+                continue;
+            };
+            if handle.organism_id() != id || self.world.organism_registry().get(id).is_none() {
+                return Err(ScaffoldContractError::BrainOwnershipMismatch);
+            }
+            let resident = self.residents.get(&raw).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+            if resident.sleep_scheduler.state() != brain.sleep {
+                return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+            }
+            live = true;
+        }
+        Ok(live)
+    }
+
+    /// Arrange death between worker submission and admission in GPU regressions.
+    /// Reconciliation still owns the archive receipt, GPU scrub and follow-up.
+    #[cfg(feature = "gpu-tests")]
+    pub fn retire_completed_sleeper_for_test(&mut self, id: OrganismId) -> Result<(), GameAppShellError> {
+        if !matches!(self.sleep_state_for_test(id)?.consolidation, ConsolidationState::Completed { .. }) {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        let mut record = self.world.organism_registry().get(id).cloned().ok_or(ScaffoldContractError::InvalidId)?;
+        record.mark_dead(self.world.tick()).map_err(|_| ScaffoldContractError::InvalidId)?;
+        self.world.replace_organism_record_exact(record)?;
+        self.reconcile_population()
+    }
+
     pub(super) fn promote_durable_completed_sleep_batch(
         &mut self,
         promotions: &[(OrganismId, SleepState)],
     ) -> Result<(), GameAppShellError> {
-        if promotions.is_empty() {
+        if promotions.is_empty()
+            && !matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { .. })
+        {
             return Ok(());
         }
-        self.finalize_awaiting_exact_checkpoint(promotions)
+        self.finalize_awaiting_exact_checkpoint(CompletedSleepAction::Promote(promotions))
     }
 
     pub(super) fn dispatch_finalize_exact_worker(
@@ -888,9 +993,9 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    pub(super) fn finalize_awaiting_exact_checkpoint(
+    fn finalize_awaiting_exact_checkpoint(
         &mut self,
-        promotions: &[(OrganismId, SleepState)],
+        action: CompletedSleepAction<'_>,
     ) -> Result<(), GameAppShellError> {
         let work = std::mem::take(&mut self.exact_checkpoint_work);
         let ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { permit, worker } = work else {
@@ -906,6 +1011,34 @@ impl GpuLiveBrainRuntime {
             );
             return Err(e.into());
         }
+        let (promotions, draining) = match action {
+            CompletedSleepAction::Drain => (&[][..], true),
+            CompletedSleepAction::Promote(batch) => (batch, false),
+        };
+        let park = if promotions.is_empty() {
+            match self.completed_sleep_needs_tick(&permit) {
+                Ok(true) if !draining => {
+                    // A living sleeper still owns this permit. A poll must not
+                    // consume it before the ordinary staged GPU commit.
+                    self.exact_checkpoint_work =
+                        ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { permit, worker };
+                    return Ok(());
+                }
+                Ok(live) => live,
+                Err(error) => {
+                    let surfaced = GameAppShellError::from(error);
+                    self.fail_queued_manual_checkpoint(&surfaced);
+                    self.retain_failed_exact_checkpoint_worker(
+                        tx,
+                        worker,
+                        ScaffoldContractError::BrainOwnershipMismatch.into(),
+                    );
+                    return Err(surfaced);
+                }
+            }
+        } else {
+            false
+        };
         let (mut worker_promotions, queued_auths) = match self.take_exact_checkpoint_journal_writes(&permit) {
             Ok(w) => w,
             Err(e) => {
@@ -974,17 +1107,7 @@ impl GpuLiveBrainRuntime {
             }
         };
         self.dispatch_finalize_exact_worker(tx, worker, worker_promotions, authorities, !promotions.is_empty())?;
-        // A retired sleeper in an older capture cannot consume a permit.
-        // Never reopen a writer for an empty promotion batch in that case.
-        if promotions.is_empty()
-            && permit.published().save.creatures.iter().any(|creature| {
-                let Some(brain) = &creature.gpu_brain else { return false };
-                let raw = creature.organism_id.raw();
-                matches!(brain.sleep.consolidation, ConsolidationState::Completed { .. })
-                    && self.handles.contains_key(&raw)
-                    && self.residents.get(&raw).is_some_and(|resident| resident.sleep_scheduler.state() == brain.sleep)
-            })
-        {
+        if park {
             self.paused_completed_sleep_permit = Some(Box::new(permit));
         }
         Ok(())

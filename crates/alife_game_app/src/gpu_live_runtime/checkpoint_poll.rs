@@ -12,13 +12,77 @@ fn capture_failure_error(f: alife_gpu_backend::GpuExactPopulationCaptureFailureV
 }
 
 impl GpuLiveBrainRuntime {
-    fn fail_exact_population_checkpoint(&mut self) {
+    #[cfg(feature = "gpu-tests")]
+    pub fn force_pending_capture_decode_failure_for_test(&mut self) {
+        let ExactPopulationCheckpointRuntimeWorkV1::Capture { ticket, .. } = &mut self.exact_checkpoint_work else {
+            panic!("the test requires a submitted capture");
+        };
+        ticket.force_decode_identity_failure_for_test();
+    }
+
+    pub(super) fn fail_queued_manual_checkpoint(&mut self, error: &GameAppShellError) {
+        if let GpuManualCheckpointStatus::Queued { destination, .. } = &self.manual_checkpoint_status {
+            self.manual_checkpoint_status =
+                GpuManualCheckpointStatus::Failed { destination: destination.clone(), message: error.to_string() };
+        }
+    }
+
+    fn admit_manual_completion(&mut self, manual: ManualCheckpointCompletionV1) {
+        let GpuManualCheckpointStatus::Queued { destination, checkpoint_tick } = &self.manual_checkpoint_status else {
+            return;
+        };
+        // Even a matching destination and tick can refer to a newer request.
+        if self.exact_checkpoint_coordinator.manual_pending()
+            || self.manual_checkpoint_waiting_for_sleep_journal.is_some()
+            || *destination != manual.destination
+            || *checkpoint_tick > manual.checkpoint_tick
+        {
+            return;
+        }
+        self.manual_checkpoint_status = match manual.copy_error {
+            Some(message) => GpuManualCheckpointStatus::Failed { destination: manual.destination, message },
+            None => GpuManualCheckpointStatus::Complete {
+                destination: manual.destination,
+                checkpoint_tick: manual.checkpoint_tick,
+            },
+        };
+    }
+
+    /// A terminal write also strands any manual request queued behind it.
+    /// Keep outstanding worker and capture owners until their normal cleanup.
+    pub(super) fn fail_checkpoint_publication(&mut self, error: &GameAppShellError) {
+        self.fail_queued_manual_checkpoint(error);
         self.exact_checkpoint_coordinator.fail_stop();
-        self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
+        if matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::Idle) {
+            self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
+        }
         self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
     }
 
     pub(super) fn poll_exact_population_checkpoint(&mut self) -> Result<(), GameAppShellError> {
+        self.poll_exact_population_checkpoint_inner().inspect_err(|error| self.fail_checkpoint_publication(error))
+    }
+
+    fn retain_checkpoint_report(
+        &mut self,
+        transaction_id: u64,
+        worker: ExactPopulationCheckpointWorkerOwnerV1,
+        report: ExactPopulationCheckpointWorkerFinalV1,
+        journal_commit: Option<ExactPopulationCheckpointJournalCommitV1>,
+    ) {
+        if let Err(error) = &report.result {
+            // The failure is known even if joining will take another poll.
+            self.fail_checkpoint_publication(error);
+        }
+        self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Finalizing {
+            transaction_id,
+            report,
+            join_handle: worker.into_join_handle(),
+            journal_commit,
+        };
+    }
+
+    fn poll_exact_population_checkpoint_inner(&mut self) -> Result<(), GameAppShellError> {
         use ExactPopulationCheckpointRuntimeWorkV1 as W;
         use ExactPopulationCheckpointStageV1 as Stage;
         use ExactPopulationCheckpointWorkerEventV1 as Ev;
@@ -49,10 +113,7 @@ impl GpuLiveBrainRuntime {
                             W::Capture { transaction_id, expected_base_digest, host, context, ticket };
                         Ok(())
                     }
-                    GpuExactPopulationCapturePollV1::Failed(f) => {
-                        self.fail_exact_population_checkpoint();
-                        Err(capture_failure_error(f))
-                    }
+                    GpuExactPopulationCapturePollV1::Failed(f) => Err(capture_failure_error(f)),
                     GpuExactPopulationCapturePollV1::Ready(capture) => {
                         let ready = (|| -> Result<_, GameAppShellError> {
                             self.exact_checkpoint_coordinator.transition(Stage::CpuBytesReady)?;
@@ -95,16 +156,8 @@ impl GpuLiveBrainRuntime {
                                 worker,
                             })
                         })();
-                        match ready {
-                            Ok(next) => {
-                                self.exact_checkpoint_work = next;
-                                Ok(())
-                            }
-                            Err(e) => {
-                                self.fail_exact_population_checkpoint();
-                                Err(e)
-                            }
-                        }
+                        self.exact_checkpoint_work = ready?;
+                        Ok(())
                     }
                 }
             }
@@ -152,12 +205,7 @@ impl GpuLiveBrainRuntime {
                     Ok(())
                 }
                 Ok(Some(Ev::Final(report))) => {
-                    self.exact_checkpoint_work = W::Finalizing {
-                        transaction_id,
-                        report,
-                        join_handle: worker.into_join_handle(),
-                        journal_commit: None,
-                    };
+                    self.retain_checkpoint_report(transaction_id, worker, report, None);
                     Ok(())
                 }
                 Ok(Some(Ev::ExactPublished(_))) => {
@@ -194,6 +242,7 @@ impl GpuLiveBrainRuntime {
                         Ok(p) => p,
                         Err(e) => {
                             let surfaced = GameAppShellError::from(e);
+                            self.fail_queued_manual_checkpoint(&surfaced);
                             self.retain_failed_exact_checkpoint_worker(
                                 transaction_id,
                                 worker,
@@ -236,12 +285,7 @@ impl GpuLiveBrainRuntime {
                     Ok(())
                 }
                 Ok(Some(Ev::Final(report))) => {
-                    self.exact_checkpoint_work = W::Finalizing {
-                        transaction_id: prepared.transaction_id,
-                        report,
-                        join_handle: worker.into_join_handle(),
-                        journal_commit: None,
-                    };
+                    self.retain_checkpoint_report(prepared.transaction_id, worker, report, None);
                     Ok(())
                 }
                 Ok(Some(Ev::ExactPublished(success))) => {
@@ -285,6 +329,7 @@ impl GpuLiveBrainRuntime {
                     });
                     if has_completed {
                         self.exact_checkpoint_work = W::AwaitingJournal { permit, worker };
+                        self.promote_durable_completed_sleep_batch(&[])?;
                     } else {
                         let (writes, auths) = match self.take_exact_checkpoint_journal_writes(&permit) {
                             Ok(w) => w,
@@ -300,7 +345,7 @@ impl GpuLiveBrainRuntime {
             },
             W::AwaitingJournal { permit, worker } => {
                 self.exact_checkpoint_work = W::AwaitingJournal { permit, worker };
-                Ok(())
+                self.promote_durable_completed_sleep_batch(&[])
             }
             W::JournalWorker { transaction_id, worker, journal_commit } => match worker.try_recv_event() {
                 Ok(None) => {
@@ -324,12 +369,7 @@ impl GpuLiveBrainRuntime {
                     Ok(())
                 }
                 Ok(Some(Ev::Final(report))) => {
-                    self.exact_checkpoint_work = W::Finalizing {
-                        transaction_id,
-                        report,
-                        join_handle: worker.into_join_handle(),
-                        journal_commit,
-                    };
+                    self.retain_checkpoint_report(transaction_id, worker, report, journal_commit);
                     Ok(())
                 }
             },
@@ -349,33 +389,10 @@ impl GpuLiveBrainRuntime {
                     return Ok(());
                 }
                 if join_handle.join().is_err() {
-                    self.fail_exact_population_checkpoint();
                     return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
                 }
                 self.checkpoint_durability = Some(report.durability);
-                if let Err(e) = report.result {
-                    if let GpuManualCheckpointStatus::Queued { destination, .. } = &self.manual_checkpoint_status {
-                        self.manual_checkpoint_status = GpuManualCheckpointStatus::Failed {
-                            destination: destination.clone(),
-                            message: e.to_string(),
-                        };
-                    }
-                    self.fail_exact_population_checkpoint();
-                    return Err(e);
-                }
-                if let Some(manual) = report.manual_completion {
-                    // A second request can be waiting for a later capture of
-                    // the very same tick and destination.
-                    if !self.exact_checkpoint_coordinator.manual_pending()
-                        && self.manual_checkpoint_waiting_for_sleep_journal.is_none()
-                        && matches!(&self.manual_checkpoint_status, GpuManualCheckpointStatus::Queued { destination, checkpoint_tick } if destination == &manual.destination && manual.checkpoint_tick >= *checkpoint_tick)
-                    {
-                        self.manual_checkpoint_status = GpuManualCheckpointStatus::Complete {
-                            destination: manual.destination,
-                            checkpoint_tick: manual.checkpoint_tick,
-                        };
-                    }
-                }
+                report.result?;
                 if let Some(jc) = journal_commit {
                     if jc.contains_completed_promotion {
                         self.performance_metrics.sleep_promotion_publish_calls =
@@ -384,19 +401,14 @@ impl GpuLiveBrainRuntime {
                     let mut refreshed = Vec::with_capacity(jc.authorities.len());
                     for (raw, _) in &jc.authorities {
                         let Some(handle) = self.handles.get(raw).copied() else {
-                            if self.archive_retirement_receipts.contains_key(raw) {
-                                continue;
-                            }
-                            self.fail_exact_population_checkpoint();
-                            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+                            let active = self
+                                .exact_checkpoint_coordinator
+                                .active_identity()
+                                .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+                            self.validate_checkpoint_retirement(OrganismId(*raw), active.checkpoint_tick)?;
+                            continue;
                         };
-                        let auth = match capture_sleep_journal_neural_authority(&mut self.backend, handle) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                self.fail_exact_population_checkpoint();
-                                return Err(e.into());
-                            }
-                        };
+                        let auth = capture_sleep_journal_neural_authority(&mut self.backend, handle)?;
                         refreshed.push((*raw, auth));
                     }
                     self.sleep_journal_neural_authorities.extend(refreshed);
@@ -409,17 +421,8 @@ impl GpuLiveBrainRuntime {
                         .exact_checkpoint_coordinator
                         .request_exact(self.world.tick(), d.published.digest.as_str().to_string())?;
                 }
-                let follow_up = self
-                    .exact_checkpoint_coordinator
-                    .transition(Stage::Complete)
-                    .and_then(|()| self.exact_checkpoint_coordinator.finish());
-                let follow_up = match follow_up {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.fail_exact_population_checkpoint();
-                        return Err(e.into());
-                    }
-                };
+                self.exact_checkpoint_coordinator.transition(Stage::Complete)?;
+                let follow_up = self.exact_checkpoint_coordinator.finish()?;
                 self.performance_metrics.exact_checkpoint_transactions_completed =
                     self.performance_metrics.exact_checkpoint_transactions_completed.saturating_add(1);
                 self.performance_metrics.exact_checkpoint_transaction_wall_ns = self
@@ -432,10 +435,10 @@ impl GpuLiveBrainRuntime {
                     self.start_sleep_journal_publication(pending)?;
                 }
                 if follow_up {
-                    if let Err(e) = self.request_exact_population_checkpoint() {
-                        self.fail_exact_population_checkpoint();
-                        return Err(e);
-                    }
+                    self.request_exact_population_checkpoint()?;
+                }
+                if let Some(manual) = report.manual_completion {
+                    self.admit_manual_completion(manual);
                 }
                 Ok(())
             }

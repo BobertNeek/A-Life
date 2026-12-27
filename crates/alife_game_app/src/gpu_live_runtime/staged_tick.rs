@@ -88,9 +88,7 @@ impl GpuLiveBrainRuntime {
         }
         self.clear_last_tick_receipts();
         if self.handles.is_empty() {
-            if matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { .. }) {
-                self.finalize_awaiting_exact_checkpoint(&[])?;
-            }
+            self.promote_durable_completed_sleep_batch(&[])?;
             self.world.try_advance_tick()?;
             return Ok(Vec::new());
         }

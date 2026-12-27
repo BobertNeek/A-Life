@@ -202,6 +202,146 @@ fn wait_for_exact_publication(runtime: &mut GpuLiveBrainRuntime) {
     }
 }
 
+fn wait_for_checkpoint_work(runtime: &mut GpuLiveBrainRuntime, target: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let (_, work) = runtime.exact_checkpoint_state_for_test();
+        if work == target {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline && !matches!(work, "Idle" | "AwaitingJournal"),
+            "expected {target}, stranded at {work}"
+        );
+        runtime.poll_exact_checkpoint_for_test().unwrap();
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+fn assert_manual_fails_with_persistence(runtime: &mut GpuLiveBrainRuntime, destination: &Path) {
+    let tick = runtime.world_tick_for_test();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        assert!(Instant::now() < deadline, "manual request remained queued");
+        let outcome = runtime.poll_persistence_for_shutdown_for_test();
+        assert_eq!(runtime.world_tick_for_test(), tick);
+        if outcome.is_err() || runtime.exact_checkpoint_failed_for_test() {
+            assert!(runtime.exact_checkpoint_failed_for_test());
+            let failed = runtime.manual_checkpoint_status().clone();
+            assert!(
+                matches!(
+                    &failed,
+                    GpuManualCheckpointStatus::Failed { destination: actual, message }
+                        if actual == destination && !message.is_empty()
+                ),
+                "terminal poll left manual status {failed:?}"
+            );
+            assert!(!destination.exists());
+            assert!(runtime.request_manual_checkpoint(destination.with_extension("retry")).is_err());
+            assert_eq!(runtime.manual_checkpoint_status(), &failed);
+            return;
+        }
+        assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Queued { .. }));
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn phase31_failed_capture_decode_immediately_reports_the_manual_destination() {
+    let CanonicalRuntimeFixture { root, save_path, mut runtime, .. } = canonical_runtime(31_111, 1);
+    runtime.tick().unwrap();
+    let before = fs::read(&save_path).unwrap();
+    let destination = root.join("bad-readback.json");
+    runtime.request_manual_checkpoint(destination.clone()).unwrap();
+    runtime.force_pending_capture_decode_failure_for_test();
+    assert_manual_fails_with_persistence(&mut runtime, &destination);
+    assert!(matches!(
+        runtime.manual_checkpoint_status(),
+        GpuManualCheckpointStatus::Failed { message, .. } if message.contains("DecodeIdentity")
+    ));
+    assert_eq!(fs::read(&save_path).unwrap(), before);
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn phase31_terminal_capture_fails_both_current_and_deferred_manual_requests() {
+    for deferred in [false, true] {
+        let CanonicalRuntimeFixture { root, save_path, mut runtime, .. } = canonical_runtime(31_108, 1);
+        runtime.tick().unwrap();
+        let before = fs::read(&save_path).unwrap();
+        let destination = root.join("unpublished.json");
+        if deferred {
+            runtime.force_exact_checkpoint_permit_prevalidation_failure_for_test().unwrap();
+            runtime.request_manual_checkpoint(destination.clone()).unwrap();
+            assert!(runtime.exact_checkpoint_follow_up_queued_for_test());
+        } else {
+            runtime.request_manual_checkpoint(destination.clone()).unwrap();
+            runtime.force_exact_checkpoint_pre_worker_transition_failure_for_test().unwrap();
+        }
+        assert_manual_fails_with_persistence(&mut runtime, &destination);
+        assert_eq!(fs::read(&save_path).unwrap(), before);
+        drop(runtime);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn phase31_terminal_sleep_journal_conflict_fails_the_manual_waiting_behind_it() {
+    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms } = canonical_runtime(31_109, 1);
+    enter_recovery_sleep(&mut runtime, &organisms);
+    let (_, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
+    let mut replacement = loaded.into_save();
+    replacement.save_id = "phase31-external-journal-writer".to_string();
+    GpuDurableSaveManifest::publish_snapshot(&save_path, &asset_root, &replacement).unwrap();
+    let external = fs::read(&save_path).unwrap();
+    let starts = runtime.performance_metrics().sleep_journal_worker_starts;
+    runtime.tick().unwrap();
+    assert_eq!(runtime.performance_metrics().sleep_journal_worker_starts, starts + 1);
+    let destination = root.join("after-journal.json");
+    runtime.request_manual_checkpoint(destination.clone()).unwrap();
+    assert!(runtime.exact_checkpoint_active_tick_for_test().is_none());
+    assert_manual_fails_with_persistence(&mut runtime, &destination);
+    assert_eq!(fs::read(&save_path).unwrap(), external);
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn phase31_bad_manual_copy_can_retry_and_cannot_fail_a_newer_request() {
+    let CanonicalRuntimeFixture { root, asset_root, mut runtime, .. } = canonical_runtime(31_110, 1);
+    runtime.tick().unwrap();
+    let tick = runtime.world_tick_for_test();
+    let file = root.join("file");
+    fs::write(&file, b"keep").unwrap();
+    let invalid = file.join("manual.json");
+    runtime.request_manual_checkpoint(invalid.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !runtime.persistence_idle_for_shutdown_for_test() {
+        assert!(Instant::now() < deadline);
+        runtime.poll_persistence_for_shutdown_for_test().unwrap();
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    assert!(matches!(
+        runtime.manual_checkpoint_status(),
+        GpuManualCheckpointStatus::Failed { destination, message } if destination == &invalid && !message.is_empty()
+    ));
+    assert!(!runtime.exact_checkpoint_failed_for_test());
+    assert_eq!(fs::read(&file).unwrap(), b"keep");
+
+    // The first command is already owned by the worker when a newer save
+    // arrives. Its delayed copy failure must not settle that newer request.
+    runtime.request_manual_checkpoint(invalid).unwrap();
+    wait_for_checkpoint_work(&mut runtime, "JournalWorker");
+    let retry = root.join("retry.json");
+    runtime.request_manual_checkpoint(retry.clone()).unwrap();
+    assert_eq!(wait_for_manual_save_while_paused(&mut runtime, &asset_root, &retry, tick), tick);
+    assert!(runtime.persistence_idle_for_shutdown_for_test());
+    assert_eq!(runtime.tick().unwrap().len(), 1);
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn enter_recovery_sleep(runtime: &mut GpuLiveBrainRuntime, organisms: &[OrganismId]) {
     // Accumulate real replay before requesting the ordinary recovery path.
     for _ in 0..8 {
@@ -232,6 +372,63 @@ fn drain_completed_sleep_while_paused(runtime: &mut GpuLiveBrainRuntime) {
     assert_eq!(after.sleep_promotion_calls, before.sleep_promotion_calls);
     assert_eq!(after.sleep_promotion_publish_calls, before.sleep_promotion_publish_calls);
     assert!(runtime.last_memory_compaction_receipts().is_empty());
+}
+
+#[test]
+fn phase31_retired_completed_sleeper_releases_writer_for_awake_peer_and_newer_save() {
+    let CanonicalRuntimeFixture { root, asset_root, mut runtime, organisms, .. } = canonical_runtime(31_107, 2);
+    let (sleeper, peer) = (organisms[0], organisms[1]);
+    enter_recovery_sleep(&mut runtime, &[sleeper]);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !matches!(runtime.sleep_state_for_test(sleeper).unwrap().consolidation, ConsolidationState::Completed { .. })
+    {
+        assert!(Instant::now() < deadline && runtime.world_tick_for_test().raw() < 256);
+        runtime.tick().unwrap();
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    while runtime.exact_checkpoint_active_tick_for_test().is_none() {
+        assert!(Instant::now() < deadline);
+        runtime.poll_persistence_for_shutdown_for_test().unwrap();
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    wait_for_checkpoint_work(&mut runtime, "Worker");
+    let captured_tick = runtime.exact_checkpoint_active_tick_for_test().unwrap();
+    // One gameplay poll can at most authorize publication. It cannot also
+    // consume its result, so retirement below always precedes admission.
+    runtime.tick().unwrap();
+    let tick = runtime.world_tick_for_test();
+    assert!(tick > captured_tick);
+    assert_eq!(runtime.sleep_state_for_test(peer).unwrap().phase, alife_core::SleepPhase::Awake);
+    runtime.retire_completed_sleeper_for_test(sleeper).unwrap();
+    let receipt = runtime.archive_retirement_receipt(sleeper).unwrap();
+    assert_eq!(receipt.organism_id, sleeper);
+    assert_eq!(receipt.death_tick, tick);
+    assert!(runtime.exact_checkpoint_follow_up_queued_for_test());
+    let entity = runtime.world_snapshot().organism_registry().get(peer).unwrap().world_entity_id();
+    runtime.rename_player_creature(entity, "Willow").unwrap();
+    let peer_learning = runtime.learning_state_for_test(peer).unwrap();
+    let peer_memory = runtime.memory_compaction_checkpoint(peer).unwrap();
+    let destination = root.join("survivor.json");
+    runtime.request_manual_checkpoint(destination.clone()).unwrap();
+
+    // Use the ordinary poll first. A shutdown drain alone would hide the stall.
+    wait_for_checkpoint_work(&mut runtime, "JournalWorker");
+    assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Queued { .. }));
+    assert_eq!(wait_for_manual_save_while_paused(&mut runtime, &asset_root, &destination, tick), tick);
+    assert_eq!(runtime.learning_state_for_test(peer).unwrap(), peer_learning);
+    assert_eq!(runtime.memory_compaction_checkpoint(peer), Some(peer_memory));
+    assert_eq!(runtime.performance_metrics().sleep_promotion_calls, 0);
+    let (manifest, saved) = GpuDurableSaveManifest::open_loaded(&destination, &asset_root).unwrap();
+    assert_eq!(saved.save.creatures.len(), 1);
+    assert_eq!(saved.save.creatures[0].organism_id, peer);
+    let world = saved.save.restore_headless_world().unwrap();
+    assert!(world.organism_registry().get(sleeper).is_none());
+    assert_eq!(world.entity(entity).unwrap().label, "Willow");
+    assert!(manifest.load_sleep_transaction_journal(&saved).unwrap().entries.is_empty());
+    assert_eq!(runtime.tick().unwrap().len(), 1);
+    assert_eq!(runtime.world_tick_for_test().raw(), tick.raw() + 1);
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -422,6 +619,8 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     let durable_before_failure = durable.load().unwrap();
     let journal_before_failure = durable.load_sleep_transaction_journal(&durable_before_failure).unwrap();
     runtime.tick().unwrap();
+    let blocked_manual = root.join("blocked-by-promotion-conflict.json");
+    runtime.request_manual_checkpoint(blocked_manual.clone()).unwrap();
     assert_eq!(
         durable_completed
             .iter()
@@ -447,6 +646,12 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
         publication_error,
         GameAppShellError::GpuRuntime(alife_game_app::GpuRuntimeError::GpuCheckpointManifestConflict { .. })
     ));
+    assert!(matches!(
+        runtime.manual_checkpoint_status(),
+        GpuManualCheckpointStatus::Failed { destination, message }
+            if destination == &blocked_manual && message.contains("compare-and-swap conflict")
+    ));
+    assert!(!blocked_manual.exists());
     assert_eq!(fs::read(&save_path).unwrap(), save_before_failure);
     let durable_after_failure = durable.load().unwrap();
     assert_eq!(durable_after_failure, durable_before_failure);

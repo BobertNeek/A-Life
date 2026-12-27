@@ -1889,6 +1889,7 @@ struct ExactPopulationCheckpointWorkerFinalV1 {
 struct ManualCheckpointCompletionV1 {
     destination: PathBuf,
     checkpoint_tick: Tick,
+    copy_error: Option<String>,
 }
 
 impl ExactCognitiveHostSnapshotV1 {
@@ -2230,15 +2231,22 @@ fn run_exact_population_checkpoint_finalize_worker(
                 Err(error) => (Err(error), None),
                 Ok(_) => match manual {
                     Some(request) => {
-                        let completion = ManualCheckpointCompletionV1 {
+                        let mut completion = ManualCheckpointCompletionV1 {
                             destination: request.destination.clone(),
                             checkpoint_tick: durability.published.save.world.tick,
+                            copy_error: None,
                         };
                         match durability
                             .durable_manifest
                             .complete_manual_save(&request.destination, &durability.published)
                         {
                             Ok(()) => (Ok(()), Some(completion)),
+                            Err(error)
+                                if durability.manual_copy_failure_is_recoverable(&request.destination, &error) =>
+                            {
+                                completion.copy_error = Some(error.to_string());
+                                (Ok(()), Some(completion))
+                            }
                             Err(error) => (Err(error.into()), None),
                         }
                     }
