@@ -19,6 +19,9 @@ use std::{
 #[derive(Resource, Default, Clone)]
 struct Finished(Arc<AtomicBool>);
 
+const WORKSHOP_FOV: f32 = 0.68;
+const CARRY_CAMERA: Vec3 = Vec3::new(0.68, 1.82, 4.1);
+
 fn folder() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shaper-playthrough")
 }
@@ -28,7 +31,8 @@ fn aim(world: &mut World, at: Vec3, offset: Vec3) {
     let (mut tf, mut projection, mut view) =
         world.query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>().single_mut(world).unwrap();
     *tf = Transform::from_translation(at + offset).looking_at(at, Vec3::Y);
-    *projection = Projection::Perspective(PerspectiveProjection { fov: 0.68, near: 0.08, far: 2600., ..default() });
+    *projection =
+        Projection::Perspective(PerspectiveProjection { fov: WORKSHOP_FOV, near: 0.08, far: 2600., ..default() });
     view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
 }
 
@@ -52,11 +56,64 @@ struct Playback {
     previous_balls: usize,
     pickup_cursor: Option<Vec2>,
     pickup_at: Option<Vec2>,
+    carry_site: usize,
     ball: Option<WorldEntityId>,
     show_grip_at: f64,
     design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
     kiln: Option<Vec3>,
     shots: usize,
+}
+
+impl Playback {
+    fn carry_cursor(&mut self, frame: u32, valid: Option<bool>) -> Vec2 {
+        // Input runs before the hand. Probe at 69, use the preceding hover's
+        // ring to retry once per update, then click in place at 75.
+        const SITES: [Vec2; 4] =
+            [Vec2::new(0.63, 0.54), Vec2::new(0.50, 0.75), Vec2::new(0.35, 0.62), Vec2::new(0.74, 0.68)];
+        if (70..=74).contains(&frame) && valid != Some(true) {
+            self.carry_site += 1;
+        }
+        *SITES.get(self.carry_site).expect("no valid set-down preview around the creature")
+    }
+}
+
+#[test]
+fn workshop_carry_waits_for_clear_ground_at_the_pavilion_hearth() {
+    // The recorded post-lead view put the first cursor inside the hearth.
+    let root = Vec3::new(94.45, 9.93, 183.67);
+    let center = alife_world::NURSERY_CENTER;
+    let mut scene = alife_world::HeadlessScenarioBuilder::new(1797992995685)
+        .agent("walker", OrganismId(1), Vec3f::new(root.x - center.x, root.z - center.z, 0.))
+        .build()
+        .unwrap();
+    scene.enable_island_v2_for_new_game().unwrap();
+    let terrain = scene.terrain().unwrap().clone();
+    let focus = root + Vec3::Y * 0.4;
+    let camera = Transform::from_translation(focus + CARRY_CAMERA).looking_at(focus, Vec3::Y);
+    let hit = |uv| {
+        let ray = god_hand::hover_ray(&camera, WORKSHOP_FOV, Vec2::new(1920., 1080.), uv).normalize();
+        let point = |v: Vec3| Vec3f::new(v.x, v.y, v.z);
+        terrain.surface().ray_hit(point(camera.translation), point(ray), 10_000.).unwrap()
+    };
+    let id = scene.entity_id("walker").unwrap();
+    let mut playback = Playback::default();
+    let lifted = scene.begin_player_hold(id).unwrap();
+    let blocked = hit(playback.carry_cursor(69, Some(true)));
+    let valid = scene.move_player_hold(blocked).is_ok();
+    assert!(!valid);
+    assert_eq!(scene.entity(id).unwrap().position, lifted);
+    assert_eq!(scene.player_held_object(), Some(id));
+
+    let retry = playback.carry_cursor(70, Some(valid));
+    let clear = hit(retry);
+    let valid = scene.move_player_hold(clear).is_ok();
+    assert!(valid);
+    for frame in 71..=75 {
+        assert_eq!(playback.carry_cursor(frame, Some(valid)), retry);
+    }
+    assert_eq!(scene.release_player_hold().unwrap(), Some(id));
+    let landed = scene.entity(id).unwrap().position;
+    assert_eq!((landed.x, landed.z), (clear.x, clear.z));
 }
 
 // The real desktop runner hands its runtime to a worker between updates.
@@ -135,7 +192,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
         34..=39 | 64..=65 => position(world, p + Vec3::Y * 0.35),
         66..=68 => state.pickup_cursor.unwrap(),
         40..=59 => size * Vec2::new(0.82, 0.58),
-        69..=80 => size * Vec2::new(0.63, 0.54),
+        69..=80 => size * state.carry_cursor(frame, world.resource::<god_hand::HandInteraction>().placement_valid),
         84..=88 => size * Vec2::new(0.76, 0.39),
         89..=92 => size * Vec2::new(0.44, 0.61),
         110..=113 => Vec2::new(229., 45.) * (size.x / 1280.).min(size.y / 760.),
@@ -252,7 +309,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             if lead.is_some() {
                 state.errors.push("leading stuck after release");
             }
-            aim(world, p + Vec3::Y * 0.4, Vec3::new(0.68, 1.82, 4.1));
+            aim(world, p + Vec3::Y * 0.4, CARRY_CAMERA);
         }
         65 => {
             state.pickup_cursor = Some(cursor);
@@ -279,8 +336,27 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             }
             shot(world, "carry");
         }
-        75 => world.resource_mut::<ButtonInput<MouseButton>>().press(left),
-        76 => world.resource_mut::<ButtonInput<MouseButton>>().release(left),
+        75 => {
+            let hand = world.resource::<god_hand::HandInteraction>();
+            assert_eq!(hand.held, Some(id));
+            assert_eq!(held, Some(id));
+            assert_eq!(hand.placement_valid, Some(true), "invalid set-down at {:?}", hand.ground);
+            let ground = hand.ground.expect("set-down terrain hit");
+            let raised =
+                world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world().entity(id).unwrap().position;
+            assert!(Vec2::new(raised.x, raised.z).distance(ground.xz()) < 0.01, "hold missed {ground:?}");
+            assert!(state.pickup_at.unwrap().distance(ground.xz()) > 0.15, "carry did not move the creature");
+            eprintln!("set-down preview {} at {ground:.3?} via {cursor:.1?}", state.carry_site);
+            world.resource_mut::<ButtonInput<MouseButton>>().press(left);
+        }
+        76 => {
+            // A pinned carry drops on press. Check both receivers before
+            // mouse-up or the later right-click can mask a failed set-down.
+            assert_eq!(held, None, "the world retained the creature after left press");
+            assert_eq!(world.resource::<god_hand::HandInteraction>().held, None, "the hand retained the creature");
+            eprintln!("playthrough 76 confirmed release before mouse-up");
+            world.resource_mut::<ButtonInput<MouseButton>>().release(left);
+        }
         81 => {
             if held.is_some() {
                 state.errors.push("creature was not released");
