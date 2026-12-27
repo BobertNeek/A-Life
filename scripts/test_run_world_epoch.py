@@ -145,28 +145,45 @@ class EpochTests(unittest.TestCase):
         self.assertEqual(list(worlds), ["21419", "53047", "240910"])
         self.assertTrue(all(w["status"] == "failed" for w in worlds.values()))
 
-    def test_unhatched_losses_and_old_deaths_are_not_births_or_new_retirements(self):
+    def resumed_segment(self, *, bound=False):
         root = self.root
         checkpoint = root / "00018000"
         (checkpoint / "assets").mkdir(parents=True)
         (checkpoint / "save.json").touch()
-        run = dict(schema="qualia.world_epoch.run.v1", seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
+        run = dict(schema="qualia.world_epoch.run.v1", seed=41, start_tick=12000, until_tick=18000,
+                   selection="CertifiedStandard2048",
                    continuation_of=dict(snapshot="unavailable", receipt_blake3="c"*64),
                    activity_policy="production_v2", authority="Gameplay", organ_aging=True,
                    spontaneous_mutations=True, teacher=False, player_input=False, promotion=False,
                    benchmark_score=None, archive="work/.active.lineage", hatch_limit=24, island="nursery-grove-v5")
         result = dict(seed=41, tick=18000, alive=3, deaths=2, hatches=1, eggs=3, eggs_laid=5,
                       unhatched_losses=1, candidates=[2], extinct=False)
-        lives = {str(i): {"id": i, "death_tick": death}
+        lives = {str(i): dict(id=i, birth_tick=12001 if i == 5 else 0, death_tick=death, birth_manifest=str(i)*64)
                  for i, death in enumerate([6000, None, 15000, None, None], 1)}
+        archive = dict(start_tick=12000, verified_deaths=1, admissions={"2": "a"*64, "3": "b"*64,
+                                                                       "4": "c"*64, "5": "5"*64})
+        receipt = dict(schema=epoch.LEGACY, summary=result, snapshot_reopened=True,
+                       exact_residents=3, archive_manifests_this_run=5)
+        observations = dict(seed=41, tick=18000, lives=lives)
+        if bound:
+            run.update(snapshot_schema=epoch.BOUND, protocol="ordinary", hold_completed=False)
+            receipt.update(schema=epoch.BOUND, run_blake3="7"*64, save_blake3="8"*64)
+            observations["execution"] = dict(start_tick=12000, protocol="ordinary", hold_completed=False,
+                                             continuation_receipt_blake3="c"*64, run_blake3="7"*64, save_blake3="8"*64)
         epoch.write(root / "run.json", run)
         epoch.write(root / "result.json", result)
-        epoch.write(root / "archive.json", dict(verified_deaths=1, admissions={str(i): "" for i in range(2, 6)}))
-        epoch.write(checkpoint / "receipt.json", dict(schema=epoch.LEGACY, summary=result, snapshot_reopened=True,
-                                                       exact_residents=3, archive_manifests_this_run=5))
-        epoch.write(checkpoint / "observations.json", dict(seed=41, tick=18000, lives=lives))
-        epoch.write(checkpoint / "candidates.json", dict(seed=41, tick=18000, living_adults=[{"organism_id": 2}],
+        epoch.write(root / "archive.json", archive)
+        epoch.write(checkpoint / "receipt.json", receipt)
+        epoch.write(checkpoint / "observations.json", observations)
+        adult = dict(organism_id=2, birth_manifest_in_this_run="a"*64)
+        epoch.write(checkpoint / "candidates.json", dict(seed=41, tick=18000, living_adults=[adult],
                                                           promotion_performed=False, review_only=True))
+        return run, checkpoint, observations, archive
+
+    def test_unhatched_losses_and_old_deaths_are_not_births_or_new_retirements(self):
+        root = self.root
+        run, checkpoint, observations, _ = self.resumed_segment()
+        lives = observations["lives"]
         self.assertEqual(epoch.verify(root, 41, 18000)["status"], "observed")
         for invalid in (dict(spontaneous_mutations=False), dict(teacher=True), dict(authority="Training"),
                         dict(hatch_limit=48), dict(island="different")):
@@ -175,9 +192,82 @@ class EpochTests(unittest.TestCase):
                 epoch.verify(root, 41, 18000)
         (root / "run.json").write_text(json.dumps(run), encoding="utf-8")
         lives["2"]["death_tick"], lives["3"]["death_tick"] = 15000, None
-        (checkpoint / "observations.json").write_text(json.dumps(dict(seed=41, tick=18000, lives=lives)), encoding="utf-8")
+        (checkpoint / "observations.json").write_text(json.dumps(observations), encoding="utf-8")
         with self.assertRaises(ValueError):
             epoch.verify(root, 41, 18000)
+
+    def test_archive_uses_exact_segment_identities_and_resume_boundary(self):
+        _, checkpoint, observations, archive = self.resumed_segment(bound=True)
+        lives = observations["lives"]
+        # A death at the cut is historical. A resident born on the cut is
+        # backfilled, while a later birth must carry its original manifest.
+        lives["1"]["death_tick"] = 12000
+        lives["3"]["death_tick"] = 12001
+        lives["5"]["birth_tick"] = 12000
+        admissions = archive["admissions"]
+        admissions["5"] = "f"*64
+        archive_path = self.root / "archive.json"
+        archive_path.write_text(json.dumps(archive), encoding="utf-8")
+        path = checkpoint / "observations.json"
+        path.write_text(json.dumps(observations), encoding="utf-8")
+        self.assertEqual(epoch.verify(self.root, 41, 18000)["protocol_evidence"], "bound-segment")
+        for old, new in (("3", "1"), ("4", "99"), ("2", "02"), ("5", "0")):
+            replaced = admissions.copy()
+            replaced[new] = replaced.pop(old)
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "admission"):
+                archive_path.write_text(json.dumps(dict(archive, admissions=replaced)), encoding="utf-8")
+                epoch.verify(self.root, 41, 18000)
+        archive_path.write_text(json.dumps(archive), encoding="utf-8")
+        lives["5"]["birth_tick"] = 18000
+        path.write_text(json.dumps(observations), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "admission"):
+            epoch.verify(self.root, 41, 18000)
+        admissions["5"] = lives["5"]["birth_manifest"]
+        archive_path.write_text(json.dumps(archive), encoding="utf-8")
+        self.assertEqual(epoch.verify(self.root, 41, 18000)["status"], "observed")
+        lives["3"]["death_tick"] = None
+        lives["5"].update(birth_tick=12001, death_tick=18000)
+        path.write_text(json.dumps(observations), encoding="utf-8")
+        self.assertEqual(epoch.verify(self.root, 41, 18000)["status"], "observed")
+
+    def test_bad_archive_or_candidate_cannot_pass_by_matching_counts(self):
+        _, checkpoint, _, archive = self.resumed_segment()
+        path = self.root / "archive.json"
+        admissions = archive["admissions"]
+        for change in (dict(start_tick=0), dict(start_tick=12000.0), dict(verified_deaths=True),
+                       dict(admissions=list(admissions)), dict(admissions=None),
+                       *(dict(admissions={**admissions, "4": bad}) for bad in (None, [], "", "z"*64, "a"*64))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "archive"):
+                path.write_text(json.dumps({**archive, **change}), encoding="utf-8")
+                epoch.verify(self.root, 41, 18000)
+        path.write_text(json.dumps(archive).replace('"2":', '"2": "stale", "2":'), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            epoch.verify(self.root, 41, 18000)
+        path.write_text(json.dumps(archive), encoding="utf-8")
+        sidecar = checkpoint / "candidates.json"
+        candidates = epoch.read(sidecar)
+        candidates["living_adults"][0]["birth_manifest_in_this_run"] = "2"*64
+        sidecar.write_text(json.dumps(candidates), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            epoch.verify(self.root, 41, 18000)
+
+    def test_life_keys_birth_order_and_fresh_founder_digests_are_checked(self):
+        run, checkpoint, observations, archive = self.resumed_segment(bound=True)
+        for key, change in (("1", dict(id=True)), ("2", dict(id=3)), ("2", dict(birth_tick=18001)),
+                            ("3", dict(birth_tick=15001)), ("4", dict(birth_tick=False)),
+                            ("5", dict(birth_manifest="a"*64))):
+            with self.subTest(change=change), patch.dict(observations["lives"][key], change):
+                (checkpoint / "observations.json").write_text(json.dumps(observations), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    epoch.verify(self.root, 41, 18000)
+        run.update(start_tick=0, continuation_of=None)
+        archive.update(start_tick=0, verified_deaths=2)
+        archive["admissions"] = {k: life["birth_manifest"] for k, life in observations["lives"].items()}
+        candidates = dict(living_adults=[])
+        self.assertEqual(epoch.verify_archive(run, observations, archive, candidates)[0], {2, 4, 5})
+        archive["admissions"]["1"] = "a"*64
+        with self.assertRaisesRegex(ValueError, "admission"):
+            epoch.verify_archive(run, observations, archive, candidates)
 
     def test_recovery_restarts_seed_zero_boundary_and_resumes_only_verified_milestones(self):
         root = self.root

@@ -13,10 +13,78 @@ import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
-from run_world_epoch import BOUND, SLEEP_ARMS, digest, read, reopen, verify, verify_publication, write
+from run_world_epoch import (BOUND, SLEEP_ARMS, digest, read, reopen, snapshot_run, unique_object, verify,
+                             verify_archive, verify_publication, write)
+
+
+def receipt_blake3(data: bytes) -> str:
+    """Unkeyed BLAKE3-256 for small receipts. hashlib does not provide BLAKE3."""
+    iv = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+    permutation = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+    chunk_start, chunk_end, parent, root = 1, 2, 4, 8
+    mask = 0xFFFFFFFF
+
+    def compress(cv, words, counter, size, flags):
+        state = [*cv, *iv[:4], counter & mask, counter >> 32, size, flags]
+
+        def rotate(word, bits):
+            return (word >> bits) | ((word << (32 - bits)) & mask)
+
+        def mix(a, b, c, d, x, y):
+            state[a] = (state[a] + state[b] + x) & mask
+            state[d] = rotate(state[d] ^ state[a], 16)
+            state[c] = (state[c] + state[d]) & mask
+            state[b] = rotate(state[b] ^ state[c], 12)
+            state[a] = (state[a] + state[b] + y) & mask
+            state[d] = rotate(state[d] ^ state[a], 8)
+            state[c] = (state[c] + state[d]) & mask
+            state[b] = rotate(state[b] ^ state[c], 7)
+
+        for _ in range(7):
+            for i in range(4):
+                mix(i, i + 4, i + 8, i + 12, words[2 * i], words[2 * i + 1])
+            for i in range(4):
+                mix(i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, words[8 + 2 * i], words[9 + 2 * i])
+            words = [words[i] for i in permutation]
+        return tuple(state[i] ^ state[i + 8] for i in range(8))
+
+    def subtree(chunk, data, flags):
+        if len(data) > 1024:
+            # The left child is the largest complete subtree below the root.
+            split = 1 << ((len(data) - 1).bit_length() - 1)
+            left = subtree(chunk, data[:split], 0)
+            right = subtree(chunk + split // 1024, data[split:], 0)
+            return compress(iv, left + right, 0, 64, parent | flags)
+        cv = iv
+        for offset in range(0, max(1, len(data)), 64):
+            block = data[offset:offset + 64]
+            mode = chunk_start if offset == 0 else 0
+            if offset + 64 >= len(data):
+                mode |= chunk_end | flags
+            cv = compress(cv, struct.unpack("<16I", block.ljust(64, b"\0")), chunk, len(block), mode)
+        return cv
+
+    return struct.pack("<8I", *subtree(0, data, root)).hex()
+
+
+def verify_parent(run: dict, cut: Path | None) -> None:
+    # Open only the caller-selected cut, never a path supplied by a run record.
+    parent = run["continuation_of"]
+    if not (cut is not None and isinstance(parent, dict) and isinstance(parent.get("snapshot"), str)
+            and Path(parent["snapshot"]) == cut.absolute()):
+        raise ValueError("unexpected parent snapshot")
+    raw = (cut / "receipt.json").read_bytes()
+    if parent.get("receipt_blake3") != receipt_blake3(raw):
+        raise ValueError("wrong parent receipt digest")
+    receipt = json.loads(raw, object_pairs_hook=unique_object)
+    summary = receipt.get("summary") if isinstance(receipt, dict) else None
+    if not (isinstance(summary, dict) and type(summary.get("tick")) is int and summary["tick"] == run["start_tick"]
+            and type(summary.get("seed")) is int and summary["seed"] == run["seed"]):
+        raise ValueError("wrong parent seed or tick")
 
 
 def comparable_save(snapshot: Path) -> tuple[dict, dict]:
@@ -45,29 +113,27 @@ def changed_fields(before: dict, after: dict) -> list[str]:
                   if k not in before or k not in after or before[k] != after[k])
 
 
-def comparable_candidates(snapshot: Path) -> dict:
-    # A resumed archive records new admissions for existing residents. The
-    # original birth history remains in observations and must still match.
-    candidates = read(snapshot / "candidates.json")
-    admissions = read(snapshot.parent / "archive.json")["admissions"]
-    for candidate in candidates["living_adults"]:
-        if candidate.pop("birth_manifest_in_this_run") != admissions[str(candidate["organism_id"])]:
-            raise ValueError("candidate has the wrong admission record for this archive")
-    return candidates
-
-
-def comparable_observations(snapshot: Path, receipt: dict) -> str:
-    # Native reopen checked the whole file. An uninterrupted segment and a
-    # restore intentionally differ in their execution metadata alone.
-    if receipt.get("schema") != BOUND:
-        return receipt["observations_blake3"]
+def comparison_evidence(snapshot: Path, cut: Path | None) -> tuple[dict, str, dict]:
+    """Verify the segment and its own archive before dropping segment-local fields."""
+    run = snapshot_run(snapshot)
+    receipt = read(snapshot / "receipt.json")
     observed = read(snapshot / "observations.json")
-    verify_publication(read(snapshot / "run.json"), receipt, observed)
-    del observed["execution"]
-    return json.dumps(observed, sort_keys=True, allow_nan=False)
+    verify_publication(run, receipt, observed)
+    if run["continuation_of"] is not None:
+        verify_parent(run, cut)
+    candidates = read(snapshot / "candidates.json")
+    verify_archive(run, observed, read(snapshot.parent / "archive.json"), candidates)
+    for candidate in candidates["living_adults"]:
+        del candidate["birth_manifest_in_this_run"]
+    if receipt["schema"] == BOUND:
+        del observed["execution"]
+        return receipt, json.dumps(observed, sort_keys=True, allow_nan=False), candidates
+    return receipt, receipt["observations_blake3"], candidates
 
 
-def compare(before: Path, after: Path) -> dict:
+def compare(before: Path, after: Path, *, cut: Path | None = None) -> dict:
+    left, left_obs, left_candidates = comparison_evidence(before, cut)
+    right, right_obs, right_candidates = comparison_evidence(after, cut)
     a, source_samples = comparable_save(before)
     b, resumed_samples = comparable_save(after)
     diff = changed_fields(a, b)
@@ -78,11 +144,10 @@ def compare(before: Path, after: Path) -> dict:
         fields = changed_fields(creature["gpu_brain"], brains.get(identity, {}))
         if fields:
             neural[identity] = fields
-    left, right = [read(p / "receipt.json") for p in (before, after)]
     receipts = [] if left["summary"] == right["summary"] else ["summary"]
-    if comparable_observations(before, left) != comparable_observations(after, right):
+    if left_obs != right_obs:
         receipts.append("observations")
-    if comparable_candidates(before) != comparable_candidates(after):
+    if left_candidates != right_candidates:
         receipts.append("candidates")
     return {"matches": not (diff or receipts), "changed_save_fields": diff,
             "changed_neural_fields": neural, "changed_receipt_fields": receipts,
@@ -91,16 +156,18 @@ def compare(before: Path, after: Path) -> dict:
 
 
 def run_identity(run: dict, start: int, boundary: int, cut: Path) -> dict:
-    run = run.copy()
-    parent = run.pop("continuation_of")
-    if run.pop("start_tick") != start or run["snapshot_every"] != boundary:
+    parent = run["continuation_of"]
+    if (type(run["start_tick"]) is not int or run["start_tick"] != start
+            or type(run["snapshot_every"]) is not int or run["snapshot_every"] != boundary):
         raise ValueError("wrong starting tick or interval")
     if start == 0:
         if parent is not None:
             raise ValueError("expected an uninterrupted new world")
-    elif start != boundary or not parent or Path(parent["snapshot"]).resolve() != cut.resolve():
+    elif start != boundary:
         raise ValueError("unexpected parent snapshot")
-    return run
+    else:
+        verify_parent(run, cut)
+    return {key: value for key, value in run.items() if key not in ("continuation_of", "start_tick")}
 
 
 def main() -> int:
@@ -148,9 +215,7 @@ def main() -> int:
             raise ValueError(f"invalid observation at {folder}")
         checkpoint = Path(result["snapshot"])
         reopen(binary, checkpoint, env, flags)
-        run = read(checkpoint / "run.json")
-        if run != read(folder / "run.json"):
-            raise ValueError("wrong run manifest")
+        run = snapshot_run(checkpoint)
         return checkpoint, run_identity(run, args.boundary if resume else 0, args.boundary, cut)
 
     hot, identity = launch("continuous", False)
@@ -161,8 +226,8 @@ def main() -> int:
     if not (identity == first == second and sha == digest(binary)
             and cut_digest == digest(cut / "receipt.json")):
         raise ValueError("unmatched world, binary, hardware, revision or simulation policy")
-    checks = {"continuous_vs_reload": compare(hot, cold_a),
-              "two_reloads": compare(cold_a, cold_b)}
+    checks = {"continuous_vs_reload": compare(hot, cold_a, cut=cut),
+              "two_reloads": compare(cold_a, cold_b, cut=cut)}
     write(output / "first-tick.json", checks)
     print(json.dumps(checks, indent=2))
     return int(not all(row["matches"] for row in checks.values()))
