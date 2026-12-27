@@ -1448,9 +1448,28 @@ pub(super) fn animate(
     #[cfg(not(feature = "production-voxel-frontend"))]
     let (shaping, pose): (bool, Option<(Vec3, usize)>) = (false, None);
     let drag = hand.dragged_ground();
-    let contact = if shaping { pose.map(|(p, _)| p) } else { drag.or(hand.position) };
+    // A background screenshot has no focused OS window. Menu input stays
+    // captured, but the requested marker may render over the unobscured island.
+    let hidden_review = review.is_some() && windows.single().is_ok_and(|(w, _)| !w.visible && !w.focused);
+    let menu_blocks_hand =
+        if hidden_review { menu.as_deref().is_some_and(menu::is_open) } else { menu::captures_input(menu) };
+    let contact = if shaping {
+        pose.map(|(p, _)| p)
+    } else if hidden_review && drag.is_none() && hand.position.is_none() {
+        match (review.as_deref(), projection, pointer, terrain.as_deref()) {
+            (Some(marker), Projection::Perspective(lens), Some((vp, _)), Some(ground))
+                if vp.size().min_element() > 0.0 =>
+            {
+                let ray = hover_ray(camera, lens.fov, vp.size(), marker.0);
+                ground_under_pointer(camera.translation, ray, &ground.0)
+            }
+            _ => None,
+        }
+    } else {
+        drag.or(hand.position)
+    };
     let visible = !family_capture
-        && !menu::captures_input(menu)
+        && !menu_blocks_hand
         && !care_dock::captures_input(dock)
         && (review.is_some() || pointer.is_some_and(|(_, p)| p.is_some()))
         && contact.is_some();
@@ -1583,7 +1602,7 @@ pub(super) fn animate(
     }
     if let Ok((_, mut cursor)) = windows.single_mut() {
         let hide = visible && hand.leading.is_none();
-        if cursor.visible == hide {
+        if !hidden_review && cursor.visible == hide {
             cursor.visible = !hide;
         }
     }
@@ -1877,6 +1896,55 @@ mod tests {
         world.resource_mut::<HandInteraction>().held = Some(id);
         world.run_system_cached(animate).unwrap();
         assert!(world.get::<Transform>(root).unwrap().transform_point(POSE_CONTACTS[3]).distance(grip) < 1e-4);
+    }
+
+    #[test]
+    fn hidden_capture_projects_only_an_explicit_review_cursor_onto_the_island() {
+        use bevy::camera::{CameraProjection, PerspectiveProjection};
+        let mut world = World::new();
+        world.init_resource::<Time<bevy::time::Real>>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<menu::MenuState>();
+        world.init_resource::<HandInteraction>();
+        world.insert_resource(Fvr03ProductionVoxelSelectionResource { selected: None, hovered: None });
+        world.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_terrain()));
+        world.insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 1.0));
+        let mut window = Window { focused: false, visible: false, ..default() };
+        window.resolution.set(1280.0, 720.0);
+        let size = window.size();
+        let primary = world.spawn((window, PrimaryWindow, CursorOptions::default())).id();
+        menu::handle_input(&mut world);
+        assert!(menu::is_captured(world.resource::<menu::MenuState>()));
+        let camera = Transform::from_xyz(104.0, 15.2, 209.1).looking_at(Vec3::new(102.0, 10.0, 183.0), Vec3::Y);
+        let lens = PerspectiveProjection { fov: 0.92, aspect_ratio: size.x / size.y, near: 0.12, ..default() };
+        let clip = lens.get_clip_from_view() * camera.to_matrix().inverse();
+        world.spawn((
+            Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
+            camera,
+            Projection::Perspective(lens),
+        ));
+        let root = world.spawn((GodHand, Transform::default(), Visibility::Hidden)).id();
+        world.run_system_cached(animate).unwrap();
+        assert_eq!(*world.get::<Visibility>(root).unwrap(), Visibility::Hidden);
+        let uv = Vec2::new(0.394, 0.68);
+        world.insert_resource(graphics_capture::ReviewPointer(uv));
+        world.run_system_cached(animate).unwrap();
+        assert_ne!(*world.get::<Visibility>(root).unwrap(), Visibility::Hidden);
+        let tip = clip.project_point3(world.get::<Transform>(root).unwrap().transform_point(POSE_CONTACTS[0]));
+        let actual = tip.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5);
+        assert!(((actual - uv) * size).length() < 0.1);
+        let interaction = world.resource::<HandInteraction>();
+        assert!(interaction.position.is_none() && interaction.ground.is_none() && interaction.held.is_none());
+        assert!(world.get::<CursorOptions>(primary).unwrap().visible);
+        assert!(menu::is_captured(world.resource::<menu::MenuState>()));
+        world.get_mut::<Window>(primary).unwrap().visible = true;
+        world.run_system_cached(animate).unwrap();
+        assert_eq!(*world.get::<Visibility>(root).unwrap(), Visibility::Hidden);
+        world.get_mut::<Window>(primary).unwrap().visible = false;
+        world.remove_resource::<graphics_capture::ReviewPointer>();
+        world.run_system_cached(animate).unwrap();
+        assert_eq!(*world.get::<Visibility>(root).unwrap(), Visibility::Hidden);
     }
 
     #[test]

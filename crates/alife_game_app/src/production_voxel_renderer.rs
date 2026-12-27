@@ -113,6 +113,8 @@ mod phase31_performance_health;
 mod phase31_slow_frame_ranking;
 mod portrait;
 pub(crate) mod renderer_benchmark;
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod rig_review;
 pub(crate) mod sanctuary_audio;
 pub(crate) mod sanctuary_ink;
 pub(crate) mod settings_runtime;

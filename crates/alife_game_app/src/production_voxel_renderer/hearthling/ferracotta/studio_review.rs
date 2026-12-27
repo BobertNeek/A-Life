@@ -10,6 +10,10 @@ use std::io::Write;
 
 const STEPS: u32 = 24;
 const AGES: [Form; 3] = [Form::Baby, Form::AdultFemale, Form::Pregnant];
+// Give wide gestures room to open without a claw crossing into the next age.
+const CELL_WIDTH: u32 = 640;
+const HEIGHT: u32 = 560;
+const VIEW_HEIGHT: f32 = 2.32;
 
 #[derive(Component)]
 struct Age(Form);
@@ -78,30 +82,20 @@ fn render_studio_family_stride_and_clip() {
     let clip =
         animations.iter().find(|c| c.greet).or_else(|| animations.iter().find(|c| !c.eyelids && !c.walk)).cloned();
     let blink = animations.iter().any(|c| c.eyelids);
-    let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
-            .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    visible: false,
-                    focused: false,
-                    resolution: (1536, 560).into(),
-                    ..default()
-                }),
-                ..default()
-            })
-            .disable::<bevy::audio::AudioPlugin>(),
-    )
-    .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default())
-    .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
-    .insert_resource(ClearColor(Color::srgb(0.17, 0.21, 0.2)))
-    .init_resource::<Capture>();
+    // Keep the floor, the raised tail and the larger pregnant form in shot.
+    // Only framing changes. Scale, light and the angle stay the same.
+    let points = &family.adult.design.source.as_ref().unwrap().vertices;
+    let low = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let high = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let aim = Vec3::Y * ((high - low) * family.scale * 0.63).clamp(0.48, 0.91);
+    let mut app =
+        crate::production_voxel_renderer::rig_review::scene(CELL_WIDTH * AGES.len() as u32, HEIGHT, aim, VIEW_HEIGHT);
+    app.init_resource::<Capture>();
     let world = app.world_mut();
     let mut strides = std::fs::File::create_new(dir.join("stride.csv")).unwrap();
     writeln!(strides, "age,model_metres,actor_metres").unwrap();
-    for (age, x) in AGES.into_iter().zip([-2.02, 0., 2.02]) {
+    let spacing = VIEW_HEIGHT * CELL_WIDTH as f32 / HEIGHT as f32;
+    for (age, x) in AGES.into_iter().zip([-spacing, 0., spacing]) {
         let bp = family.form(age);
         if let Some(length) = stride::authored_stride(&bp) {
             writeln!(strides, "{age:?},{length:.7},{:.7}", length * family.scale).unwrap();
@@ -120,33 +114,6 @@ fn render_studio_family_stride_and_clip() {
             RenderTier::Near,
         ));
     }
-    // Keep the floor, the raised tail and the larger pregnant form in shot.
-    // Only framing changes. Scale, light and the angle stay the same.
-    let points = &family.adult.design.source.as_ref().unwrap().vertices;
-    let low = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
-    let high = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
-    let aim = Vec3::Y * ((high - low) * family.scale * 0.63).clamp(0.48, 0.91);
-    world.spawn((
-        Camera3d::default(),
-        Transform::from_translation(aim + Vec3::new(0., 1.23, 5.6)).looking_at(aim, Vec3::Y),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: bevy::camera::ScalingMode::FixedVertical { viewport_height: 2.32 },
-            ..OrthographicProjection::default_3d()
-        }),
-    ));
-    for (p, lux, color) in [
-        (Vec3::new(2.4, 4.2, 3.), 5800., Color::srgb(1., 0.95, 0.87)),
-        (Vec3::new(-2., 1.8, 2.), 2200., Color::srgb(0.85, 0.94, 1.)),
-        (Vec3::new(-1., 2., -3.), 5600., Color::srgb(1., 0.87, 0.73)),
-    ] {
-        world.spawn((
-            DirectionalLight { illuminance: lux, color, shadow_maps_enabled: lux == 5800., ..default() },
-            Transform::from_translation(p).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
-    }
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::new(18., 0.08, 9.));
-    let mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.28, 0.34, 0.29));
-    world.spawn((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_xyz(0., -0.04, 0.)));
     let blink_at = STEPS * (1 + u32::from(clip.is_some()));
     let total = blink_at + STEPS * u32::from(blink);
     app.add_systems(
