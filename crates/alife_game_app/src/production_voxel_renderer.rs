@@ -1547,14 +1547,14 @@ impl Fvr05ProductionUxStateResource {
         }
     }
 
-    fn write_profile(&mut self) -> Result<(), GameAppShellError> {
-        self.settings.write_profile(&self.ui_settings_path, self.profile_recovery_pending)?;
+    fn write_profile(&mut self, cleared_save: Option<&str>) -> Result<(), GameAppShellError> {
+        self.settings.write_profile(&self.ui_settings_path, cleared_save)?;
         self.profile_recovery_pending = false;
         Ok(())
     }
 
     fn persist_ui_settings(&mut self) {
-        match self.write_profile() {
+        match self.write_profile(None) {
             Ok(()) => {
                 self.last_error = None;
                 self.last_action = format!("Saved UX settings: {}", self.ui_settings_path.display());
@@ -1571,6 +1571,7 @@ impl Fvr05ProductionUxStateResource {
         // Check before allocating a new alias, even if no Save has happened yet.
         if self.profile_recovery_pending {
             self.settings.recover_speech_bindings(&self.ui_settings_path)?;
+            self.profile_recovery_pending = false;
         }
         Ok(())
     }
@@ -1590,7 +1591,7 @@ impl Fvr05ProductionUxStateResource {
             true
         };
         if changed && !self.ui_settings_path.as_os_str().is_empty() {
-            if let Err(error) = self.write_profile() {
+            if let Err(error) = self.write_profile(bindings.is_empty().then_some(save_id)) {
                 self.last_error = Some(error.to_string());
             }
         }
@@ -5755,9 +5756,19 @@ mod tests {
             assert_eq!(speech.settings.speech_word_bindings_by_save["world"], [learned.clone()]);
             let new = alife_core::SurfaceTokenBinding::try_new("saffy", alife_core::LanguageTokenId::new(141).unwrap())
                 .unwrap();
+            speech.settings.speech_word_bindings_by_save.insert("other".into(), vec![learned.clone()]);
             speech.persist_speech_word_bindings("world", &[learned.clone(), new.clone()]);
             let written = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
             assert_eq!(written.speech_word_bindings_by_save["world"], [learned, new]);
+            // The original window has already recovered. Saving it must still
+            // pick up words written in a second, simultaneously open window.
+            ux.persist_ui_settings();
+            assert!(ux.last_error.is_none());
+            assert_eq!(ux.settings.speech_word_bindings_by_save, written.speech_word_bindings_by_save);
+            ux.persist_speech_word_bindings("world", &[]);
+            let cleared = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
+            assert!(!cleared.speech_word_bindings_by_save.contains_key("world"));
+            assert_eq!(cleared.speech_word_bindings_by_save["other"], written.speech_word_bindings_by_save["other"]);
         }
     }
 

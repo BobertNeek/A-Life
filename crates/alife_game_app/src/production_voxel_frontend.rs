@@ -5,6 +5,8 @@ use std::fs;
 use crate::prelude::*;
 use crate::*;
 
+mod profile_words;
+
 pub const PRODUCTION_VOXEL_COMMAND: &str = "production-voxel";
 pub const PRODUCTION_VOXEL_WINDOW_TITLE: &str = "A-Life Voxel Frontend";
 pub const PRODUCTION_VOXEL_RENDERER_PROFILE: &str = "internal-layered-grid";
@@ -127,7 +129,11 @@ pub struct Fvr05ProductionUxSettings {
     pub backend_descriptor: String,
     pub validation_receipt: String,
     /// Trusted novel word bindings (`129..=192`) scoped by authoritative `save_id`.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "profile_words::strict",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
     pub speech_word_bindings_by_save: std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>,
 }
 
@@ -266,16 +272,23 @@ impl Fvr05ProductionUxSettings {
 
     /// Preferences are optional. Only the admitted world supplies runtime paths
     /// and a failed read must not discard speech bindings held by the session.
-    pub(crate) fn load_or_recover(path: &Path, fallback: Self) -> (Self, Option<String>) {
-        let read = || -> Result<Self, GameAppShellError> {
-            let mut settings = Self::from_json_file(path)?;
+    pub(crate) fn load_or_recover(path: &Path, mut fallback: Self) -> (Self, Option<String>) {
+        let mut read = || -> Result<Self, GameAppShellError> {
+            let text = fs::read_to_string(path)?;
+            let mut settings = match Self::from_json_str(&text) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    fallback.merge_speech_bindings(&profile_words::recover(&text))?;
+                    return Err(error);
+                }
+            };
             settings.refresh_runtime_context(&fallback);
             // Headless is a command for this session. Replaying it from a
             // profile on startup or Load would silently close the window.
             if settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed {
                 settings.run_mode = Some(fallback.playback_mode());
             }
-            settings.merge_speech_bindings(&fallback)?;
+            settings.merge_speech_bindings(&fallback.speech_word_bindings_by_save)?;
             settings.validate()?;
             Ok(settings)
         };
@@ -291,11 +304,13 @@ impl Fvr05ProductionUxSettings {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    // A temporarily unreadable profile can contain words for the current World
-    // as well as others. Never pick a winner for conflicting words or token IDs.
-    fn merge_speech_bindings(&mut self, other: &Self) -> Result<(), GameAppShellError> {
+    // Never pick a winner for conflicting words or token IDs across sessions.
+    fn merge_speech_bindings(&mut self, other: &profile_words::Dictionaries) -> Result<(), GameAppShellError> {
+        if other.is_empty() || other == &self.speech_word_bindings_by_save {
+            return Ok(());
+        }
         let mut merged = self.speech_word_bindings_by_save.clone();
-        for (id, words) in &other.speech_word_bindings_by_save {
+        for (id, words) in other {
             let target = merged.entry(id.clone()).or_default();
             for word in words {
                 if !target.contains(word) {
@@ -308,38 +323,62 @@ impl Fvr05ProductionUxSettings {
         Ok(())
     }
 
-    fn prior_profile(path: &Path, before_write: bool) -> Result<Option<Self>, GameAppShellError> {
+    fn prior_words(path: &Path, before_write: bool) -> Result<profile_words::Dictionaries, GameAppShellError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(e) => return Err(e.into()),
         };
-        let prior = std::str::from_utf8(&bytes).ok().and_then(|s| Self::from_json_str(s).ok());
-        if prior.is_none() && before_write {
+        let text = std::str::from_utf8(&bytes).ok();
+        if let Some(prior) = text.and_then(|s| Self::from_json_str(s).ok()) {
+            return Ok(prior.speech_word_bindings_by_save);
+        }
+        if before_write {
             preserve_invalid_profile(path, &bytes)?;
         }
-        Ok(prior)
+        Ok(text.map(profile_words::recover).unwrap_or_default())
     }
 
     #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
     pub(crate) fn recover_speech_bindings(&mut self, path: &Path) -> Result<(), GameAppShellError> {
-        if let Some(prior) = Self::prior_profile(path, false)? {
-            self.merge_speech_bindings(&prior)?;
-        }
-        Ok(())
+        self.merge_speech_bindings(&Self::prior_words(path, false)?)
     }
 
-    pub(crate) fn write_profile(&mut self, path: &Path, recovering: bool) -> Result<(), GameAppShellError> {
-        self.validate()?;
-        let prior = Self::prior_profile(path, true)?;
-        if let Some(prior) = prior.filter(|_| recovering) {
-            self.merge_speech_bindings(&prior)?;
+    // Atomic replacement changes the profile's file identity. Hold a stable
+    // sibling from the read through publication. The OS releases it on exit.
+    fn lock_profile(path: &Path) -> Result<(fs::File, profile_words::Dictionaries), GameAppShellError> {
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
         }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => Ok((lock, Self::prior_words(path, true)?)),
+            Err(fs::TryLockError::WouldBlock) => Err(invalid("Another session is saving this profile. Retry Save.")),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    #[cfg(any(feature = "bevy-app", test))]
+    pub(crate) fn write_profile(&mut self, path: &Path, cleared_save: Option<&str>) -> Result<(), GameAppShellError> {
+        self.validate()?;
+        let (_lock, mut prior) = Self::lock_profile(path)?;
+        if let Some(id) = cleared_save {
+            prior.remove(id);
+        }
+        self.merge_speech_bindings(&prior)?;
         crate::player_settings::write_settings_atomic(path, &serde_json::to_string_pretty(self)?)
     }
 
+    /// Explicitly replace the complete file. Live sessions use write_profile.
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
-        self.clone().write_profile(path.as_ref(), false)
+        let json = self.to_json_string_pretty()?;
+        let (_lock, _) = Self::lock_profile(path.as_ref())?;
+        crate::player_settings::write_settings_atomic(path.as_ref(), &json)
     }
     pub fn overlay_labels(&self) -> Vec<&'static str> {
         self.enabled_overlays.iter().map(|o| o.label()).collect()
@@ -1660,20 +1699,25 @@ mod tests {
         assert_eq!(Fvr05ProductionUxSettings::from_json_file(path).unwrap(), persisted);
     }
 
-    #[test]
-    fn recovered_profile_preserves_session_learning_and_malformed_evidence() {
+    fn profile_fixture() -> (Fvr05LaunchFixture, Fvr05ProductionUxSettings) {
         let (fixture, launch) = fvr05_test_launch();
-        let path = fixture.0.join("profile.json");
-        let mut current = Fvr05ProductionUxSettings::default_for_launch(
+        let settings = Fvr05ProductionUxSettings::default_for_launch(
             &launch,
             &fvr05_test_diagnostics(&launch),
             &fvr05_test_save_metadata(),
         );
-        current.speech_word_bindings_by_save.insert(
-            "other-save".into(),
-            vec![alife_core::SurfaceTokenBinding::try_new("glimmer", alife_core::LanguageTokenId::new(140).unwrap())
-                .unwrap()],
-        );
+        (fixture, settings)
+    }
+
+    fn word(surface: &str, id: u16) -> alife_core::SurfaceTokenBinding {
+        alife_core::SurfaceTokenBinding::try_new(surface, alife_core::LanguageTokenId::new(id).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn recovered_profile_preserves_session_learning_and_malformed_evidence() {
+        let (fixture, mut current) = profile_fixture();
+        let path = fixture.0.join("profile.json");
+        current.speech_word_bindings_by_save.insert("other-save".into(), vec![word("glimmer", 140)]);
         assert_eq!(Fvr05ProductionUxSettings::load_or_recover(&path, current.clone()), (current.clone(), None));
         let mut invalid = serde_json::to_value(&current).unwrap();
         invalid["simulation_speed"] = serde_json::json!(-1);
@@ -1694,6 +1738,7 @@ mod tests {
         disk.runtime_save_path = "stale-world.json".into();
         disk.speech_word_bindings_by_save.clear();
         disk.to_json_file(&path).unwrap();
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), disk);
         let (refreshed, warning) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
         current.paused = true;
         assert_eq!(refreshed, current);
@@ -1716,16 +1761,8 @@ mod tests {
 
     #[test]
     fn profile_recovery_merges_only_compatible_words_and_keeps_live_paths() {
-        let (fixture, launch) = fvr05_test_launch();
+        let (fixture, mut current) = profile_fixture();
         let path = fixture.0.join("profile.json");
-        let mut current = Fvr05ProductionUxSettings::default_for_launch(
-            &launch,
-            &fvr05_test_diagnostics(&launch),
-            &fvr05_test_save_metadata(),
-        );
-        let word = |s: &str, id| {
-            alife_core::SurfaceTokenBinding::try_new(s, alife_core::LanguageTokenId::new(id).unwrap()).unwrap()
-        };
         let mut disk = current.clone();
         disk.runtime_save_path = "stale.json".into();
         disk.speech_word_bindings_by_save.insert("a".into(), vec![word("glimmer", 140)]);
@@ -1735,7 +1772,7 @@ mod tests {
         for conflict in [word("glimmer", 141), word("saffy", 140)] {
             current.speech_word_bindings_by_save.insert("a".into(), vec![conflict]);
             let before = current.clone();
-            assert!(current.write_profile(&path, true).is_err());
+            assert!(current.write_profile(&path, None).is_err());
             assert_eq!(current, before);
             assert_eq!(fs::read(&path).unwrap(), original);
             let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
@@ -1745,12 +1782,100 @@ mod tests {
         current.speech_word_bindings_by_save.insert("a".into(), vec![word("glimmer", 140), word("saffy", 141)]);
         let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
         assert!(notice.is_none());
-        current.write_profile(&path, true).unwrap();
+        current.write_profile(&path, None).unwrap();
         assert_eq!(current, loaded);
         assert_eq!(current.speech_word_bindings_by_save["a"], [word("glimmer", 140), word("saffy", 141)]);
         assert_eq!(current.speech_word_bindings_by_save["b"], [word("saffy", 140)]);
         assert_ne!(current.runtime_save_path, disk.runtime_save_path);
         assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
+    }
+
+    #[test]
+    fn profile_recovery_stale_sessions_merge_under_the_same_nonblocking_lock() {
+        let (fixture, mut a) = profile_fixture();
+        let path = fixture.0.join("new/profile.json");
+        a.to_json_file(&path).unwrap();
+        let mut b = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
+        b.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
+        b.write_profile(&path, None).unwrap();
+        a.paused = true;
+        let lock = fs::OpenOptions::new().read(true).write(true).open(path.with_added_extension("lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(a.write_profile(&path, None).is_err());
+        assert!(a.to_json_file(&path).is_err());
+        assert!(a.speech_word_bindings_by_save.is_empty());
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), b);
+        drop(lock);
+        a.write_profile(&path, None).unwrap();
+        assert!(a.paused);
+        assert_eq!(a.speech_word_bindings_by_save, b.speech_word_bindings_by_save);
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), a);
+    }
+
+    #[test]
+    fn profile_recovery_invalid_preferences_keep_words_on_cold_start_and_stale_save() {
+        let (fixture, empty) = profile_fixture();
+        let path = fixture.0.join("profile.json");
+        let mut expected = empty.clone();
+        expected.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
+        let mut damaged = serde_json::to_value(&expected).unwrap();
+        damaged["runtime_save_path"] = serde_json::json!("stale.json");
+        damaged["paused"] = serde_json::json!(true);
+        for speed in [serde_json::json!(-1), serde_json::json!("broken")] {
+            damaged["simulation_speed"] = speed;
+            let bytes = serde_json::to_vec_pretty(&damaged).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, empty.clone());
+            assert!(notice.is_some());
+            assert_eq!(loaded, expected);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&bytes)));
+            assert!(!backup.exists());
+            let mut conflict = empty.clone();
+            conflict.speech_word_bindings_by_save.insert("world".into(), vec![word("saffy", 140)]);
+            assert!(conflict.write_profile(&path, None).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            // A second session never saw these words at startup.
+            let mut stale = empty.clone();
+            stale.write_profile(&path, None).unwrap();
+            assert_eq!(stale, expected);
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
+            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn profile_recovery_isolates_invalid_worlds_and_rejects_foreign_dictionaries() {
+        let (fixture, empty) = profile_fixture();
+        let path = fixture.0.join("profile.json");
+        let mut profile = serde_json::to_value(&empty).unwrap();
+        let mut expected = empty.clone();
+        expected.speech_word_bindings_by_save.insert("ok".into(), vec![word("glimmer", 140)]);
+        let check = |text: &str, wanted: &Fvr05ProductionUxSettings| {
+            assert!(Fvr05ProductionUxSettings::from_json_str(text).is_err());
+            fs::write(&path, text).unwrap();
+            let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, empty.clone());
+            assert!(notice.is_some());
+            assert_eq!(&loaded, wanted);
+        };
+        profile["speech_word_bindings_by_save"] = serde_json::json!({
+            "ok": [word("glimmer", 140)],
+            "token": [word("saffy", 140), word("glimmer", 140)],
+            "surface": [word("glimmer", 140), word("glimmer", 141)],
+            "invalid": [word("glimmer", 128)],
+            "malformed": "broken",
+            " ": [word("saffy", 141)]
+        });
+        check(&profile.to_string(), &expected);
+        profile["speech_word_bindings_by_save"] = serde_json::json!({
+            "ok": [word("glimmer", 140)], "repeat": [word("saffy", 141)]
+        });
+        check(&profile.to_string().replace(r#""repeat":"#, r#""repeat":[],"repeat":"#), &expected);
+        profile["schema_version"] = serde_json::json!(999);
+        check(&profile.to_string(), &empty);
+        profile["schema_version"] = serde_json::json!(FVR05_PRODUCTION_UX_SCHEMA_VERSION);
+        profile["schema"] = serde_json::json!("foreign");
+        check(&profile.to_string(), &empty);
     }
 
     #[test]
