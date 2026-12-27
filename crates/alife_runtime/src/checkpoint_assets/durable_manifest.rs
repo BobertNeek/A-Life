@@ -1213,13 +1213,20 @@ impl GpuDurableSaveManifest {
             }
         });
         reopen_res.map_err(|reopen_error: GameAppShellError| {
-            let message = match self.restore_prior_authority_pointer(&encoded, prior_public_pointer.as_deref(), pointer.prior_generation) {
-                Ok(()) => format!("{reopen_error}; attempted authority generation was rolled back to the byte-identical prior pointer"),
-                Err(e) => format!("{reopen_error}; authority rollback could not be proven: {e}"),
+            let rollback = self.restore_prior_authority_pointer(
+                &encoded,
+                prior_public_pointer.as_deref(),
+                pointer.prior_generation,
+            );
+            let rollback_verified = rollback.is_ok();
+            let message = match rollback {
+                Ok(()) => format!("{reopen_error}. Checkpoint rollback succeeded and was verified."),
+                Err(e) => format!("{reopen_error}. Could not verify checkpoint rollback: {e}"),
             };
             GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
                 committed_generation: pointer.generation,
                 last_known_good_generation: pointer.prior_generation.unwrap_or(0),
+                rollback_verified,
                 message,
             }
         })
@@ -1904,6 +1911,7 @@ mod tests {
             Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
                 committed_generation: 2,
                 last_known_good_generation: 1,
+                rollback_verified: true,
                 ..
             })
         ));

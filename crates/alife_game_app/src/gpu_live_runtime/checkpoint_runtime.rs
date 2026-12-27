@@ -48,7 +48,7 @@ impl GpuLiveCheckpointDurability {
         if matches!(
             error,
             GpuRuntimeError::GpuCheckpointManifestConflict { .. }
-                | GpuRuntimeError::GpuCheckpointAuthorityPostCommitValidation { .. }
+                | GpuRuntimeError::GpuCheckpointAuthorityPostCommitValidation { rollback_verified: false, .. }
         ) || destination == live
             || std::fs::canonicalize(destination).is_ok_and(|path| path == live)
         {

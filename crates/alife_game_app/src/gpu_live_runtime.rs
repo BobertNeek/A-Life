@@ -7561,6 +7561,19 @@ impl GpuLiveBrainRuntime {
 
     fn tick_with_sleep_progress_outcome(
         &mut self,
+        progress: SleepProgress<'_>,
+    ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+        self.try_tick_with_sleep_progress(progress).inspect_err(|error| {
+            // A terminal gameplay error can stop every subsequent poll even
+            // when the persistence worker itself has not reported an error.
+            if self.backend.authority().ensure_neural_actions_available().is_err() {
+                self.fail_queued_manual_checkpoint(error);
+            }
+        })
+    }
+
+    fn try_tick_with_sleep_progress(
+        &mut self,
         mut progress: SleepProgress<'_>,
     ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
         self.backend.ensure_neural_actions_available()?;
@@ -10975,6 +10988,24 @@ mod tests {
             &mut retained_plan,
             request,
         )
+    }
+
+    #[test]
+    fn independent_copy_can_retry_only_after_verified_rollback_and_live_revalidation() {
+        let f = curated_runtime_authority_fixture("copy-rollback");
+        let durable = f.durability.as_ref().unwrap();
+        let copy = f.durable_root.join("separate.json");
+        let error = |rollback_verified| alife_runtime::GpuRuntimeError::GpuCheckpointAuthorityPostCommitValidation {
+            committed_generation: 2,
+            last_known_good_generation: 1,
+            rollback_verified,
+            message: "copy did not validate".to_owned(),
+        };
+        assert!(durable.manual_copy_failure_is_recoverable(&copy, &error(true)));
+        assert!(!durable.manual_copy_failure_is_recoverable(&copy, &error(false)));
+        assert!(!durable.manual_copy_failure_is_recoverable(&f.durable_save_path, &error(true)));
+        GpuDurableSaveManifest::publish_snapshot(&f.durable_save_path, &f.asset_root, &f.source_save).unwrap();
+        assert!(!durable.manual_copy_failure_is_recoverable(&copy, &error(true)));
     }
 
     #[test]

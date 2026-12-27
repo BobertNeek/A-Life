@@ -37,6 +37,9 @@ pub enum GpuRuntimeError {
     GpuCheckpointAuthorityPostCommitValidation {
         committed_generation: u64,
         last_known_good_generation: u64,
+        /// True only after verifying the previous pointer's contents and
+        /// generation, or durable absence for a new destination.
+        rollback_verified: bool,
         message: String,
     },
     #[error("invalid GPU checkpoint boundary: {message}")]
