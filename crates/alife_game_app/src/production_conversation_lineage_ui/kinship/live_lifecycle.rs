@@ -128,9 +128,16 @@ fn press(app: &mut App, key_code: KeyCode) {
 
 fn step(app: &mut App) {
     let before = tick(app);
+    let completed =
+        app.world().resource::<ProductionGpuBrainTickScheduleResource>().performance_counters().completed_ticks;
+    let presented = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
+    let published_tick = presented.authoritative_world_tick;
+    let before_hatch =
+        (!runtime(app).world().island_dressing_state().unwrap().eggs.is_empty()).then(|| presented.clone());
     let deadline = Instant::now() + Duration::from_secs(180);
+    // Startup and pending checkpoint publication both preserve the queued step.
+    app.world_mut().resource_mut::<ProductionGpuBrainTickScheduleResource>().queue_step();
     while tick(app) == before {
-        app.world_mut().resource_mut::<ProductionGpuBrainTickScheduleResource>().queue_step();
         app.update();
         let state = &app.world().resource::<ProductionGpuBrainAuthorityResource>().telemetry;
         assert!(state.authoritative, "GPU authority lost at {before}: {:?}", state.unavailable_reason);
@@ -141,9 +148,52 @@ fn step(app: &mut App) {
         );
     }
     assert_eq!(tick(app), before + 1);
-    let frame = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
-    assert_eq!(frame.authoritative_world_tick.raw(), tick(app));
-    assert_eq!(frame.organism_count(), runtime(app).residency_summary().handle_count);
+    let counters = app.world().resource::<ProductionGpuBrainTickScheduleResource>().performance_counters();
+    assert_eq!(counters.completed_ticks, completed + 1);
+    let rt = runtime(app);
+    let world = rt.world();
+    let roster = world.organism_registry();
+    let residency = rt.residency_summary();
+    assert_eq!(residency.handle_count, roster.len());
+    assert_eq!(residency.resident_count, roster.len());
+    let frames = app.world().resource::<LiveBrainPresentationFrameResource>();
+    let frame = &frames.current;
+
+    // Eggs hatch during world advance, after this tick's decisions. Reconciliation
+    // admits each child immediately, but the shell retains the last complete frame
+    // until every resident has a summary. Never credit a newborn with a prior action.
+    let mut hatched = false;
+    for child in roster.iter().filter(|r| r.birth_tick() == world.tick()) {
+        hatched = true;
+        let id = child.organism_id();
+        assert!(child.genome().provenance.ordinary_birth);
+        assert_eq!(rt.archive_birth_manifest(id), Some(child.archive().birth_manifest_digest().unwrap()));
+        assert!(rt.passive_life_statistics(id).is_some());
+        assert!(frame.organism(child.world_entity_id()).is_none());
+        assert!(frame.cognitive_for_organism(id).is_none());
+        println!("hatch tick={} id={} retained_frame={}", tick(app), id.raw(), frame.authoritative_world_tick.raw());
+    }
+    if hatched {
+        assert!(before_hatch.as_ref() == Some(frame), "hatch must retain the complete pre-hatch frame at {before}");
+        return;
+    }
+
+    // The first step without another hatch must publish the entire cohort.
+    assert_eq!(frames.previous.authoritative_world_tick, published_tick);
+    assert_eq!(frame.authoritative_world_tick, world.tick());
+    assert_eq!(frame.organism_count(), residency.handle_count);
+    assert_eq!(frame.tick_summaries.len(), roster.len());
+    for record in roster.iter() {
+        let id = record.organism_id();
+        assert_eq!(frame.organism(record.world_entity_id()).unwrap().organism_id, id);
+        assert!(frame.cognitive_for_organism(id).is_some());
+        let summary = frame.tick_summaries.iter().find(|s| s.organism_id == id).unwrap();
+        assert_eq!(summary.tick_after, world.tick());
+        assert_eq!(summary.world_tick_after, world.tick());
+    }
+    if published_tick.raw() < before {
+        println!("complete post-hatch frame tick={} residents={}", tick(app), frame.organism_count());
+    }
 }
 
 fn save(app: &mut App, summary: &ProductionVoxelLaunchSummary) -> PortableSaveFile {
@@ -251,7 +301,7 @@ fn hatch(root: &Path) {
     assert_ne!(founders[0].phenotype().chemistry.biochemical, founders[2].phenotype().chemistry.biochemical);
     assert_eq!(runtime(&app).lineage_archive_manifest_count().unwrap(), Some(4));
     let mut count = 4;
-    while count < 7 {
+    loop {
         step(&mut app);
         let now = tick(&app);
         let rt = runtime(&app);
@@ -265,6 +315,10 @@ fn hatch(root: &Path) {
         }
         assert!(now < 18_000, "no natural cohort at {now}");
         count = n;
+        let frame = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
+        if count >= 7 && frame.authoritative_world_tick == rt.world().tick() {
+            break;
+        }
     }
     // A real player interaction gives the surviving cohort a separate learned
     // relationship with the player. All conceptions and hatches remain natural.
