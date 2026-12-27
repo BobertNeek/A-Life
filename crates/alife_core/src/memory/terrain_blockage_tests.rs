@@ -4,7 +4,12 @@ use crate::experience::ChannelPhysicalOutcome;
 use crate::*;
 
 const OWNER: OrganismId = OrganismId(81);
-const ENABLED: bool = cfg!(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")));
+const ENABLED: bool = cfg!(all(
+    feature = "terrain-blockage-recall",
+    feature = "lab-gpu-tests",
+    feature = "lab-world-epoch",
+    not(feature = "game-frontend")
+));
 
 #[derive(Clone, Copy)]
 enum View {
@@ -119,6 +124,8 @@ fn memory() -> MemorySidecarState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
     Blocked,
+    MildBlock,
+    NeutralBlock,
     Moved,
     Displaced,
     Succeeded,
@@ -133,8 +140,11 @@ enum Event {
 
 fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> ExperiencePatch {
     let draft = draft(OWNER, time, view);
-    let (frame, recall) = memory.recall_frame(&draft).unwrap().finalize(draft).unwrap();
     let seq = ExperienceSequenceId(time + 80);
+    let ctx = CognitiveContextFrame::empty(OWNER, seq, draft.tick()).unwrap();
+    let mut prepared = memory.recall_frame(&draft).unwrap().with_cognitive_context(ctx.clone()).unwrap();
+    memory.bank().populate_blockage_support(&mut prepared).unwrap();
+    let (frame, recall) = prepared.finalize_validated(draft).unwrap();
     let index = match event {
         Event::NoOp => 0,
         Event::Turn => 2,
@@ -142,7 +152,7 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
         _ => 1,
     };
     let candidate = frame.candidates()[index];
-    let confidence = Confidence::new(1.0).unwrap();
+    let confidence = Confidence::new(if event == Event::MildBlock { 0.25 } else { 1.0 }).unwrap();
     let action = candidate.to_command(OWNER, confidence).unwrap();
     let hash = PhenotypeHash([1, 2, 3, 4]);
     let decision = DecisionSnapshot::from_neural_selection(
@@ -218,7 +228,18 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
             .unwrap();
     let before = BiochemistryState::new(&physiology, frame.tick()).unwrap();
     let next = Tick(time + 1);
-    let after = before.advance(next, body, &physiology).unwrap();
+    let mut after = before.advance(next, body, &physiology).unwrap();
+    // Control with the exact same effort and contact but no valued consequence.
+    if event == Event::NeutralBlock {
+        after.homeostasis =
+            HomeostaticSnapshot::new(next, before.homeostasis.drives, before.homeostasis.hormones).unwrap();
+    }
+    let disappointment = match event {
+        Event::MildBlock => 0.4,
+        Event::NeutralBlock => 0.0,
+        _ if succeeded => 0.0,
+        _ => 0.8,
+    };
     let work = CognitiveWorkReceipt::zero();
     let outcome = PostActionOutcome::new(
         OWNER,
@@ -228,7 +249,7 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
         physical,
         HomeostaticDelta { drives: DriveDelta::zero(), hormones: EndocrineDelta::zero() },
         SignedValence::ZERO,
-        NormalizedScalar::ZERO,
+        NormalizedScalar::new(disappointment).unwrap(),
         NormalizedScalar::ZERO,
         SignedValence::ZERO,
         NormalizedScalar::ZERO,
@@ -250,36 +271,10 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
         state,
     )
     .unwrap();
-    let ctx = CognitiveContextFrame::empty(OWNER, seq, frame.tick()).unwrap();
     let pre =
         PreActionSnapshot::from_neural_frame(seq, spec.id, hash, genome.id, genome.schema_version, development, frame)
             .unwrap();
     ExperiencePatch::new_v12_with_decision(pre, decision, bundle, outcome, prediction, work, ctx).unwrap()
-}
-
-fn project(
-    bank: &MemoryBank,
-    draft: PerceptionFrameDraft,
-    prepared: PreparedMemoryRecall,
-    sequence: u64,
-) -> (Vec<f32>, u64) {
-    let ctx = CognitiveContextFrame::empty(draft.organism_id(), ExperienceSequenceId(sequence), draft.tick()).unwrap();
-    let mut prepared = prepared.with_validated_cognitive_context_runtime(ctx).unwrap();
-    let (plain, keys) = prepared.clone().finalize_validated(draft.clone()).unwrap();
-    bank.populate_blockage_support(&mut prepared).unwrap();
-    assert!(bank.populate_blockage_support(&mut prepared).is_err());
-    let (frame, recall) = prepared.finalize_validated(draft).unwrap();
-    recall.validate_for_frame(&frame).unwrap();
-    assert_eq!(frame, plain);
-    assert_eq!(recall.candidate_keys(), keys.candidate_keys());
-    assert_eq!(recall.receipt().bank_digest, keys.receipt().bank_digest);
-    (recall.blockage_support().unwrap().to_vec(), recall.receipt().execution_evidence_work)
-}
-
-fn probe(memory: &MemorySidecarState, time: u64, view: View) -> (Vec<f32>, u64) {
-    let d = draft(OWNER, time, view);
-    let prepared = memory.recall_frame(&d).unwrap();
-    project(memory.bank(), d, prepared, time + 80)
 }
 
 fn observe(memory: &mut MemorySidecarState, time: u64, event: Event) {
@@ -287,54 +282,224 @@ fn observe(memory: &mut MemorySidecarState, time: u64, event: Event) {
     memory.observe_sealed_patch(&p).unwrap();
 }
 
-#[test]
-fn repeated_stationary_failures_only_fill_the_forward_row_and_saturate() {
-    let mut m = memory();
-    assert_eq!(probe(&m, 10, View::Same), (vec![0.0; 4], 0));
-    for time in 10..16 {
-        observe(&mut m, time, Event::Blocked);
-        let before = m.export_active_bank().unwrap();
-        let (rows, work) = probe(&m, time + 1, View::Same);
-        let count = (time - 9).min(4) as f32;
-        let expected = if ENABLED { count / (count + 1.0) } else { 0.0 };
-        assert!((rows[1] - expected).abs() < 1.0e-6, "{rows:?}");
-        assert_eq!([rows[0], rows[2], rows[3]], [0.; 3]);
-        assert_eq!(work, if ENABLED { 4 } else { 0 });
-        assert_eq!(probe(&m, time + 1, View::Same), (rows, work));
-        assert_eq!(m.export_active_bank().unwrap(), before);
+#[derive(Debug, PartialEq)]
+struct Projection {
+    frame: PerceptionFrame,
+    recall: FinalizedMemoryRecall,
+    changed: Vec<usize>,
+    extra_work: u64,
+}
+
+fn project(
+    bank: &MemoryBank,
+    draft: PerceptionFrameDraft,
+    prepared: PreparedMemoryRecall,
+    sequence: u64,
+) -> Projection {
+    let ctx = CognitiveContextFrame::empty(draft.organism_id(), ExperienceSequenceId(sequence), draft.tick()).unwrap();
+    let mut prepared = prepared.with_validated_cognitive_context_runtime(ctx).unwrap();
+    // Use the same evidence, scalar recall and exact same draft throughout.
+    let (ordinary_frame, ordinary) = prepared.clone().finalize_validated(draft.clone()).unwrap();
+    let (support, work) = super::executed_action::blockage_support(&bank.candidate_store, &prepared.candidate_queries);
+    bank.populate_blockage_support(&mut prepared).unwrap();
+    assert!(bank.populate_blockage_support(&mut prepared).is_err());
+    let checked = prepared.clone().finalize(draft.clone()).unwrap();
+    let (frame, recall) = prepared.finalize_validated(draft).unwrap();
+    recall.validate_for_frame(&frame).unwrap();
+    assert_eq!((&checked.0, &checked.1), (&frame, &recall));
+    assert_eq!(recall.blockage_support().unwrap(), support);
+    assert_eq!(support[..3], [0.0; 3]);
+    assert_eq!(ordinary.cognitive_context_digest().unwrap(), recall.cognitive_context_digest().unwrap());
+    assert_eq!(ordinary.executed_actions(), recall.executed_actions());
+    assert_eq!(ordinary.receipt().bank_digest, recall.receipt().bank_digest);
+    assert_eq!(ordinary.receipt().candidates, recall.receipt().candidates);
+    assert_eq!(ordinary.receipt().similarity_evaluations, recall.receipt().similarity_evaluations);
+    let extra_work = recall.receipt().execution_evidence_work - ordinary.receipt().execution_evidence_work - work;
+    let old = &ordinary.context().candidates;
+    let new = &recall.context().candidates;
+    for i in [0, 2, 3] {
+        assert_eq!(old[i], new[i]);
     }
+    let (a, b) = (old[1], new[1]);
+    assert_eq!(a.target_latent, b.target_latent);
+    assert_eq!(a.target_confidence, b.target_confidence);
+    assert_eq!(a.target_source_count, b.target_source_count);
+    assert_eq!(a.best_target_source, b.best_target_source);
+    let changed: Vec<_> = (0..4)
+        .filter(|&i| a.family_value[i] * a.family_confidence.raw() != b.family_value[i] * b.family_confidence.raw())
+        .map(|i| 32 + i)
+        .collect();
+    if changed.is_empty() {
+        assert_eq!(ordinary_frame, frame);
+        assert_eq!(ordinary.candidate_keys(), recall.candidate_keys());
+        assert_eq!(a, b);
+    } else {
+        assert!(ENABLED);
+        assert!(extra_work > 0);
+        assert_eq!(ordinary_frame.base_digest(), frame.base_digest());
+        assert_ne!(ordinary_frame.frame_digest(), frame.frame_digest());
+        assert_ne!(ordinary_frame.context().canonical_digest(), frame.context().canonical_digest());
+        assert_eq!(b.family_source_count, 1);
+        assert!(b.best_family_source.is_some());
+    }
+    if !ENABLED {
+        assert_eq!(extra_work, 0);
+    }
+    assert_eq!(recall.context().to_perception_context_block().unwrap().values(), frame.context().values());
+    assert_eq!(recall.receipt().context_digest, frame.context().canonical_digest());
+    for key in recall.candidate_keys() {
+        assert_eq!(key.retrieval_context_digest(), frame.context().canonical_digest());
+        assert_eq!(key.final_frame_digest(), frame.frame_digest());
+    }
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    {
+        let probe = recall.terrain_recall_probe();
+        assert_eq!(probe, checked.1.terrain_recall_probe());
+        assert_eq!(probe["changed_weighted_input_lanes"], serde_json::json!(changed));
+        assert_eq!(probe["input_changed"], !changed.is_empty());
+        assert_eq!(probe["terrain_work"], extra_work);
+        assert_eq!(probe["execution_evidence_work"], recall.receipt().execution_evidence_work);
+        assert_eq!(probe["candidate_index"], 1);
+        assert_eq!(probe["context_candidate"], serde_json::json!(&frame.context().values()[16..32]));
+        assert_eq!(probe["eligible"], probe["reason"].is_null());
+    }
+    Projection { frame, recall, changed, extra_work }
+}
+
+fn probe(memory: &MemorySidecarState, time: u64, view: View) -> Projection {
+    let d = draft(OWNER, time, view);
+    let prepared = memory.recall_frame(&d).unwrap();
+    project(memory.bank(), d, prepared, time + 80)
+}
+
+fn expect_inactive(result: &Projection) {
+    assert!(result.changed.is_empty());
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    assert_eq!(result.recall.terrain_recall_probe()["eligible"], false);
+}
+
+fn cold(bank: &MemoryBank) -> MemoryBank {
+    let bytes = serde_json::to_vec(bank).unwrap();
+    let restored: MemoryBank = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    restored
+}
+
+#[test]
+fn latest_sealed_prediction_changes_only_the_forward_neural_inputs() {
+    let mut m = memory();
+    expect_inactive(&probe(&m, 10, View::Same));
+    observe(&mut m, 10, Event::MildBlock);
+    let latest = patch(&m, 11, Event::Blocked, View::Same);
+    let fresh = super::candidate_recall::candidate_record_from_patch(MemoryId(1), &latest).unwrap();
+    assert!(fresh.family_value[0] < 0.0);
+    assert_eq!(fresh.family_value[1], 0.0);
+    assert!(fresh.family_value[2] > 0.0);
+    let receipt = m.observe_sealed_patch(&latest).unwrap();
+    let MemoryUpdateKind::Merged { into } = receipt.kind else { panic!("expected one mixed-confidence episode") };
+    let before = m.export_active_bank().unwrap();
+    let result = probe(&m, 12, View::Same);
+    let ordinary = cold(m.bank());
+    let d = draft(OWNER, 12, View::Same);
+    let control = project(&ordinary, d.clone(), ordinary.recall_frame(&d).unwrap(), 92);
+    expect_inactive(&control);
+    assert_eq!(result.recall.blockage_support(), control.recall.blockage_support());
+    assert_eq!(result.recall.blockage_support().unwrap(), [0.; 4]);
+    assert_eq!(result.recall.receipt().bank_digest, control.recall.receipt().bank_digest);
+    if ENABLED {
+        assert!(result.changed.contains(&32) && result.changed.contains(&34));
+        assert!(!result.changed.contains(&33));
+        let row = result.recall.context().candidates[1];
+        assert_eq!(row.family_value, fresh.family_value);
+        assert_eq!(row.best_family_source, Some(into));
+        let q = result.recall.candidate_keys()[1].query();
+        let similarity = super::candidate_recall::family_similarity(q.features(), &fresh.query_features);
+        let confidence = fresh.confidence * super::candidate_recall::retention_factor(&fresh, q.tick()) * similarity;
+        assert_eq!(row.family_confidence.raw(), confidence.clamp(0.0, 1.0));
+        assert_eq!(result.extra_work, 6 + 2 * result.frame.context().values().len() as u64);
+    } else {
+        assert_eq!(result, control);
+    }
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    {
+        let probe = result.recall.terrain_recall_probe();
+        assert_eq!(probe["eligible"], true);
+        assert_eq!(probe["retained_sequence"], 91);
+        assert_eq!(probe["cue_match"], true);
+    }
+    assert_eq!(result, probe(&m, 12, View::Same));
+    let next = patch(&m, 12, Event::Blocked, View::Same);
+    assert_eq!(next.pre_action().perception(), &result.frame);
+    let bytes = serde_json::to_vec(&next).unwrap();
+    let restored: ExperiencePatch = serde_json::from_slice(&bytes).unwrap();
+    restored.validate_contract().unwrap();
+    assert_eq!(restored, next);
+    assert_eq!(m.export_active_bank().unwrap(), before);
+}
+
+#[test]
+fn an_already_exact_prediction_needs_no_change_or_reencoding() {
+    let mut m = memory();
+    observe(&mut m, 10, Event::Blocked);
+    let result = probe(&m, 11, View::Same);
+    assert!(result.recall.context().candidates[1].family_value[0] < 0.0);
+    assert!(result.changed.is_empty());
+    assert_eq!(result.extra_work, if ENABLED { 6 } else { 0 });
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    assert_eq!(result.recall.terrain_recall_probe()["eligible"], true);
 }
 
 #[test]
 fn same_mean_and_max_are_insufficient_and_clocks_must_be_adjacent() {
     let mut m = memory();
+    observe(&mut m, 9, Event::MildBlock);
     observe(&mut m, 10, Event::Blocked);
     for view in [View::Reversed, View::Turned, View::Moving, View::OffGround, View::Carrying, View::Dark, View::Touch] {
-        assert_eq!(probe(&m, 11, view).0, [0.; 4]);
+        expect_inactive(&probe(&m, 11, view));
     }
     for time in [9, 10, 12, 99] {
-        assert_eq!(probe(&m, time, View::Same).0, [0.; 4]);
+        expect_inactive(&probe(&m, time, View::Same));
     }
     for (owner, seq) in [(OWNER, 90), (OWNER, 92), (OrganismId(82), 91)] {
         let d = draft(owner, 11, View::Same);
         let recall = m.bank().recall_frame(&d).unwrap();
-        assert_eq!(project(m.bank(), d, recall, seq).0, [0.; 4]);
+        expect_inactive(&project(m.bank(), d, recall, seq));
     }
     let d = draft(OWNER, 11, View::Same);
     let mut unbound = m.recall_frame(&d).unwrap();
+    let before = unbound.context().clone();
     m.bank().populate_blockage_support(&mut unbound).unwrap();
-    assert_eq!(unbound.finalize(d).unwrap().1.blockage_support().unwrap(), [0.; 4]);
+    assert_eq!(unbound.finalize(d).unwrap().1.context(), &before);
     let p = patch(&m, 11, Event::Blocked, View::Reversed);
     m.observe_sealed_patch(&p).unwrap();
-    assert_eq!(probe(&m, 12, View::Same).0, [0.; 4]);
-    assert!((probe(&m, 12, View::Reversed).0[1] - if ENABLED { 0.5 } else { 0.0 }).abs() < 1.0e-6);
+    expect_inactive(&probe(&m, 12, View::Same));
+    assert_eq!(!probe(&m, 12, View::Reversed).changed.is_empty(), ENABLED);
 }
 
 #[test]
-fn travel_turns_non_attempts_and_external_blocks_break_the_chain() {
+fn joint_turn_travel_neutral_outcome_and_external_blocks_break_the_match() {
     let mut m = memory();
-    observe(&mut m, 10, Event::Blocked);
-    let first = probe(&m, 11, View::Same).0;
+    observe(&mut m, 10, Event::MildBlock);
     for event in [
         Event::Moved,
         Event::Displaced,
@@ -345,87 +510,127 @@ fn travel_turns_non_attempts_and_external_blocks_break_the_chain() {
         Event::Held,
         Event::MissingReceipt,
         Event::EntityObstacle,
+        Event::NeutralBlock,
     ] {
         let mut branch = m.clone();
-        observe(&mut branch, 11, event);
-        assert_eq!(probe(&branch, 12, View::Same).0, [0.; 4], "{event:?}");
-        assert_eq!(probe(&branch, 11, View::Same).0, [0.; 4], "{event:?}");
-        observe(&mut branch, 12, Event::Blocked);
-        assert_eq!(probe(&branch, 13, View::Same).0, first, "{event:?}");
+        let p = patch(&branch, 11, event, View::Same);
+        if event == Event::NeutralBlock {
+            assert_eq!(p.outcome().experienced_valence(), SignedValence::ZERO);
+        }
+        branch.observe_sealed_patch(&p).unwrap();
+        expect_inactive(&probe(&branch, 12, View::Same));
+        expect_inactive(&probe(&branch, 11, View::Same));
+    }
+    for view in [View::Moving, View::OffGround, View::Carrying, View::Dark] {
+        let mut branch = m.clone();
+        let p = patch(&branch, 11, Event::Blocked, view);
+        branch.observe_sealed_patch(&p).unwrap();
+        expect_inactive(&probe(&branch, 12, View::Same));
     }
 }
 
 #[test]
-fn unavailable_source_cues_and_rejected_replays_cannot_supply_new_evidence() {
-    for view in [View::Moving, View::OffGround, View::Carrying, View::Dark] {
-        let mut m = memory();
-        let p = patch(&m, 10, Event::Blocked, view);
-        m.observe_sealed_patch(&p).unwrap();
-        assert_eq!(probe(&m, 11, View::Same).0, [0.; 4]);
-    }
+fn tracked_suppression_and_factual_readout_are_identical_at_fixed_evidence() {
     let mut m = memory();
+    observe(&mut m, 9, Event::Targeted);
+    observe(&mut m, 10, Event::MildBlock);
+    observe(&mut m, 11, Event::Blocked);
+    let d = draft(OWNER, 12, View::Same);
+    let ordinary = cold(m.bank());
+    let control = project(&ordinary, d.clone(), ordinary.recall_frame_with_execution_evidence(&d).unwrap(), 92);
+    let prepared = m.recall_frame_with_execution_evidence(&d).unwrap();
+    let result = project(m.bank(), d, prepared, 92);
+    assert!(result.recall.executed_actions()[1].is_none());
+    assert!(result.recall.executed_actions()[3].is_some());
+    assert_eq!(result.recall.executed_actions(), control.recall.executed_actions());
+    assert_eq!(result.recall.blockage_support(), control.recall.blockage_support());
+    assert!(result.recall.blockage_support().unwrap()[3] > 0.0);
+    assert_eq!(!result.changed.is_empty(), ENABLED);
+}
+
+#[test]
+fn neither_cache_hits_nor_refreshes_export_the_fresh_row() {
+    let mut m = memory();
+    let initial = draft(OWNER, 10, View::Same);
+    let cache = m.recall_frame_runtime(&initial, &Default::default(), true).unwrap().1.unwrap();
+    observe(&mut m, 10, Event::MildBlock);
+    let p = patch(&m, 11, Event::Blocked, View::Same);
+    m.observe_sealed_patch_runtime(&p).unwrap();
+    let ordinary = cold(m.bank());
+    let d = draft(OWNER, 12, View::Same);
+    for refresh in [false, true] {
+        let (prepared, update) = m.recall_frame_runtime(&d, &cache, refresh).unwrap();
+        let (plain, plain_update) = ordinary.recall_frame_runtime(&d, &cache, refresh).unwrap();
+        assert_eq!(update, plain_update);
+        assert_eq!(prepared.context(), plain.context());
+        assert_eq!(update.is_some(), refresh);
+        if !refresh {
+            assert_eq!(prepared.receipt().similarity_evaluations, 0);
+        }
+        let result = project(m.bank(), d.clone(), prepared, 92);
+        let control = project(&ordinary, d.clone(), plain, 92);
+        assert_eq!(result.recall.blockage_support(), control.recall.blockage_support());
+        assert_eq!(!result.changed.is_empty(), ENABLED);
+        if ENABLED {
+            assert_eq!(result.recall.context().candidates[1], probe(&m, 12, View::Same).recall.context().candidates[1]);
+        }
+        let cache = update.as_ref().unwrap_or(&cache);
+        for (time, view) in [(12, View::Reversed), (12, View::Moving), (13, View::Same)] {
+            let d = draft(OWNER, time, view);
+            let (hit, next) = m.recall_frame_runtime(&d, cache, false).unwrap();
+            assert!(next.is_none());
+            assert_eq!(hit.receipt().similarity_evaluations, 0);
+            let projected = project(m.bank(), d.clone(), hit, time + 80);
+            expect_inactive(&projected);
+            let (cold_hit, _) = ordinary.recall_frame_runtime(&d, cache, false).unwrap();
+            assert_eq!(projected.frame, project(&ordinary, d, cold_hit, time + 80).frame);
+        }
+    }
+}
+
+#[test]
+fn replay_invalidation_and_undo_preserve_the_original_seal() {
+    let mut m = memory();
+    observe(&mut m, 9, Event::MildBlock);
     let p = patch(&m, 10, Event::Blocked, View::Same);
     m.observe_sealed_patch(&p).unwrap();
     let first = probe(&m, 11, View::Same);
     assert_eq!(m.observe_sealed_patch(&p).unwrap_err(), ScaffoldContractError::MemoryReplayRejected);
     assert_eq!(probe(&m, 11, View::Same), first);
+    let before = m.export_active_bank().unwrap();
     let d = draft(OWNER, 11, View::Same);
     let stale = m.recall_frame(&d).unwrap();
-    observe(&mut m, 11, Event::Blocked);
-    assert_eq!(project(m.bank(), d, stale, 91).0, [0.; 4]);
-}
-
-#[test]
-fn tracked_approach_support_remains_distinct_and_recall_is_read_only() {
-    let mut m = memory();
-    observe(&mut m, 10, Event::Targeted);
-    let targeted = probe(&m, 11, View::Same).0;
-    assert_eq!(targeted[..3], [0.; 3]);
-    assert!(targeted[3] > 0.);
-    observe(&mut m, 11, Event::Blocked);
-    let rows = probe(&m, 12, View::Same).0;
-    assert!(rows[3] > 0.);
-    assert_eq!(rows[1] > 0., ENABLED);
-    let d = draft(OWNER, 12, View::Same);
-    let plain = m.recall_frame_with_execution_evidence(&d).unwrap();
-    assert!(plain.executed_actions()[1].is_none());
-    assert!(plain.executed_actions()[3].is_some());
-    assert!(plain.finalize(d).unwrap().1.blockage_support().is_none());
-}
-
-#[test]
-fn cached_and_refreshed_recall_use_current_cues_and_undo_is_exact() {
-    let mut m = memory();
-    let initial = draft(OWNER, 10, View::Same);
-    let cache = m.recall_frame_runtime(&initial, &Default::default(), true).unwrap().1.unwrap();
-    let p = patch(&m, 10, Event::Blocked, View::Same);
-    m.observe_sealed_patch_runtime(&p).unwrap();
-    let first = probe(&m, 11, View::Same);
-    for refresh in [false, true] {
-        for view in [View::Same, View::Reversed, View::Moving] {
-            let d = draft(OWNER, 11, view);
-            let (prepared, update) = m.recall_frame_runtime(&d, &cache, refresh).unwrap();
-            assert_eq!(update.is_some(), refresh);
-            if !refresh {
-                assert_eq!(prepared.receipt().similarity_evaluations, 0);
-            }
-            assert_eq!(project(m.bank(), d, prepared, 91), probe(&m, 11, view));
-        }
-    }
-    let before = m.export_active_bank().unwrap();
+    let branch = m.clone();
     let p = patch(&m, 11, Event::Moved, View::Same);
     let (_, undo) = m.observe_sealed_patch_with_undo(&p, true).unwrap();
-    assert_eq!(probe(&m, 11, View::Same).0, [0.; 4]);
+    expect_inactive(&project(m.bank(), d, stale, 91));
+    assert_eq!(probe(&branch, 11, View::Same), first);
     m.restore_observation_undo(undo);
     assert_eq!(m.export_active_bank().unwrap(), before);
     assert_eq!(probe(&m, 11, View::Same), first);
 }
 
 #[test]
+fn compaction_and_founder_rebinding_cannot_reuse_a_live_match() {
+    let mut m = memory();
+    observe(&mut m, 9, Event::MildBlock);
+    observe(&mut m, 10, Event::Blocked);
+    let owner = OrganismId(82);
+    let founder = m.durable_founder_clone(owner).unwrap();
+    let d = draft(owner, 11, View::Same);
+    expect_inactive(&project(founder.bank(), d.clone(), founder.recall_frame(&d).unwrap(), 91));
+    let d = draft(OWNER, 11, View::Same);
+    let stale = m.recall_frame(&d).unwrap();
+    let compact = m.prepare_compaction(1, 4, 1).unwrap();
+    m.commit_compaction(compact).unwrap();
+    expect_inactive(&project(m.bank(), d, stale, 91));
+    expect_inactive(&probe(&m, 11, View::Same));
+}
+
+#[test]
 fn unchanged_portable_bank_needs_one_fresh_seal_after_restore() {
     let mut m = memory();
-    observe(&mut m, 10, Event::Blocked);
-    let first = probe(&m, 11, View::Same);
+    observe(&mut m, 10, Event::MildBlock);
     observe(&mut m, 11, Event::Blocked);
     let bytes = serde_json::to_vec(&m.export_active_bank().unwrap()).unwrap();
     let mut restored = MemorySidecarState::restore_portable(
@@ -436,13 +641,56 @@ fn unchanged_portable_bank_needs_one_fresh_seal_after_restore() {
     )
     .unwrap();
     assert_eq!(serde_json::to_vec(&restored.export_active_bank().unwrap()).unwrap(), bytes);
-    assert_eq!(probe(&restored, 12, View::Same), (vec![0.; 4], 0));
-    let raw_bank = serde_json::to_vec(m.bank()).unwrap();
-    let cold: MemoryBank = serde_json::from_slice(&raw_bank).unwrap();
-    assert_eq!(serde_json::to_vec(&cold).unwrap(), raw_bank);
+    expect_inactive(&probe(&restored, 12, View::Same));
+    let raw = cold(m.bank());
     let d = draft(OWNER, 12, View::Same);
-    let recall = cold.recall_frame(&d).unwrap();
-    assert_eq!(project(&cold, d, recall, 92), (vec![0.; 4], 0));
+    expect_inactive(&project(&raw, d.clone(), raw.recall_frame(&d).unwrap(), 92));
     observe(&mut restored, 12, Event::Blocked);
-    assert_eq!(probe(&restored, 13, View::Same), first);
+    assert_eq!(!probe(&restored, 13, View::Same).changed.is_empty(), ENABLED);
+}
+
+// Check the real certified compiler output by decoder metadata. Do not
+// assume a flat weight offset or infer a preferred action from a sign.
+#[cfg(all(
+    feature = "terrain-blockage-recall",
+    feature = "lab-gpu-tests",
+    feature = "lab-world-epoch",
+    not(feature = "game-frontend")
+))]
+#[test]
+fn certified_r86_has_trained_approach_family_inputs() {
+    let inputs: PhenotypeCompilerInputs =
+        serde_json::from_slice(include_bytes!("../../../../assets/founders/standard-n2048-r86/compiler-inputs.json"))
+            .unwrap();
+    let trained = inputs.n2048_candidate_asset().unwrap();
+    let brain = PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048()).unwrap();
+    let plan = brain.candidate_decoder().memory_channel().unwrap();
+    assert_eq!(plan.family_value_lane_start(), 32);
+    assert_eq!(plan.max_candidate_gain(), 0.5);
+    let mut nonzero = [0_u32; 4];
+    let mut sums = [0.0_f64; 4];
+    for (id, synapse) in brain.synapses().iter().enumerate() {
+        let CompiledSynapseKind::Decoder(coordinate) = synapse.kind() else { continue };
+        if coordinate.head() != DecoderHeadKind::MemoryContext || coordinate.family() != CandidateActionFamily::Approach
+        {
+            continue;
+        }
+        let lane = u32::from(coordinate.input_lane());
+        if lane < plan.family_value_lane_start() {
+            continue;
+        }
+        let index = (lane - plan.family_value_lane_start()) as usize;
+        let w = synapse.genetic_weight();
+        assert_eq!(w.to_bits(), trained.weights()[id].to_bits());
+        if w != 0.0 {
+            nonzero[index] += 1;
+        }
+        sums[index] += f64::from(w);
+    }
+    assert_eq!(nonzero, [40; 4]);
+    // Valence has negative effective genetic gain and danger has positive
+    // gain. A true negative experience need not discourage the forward step.
+    for (sum, observed) in sums.into_iter().zip([-20.961877, 35.282837, 20.982214, -22.569504]) {
+        assert!((sum - observed).abs() < 1e-5, "{sum}");
+    }
 }

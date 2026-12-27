@@ -2,22 +2,19 @@
 //! Portable execution queries retain visual mean/max. The ordered fan and
 //! gaze are available only at the live seal and the current decision.
 //! Keep one transient cue beside the bank, cold until a fresh block on restore.
-//! A cue alone cannot supply support without the matching retained channel.
+//! Only the retained, single-command episode can supply a family prediction.
+//! Neither action selection nor the ordinary blockage readout is involved.
 
 use super::*;
 use crate::{ActionTarget, BodySnapshot, MotorChannel, SensorProfile, SensorySnapshot, Vec3f, Velocity};
-
-// Unit tests can exercise the experiment directly. Downstream builds require
-// both headless lab markers. Frontend builds exclude this module entirely.
-const LAB: bool = cfg!(any(test, all(feature = "lab-gpu-tests", feature = "lab-world-epoch")));
+use std::sync::{Arc, Weak};
 
 // HeadlessActionIds::STEP_FORWARD. The engine-neutral core cannot depend on
 // World. Also check the grounded body-forward descriptor, never just this ID.
 const STEP_FORWARD: ActionId = ActionId(105);
-const MAX_CONSECUTIVE: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Cue {
+struct Cue {
     gaze: crate::Quatf,
     fan: [f32; crate::SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT],
     touch_and_ground: [f32; 2],
@@ -48,15 +45,15 @@ impl Cue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct RecentBlock {
+pub(super) struct GroundedBlock {
     id: MemoryId,
     owner: OrganismId,
     sequence: ExperienceSequenceId,
     event_tick: Tick,
     index: u16,
     cue: Cue,
-    confidence: Confidence,
-    consecutive: u8,
+    family_value: [f32; MEMORY_VALUE_V1_COUNT],
+    confidence: f32,
 }
 
 fn forward(candidate: &crate::ActionCandidate) -> bool {
@@ -69,21 +66,34 @@ fn forward(candidate: &crate::ActionCandidate) -> bool {
         && candidate.features.0[19] == 1.0
 }
 
-/// Called only after a successful bank transaction. Every other observation
-/// (including an ignored event) breaks the chain. Undo restores the old cue.
-pub(super) fn observe(
-    previous: Option<RecentBlock>,
-    patch: &ExperiencePatch,
-    kind: MemoryUpdateKind,
-) -> Option<RecentBlock> {
-    if !LAB {
+// A prepared frame cannot keep the episode alive across another admission.
+// Branches and undo snapshots own independent lifetimes.
+#[derive(Debug, PartialEq)]
+pub(super) struct RecentBlock(Arc<GroundedBlock>);
+
+impl Clone for RecentBlock {
+    fn clone(&self) -> Self {
+        Self(Arc::new(*self.0))
+    }
+}
+
+impl GroundedBlock {
+    pub(super) fn retained(mut self, kind: MemoryUpdateKind) -> Option<RecentBlock> {
+        self.id = match kind {
+            MemoryUpdateKind::Merged { into } => into,
+            MemoryUpdateKind::Inserted { inserted } | MemoryUpdateKind::Evicted { inserted, .. } => inserted,
+            _ => return None,
+        };
+        Some(RecentBlock(Arc::new(self)))
+    }
+}
+
+/// Borrow the exact ordinary outcome row before a merge can average it
+/// across different places. Publish it only after a successful admission.
+pub(super) fn observe(patch: &ExperiencePatch, record: &CandidateMemoryRecordV2) -> Option<GroundedBlock> {
+    if record.family_value[0] >= 0.0 || record.confidence <= 0.0 {
         return None;
     }
-    let id = match kind {
-        MemoryUpdateKind::Merged { into } => into,
-        MemoryUpdateKind::Inserted { inserted } | MemoryUpdateKind::Evicted { inserted, .. } => inserted,
-        _ => return None,
-    };
     let frame = patch.pre_action().perception();
     let outcome = patch.outcome();
     // A sibling can rotate the body even with zero net translation. Restrict
@@ -115,88 +125,223 @@ pub(super) fn observe(
         return None;
     }
     let cue = Cue::sensed(frame.sensor_profile(), frame.body(), frame.sensory())?;
-    let owner = frame.organism_id();
-    let sequence = patch.header().sequence_id;
-    let consecutive = previous
-        .filter(|p| {
-            p.owner == owner
-                && p.event_tick == frame.tick()
-                && p.sequence.raw().checked_add(1) == Some(sequence.raw())
-                && p.cue == cue
-        })
-        .map_or(1, |p| (p.consecutive + 1).min(MAX_CONSECUTIVE));
-    Some(RecentBlock {
-        id,
-        owner,
-        sequence,
+
+    Some(GroundedBlock {
+        id: record.memory_id,
+        owner: frame.organism_id(),
+        sequence: patch.header().sequence_id,
         event_tick: outcome.outcome_tick,
         index,
         cue,
-        confidence: command.confidence,
-        consecutive,
+        // Exactly the native one-source family estimate. Signed biological
+        // valence, measured success, danger and signed ATP change, all in
+        // [-1, 1]. Confidence is unitless, with ordinary time retention.
+        family_value: record.family_value,
+        confidence: record.confidence * candidate_recall::retention_factor(record, outcome.outcome_tick),
     })
 }
 
-/// Both the audited and intermittent routes use the current validated draft,
-/// even when the scalar recall cache hits. No cue enters that cache.
-pub(super) fn current_cue(bank: &MemoryBank, draft: &PerceptionFrameDraft) -> Option<Cue> {
-    let recent = bank.recent_block?;
-    if recent.event_tick != draft.tick()
-        || recent.owner != draft.organism_id()
-        || !forward(draft.candidates().get(usize::from(recent.index))?)
-    {
-        return None;
-    }
-    Cue::sensed(draft.sensor_profile(), draft.body(), draft.sensory())
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Probe {
+    reason: Option<&'static str>,
+    sequence: Option<ExperienceSequenceId>,
+    index: Option<u16>,
+    cue_match: bool,
+    before: Option<[f32; MEMORY_VALUE_V1_COUNT]>,
+    work: u64,
 }
 
-pub(super) fn extend(
+#[derive(Debug, Clone, Default)]
+pub(super) struct Pending {
+    probe: Probe,
+    live: Weak<GroundedBlock>,
+    similarity: f32,
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        self.probe == other.probe && self.similarity == other.similarity && self.live.upgrade() == other.live.upgrade()
+    }
+}
+
+/// Validate the fresh cue against the current draft and the retained
+/// execution, including on a scalar-cache hit. Never edit the cache.
+pub(super) fn stage(bank: &MemoryBank, draft: &PerceptionFrameDraft, queries: &[CandidateMemoryQueryV2]) -> Pending {
+    let mut pending = Pending::default();
+    pending.probe.reason = check(bank, draft, queries, &mut pending).err();
+    pending
+}
+
+fn check(
     bank: &MemoryBank,
-    prepared: &PreparedMemoryRecall,
-    mut support: Vec<f32>,
-    mut work: u64,
-) -> (Vec<f32>, u64) {
-    let (Some(recent), Some(cue), Some(ctx)) = (bank.recent_block, prepared.terrain_cue, &prepared.cognitive_context)
-    else {
-        return (support, work);
-    };
-    work += 1; // One bounded contextual lookup, including the ordered fan.
+    draft: &PerceptionFrameDraft,
+    queries: &[CandidateMemoryQueryV2],
+    pending: &mut Pending,
+) -> Result<(), &'static str> {
+    let recent = &bank.recent_block.as_ref().ok_or("no_fresh_negative_block")?.0;
+    let probe = &mut pending.probe;
+    probe.sequence = Some(recent.sequence);
+    probe.index = Some(recent.index);
+    probe.work += 1; // Observation seal and current owner/clock binding.
     let store = &bank.candidate_store;
-    let index = usize::from(recent.index);
-    if cue != recent.cue
-        || prepared.receipt.input_generation != store.generation
-        || ctx.organism_id != recent.owner
-        || ctx.world_tick != recent.event_tick
-        || recent.sequence.raw().checked_add(1) != Some(ctx.sequence_id.raw())
+    if recent.event_tick != draft.tick()
+        || recent.owner != draft.organism_id()
         || store.last_sequence_by_organism.get(&recent.owner.raw()) != Some(&recent.sequence.raw())
     {
-        return (support, work);
+        return Err("owner_or_tick");
     }
-    work += 1; // One retained ID lookup, no record scan.
-    let Some(record) = store.records.get(&recent.id.raw()) else { return (support, work) };
-    let [fact] = executed_action::cached(&record.executed_actions_json) else { return (support, work) };
-    let Some(query) = prepared.candidate_queries.get(index) else { return (support, work) };
-    work += 1; // Match the exact execution and fresh candidate.
+    let index = usize::from(recent.index);
+    probe.work += 1; // Grounded descriptor and ordered sensory fan.
+    if !draft.candidates().get(index).is_some_and(forward) {
+        return Err("candidate");
+    }
+    probe.cue_match = Cue::sensed(draft.sensor_profile(), draft.body(), draft.sensory()) == Some(recent.cue);
+    if !probe.cue_match {
+        return Err("cue");
+    }
+    probe.work += 1; // Single retained ID lookup, no record scan.
+    let record = store.records.get(&recent.id.raw()).ok_or("evicted")?;
+    let [fact] = executed_action::cached(&record.executed_actions_json) else { return Err("execution") };
+    let query = queries.get(index).ok_or("query")?;
+    probe.work += 1; // Exact retained channel and candidate identity.
     if record.source_sequence_id != recent.sequence
         || fact.source_sequence_id != recent.sequence
+        || fact.query.tick().raw().checked_add(1) != Some(fact.event_tick.raw())
         || fact.event_tick != query.tick()
         || query.tick() != recent.event_tick
         || fact.query.organism_id() != recent.owner
         || query.organism_id() != recent.owner
         || fact.query.profile() != query.profile()
+        || fact.query.candidate_index() != recent.index
+        || query.candidate_index() != recent.index
         || fact.query.action_id() != STEP_FORWARD
         || query.action_id() != STEP_FORWARD
         || fact.query.candidate_feature_digest() != query.candidate_feature_digest()
     {
-        return (support, work);
+        return Err("execution_binding");
     }
+    probe.work += 1; // One executed-query similarity, separate from scalar search.
     let similarity = candidate_recall::family_similarity(query.features(), fact.query.features());
-    if similarity >= MEMORY_MIN_SIMILARITY {
-        // Existing unitless support at age zero. Only consecutive, matching
-        // observations count. A merged episode can span many places.
-        work += 1;
-        let count = f32::from(recent.consecutive);
-        support[index] = (similarity * recent.confidence.raw() * (count / (count + 1.0))).clamp(0.0, 1.0);
+    if !similarity.is_finite() || similarity < MEMORY_MIN_SIMILARITY {
+        return Err("similarity");
     }
-    (support, work)
+    if recent.confidence * similarity <= 0.0 {
+        return Err("confidence");
+    }
+    pending.similarity = similarity;
+    pending.live = Arc::downgrade(recent);
+    Ok(())
+}
+
+// The memory_sample() inputs consumed by the existing trained decoder.
+// Equal weighted values (including either sign of zero) are a true no-op.
+fn weighted(row: &CandidateMemoryContextV1) -> [f32; MEMORY_VALUE_V1_COUNT] {
+    row.family_value.map(|value| value * row.family_confidence.raw())
+}
+
+/// The two game paths bind the current cognitive clock and request their
+/// ordinary choice readout. Finish only that route, after attention and
+/// prediction have consumed the ordinary rows and before hashing the frame.
+/// The scalar search receipt, cognitive context, other memories, support
+/// vectors and all cached rows stay as they were.
+pub(super) fn project(prepared: &mut PreparedMemoryRecall) -> Result<Probe, ScaffoldContractError> {
+    let Pending { mut probe, live, similarity } = std::mem::take(&mut prepared.terrain);
+    if prepared.blockage_support.is_none()
+        || prepared.family_sources.is_some()
+        || prepared.receipt.schema_version != MEMORY_RECALL_SCHEMA_VERSION
+        || prepared.encoded_context.context_kind() != crate::PerceptionContextKind::EpisodicCandidateV1
+    {
+        probe.reason = Some("inactive_route");
+        probe.work = 0;
+        return Ok(probe);
+    }
+    if probe.reason.is_none() {
+        match (live.upgrade(), &prepared.cognitive_context) {
+            (None, _) => probe.reason = Some("superseded"),
+            (_, None) => probe.reason = Some("unbound"),
+            (Some(recent), Some(ctx))
+                if ctx.organism_id == recent.owner
+                    && ctx.world_tick == recent.event_tick
+                    && recent.sequence.raw().checked_add(1) == Some(ctx.sequence_id.raw()) =>
+            {
+                let row = &mut prepared.context.candidates[usize::from(recent.index)];
+                let before = weighted(row);
+                probe.before = Some(before);
+                let fresh = CandidateMemoryContextV1 {
+                    family_value: recent.family_value,
+                    family_confidence: Confidence::new((recent.confidence * similarity).clamp(0.0, 1.0))?,
+                    family_source_count: 1,
+                    best_family_source: Some(recent.id),
+                    ..*row
+                };
+                probe.work += 1; // One ordinary family projection.
+                if weighted(&fresh) != before {
+                    *row = fresh;
+                    prepared.encoded_context = prepared.context.to_perception_context_block()?;
+                    prepared.receipt.context_digest = prepared.encoded_context.canonical_digest();
+                    // Existing accounting convention for re-encoding and hashing.
+                    probe.work += 2 * prepared.encoded_context.values().len() as u64;
+                }
+            }
+            _ => probe.reason = Some("sequence"),
+        }
+    }
+    prepared.receipt.execution_evidence_work = prepared.receipt.execution_evidence_work.saturating_add(probe.work);
+    Ok(probe)
+}
+
+impl FinalizedMemoryRecall {
+    /// Diagnostic only. The finalized 16 values are in perception-block
+    /// order. Changed lanes are confidence-weighted decoder inputs, before
+    /// synaptic weights and gain limits. This is not a GPU readback.
+    /// Terrain work is included in the overall execution evidence total.
+    pub fn terrain_recall_probe(&self) -> serde_json::Value {
+        let probe = &self.terrain;
+        let index = probe
+            .index
+            .filter(|&i| self.candidate_keys.get(usize::from(i)).is_some_and(|k| k.query().action_id() == STEP_FORWARD))
+            .or_else(|| {
+                self.candidate_keys
+                    .iter()
+                    .map(EpisodicDecisionKeyV2::query)
+                    .find(|q| q.action_id() == STEP_FORWARD)
+                    .map(CandidateMemoryQueryV2::candidate_index)
+            });
+        let row = index.and_then(|i| self.context.candidates.get(usize::from(i)));
+        let after = row.map(weighted);
+        let before = probe.before.or(after);
+        let changed: Vec<_> = before
+            .into_iter()
+            .flatten()
+            .zip(after.into_iter().flatten())
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(CANDIDATE_FEATURE_COUNT + MEMORY_LATENT_V1_COUNT + i))
+            .collect();
+        let vector = row.map(|r| {
+            r.target_latent
+                .into_iter()
+                .chain(r.family_value)
+                .chain([
+                    r.target_confidence.raw(),
+                    r.family_confidence.raw(),
+                    f32::from(r.target_source_count),
+                    f32::from(r.family_source_count),
+                ])
+                .collect::<Vec<_>>()
+        });
+        serde_json::json!({
+            "eligible": probe.reason.is_none(),
+            "reason": probe.reason,
+            "retained_sequence": probe.sequence.map(|s| s.raw()),
+            "cue_match": probe.cue_match,
+            "candidate_index": index,
+            "input_changed": !changed.is_empty(),
+            "changed_weighted_input_lanes": changed,
+            "weighted_family_before": before,
+            "weighted_family_after": after,
+            "context_candidate": vector,
+            "terrain_work": probe.work,
+            "execution_evidence_work": self.receipt.execution_evidence_work,
+        })
+    }
 }

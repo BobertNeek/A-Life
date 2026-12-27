@@ -29,7 +29,12 @@ mod drive_memory;
 mod joint_membership;
 pub use joint_membership::JointMembershipSourceV1;
 mod executed_action;
-#[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+#[cfg(all(
+    feature = "terrain-blockage-recall",
+    feature = "lab-gpu-tests",
+    feature = "lab-world-epoch",
+    not(feature = "game-frontend")
+))]
 mod terrain_blockage;
 #[cfg(test)]
 mod terrain_blockage_tests;
@@ -188,14 +193,19 @@ impl MemoryRecallReceipt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemoryRecall {
     blockage_support: Option<Vec<f32>>,
-    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
-    terrain_cue: Option<terrain_blockage::Cue>,
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    terrain: terrain_blockage::Pending,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
-    // The episodic rows are private and immutable after either constructor.
-    // Keep their exact encoding within this one preparation, then move it into
-    // the finalized frame. Cognitive context is a separate, replaceable field.
+    // Keep the exact episodic encoding within this preparation. The optional
+    // terrain experiment re-encodes its changed row before sealing any keys.
+    // Cognitive context is a separate, replaceable field.
     encoded_context: PerceptionContextBlock,
     candidate_queries: Vec<CandidateMemoryQueryV2>,
     base_frame_digest: PerceptionBaseDigest,
@@ -243,11 +253,18 @@ impl PreparedMemoryRecall {
         Ok(evidence)
     }
     pub fn finalize(
-        self,
+        #[allow(unused_mut)] mut self,
         draft: PerceptionFrameDraft,
     ) -> Result<(PerceptionFrame, FinalizedMemoryRecall), ScaffoldContractError> {
         self.validate_for_draft(&draft)?;
         self.context.validate_contract()?;
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
+        let terrain = terrain_blockage::project(&mut self)?;
         let context_block = self.encoded_context;
         let context_digest = context_block.canonical_digest();
         if context_digest != self.receipt.context_digest {
@@ -261,6 +278,13 @@ impl PreparedMemoryRecall {
             .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
+            terrain,
             blockage_support: self.blockage_support,
             executed_actions: self.executed_actions,
             family_sources: self.family_sources,
@@ -285,7 +309,7 @@ impl PreparedMemoryRecall {
     /// preparation pass, preserving bit-exact outputs without re-encoding all
     /// candidate queries or re-hashing the draft base digest.
     pub fn finalize_validated(
-        self,
+        #[allow(unused_mut)] mut self,
         draft: PerceptionFrameDraft,
     ) -> Result<(PerceptionFrame, FinalizedMemoryRecall), ScaffoldContractError> {
         if self.base_frame_digest != draft.base_digest()
@@ -294,6 +318,13 @@ impl PreparedMemoryRecall {
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
+        let terrain = terrain_blockage::project(&mut self)?;
         let context_block = self.encoded_context;
         let context_digest = self.receipt.context_digest;
         #[cfg(debug_assertions)]
@@ -312,6 +343,13 @@ impl PreparedMemoryRecall {
             .map(|query| EpisodicDecisionKeyV2::try_new_validated(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
+            terrain,
             blockage_support: self.blockage_support,
             executed_actions: self.executed_actions,
             family_sources: self.family_sources,
@@ -454,6 +492,13 @@ impl PreparedMemoryRecall {
 
 #[derive(Debug, Clone)]
 pub struct FinalizedMemoryRecall {
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    terrain: terrain_blockage::Probe,
     blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
@@ -630,7 +675,12 @@ enum MemoryBankUndoChange {
 
 #[derive(Debug)]
 pub(in crate::memory) struct MemoryBankObservationUndo {
-    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
     previous_block: Option<terrain_blockage::RecentBlock>,
     organism_id_raw: u64,
     previous_generation: u64,
@@ -935,7 +985,12 @@ impl Validate for MemoryRecord {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MemoryBank {
     config: MemoryBankConfig,
-    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
     #[serde(skip)]
     recent_block: Option<terrain_blockage::RecentBlock>,
     #[serde(default)]
@@ -1014,7 +1069,12 @@ impl<'de> Deserialize<'de> for MemoryBank {
         }
         Ok(Self {
             config: wire.config,
-            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
             recent_block: None,
             candidate_store: wire.candidate_store,
             records: wire.records,
@@ -1032,7 +1092,12 @@ impl MemoryBank {
         config.validate_contract()?;
         Ok(Self {
             records: vec![None; config.capacity],
-            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
             recent_block: None,
             config,
             candidate_store: CandidateMemoryStoreV2::default(),
@@ -1118,8 +1183,6 @@ impl MemoryBank {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         let (support, work) = executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
-        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
-        let (support, work) = terrain_blockage::extend(self, prepared, support, work);
         executed_action::validate_blockage_support(Some(&support), prepared.candidate_queries.len())?;
         prepared.blockage_support = Some(support);
         prepared.receipt.execution_evidence_work = prepared.receipt.execution_evidence_work.saturating_add(work);
@@ -1403,8 +1466,13 @@ impl MemoryBank {
         receipt.validate_contract()?;
         let prepared = PreparedMemoryRecall {
             blockage_support: None,
-            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
-            terrain_cue: terrain_blockage::current_cue(self, draft),
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
+            terrain: terrain_blockage::stage(self, draft, &candidate_queries),
             executed_actions,
             family_sources,
             context,
@@ -1459,7 +1527,12 @@ impl MemoryBank {
         self.observe_sealed_patch_inner(patch, runtime, false)
     }
     pub(in crate::memory) fn restore_observation_undo(&mut self, undo: MemoryBankObservationUndo) {
-        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
         {
             self.recent_block = undo.previous_block;
         }
@@ -1546,6 +1619,13 @@ impl MemoryBank {
         } else {
             candidate_record_from_patch(candidate_memory_id, patch)?
         };
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
+        let terrain = terrain_blockage::observe(patch, &candidate_record);
         if (joint_membership
             && (self.candidate_store.drive_records != 0 || candidate_record.predicted_drive_delta_bits.is_some()))
             || (self.candidate_store.joint_records != 0 && candidate_record.predicted_drive_delta_bits.is_some())
@@ -1767,8 +1847,13 @@ impl MemoryBank {
             }
         };
         let undo = MemoryBankObservationUndo {
-            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
-            previous_block: self.recent_block,
+            #[cfg(all(
+                feature = "terrain-blockage-recall",
+                feature = "lab-gpu-tests",
+                feature = "lab-world-epoch",
+                not(feature = "game-frontend")
+            ))]
+            previous_block: self.recent_block.clone(),
             organism_id_raw,
             previous_generation: input_generation,
             previous_next_memory_id,
@@ -1777,9 +1862,14 @@ impl MemoryBank {
             previous_last_sequence,
             change,
         };
-        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
         {
-            self.recent_block = terrain_blockage::observe(self.recent_block, patch, kind);
+            self.recent_block = terrain.and_then(|block| block.retained(kind));
         }
         Ok((
             MemoryUpdateReceipt {
@@ -1910,6 +2000,16 @@ impl MemoryBank {
         self.candidate_store.rebuild_indices();
         self.candidate_store.invalidate_digest_cache();
         let output_digest = self.candidate_store.digest(self.config.capacity)?;
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
+        {
+            // A new generation may have folded or evicted the exact seal.
+            self.recent_block = None;
+        }
         Ok(MemoryCompactionReceipt {
             identity,
             output_generation,

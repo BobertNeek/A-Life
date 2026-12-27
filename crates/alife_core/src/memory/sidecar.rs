@@ -363,7 +363,12 @@ impl MemorySidecarState {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         let mut bank = self.bank.clone();
-        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
         {
             bank.recent_block = None;
         }
@@ -1376,7 +1381,12 @@ fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryB
     candidate_store.rebuild_indices();
     Ok(MemoryBank {
         config,
-        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
         recent_block: None,
         candidate_store,
         records: vec![None; config.capacity],
