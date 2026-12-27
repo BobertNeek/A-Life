@@ -1417,6 +1417,11 @@ impl Fvr05ProductionUxStateResource {
         if summary.developer_overlay {
             settings.active_inspector_tab = Fvr05ProductionInspectorTab::GpuRuntime;
         }
+        let mut last_action = "Ready: production voxel world loaded from validated save".to_owned();
+        if let Some(notice) = &summary.ui_settings_load_error {
+            last_action.push('\n');
+            last_action.push_str(notice);
+        }
         Self {
             settings,
             animation_speed: 0.0,
@@ -1438,8 +1443,8 @@ impl Fvr05ProductionUxStateResource {
             renderer_profile: summary.renderer_profile.clone(),
             state_trace: summary.state_labels().join(">"),
             gpu_runtime_state: summary.gpu_runtime_state.clone(),
-            last_action: "Ready: production voxel world loaded from validated save".into(),
-            last_error: summary.ui_settings_load_error.clone(),
+            last_action,
+            last_error: None,
             pending_food_move: None,
             #[cfg(feature = "gpu-runtime")]
             last_manual_checkpoint_status: None,
@@ -1726,15 +1731,8 @@ fn apply_production_runtime_load(world: &mut World) {
                     message: format!("FVR04 presentation frame restore failed: {e:?}"),
                 }
             })?;
-        let mut candidate_settings = current_ux.settings.clone();
-        if current_ux.ui_settings_path.exists() {
-            candidate_settings = Fvr05ProductionUxSettings::from_json_file(&current_ux.ui_settings_path)?;
-            candidate_settings.refresh_runtime_context(&current_ux.settings);
-            for (sid, bindings) in &current_ux.settings.speech_word_bindings_by_save {
-                candidate_settings.speech_word_bindings_by_save.entry(sid.clone()).or_insert_with(|| bindings.clone());
-            }
-            candidate_settings.validate()?;
-        }
+        let (candidate_settings, mut settings_notice) =
+            Fvr05ProductionUxSettings::load_or_recover(&current_ux.ui_settings_path, current_ux.settings.clone());
         let renderer_settings = Fvr03ProductionVoxelRendererSettings::for_profile(current_ux.profile_id);
         for (present, msg) in [
             (world.contains_resource::<Fvr04CreatureSpawnContext>(), "FVR04 spawn context missing during runtime load"),
@@ -1851,7 +1849,10 @@ fn apply_production_runtime_load(world: &mut World) {
             if explicit_slot {
                 ux.settings.runtime_save_path = save_path.to_string_lossy().into_owned();
                 ux.settings.source_save_path = ux.settings.runtime_save_path.clone();
-                ux.persist_ui_settings();
+                if settings_notice.is_none() {
+                    ux.persist_ui_settings();
+                    settings_notice = ux.last_error.take();
+                }
             }
             ux.last_error = None;
         }
@@ -1874,6 +1875,10 @@ fn apply_production_runtime_load(world: &mut World) {
         clear_production_load_focus(world);
         if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
             ux.last_action = format!("Loaded authoritative production runtime: {}", save_path.display());
+            if let Some(notice) = settings_notice {
+                ux.last_action.push('\n');
+                ux.last_action.push_str(&notice);
+            }
             ux.last_error = None;
         }
         Ok(())
@@ -1925,6 +1930,15 @@ pub fn spawn_fvr03_production_voxel_scene(
     app: &mut App,
     summary: &ProductionVoxelLaunchSummary,
 ) -> Result<(), GameAppShellError> {
+    let save = PortableSaveFile::from_json_file(&summary.save_path)?;
+    spawn_production_scene_from_save(app, summary, &save)
+}
+
+pub(crate) fn spawn_production_scene_from_save(
+    app: &mut App,
+    summary: &ProductionVoxelLaunchSummary,
+    save: &PortableSaveFile,
+) -> Result<(), GameAppShellError> {
     app.init_resource::<Assets<Image>>();
     if app.world().contains_resource::<bevy::asset::AssetServer>() {
         island::materials::install(app);
@@ -1932,9 +1946,8 @@ pub fn spawn_fvr03_production_voxel_scene(
     let settings = Fvr03ProductionVoxelRendererSettings::for_profile(summary.profile_id);
     let creature_settings =
         Fvr04ProductionCreatureRendererSettings::for_profile(summary.profile_id, summary.effective_population);
-    let save = PortableSaveFile::from_json_file(&summary.save_path)?;
     let runtime_state = load_fvr04_runtime_state_from_save(
-        &save,
+        save,
         &summary.asset_root,
         summary.profile_id,
         summary.effective_population,

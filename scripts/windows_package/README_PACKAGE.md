@@ -9,7 +9,11 @@ Double-click **Play Qualia.cmd**. Keep its console open until the game exits.
 The first launch creates an Island with two Hearthkin and two Bramblekin.
 They share the embedded R86 Standard2048 brain and have different inherited
 chemistry. On later launches the same shortcut opens the most recently saved
-launcher Island. A failed restore stops with an error.
+launcher Island. If that Island is damaged or missing, the console lists
+readable in-game Worlds by number, seed and tick. Type a number, check the
+details and type **YES** to open that World. Press **Enter** at either prompt
+to quit. Keep the original Island for recovery. An explicit `-ResumeSeed`
+or an automated launch still stops on failure.
 
 Use 64-bit Windows with a hardware GPU and a working Vulkan driver. Windows
 also needs the x64 Microsoft Visual C++ v14 Redistributable. If Windows

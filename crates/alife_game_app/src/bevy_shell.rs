@@ -1,6 +1,11 @@
 //! Production Bevy shell for the canonical Vulkan voxel frontend.
 
 #[cfg(feature = "gpu-runtime")]
+mod cold_recovery;
+#[cfg(feature = "gpu-runtime")]
+pub use cold_recovery::run_production_voxel_player_window;
+
+#[cfg(feature = "gpu-runtime")]
 mod live_tick_worker;
 
 #[cfg(feature = "gpu-runtime")]
@@ -884,7 +889,7 @@ pub fn build_production_voxel_frontend_app_shell(
     #[cfg(feature = "gpu-runtime")]
     {
         let (admitted, summary, runtime) = prepare_production_runtime(&resolved)?;
-        build_production_voxel_frontend_app_shell_inner(&admitted, summary, runtime)
+        build_production_voxel_frontend_app_shell_inner(&admitted, summary, runtime, None)
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
@@ -904,11 +909,22 @@ fn prepare_production_runtime(
 
     let (summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
     let (runtime_launch, world_config) = prepare_production_gpu_runtime_launch(launch, &summary, save)?;
+    let runtime = restore_production_runtime(&runtime_launch, &world_config, &summary, None)?;
+    Ok((launch.clone(), summary, runtime))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn restore_production_runtime(
+    runtime_launch: &AppShellLaunchConfig,
+    world_config: &alife_world::RuntimeConfig,
+    summary: &ProductionVoxelLaunchSummary,
+    expected: Option<&crate::GpuSaveManifestDigest>,
+) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
     let backend =
         alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
             .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;
     let mut runtime =
-        crate::GpuLiveBrainRuntime::from_validated_launch_config(backend, &runtime_launch, &world_config)?;
+        crate::GpuLiveBrainRuntime::from_validated_launch_config_at(backend, runtime_launch, world_config, expected)?;
     runtime.attach_lineage_archive(
         alife_archive::LineageLibraryConfig::profile_default(
             crate::production_conversation_lineage_ui::lineage_root_for_save(
@@ -918,7 +934,7 @@ fn prepare_production_runtime(
         ),
         alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
     )?;
-    Ok((launch.clone(), summary, runtime))
+    Ok(runtime)
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -927,7 +943,7 @@ pub fn build_production_voxel_frontend_app_shell_with_runtime(
     runtime: crate::GpuLiveBrainRuntime,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
     let summary = crate::run_production_voxel_frontend_preflight(launch)?;
-    build_production_voxel_frontend_app_shell_inner(launch, summary, runtime)
+    build_production_voxel_frontend_app_shell_inner(launch, summary, runtime, None)
 }
 
 pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
@@ -973,6 +989,7 @@ fn build_production_voxel_frontend_app_shell_inner(
     launch: &crate::ProductionVoxelLaunchConfig,
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))] mut summary: crate::ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] mut runtime: crate::GpuLiveBrainRuntime,
+    #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let initial_runtime_settings = {
@@ -1156,6 +1173,15 @@ fn build_production_voxel_frontend_app_shell_inner(
                     .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::LiveGpuTick),
             );
     }
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(save) = &confirmed_save {
+        // Use the confirmed generation for presentation as well as cognition.
+        // Another writer may already have advanced the on-disk pointer.
+        crate::production_voxel_renderer::spawn_production_scene_from_save(&mut app, &summary, save)?;
+    } else {
+        crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
     crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
     #[cfg(feature = "gpu-runtime")]
     if !summary.dry_run && !launch.record_performance {
@@ -1173,6 +1199,10 @@ fn build_production_voxel_frontend_app_shell_inner(
             duration: Duration::from_secs(u64::from(seconds)),
         })
         .add_systems(bevy::prelude::Last, close_after_production_smoke_timeout);
+    }
+    #[cfg(feature = "gpu-runtime")]
+    if confirmed_save.is_some() {
+        crate::production_voxel_renderer::menu::finish_cold_load(app.world_mut());
     }
     Ok((app, summary))
 }
@@ -1334,10 +1364,23 @@ pub fn run_production_voxel_frontend_window(
     launch: &crate::ProductionVoxelLaunchConfig,
 ) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
-    let launch = &resolved;
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let (admitted, summary, runtime) = prepare_production_runtime(&resolved)?;
+        run_prepared_window(&admitted, summary, runtime, None)
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    run_prepared_window(&resolved)
+}
+
+fn run_prepared_window(
+    launch: &crate::ProductionVoxelLaunchConfig,
+    #[cfg(feature = "gpu-runtime")] summary: ProductionVoxelLaunchSummary,
+    #[cfg(feature = "gpu-runtime")] runtime: crate::GpuLiveBrainRuntime,
+    #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
+) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let (mut app, mut summary) = {
-        let (admitted, summary, runtime) = prepare_production_runtime(launch)?;
         if summary.ui_settings.playback_mode() == crate::ProductionRunMode::HeadlessMaxSpeed {
             crate::production_run_mode::run_headless_max_runtime(
                 runtime,
@@ -1346,7 +1389,7 @@ pub fn run_production_voxel_frontend_window(
             )?;
             return Ok(summary);
         }
-        build_production_voxel_frontend_app_shell_inner(&admitted, summary, runtime)?
+        build_production_voxel_frontend_app_shell_inner(launch, summary, runtime, confirmed_save)?
     };
     #[cfg(not(feature = "gpu-runtime"))]
     let (mut app, mut summary) = build_production_voxel_frontend_app_shell(launch)?;

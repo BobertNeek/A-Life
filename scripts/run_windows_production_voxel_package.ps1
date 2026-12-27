@@ -108,28 +108,50 @@ if ($UiSettings) {
 if ($PSBoundParameters.ContainsKey("ResumeSeed") -and $ResumeSeed -eq 0) {
     throw "-ResumeSeed must be nonzero."
 }
+$PlayerLaunch = $false
 if ($Play) {
     if ($NewGame -or $ResumeSeed -or $Seed -or $Founder -or $Population) {
         throw "-Play automatically selects the last Island. Use -NewGame or -ResumeSeed separately."
     }
     # Match canonical worlds only. Receipts, staged saves and the demo are not player slots.
-    $LastWorld = if (Test-Path -LiteralPath $DataRoot -PathType Container) {
-        Get-ChildItem -LiteralPath $DataRoot -File -Filter 'phase3-new-game-*.json' |
-            Where-Object { $_.BaseName -cmatch '^phase3-new-game-[1-9][0-9]*$' } |
+    $HasData = Test-Path -LiteralPath $DataRoot -PathType Container
+    $LastWorld = if ($HasData) {
+        Get-ChildItem -LiteralPath $DataRoot -Force -Filter 'phase3-new-game-*.json' |
+            Where-Object { $_.Name -cmatch '^phase3-new-game-[1-9][0-9]*\.json$' } |
             Sort-Object LastWriteTimeUtc, Name -Descending | Select-Object -First 1
     }
     if ($LastWorld) {
-        $ResumeSeed = [UInt64]($LastWorld.BaseName -replace '^phase3-new-game-', '')
+        if (-not [UInt64]::TryParse(($LastWorld.BaseName -replace '^phase3-new-game-', ''), [ref]$ResumeSeed)) {
+            Write-Warning "Invalid launcher Island name: $($LastWorld.Name)"
+        }
     } else {
-        $NewGame = $true
+        # Only an unused profile should automatically create an Island. If a
+        # pointer disappeared, leave its generations, lineage and Worlds alone.
+        $PriorIsland = if ($HasData) {
+            Get-ChildItem -LiteralPath $DataRoot -Force -Filter '.phase3-new-game-*' |
+                Where-Object { $_.Name -cmatch '^\.phase3-new-game-[1-9][0-9]*\.(lineage$|json\.)' } |
+                Select-Object -First 1
+        }
+        $NewGame = -not $PriorIsland -and -not (Test-Path -LiteralPath (Join-Path $DataRoot 'world-slots'))
+    }
+    $PlayerLaunch = -not $NewGame -and -not $Preflight -and -not $RecordPerformance -and
+        $SmokeSeconds -eq 0 -and $RunMode -ne 'headless-max' -and
+        -not $env:ALIFE_RENDER_BENCHMARK_PATH -and -not $env:ALIFE_GRAPHICS_CAPTURE_DIR -and
+        $env:ALIFE_BACKGROUND_RENDER -ne '1' -and
+        -not ([Environment]::GetCommandLineArgs() -match '^([-/]noni(nteractive)?|Hidden)$')
+    if (-not $NewGame -and -not $ResumeSeed -and -not $PlayerLaunch) {
+        throw "Launcher Island is missing. Use interactive Play to choose a saved World."
     }
 }
 if ($ResumeSeed -and ($NewGame -or $Seed -or $Population -or $Founder)) {
     throw "A resumed Island owns its population and founders. Use -ResumeSeed alone."
 }
 
-$AppArgs = @(
-    "production-voxel",
+$AppArgs = @("production-voxel")
+if ($PlayerLaunch) {
+    $AppArgs += "--play"
+}
+$AppArgs += @(
     "--manifest",
     $Manifest,
     "--scenario",
@@ -235,7 +257,7 @@ foreach ($File in $Metadata.packaged_paths) {
         throw "Package checksum mismatch for $File. Extract the ZIP again."
     }
 }
-if ($ResumeSeed -and -not (Test-Path -LiteralPath (Join-Path $DataRoot "phase3-new-game-$ResumeSeed.json") -PathType Leaf)) {
+if ($ResumeSeed -and -not $PlayerLaunch -and -not (Test-Path -LiteralPath (Join-Path $DataRoot "phase3-new-game-$ResumeSeed.json") -PathType Leaf)) {
     throw "No Island with seed $ResumeSeed exists in $DataRoot."
 }
 

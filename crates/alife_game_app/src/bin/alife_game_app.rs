@@ -146,8 +146,23 @@ fn run(args: Vec<String>) -> Result<(), String> {
         println!("{}", help());
         return Ok(());
     }
-    let launch = parse_launch(rest)?;
-    let summary = if launch.dry_run {
+    // Only the package shortcut's automatic selection can offer another
+    // World. Direct CLI invocations, including --resume-seed, stay strict.
+    let play = rest.first().is_some_and(|arg| arg == "--play");
+    let launch = parse_launch(if play { &rest[1..] } else { rest })?;
+    let summary = if play {
+        #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+        {
+            let Some(summary) =
+                alife_game_app::bevy_shell::run_production_voxel_player_window(&launch).map_err(|e| e.to_string())?
+            else {
+                return Ok(());
+            };
+            summary
+        }
+        #[cfg(not(all(feature = "bevy-app", feature = "gpu-runtime")))]
+        return Err("Interactive Play requires the GPU frontend".into());
+    } else if launch.dry_run {
         run_production_voxel_frontend_dry_run(&launch).map_err(|error| error.to_string())?
     } else {
         run_graphical(&launch)?
@@ -581,6 +596,21 @@ fn help() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+    #[test]
+    fn packaged_play_rejects_automation_before_admission() {
+        let root = alife_storage::TemporaryDirectory::new().unwrap();
+        for mode in ["--dry-run", "--smoke-seconds 5", "--run-mode headless-max", "--record-performance"] {
+            let mut args = [PRODUCTION_VOXEL_COMMAND, "--play", "--resume-seed", "21", "--ui-settings"]
+                .map(str::to_owned)
+                .to_vec();
+            args.push(root.path().join("settings.json").display().to_string());
+            args.extend(mode.split_whitespace().map(str::to_owned));
+            assert!(run(args).unwrap_err().contains("Interactive Play"), "{mode}");
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn new_game_defaults_to_two_rival_pairs_without_changing_other_founders() {
