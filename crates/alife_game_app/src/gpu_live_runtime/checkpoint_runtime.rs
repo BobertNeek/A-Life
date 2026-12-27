@@ -477,8 +477,7 @@ impl GpuLiveBrainRuntime {
         if d.published.digest.as_str() != final_res.expected_base_digest
             || d.published.authority_generation() != final_res.expected_base_generation
             || published.authority_generation() != expected_gen
-            || d.published.save != published.save
-            || d.published.exact_save_anchor_digest()? != published.exact_save_anchor_digest()?
+            || !d.published.same_exact_save(&published)
             || entry_count.is_none()
         {
             self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);

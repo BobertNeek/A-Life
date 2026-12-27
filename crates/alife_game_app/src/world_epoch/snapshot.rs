@@ -180,7 +180,7 @@ fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observati
             && receipt["asset_entries"] == save.assets.entries.len(),
         "snapshot summary or inventory changed",
     )?;
-    Ok((observations, loaded.save, receipt))
+    Ok((observations, loaded.into_save(), receipt))
 }
 
 /// Reopen a published snapshot using the production loader without creating a

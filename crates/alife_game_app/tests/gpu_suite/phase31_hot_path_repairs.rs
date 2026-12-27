@@ -314,7 +314,7 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     enter_recovery_sleep(&mut runtime, &organisms);
     let durable_completed = drive_to_durable_completed(&mut runtime, &organisms);
     let (durable, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
-    let mut external = loaded.save;
+    let mut external = loaded.into_save();
     let expected_committed = durable_completed
         .iter()
         .map(|organism_id| {

@@ -13,7 +13,7 @@ pub use content_store::{
     merge_gpu_checkpoint_manifest_entries, retain_current_gpu_checkpoint_manifest_entries, GpuCheckpointAssetStore,
 };
 pub use durable_manifest::{
-    GpuDurableSaveManifest, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
+    GpuDurableSaveManifest, GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
     GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2,
     GpuSleepTransactionJournalV2, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
