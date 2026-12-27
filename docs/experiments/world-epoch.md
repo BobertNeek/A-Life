@@ -290,6 +290,16 @@ and two new synapses. It ate 14 times, last at tick 55,796. The other
 available for recall are separate. These counts alone cannot show that
 a useful skill survived sleep or would benefit a newborn.
 
+**Could the same saves be read on Windows?** The Windows
+[breed inspector](../benchmarks/breed-promotion.md) at `5db3a36c` verified
+all three published Linux endpoints, including the live assets. Their
+review lists contained 21, 22 and 21 adults in table order. Only resident
+27 on seed 53047 also met the saved learning checks. It hatched at tick
+41,394 between publications. The inspector could check its birth record,
+but the lifetime bank at birth was unavailable for a direct comparison.
+The three original runs carry legacy declarations and support private
+comparisons only.
+
 **Four adults never attempted a meal.** All four had moved earlier.
 At the end, fourteen adults had gone 128 consecutive steps without moving
 despite trying. These four belonged to that group.
