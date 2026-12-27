@@ -16,6 +16,16 @@ from sensor_feeding_replay import EAT, check_native, decode, interactions, repla
 
 
 class MatchedPlan(unittest.TestCase):
+    def test_native_replays_require_the_standard_library_zstd_reader(self):
+        with patch.object(pair, "sys", version_info=(3, 13)), patch.object(pair, "training_evidence") as read:
+            for mode in ("run", "screen", "resume", "audit"):
+                with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as error:
+                        pair.main([mode])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("Python 3.14", stderr.getvalue())
+            read.assert_not_called()
+
     def test_blocks_and_seed_exclusions(self):
         plan = pair.design(862701)
         self.assertEqual(plan["snapshots"], [1, 11])
@@ -306,6 +316,9 @@ class GuardedRecovery(FrozenStudy):
         frozen = pair.Trial(self.archive, None)
         self.evidence(frozen, self.plan)
         self.write(self.output / "screen-inputs.json", dict(archive=str(self.archive), files=frozen.files))
+        # This suite replaces training_evidence, including the native Zstandard reader.
+        # Isolate the CLI version check here so 3.13 can exercise recovery as well.
+        self.enterContext(patch.object(pair, "sys", version_info=(3, 14)))
         self.enterContext(patch.object(pair, "require_lab_output"))
         self.revision_check = self.enterContext(patch.object(pair, "training_revision", return_value=self.revision))
         self.replay = self.enterContext(patch.object(pair, "training_evidence", side_effect=self.evidence))
