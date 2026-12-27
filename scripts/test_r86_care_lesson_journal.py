@@ -10,53 +10,11 @@ import unittest
 from unittest.mock import patch
 
 import run_r86_care_lesson as care
+from test_r86_care_lesson_scoring import probe, synthetic_post
 
 
 STARTED = f"\nrunning 1 test\ntest {care.TEST} ... "
 PASSED = STARTED + "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 1.2s\n"
-
-
-def synthetic_post(spec):
-    """The smallest useful raw fixture for the real describe() and comparisons() paths."""
-    start = dict(id=1, genome=spec["seed"], phenotype=[9])
-    before = dict(start, tick=8, topology=[11], sleep=dict(cycles_completed=0), replay_events=1)
-    awake = dict(before, tick=24, sleep=dict(cycles_completed=1), checkpoint=[33], lifetime=dict(nonzero=1),
-                 sleep_work=dict(status="Consolidated", replay_event_count=1))
-    replay = dict(schema_version=1, events=[dict(sequence_id=1)], canonical_digest=[1],
-                  synapse_spans=[], eligibility_samples=[])
-    request = dict(cycle_id=1, replay_digest=[1], expected_output_generation=4)
-    pending = dict(intent=dict(cycle_id=1), replay_digest=[1], replay_event_count=1, replay_eligibility_sample_count=0)
-    output = dict(output_generation=4, output_digest=[3])
-    stages = [
-        dict(Pending=pending), dict(Prepared=dict(request=request)), dict(Submitted=dict(request=request, job_id=8)),
-        dict(Completed=dict(request=request, staged=dict(job_id=8, **output))),
-        dict(Committed=dict(cycle_id=1, **output)),
-    ]
-    training = []
-    step = dict(phase="Awake", cycles=0, body_sleeping=False, fatigue=0.01, pressure=0.01,
-                consumed=None, heard=[], eat_candidates=[dict(target=5)])
-    for i in range(spec["trials"]):
-        heard = [dict(source_kind="Player", utterance_id=i, token_id=t, confidence=1) for t in (8, 1)]
-        steps = [dict(step, tick=2 * i + j, seq=2 * i + j + 1) for j in range(2)]
-        if spec["spoken"]:
-            steps[0]["heard"] = heard
-        training.append(dict(trial=i, red=(i in (0, 3)), id=5, taken=False, care=None,
-                             prompt=dict(utterance_id=i) if spec["spoken"] else None, steps=steps))
-    return {
-        "gpu": dict(adapter_name="synthetic", vendor_id=1, device_id=2, backend_api="vulkan"),
-        "start": start, "training": training, "before-sleep": before, "awake-state": awake, "place-setting": [],
-        "awake": dict(seed=spec["seed"]), "before-replay": replay, "replay": replay,
-        "gpu-brain/live-structural-topology-a": dict(canonical_digest=[11], phenotype_hash=[9]),
-        "sleep": [dict(consolidation=s) for s in stages], "quiet": [dict(step, tick=8)],
-        "schedule": dict(fatigue_threshold=0.9, sleep_pressure_threshold=0.6),
-        "sleep-request": dict(trigger="RecoveryProtocol"), "post": [probe(spec, 0)],
-    }
-
-
-def probe(spec, offset):
-    step = dict(heard=[], eat_candidates=[dict(target=1), dict(target=2)], health=1, pain=0, consumed=None, food=None)
-    return dict(context=(spec["first"] + offset) % 8, ids=[1, 2], safe=1 if spec["safe"] == "red" else 2,
-                variety="Sunberry", red_positive=True, choice=None, steps=[step])
 
 
 class JournalTests(unittest.TestCase):
@@ -88,13 +46,14 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(exe, self.out / "care-lesson.exe")
         self.assertFalse(exe.samefile(self.exe))
         self.calls.append((root, phase))
+        care.write(root / f"{phase}-launch.json", dict(env=care.lesson_environment(root, phase)))
         if self.interrupt == len(self.calls):
             (root / f"{phase}.log").write_text(STARTED, encoding="utf-8")
             raise KeyboardInterrupt
         spec = care.read(root / "spec.json")
         if phase == "post":
             (root / "gpu-brain").mkdir()
-            rows = synthetic_post(spec)
+            rows = synthetic_post(spec) | {"place-setting": []}
             (root / "gpu-brain" / "bank.bin").write_bytes(b"raw weights fixture")
         else:
             rows = {"resume-gpu": care.read(root / "gpu.json"), "restored-state": care.read(root / "awake-state.json"),
@@ -348,7 +307,8 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.calls[6], (self.arm(2), "resume"))
         self.assertEqual(self.calls[7:], [(self.arm(i), phase) for i in range(3, 10) for phase in ("post", "resume")])
         archive = care.archive_path(self.arm(2), 1)
-        self.assertEqual({"resume.log": partial.pop("resume.log")}, care.inventory(archive))
+        archived = {name: partial.pop(name) for name in ("resume-launch.json", "resume.log")}
+        self.assertEqual(archived, care.inventory(archive))
         self.assertTrue(partial.items() <= care.inventory(self.arm(2)).items())
         care.main(self.audit)
         (archive / "resume.log").write_bytes(b"changed")
@@ -534,7 +494,8 @@ class JournalTests(unittest.TestCase):
             ("observations.json", lambda v: v.update(cue_events=999)),
             ("start.json", lambda v: v.update(extra="unmatched")),
             ("resume-process.json", lambda v: v.update(status=1)),
-            ("resume.json", lambda v: v[1]["steps"][0].update(health=0.75)),
+            ("post-launch.json", lambda v: v["env"].update(ALIFE_SLM_PRIOR="local")),
+            ("resume.json", lambda v: v[1]["steps"][-1].update(health=0.75)),
         ):
             with self.subTest(path=relative):
                 path = root / relative

@@ -134,7 +134,7 @@ def raw_arm(spec, root, *, eat=True):
     raw.update({"resume-gpu": dict(raw["gpu"], generation=2), "restored-state": deepcopy(raw["awake-state"]),
                 "resume": [probe(spec, i) for i in range(spec["probes"])]})
     for phase in ("post", "resume"):
-        raw[phase + "-process"] = dict(env=care.lesson_environment(root, phase))
+        raw[phase + "-launch"] = dict(env=care.lesson_environment(root, phase))
     return raw
 
 class TeachingEvidence(unittest.TestCase):
@@ -192,8 +192,9 @@ class TeachingEvidence(unittest.TestCase):
                 self.assertNotIn("ALIFE_GPU_DX12_COMPILER", env)
                 self.assertNotIn("ALIFE_GRAPHICS_CAPTURE_DIR", env)
                 self.assertEqual(env.get("QUALIA_LESSON_RESUME"), "1" if phase == "resume" else None)
-                self.assertNotIn("unrelated_private_key", receipt["env"])
-                self.assertEqual(receipt["env"], care.lesson_environment(root, phase))
+                self.assertEqual(receipt, care.read(root / f"{phase}-process.json"))
+                self.assertEqual(care.read(root / f"{phase}-launch.json"), dict(env=care.lesson_environment(root, phase)))
+                self.assertNotIn("unrelated_private_key", receipt)
 
     def test_every_feedback_schedule_and_speech_mode(self):
         for quiet in (False, True):
@@ -235,6 +236,8 @@ class ScoringEvidence(unittest.TestCase):
         self.root = Path(scratch.name)
         (self.root / "gpu-brain").mkdir()
         (self.root / "gpu-brain/live-structural-topology-a.json").touch()
+        for phase in ("post", "resume"):
+            (self.root / f"{phase}-launch.json").touch()
         self.spec = specs()[0]
 
     def describe(self, raw, spec=None):
@@ -324,8 +327,8 @@ class ScoringEvidence(unittest.TestCase):
             ("before-sleep", "tick", 31),
             ("start", "source_sha256", "unrelated"),
             ("resume-gpu", "driver_digest", [4] * 4),
-            ("post-process", "env", "ALIFE_GPU_BACKEND", "dx12"),
-            ("resume-process", "env", "ALIFE_GPU_DX12_COMPILER", "dxc"),
+            ("post-launch", "env", "ALIFE_GPU_BACKEND", "dx12"),
+            ("resume-launch", "env", "ALIFE_GPU_DX12_COMPILER", "dxc"),
             ("resume", 0, "steps", 0, "health", 0.8),
             ("resume", 1, "offered_physical", 0, "position", "z", 10),
             ("resume", 1, "offered_physical", 0, "spawn_sequence", 1),

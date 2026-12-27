@@ -240,13 +240,16 @@ def launch(exe, root, phase):
     log = root / f"{phase}.log"
     started = time.time_ns()
     with log.open("xb") as stream:
+        # A guard can stop the driver after a successful native test but
+        # before its exit receipt. Preserve the actual launch inputs first.
+        write(root / f"{phase}-launch.json", dict(env=observed))
         with subprocess.Popen(
             [str(exe), "--ignored", "--exact", TEST, "--nocapture", "--test-threads=1"],
             env=env, stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as process:
             status = process.wait()
-    record = dict(pid=process.pid, started_ns=started, finished_ns=time.time_ns(), status=status, env=observed)
+    record = dict(pid=process.pid, started_ns=started, finished_ns=time.time_ns(), status=status)
     write(root / f"{phase}-process.json", record)
     if status:
         raise RuntimeError(f"{log}\n{log.read_text(errors='replace')[-4000:]}")
@@ -521,11 +524,15 @@ def replay_coverage(training, quiet, replay, capacity):
                 care=coverage([s for s in teaching if s["applied_care"] is not None]))
 
 
+def check_environment(root, phase):
+    launch = read(checked_path(root / f"{phase}-launch.json"))
+    check(launch == dict(env=lesson_environment(root, phase)), f"wrong {phase} environment in {root}")
+
+
 def hardware_identity(root):
     devices = []
     for phase, name in (("post", "gpu"), ("resume", "resume-gpu")):
-        process = read(root / f"{phase}-process.json")
-        check(process.get("env") == lesson_environment(root, phase), f"wrong {phase} environment in {root}")
+        check_environment(root, phase)
         device = read(root / f"{name}.json")
         # Generation identifies the current process's receipt, not the adapter.
         check(object_id(device["generation"]) and type(device["schema_version"]) is int and device["schema_version"] == 1
@@ -905,7 +912,7 @@ NATIVE_RESULT = re.compile(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignore
 NATIVE_START = f"running 1 test\ntest {TEST} ..."
 ADAPTER_LINE = re.compile(r"adapter=.* phenotype=\S+ class=\S+ authority=true")
 KILLED = {-2, -9, -15, -1073741510, 0xC000013A, 0xFFFFFFFF}
-RESTART_FILES = {"resume.log", "resume-process.json", "resume-gpu.json", "restored-state.json"}
+RESTART_FILES = {"resume.log", "resume-launch.json", "resume-process.json", "resume-gpu.json", "restored-state.json"}
 AFTER_POST = RESTART_FILES | {"resume.json", "resume-recovered.json", "observations.json"}
 
 
@@ -1006,6 +1013,7 @@ def check_post(root, spec, starts, files, recovering=None):
         probes = read(root / "post.json")
         check(len(probes) == 1 and probes[0]["context"] == spec["first"] and probes[0]["steps"],
               f"incomplete live probe in {root}")
+    check_environment(root, "post")
     check_receipt(root, "post", recovering)
     if recovering and (root / "post-recovered.json").exists():
         files["post-recovered.json"] = digest(root / "post-recovered.json")
