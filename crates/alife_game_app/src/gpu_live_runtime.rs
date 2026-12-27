@@ -1001,21 +1001,7 @@ pub(crate) fn experimental_software_roundtrip_smoke(
     root: &std::path::Path,
     seed: u64,
 ) -> Result<(), GameAppShellError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    while !runtime.persistence_idle_for_shutdown() {
-        if std::time::Instant::now() >= deadline {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "experimental fixture persistence timeout".into(),
-            });
-        }
-        runtime.poll_persistence_for_shutdown()?;
-        if runtime.persistence_failed_for_shutdown() {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "experimental fixture persistence failed".into(),
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    runtime.finish_checkpoint_publication(std::time::Duration::from_secs(90))?;
     let expected = runtime.world.canonical_signature_digest()?;
     let save = runtime.capture_portable_checkpoint()?;
     let path = root.join("experimental-roundtrip.json");

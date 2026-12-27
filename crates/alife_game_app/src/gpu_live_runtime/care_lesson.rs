@@ -455,7 +455,13 @@ fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
 }
 
 fn save(rt: &mut Runtime, root: &Path) {
+    // The final wake can hand the save slot to a follow-up exact write.
+    // Publish that boundary before branching the independent food probes.
+    let wake = rt.world().tick();
+    rt.finish_checkpoint_publication(Duration::from_secs(1800)).unwrap();
+    assert_eq!(rt.world().tick(), wake);
     let save = rt.capture_portable_checkpoint().unwrap();
+    assert_eq!(save.world.tick, wake);
     save.validate_with_asset_root(root).unwrap();
     let path = root.join("awake.json");
     let published = GpuDurableSaveManifest::publish_snapshot(&path, root, &save).unwrap();

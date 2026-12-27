@@ -493,6 +493,31 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
+    /// Block the calling experiment until the publisher returns the exact
+    /// checkpoint slot. Never advance a tick while waiting for the disk.
+    #[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
+    pub(crate) fn finish_checkpoint_publication(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<(), GameAppShellError> {
+        let start = Instant::now();
+        loop {
+            if self.persistence_failed_for_shutdown() || start.elapsed() >= timeout {
+                return Err(invalid_frontend(&format!(
+                    "Could not finish checkpoint publication: {}",
+                    self.persistence_shutdown_diagnostics()
+                )));
+            }
+            if self.persistence_idle_for_shutdown() {
+                return Ok(());
+            }
+            self.poll_persistence_for_shutdown()?;
+            if !self.persistence_idle_for_shutdown() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
     pub(crate) fn persistence_idle_for_shutdown(&self) -> bool {
         self.sleep_journal_publication_worker.is_none()
             && self.pending_sleep_journal_entries.is_empty()

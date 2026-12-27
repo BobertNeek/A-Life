@@ -11,28 +11,6 @@ mod recovery;
 #[cfg(feature = "hot-weight-workbench")]
 pub use recovery::diagnose_recovery_sleep;
 
-// A committed neural cycle and a published exact save are separate events.
-// During publication the worker temporarily owns the runtime's durable slot.
-// Finish that transaction without adding any decisions or changing the world.
-#[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
-fn finish_publications(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GameAppShellError> {
-    use std::time::{Duration, Instant};
-    let started = Instant::now();
-    while !runtime.persistence_idle_for_shutdown() {
-        if runtime.persistence_failed_for_shutdown() || started.elapsed() >= Duration::from_secs(900) {
-            return Err(invalid(format!(
-                "Cannot finish breed checkpoint publication: {}",
-                runtime.persistence_shutdown_diagnostics()
-            )));
-        }
-        runtime.poll_persistence_for_shutdown()?;
-        if !runtime.persistence_idle_for_shutdown() {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
 pub(super) fn advance_sleep_tick(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GameAppShellError> {
     use crate::{GpuLiveNoProgressReason, GpuLiveTickOutcome};
@@ -62,9 +40,10 @@ pub(super) fn publish_after_sleep(
     assets: &Path,
 ) -> Result<PortableSaveFile, GameAppShellError> {
     let tick = runtime.world().tick();
-    finish_publications(runtime)?;
+    let timeout = std::time::Duration::from_secs(900);
+    runtime.finish_checkpoint_publication(timeout)?;
     runtime.request_manual_checkpoint(path.to_owned())?;
-    finish_publications(runtime)?;
+    runtime.finish_checkpoint_publication(timeout)?;
     match runtime.manual_checkpoint_status() {
         crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick }
             if destination == path && *checkpoint_tick == tick => {}
