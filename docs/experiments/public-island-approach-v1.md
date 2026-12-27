@@ -48,4 +48,16 @@ Require matching `layout_rules_blake3`, `opening.pair_blake3` across both mirror
 - `nourishing_bites` requires positive nutrition. `second_distinct_food_tick` requires another nourishing object in the same life. Multiple bites of one pear do not suffice. `fed_after_sleep_tick` requires a prior nourishing bite, subsequent sleep and later nourishment. `hungry_ticks` uses pre-interval hunger above 0.15. `observed_ticks` includes the terminal interval. A living subject at the horizon is right-censored.
 - The observer reconciles each live interval, terminal archive, seal, memory update, GPU dispatch and committed learning receipt. `closure.history_blake3` binds causal patches and authority receipts. `closure.behavior_blake3` compares subject/tick/sequence coverage, channel, primitive, target, direction, success, displacement and contact without driver timing or private neural state. Inspect `hardware` and `closure.throttle_levels` before attributing differences. A short run measures opening behavior. Even an 18000-tick survivor establishes only survival through that horizon.
 
+## Audit the 862741 screen offline
+
+Use Python 3.10+ with `blake3==1.0.12`. Keep the original compact reports in one directory, named `{arm}-{seed}-{layout}-{mirror}-{ticks}.json`. Use both biology seeds (21419, 53047), both layout keys (101, 102) and both mirrors (0, 1). The 2400-tick screen includes `certified-r86`, `v1-01`, `v3-01`, `v1-11` and `v3-11`. Only `certified-r86` repeats at 18000 ticks. Keep the frozen manifest and new summary outside the 48-report directory.
+
+```powershell
+python -B scripts/audit_public_approach.py --frozen 862741/frozen.json --reports reports --out approach-summary.json
+```
+
+The audit checks the original receipt bytes, frozen checkpoint identities, physical adapter metadata, matched openings, fresh residents and lifetime accounting. It never follows checkpoint paths or runs the simulation. Receipt hashes detect corruption. They cannot independently attest a GPU or reconstruct omitted private state.
+
+Each subject, mirror and horizon group covers four worlds with 16 founders. Compare site pickup with acquisition anywhere, confirmed bites with positive nutrition, and each assigned pear with its paired distractor. Founder totals include other objects. GRAB failures are available only across targets. Identical behavior hashes flag repeated traces across biology seeds. Mirrors, cohabitants and repeated horizons share conditions.
+
 Protocol base `0c411a222974b52c0ed35b1cc9e4972ff71e7bec`. This document defines the measurement. It contains no hardware result or claim about any policy.
