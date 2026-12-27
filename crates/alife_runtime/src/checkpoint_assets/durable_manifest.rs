@@ -1379,6 +1379,10 @@ impl GpuDurableSaveManifest {
                 actual: current.digest.as_str().to_string(),
             });
         }
+        // Saving a paused world can reuse its exact generation. Make that
+        // successful manual save visible to Continue without republishing
+        // the pointer or disturbing the associated journal.
+        OpenOptions::new().write(true).open(&self.save_path)?.set_modified(std::time::SystemTime::now())?;
         Ok(())
     }
 
@@ -1765,7 +1769,14 @@ mod tests {
         let journal = GpuSleepTransactionJournalV2::empty(&first).unwrap();
         let published = durable.publish_sleep_transaction_journal_profiled(&first, &journal, false).unwrap().published;
         let before = fs::read(durable.save_path()).unwrap();
+        let older = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let modified = || fs::metadata(durable.save_path()).unwrap().modified().unwrap();
+        let backdate =
+            || OpenOptions::new().write(true).open(durable.save_path()).unwrap().set_modified(older).unwrap();
+        backdate();
+        assert_eq!(modified(), older);
         durable.complete_manual_save(&root.join(".").join("current.json"), &published).unwrap();
+        assert!(modified() > older);
         assert_eq!(fs::read(durable.save_path()).unwrap(), before);
         let pointer = published.authority.generation().unwrap();
         for name in [
@@ -1797,11 +1808,14 @@ mod tests {
         next.save_id = "manual-second".into();
         let (outcome, replacement) = durable.compare_and_swap_loaded(&published.digest, &next).unwrap();
         assert!(matches!(outcome, GpuSaveManifestCasOutcome::Replaced { .. }));
+        backdate();
         assert!(matches!(
             durable.complete_manual_save(durable.save_path(), &published),
             Err(GameAppShellError::GpuCheckpointManifestConflict { .. })
         ));
+        assert_eq!(modified(), older);
         durable.complete_manual_save(durable.save_path(), &replacement).unwrap();
+        assert!(modified() > older);
         assert_eq!(durable.load().unwrap().save, next);
         fs::remove_dir_all(root).unwrap();
     }
