@@ -35,7 +35,7 @@ mod executed_action;
     feature = "lab-world-epoch",
     not(feature = "game-frontend")
 ))]
-mod terrain_blockage;
+pub(crate) mod terrain_blockage;
 #[cfg(test)]
 mod terrain_blockage_tests;
 pub use executed_action::{ExecutedActionMemoryV1, ExecutedActionRecallV1, ExecutionEvidenceInspectionV1};
@@ -1712,7 +1712,7 @@ impl MemoryBank {
             let mut merged = merge_candidate_records(&old, &candidate_record)?;
             // Measured agreement with evidence actually present before this
             // decision refreshes retention, never belief confidence/value.
-            if corroborated_retrieval(patch, &candidate_record) {
+            if corroborated_retrieval(patch, &candidate_record)? {
                 merged.salience_q16 = old.salience_q16.max(candidate_record.salience_q16).saturating_add(u16::MAX / 16);
             }
             let merge_count =

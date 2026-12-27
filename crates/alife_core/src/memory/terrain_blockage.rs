@@ -147,7 +147,7 @@ pub(super) struct Probe {
     sequence: Option<ExperienceSequenceId>,
     index: Option<u16>,
     cue_match: bool,
-    before: Option<[f32; MEMORY_VALUE_V1_COUNT]>,
+    before: Option<CandidateMemoryContextV1>,
     work: u64,
 }
 
@@ -233,6 +233,58 @@ fn check(
     Ok(())
 }
 
+// The selected key and its ordinary expectation move together through
+// decision copies and seal/undo. Re-querying the bank could replace a
+// legitimate empty cache hit with evidence from the most recent execution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RetentionBasis {
+    AsSealed,
+    Ordinary(Option<[f32; MEMORY_VALUE_V1_COUNT]>),
+    Unbound,
+}
+
+impl FinalizedMemoryRecall {
+    pub(crate) fn ordinary_terrain_row(&self, index: u16) -> Option<&CandidateMemoryContextV1> {
+        self.terrain.before.as_ref().filter(|row| row.candidate_index == index)
+    }
+
+    pub(crate) fn terrain_retention(&self, selected: u16) -> RetentionBasis {
+        match self.ordinary_terrain_row(selected) {
+            Some(row) => RetentionBasis::Ordinary(
+                (row.family_source_count > 0 && row.family_confidence.raw() > 0.0).then_some(row.family_value),
+            ),
+            None => RetentionBasis::AsSealed,
+        }
+    }
+}
+
+pub(super) fn retention_family<'a>(
+    key: &'a EpisodicDecisionKeyV2,
+    frame: &PerceptionFrame,
+    sealed: &[f32],
+    family: Option<&'a [f32]>,
+) -> Result<Option<&'a [f32]>, ScaffoldContractError> {
+    match &key.terrain_retention {
+        RetentionBasis::Ordinary(values) => Ok(values.as_ref().map(|v| v.as_slice())),
+        // Restored checkpoints already include admission in their bank and
+        // reject duplicate sequences before merging. An isolated wire patch
+        // has the neural row only. If it could be projected, never use it as
+        // proof of ordinary retrieval for a new merge.
+        RetentionBasis::Unbound
+            if frame.context().context_kind() == crate::PerceptionContextKind::EpisodicCandidateV1
+                && sealed[15] == 1.0
+                && sealed[13] > 0.0
+                && sealed[8] < 0.0
+                && sealed[9] == 0.0
+                && frame.candidates().get(usize::from(key.query().candidate_index())).is_some_and(forward)
+                && Cue::sensed(frame.sensor_profile(), frame.body(), frame.sensory()).is_some() =>
+        {
+            Err(ScaffoldContractError::MissingPhaseData)
+        }
+        _ => Ok(family),
+    }
+}
+
 // The memory_sample() inputs consumed by the existing trained decoder.
 // Equal weighted values (including either sign of zero) are a true no-op.
 fn weighted(row: &CandidateMemoryContextV1) -> [f32; MEMORY_VALUE_V1_COUNT] {
@@ -266,7 +318,7 @@ pub(super) fn project(prepared: &mut PreparedMemoryRecall) -> Result<Probe, Scaf
             {
                 let row = &mut prepared.context.candidates[usize::from(recent.index)];
                 let before = weighted(row);
-                probe.before = Some(before);
+                probe.before = Some(*row);
                 let fresh = CandidateMemoryContextV1 {
                     family_value: recent.family_value,
                     family_confidence: Confidence::new((recent.confidence * similarity).clamp(0.0, 1.0))?,
@@ -309,7 +361,7 @@ impl FinalizedMemoryRecall {
             });
         let row = index.and_then(|i| self.context.candidates.get(usize::from(i)));
         let after = row.map(weighted);
-        let before = probe.before.or(after);
+        let before = probe.before.as_ref().map(weighted).or(after);
         let changed: Vec<_> = before
             .into_iter()
             .flatten()

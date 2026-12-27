@@ -21,6 +21,7 @@ enum View {
     Carrying,
     Dark,
     Touch,
+    Noisy,
 }
 
 fn draft(owner: OrganismId, time: u64, view: View) -> PerceptionFrameDraft {
@@ -40,6 +41,7 @@ fn draft(owner: OrganismId, time: u64, view: View) -> PerceptionFrameDraft {
         View::Carrying => channels.tactile_contact[2] = 1.0,
         View::Dark => channels.visual_affordance.fill(0.0),
         View::Touch => channels.tactile_contact[0] = 1.0,
+        View::Noisy => channels.auditory_acoustic.fill(1.0),
     }
     let slot = GroundedObjectSlotV1 {
         slot_index: 0,
@@ -142,9 +144,16 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
     let draft = draft(OWNER, time, view);
     let seq = ExperienceSequenceId(time + 80);
     let ctx = CognitiveContextFrame::empty(OWNER, seq, draft.tick()).unwrap();
-    let mut prepared = memory.recall_frame(&draft).unwrap().with_cognitive_context(ctx.clone()).unwrap();
+    let mut prepared = memory.recall_frame(&draft).unwrap().with_cognitive_context(ctx).unwrap();
     memory.bank().populate_blockage_support(&mut prepared).unwrap();
     let (frame, recall) = prepared.finalize_validated(draft).unwrap();
+    seal(frame, &recall, event, false)
+}
+
+fn seal(frame: PerceptionFrame, recall: &FinalizedMemoryRecall, event: Event, live: bool) -> ExperiencePatch {
+    let ctx = recall.cognitive_context().unwrap().clone();
+    let time = frame.tick().raw();
+    let seq = ctx.sequence_id;
     let index = match event {
         Event::NoOp => 0,
         Event::Turn => 2,
@@ -171,7 +180,7 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
         action,
     )
     .unwrap()
-    .with_finalized_memory_recall(&frame, &recall, candidate.candidate_index)
+    .with_finalized_memory_recall(&frame, recall, candidate.candidate_index)
     .unwrap();
     let channel = if event == Event::Turn { MotorChannel::Orientation } else { MotorChannel::Locomotion };
     let mut commands = vec![channel_command_for_action(channel, &action).unwrap()];
@@ -274,7 +283,29 @@ fn patch(memory: &MemorySidecarState, time: u64, event: Event, view: View) -> Ex
     let pre =
         PreActionSnapshot::from_neural_frame(seq, spec.id, hash, genome.id, genome.schema_version, development, frame)
             .unwrap();
-    ExperiencePatch::new_v12_with_decision(pre, decision, bundle, outcome, prediction, work, ctx).unwrap()
+    if live {
+        let mut outcome = outcome;
+        outcome.contradiction_observed = !succeeded;
+        // A surprising success is meaningful enough to retain independently
+        // from a failed forward step in the same scalar context.
+        if event == Event::Moved {
+            outcome.prediction_error = NormalizedScalar::new(0.25).unwrap();
+        }
+        let digest = recall.cognitive_context_digest().unwrap();
+        ExperiencePatch::new_v12_with_decision_validated(
+            pre,
+            decision,
+            bundle,
+            outcome,
+            prediction,
+            work,
+            ctx,
+            Some(digest),
+        )
+        .unwrap()
+    } else {
+        ExperiencePatch::new_v12_with_decision(pre, decision, bundle, outcome, prediction, work, ctx).unwrap()
+    }
 }
 
 fn observe(memory: &mut MemorySidecarState, time: u64, event: Event) {
@@ -584,6 +615,183 @@ fn neither_cache_hits_nor_refreshes_export_the_fresh_row() {
             expect_inactive(&projected);
             let (cold_hit, _) = ordinary.recall_frame_runtime(&d, cache, false).unwrap();
             assert_eq!(projected.frame, project(&ordinary, d, cold_hit, time + 80).frame);
+        }
+    }
+}
+
+mod retention {
+    use super::*;
+    use crate::memory::candidate_recall::{
+        candidate_record_from_patch, corroborated_retrieval, merge_candidate_records,
+    };
+
+    fn paired(
+        m: &MemorySidecarState,
+        d: PerceptionFrameDraft,
+        prepared: PreparedMemoryRecall,
+        event: Event,
+    ) -> (ExperiencePatch, ExperiencePatch) {
+        let seq = d.tick().raw() + 80;
+        let ctx = CognitiveContextFrame::empty(OWNER, ExperienceSequenceId(seq), d.tick()).unwrap();
+        let (plain_frame, plain_recall) =
+            prepared.clone().with_cognitive_context(ctx).unwrap().finalize(d.clone()).unwrap();
+        let projected = project(m.bank(), d.clone(), prepared, seq);
+        assert_eq!(!projected.changed.is_empty(), ENABLED);
+        assert_eq!(
+            finalized_memory_attention_evidence(&plain_recall).unwrap(),
+            finalized_memory_attention_evidence(&projected.recall).unwrap()
+        );
+        // Reconstruct the actual neural frame as an outcome copy may do.
+        let copied = d.finalize(projected.recall.context().to_perception_context_block().unwrap()).unwrap();
+        assert_eq!(copied, projected.frame);
+        let plain = seal(plain_frame, &plain_recall, event, true);
+        let exposed = seal(copied, &projected.recall, event, true);
+        assert_eq!(plain.outcome(), exposed.outcome());
+        assert_eq!(plain.selected_bundle(), exposed.selected_bundle());
+        assert_eq!(
+            plain.pre_action().perception().frame_digest() != exposed.pre_action().perception().frame_digest(),
+            ENABLED
+        );
+        (plain, exposed)
+    }
+
+    fn check_merge(m: &MemorySidecarState, plain: &ExperiencePatch, exposed: &ExperiencePatch, agrees: bool) {
+        let measured = candidate_record_from_patch(MemoryId(7), exposed).unwrap();
+        assert_eq!(measured, candidate_record_from_patch(MemoryId(7), plain).unwrap());
+        // The old test used the neural row. Force disagreement in both
+        // directions, then check actual salience and full portable bytes.
+        let row = &exposed.pre_action().perception().context().values()[16..32];
+        let neural_agrees = row[15] > 0.0
+            && row[13] > 0.0
+            && row[8..12].iter().zip(measured.family_value).all(|(x, y)| (*x - y).abs() <= 0.2);
+        assert_eq!(neural_agrees != agrees, ENABLED);
+        assert_eq!(corroborated_retrieval(plain, &measured).unwrap(), agrees);
+        assert_eq!(corroborated_retrieval(exposed, &measured).unwrap(), agrees);
+
+        let mut control = m.clone();
+        let mut experiment = m.clone();
+        let receipt = control.observe_sealed_patch_runtime(plain).unwrap();
+        let MemoryUpdateKind::Merged { into } = receipt.kind else { panic!("expected a real merge") };
+        let old = &m.bank().candidate_store.records[&into.raw()];
+        let unrefreshed = merge_candidate_records(old, &measured).unwrap().salience_q16;
+        let refreshed = old.salience_q16.max(measured.salience_q16).saturating_add(u16::MAX / 16);
+        assert_ne!(unrefreshed, refreshed);
+        let expected = if agrees { refreshed } else { unrefreshed };
+        // Re-seal cloned parts on the checked path as well as using the
+        // original fast seal. An Arc clone alone would miss a lost binding.
+        let copy = ExperiencePatch::new_v12_with_decision(
+            exposed.pre_action().clone(),
+            exposed.decision().clone(),
+            exposed.selected_bundle().unwrap().clone(),
+            exposed.outcome().clone(),
+            exposed.prediction_target().unwrap().clone(),
+            *exposed.cognitive_work().unwrap(),
+            exposed.pre_action().cognitive_context.clone().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&copy, exposed);
+        let (actual, undo) = experiment.observe_sealed_patch_with_undo(&copy, true).unwrap();
+        assert_eq!(actual, receipt);
+        assert_eq!(experiment.bank().candidate_store.records[&into.raw()].salience_q16, expected);
+        assert_eq!(experiment.export_active_bank().unwrap(), control.export_active_bank().unwrap());
+        experiment.restore_observation_undo(undo);
+        assert_eq!(experiment.export_active_bank().unwrap(), m.export_active_bank().unwrap());
+        experiment.observe_sealed_patch(exposed).unwrap();
+        assert_eq!(experiment.export_active_bank().unwrap(), control.export_active_bank().unwrap());
+    }
+
+    fn quiet_success_then_noisy_block(first: Event) -> (MemorySidecarState, RuntimeMemoryRecallCache) {
+        let mut m = memory();
+        observe(&mut m, 9, first);
+        let success = probe(&m, 10, View::Same);
+        let moved = seal(success.frame, &success.recall, Event::Moved, true);
+        assert!(matches!(m.observe_sealed_patch(&moved).unwrap().kind, MemoryUpdateKind::Inserted { .. }));
+        // Sound changes scalar similarity while the grounded visual cue
+        // remains identical. The quiet retrieval favors the latest quiet
+        // success. The neural projection instead exposes the noisy block.
+        let noisy = draft(OWNER, 11, View::Noisy);
+        let (prepared, cache) = m.recall_frame_runtime(&noisy, &Default::default(), true).unwrap();
+        let a = project(m.bank(), noisy, prepared, 91);
+        let blocked = seal(a.frame, &a.recall, Event::Blocked, true);
+        assert!(matches!(m.observe_sealed_patch(&blocked).unwrap().kind, MemoryUpdateKind::Inserted { .. }));
+        (m, cache.unwrap())
+    }
+
+    #[test]
+    fn neural_recall_can_neither_award_nor_remove_a_salience_refresh() {
+        let (m, cache) = quiet_success_then_noisy_block(Event::Blocked);
+        let d = draft(OWNER, 12, View::Same);
+        let refreshed = m.recall_frame_runtime(&d, &cache, true).unwrap().0;
+        let (hit, update) = m.recall_frame_runtime(&d, &cache, false).unwrap();
+        assert!(update.is_none());
+        for prepared in [m.recall_frame(&d).unwrap(), refreshed, hit] {
+            assert_eq!(prepared.context().candidates[1].family_value[1], 1.0);
+            for (event, agrees) in [(Event::Blocked, false), (Event::Moved, true)] {
+                let (plain, exposed) = paired(&m, d.clone(), prepared.clone(), event);
+                check_merge(&m, &plain, &exposed, agrees);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_cache_hit_stays_empty_for_retention_and_checkpoint_replay() {
+        let mut m = memory();
+        let d = draft(OWNER, 10, View::Same);
+        let cache = m.recall_frame_runtime(&d, &Default::default(), true).unwrap().1.unwrap();
+        observe(&mut m, 10, Event::Blocked);
+        let d = draft(OWNER, 11, View::Same);
+        let (hit, update) = m.recall_frame_runtime(&d, &cache, false).unwrap();
+        assert!(update.is_none());
+        assert_eq!(hit.context().candidates[1].family_source_count, 0);
+        let (plain, exposed) = paired(&m, d, hit, Event::Blocked);
+        check_merge(&m, &plain, &exposed, false);
+
+        let json = serde_json::to_string(&exposed).unwrap();
+        assert!(!json.contains("terrain_retention"));
+        let replay: ExperiencePatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(replay, exposed);
+        assert_eq!(replay.causal_digest().unwrap(), exposed.causal_digest().unwrap());
+        let before = m.export_active_bank().unwrap();
+        if ENABLED {
+            // The same sealed bytes can follow *opposite* ordinary results.
+            // No standalone wire reader can infer a first-time bonus here.
+            let full = probe(&m, 11, View::Same);
+            let fresh = seal(full.frame, &full.recall, Event::Blocked, true);
+            assert_eq!(serde_json::to_string(&fresh).unwrap(), json);
+            let measured = candidate_record_from_patch(MemoryId(7), &fresh).unwrap();
+            assert!(corroborated_retrieval(&fresh, &measured).unwrap());
+            assert_eq!(m.observe_sealed_patch(&replay).unwrap_err(), ScaffoldContractError::MissingPhaseData);
+        } else {
+            assert!(m.clone().observe_sealed_patch(&replay).is_ok());
+        }
+        assert_eq!(m.export_active_bank().unwrap(), before);
+        m.observe_sealed_patch(&exposed).unwrap();
+        let active = m.export_active_bank().unwrap();
+        let mut restored =
+            MemorySidecarState::restore_portable(m.profile(), *m.compaction_checkpoint(), active.clone(), None)
+                .unwrap();
+        assert_eq!(restored.observe_sealed_patch(&replay).unwrap_err(), ScaffoldContractError::MemoryReplayRejected);
+        assert_eq!(restored.export_active_bank().unwrap(), active);
+    }
+
+    #[test]
+    fn unrelated_selected_candidate_keeps_its_own_evidence_even_on_wire_copy() {
+        let (m, _) = quiet_success_then_noisy_block(Event::Targeted);
+        let d = draft(OWNER, 12, View::Same);
+        let prepared = m.recall_frame(&d).unwrap();
+        assert_eq!(prepared.context().candidates[1].family_value[1], 1.0);
+        assert_eq!(prepared.context().candidates[3].family_value[1], 0.0);
+        let (plain, exposed) = paired(&m, d, prepared, Event::Targeted);
+        let measured = candidate_record_from_patch(MemoryId(7), &plain).unwrap();
+        assert!(corroborated_retrieval(&plain, &measured).unwrap());
+        let replay: ExperiencePatch = serde_json::from_slice(&serde_json::to_vec(&exposed).unwrap()).unwrap();
+        let mut control = m.clone();
+        let receipt = control.observe_sealed_patch(&plain).unwrap();
+        assert!(matches!(receipt.kind, MemoryUpdateKind::Merged { .. }));
+        for p in [exposed, replay] {
+            let mut copy = m.clone();
+            assert_eq!(copy.observe_sealed_patch(&p).unwrap(), receipt);
+            assert_eq!(copy.export_active_bank().unwrap(), control.export_active_bank().unwrap());
         }
     }
 }

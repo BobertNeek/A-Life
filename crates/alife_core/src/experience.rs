@@ -937,7 +937,18 @@ impl DecisionSnapshot {
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        self.episodic_key = Some(key.clone());
+        #[allow(unused_mut)]
+        let mut key = key.clone();
+        #[cfg(all(
+            feature = "terrain-blockage-recall",
+            feature = "lab-gpu-tests",
+            feature = "lab-world-epoch",
+            not(feature = "game-frontend")
+        ))]
+        {
+            key.terrain_retention = recall.terrain_retention(selected_candidate_index);
+        }
+        self.episodic_key = Some(key);
         self.validate_contract()?;
         Ok(self)
     }

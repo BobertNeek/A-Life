@@ -721,20 +721,28 @@ pub(super) fn retention_priority(record: &CandidateMemoryRecordV2, tick: Tick) -
     }
 }
 
-pub(super) fn corroborated_retrieval(patch: &ExperiencePatch, observation: &CandidateMemoryRecordV2) -> bool {
+pub(super) fn corroborated_retrieval(
+    patch: &ExperiencePatch,
+    observation: &CandidateMemoryRecordV2,
+) -> Result<bool, ScaffoldContractError> {
     let frame = patch.pre_action().perception();
-    let offset = usize::from(patch.decision().episodic_key().unwrap().query().candidate_index())
-        * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE;
+    let key = patch.decision().episodic_key().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+    let offset = usize::from(key.query().candidate_index()) * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE;
     let Some(lanes) = frame.context().values().get(offset..offset + crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE)
     else {
-        return false;
+        return Ok(false);
     };
-    lanes[15] > 0.0
-        && lanes[13] > 0.0
-        && lanes[8..12]
-            .iter()
-            .zip(observation.family_value)
-            .all(|(expected, measured)| (*expected - measured).abs() <= 0.2)
+    let family = (lanes[15] > 0.0 && lanes[13] > 0.0).then_some(&lanes[8..12]);
+    #[cfg(all(
+        feature = "terrain-blockage-recall",
+        feature = "lab-gpu-tests",
+        feature = "lab-world-epoch",
+        not(feature = "game-frontend")
+    ))]
+    let family = terrain_blockage::retention_family(key, frame, lanes, family)?;
+    Ok(family.is_some_and(|values| {
+        values.iter().zip(observation.family_value).all(|(expected, measured)| (*expected - measured).abs() <= 0.2)
+    }))
 }
 
 // Conflicting individual events remain stored, but a newer measured outcome
