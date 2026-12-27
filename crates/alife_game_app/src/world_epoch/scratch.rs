@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use alife_runtime::epoch_readers::Readers;
 use alife_storage::write_receipts::{self, Subscription};
 use alife_world::AssetManifest;
 use serde::Deserialize;
@@ -139,6 +140,7 @@ pub(super) struct Fresh {
     path: PathBuf,
     parent: File,
     owner: u32,
+    readers: Arc<Readers>,
 }
 
 impl Fresh {
@@ -156,12 +158,17 @@ impl Fresh {
         )?;
         check(!work.components().any(|c| c == std::path::Component::ParentDir), "parent traversal")?;
         let absolute = std::path::absolute(work)?;
-        let parent = files::directory(absolute.parent().ok_or("missing run directory")?)?;
+        let run = absolute.parent().ok_or("missing run directory")?;
+        let parent = files::directory(run)?;
         check(
             matches!(fs::symlink_metadata(&absolute), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
             "work already exists",
         )?;
-        Ok(Self { path: absolute, parent, owner: std::process::id() })
+        // Reserve before New Game or resume opens its first manifest. Only
+        // observe writes later, after all preexisting inputs have been copied.
+        let root = run.canonicalize()?.join(absolute.file_name().ok_or("missing work directory")?);
+        let readers = Readers::subscribe(root).ok_or("private reader tracking unavailable")?;
+        Ok(Self { path: absolute, parent, owner: std::process::id(), readers })
     }
 
     // Both launch paths exclusively create work. Subscribe only after launch,
@@ -171,6 +178,7 @@ impl Fresh {
         check(owner == std::process::id(), "scratch launch changed process")?;
         let work = files::directory(&self.path)?;
         let root = self.path.canonicalize()?;
+        check(root == self.readers.root(), "reader root changed during launch")?;
         let parent = files::directory(root.parent().ok_or("missing run directory")?)?;
         check(files::id(&parent)? == files::id(&self.parent)?, "run directory changed during launch")?;
         unbudgeted(&root)?;
@@ -205,6 +213,7 @@ impl Fresh {
             writes,
             owner,
             publisher,
+            readers: self.readers,
             _subscription: subscription,
             previous: BTreeSet::new(),
             #[cfg(target_os = "linux")]
@@ -230,6 +239,7 @@ pub(super) struct Scratch {
     gpu: File,
     owner: u32,
     publisher: File,
+    readers: Arc<Readers>,
     initial: Paths,
     writes: Arc<Mutex<Receipts>>,
     _subscription: Arc<Subscription>,
@@ -301,6 +311,20 @@ impl Scratch {
         )?;
         durable.load_sleep_transaction_journal(&loaded)?;
 
+        // Acquire last, after all cold loads. Hold across the last retirement
+        // so a concurrent load cannot read a generation between these steps.
+        let Some(readers) = self.readers.try_protect() else {
+            report.skipped = Some("checkpoint reader busy".into());
+            return Ok(());
+        };
+        let milestone = keep.clone();
+        let known: BTreeSet<_> =
+            assets.entries.iter().chain(&exact.entries).map(|e| e.relative_path.as_str()).collect();
+        for name in readers.paths().collect::<BTreeSet<_>>().difference(&known) {
+            check(name.strip_prefix("gpu-brain/").is_some_and(gpu_name), "unfamiliar reader asset")?;
+            keep.insert(files::id(&files::open(&root.join(name), false)?)?);
+        }
+
         // A future save or journal can still reference a candidate.
         check(
             writes.keys().filter_map(|p| p.to_str().and_then(generation)).all(|g| g <= pointer.generation),
@@ -349,7 +373,8 @@ impl Scratch {
             report.bytes_removed += stamp.bytes;
             writes.remove(&relative);
         }
-        self.previous = keep;
+        drop(readers);
+        self.previous = milestone;
         Ok(())
     }
 }

@@ -78,7 +78,9 @@ fn keeps_real_journal_reused_save_and_both_asset_sets_across_publications() -> R
     let active = asset(root, "active")?;
     replacement.assets.entries = vec![active.clone()];
     let loaded = GpuDurableSaveManifest::publish_snapshot(&path, root, &replacement)?;
-    durable.publish_sleep_transaction_journal(&loaded, &GpuSleepTransactionJournalV2::empty(&loaded)?)?;
+    let journal_reader = durable
+        .publish_sleep_transaction_journal_profiled(&loaded, &GpuSleepTransactionJournalV2::empty(&loaded)?, false)?
+        .published;
     let before = durable.load()?;
     assert!(before.authority_generation() > loaded.authority_generation());
     let portable = asset(root, "portable")?;
@@ -110,8 +112,51 @@ fn keeps_real_journal_reused_save_and_both_asset_sets_across_publications() -> R
     durable.load_sleep_transaction_journal(&loaded)?;
     durable.load_sleep_transaction_journal(&before)?;
     assert_eq!(fs::metadata(lock)?.len(), 0);
-    assert!(!root.join(&active.relative_path).exists());
+    loaded.save.validate_with_asset_root(root)?;
+    before.save.validate_with_asset_root(root)?;
+    journal_reader.save.validate_with_asset_root(root)?;
     assert!(!root.join(&portable.relative_path).exists());
+    let last = before.clone();
+    drop((before, loaded));
+    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
+    journal_reader.save.validate_with_asset_root(root)?;
+    drop(journal_reader);
+    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
+    last.save.validate_with_asset_root(root)?;
+    durable.load_sleep_transaction_journal(&last)?;
+    drop(last);
+    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
+    assert!(!root.join(&active.relative_path).exists());
+    assert_eq!(durable.load()?, next);
+    Ok(())
+}
+
+#[test]
+fn each_publication_result_keeps_its_earlier_assets_live() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap();
+    let (_temp, mut scratch) = fixture()?;
+    let root = scratch.root.clone();
+    let path = root.join(HEAD);
+    let (durable, initial) = GpuDurableSaveManifest::open_loaded(&path, &root)?;
+    for kind in ["exact-reader", "journal-reader"] {
+        let mut old = initial.save.clone();
+        let bank = asset(&root, kind)?;
+        old.assets.entries.push(bank.clone());
+        let mut reader = GpuDurableSaveManifest::publish_snapshot(&path, &root, &old)?;
+        if kind == "journal-reader" {
+            let journal = GpuSleepTransactionJournalV2::empty(&reader)?;
+            reader = durable.publish_sleep_transaction_journal_profiled(&reader, &journal, false)?.published;
+        }
+        GpuDurableSaveManifest::publish_snapshot(&path, &root, &initial.save)?;
+        for _ in 0..2 {
+            scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default())?;
+            reader.save.validate_with_asset_root(&root)?;
+            durable.load_sleep_transaction_journal(&reader)?;
+        }
+        drop(reader);
+        scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default())?;
+        assert!(!root.join(bank.relative_path).try_exists()?);
+    }
     Ok(())
 }
 
