@@ -1252,18 +1252,52 @@ impl GpuDurableSaveManifest {
         Ok(published)
     }
 
+    fn snapshot_destination(req: &Path) -> Result<PathBuf, GameAppShellError> {
+        let req = if req.is_absolute() { req.to_path_buf() } else { std::env::current_dir()?.join(req) };
+        let parent = req.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
+        fs::create_dir_all(parent)?;
+        let file_name = req.file_name().ok_or_else(|| invalid("GPU checkpoint save manifest requires a file name"))?;
+        Ok(fs::canonicalize(parent)?.join(file_name))
+    }
+
+    /// Complete a manual request after the live exact save has been published.
+    /// Replacing the live pointer a second time would detach the next CAS from
+    /// its base and discard any journal just attached to this generation.
+    pub fn complete_manual_save(
+        &self,
+        destination: &Path,
+        published: &GpuLoadedSaveManifest,
+    ) -> Result<(), GameAppShellError> {
+        let path = Self::snapshot_destination(destination)?;
+        let same = path == self.save_path
+            || match fs::canonicalize(&path) {
+                Ok(resolved) => resolved == self.save_path,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+        if !same {
+            Self::publish_snapshot(path, &self.asset_root, &published.save)?;
+            return Ok(());
+        }
+        // A successful close must still point at the verified generation.
+        let _guard = lock_cas(&self.save_path)?;
+        let current = self.load()?;
+        if current.digest != published.digest {
+            return Err(GameAppShellError::GpuCheckpointManifestConflict {
+                expected: published.digest.as_str().to_string(),
+                actual: current.digest.as_str().to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn publish_snapshot(
         save_path: impl AsRef<Path>,
         asset_root: impl AsRef<Path>,
         replacement: &PortableSaveFile,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let asset_root = fs::canonicalize(asset_root)?;
-        let req = save_path.as_ref();
-        let req = if req.is_absolute() { req.to_path_buf() } else { std::env::current_dir()?.join(req) };
-        let parent = req.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
-        fs::create_dir_all(parent)?;
-        let file_name = req.file_name().ok_or_else(|| invalid("GPU checkpoint save manifest requires a file name"))?;
-        let save_path = fs::canonicalize(parent)?.join(file_name);
+        let save_path = Self::snapshot_destination(save_path.as_ref())?;
         replacement.validate_with_asset_root(&asset_root)?;
         let encoded = EncodedArtifact::new(replacement)?;
         let durable = Self { _output_budget: alife_storage::budget_for(&save_path)?, save_path, asset_root };
@@ -1548,6 +1582,31 @@ mod tests {
         let base = GpuDurableSaveManifest::publish_snapshot(&path, &root, &current_authority_save(name)).unwrap();
         let durable = GpuDurableSaveManifest::open(path, &root).unwrap();
         (root, durable, base)
+    }
+
+    #[test]
+    fn manual_save_reuses_the_live_generation_and_keeps_the_next_compare_and_swap_valid() {
+        let (root, durable, first) = publication_fixture("manual");
+        let journal = GpuSleepTransactionJournalV2::empty(&first).unwrap();
+        let published = durable.publish_sleep_transaction_journal_profiled(&first, &journal, false).unwrap().published;
+        let before = fs::read(durable.save_path()).unwrap();
+        durable.complete_manual_save(&root.join(".").join("current.json"), &published).unwrap();
+        assert_eq!(fs::read(durable.save_path()).unwrap(), before);
+        let alternate = root.join("other").join("copy.json");
+        durable.complete_manual_save(&alternate, &published).unwrap();
+        assert_eq!(GpuDurableSaveManifest::open_loaded(&alternate, &root).unwrap().1.save, published.save);
+        assert_eq!(durable.load().unwrap().digest, published.digest);
+        let mut next = published.save.clone();
+        next.save_id = "manual-second".into();
+        let (outcome, replacement) = durable.compare_and_swap_loaded(&published.digest, &next).unwrap();
+        assert!(matches!(outcome, GpuSaveManifestCasOutcome::Replaced { .. }));
+        assert!(matches!(
+            durable.complete_manual_save(durable.save_path(), &published),
+            Err(GameAppShellError::GpuCheckpointManifestConflict { .. })
+        ));
+        durable.complete_manual_save(durable.save_path(), &replacement).unwrap();
+        assert_eq!(durable.load().unwrap().save, next);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -98,6 +98,24 @@ fn wait_for_manual_save_while_paused(
 }
 
 #[test]
+fn phase31_save_continue_and_quit_to_the_live_island() {
+    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, .. } =
+        canonical_runtime(31_090_902, alife_world::PHASE3_MIN_POPULATION);
+    for _ in 0..2 {
+        runtime.tick().unwrap();
+        let tick = runtime.world_tick_for_test();
+        runtime.request_manual_checkpoint(save_path.clone()).unwrap();
+        assert_eq!(wait_for_manual_save_while_paused(&mut runtime, &asset_root, &save_path, tick), tick);
+        assert!(!runtime.exact_checkpoint_failed_for_test());
+        let (authority, saved) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
+        authority.load_sleep_transaction_journal(&saved).unwrap();
+        assert_eq!(saved.save.restore_headless_world().unwrap().tick(), tick);
+    }
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn phase31_manual_save_while_paused_waits_for_the_request_tick() {
     let mut fixture = canonical_runtime(31_090_901, alife_world::PHASE3_MIN_POPULATION);
     fixture.runtime.tick().unwrap();

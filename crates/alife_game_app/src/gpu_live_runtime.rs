@@ -2234,15 +2234,11 @@ fn run_exact_population_checkpoint_finalize_worker(
                             destination: request.destination.clone(),
                             checkpoint_tick: durability.published.save.world.tick,
                         };
-                        // Publication returns the reopened generation after checking its save
-                        // and journal against the immutable replacement.
-                        let manual_result = GpuDurableSaveManifest::publish_snapshot(
-                            &request.destination,
-                            durability.store.root(),
-                            &durability.published.save,
-                        );
-                        match manual_result {
-                            Ok(_) => (Ok(()), Some(completion)),
+                        match durability
+                            .durable_manifest
+                            .complete_manual_save(&request.destination, &durability.published)
+                        {
+                            Ok(()) => (Ok(()), Some(completion)),
                             Err(error) => (Err(error.into()), None),
                         }
                     }
