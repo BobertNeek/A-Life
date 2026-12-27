@@ -7,6 +7,7 @@ mod snapshot;
 pub use snapshot::verify_snapshot;
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -247,7 +248,15 @@ fn execute(
     };
     validate_runtime(&runtime)?;
     let mut scratch = fresh.map(|ticket| ticket.and_then(scratch::Fresh::start));
-    let resumed_at = matches!(start, Start::Resume(_)).then_some(observations.tick);
+    // Keep this segment's actual admissions separate from the birth manifests
+    // in the inherited observations, including residents who later retire.
+    let mut readmissions = BTreeMap::new();
+    if matches!(start, Start::Resume(_)) {
+        for id in observations.living_ids() {
+            let digest = runtime.archive_birth_manifest(OrganismId(id)).ok_or("missing restore admission")?;
+            readmissions.insert(id, digest.to_string());
+        }
+    }
     let source = match &start {
         Start::New(_) => None,
         Start::Resume(path) => {
@@ -318,7 +327,7 @@ fn execute(
     result?;
     let summary = observations.summary(runtime.world());
     drop(runtime);
-    let archive = observations.verify_archive(&work.join(".active.lineage"), resumed_at)?;
+    let archive = observations.verify_archive(&work.join(".active.lineage"), segment.start_tick, &readmissions)?;
     write_json(&output.join("archive.json"), &archive)?;
     write_json(&output.join("result.json"), &summary)
 }

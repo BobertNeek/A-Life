@@ -7,7 +7,7 @@ use alife_core::{
     sleep::SleepTrigger, ArchiveLearnedCapturePolicy, BrainActivityPolicyV1, BrainScaleTier, PolicyBackend,
 };
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
-use alife_world::PortableSaveFile;
+use alife_world::{HeadlessWorld, PortableSaveFile};
 use serde_json::{json, Value};
 
 use super::{check, drain, hash, observation::Observations, validate_founders, write_json, Protocol, Result};
@@ -115,7 +115,13 @@ fn copy_assets(save: &PortableSaveFile, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn match_population(save: &PortableSaveFile, observations: &Observations, protocol: Protocol) -> Result<()> {
+fn match_population(
+    save: &PortableSaveFile,
+    world: &HeadlessWorld,
+    observations: &Observations,
+    protocol: Protocol,
+    bound_start: Option<u64>,
+) -> Result<()> {
     let cfg = &save.config;
     check(
         save.world.tick.raw() == observations.tick
@@ -134,7 +140,8 @@ fn match_population(save: &PortableSaveFile, observations: &Observations, protoc
     let policy = BrainActivityPolicyV1::production_v2();
     for creature in &save.creatures {
         let brain = creature.gpu_brain.as_ref().ok_or("resident without a GPU checkpoint")?;
-        observations.match_sleep(creature.organism_id, brain.sleep)?;
+        let record = world.organism_registry().get(creature.organism_id).ok_or("missing resident record")?;
+        observations.match_sleep(record, brain.sleep, bound_start)?;
         check(
             matches_trigger(protocol, brain.sleep.last_trigger, brain.sleep.cycles_completed),
             "resident sleep trigger differs from the executed protocol",
@@ -165,7 +172,7 @@ pub(super) fn capture(
     let complete = output.join(format!("{tick:08}"));
     fs::create_dir(&partial)?;
     let exact = runtime.capture_portable_checkpoint()?;
-    match_population(&exact, observations, segment.protocol)?;
+    match_population(&exact, runtime.world(), observations, segment.protocol, Some(segment.start_tick))?;
     observations.match_world(runtime.world())?;
     let assets = partial.join("assets");
     copy_assets(&exact, &output.join("work"), &assets)?;
@@ -280,8 +287,9 @@ fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observati
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(source.join("save.json"), &assets)?;
     check(manifest.load_sleep_transaction_journal(&loaded)?.entries.is_empty(), "snapshot has a later sleep journal")?;
     let save = &loaded.save;
-    match_population(save, &observations, segment.protocol)?;
     let world = save.restore_headless_world()?;
+    let bound_start = (receipt["schema"] == SCHEMA).then_some(segment.start_tick);
+    match_population(save, &world, &observations, segment.protocol, bound_start)?;
     super::validate_ecology(&world)?;
     if observations.tick == 0 {
         validate_founders(&world)?;

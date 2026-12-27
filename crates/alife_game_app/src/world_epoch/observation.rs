@@ -169,6 +169,65 @@ struct Life {
 }
 
 impl Life {
+    fn check_sleep(
+        &self,
+        state: alife_core::SleepState,
+        body_sleeping: bool,
+        scheduled: bool,
+        cycle_id: u64,
+        bound_start: Option<u64>,
+    ) -> Result<()> {
+        let x = &self.experience;
+        let tick = self.last_seen_alive;
+        let pristine = tick == 0
+            && !body_sleeping
+            && !scheduled
+            && cycle_id == 0
+            && state == alife_core::SleepState::awake_at(alife_core::Tick::ZERO)
+            && x.sleep_ticks == 0
+            && x.sleep_bouts == 0
+            && self.feeding.last_sleep.is_none();
+        // An older publication may lack either counter set. When present,
+        // each must still agree with the resident at the sealed boundary.
+        let optional = bound_start.is_none() || pristine;
+        match x.native_cycles {
+            Some(cycles) => check(cycles == state.into(), "sleep counter mismatch")?,
+            None => check(optional, "missing native sleep counters")?,
+        }
+        let Some(detail) = &x.sleep_detail else {
+            return check(optional, "missing resident sleep detail");
+        };
+        // A legacy continuation can start separate counts after birth. Only
+        // the observed interval is known, and physical and scheduled ticks overlap.
+        check(
+            (self.birth_tick..=tick).contains(&detail.from_tick)
+                && bound_start.is_none_or(|start| {
+                    detail.from_tick == self.birth_tick
+                        || (self.birth_tick <= start && detail.from_tick <= start.saturating_add(1))
+                }),
+            "invalid sleep observation interval",
+        )?;
+        let span = (tick - detail.from_tick).saturating_add(1);
+        let prior = detail.from_tick - self.birth_tick;
+        let minimum = detail.physical_ticks.max(detail.scheduler_ticks);
+        let maximum = prior.saturating_add(span.min(detail.physical_ticks.saturating_add(detail.scheduler_ticks)));
+        check(
+            detail.physical_bouts <= detail.physical_ticks
+                && (detail.physical_ticks > 0) == detail.last_physical_sleep.is_some()
+                && detail.last_physical_sleep.is_none_or(|last| {
+                    (detail.from_tick..=tick).contains(&last)
+                        && detail.physical_ticks <= (last - detail.from_tick).saturating_add(1)
+                })
+                && (detail.last_physical_sleep == Some(tick)) == body_sleeping
+                && detail.scheduler_ticks <= span
+                && (cycle_id != 0 || detail.scheduler_ticks == 0)
+                && (if scheduled { detail.scheduler_ticks > 0 } else { detail.scheduler_ticks < span })
+                && (self.feeding.last_sleep == Some(tick)) == (body_sleeping || scheduled)
+                && (minimum..=maximum).contains(&x.sleep_ticks),
+            "resident sleep detail mismatch",
+        )
+    }
+
     fn observe(&mut self, world: &HeadlessWorld, record: &WorldOrganismRecord) {
         let bio = record.biochemistry();
         let tick = world.tick().raw();
@@ -346,10 +405,20 @@ impl Observations {
         }
     }
 
-    pub fn match_sleep(&self, id: OrganismId, state: alife_core::SleepState) -> Result<()> {
-        let life = self.lives.get(&id.raw()).ok_or("unobserved resident")?;
-        // Older snapshots did not record these per-life counts.
-        check(life.experience.native_cycles.is_none_or(|cycles| cycles == state.into()), "sleep counter mismatch")
+    pub fn match_sleep(
+        &self,
+        record: &WorldOrganismRecord,
+        state: alife_core::SleepState,
+        bound_start: Option<u64>,
+    ) -> Result<()> {
+        let life = self.lives.get(&record.organism_id().raw()).ok_or("unobserved resident")?;
+        life.check_sleep(
+            state,
+            record.biochemistry().body.sleeping,
+            record.sleep_phase() != SleepPhase::Awake,
+            record.sleep_cycle_id(),
+            bound_start,
+        )
     }
 
     pub fn match_world(&self, world: &HeadlessWorld) -> Result<()> {
@@ -382,8 +451,7 @@ impl Observations {
 
     /// Reopen the actual library after dropping the GPU session. A continuation
     /// attaches a fresh library for that segment, including backfilled residents.
-    pub fn verify_archive(&self, root: &Path, resumed_at: Option<u64>) -> Result<Value> {
-        let start_tick = resumed_at.unwrap_or_default();
+    pub fn verify_archive(&self, root: &Path, start_tick: u64, readmissions: &BTreeMap<u64, String>) -> Result<Value> {
         let library = LineageLibrary::open(LineageLibraryConfig::profile_default(root))?;
         let mut admissions = BTreeMap::new();
         let mut deaths = 0;
@@ -410,10 +478,14 @@ impl Observations {
                 check(life.death_tick.is_none(), "missing final life manifest")?;
                 digest
             };
+            // GPU restore archives the original biological birth tick. Only
+            // the local manifest identity may change at the segment boundary.
+            let admission = birth.to_string();
             check(
-                manifest.genetic.birth_tick.raw() == life.birth_tick.max(start_tick)
-                    && (resumed_at.is_some_and(|t| life.birth_tick <= t) || birth.to_string() == life.birth_manifest)
-                    && admissions.insert(id, birth.to_string()).is_none(),
+                manifest.genetic.birth_tick.raw() == life.birth_tick
+                    && life.death_tick.is_none_or(|tick| tick > start_tick)
+                    && &admission == readmissions.get(&id).unwrap_or(&life.birth_manifest)
+                    && admissions.insert(id, admission).is_none(),
                 "archive admission mismatch",
             )?;
         }
@@ -611,6 +683,9 @@ impl Observations {
 }
 
 #[cfg(test)]
+mod evidence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -674,9 +749,10 @@ mod tests {
         assert_eq!(observations.gpu_authority_receipts, sealed);
         let id = OrganismId(2);
         let mut state = runtime.evidence_sleep_state(id).unwrap();
-        observations.match_sleep(id, state).unwrap();
+        let record = runtime.world().organism_registry().get(id).unwrap();
+        observations.match_sleep(record, state, Some(0)).unwrap();
         state.cycles_completed += 1;
-        assert!(observations.match_sleep(id, state).is_err());
+        assert!(observations.match_sleep(record, state, Some(0)).is_err());
         drain(&mut runtime).unwrap();
     }
 
