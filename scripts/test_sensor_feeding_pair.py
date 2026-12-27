@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import struct
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -139,7 +140,7 @@ class MatchedPlan(unittest.TestCase):
                 self.assertFalse(args[-1].is_relative_to(trial.root / arm))
 
 
-class FrozenScreens(unittest.TestCase):
+class FrozenStudy(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -169,6 +170,8 @@ class FrozenScreens(unittest.TestCase):
         self.write(folder / "executables.json", pins)
         self.write(folder / "training-source.json", dict(revision=self.revision))
 
+
+class FrozenScreens(FrozenStudy):
     def test_no_frozen_manifest_shortcut_or_write_on_partial_training(self):
         source = self.root / "source"
         source.mkdir()
@@ -270,9 +273,301 @@ class FrozenScreens(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "clean training checkout"):
                 pair.training_revision(self.root, clean=True)
         for opts in (["screen"], ["screen", "--bin-dir", "x"], ["screen", "--first-seed", "12"],
+                     ["resume", "--source", "x"], ["resume", "--interruption", "guard"],
+                     ["resume", "--source", "x", "--interruption", "guard", "--first-seed", "42"],
+                     ["screen", "--source", "x", "--interruption", "guard"],
                      ["audit", "--source", "x"], ["run", "--bin-dir", "x"], ["audit", "--first-seed", "12"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 pair.main([*opts, "--frozen", str(self.archive), "--output", str(self.output)])
+
+
+class GuardedRecovery(FrozenStudy):
+    """Drive the real CLI, evidence reader, command journal and Island scorer with a fake subprocess."""
+
+    first = "v1-01-island-21419"
+    stop = "v1-01-island-53047"
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.guard = self.root / "screen.run.json"
+        self.prepare(self.output, [pair.EVALUATOR])
+        (self.output / "island").mkdir()
+        self.snapshots = {}
+        for i in self.plan["snapshots"]:
+            for lane, profile in pair.PROFILES.items():
+                tag = f"{lane}-{i:02d}"
+                cp = self.archive / lane / f"policy-{i:02d}" / "Current.alife-checkpoint"
+                cp.parent.mkdir(parents=True)
+                cp.write_bytes(tag.encode())
+                self.snapshots[tag] = dict(path=str(cp), sha256=pair.sha256(cp), policy=i, profile=profile[0])
+        self.write(self.archive / "frozen.json", self.snapshots)
+        frozen = pair.Trial(self.archive, None)
+        self.evidence(frozen, self.plan)
+        self.write(self.output / "screen-inputs.json", dict(archive=str(self.archive), files=frozen.files))
+        self.enterContext(patch.object(pair, "require_lab_output"))
+        self.revision_check = self.enterContext(patch.object(pair, "training_revision", return_value=self.revision))
+        self.replay = self.enterContext(patch.object(pair, "training_evidence", side_effect=self.evidence))
+        self.enterContext(patch.object(pair.subprocess, "CREATE_NO_WINDOW", 0, create=True))
+        self.launch = self.enterContext(patch.object(pair.subprocess, "run", side_effect=self.evaluate))
+        trial = pair.Trial(self.output, None, self.source, frozen=frozen)
+        trial.live = True
+        self.fail = False
+        trial.call(self.first, pair.EVALUATOR, *pair.island_arguments(self.checkpoint, 21419, self.report(self.first)))
+        self.fail = True
+        with self.assertRaisesRegex(ValueError, "failed or changed"):
+            trial.call(self.stop, pair.EVALUATOR, *pair.island_arguments(self.checkpoint, 53047, self.report(self.stop)))
+        self.fail = False
+        self.launch.reset_mock()
+        self.receipt(self.guard)
+
+    def evidence(self, trial, plan):
+        self.assertFalse(trial.live)
+        trial.record(self.archive / "plan.json", plan)
+        trial.record(self.archive / "frozen.json", self.snapshots)
+        return [], self.snapshots
+
+    def report(self, label):
+        return self.output / "island" / f"{label}.json"
+
+    def log(self, label, suffix="json"):
+        return self.output / "logs" / f"{label}.{suffix}"
+
+    def evaluate(self, cmd, *, cwd, env, stdout, **kwargs):
+        self.assertEqual(Path(cmd[0]), self.output / "bin" / f"{pair.EVALUATOR}.exe")
+        self.assertEqual(cwd, self.source)
+        self.assertEqual({k: env[k] for k in pair.ENV}, pair.ENV)
+        if self.fail:
+            return Mock(returncode=1)
+        path = Path(cmd[-1])
+        cp = self.snapshots[path.name[:5]]
+        seed = int(cmd[cmd.index("--seed") + 1])
+        self.assertEqual(cmd[1:], list(map(str, pair.island_arguments(cp["path"], seed, path))))
+        life = dict(generation=1, meals=0, alive=True, ate_after_sleep=False, premature_reproductive_drive=False,
+                    eat_failure_counts={}, failed_eat_attempts=0, eat_pickups=0, hungry_ticks_with_reachable_food=1)
+        report = dict(schema="alife.generational_survivor_graduation.v1", schema_version=1, seed=seed,
+                      policy_version=cp["policy"], checkpoint_path=cp["path"], checkpoint_sha256=cp["sha256"],
+                      sensor_profile=cp["profile"], eat_interaction_protocol=pair.EAT_INTERACTION_PROTOCOL,
+                      hardware={"device": "fixture"}, execution_backend="gpu_authoritative", runtime_errors=[],
+                      habitat="island", founders_requested=4, adult_founders=False, natural_supplies=True,
+                      mutations_disabled=True, ticks_requested=2400, ticks_executed=2400, extinct_at_tick=None,
+                      ecology=dict(initial_edible_foods=476, island_supplies=dict(food_replenishments=0, toy_replenishments=0)),
+                      individuals={i: life for i in range(4)}, survival_and_physiology=dict(meals_eaten=0, action_counts={}),
+                      generations=dict(by_generation=[], gen2_born=0, gen3_born=0, alive_at_end=4))
+        path.parent.mkdir(exist_ok=True)
+        with path.open("xb") as target:
+            target.write(json.dumps(report, indent=2).encode())
+        stdout.write(path.read_bytes())
+        return Mock(returncode=0)
+
+    def receipt(self, path, previous=None, end=None):
+        begin = pair.read_json(previous)["end_ns"] + 1 if previous else time.time_ns() - 60_000_000_000
+        end = end or time.time_ns() + 60_000_000_000
+        cmd = ["python.exe", "-B", "scripts/run_sensor_feeding_pair.py", "resume" if previous else "screen",
+               "--frozen", str(self.archive), "--output", str(self.output), "--source", str(self.source)]
+        if previous:
+            cmd += ["--interruption", str(previous)]
+        self.write(path, dict(cmd=cmd, directory=str(self.root), pending_ns=begin, begin_ns=begin,
+                              end_ns=end, elapsed_seconds=(end - begin) / 1e9, pid=50, exit_code=75))
+
+    def invoke(self, mode="audit", guard=None):
+        args = [mode, "--frozen", str(self.archive), "--output", str(self.output)]
+        if mode in ("screen", "resume"):
+            args += ["--source", str(self.source)]
+        if guard:
+            args += ["--interruption", str(guard)]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            pair.main(args)
+        return output.getvalue()
+
+    def state(self):
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
+
+    def test_uninterrupted_detached_screen_keeps_original_summary_and_audit(self):
+        self.output = self.root / "fresh"
+        self.invoke("screen")
+        self.assertEqual(self.launch.call_count, 8)
+        self.launch.reset_mock()
+        summary = pair.read_json(self.output / "results.json")
+        self.assertEqual(set(summary), {"training", "public_screens", "hardware", "scope"})
+        self.assertFalse((self.output / "interruptions").exists())
+        self.invoke()
+        self.launch.assert_not_called()
+
+    def test_prefix_preflight_seven_dispatches_then_independent_audit(self):
+        original = self.state()
+        self.assertIn("Verified 1 completed", self.invoke(guard=self.guard))
+        self.launch.assert_not_called()
+        self.revision_check.assert_not_called()
+        self.assertEqual(original, self.state())
+        self.invoke("resume", self.guard)
+        self.assertEqual(self.replay.call_count, 2)
+        self.revision_check.assert_called_once_with(self.source, clean=True)
+        actual = [Path(call.args[0][-1]).stem for call in self.launch.call_args_list]
+        expected = [f"{tag}-island-{seed}" for tag in self.snapshots for seed in pair.DEV_SEEDS]
+        self.assertEqual(actual, [self.stop + "-attempt-02", *expected[2:]])
+        state = self.state()
+        self.assertEqual(original, {path: state[path] for path in original})
+        summary = pair.read_json(self.output / "results.json")
+        self.assertEqual(list(summary["interruptions"]), [self.stop])
+        self.assertEqual(len(summary["screen_commands"]), 8)
+        self.assertEqual(summary["public_screens"]["v1-01"][1]["attempt"], actual[0])
+        self.guard.unlink()  # Offline audit uses the preserved receipt, never the original host.
+        self.launch.reset_mock()
+        self.revision_check.reset_mock()
+        state = self.state()
+        self.invoke()
+        self.assertEqual(state, self.state())
+        self.launch.assert_not_called()
+        self.revision_check.assert_not_called()
+
+    def test_missing_and_truncated_writes_require_a_matching_foreground_stop(self):
+        command = self.log(self.stop)
+        prefix = command.read_bytes()[:90]
+        for suffix in ("json", "out", "err"):
+            self.log(self.stop, suffix).unlink()
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.invoke(guard=self.guard)
+        command.write_bytes(prefix)
+        self.report(self.stop).write_bytes(self.report(self.first).read_bytes()[:50])
+        self.invoke(guard=self.guard)
+        self.launch.assert_not_called()
+        self.invoke("resume", self.guard)
+        self.assertEqual(command.read_bytes(), prefix)
+        self.invoke()
+
+    def test_truncated_success_duplicate_exit_or_diagnostics_are_not_guard_stops(self):
+        log = self.log(self.stop)
+        original = log.read_bytes()
+        for data in (original.replace(b'"exit": 1', b'"exit": 0').split(b'"stdout"')[0],
+                     original.replace(b'"exit": 1', b'"exit": 0, "exit": 1'), b'{"wrong": '):
+            log.write_bytes(data)
+            with self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+        log.write_bytes(original)
+        self.log(self.stop, "err").write_bytes(b"adapter error")
+        with self.assertRaisesRegex(ValueError, "diagnostics"):
+            self.invoke("resume", self.guard)
+        self.launch.assert_not_called()
+
+    def test_interruption_after_all_eight_never_reruns_or_overwrites_a_summary(self):
+        self.receipt(self.guard, end=time.time_ns())
+        self.invoke("resume", self.guard)
+        summary = self.output / "results.json"
+        original = summary.read_bytes()
+        self.launch.reset_mock()
+        late = self.root / "publish.run.json"
+        self.receipt(late, previous=self.guard)
+        summary.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.invoke()
+        with self.assertRaises(ValueError):
+            self.invoke("resume", self.guard)
+        self.invoke("resume", late)
+        self.assertEqual(summary.read_bytes(), original)
+        self.invoke("resume", late)
+        changed = pair.read_json(summary)
+        changed["public_screens"]["v1-01"][0]["meals"] = False  # False compares equal to 0 in Python.
+        self.write(summary, changed)
+        for mode, guard in (("audit", None), ("resume", late)):
+            with self.assertRaisesRegex(ValueError, "archived evidence changed"):
+                self.invoke(mode, guard)
+        self.assertIs(pair.read_json(summary)["public_screens"]["v1-01"][0]["meals"], False)
+        self.launch.assert_not_called()
+
+    def test_broken_success_and_unknown_outputs_never_trigger_retries(self):
+        bad = self.log(self.stop)
+        original = bad.read_bytes()
+        for name, data in (("exit", 0), ("env", {}), ("command", []), ("stdout", "0" * 64)):
+            self.write(bad, dict(json.loads(original), **{name: data}))
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+        bad.write_bytes(original)
+        for path, data in ((self.output / "extra.txt", b""), (self.log("v3-01-island-21419"), b""),
+                           (self.report(self.stop), self.report(self.first).read_bytes()),
+                           (self.output / "results.json", b"{}")):
+            path.write_bytes(data)
+            with self.subTest(file=path), self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+            path.unlink()
+        self.log(self.first, "out").write_bytes(b"")
+        with self.assertRaises(ValueError):
+            self.invoke("resume", self.guard)
+        self.assertFalse((self.output / "interruptions").exists())
+        self.launch.assert_not_called()
+
+    def test_reject_bad_schema_and_provenance_even_when_log_hashes_match(self):
+        path = self.report(self.first)
+        data = pair.read_json(path)
+        log = self.log(self.first)
+        for key, value in (("schema_version", True), ("schema", "wrong"), ("seed", 53047), ("policy_version", 11),
+                           ("checkpoint_sha256", "0" * 64), ("execution_backend", "cpu"), ("sensor_profile", "v3")):
+            self.write(path, dict(data, **{key: value}))
+            self.log(self.first, "out").write_bytes(path.read_bytes())
+            self.write(log, dict(pair.read_json(log), stdout=pair.sha256(path)))
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+        self.launch.assert_not_called()
+
+    def test_unrelated_or_stale_guard_source_and_input_changes_block_resume(self):
+        raw = pair.read_json(self.guard)
+        for change in (dict(exit_code=1), dict(cmd=raw["cmd"][:-1] + [str(self.archive)]),
+                       dict(cmd=raw["cmd"] + ["--first-seed", "11"]),
+                       dict(begin_ns=1, pending_ns=1, end_ns=100, elapsed_seconds=0)):
+            self.write(self.guard, dict(raw, **change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+        self.write(self.guard, raw)
+        self.revision_check.return_value = "f" * 40
+        with self.assertRaisesRegex(ValueError, "source does not match"):
+            self.invoke("resume", self.guard)
+        self.revision_check.return_value = self.revision
+        for path in (self.output / "screen-inputs.json", self.output / "bin" / f"{pair.EVALUATOR}.exe",
+                     self.archive / "frozen.json", self.checkpoint, Path(self.snapshots["v3-11"]["path"])):
+            saved = path.read_bytes()
+            path.write_bytes(b"{}")
+            with self.subTest(pin=path), self.assertRaises(ValueError):
+                self.invoke("resume", self.guard)
+            path.write_bytes(saved)
+        self.launch.assert_not_called()
+
+    def test_reject_aliases_instead_of_following_them(self):
+        alias = self.root / "other"
+        for path in (self.log(self.first), self.checkpoint, self.guard):
+            alias.hardlink_to(path)
+            with self.subTest(file=path), self.assertRaisesRegex(ValueError, "alias"):
+                self.invoke("resume", self.guard)
+            alias.unlink()
+        with self.assertRaisesRegex(ValueError, "traversal"):
+            pair.plain_path(self.output / "logs/../island")
+        self.launch.assert_not_called()
+
+    def test_second_interruption_and_tamper_detection(self):
+        self.receipt(self.guard, end=time.time_ns())
+        self.fail = True
+        with self.assertRaisesRegex(ValueError, "failed or changed"):
+            self.invoke("resume", self.guard)
+        self.fail = False
+        second = self.root / "resume.run.json"
+        self.receipt(second, previous=self.guard)
+        self.launch.reset_mock()
+        with self.assertRaises(ValueError):
+            self.invoke("resume", self.guard)
+        self.launch.assert_not_called()
+        self.invoke("resume", second)
+        self.assertEqual(Path(self.launch.call_args_list[0].args[0][-1]).stem, self.stop + "-attempt-03")
+        self.launch.reset_mock()
+        self.invoke()
+        for path in (self.output / "results.json", self.output / "interruptions" / f"{self.stop}.json",
+                     self.log(self.first), self.log(self.stop), self.log(self.stop + "-attempt-03")):
+            saved = path.read_bytes()
+            self.write(path, dict(json.loads(saved), extra=1))
+            with self.subTest(file=path), self.assertRaises(ValueError):
+                self.invoke()
+            path.write_bytes(saved)
+        self.launch.assert_not_called()
 
 
 def receipt(*, demonstrator=False, temperature=1.0):

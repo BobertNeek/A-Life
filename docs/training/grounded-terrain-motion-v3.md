@@ -89,7 +89,7 @@ The [Windows runner](../../scripts/run_sensor_feeding_pair.py) requires Python 3
 
 The `63a782e6` runner completed all 24 native cycles and four handoffs with binaries from `d77e87ef`. The first Island call failed before evaluation because the report path was inside its input checkpoint directory. The native output guard protects the whole checkpoint parent. All reports now go under `island/` outside the training lanes. The original failure log stays in the training archive.
 
-Run the repaired script from this checkout. Supply the clean original native checkout at `d77e87ef4e8b7c18a74a517a26fb050c117da58c` as `--source`. The first audit checks the training archive alone. The `screen` command repeats that verification before copying only the pinned evaluator into a separate new directory. The last audit reads both directories and executes no native tools.
+The detached run finished V1 policy 1 on 21419 before the foreground guard stopped its 53047 evaluation. Run the host checks from this checkout. For the GPU step use the same foreground guard and the clean native checkout at `d77e87ef4e8b7c18a74a517a26fb050c117da58c`. The first audit verifies the archive, the completed prefix and the guard stop. The final audit requires all eight verified results and their summary. Neither audit launches native code.
 
 ```powershell
 $env:TEMP = $env:TMP = 'E:\Dev\tmp'
@@ -97,13 +97,17 @@ $runs = 'D:\Qualia-Local-Lab-20261128\runs'
 $frozen = Join-Path $runs 'sensor-feeding-20261227-862741'
 $out = Join-Path $runs 'sensor-feeding-island-20261227-862741'
 $training = 'E:\Dev\tmp\qualia-sensor-feeding-d77e87ef-20261227'
+$stop = Join-Path $runs 'qualia-integration-20261226\sensor-feeding-104\screen-island-862741.run.json'
 py -3.14 -B -m unittest discover -s scripts -p test_sensor_feeding_pair.py -q
-py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $frozen
-py -3.14 -B scripts/run_sensor_feeding_pair.py screen --frozen $frozen --source $training --output $out
+py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $frozen --output $out --interruption $stop
+# Submit only this line through the local foreground guard, with a fresh guard receipt path.
+py -3.14 -B scripts/run_sensor_feeding_pair.py resume --frozen $frozen --output $out --source $training --interruption $stop
 py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $frozen --output $out
 ```
 
-The detached path accepts a fully frozen training journal with no screens or the exact first pre-dispatch rejection above. It cannot change seeds, substitute binaries, retry training or resume a partial screen directory. `screen-inputs.json` binds the assessment to the rechecked training files and command logs. For an ordinary completed study use `audit --output DIRECTORY`.
+The guard must record exit 75, the matching command and a time window covering the interrupted attempt. Keep each receipt at its original absolute path. After another stop supply the latest guard receipt to the prefix audit and resume commands. Recovery saves each receipt, the hashes of the original attempt files and the verified prefix under `interruptions/`. Retries append `-attempt-02`, `-attempt-03` and so on. A missing or truncated write can be preserved after a verified stop. A contradictory success, complete unverified report, unrelated file or changed summary blocks recovery. Final audit reconstructs the study using the two study directories alone.
+
+For a new detached assessment, `screen --frozen ARCHIVE --source CHECKOUT --output NEW_DIRECTORY` verifies the full training journal and copies only its pinned evaluator. It allows the exact first pre-dispatch rejection above. `screen-inputs.json` binds the assessment to the rechecked training files and command logs. Use `audit --frozen ARCHIVE` for training alone or `audit --output DIRECTORY` for an ordinary completed study.
 
 ### Fixed schedule and interpretation
 

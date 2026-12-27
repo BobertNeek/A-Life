@@ -2,6 +2,7 @@
 
 Plan and audit are read-only. Run trains and evaluates. Screen verifies an
 already frozen study and runs only its evaluator, in a separate new directory.
+Resume extends only a verified detached screen after a documented guard stop.
 """
 
 import argparse
@@ -22,6 +23,7 @@ from care_host import read_json, sha256
 from n2048_scoring import DEV_SEEDS, EAT_INTERACTION_PROTOCOL, SCREEN_TICKS, grade_island
 from run_mixed_care_serial import validate_feeding_food, validate_receipt
 from sensor_feeding_replay import inspect_cycle, require
+from sensor_screen_recovery import ScreenRecovery, check_archive, plain_path, read_journal
 
 
 PROFILES = {
@@ -233,6 +235,9 @@ def audit_checkpoint(directory, lane, trial, row, checkpoint, frontier, inspecti
 
 
 def screen(report, checkpoint, seed):
+    require(type(report["schema_version"]) is int and report["schema_version"] == 1
+            and type(report["seed"]) is int and type(report["policy_version"]) is int,
+            "unexpected Island schema or identity")
     grades = grade_island(report, checkpoint["sha256"], seed, SCREEN_TICKS)
     require(report["sensor_profile"] == checkpoint["profile"] and report["policy_version"] == checkpoint["policy"]
             and report["eat_interaction_protocol"] == EAT_INTERACTION_PROTOCOL, "wrong Island policy or protocol")
@@ -276,6 +281,11 @@ def training_revision(source, *, clean=False):
     return revision
 
 
+def require_lab_output(root):
+    require(os.name == "nt" and (root.drive.upper() == "D:" or root.is_relative_to(Path(r"E:\Dev"))),
+            "choose a local lab directory on D: or E:\\Dev")
+
+
 class Trial:
     """During audit replay the command journal without executing anything."""
 
@@ -287,8 +297,7 @@ class Trial:
         self.commands = set()
         programs = (EVALUATOR,) if frozen else PROGRAMS
         if self.live:
-            require(os.name == "nt" and (root.drive.upper() == "D:" or root.is_relative_to(Path(r"E:\Dev"))),
-                    "choose a new lab directory on D: or E:\\Dev")
+            require_lab_output(root)
             separate(root, binaries, source or Path.cwd())
             sources = [binaries / f"{name}.exe" for name in programs]
             require(all(p.is_file() for p in sources), "missing native care, handoff or evaluator binaries")
@@ -313,11 +322,13 @@ class Trial:
     def record(self, path, data):
         if self.live:
             path.parent.mkdir(parents=True, exist_ok=True)
+            plain_path(path.parent)
             with path.open("x", encoding="utf-8") as stream:
                 json.dump(data, stream, indent=2, allow_nan=False)
                 stream.write("\n")
         else:
-            require(read_json(path) == data, f"archived evidence changed at {path}")
+            require(json.dumps(read_journal(path), sort_keys=True, allow_nan=False)
+                    == json.dumps(data, sort_keys=True, allow_nan=False), f"archived evidence changed at {path}")
         self.files[path.relative_to(self.root).as_posix()] = sha256(path)
 
     def call(self, label, program, *arguments, overlap_rejection=False):
@@ -328,6 +339,14 @@ class Trial:
         command = [str(exe), *map(str, arguments)]
         out, err = base.with_suffix(".out"), base.with_suffix(".err")
         if self.live:
+            if program == EVALUATOR:
+                report = Path(arguments[-1])
+                plain_path(exe, directory=False)
+                plain_path(base.parent)
+                if os.path.lexists(report.parent):
+                    plain_path(report.parent)
+                require(not any(os.path.lexists(p) for p in (report, out, err, base.with_suffix(".json"))),
+                        "screen attempt already exists")
             started = time.monotonic()
             require(sha256(exe) == self.pins[program], "executable changed")
             with out.open("xb") as stdout, err.open("xb") as stderr:
@@ -336,9 +355,14 @@ class Trial:
             self.record(base.with_suffix(".json"), dict(command=command, sha256=self.pins[program], env=ENV,
                         seconds=time.monotonic() - started, exit=result.returncode, stdout=sha256(out), stderr=sha256(err)))
         record = base.with_suffix(".json")
-        log = read_json(record)
+        log = read_journal(record)
+        if program == EVALUATOR and not overlap_rejection:
+            require(set(log) == {"command", "sha256", "env", "exit", "seconds", "stdout", "stderr"},
+                    "unexpected screen command fields")
         require(log["command"] == command and log["env"] == ENV and log["sha256"] == self.pins[program]
-                and log["exit"] == (1 if overlap_rejection else 0)
+                and type(log["exit"]) is int and log["exit"] == (1 if overlap_rejection else 0)
+                and (overlap_rejection or (type(log["seconds"]) in (int, float)
+                                           and math.isfinite(log["seconds"]) and log["seconds"] >= 0))
                 and log["stdout"] == sha256(out) and log["stderr"] == sha256(err),
                 f"failed or changed command, see {err}")
         if overlap_rejection:
@@ -348,8 +372,9 @@ class Trial:
         self.commands.add(label)
         return out
 
-    def check_logs(self):
+    def check_logs(self, interrupted=()):
         expected = {f"{label}.{suffix}" for label in self.commands for suffix in ("json", "out", "err")}
+        expected.update(interrupted)
         require({p.name for p in (self.root / "logs").iterdir()} == expected, "unexpected or missing command logs")
 
 
@@ -425,7 +450,7 @@ def verify_unscreened(trial, snapshots):
     trial.check_logs()
 
 
-def public_screens(trial, plan, training, snapshots, *, archive=None):
+def public_screens(trial, plan, training, snapshots, *, archive=None, recovery=None):
     reports = trial.root / "island"
     inputs = [Path(cp["path"]).resolve().parent for cp in snapshots.values()]
     inputs.extend(trial.root / name for name in ("bin", *PROFILES))
@@ -433,39 +458,53 @@ def public_screens(trial, plan, training, snapshots, *, archive=None):
         inputs.append(archive)
     separate(reports, *inputs)
     require(not trial.live or not reports.exists(), "Island reports require a fresh directory")
+    for checkpoint in snapshots.values():
+        require(sha256(Path(checkpoint["path"])) == checkpoint["sha256"], "checkpoint changed before screen")
     results, adapter = {}, None
     for tag, checkpoint in snapshots.items():
         path = Path(checkpoint["path"])
-        require(sha256(path) == checkpoint["sha256"], "checkpoint changed before screen")
         results[tag] = []
         for seed in plan["public_seeds"]:
-            label = f"{tag}-island-{seed}"
+            job = label = f"{tag}-island-{seed}"
+            if recovery and not trial.live:
+                label = recovery.select(trial, job, lambda out: island_arguments(path, seed, out))
+                if label is None:  # Explicit read-only interruption preflight.
+                    return
             output = reports / f"{label}.json"
             separate(output, *inputs)
+            require(sha256(path) == checkpoint["sha256"], "checkpoint changed before screen")
             stdout = trial.call(label, EVALUATOR, *island_arguments(path, seed, output))
-            report = read_json(output)
-            require(read_json(stdout) == report and Path(report["checkpoint_path"]) == path,
+            report = read_journal(output) if recovery else read_json(output)
+            require(sha256(stdout) == sha256(output) and report["checkpoint_path"] == str(path),
                     "Island report differs from the executed screen")
             hardware = {k: v for k, v in report["hardware"].items() if k != "generation"}
             if adapter is None:
                 adapter = hardware
             require(hardware and hardware == adapter, "different Island adapters")
             results[tag].append(dict(report_sha256=sha256(output), **screen(report, checkpoint, seed)))
+            if job != label:
+                results[tag][-1]["attempt"] = label
             require(sha256(path) == checkpoint["sha256"], "screen changed Current")
-    trial.check_logs()
-    trial.record(trial.root / "results.json", dict(training=training, public_screens=results,
-                  hardware=adapter, scope="Public feeding diagnostics only. No promotion or qualification."))
+    trial.check_logs(recovery.old_logs if recovery else ())
+    summary = dict(training=training, public_screens=results, hardware=adapter,
+                   scope="Public feeding diagnostics only. No promotion or qualification.")
+    if recovery:
+        recovery.finish(trial, summary)
+    trial.record(trial.root / "results.json", summary)
 
 
 def experiment(trial, plan):
     public_screens(trial, plan, *training_evidence(trial, plan))
 
 
-def from_frozen(archive, output, source=None):
+def from_frozen(archive, output, source=None, *, resume=False, interruption=None):
+    require(not resume or (output and source and interruption), "missing screen recovery inputs")
+    check_archive(archive)
+    recovery = None
     if output:
         separate(output, archive)
         if source:
-            require(not output.exists(), "screen requires a new destination")
+            require(resume or not os.path.lexists(output), "screen requires a new destination")
             separate(source, archive, output)
     frozen = Trial(archive, None)
     plan = design(read_json(archive / "plan.json")["founder"])
@@ -475,34 +514,47 @@ def from_frozen(archive, output, source=None):
         print(f"Verified {len(training) * len(PROFILES)} training cycles and {len(snapshots)} frozen checkpoints "
               f"at {frozen.revision}. No screens executed.")
         return
-    trial = Trial(output, archive / "bin" if source else None, source, frozen=frozen)
-    public_screens(trial, plan, training, snapshots, archive=archive)
+    if resume:
+        require_lab_output(output)
+        require(training_revision(source, clean=True) == frozen.revision, "source does not match frozen training")
+    if resume or not source:
+        recovery = ScreenRecovery(output, archive, EVALUATOR, ENV, source=source, interruption=interruption)
+    trial = Trial(output, archive / "bin" if source and not resume else None, source, frozen=frozen)
+    public_screens(trial, plan, training, snapshots, archive=archive, recovery=recovery)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("plan", "run", "screen", "audit"))
+    parser.add_argument("mode", choices=("plan", "run", "screen", "resume", "audit"))
     parser.add_argument("--first-seed", type=int)
-    parser.add_argument("--source", type=Path, help="matching Git checkout, required clean for screen, defaults to cwd for run")
+    parser.add_argument("--source", type=Path, help="matching Git checkout, required clean for screen or resume")
     parser.add_argument("--bin-dir", type=Path, help="four owned native .exe files, copied before running")
-    parser.add_argument("--frozen", type=Path, help="read-only training archive for screen or audit")
-    parser.add_argument("--output", type=Path, help="new for run or screen, existing for read-only audit")
+    parser.add_argument("--frozen", type=Path, help="read-only training archive for screen, resume or audit")
+    parser.add_argument("--output", type=Path, help="new for run or screen, existing for resume or audit")
+    parser.add_argument("--interruption", type=Path, help="guard .run.json for resume or read-only prefix audit")
     args = parser.parse_args(argv)
     if args.mode != "plan" and sys.version_info < (3, 14):
         parser.error("use Python 3.14 or newer for the standard-library Zstandard reader")
     if (args.mode == "run") != bool(args.bin_dir):
         parser.error("only run takes --bin-dir and it is required")
-    if args.source and args.mode not in ("run", "screen"):
-        parser.error("--source is only valid for run or screen")
-    if args.mode in ("audit", "screen") and args.first_seed is not None:
+    if args.source and args.mode not in ("run", "screen", "resume"):
+        parser.error("--source is only valid for run, screen or resume")
+    if args.mode in ("audit", "screen", "resume") and args.first_seed is not None:
         parser.error("archived training fixes all seeds")
-    if args.mode == "screen" and not (args.frozen and args.output and args.source):
-        parser.error("screen requires --frozen, --output and --source")
+    if args.mode in ("screen", "resume") and not (args.frozen and args.output and args.source):
+        parser.error("screen and resume require --frozen, --output and --source")
+    if args.mode == "resume" and not args.interruption:
+        parser.error("resume requires --interruption from the foreground guard")
+    if args.interruption and not (args.mode in ("resume", "audit") and args.output and args.frozen):
+        parser.error("--interruption is only valid for a detached resume or prefix audit")
     if args.frozen:
-        if args.mode not in ("screen", "audit"):
-            parser.error("--frozen is only valid for screen or audit")
-        return from_frozen(args.frozen.resolve(strict=True), args.output and args.output.resolve(),
-                           args.source and args.source.resolve(strict=True))
+        if args.mode not in ("screen", "resume", "audit"):
+            parser.error("--frozen is only valid for screen, resume or audit")
+        if args.mode == "screen":
+            plain_path(args.output.parent)
+        output = args.output and (args.output.absolute() if args.mode == "screen" else plain_path(args.output))
+        return from_frozen(plain_path(args.frozen), output, args.source and plain_path(args.source),
+                           resume=args.mode == "resume", interruption=args.interruption)
     if args.mode != "plan" and not args.output:
         parser.error("run or ordinary audit requires --output")
     seed = args.first_seed if args.first_seed is not None else 862701
