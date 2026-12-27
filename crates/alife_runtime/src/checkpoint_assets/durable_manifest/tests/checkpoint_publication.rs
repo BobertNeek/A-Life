@@ -41,6 +41,59 @@ fn checkpoint_cas_keeps_ordinary_validation_retry_and_rollback() {
 }
 
 #[test]
+fn restored_retirement_requires_the_selected_generation_and_a_nonempty_verified_tail() {
+    let (root, durable, first) = publication_fixture("checkpoint-retirement");
+    let empty = GpuSleepTransactionJournalV2::empty(&first).unwrap();
+    let newer = durable.publish_sleep_transaction_journal_profiled(&first, &empty, false).unwrap().published;
+    let prior = fs::read(durable.save_path()).unwrap();
+    let pending = Some((1, empty.journal_digest));
+    let edit = current_authority_save("checkpoint-retirement-edit");
+    for replacement in [&first.save, &edit] {
+        assert!(matches!(
+            durable.compare_and_swap_checkpoint_with_restore(&first.digest, replacement, pending),
+            Err(GameAppShellError::GpuCheckpointManifestConflict { .. })
+        ));
+        for missing in [pending, Some((0, empty.journal_digest))] {
+            assert!(durable.compare_and_swap_checkpoint_with_restore(&newer.digest, replacement, missing).is_err());
+        }
+    }
+    assert_eq!(fs::read(durable.save_path()).unwrap(), prior);
+    // Ordinary idempotent retries still return the actual head, without
+    // rewriting it or acquiring authority over a rollback journal.
+    let (outcome, retry) = durable.compare_and_swap_loaded_for_checkpoint(&first.digest, &newer.save).unwrap().unwrap();
+    assert!(matches!(outcome, GpuSaveManifestCasOutcome::AlreadyApplied { .. }));
+    assert_eq!(retry, newer);
+    assert_eq!(durable.load().unwrap(), newer);
+    alife_storage::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn journal_commit_reuses_the_checkpoint_guard_through_reopen_and_rollback() {
+    let (root, durable, first) = publication_fixture("checkpoint-guarded-retirement");
+    let contender = OpenOptions::new().read(true).write(true).open(root.join(PUBLISH_LOCK)).unwrap();
+    let guard = lock_cas(durable.save_path()).unwrap();
+    let current = durable.load().unwrap();
+    let empty = GpuSleepTransactionJournalV2::empty(&current).unwrap();
+    let commit = || durable.publish_validated_journal_under_lock(&guard, &current, &empty, false, Default::default());
+    set_authority_test_failure(AuthorityTestFailureStage::Reopen);
+    assert!(matches!(
+        commit(),
+        Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation { rollback_verified: true, .. })
+    ));
+    assert!(contender.try_lock().is_err());
+    assert_eq!(durable.load().unwrap(), first);
+    let retired = commit().unwrap().published;
+    assert!(contender.try_lock().is_err());
+    assert_eq!(retired.authority_generation(), Some(2));
+    assert_eq!(retired.authority.generation().unwrap().save, first.authority.generation().unwrap().save);
+    assert_eq!(retired, durable.load().unwrap());
+    drop(guard);
+    contender.try_lock().unwrap();
+    drop(contender);
+    alife_storage::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn checkpoint_completion_rejects_damage_newer_journals_and_uncommitted_copies() {
     let (root, durable, first) = publication_fixture("checkpoint-guard");
     let journal = GpuSleepTransactionJournalV2::empty(&first).unwrap();

@@ -208,6 +208,7 @@ fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     let journal = manifest.load_sleep_transaction_journal(&base).unwrap();
     assert_eq!(journal.entries.len(), 1);
     assert_eq!(journal.entries[0].source, completed);
+    check_legacy_retirement(&session, &base, &journal);
     let mut restored = session.load(&runtime, &base);
     drop(runtime);
     drain(&mut restored);
@@ -222,6 +223,65 @@ fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     restored.tick().unwrap();
     assert_eq!(restored.last_memory_compaction_receipts().len(), 1);
     drain(&mut restored);
+
+    // This second restore starts from the just-captured paused bytes. The
+    // only change to publish is retirement of the previous run's commit edge.
+    let (_, selected) = session.head();
+    assert_eq!(manifest.published_journal_len(&selected).unwrap(), 1);
+    let mut unchanged = session.load(&restored, &selected);
+    drop(restored);
+    drain(&mut unchanged);
+    session.blocked_save(&mut unchanged, |_| {});
+    let retired = session.save(&mut unchanged);
+    assert_eq!(retired.digest.as_str(), selected.digest.as_str());
+    assert_eq!(retired.authority_generation(), selected.authority_generation().map(|g| g + 1));
+    assert!(manifest.load_sleep_transaction_journal(&retired).unwrap().entries.is_empty());
+    // Any later lock denial on this exact destination can affect recency
+    // only. The verified publication already includes the empty journal.
+    let lock = session.lock();
+    let warning = manifest.complete_manual_save_for_checkpoint(manifest.save_path(), &retired).unwrap().unwrap();
+    assert_eq!(warning.raw_os_error(), Some(32));
+    drop(lock);
+    assert_eq!(session.save(&mut unchanged), retired);
+}
+
+fn check_legacy_retirement(session: &Session, base: &GpuLoadedSaveManifest, journal: &GpuSleepTransactionJournalV2) {
+    let path = session.root.join("legacy.json");
+    let sidecar = session.root.join(".legacy.json.sleep-journal-v2.json");
+    let bytes = serde_json::to_vec_pretty(&base.save).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::write(&sidecar, serde_json::to_vec(journal).unwrap()).unwrap();
+    let (legacy, loaded) = GpuDurableSaveManifest::open_loaded(&path, &session.launch.asset_root).unwrap();
+    let original = legacy.load_sleep_transaction_journal(&loaded).unwrap();
+    let identity = Some((original.entries.len(), original.journal_digest));
+    let edge = &original.entries[0];
+    let later = GpuSleepTransactionJournalEntryV2::try_new(
+        edge.organism_id,
+        Tick::new(edge.transition_tick.raw() + 1),
+        edge.source,
+        edge.target,
+    )
+    .unwrap();
+    let other = GpuSleepTransactionJournalV2::try_new(
+        original.exact_base_manifest_digest.clone(),
+        original.exact_base_checkpoint_tick,
+        vec![later],
+    )
+    .unwrap();
+    fs::write(&sidecar, serde_json::to_vec(&other).unwrap()).unwrap();
+    let mut edited = loaded.save.clone();
+    edited.save_id = "legacy-edit".into();
+    for candidate in [&loaded.save, &edited] {
+        assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, candidate, identity).is_err());
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(legacy.load_sleep_transaction_journal(&loaded).unwrap(), other);
+    fs::write(sidecar, serde_json::to_vec(&original).unwrap()).unwrap();
+    let (_, promoted) =
+        legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, &loaded.save, identity).unwrap().unwrap();
+    assert_eq!(promoted.authority_generation(), Some(1));
+    assert!(promoted.same_exact_save(&loaded));
+    assert!(legacy.load_sleep_transaction_journal(&promoted).unwrap().entries.is_empty());
 }
 
 #[test]

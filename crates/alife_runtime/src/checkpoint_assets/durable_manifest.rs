@@ -1069,16 +1069,30 @@ impl GpuDurableSaveManifest {
                 actual: actual_digest.as_str().to_string(),
             });
         }
-        let prior = base.authority.generation();
-        if let Some(prior) = prior {
+        if let Some(prior) = base.authority.generation() {
             // Recheck the previous journal under the publication lock. A copy
             // read by a worker before that lock may since have been damaged.
             self.read_authority_journal(prior, &base.exact)?;
-        }
-        let encoded = if prior.is_none() {
+        } else {
             // A direct save has no immutable artifact yet. Check the actual
             // legacy payload before promoting it on the first journal write.
             bail_if!(self.load()?.save != base.save, ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.publish_validated_journal_under_lock(&guard, base, journal, measure, timing)
+    }
+
+    // The caller validated the base and its prior journal under this guard.
+    // Reuse that single lock through pointer validation and any rollback.
+    fn publish_validated_journal_under_lock(
+        &self,
+        _guard: &PublicationGuard,
+        base: &GpuLoadedSaveManifest,
+        journal: &GpuSleepTransactionJournalV2,
+        measure: bool,
+        mut timing: GpuSleepJournalPublicationTiming,
+    ) -> Result<GpuSleepJournalPublicationReceipt, GameAppShellError> {
+        let prior = base.authority.generation();
+        let encoded = if prior.is_none() {
             Some(timed(measure, &mut timing.save_encode_wall_ns, || EncodedArtifact::new(&base.save))?)
         } else {
             None
@@ -1101,7 +1115,6 @@ impl GpuDurableSaveManifest {
             _reader: crate::epoch_readers::Lease::from_save(&self.asset_root, &reopened.save),
             ..reopened
         };
-        drop(guard);
         Ok(GpuSleepJournalPublicationReceipt { published: reopened, timing })
     }
 
@@ -1527,8 +1540,8 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         let encoded = self.encode_replacement(replacement)?;
-        let _guard = lock_cas(&self.save_path)?;
-        self.compare_and_swap_under_lock(expected, replacement, encoded)
+        let guard = lock_cas(&self.save_path)?;
+        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, None)
     }
 
     /// The checkpoint worker may defer a capture only when opening the stable
@@ -1539,15 +1552,31 @@ impl GpuDurableSaveManifest {
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
     ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
+        self.compare_and_swap_checkpoint_with_restore(expected, replacement, None)
+    }
+
+    /// A restored checkpoint can still own a discarded sleep journal. Its
+    /// verified (entry count, digest) authorizes retirement only on that exact
+    /// generation, including when the new save content is byte-identical.
+    pub fn compare_and_swap_checkpoint_with_restore(
+        &self,
+        expected: &GpuSaveManifestDigest,
+        replacement: &PortableSaveFile,
+        restored_journal: Option<(usize, [u64; 4])>,
+    ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
         let encoded = self.encode_replacement(replacement)?;
-        let _guard = match acquire_publication_lock(&self.save_path)? {
+        let guard = match acquire_publication_lock(&self.save_path)? {
             PublicationLock::Held(guard) => guard,
             PublicationLock::Contended(_) => {
                 let prior = self.load()?;
                 expected.verify_current(&prior.digest)?;
                 // Also verify a legacy direct save's unbound journal. A v1
                 // authority already checked the journal during load.
-                self.published_journal_len(&prior)?;
+                if let Some(identity) = restored_journal {
+                    self.verify_restored_journal(&prior, identity)?;
+                } else {
+                    self.published_journal_len(&prior)?;
+                }
                 // No lock was acquired. A writer may have replaced the head
                 // during cold verification, even with the same save content.
                 let (head, _) = self.load_current_manifest_identity()?;
@@ -1555,7 +1584,21 @@ impl GpuDurableSaveManifest {
                 return Ok(None);
             }
         };
-        self.compare_and_swap_under_lock(expected, replacement, encoded).map(Some)
+        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, restored_journal).map(Some)
+    }
+
+    fn verify_restored_journal(
+        &self,
+        current: &GpuLoadedSaveManifest,
+        (count, digest): (usize, [u64; 4]),
+    ) -> Result<(), GameAppShellError> {
+        // Legacy direct saves have no journal identity in their CAS token.
+        let journal = self.load_sleep_transaction_journal(current)?;
+        bail_if!(
+            count == 0 || journal.entries.len() != count || journal.journal_digest != digest,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        Ok(())
     }
 
     fn encode_replacement(&self, replacement: &PortableSaveFile) -> Result<EncodedArtifact, GameAppShellError> {
@@ -1565,19 +1608,35 @@ impl GpuDurableSaveManifest {
 
     fn compare_and_swap_under_lock(
         &self,
+        guard: &PublicationGuard,
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
         encoded: EncodedArtifact,
+        restored_journal: Option<(usize, [u64; 4])>,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         let current = self.load()?;
-        if current.digest.save_content == encoded.digest {
+        let identical = current.digest.save_content == encoded.digest;
+        // Content equality is enough for an ordinary idempotent retry. A
+        // pending retirement must never adopt or edit another writer's head.
+        if identical && restored_journal.is_none() {
             return Ok((
                 GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest.clone() },
                 current,
             ));
         }
         expected.verify_current(&current.digest)?;
-        let published = self.publish_replacement_under_lock(replacement, encoded, current.authority)?;
+        if let Some(identity) = restored_journal {
+            self.verify_restored_journal(&current, identity)?;
+        }
+        let published = if identical {
+            // The exact save is unchanged, but the verified tail is not a
+            // no-op. Publish only the empty journal, reusing the save artifact.
+            bail_if!(current.save != *replacement, ScaffoldContractError::ConsolidationGenerationMismatch);
+            let empty = GpuSleepTransactionJournalV2::empty(&current)?;
+            self.publish_validated_journal_under_lock(guard, &current, &empty, false, Default::default())?.published
+        } else {
+            self.publish_replacement_under_lock(replacement, encoded, current.authority)?
+        };
         Ok((GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest.clone() }, published))
     }
 }

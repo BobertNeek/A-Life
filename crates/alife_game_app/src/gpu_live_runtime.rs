@@ -2494,41 +2494,14 @@ impl GpuLiveCheckpointDurability {
         Self::durable_reference_for(replacement, digest.as_str())
     }
 
-    fn retire_restored_journal(
-        &self,
-        published: GpuLoadedSaveManifest,
-    ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        if self.pending_restore.rolled_back_journal.is_none() {
-            return Ok(published);
-        }
-        if published.digest != self.published.digest {
-            // A real replacement has new content and an empty journal. An
-            // AlreadyApplied result can instead belong to a competing writer.
-            if published.digest.as_str() == self.published.digest.as_str()
-                || self.durable_manifest.published_journal_len(&published)? != 0
-            {
-                return Err(alife_runtime::GpuRuntimeError::GpuCheckpointManifestConflict {
-                    expected: self.published.digest.as_str().to_owned(),
-                    actual: published.digest.as_str().to_owned(),
-                }
-                .into());
-            }
-            return Ok(published);
-        }
-        // The explicit save matched the original content byte for byte.
-        // Retire the verified rollback tail using the original full CAS token.
-        self.verified_sleep_journal()?;
-        let empty = GpuSleepTransactionJournalV2::empty(&self.published)?;
-        Ok(self.durable_manifest.publish_sleep_transaction_journal_profiled(&self.published, &empty, false)?.published)
-    }
-
     fn publish(&mut self, replacement: PortableSaveFile) -> Result<Option<DurableGpuCheckpointRef>, GameAppShellError> {
-        // Legacy direct manifests do not bind their journal in the CAS token.
-        if self.pending_restore.rolled_back_journal.is_some() && self.published.authority_generation().is_none() {
-            self.verified_sleep_journal()?;
-        }
-        let Some((_, published)) =
-            self.durable_manifest.compare_and_swap_loaded_for_checkpoint(&self.published.digest, &replacement)?
+        let restored_journal =
+            self.pending_restore.rolled_back_journal.map(|digest| (self.sleep_journal_entry_count, digest));
+        let Some((_, published)) = self.durable_manifest.compare_and_swap_checkpoint_with_restore(
+            &self.published.digest,
+            &replacement,
+            restored_journal,
+        )?
         else {
             // Only the lock operation can return None. Reconcile the physical
             // generation (including a restored journal) on the worker. A legacy
@@ -2550,7 +2523,6 @@ impl GpuLiveCheckpointDurability {
                 message: "published GPU checkpoint save differs from its validated replacement".to_string(),
             });
         }
-        let published = self.retire_restored_journal(published)?;
         let count = self.durable_manifest.published_journal_len(&published)?;
         self.published = published;
         self.sleep_journal_entry_count = count;
