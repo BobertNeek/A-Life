@@ -3,17 +3,14 @@ use super::classical_soundtrack::{self, SoundtrackMood, SOUNDTRACK_SAMPLE_RATE_H
 use crate::player_settings::{AudioSettings, DynamicRangeMode};
 use bevy::{
     asset::{Asset, Assets},
-    audio::{
-        AddAudioSource, AudioPlayer, AudioSink, AudioSinkPlayback, Decodable, GlobalVolume, PlaybackSettings, Source,
-        Volume,
-    },
+    audio::{AddAudioSource, AudioPlayer, AudioSink, Decodable, GlobalVolume, PlaybackSettings, Source, Volume},
     ecs::prelude::{Commands, Component, Query, Res, ResMut, Resource, With},
     prelude::{App, IntoScheduleConfigs, Startup, Time, TypePath, Update},
     window::{PrimaryWindow, Window},
 };
 use std::f32::consts::TAU;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::Duration;
@@ -136,6 +133,26 @@ fn shape_dynamic_range(sample: f32, mode: u8) -> f32 {
     }
 }
 
+// Rodio samples sink volume every 5 ms. At 44.1 kHz that is an odd number
+// of interleaved samples, so a fade can change gain halfway through a frame.
+// Share the bus gain with the decoder and apply it once to both channels.
+#[derive(Component, Clone)]
+pub(crate) struct ProceduralGain(Arc<AtomicU32>);
+
+impl ProceduralGain {
+    fn new(gain: f32) -> Self {
+        Self(Arc::new(AtomicU32::new(gain.to_bits())))
+    }
+
+    fn set(&self, gain: f32) {
+        self.0.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
 #[derive(Asset, TypePath, Clone)]
 pub(crate) struct ProceduralSound {
     pub samples: Arc<[f32]>,
@@ -143,6 +160,7 @@ pub(crate) struct ProceduralSound {
     pub channels: u16,
     pub looping: bool,
     pub atomics: AudioMixAtomics,
+    gain: ProceduralGain,
 }
 
 impl Decodable for ProceduralSound {
@@ -155,6 +173,7 @@ impl Decodable for ProceduralSound {
             channels: self.channels,
             looping: self.looping,
             atomics: self.atomics.clone(),
+            gain: self.gain.clone(),
             pending_right: None,
         }
     }
@@ -167,6 +186,7 @@ pub(crate) struct ProceduralSource {
     channels: u16,
     looping: bool,
     atomics: AudioMixAtomics,
+    gain: ProceduralGain,
     pending_right: Option<f32>,
 }
 
@@ -194,8 +214,9 @@ impl Iterator for ProceduralSource {
             self.atomics.mono.load(Ordering::Relaxed),
             self.atomics.dynamic_range_mode.load(Ordering::Relaxed),
         );
-        self.pending_right = Some(or);
-        Some(ol)
+        let gain = self.gain.get();
+        self.pending_right = Some(or * gain);
+        Some(ol * gain)
     }
 }
 
@@ -368,7 +389,9 @@ fn spawn_ambient_and_music_loops(
     let audio = settings.as_deref().map_or(&default_audio, |s| &s.live_preview().audio);
     atomics.apply_settings(audio);
     let focused = windows.iter().next().is_none_or(|w| w.focused);
+    let gain = ProceduralGain::new(effective_bus_gain(audio, AudioBus::Ambient, focused));
     let ambient = sounds.add(ProceduralSound {
+        gain: gain.clone(),
         samples: synthesize_ambient_loop(),
         sample_rate: SAMPLE_RATE_HZ,
         channels: CHANNELS,
@@ -380,7 +403,8 @@ fn spawn_ambient_and_music_loops(
         AudioPlayer(ambient),
         // The decoder rewinds the existing Arc and reads the live mix on every
         // pass. Rodio's repeat_infinite would buffer an already infinite stream.
-        PlaybackSettings::ONCE.with_volume(Volume::Linear(effective_bus_gain(audio, AudioBus::Ambient, focused))),
+        gain,
+        PlaybackSettings::ONCE,
     ));
     let (tx, rx) = mpsc::channel();
     if let Ok(mut g) = loader.rx.lock() {
@@ -407,7 +431,9 @@ fn poll_soundtrack_tracks(
     loop {
         match rx.try_recv() {
             Ok((mood, samples)) => {
+                let gain = ProceduralGain::new(0.0);
                 let handle = sounds.add(ProceduralSound {
+                    gain: gain.clone(),
                     samples,
                     sample_rate: SOUNDTRACK_SAMPLE_RATE_HZ,
                     channels: CHANNELS,
@@ -418,7 +444,8 @@ fn poll_soundtrack_tracks(
                     AudioBus::Music,
                     SoundtrackTrack { mood, blend: 0.0 },
                     AudioPlayer(handle),
-                    PlaybackSettings::ONCE.with_volume(Volume::Linear(0.0)),
+                    gain,
+                    PlaybackSettings::ONCE,
                 ));
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -444,7 +471,7 @@ pub(crate) fn sync_audio_buses(
     >,
     #[cfg(feature = "gpu-runtime")] committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut global_volume: Option<ResMut<GlobalVolume>>,
-    mut sinks: Query<(&AudioBus, Option<&mut SoundtrackTrack>, &mut AudioSink)>,
+    mut sinks: Query<(&AudioBus, Option<&mut SoundtrackTrack>, &ProceduralGain), With<AudioSink>>,
 ) {
     let default_audio = AudioSettings::default();
     let audio = settings.as_deref().map_or(&default_audio, |s| &s.live_preview().audio);
@@ -462,7 +489,7 @@ pub(crate) fn sync_audio_buses(
     let climate = None;
     let active_mood = SoundtrackMood::from_climate(climate);
     let fade = 1.0 - (-0.45 * time.as_deref().map_or(0.016, |t| t.delta_secs()).min(0.25)).exp();
-    for (bus, soundtrack, mut sink) in &mut sinks {
+    for (bus, soundtrack, level) in &mut sinks {
         let base = effective_bus_gain(audio, *bus, focused);
         let gain = if let Some(mut track) = soundtrack {
             let target = if track.mood == active_mood { 1.0 } else { 0.0 };
@@ -474,7 +501,7 @@ pub(crate) fn sync_audio_buses(
         } else {
             base
         };
-        sink.set_volume(Volume::Linear(gain));
+        level.set(gain);
     }
 }
 
@@ -507,15 +534,37 @@ pub(crate) fn dispatch_audio_events(
         if gain <= 0.0005 {
             continue;
         }
+        let gain = ProceduralGain::new(gain);
         let handle = sounds.add(ProceduralSound {
+            gain: gain.clone(),
             samples: synthesize_cue(cue, audio.spatial_audio),
             sample_rate: SAMPLE_RATE_HZ,
             channels: CHANNELS,
             looping: false,
             atomics: atomics.clone(),
         });
-        commands.spawn((cue, bus, AudioPlayer(handle), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(gain))));
+        commands.spawn((cue, bus, AudioPlayer(handle), gain, PlaybackSettings::DESPAWN));
     }
+}
+
+#[test]
+fn gain_changes_only_between_stereo_frames() {
+    let gain = ProceduralGain::new(0.5);
+    let sound = ProceduralSound {
+        samples: Arc::from([0.5, 0.25, 0.5, 0.25]),
+        sample_rate: SAMPLE_RATE_HZ,
+        channels: CHANNELS,
+        looping: false,
+        atomics: AudioMixAtomics::default(),
+        gain: gain.clone(),
+    };
+    let mut source = sound.decoder();
+    assert_eq!(source.next(), Some(0.25));
+    gain.set(0.25);
+    assert_eq!(source.next(), Some(0.125));
+    assert_eq!(source.next(), Some(0.125));
+    assert_eq!(source.next(), Some(0.0625));
+    assert_eq!(source.next(), None);
 }
 
 #[cfg(test)]

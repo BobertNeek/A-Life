@@ -110,12 +110,12 @@ fn spatial_placement_and_live_mono_reach_the_correct_channels() {
     advance(&mut app, &mut tape, 50);
     let tail = tape.pcm.len();
     advance(&mut app, &mut tape, 300);
-    assert!(tape.pcm[tail..].chunks_exact(2).all(|lr| (lr[0] - lr[1]).abs() < 1e-6));
+    assert!(tape.pcm[tail..].as_chunks::<2>().0.iter().all(|lr| (lr[0] - lr[1]).abs() < 1e-6));
     let from = tape.pcm.len();
     call(&mut app, 4.);
     play(&mut app, AudioCue::CareToy);
     advance(&mut app, &mut tape, 400);
-    assert!(tape.pcm[from..].chunks_exact(2).all(|lr| lr[0] == lr[1]));
+    assert!(tape.pcm[from..].as_chunks::<2>().0.iter().all(|lr| lr[0] == lr[1]));
     assert_eq!(tape.starts.len(), 8);
     assert!(tape.starts[..6].iter().all(|s| s.spatial));
     assert!(tape.starts[6..].iter().all(|s| !s.spatial));
@@ -213,16 +213,16 @@ fn ambient_and_music_are_not_buffered_twice_and_survive_a_loop_boundary() {
     }
     let world = app.world_mut();
     let playing = world
-        .query::<(&AudioBus, &AudioSink)>()
+        .query::<(&AudioBus, &AudioSink, &sanctuary_audio::ProceduralGain)>()
         .iter(world)
-        .filter(|(_, sink)| !sink.empty() && sink.volume().to_linear() > 0.)
+        .filter(|(_, sink, level)| !sink.empty() && level.get() > 0.)
         .count();
     assert_eq!(playing, 2, "ambient bed and the current climate movement should both be playing");
     app.world_mut().resource_mut::<PlayerSettingsState>().draft.audio.mono_audio = true;
     advance(&mut app, &mut tape, 100);
     let from = tape.pcm.len();
     advance(&mut app, &mut tape, 200);
-    assert!(tape.pcm[from..].chunks_exact(2).all(|lr| (lr[0] - lr[1]).abs() < 1e-6));
+    assert!(tape.pcm[from..].as_chunks::<2>().0.iter().all(|lr| (lr[0] - lr[1]).abs() < 1e-6));
     assert!(rms(&tape.pcm[from..])[0] > 0.001);
     tape.finish("ambience");
 }

@@ -73,11 +73,12 @@ impl Recorder {
             Option<&Track>,
             Option<&AudioBus>,
             Option<&AudioCue>,
+            Option<&sanctuary_audio::ProceduralGain>,
         ), (Without<AudioSink>, Without<SpatialAudioSink>)>();
         let sources = world.resource::<Assets<T>>();
         let queued: Vec<_> = query
             .iter(world)
-            .map(|(e, player, settings, transform, track, bus, cue)| {
+            .map(|(e, player, settings, transform, track, bus, cue, level)| {
                 let source = sources.get(&player.0).expect("player asset must exist at playback");
                 let position = transform.map(GlobalTransform::translation);
                 if matches!(settings.mode, PlaybackMode::Despawn) {
@@ -88,7 +89,7 @@ impl Recorder {
                         bus: bus.copied(),
                         position,
                         speed: settings.speed,
-                        gain: (settings.volume * global).to_linear(),
+                        gain: (settings.volume * global).to_linear() * level.map_or(1., |v| v.get()),
                         spatial: settings.spatial,
                     });
                 }
@@ -167,7 +168,7 @@ impl Recorder {
 }
 
 pub(super) fn rms(pcm: &[f32]) -> [f64; 2] {
-    assert!(!pcm.is_empty() && pcm.len() % 2 == 0);
+    assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
     [0, 1].map(|channel| {
         let energy: f64 = pcm.iter().skip(channel).step_by(2).map(|x| f64::from(*x).powi(2)).sum();
         (energy / (pcm.len() / 2) as f64).sqrt()

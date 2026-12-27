@@ -36,7 +36,10 @@ impl Iterator for Decoder {
 }
 impl Source for Decoder {
     fn current_span_len(&self) -> Option<usize> {
-        Some(self.samples.len() - self.offset)
+        // Fixed format. Rodio's spatial mixer forwards the mono span length
+        // after expanding it to stereo, which can split a frame at a span reset.
+        // Let next() signal the end and total_duration() report its duration.
+        None
     }
     fn channels(&self) -> std::num::NonZeroU16 {
         std::num::NonZeroU16::MIN
