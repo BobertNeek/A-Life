@@ -566,7 +566,7 @@ pub(crate) fn admit_staged_new_game(
         }
         Ok(CanonicalNewGameLaunchResult {
             runtime,
-            exact_save: final_loaded.save,
+            exact_save: final_loaded.into_save(),
             save_path: final_save_path.clone(),
             asset_root: asset_root.clone(),
             receipt: staged.receipt,

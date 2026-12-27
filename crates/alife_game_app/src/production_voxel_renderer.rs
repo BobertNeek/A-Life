@@ -1774,7 +1774,7 @@ fn apply_production_runtime_load(world: &mut World) {
                 &current_ux.ui_settings_path,
                 &save_path,
             )?;
-            Some((launch, archive, loaded.save.config))
+            Some((launch, archive, loaded.save.config.clone()))
         } else {
             None
         };
