@@ -1,7 +1,10 @@
 //! Offboard observations only. World positions and food classification are
 //! descriptive. Nothing here is passed to perception, recall or selection.
 use super::{check, LiveBrainTickSummary, Result, Runtime};
-use alife_core::{ExperiencePatch, MotorChannel, OrganismId, PhysicalContactKind, SleepPhase, Vec3f};
+use alife_core::{
+    experience::ChannelPhysicalOutcome, ChannelCommand, ExperiencePatch, MotorChannel, OrganismId, PhysicalContactKind,
+    SleepPhase, Vec3f,
+};
 use alife_world::{
     ActionPhase, FoodStage, FoodVariety, HeadlessActionIds as Id, HeadlessWorld, WorldObjectKind, WorldOrganismRecord,
 };
@@ -48,6 +51,43 @@ fn distance(a: Vec3f, b: Vec3f) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
 }
 
+// Descriptive subsets of a physical outcome, never recall eligibility.
+// A multi-command step may also have contacted an entity.
+#[derive(Default)]
+struct ForwardObservation {
+    blocked: bool,
+    multi_channel: bool,
+    with_entity: bool,
+    single_no_entity: bool,
+}
+
+fn forward_observation(
+    commands: &[ChannelCommand],
+    locomotion: Option<&ChannelPhysicalOutcome>,
+    outcomes: usize,
+) -> ForwardObservation {
+    let Some(c) = locomotion.filter(|c| {
+        c.channel == MotorChannel::Locomotion
+            && c.execution_evidence
+                .is_some_and(|e| !e.succeeded && e.primitive == Id::STEP_FORWARD && e.command_target.is_none())
+            && c.physical.contact == PhysicalContactKind::Blocked
+            && c.physical.displacement == Vec3f::ZERO
+    }) else {
+        return ForwardObservation::default();
+    };
+    let with_entity = c.physical.target_entity.is_some();
+    let single_no_entity = !with_entity
+        && outcomes == 1
+        && matches!(commands, [request] if request.channel == MotorChannel::Locomotion
+            && request.primitive == Id::STEP_FORWARD && request.target.is_none());
+    ForwardObservation {
+        blocked: true,
+        multi_channel: commands.len() > 1 || outcomes > 1,
+        with_entity,
+        single_no_entity,
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Margins {
     samples: u64,
@@ -70,7 +110,7 @@ struct Prefix {
     decisions: u64,
     forward_offered: u64,
     forward_tracked: u64,
-    forward_recalled_execution: u64,
+    terrain_probe_records: u64,
     forward_support_samples: u64,
     forward_support_positive: u64,
     peak_forward_support: Option<f64>,
@@ -90,7 +130,7 @@ impl Prefix {
         let step = &row["forward"];
         self.forward_offered += u64::from(!step.is_null());
         self.forward_tracked += u64::from(!step["tracked"].is_null());
-        self.forward_recalled_execution += u64::from(!step["recalled_execution"].is_null());
+        self.terrain_probe_records += u64::from(!row["terrain_recall_probe"].is_null());
         if let Some(support) = step["support"].as_f64() {
             self.forward_support_samples += 1;
             self.forward_support_positive += u64::from(support > 0.);
@@ -115,9 +155,11 @@ impl Prefix {
 #[derive(Default, Serialize)]
 struct Life {
     first_tick: u64,
+    hatched_during_sample: bool,
     initial: Option<Body>,
     last_alive: Option<Body>,
     death_tick: Option<u64>,
+    right_censored_at_tick: Option<u64>,
     last_measured_age_ticks: Option<u64>,
     resident_ticks: u64,
     physical_sleep_ticks: u64,
@@ -138,6 +180,9 @@ struct Life {
     consecutive_failed_locomotion: u64,
     max_consecutive_failed_locomotion: u64,
     blocked_targetless_forward: u64,
+    blocked_forward_multi_channel: u64,
+    blocked_forward_with_entity: u64,
+    blocked_forward_single_channel_no_entity: u64,
     consecutive_blocked_forward: u64,
     max_consecutive_blocked_forward: u64,
     locomotion_distance_m: f64,
@@ -161,9 +206,11 @@ struct Life {
 }
 
 impl Life {
-    fn new(tick: u64, body: Body) -> Self {
+    fn new(tick: u64, body: Body, hatched_during_sample: bool) -> Self {
         Self {
             first_tick: tick,
+            hatched_during_sample,
+            right_censored_at_tick: Some(tick),
             initial: Some(body),
             last_alive: Some(body),
             peak_hunger: body.hunger,
@@ -174,6 +221,7 @@ impl Life {
 
     fn body(&mut self, tick: u64, before: Body, after: Option<Body>, nearest: Option<f32>) {
         self.resident_ticks += 1;
+        self.right_censored_at_tick = after.map(|_| tick + 1);
         self.physical_sleep_ticks += u64::from(before.sleeping);
         if let Some(d) = nearest {
             self.closest_edible_m = Some(d.min(self.closest_edible_m.unwrap_or(d)));
@@ -229,16 +277,16 @@ impl Life {
             *self.executed_locomotion.entry(ev.primitive.raw()).or_default() += 1;
         }
         let failed = execution.is_some_and(|e| !e.succeeded && e.primitive != Id::NO_LOCOMOTION);
-        let blocked = failed
-            && execution.is_some_and(|e| e.primitive == Id::STEP_FORWARD && e.command_target.is_none())
-            && locomotion.is_some_and(|c| {
-                c.physical.contact == PhysicalContactKind::Blocked && c.physical.displacement == Vec3f::ZERO
-            });
+        let ForwardObservation { blocked, multi_channel, with_entity, single_no_entity } =
+            forward_observation(&bundle.channels, locomotion, outcomes.len());
         self.failed_locomotion += u64::from(failed);
         self.consecutive_failed_locomotion = if failed { self.consecutive_failed_locomotion + 1 } else { 0 };
         self.max_consecutive_failed_locomotion =
             self.max_consecutive_failed_locomotion.max(self.consecutive_failed_locomotion);
         self.blocked_targetless_forward += u64::from(blocked);
+        self.blocked_forward_multi_channel += u64::from(multi_channel);
+        self.blocked_forward_with_entity += u64::from(with_entity);
+        self.blocked_forward_single_channel_no_entity += u64::from(single_no_entity);
         self.consecutive_blocked_forward = if blocked { self.consecutive_blocked_forward + 1 } else { 0 };
         self.max_consecutive_blocked_forward =
             self.max_consecutive_blocked_forward.max(self.consecutive_blocked_forward);
@@ -298,6 +346,8 @@ impl Life {
             "primary":primary.action_id.raw(), "frustration_delta":frustration,
             "requested":bundle.channels.iter().map(|c|(c.channel,c.primitive.raw(),&c.target)).collect::<Vec<_>>(),
             "world":outcomes, "failed_locomotion":failed, "blocked_targetless_forward":blocked,
+            "blocked_forward_multi_channel":multi_channel,"blocked_forward_with_entity":with_entity,
+            "blocked_forward_single_channel_no_entity":single_no_entity,
             "failed_streak":self.consecutive_failed_locomotion,"blocked_streak":self.consecutive_blocked_forward,
             "food_odor":odor, "positive_food_band_slots":slots.map(|s|(s.slot_index,s.bearing,s.distance,s.chemical[1],s.confidence)).collect::<Vec<_>>(),
             "eat_offered":offered, "eat_attempted":eat.is_some(), "consumed":consumed,"nutrition_input":nutrition,
@@ -314,6 +364,35 @@ type Before = BTreeMap<u64, (Body, Option<f32>)>;
 pub(super) struct Study(BTreeMap<u64, Life>);
 
 impl Study {
+    // The checkpoint lists are ID-sorted. Test both boundaries so a final
+    // hatch, a terminal decision or a silent disappearance cannot go missing.
+    pub(super) fn verify_windows(
+        &self,
+        start: u64,
+        end: u64,
+        initial: &[(u64, String)],
+        remaining: &[(u64, String)],
+    ) -> Result<()> {
+        let starters = self.0.iter().filter(|(_, life)| !life.hatched_during_sample).map(|(&id, _)| id);
+        let survivors = self.0.iter().filter(|(_, life)| life.death_tick.is_none()).map(|(&id, _)| id);
+        check(starters.eq(initial.iter().map(|r| r.0)), "starting cohort differs from checkpoint")?;
+        check(survivors.eq(remaining.iter().map(|r| r.0)), "censored cohort differs from checkpoint")?;
+        for life in self.0.values() {
+            let stop = life.death_tick.unwrap_or(end);
+            check(
+                life.first_tick >= start
+                    && (life.first_tick > start) == life.hatched_during_sample
+                    && stop <= end
+                    && stop.checked_sub(life.first_tick) == Some(life.resident_ticks)
+                    && life.right_censored_at_tick == life.death_tick.is_none().then_some(end)
+                    && life.sealed <= life.resident_ticks
+                    && life.prefix.decisions <= life.sealed,
+                "inconsistent resident observation window",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn before(&self, rt: &Runtime) -> Before {
         let world = rt.world();
         // Same positive, non-spoiled food inventory as World Epoch. Distances
@@ -356,7 +435,8 @@ impl Study {
         let tick = world.tick().raw() - 1;
         let mut sealed = 0;
         for (id, (prior, nearest)) in before {
-            let life = self.0.entry(id).or_insert_with(|| Life::new(tick, prior));
+            let life = self.0.entry(id).or_insert_with(|| Life::new(tick, prior, false));
+            check(life.right_censored_at_tick == Some(tick), "missing or reused resident interval")?;
             let after = world.organism_registry().get(OrganismId(id)).map(|r| Body::read(world, r));
             life.body(tick, prior, after, nearest);
             let retiring = rt.epoch_final_ticks.iter().find(|t| t.summary.organism_id.raw() == id);
@@ -404,8 +484,99 @@ impl Study {
         )?;
         // Include even a hatch on the last tick, without inventing a decision.
         for record in world.organism_registry().iter() {
-            self.0.entry(record.organism_id().raw()).or_insert_with(|| Life::new(tick + 1, Body::read(world, record)));
+            self.0
+                .entry(record.organism_id().raw())
+                .or_insert_with(|| Life::new(tick + 1, Body::read(world, record), true));
         }
         Ok(())
     }
+}
+
+#[test]
+fn multi_command_and_entity_blocks_are_observed_separately() -> Result<()> {
+    use alife_core::{
+        BodyEventDelta, Confidence, DurationTicks, ExecutedChannelEvidenceV1, Intensity, NormalizedScalar,
+        PhysicalActionOutcome, WorldEntityId,
+    };
+    let step = ChannelCommand::new(
+        MotorChannel::Locomotion,
+        Id::STEP_FORWARD,
+        None,
+        Vec3f::ZERO,
+        Intensity::new(1.)?,
+        DurationTicks::new(1),
+        0.,
+        Confidence::new(1.)?,
+        0,
+    )?;
+    let turn = ChannelCommand { channel: MotorChannel::Orientation, primitive: Id::TURN_LEFT, ..step.clone() };
+    let commands = [step, turn];
+    let mut outcome = ChannelPhysicalOutcome::new(
+        MotorChannel::Locomotion,
+        PhysicalActionOutcome {
+            contact: PhysicalContactKind::Blocked,
+            displacement: Vec3f::ZERO,
+            collision_normal: None,
+            target_entity: None,
+            energy_cost: NormalizedScalar::new(0.04)?,
+        },
+    )?;
+    let solo = &commands[..1];
+    assert!(!forward_observation(solo, Some(&outcome), 1).blocked);
+    outcome = outcome.with_execution_evidence(ExecutedChannelEvidenceV1::new(
+        Id::STEP_FORWARD,
+        None,
+        false,
+        BodyEventDelta::zero(),
+    )?)?;
+    let single = forward_observation(solo, Some(&outcome), 1);
+    assert!(single.blocked && single.single_no_entity && !single.multi_channel && !single.with_entity);
+    let joint = forward_observation(&commands, Some(&outcome), 2);
+    assert!(joint.blocked && joint.multi_channel && !joint.single_no_entity && !joint.with_entity);
+    outcome.physical.target_entity = Some(WorldEntityId(42));
+    let entity = forward_observation(solo, Some(&outcome), 1);
+    assert!(entity.blocked && entity.with_entity && !entity.single_no_entity && !entity.multi_channel);
+    let both = forward_observation(&commands, Some(&outcome), 2);
+    assert!(both.blocked && both.multi_channel && both.with_entity && !both.single_no_entity);
+    Ok(())
+}
+
+#[test]
+fn hatch_at_cut_and_death_have_distinct_observation_windows() {
+    let body = Body {
+        age_ticks: 0,
+        hunger: 0.,
+        temperature_stress: 0.,
+        energy: 1.,
+        health: 1.,
+        sleeping: false,
+        scheduled_sleep: false,
+        position: Vec3f::ZERO,
+        yaw: 0.,
+    };
+    let life = Life::new(90, body, true);
+    assert!(life.hatched_during_sample);
+    assert_eq!((life.resident_ticks, life.right_censored_at_tick, life.death_tick), (0, Some(90), None));
+    let hatch = [(1, String::from("resident"))];
+    let mut study = Study::default();
+    study.0.insert(1, life);
+    assert!(study.verify_windows(89, 90, &[], &hatch).is_ok());
+    assert!(study.verify_windows(89, 90, &hatch, &hatch).is_err());
+    assert!(study.verify_windows(89, 90, &[], &[]).is_err());
+    let life = study.0.get_mut(&1).unwrap();
+    life.body(90, body, Some(body), None);
+    assert_eq!((life.resident_ticks, life.right_censored_at_tick, life.death_tick), (1, Some(91), None));
+    life.body(91, body, None, None);
+    assert_eq!((life.resident_ticks, life.right_censored_at_tick, life.death_tick), (2, None, Some(92)));
+    assert!(study.verify_windows(89, 100, &[], &[]).is_ok());
+    assert!(study.verify_windows(89, 100, &[], &hatch).is_err());
+}
+
+#[test]
+fn probe_coverage_does_not_require_a_forward_candidate_or_signal_application() {
+    let mut prefix = Prefix::default();
+    prefix.record(&json!({"forward":null, "terrain_recall_probe":{"applied":false}}));
+    prefix.record(&json!({"forward":{"support":0.5}, "terrain_recall_probe":null}));
+    assert_eq!((prefix.decisions, prefix.terrain_probe_records, prefix.forward_offered), (2, 1, 1));
+    assert_eq!(prefix.forward_support_positive, 1);
 }

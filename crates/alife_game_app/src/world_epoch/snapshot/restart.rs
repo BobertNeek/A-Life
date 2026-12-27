@@ -33,25 +33,48 @@ fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
     }))
 }
 
-fn exact_brains(runtime: &mut GpuLiveBrainRuntime, assets: &Path) -> Result<Vec<(u64, String)>> {
+// Compare validated residents including their content-addressed banks.
+// The pending hardware duration has not yet affected cognition. Its derived
+// checksum is the only other field that may vary between identical captures.
+fn resident_digest(mut view: Value) -> Result<String> {
+    let replay = view
+        .pointer_mut("/gpu_brain/throttle_replay")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing exact pressure")?;
+    replay.remove("next_completed_gpu_time_ns").ok_or("missing next duration")?;
+    replay.remove("sequence_digest").ok_or("missing sequence digest")?;
+    Ok(blake3::hash(&serde_json::to_vec(&view)?).to_hex().to_string())
+}
+
+pub(super) fn exact_brains(runtime: &mut GpuLiveBrainRuntime, assets: &Path) -> Result<Vec<(u64, String)>> {
     let save = runtime.capture_portable_checkpoint()?;
     save.validate_with_asset_root(assets)?;
     let mut result = Vec::new();
     for creature in &save.creatures {
-        // Compare the validated data including all content-addressed banks.
-        // Only the last hardware duration, which has not affected a tick yet,
-        // and its derived checksum can vary between the two captures.
-        let mut view = serde_json::to_value(creature)?;
-        let replay = view
-            .pointer_mut("/gpu_brain/throttle_replay")
-            .and_then(Value::as_object_mut)
-            .ok_or("missing exact pressure")?;
-        replay.remove("next_completed_gpu_time_ns").ok_or("missing next duration")?;
-        replay.remove("sequence_digest").ok_or("missing sequence digest")?;
-        result.push((creature.organism_id.raw(), blake3::hash(&serde_json::to_vec(&view)?).to_hex().to_string()));
+        result.push((creature.organism_id.raw(), resident_digest(serde_json::to_value(creature)?)?));
     }
-    assert_eq!(result.len(), 4);
+    result.sort_unstable_by_key(|(id, _)| *id);
+    let living: BTreeSet<_> = runtime.world().organism_registry().iter().map(|r| r.organism_id().raw()).collect();
+    check(result.iter().map(|(id, _)| *id).eq(living), "checkpoint does not cover exactly the living residents")?;
     Ok(result)
+}
+
+#[test]
+fn resident_comparison_excludes_only_the_pending_duration_and_its_checksum() -> Result<()> {
+    let mut state = json!({"gpu_brain":{"throttle_replay":{
+        "next_completed_gpu_time_ns":100, "sequence_digest":[1], "sequence_cursor":7
+    }, "bank":"one"}});
+    let original = resident_digest(state.clone())?;
+    state["gpu_brain"]["throttle_replay"]["next_completed_gpu_time_ns"] = json!(200);
+    state["gpu_brain"]["throttle_replay"]["sequence_digest"] = json!([2]);
+    assert_eq!(original, resident_digest(state.clone())?);
+    state["gpu_brain"]["throttle_replay"]["sequence_cursor"] = json!(8);
+    assert_ne!(original, resident_digest(state.clone())?);
+    state["gpu_brain"]["throttle_replay"]["sequence_cursor"] = json!(7);
+    state["gpu_brain"]["bank"] = json!("two");
+    assert_ne!(original, resident_digest(state)?);
+    assert!(resident_digest(json!({"gpu_brain":{"throttle_replay":{}}})).is_err());
+    Ok(())
 }
 
 fn replay(dir: &Path) -> Result<()> {
@@ -70,6 +93,7 @@ fn replay(dir: &Path) -> Result<()> {
         assert_eq!(runtime.recorded_pressure_replay_remaining(), 0);
     }
     let brains = exact_brains(&mut runtime, &dest)?;
+    assert_eq!(brains.len(), 4);
     drain(&mut runtime)?;
     write_json(&dir.join("observed.json"), &json!({"ticks":actual, "brains":brains}))
 }
@@ -98,6 +122,7 @@ fn r86_replays_across_refreshes_in_a_new_process() -> Result<()> {
         }
     }
     let brains = exact_brains(&mut runtime, &source)?;
+    assert_eq!(brains.len(), 4);
     drain(&mut runtime)?;
     drop(runtime);
     write_json(&dir.join("pressure.json"), &inputs)?;

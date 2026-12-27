@@ -134,20 +134,27 @@ pub(super) fn infer(
             assert_eq!(d.chosen_candidate_index, global);
         }
         let recall = &prepared.memory_recall;
+        // Observe the finalized recall actually dispatched, even when forward
+        // was absent. The intermittent path does not populate executed_actions.
+        // Neither that array nor the selector's generic blockage support says
+        // whether a terrain memory changed the learned inputs.
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+        let terrain_recall_probe = recall.terrain_recall_probe();
+        #[cfg(any(not(feature = "terrain-blockage-recall"), feature = "bevy-app"))]
+        let terrain_recall_probe = Value::Null;
         let forward = frame.candidates().iter().find(|c| c.action_id == Id::STEP_FORWARD).map(|c| {
             let i = usize::from(c.candidate_index);
             let query = recall.candidate_keys()[i].query();
             assert_eq!(query.action_id(), Id::STEP_FORWARD);
             let support = recall.blockage_support().map(|values| values[i]);
-            let upload = diag.and_then(|d| d.adaptive_exploration.as_ref())
-                .and_then(|e| e.blockage_support.get(i).copied());
+            let upload =
+                diag.and_then(|d| d.adaptive_exploration.as_ref()).and_then(|e| e.blockage_support.get(i).copied());
             // The selector receipt carries the uploaded input, not a new
             // readback of internal shader state. Preserve any disagreement.
             json!({
                 "i":i, "target":c.target, "tracked":query.tracked_object_id().map(|id|id.raw()),
                 "support":support, "selector_support":upload,
                 "upload_matches":upload.map(|p|p==support.unwrap_or(0.)),
-                "recalled_execution":recall.executed_actions().get(i).and_then(Option::as_ref).map(|r| r.memory_id.raw()),
                 "scalar":recall.context().candidates[i],
             })
         });
@@ -155,7 +162,8 @@ pub(super) fn infer(
             "tick": frame.tick().raw(), "id":id, "frame":tick.frame_digest, "batch":batch.len(),
             "global":global, "global_logit":tick.selection.logit, "move_slot":slot,
             "slot_action":slot.map(|i|frame.candidates()[usize::from(i)].action_id.raw()),
-            "execution_recall_work":recall.receipt().execution_evidence_work, "forward":forward,
+            "all_candidate_execution_work":recall.receipt().execution_evidence_work, "forward":forward,
+            "terrain_recall_probe":terrain_recall_probe,
             "all":diag.map(|d| ranking(d, frame, false, Some(global))),
             "moves":diag.map(|d| ranking(d, frame, true, slot)),
         });
