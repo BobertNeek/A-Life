@@ -76,6 +76,10 @@ fn phase31_reloaded_completed_sleeper_can_save_edits_before_play() {
     assert_eq!(journal.entries.len(), 1);
     assert_eq!(journal.entries[0].source, completed);
     assert_eq!(journal.entries[0].target, committed);
+    let (_, same) = manifest.compare_and_swap_loaded(&loaded.digest, &loaded.save).unwrap();
+    assert_eq!(same.digest, loaded.digest);
+    assert_eq!(manifest.published_journal_len(&same).unwrap(), 1);
+    drop(same);
     drop(loaded);
     drop(resumed);
     fs::remove_dir_all(root).unwrap();

@@ -30,7 +30,7 @@ fn invalid_frontend(msg: &str) -> GameAppShellError {
 fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpointDurability, GameAppShellError> {
     let (durable_manifest, published) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
     let store = GpuCheckpointAssetStore::new(durable_manifest.asset_root().to_path_buf())?;
-    let sleep_journal_entry_count = durable_manifest.load_sleep_transaction_journal(&published)?.entries.len();
+    let sleep_journal_entry_count = durable_manifest.published_journal_len(&published)?;
     Ok(GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count })
 }
 
@@ -262,8 +262,11 @@ impl GpuLiveBrainRuntime {
         base.replace_headless_world_snapshot(&self.world)?;
         let mut appearances = CreatureAppearanceCache::default();
         appearances.seed_saved(&base.creatures)?;
-        GpuDurableSaveManifest::publish_snapshot(save_path.as_ref(), asset_root.as_ref(), &base)?;
-        let durability = open_durability(save_path.as_ref(), asset_root.as_ref())?;
+        let store = GpuCheckpointAssetStore::new(std::fs::canonicalize(asset_root.as_ref())?)?;
+        let (durable_manifest, published) =
+            GpuDurableSaveManifest::publish_snapshot_loaded(save_path.as_ref(), asset_root.as_ref(), &base)?;
+        let durability =
+            GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count: 0 };
         self.backend.note_durable_checkpoint(durability.durable_reference()?)?;
         self.appearances = appearances;
         self.canonical_save_id = Some(durability.published.save.save_id.clone());

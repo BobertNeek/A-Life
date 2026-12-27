@@ -2427,7 +2427,7 @@ impl GpuLiveCheckpointDurability {
                 message: "published GPU checkpoint save differs from its validated replacement".to_string(),
             });
         }
-        let count = self.durable_manifest.load_sleep_transaction_journal(&published)?.entries.len();
+        let count = self.durable_manifest.published_journal_len(&published)?;
         self.published = published;
         self.sleep_journal_entry_count = count;
         self.durable_reference()
@@ -2444,7 +2444,7 @@ impl GpuLiveCheckpointDurability {
                 ),
             });
         }
-        let count = self.durable_manifest.load_sleep_transaction_journal(&published)?.entries.len();
+        let count = self.durable_manifest.published_journal_len(&published)?;
         self.published = published;
         self.sleep_journal_entry_count = count;
         self.durable_reference()
