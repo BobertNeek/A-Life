@@ -57,10 +57,6 @@ impl GpuLiveBrainRuntime {
         self.handles.keys().copied().map(OrganismId).collect()
     }
 
-    pub fn live_hardware_receipt(&self) -> alife_gpu_backend::GpuHardwareReceipt {
-        self.backend.backend().hardware_receipt().clone()
-    }
-
     pub fn live_world(&self) -> &HeadlessWorld {
         &self.world
     }

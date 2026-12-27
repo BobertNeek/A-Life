@@ -263,7 +263,7 @@ fn trace_learner(rt: &mut Runtime, upload: &GpuPhenotypeUpload) -> Vec<Value> {
 
 fn lesson_offer(trial: usize, start_red: bool) -> (bool, f32) {
     let first_color = [true, false, false, true][trial % 4] != (trial / 4 % 2 == 1);
-    (first_color == start_red, if trial % 2 == 0 { -0.32 } else { 0.32 })
+    (first_color == start_red, if trial.is_multiple_of(2) { -0.32 } else { 0.32 })
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
     let distance = [0.57, 0.57, 0.68, 0.68][i % 4];
     let mut ids = [WorldEntityId(0); 2];
     for n in 0..2 {
-        let red = (n == 0) == ((i / 2 + i / 4) % 2 == 0);
+        let red = (n == 0) == ((i / 2 + i / 4).is_multiple_of(2));
         let angle = if red == red_positive { bearing } else { -bearing };
         ids[usize::from(!red)] = offer(rt, variety, red, angle, distance, if i % 4 < 2 { 0.08 } else { 0.14 });
     }

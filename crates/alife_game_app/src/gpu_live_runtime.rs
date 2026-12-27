@@ -8535,6 +8535,11 @@ impl GpuLiveBrainRuntime {
         self.backend.backend().hardware_receipt()
     }
 
+    /// Identify the adapter actually running this session, including in gameplay-only builds.
+    pub fn live_hardware_receipt(&self) -> alife_gpu_backend::GpuHardwareReceipt {
+        self.hardware_receipt().clone()
+    }
+
     pub(crate) fn take_completed_neural_timing_sample(&mut self) -> Option<alife_gpu_backend::GpuNeuralTimingSample> {
         self.backend.take_completed_neural_timing_sample()
     }
