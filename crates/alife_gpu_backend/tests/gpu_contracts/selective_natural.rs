@@ -8,9 +8,10 @@ use alife_core::{
     CreaturePhenotype, DecisionSnapshot, DevelopmentState, ExperiencePatch, ExperienceSequenceId,
     FinalizedMemoryRecall, JointMotorCondition, JointPhysicalOutcome, MeasuredPhysiologyTransition,
     NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype, NeuralThrottleLevel, NormalizedScalar,
-    OrganismId, OutcomeCreditPacket, PerceptionFrame, PhenotypeCompiler, PhenotypeGrowthMigration,
-    PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt,
-    ProjectionType, SemanticStateVector, SensoryChannels, SensorySnapshot, SignedValence, Tick, Vec3f,
+    OrganismId, OutcomeCreditPacket, PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs,
+    PhenotypeGrowthMigration, PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome, PreActionSnapshot,
+    PredictionTargetReceipt, ProjectionType, SemanticStateVector, SensoryChannels, SensorySnapshot, SignedValence,
+    Tick, Vec3f,
 };
 use alife_gpu_backend::{
     GpuBrainCheckpointParts, GpuBrainHandle, GpuBrainRestoreRequest, GpuClosedLoopBackend,
@@ -22,6 +23,8 @@ const ID: OrganismId = OrganismId(57);
 
 #[path = "selective_grounded.rs"]
 mod grounded;
+#[path = "selective_recall.rs"]
+mod recall;
 
 fn observation(before: &BiochemistryState, audible: bool) -> (PerceptionFrame, FinalizedMemoryRecall) {
     let terrain = terrain_frame(ID, before.tick.raw());
@@ -60,6 +63,25 @@ impl Residence {
         Self { gpu, handle, expression: NeuralReceptorPhenotype::compile(brain).unwrap() }
     }
 
+    fn cold_state(&mut self, tick: Tick) -> GpuBrainCheckpointParts {
+        let state = self.gpu.snapshot_brain(self.handle, tick).unwrap().into_parts();
+        for bank in [
+            &state.fast_bank_0_bits,
+            &state.fast_bank_1_bits,
+            &state.lifetime_bank_0_bits,
+            &state.lifetime_bank_1_bits,
+            &state.recurrent_eligibility_bank_0_bits,
+            &state.recurrent_eligibility_bank_1_bits,
+            &state.decoder_eligibility_bank_0_bits,
+            &state.decoder_eligibility_bank_1_bits,
+            &state.activation_a_bits,
+            &state.activation_b_bits,
+        ] {
+            assert!(bank.iter().all(|&bits| f32::from_bits(bits) == 0.0));
+        }
+        state
+    }
+
     fn observe(
         &mut self,
         frame: &PerceptionFrame,
@@ -68,6 +90,15 @@ impl Residence {
     ) -> GpuClosedLoopTick {
         let generation = self.gpu.runtime_counters_for_test().0 + 1;
         crate::install_full_recorded_pressures(&mut self.gpu, &[(self.handle, frame)], frame.tick(), generation);
+        self.dispatch(frame, recall, receptors)
+    }
+
+    fn dispatch(
+        &mut self,
+        frame: &PerceptionFrame,
+        recall: &FinalizedMemoryRecall,
+        receptors: &NeuralReceptorFrame,
+    ) -> GpuClosedLoopTick {
         let effects = NeuralReceptorEffects::from_frame(receptors, &self.expression).unwrap();
         let upload = self
             .gpu
@@ -220,14 +251,20 @@ fn verify_restore(subject: &mut Residence, rebuilt: &SelectivePlasticityPlan, ag
     eprintln!("reconstructed plan and exact neural restore {digest:016x?}");
 }
 
-#[test]
-fn r86_natural_reserve_eligibility_and_restore() {
+struct R86Growth {
+    inputs: PhenotypeCompilerInputs,
+    body: CreaturePhenotype,
+    source: BrainPhenotype,
+    growth: PhenotypeGrowthMigration,
+    topology: GpuV11Checkpoint,
+}
+
+fn r86_growth() -> R86Growth {
     // Match the detached migration fixture: compile the actual certified
     // inputs, then transport the separate germline graph, including KV gates.
     let (inputs, wiring, body) = r86_germline();
     let source = PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048()).unwrap();
     let growth = PhenotypeGrowthMigration::compile_n2048_to_n4096(&source, &inputs).unwrap();
-    let receipt = &growth.receipt;
     let topology = GpuV11CausalState::from_germline(
         &source,
         wiring.dendritic_branches,
@@ -236,8 +273,15 @@ fn r86_natural_reserve_eligibility_and_restore() {
     )
     .unwrap()
     .checkpoint()
-    .transport_growth_topology(&receipt.source_to_target_neurons, growth.phenotype.neuron_count())
+    .transport_growth_topology(&growth.receipt.source_to_target_neurons, growth.phenotype.neuron_count())
     .unwrap();
+    R86Growth { inputs, body, source, growth, topology }
+}
+
+#[test]
+fn r86_natural_reserve_eligibility_and_restore() {
+    let R86Growth { inputs, body, source, growth, topology } = r86_growth();
+    let receipt = &growth.receipt;
     let templates = source
         .synapses()
         .iter()
@@ -313,15 +357,7 @@ fn r86_natural_reserve_eligibility_and_restore() {
     let mut before = BiochemistryState::new(&body, Tick::new(1001)).unwrap();
     let mut age = body.development_state_at(before.tick).unwrap();
     subject.gpu.bind_selective_plasticity(subject.handle, &plan, &age).unwrap();
-    let mut previous = subject.gpu.snapshot_brain(subject.handle, before.tick).unwrap().into_parts();
-    let (fast, lifetime, traces) = banks(&previous);
-    assert!(fast
-        .iter()
-        .chain(lifetime)
-        .chain(traces)
-        .chain(&previous.activation_a_bits)
-        .chain(&previous.activation_b_bits)
-        .all(|&bits| f32::from_bits(bits) == 0.0));
+    let mut previous = subject.cold_state(before.tick);
     let mut inherited_support = 0;
     let mut credited = 0;
     let mut seen = vec![false; templates.len()];

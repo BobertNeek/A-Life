@@ -4,6 +4,25 @@
 use super::*;
 use alife_core::phenotype::selective_plasticity::ReserveInput;
 
+// Certified homeostatic coordinates, checked with the source encoder in
+// alife_core. Hunger and fatigue converge on a cell also reached by ATP.
+const TEMPLATES: [u32; 2] = [6656, 6704];
+pub(super) const INTEROCEPTIVE: ReserveInput = ReserveInput::Interoceptive { postsynaptic_lane: 6 };
+
+impl R86Growth {
+    pub(super) fn grounded(&self, mode: ReserveInput) -> SelectivePlasticityPlan {
+        SelectivePlasticityPlan::compile_grounded_reserve(
+            &self.source,
+            &self.inputs,
+            &self.growth,
+            None,
+            &TEMPLATES,
+            mode,
+        )
+        .unwrap()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Reading {
     pre: f32,
@@ -28,23 +47,10 @@ fn check_banks(previous: &GpuBrainCheckpointParts, current: &GpuBrainCheckpointP
     }
 }
 
-#[test]
-fn r86_grounded_reserve_native_credit_and_restore() {
-    let (inputs, wiring, body) = r86_germline();
-    let source = PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048()).unwrap();
-    let growth = PhenotypeGrowthMigration::compile_n2048_to_n4096(&source, &inputs).unwrap();
-    let anchors = &growth.receipt.source_to_target_neurons;
-    let topology = GpuV11CausalState::from_germline(
-        &source,
-        wiring.dendritic_branches,
-        wiring.vnext_config,
-        wiring.vnext_sparse_edges,
-    )
-    .unwrap()
-    .checkpoint()
-    .transport_growth_topology(anchors, growth.phenotype.neuron_count())
-    .unwrap();
-    let inherited = |id: u32| anchors.contains(&id);
+pub(super) fn isolated_growth() -> R86Growth {
+    let fixture = r86_growth();
+    let topology = &fixture.topology;
+    let inherited = |id: u32| fixture.growth.receipt.source_to_target_neurons.contains(&id);
     assert!(topology
         .dendritic_branches
         .branches()
@@ -52,19 +58,20 @@ fn r86_grounded_reserve_native_credit_and_restore() {
         .all(|branch| { inherited(branch.target) && branch.inputs.iter().all(|input| inherited(input.source)) }));
     assert!(topology.vnext_sparse_edges.iter().all(|edge| inherited(edge.source) && inherited(edge.target)));
     assert!(topology.sparse_spans.is_empty());
+    fixture
+}
 
-    // Certified homeostatic coordinates, checked with the source encoder in
-    // alife_core. Hunger and fatigue converge on a cell also reached by ATP.
-    let templates = [6656, 6704];
+#[test]
+fn r86_grounded_reserve_native_credit_and_restore() {
+    let fixture = isolated_growth();
+    let R86Growth { inputs, body, source, growth, topology } = &fixture;
+    let anchors = &growth.receipt.source_to_target_neurons;
+    let inherited = |id: u32| anchors.contains(&id);
     let dormant =
-        SelectivePlasticityPlan::compile(&source, &inputs, &growth, SourceProtection::AllInherited, None, &templates)
+        SelectivePlasticityPlan::compile(source, inputs, growth, SourceProtection::AllInherited, None, &TEMPLATES)
             .unwrap();
-    let compile = |mode| {
-        SelectivePlasticityPlan::compile_grounded_reserve(&source, &inputs, &growth, None, &templates, mode).unwrap()
-    };
-    let gain = compile(ReserveInput::GainOnlyControl);
-    let mode = ReserveInput::Interoceptive { postsynaptic_lane: 6 };
-    let grounded = compile(mode);
+    let gain = fixture.grounded(ReserveInput::GainOnlyControl);
+    let grounded = fixture.grounded(INTEROCEPTIVE);
     let peers = grounded.recruited();
     assert_eq!(peers, gain.recruited());
     assert_eq!(peers, dormant.recruited());
@@ -87,8 +94,8 @@ fn r86_grounded_reserve_native_credit_and_restore() {
         let extra = upload.encoder_assignments.iter().filter(|a| !inherited(a.target_neuron)).count();
         assert_eq!(extra, if driven { 3 } else { 0 });
         assert_eq!(upload.encoder_assignments.len(), original.encoder_assignments.len() + extra);
-        let mut arm = Residence::new(brain, &topology);
-        let mut before = BiochemistryState::new(&body, Tick::new(1001)).unwrap();
+        let mut arm = Residence::new(brain, topology);
+        let mut before = BiochemistryState::new(body, Tick::new(1001)).unwrap();
         let mut age = body.development_state_at(before.tick).unwrap();
         if let Some(plan) = plan {
             if driven {
@@ -96,21 +103,7 @@ fn r86_grounded_reserve_native_credit_and_restore() {
             }
             arm.gpu.bind_selective_plasticity(arm.handle, plan, &age).unwrap();
         }
-        let mut previous = arm.gpu.snapshot_brain(arm.handle, before.tick).unwrap().into_parts();
-        for bank in [
-            &previous.fast_bank_0_bits,
-            &previous.fast_bank_1_bits,
-            &previous.lifetime_bank_0_bits,
-            &previous.lifetime_bank_1_bits,
-            &previous.recurrent_eligibility_bank_0_bits,
-            &previous.recurrent_eligibility_bank_1_bits,
-            &previous.decoder_eligibility_bank_0_bits,
-            &previous.decoder_eligibility_bank_1_bits,
-            &previous.activation_a_bits,
-            &previous.activation_b_bits,
-        ] {
-            assert!(bank.iter().all(|&bits| f32::from_bits(bits) == 0.0));
-        }
+        let mut previous = arm.cold_state(before.tick);
         let hardware = arm.gpu.hardware_receipt();
         eprintln!("{label} {} {} peers={peers:?} local={ids:?}", hardware.backend_api, hardware.adapter_name);
         let mut outputs = Vec::new();
@@ -118,20 +111,20 @@ fn r86_grounded_reserve_native_credit_and_restore() {
         for i in 0..4_u64 {
             if i > 0 {
                 let tick = Tick::new(1001 + i * u64::from(before.cadence.metabolism_ticks));
-                before = before.advance(tick, BodyEventDelta::zero(), &body).unwrap();
+                before = before.advance(tick, BodyEventDelta::zero(), body).unwrap();
             }
             age = body.development_state_at(before.tick).unwrap();
             arm.gpu.set_developmental_plasticity(arm.handle, &age, inputs.genome().plasticity_parameters()).unwrap();
-            let receptors = before.neural_receptor_frame(&body).unwrap();
+            let receptors = before.neural_receptor_frame(body).unwrap();
             let (frame, recall) = observation(&before, false);
             let step = arm.observe(&frame, &recall, &receptors);
             let pending = step.pending_eligibility.identity();
             let logits = arm.gpu.candidate_logits_for_evidence(arm.handle, &frame, pending).unwrap().logits;
             assert_eq!(logits.len(), frame.candidates().len());
-            let after = before.advance(Tick::new(before.tick.raw() + 1), BodyEventDelta::zero(), &body).unwrap();
+            let after = before.advance(Tick::new(before.tick.raw() + 1), BodyEventDelta::zero(), body).unwrap();
             if plan.is_some() {
                 let transition = MeasuredPhysiologyTransition::new(before, after).unwrap();
-                let patch = seal(brain, &body, &frame, &recall, &step, transition, ExperienceSequenceId(i + 1));
+                let patch = seal(brain, body, &frame, &recall, &step, transition, ExperienceSequenceId(i + 1));
                 let credit = OutcomeCreditPacket::from_sealed_patch(&patch)
                     .unwrap()
                     .with_biochemical_receptors(&receptors)
@@ -217,7 +210,7 @@ fn r86_grounded_reserve_native_credit_and_restore() {
         "inherited activations, scheduling, selection or candidate logit bits changed"
     );
     assert!(zero.iter().flatten().all(|r| r.pre == 0.0 && r.post == 0.0 && r.trace == 0.0 && r.delta == 0.0));
-    let rebuilt = compile(mode);
+    let rebuilt = fixture.grounded(INTEROCEPTIVE);
     assert!(grounded.phenotype() == rebuilt.phenotype());
     assert!(grounded.strata() == rebuilt.strata());
     assert_eq!(grounded.recruited(), rebuilt.recruited());

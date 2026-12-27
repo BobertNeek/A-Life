@@ -175,3 +175,31 @@ result cannot establish a behavioral benefit or admission to gameplay.
 cargo test --locked -j 2 -p alife_core --features n4096-selective-plasticity --lib grounded_reserve -- --test-threads=1
 cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts grounded_reserve -- --nocapture --test-threads=1
 ```
+
+## Do acquired weights affect a later response?
+
+The [paired GPU test](../../../crates/alife_gpu_backend/tests/gpu_contracts/selective_recall.rs)
+gives two cold copies the same eight passive observations. One consumes the
+first four measured transitions. Its control discards pending eligibility.
+Both discard credit through three intervening observations and the held-out
+eighth probe. No acquired bank or activation is edited.
+
+At the seventh boundary each arm forks with identical activations, neuron
+homeostasis, topology and scheduler state. One branch runs native neural
+sleep consolidation before the probe. The other stays awake. Both probes
+must reproduce exactly in fresh GPU sessions after restoring their respective
+checkpoints and replaying the same pressure. This exercises detached neural
+recovery, without a world save or a simulated night.
+
+Read `output_delta` as exposed minus control or, for `consolidation`, slept
+minus awake. When `matched_history=false`, target activity can carry over
+from a previous frame. The within-arm sleep contrast holds that history
+fixed and measures the combined effect of fast decay and lifetime transfer.
+The two recruited rows are outside replay capture. Neither contrast requires
+a nonzero effect. Every other cell, protected weights, candidate logits and
+motor choices must remain unchanged across the paired probe. The circuit
+has no action readout, so these measurements cannot establish better behavior.
+
+```powershell
+cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts -- selective_plasticity::natural::recall::r86_grounded_recall_after_intervening_frames_and_sleep --exact --nocapture --test-threads=1
+```
