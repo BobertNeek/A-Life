@@ -140,3 +140,44 @@ fn switching_windows_preserves_name_and_discards_background_requests() {
     input(&mut world);
     assert_eq!(world.resource::<State>().promotion_name.as_deref(), Some("Birchy"));
 }
+
+#[test]
+fn opening_menu_play_release_gate_clears_on_idle_update_before_family_shortcut() {
+    let mut world = World::new();
+    world.init_resource::<menu::MenuState>();
+    world.init_resource::<ButtonInput<KeyCode>>();
+    world.init_resource::<ButtonInput<MouseButton>>();
+    world.init_resource::<Messages<KeyboardInput>>();
+
+    // Open Main via Escape, then clear the key on an idle frame.
+    world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+    menu::handle_input(&mut world);
+    world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    menu::handle_input(&mut world);
+    assert!(menu::is_open(world.resource::<menu::MenuState>()));
+
+    // Enter activates Play (index 0), closing Main behind a release gate.
+    world.write_message(KeyboardInput {
+        key_code: KeyCode::Enter,
+        logical_key: bevy::input::keyboard::Key::Enter,
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
+    });
+    world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+    menu::handle_input(&mut world);
+    world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    assert!(!menu::is_open(world.resource::<menu::MenuState>()));
+    assert!(menu::captures_input_state(world.resource::<menu::MenuState>()));
+
+    // Pressing Y immediately without an idle release frame stays gated.
+    world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+    menu::handle_input(&mut world);
+    assert!(menu::captures_input_state(world.resource::<menu::MenuState>()));
+
+    // One idle frame with no keys held clears the release gate so Y can open the album.
+    world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    menu::handle_input(&mut world);
+    assert!(!menu::captures_input_state(world.resource::<menu::MenuState>()));
+}

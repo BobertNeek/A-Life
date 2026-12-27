@@ -5746,14 +5746,14 @@ mod tests {
         ux.settings.paused = true;
         ux.persist_ui_settings();
         assert!(ux.last_error.is_none() && !ux.profile_recovery_pending);
-        assert_eq!(ux.settings.speech_word_bindings_by_save["world"], [learned.clone()]);
+        assert_eq!(ux.settings.speech_word_bindings_by_save["world"], std::slice::from_ref(&learned));
         assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), ux.settings);
 
         #[cfg(feature = "gpu-runtime")]
         {
             // A novel word can also be the first write after the lock clears.
             speech.recover_speech_bindings().unwrap();
-            assert_eq!(speech.settings.speech_word_bindings_by_save["world"], [learned.clone()]);
+            assert_eq!(speech.settings.speech_word_bindings_by_save["world"], std::slice::from_ref(&learned));
             let new = alife_core::SurfaceTokenBinding::try_new("saffy", alife_core::LanguageTokenId::new(141).unwrap())
                 .unwrap();
             speech.settings.speech_word_bindings_by_save.insert("other".into(), vec![learned.clone()]);

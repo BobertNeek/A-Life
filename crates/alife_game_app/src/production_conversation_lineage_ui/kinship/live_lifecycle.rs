@@ -108,6 +108,9 @@ fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary, Opti
     app.update();
     press(&mut app, KeyCode::Enter);
     app.world_mut().resource_mut::<ProductionGpuBrainTickScheduleResource>().pause();
+    // Play closes the opening menu with a release gate until the next idle frame.
+    app.update();
+    assert!(!menu::captures_input_state(app.world().resource::<menu::MenuState>()));
     (app, summary, cold_input)
 }
 

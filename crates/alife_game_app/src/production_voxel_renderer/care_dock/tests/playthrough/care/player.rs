@@ -430,8 +430,8 @@ impl Walk {
                     patch.decision().selected_action.kind
                 );
                 shot(w, "07-released");
-                c.tap(KeyCode::KeyU);
-                return Stage::Garden(garden_shaper::Step::Pouch);
+                c.tap(KeyCode::Space);
+                return Stage::Garden(garden_shaper::Step::SelectSoil);
             }
         };
         Stage::Player(next)

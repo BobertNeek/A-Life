@@ -185,6 +185,8 @@ struct Walk {
     food_spawn: u64,
     route: player::Route,
     corner: usize,
+    bed: Option<VoxelTileCoord>,
+    beds_before: usize,
     fruit: Option<WorldEntityId>,
     building: u64,
     height: f32,
