@@ -100,13 +100,20 @@ fn r86_peer_replies_stay_unique_through_pause_worker_batches_and_restart() {
                     vocalize(&mut world, id, token, true);
                 }
             }
-            15 | 32 => {
+            15 => {
+                // A call is audible for one tick. Probe the early denial in a copy so
+                // both sides of the boundary hear the same prompt at the tested tick.
+                let mut early = world.clone();
+                tell(&mut early, b);
+                assert_eq!(vocalize(&mut early, b, 15, true), PLAYER);
+                assert_eq!(vocalize(&mut early, a, 90, false), PEER);
+            }
+            16 | 32 => {
                 tell(&mut world, b);
                 assert_eq!(vocalize(&mut world, b, tick as u16, true), PLAYER);
-                // Too early at 15. At 32 the previous peer reply is still in its 32-tick window.
-                assert_eq!(vocalize(&mut world, a, 90, false), PEER);
+                // A second peer reply at 32 is still inside the reply cooldown.
+                assert_eq!(vocalize(&mut world, a, 91, tick == 16), PEER);
             }
-            16 => assert_eq!(vocalize(&mut world, a, 91, true), PEER),
             47 | 48 => assert_eq!(vocalize(&mut world, a, 92, tick == 48), 0),
             55 | 56 => {
                 tell(&mut world, a);

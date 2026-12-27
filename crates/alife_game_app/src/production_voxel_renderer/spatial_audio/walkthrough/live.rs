@@ -167,6 +167,7 @@ fn r86_gpu_hand_care_and_conversation() {
         care_dock::contextual_target(care_dock::Action::Pet, None, None, Some(founder.world_entity_id()), world)
             .unwrap();
     let position = point(world.entity(founder.world_entity_id()).unwrap().position);
+    let listener = founder.organism_id();
     walk.pet_by_hand(target, position);
     assert_eq!(walk.tick(), 0);
     walk.step();
@@ -178,14 +179,49 @@ fn r86_gpu_hand_care_and_conversation() {
         (KeyCode::KeyV, AudioCue::CareScold),
         (KeyCode::KeyB, AudioCue::CareSlap),
     ] {
-        walk.app.world_mut().resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(target);
+        if matches!(code, KeyCode::KeyK | KeyCode::KeyV | KeyCode::KeyC) {
+            let start = walk.tick();
+            while walk
+                .app
+                .world()
+                .non_send::<ProductionGpuBrainRuntimeResource>()
+                .runtime
+                .world()
+                .organism_registry()
+                .get(listener)
+                .unwrap()
+                .biochemistry()
+                .body
+                .sleeping
+            {
+                assert!(walk.tick() - start < 600, "listener still asleep before {code:?}");
+                walk.step();
+            }
+        }
+        {
+            let mut selection = walk.app.world_mut().resource_mut::<Fvr03ProductionVoxelSelectionResource>();
+            selection.selected = Some(target);
+            if matches!(code, KeyCode::KeyK | KeyCode::KeyV) {
+                // Praise and scolding come from the hand. Aim at the listener,
+                // not at the last patch of ground visited before the rub.
+                selection.hovered = Some(target);
+            }
+        }
         let from = walk.recorder.starts.len();
         walk.key(code);
         if code == KeyCode::KeyE && !walk.recorder.starts[from..].iter().any(|s| s.cue == Some(cue)) {
             walk.key(KeyCode::Enter); // confirm the island food picker
         }
         let feedback = &walk.recorder.starts[from..];
-        assert_eq!(feedback.iter().filter(|s| s.bus == Some(AudioBus::Sfx)).count(), 1, "{code:?}: {feedback:?}");
+        let ux = walk.app.world().resource::<Fvr05ProductionUxStateResource>();
+        assert_eq!(
+            feedback.iter().filter(|s| s.bus == Some(AudioBus::Sfx)).count(),
+            1,
+            "{code:?} at {}: {} {:?}, {feedback:?}",
+            walk.tick(),
+            ux.last_action,
+            ux.last_error
+        );
         assert_eq!(feedback.iter().filter(|s| s.cue == Some(cue)).count(), 1);
         let expected = sanctuary_audio::synthesize_cue(cue, true);
         let world = walk.app.world_mut();
