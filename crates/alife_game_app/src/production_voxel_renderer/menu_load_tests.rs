@@ -79,6 +79,216 @@ fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
 }
 
 #[cfg(feature = "gpu-runtime")]
+mod quit_with_composer {
+    use super::*;
+    use crate::production_conversation_lineage_ui as speech;
+    use bevy::{input_focus::InputFocus, window::WindowCloseRequested};
+
+    fn button(world: &mut World, screen: Screen, action: Action) -> Entity {
+        world
+            .query::<(Entity, &MenuButton)>()
+            .iter(world)
+            .find_map(|(e, b)| (b.screen == screen && b.action == action).then_some(e))
+            .unwrap()
+    }
+
+    fn check_draft(world: &mut World, suspended: bool) {
+        let state = world.resource::<speech::ProductionConversationLineageUiState>();
+        assert!(state.captures_menu_input());
+        assert_eq!(speech::speech_entry_text(state), "hello|");
+        let (node, a) = world
+            .query_filtered::<(&Node, &AccessibilityNode), With<speech::ProductionSpeechComposerBounds>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(node.display == Display::None, suspended);
+        assert_eq!(a.is_hidden(), suspended);
+        assert_eq!(world.resource::<ReaderRuns>().0, 0);
+    }
+
+    // Exercise the real PreUpdate close collector, speech collector, menu input
+    // and focus systems. Only the GPU submission and worker outcome are synthetic.
+    fn close_while_typing(paused: bool) -> (App, Entity, Entity) {
+        let mut app = input_app();
+        app.add_plugins(crate::bevy_shell::production_window_plugin(Window { focused: true, ..default() }))
+            .init_resource::<Messages<ActionRequest>>()
+            .init_resource::<speech::ProductionConversationLineageUiState>()
+            .add_systems(PreUpdate, native_close::collect_requests)
+            .add_systems(Update, speech::collect_speech_input_for_test.before(ready_input))
+            .add_systems(Update, (sync_ui, sync_menu_focus, speech::adapt_speech_composer).chain().after(ready_input));
+        let world = app.world_mut();
+        world.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = paused;
+        world.resource_mut::<speech::ProductionConversationLineageUiState>().prepare_typed_speech_fixture("hello");
+        speech::spawn_speech_entry(world);
+        let entry = world.query_filtered::<Entity, With<speech::ProductionSpeechEntryPanel>>().single(world).unwrap();
+        let window = world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).unwrap();
+        frame(&mut app, &[], false);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(entry));
+        app.world_mut().write_message(WindowCloseRequested { window });
+        app.world_mut().write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(entry.to_bits()),
+            data: Some(accesskit::ActionData::Value("stray edit".into())),
+        }));
+        frame(&mut app, &[KeyCode::Enter, KeyCode::Escape], false);
+        check_draft(app.world_mut(), true);
+        let mut state = app.world_mut().resource_mut::<MenuState>();
+        assert_eq!(state.pending.take(), Some(Action::Quit));
+        state.wait_for_quit("checkpoint.json".into(), alife_core::Tick(7));
+        (app, window, entry)
+    }
+
+    #[test]
+    fn slow_quit_can_be_cancelled_back_to_the_draft_with_the_original_pause() {
+        for (paused, cancel) in [(false, KeyCode::Escape), (true, KeyCode::Enter)] {
+            let (mut app, window, entry) = close_while_typing(paused);
+            app.world_mut().write_message(WindowCloseRequested { window });
+            frame(&mut app, &[cancel], true);
+            assert!(app.world().resource::<MenuState>().quit.is_some());
+            frame(&mut app, &[], false);
+            let stay = button(app.world_mut(), Screen::QuitSaving, Action::Back);
+            assert_eq!(app.world().resource::<InputFocus>().get(), Some(stay));
+            assert!(!app.world().get::<AccessibilityNode>(stay).unwrap().is_disabled());
+            check_draft(app.world_mut(), true);
+            frame(&mut app, &[cancel], false);
+            let state = app.world().resource::<MenuState>();
+            assert_eq!(state.screen, Screen::Closed);
+            assert!(state.quit.is_none() && state.pending.is_none() && captures_input_state(state));
+            assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused, paused);
+            assert_eq!(app.world().resource::<InputFocus>().get(), Some(entry));
+            frame(&mut app, &[cancel], true);
+            assert!(captures_input_state(app.world().resource::<MenuState>()));
+            frame(&mut app, &[], false);
+            assert!(!captures_input_state(app.world().resource::<MenuState>()));
+            check_draft(app.world_mut(), false);
+            assert!(app.should_exit().is_none());
+        }
+    }
+
+    #[test]
+    fn recoverable_error_allows_accessible_retry_and_stay_without_sending_speech() {
+        let (mut app, _, entry) = close_while_typing(false);
+        for action in [Action::Quit, Action::Back] {
+            app.world_mut().resource_scope(|world, mut state: Mut<MenuState>| {
+                let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+                state.quit_failed(&mut ux, QuitPersistence::Idle, "settings write failed".into());
+            });
+            frame(&mut app, &[], false);
+            check_draft(app.world_mut(), true);
+            let target = button(app.world_mut(), Screen::QuitFailed, action);
+            app.world_mut().write_message(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(target.to_bits()),
+                data: None,
+            }));
+            frame(&mut app, &[], false);
+            let mut state = app.world_mut().resource_mut::<MenuState>();
+            assert_eq!(state.pending.take(), (action == Action::Quit).then_some(Action::Quit));
+        }
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(entry));
+        check_draft(app.world_mut(), false);
+        assert!(app.should_exit().is_none());
+    }
+
+    #[test]
+    fn stopped_quit_never_resumes_retries_or_exits_without_fresh_consent() {
+        let (mut app, window, _) = close_while_typing(false);
+        app.world_mut().resource_scope(|world, mut state: Mut<MenuState>| {
+            let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+            state.quit_failed(&mut ux, QuitPersistence::Stopped, "checkpoint worker failed".into());
+        });
+        frame(&mut app, &[KeyCode::ArrowUp, KeyCode::Enter], false);
+        frame(&mut app, &[], false);
+        let state = app.world().resource::<MenuState>();
+        assert_eq!(state.rows(), &QUIT_STOPPED);
+        assert_eq!(state.selected, 0);
+        assert!(state.quit.is_none() && state.pending.is_none());
+        frame(&mut app, &[KeyCode::Escape], false);
+        assert_eq!(app.world().resource::<MenuState>().rows(), &STOPPED);
+        frame(&mut app, &[], false);
+        frame(&mut app, &[KeyCode::Enter], false);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitStopped);
+        frame(&mut app, &[], false);
+        frame(&mut app, &[KeyCode::ArrowUp], false);
+        app.world_mut().write_message(WindowCloseRequested { window });
+        frame(&mut app, &[KeyCode::Enter], false);
+        assert_eq!(app.world().resource::<MenuState>().selected, 0);
+        assert!(app.world().resource::<MenuState>().pending.is_none());
+        assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
+        assert!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error.is_some());
+        check_draft(app.world_mut(), true);
+        frame(&mut app, &[], false);
+        frame(&mut app, &[KeyCode::ArrowUp, KeyCode::Enter], false);
+        assert!(app.should_exit().is_none());
+        frame(&mut app, &[], false);
+        frame(&mut app, &[KeyCode::Enter], false);
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    #[test]
+    fn discard_requires_a_fresh_pointer_press_after_release_over_the_button() {
+        for persistence in [QuitPersistence::Stopped, QuitPersistence::Idle] {
+            let mut state = MenuState::default();
+            state.quit_failed(&mut ux(), persistence, "synthetic failure".into());
+            let screen = state.screen;
+            let mut pointer = |down: bool, pressed: bool, hit: bool| {
+                state.input(
+                    &keys(&[]),
+                    down,
+                    pressed,
+                    false,
+                    None,
+                    hit,
+                    &[(screen, Action::DiscardAndQuit)],
+                    true,
+                    true,
+                    LoadAvailability::Ready,
+                )
+            };
+            assert!(!pointer(true, true, true).discard_and_quit);
+            assert!(!pointer(false, false, false).discard_and_quit);
+            assert!(!pointer(true, true, true).discard_and_quit);
+            assert!(!pointer(false, false, true).discard_and_quit);
+            assert!(pointer(true, true, true).discard_and_quit);
+        }
+    }
+
+    #[test]
+    fn missing_runtime_at_submission_or_during_quit_cannot_silently_succeed() {
+        let mut menu = MenuState::default();
+        let mut ui = ux();
+        begin_quit(&mut menu, &mut ui, None);
+        assert_eq!(menu.rows(), &QUIT_STOPPED);
+        assert!(ui.last_error.is_some());
+
+        let mut disconnected = input_app();
+        disconnected.world_mut().resource_mut::<MenuState>().native_close_requested = true;
+        handle_input(disconnected.world_mut());
+        let state = disconnected.world().resource::<MenuState>();
+        assert_eq!(state.rows(), &QUIT_STOPPED);
+        assert!(state.pending.is_none());
+        assert!(disconnected.should_exit().is_none());
+
+        let (mut app, _, _) = close_while_typing(false);
+        poll_quit(app.world_mut());
+        assert_eq!(app.world().resource::<MenuState>().rows(), &QUIT_STOPPED);
+        assert!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error.is_some());
+        assert!(app.should_exit().is_none());
+
+        // A worker can also disappear between Update frames, just as Stay is pressed.
+        let (mut app, _, _) = close_while_typing(false);
+        frame(&mut app, &[], false);
+        *app.world_mut().resource_mut::<ButtonInput<KeyCode>>() = keys(&[KeyCode::Escape]);
+        handle_input(app.world_mut());
+        assert_eq!(app.world().resource::<MenuState>().rows(), &QUIT_STOPPED);
+        assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
+        assert!(app.should_exit().is_none());
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
 #[test]
 fn native_close_allows_staying_while_a_save_is_pending_without_queuing_more_work() {
     for cancel in [KeyCode::Escape, KeyCode::Enter] {
@@ -129,8 +339,11 @@ fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus(
     assert!(app.world().get::<ClosingWindow>(window).is_none());
     assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
     assert_eq!(app.world_mut().resource_mut::<MenuState>().pending.take(), Some(Action::Quit));
-    let mut ui = ux();
-    begin_quit(&mut app.world_mut().resource_mut::<MenuState>(), &mut ui, None);
+    app.world_mut().resource_mut::<MenuState>().quit_failed(
+        &mut ux(),
+        QuitPersistence::Active,
+        "another save is in progress".into(),
+    );
     frame(&mut app, &[KeyCode::Enter], true);
     let state = app.world().resource::<MenuState>();
     assert_eq!(state.screen, Screen::QuitFailed);
@@ -158,7 +371,7 @@ fn native_close_waits_for_load_and_never_confirms_a_destructive_prompt() {
     assert!(key_frame(&mut state, &[]).opening);
     assert_eq!(state.pending.take(), Some(Action::Quit));
     assert!(!state.native_close_requested);
-    state.quit_failed("storage unavailable");
+    state.quit_failed(&mut ux(), QuitPersistence::Idle, "storage unavailable".into());
     state.selected = 2;
     state.native_close_requested = true;
     let outcome = key_frame(&mut state, &[KeyCode::Enter]);
@@ -171,7 +384,7 @@ fn destructive_prompts_default_to_cancel_and_require_fresh_consent() {
     // QuitFailed defaults to staying, requires arrow up + fresh Enter to discard
     let mut state = MenuState::default();
     state.open(true);
-    state.quit_failed("test failure");
+    state.quit_failed(&mut ux(), QuitPersistence::Idle, "test failure".into());
     assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
     release(&mut state);
     key_frame(&mut state, &[KeyCode::ArrowUp]);

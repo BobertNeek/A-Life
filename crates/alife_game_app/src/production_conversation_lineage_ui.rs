@@ -883,6 +883,11 @@ pub(crate) fn spawn_speech_entry(world: &mut World) {
     composer::spawn(world);
 }
 
+#[cfg(test)]
+pub(crate) fn collect_speech_input_for_test(world: &mut World) {
+    composer::collect_input(world);
+}
+
 fn spawn_ui(world: &mut World, layout: LineageLabLayout) {
     spawn_speech_entry(world);
     world.spawn((
@@ -2228,6 +2233,27 @@ pub(crate) fn speech_composer_bottom(world: &World, size: Vec2) -> f32 {
         }
 }
 pub(crate) fn adapt_speech_composer(world: &mut World) {
+    // Keep the draft and its previous focus target intact. Even a cached composer
+    // normally reclaims keyboard focus each frame, including after the menu runs.
+    if world.resource::<ProductionConversationLineageUiState>().input_open {
+        use bevy::{a11y::AccessibilityNode, prelude::Display};
+        let suspended = world.get_resource::<menu::MenuState>().is_some_and(menu::quit_captures_input);
+        for (mut node, mut a) in world
+            .query_filtered::<(&mut Node, &mut AccessibilityNode), With<ProductionSpeechComposerBounds>>()
+            .iter_mut(world)
+        {
+            if suspended && node.display != Display::None {
+                node.display = Display::None;
+                a.set_hidden();
+            } else if !suspended && node.display == Display::None {
+                node.display = Display::Flex;
+                a.clear_hidden();
+            }
+        }
+        if suspended {
+            return;
+        }
+    }
     composer::adapt(world);
 }
 

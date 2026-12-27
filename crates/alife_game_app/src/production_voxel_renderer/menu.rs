@@ -37,6 +37,8 @@ enum Screen {
     ConfirmLoad,
     QuitSaving,
     QuitFailed,
+    QuitStopped,
+    Stopped,
     Worlds,
     NewWorld,
     ConfirmDelete,
@@ -86,13 +88,20 @@ impl Action {
 }
 
 impl Screen {
+    fn stopped(self) -> bool {
+        matches!(self, Self::QuitStopped | Self::Stopped)
+    }
+    fn owns_quit_input(self) -> bool {
+        matches!(self, Self::QuitSaving | Self::QuitFailed) || self.stopped()
+    }
     fn confirmation(self) -> bool {
-        matches!(self, Self::ConfirmLoad | Self::QuitFailed | Self::ConfirmDelete)
+        matches!(self, Self::ConfirmLoad | Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete)
     }
     fn cancels(self, action: Action) -> bool {
         matches!(
             (self, action),
-            (Self::ConfirmLoad, Action::CancelLoad) | (Self::QuitFailed | Self::ConfirmDelete, Action::Back)
+            (Self::ConfirmLoad, Action::CancelLoad)
+                | (Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete, Action::Back)
         )
     }
     fn illustrated(self) -> bool {
@@ -143,6 +152,11 @@ const QUIT_FAILED: [(Action, &str); 3] = [
     (Action::Quit, "Retry save and quit"),
     (Action::DiscardAndQuit, "Quit without saving"),
 ];
+const QUIT_STOPPED: [(Action, &str); 2] =
+    [(Action::Back, "Keep window open"), (Action::DiscardAndQuit, "Quit without saving")];
+const STOPPED: [(Action, &str); 1] = [(Action::Quit, "Quit…")];
+const STOPPED_WARNING: &str = "This session has stopped and can’t save.\nQuitting loses changes since the last save.";
+const STOPPED_NOTICE: &str = "This session has stopped.\nYou can reopen your last save after quitting.";
 const LOAD_WARNING: &str = "Load replaces this world.\nUnsaved changes are lost.";
 const QUIT_WARNING: &str = "Couldn’t save your world.\nQuitting now will lose changes since your last save.";
 
@@ -186,6 +200,31 @@ struct InputOutcome {
 struct QuitCheckpoint {
     destination: PathBuf,
     tick: alife_core::Tick,
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuitPersistence {
+    #[cfg(feature = "gpu-runtime")]
+    Active,
+    Idle,
+    Stopped,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl QuitPersistence {
+    fn observe(runtime: Option<&crate::GpuLiveBrainRuntime>) -> Self {
+        // Update only runs after the live worker returns the runtime. A missing
+        // owner here cannot accept another request, even if a prior save completed.
+        let Some(rt) = runtime else { return Self::Stopped };
+        if rt.persistence_failed_for_shutdown() || rt.session_authority().ensure_neural_actions_available().is_err() {
+            Self::Stopped
+        } else if rt.persistence_terminal_for_shutdown() {
+            Self::Idle
+        } else {
+            Self::Active
+        }
+    }
 }
 
 #[derive(Default, Resource)]
@@ -276,24 +315,33 @@ impl MenuState {
     #[cfg(feature = "gpu-runtime")]
     fn wait_for_quit(&mut self, destination: PathBuf, tick: alife_core::Tick) {
         self.quit = Some(QuitCheckpoint { destination, tick });
-        self.screen = Screen::QuitSaving;
+        self.show_quit_screen(Screen::QuitSaving);
+    }
+    fn show_quit_screen(&mut self, screen: Screen) {
+        self.screen = screen;
         self.selected = 0;
         self.pending = None;
+        self.captured = true;
+        self.conversation_capture = false;
         self.pointer_confirm_armed = false;
         self.release_gate = true;
     }
     #[cfg(any(feature = "gpu-runtime", test))]
-    fn quit_failed(&mut self, message: &str) {
+    fn quit_failed(&mut self, ux: &mut Fvr05ProductionUxStateResource, persistence: QuitPersistence, message: String) {
         eprintln!("Save on quit failed: {message}");
         #[cfg(feature = "gpu-runtime")]
         {
             self.quit = None;
         }
-        self.screen = Screen::QuitFailed;
-        self.selected = 0;
-        self.pending = None;
-        self.release_gate = true;
-        self.pointer_confirm_armed = false;
+        ux.last_error = Some(message);
+        if persistence == QuitPersistence::Stopped {
+            ux.last_action = "Session stopped. Unable to save.".into();
+            self.resume_on_close = false;
+            self.show_quit_screen(Screen::QuitStopped);
+        } else {
+            ux.last_action = "Quit save failed. Window remains open.".into();
+            self.show_quit_screen(Screen::QuitFailed);
+        }
     }
     #[cfg(test)]
     pub(super) fn open_for_settings_test(&mut self) {
@@ -313,6 +361,8 @@ impl MenuState {
             Screen::ConfirmLoad => &CONFIRM_LOAD,
             Screen::QuitSaving => &QUIT_SAVING,
             Screen::QuitFailed => &QUIT_FAILED,
+            Screen::QuitStopped => &QUIT_STOPPED,
+            Screen::Stopped => &STOPPED,
             Screen::Settings | Screen::Closed => &[],
         }
     }
@@ -484,7 +534,8 @@ impl MenuState {
             self.release_gate = false;
         }
         self.captured = self.screen != Screen::Closed || self.release_gate || self.busy();
-        let conv_cap = conversation_open || (self.screen == Screen::Closed && shortcuts.open_speech);
+        let conversation_owns_input = conversation_open && !self.screen.owns_quit_input();
+        let conv_cap = conversation_owns_input || (self.screen == Screen::Closed && shortcuts.open_speech);
         outcome.opening = conv_cap && !self.conversation_capture;
         self.conversation_capture = conv_cap;
         if !self.initialized {
@@ -496,6 +547,10 @@ impl MenuState {
             // The OS can ask to close while focus is elsewhere or a modal owns the keyboard.
             // Follow the menu's pause, hand release, save and failure path in all those cases.
             self.native_close_requested = false;
+            if self.screen.stopped() {
+                self.show_quit_screen(Screen::QuitStopped);
+                return outcome;
+            }
             self.open(paused);
             self.back();
             self.slot_to_load = None;
@@ -503,6 +558,7 @@ impl MenuState {
             self.pointer_confirm_armed = false;
             self.release_gate = true;
             self.captured = true;
+            self.conversation_capture = false;
             self.pending = Some(Action::Quit);
             outcome.opening = true;
             return outcome;
@@ -514,7 +570,7 @@ impl MenuState {
                 self.pointer_confirm_armed = true;
             }
         }
-        if conversation_open {
+        if conversation_owns_input {
             return outcome;
         }
         if (keyboard.just_pressed(KeyCode::Escape) || shortcuts.gp_back)
@@ -634,19 +690,34 @@ impl MenuState {
                 }
             }
         }
-        #[cfg(feature = "gpu-runtime")]
-        if self.screen == Screen::QuitSaving {
-            if action == Some(Action::Back) {
-                // Cancel only the pending exit. The runtime still owns the
-                // authorized save, including any write already in progress.
-                self.quit = None;
-                self.back();
-                self.release_gate = true;
+        if self.screen.owns_quit_input() {
+            match (self.screen, action) {
+                (Screen::QuitSaving | Screen::QuitFailed, Some(Action::Back)) => {
+                    // Cancel only the exit. An authorized write can still be in flight.
+                    #[cfg(feature = "gpu-runtime")]
+                    {
+                        self.quit = None;
+                    }
+                    if conversation_open {
+                        outcome.resume = Some(self.close(false));
+                        self.conversation_capture = true;
+                    } else {
+                        self.back();
+                        self.release_gate = true;
+                    }
+                }
+                (Screen::QuitFailed, Some(Action::Quit)) => self.pending = Some(Action::Quit),
+                (Screen::QuitStopped, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
+                (Screen::Stopped, Some(Action::Quit)) => self.show_quit_screen(Screen::QuitStopped),
+                (Screen::QuitFailed | Screen::QuitStopped, Some(Action::DiscardAndQuit)) => {
+                    outcome.discard_and_quit = true;
+                }
+                _ => {}
             }
             return outcome;
         }
         match action {
-            Some(Action::DiscardAndQuit) => outcome.discard_and_quit = self.screen == Screen::QuitFailed,
+            Some(Action::DiscardAndQuit) => {}
             Some(Action::Open) => {
                 self.open(paused);
                 outcome.opening = true;
@@ -737,6 +808,10 @@ pub(super) fn is_captured(state: &MenuState) -> bool {
 }
 pub(crate) fn is_open(state: &MenuState) -> bool {
     state.screen != Screen::Closed || state.busy()
+}
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn quit_captures_input(state: &MenuState) -> bool {
+    state.screen.owns_quit_input() || state.native_close_requested || state.pending == Some(Action::Quit)
 }
 pub(super) fn settings_open(state: &MenuState) -> bool {
     state.screen == Screen::Settings
@@ -912,6 +987,8 @@ fn spawn_ui(world: &mut World) {
         (Screen::ConfirmLoad, LOAD_WARNING, CONFIRM_LOAD.as_slice()),
         (Screen::QuitSaving, QUIT_PROGRESS, QUIT_SAVING.as_slice()),
         (Screen::QuitFailed, QUIT_WARNING, QUIT_FAILED.as_slice()),
+        (Screen::QuitStopped, STOPPED_WARNING, QUIT_STOPPED.as_slice()),
+        (Screen::Stopped, STOPPED_NOTICE, STOPPED.as_slice()),
     ] {
         world
             .spawn((
@@ -952,7 +1029,7 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
                         Screen::Photos => field_camera::paper(panel, &glyphs.shutter),
-                        Screen::QuitSaving | Screen::QuitFailed => {
+                        Screen::QuitSaving | Screen::QuitFailed | Screen::QuitStopped | Screen::Stopped => {
                             panel.spawn((
                                 paper::text(title, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
@@ -1078,8 +1155,23 @@ pub(super) fn load_application_available(world: &World) -> bool {
 }
 
 pub(crate) fn handle_input(world: &mut World) {
+    // Persistence can fail on the worker between input frames. Never let a
+    // simultaneous Stay or Retry resume a failed session or submit another save.
+    #[cfg(feature = "gpu-runtime")]
+    if matches!(world.resource::<MenuState>().screen, Screen::QuitSaving | Screen::QuitFailed)
+        && QuitPersistence::observe(world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| &r.runtime))
+            == QuitPersistence::Stopped
+    {
+        report_quit_failure(world, "Runtime stopped while saving on quit".into());
+    }
     let availability = load_availability(world);
     handle_input_with_availability(world, availability);
+    // After a disconnect only the menu may still be runnable. Do not leave a
+    // close request queued for a UX system that needs the missing runtime.
+    #[cfg(feature = "gpu-runtime")]
+    if availability == LoadAvailability::Unavailable && world.resource::<MenuState>().pending == Some(Action::Quit) {
+        report_quit_failure(world, "GPU runtime unavailable during quit".into());
+    }
 }
 
 fn handle_input_with_availability(world: &mut World, availability: LoadAvailability) {
@@ -1151,7 +1243,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         let screen_before = state.screen;
         if let Some(messages) = world.get_resource::<Messages<ActionRequest>>() {
             for req in state.accessible_reader.read(messages) {
-                if !focused || conversation_open {
+                if !focused || (conversation_open && !screen_before.owns_quit_input()) {
                     continue;
                 }
                 let Some(btn) = Entity::try_from_bits(req.0.target_node.0)
@@ -1472,20 +1564,40 @@ pub(super) fn begin_quit(
     ux: &mut Fvr05ProductionUxStateResource,
     runtime: Option<&mut crate::GpuLiveBrainRuntime>,
 ) {
-    if state.quit.is_some() {
+    if state.quit.is_some() || state.screen.stopped() {
         return;
     }
     let Some(rt) = runtime else {
-        ux.last_error = Some("GPU runtime unavailable; quit save was not queued".into());
-        state.quit_failed("GPU runtime unavailable");
+        state.quit_failed(ux, QuitPersistence::Stopped, "GPU runtime unavailable during quit".into());
         return;
     };
+    if QuitPersistence::observe(Some(rt)) == QuitPersistence::Stopped {
+        ux.last_manual_checkpoint_status = Some(rt.manual_checkpoint_status().clone());
+        state.quit_failed(ux, QuitPersistence::Stopped, rt.persistence_shutdown_diagnostics());
+        return;
+    }
     let (tick, destination) = (rt.world().tick(), PathBuf::from(&ux.settings.runtime_save_path));
-    if save(ux, Some(rt)) {
+    if save(ux, Some(&mut *rt)) {
         state.wait_for_quit(destination, tick);
     } else {
-        state.quit_failed(ux.last_error.as_deref().unwrap_or("Unable to queue save"));
+        let message = ux.last_error.clone().unwrap_or_else(|| "Unable to queue save".into());
+        ux.last_manual_checkpoint_status = Some(rt.manual_checkpoint_status().clone());
+        state.quit_failed(ux, QuitPersistence::observe(Some(rt)), message);
     }
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn report_quit_failure(world: &mut World, message: String) {
+    let rt = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| &r.runtime);
+    let persistence = QuitPersistence::observe(rt);
+    let status = rt.map(|r| r.manual_checkpoint_status().clone());
+    world.resource_scope(|world, mut state: Mut<MenuState>| {
+        let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+        // Consume this observation so an earlier Complete can't replace the
+        // failure notice with a success message on the next UX pass.
+        ux.last_manual_checkpoint_status = status;
+        state.quit_failed(&mut ux, persistence, message);
+    });
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1496,25 +1608,23 @@ fn poll_quit(world: &mut World) {
         let mut rt = world
             .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()
             .ok_or("GPU runtime unavailable during quit")?;
+        if QuitPersistence::observe(Some(&rt.runtime)) == QuitPersistence::Stopped {
+            return Err(rt.runtime.persistence_shutdown_diagnostics());
+        }
         rt.runtime.poll_persistence_for_shutdown().map_err(|e| e.to_string())?;
-        if rt.runtime.persistence_failed_for_shutdown() {
+        let persistence = QuitPersistence::observe(Some(&rt.runtime));
+        if persistence == QuitPersistence::Stopped {
             return Err(rt.runtime.persistence_shutdown_diagnostics());
         }
         if let crate::GpuManualCheckpointStatus::Failed { message, .. } = rt.runtime.manual_checkpoint_status() {
             return Err(message.clone());
         }
-        if quit_checkpoint_complete(
-            rt.runtime.manual_checkpoint_status(),
-            &destination,
-            tick,
-            rt.runtime.persistence_idle_for_shutdown(),
-            rt.runtime.persistence_failed_for_shutdown(),
-        ) {
+        if quit_checkpoint_complete(rt.runtime.manual_checkpoint_status(), &destination, tick, persistence) {
             return Ok(true);
         }
         // A slow writer is still authoritative. Keep polling across frames until
         // the exact save finishes, the player stays, or the runtime fails.
-        if rt.runtime.persistence_idle_for_shutdown() {
+        if persistence == QuitPersistence::Idle {
             return Err("Save ended without confirming the requested world and tick".into());
         }
         Ok(false)
@@ -1524,12 +1634,7 @@ fn poll_quit(world: &mut World) {
             world.write_message(AppExit::Success);
         }
         Ok(false) => {}
-        Err(msg) => {
-            world.resource_mut::<MenuState>().quit_failed(&msg);
-            let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
-            ux.last_error = Some(msg);
-            ux.last_action = "Quit save failed; window remains open".into();
-        }
+        Err(msg) => report_quit_failure(world, msg),
     }
 }
 
@@ -1538,10 +1643,9 @@ fn quit_checkpoint_complete(
     status: &crate::GpuManualCheckpointStatus,
     dest: &Path,
     tick: alife_core::Tick,
-    idle: bool,
-    failed: bool,
+    persistence: QuitPersistence,
 ) -> bool {
-    idle && !failed
+    persistence == QuitPersistence::Idle
         && matches!(status, crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick } if destination == dest && *checkpoint_tick >= tick)
 }
 
@@ -1870,6 +1974,8 @@ fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)
             | Screen::ConfirmLoad
             | Screen::QuitSaving
             | Screen::QuitFailed
+            | Screen::QuitStopped
+            | Screen::Stopped
     ) {
         let key = (screen, menu_layout(world, size));
         if cached.as_ref() == Some(&key) {
@@ -1937,11 +2043,11 @@ mod tests {
         let p = PathBuf::from("checkpoint.json");
         let t = alife_core::Tick(7);
         let ok = crate::GpuManualCheckpointStatus::Complete { destination: p.clone(), checkpoint_tick: t };
-        assert!(quit_checkpoint_complete(&ok, &p, t, true, false));
-        assert!(!quit_checkpoint_complete(&ok, &p, t, false, false));
-        assert!(!quit_checkpoint_complete(&ok, &p, t, true, true));
-        assert!(!quit_checkpoint_complete(&ok, Path::new("other.json"), t, true, false));
-        assert!(!quit_checkpoint_complete(&ok, &p, alife_core::Tick(8), true, false));
-        assert!(!quit_checkpoint_complete(&crate::GpuManualCheckpointStatus::Idle, &p, t, true, false));
+        assert!(quit_checkpoint_complete(&ok, &p, t, QuitPersistence::Idle));
+        assert!(!quit_checkpoint_complete(&ok, &p, t, QuitPersistence::Active));
+        assert!(!quit_checkpoint_complete(&ok, &p, t, QuitPersistence::Stopped));
+        assert!(!quit_checkpoint_complete(&ok, Path::new("other.json"), t, QuitPersistence::Idle));
+        assert!(!quit_checkpoint_complete(&ok, &p, alife_core::Tick(8), QuitPersistence::Idle));
+        assert!(!quit_checkpoint_complete(&crate::GpuManualCheckpointStatus::Idle, &p, t, QuitPersistence::Idle));
     }
 }

@@ -19,6 +19,8 @@ pub(super) fn collect_requests(
             // Do not turn a second click during a slow save into an automatic retry or discard.
             if state.quit.is_none() {
                 state.native_close_requested = true;
+                // Suspend the composer before its early pointer and accessibility pass.
+                state.captured = true;
             }
         } else {
             commands.entity(request.window).try_insert(ClosingWindow);
