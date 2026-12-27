@@ -1,10 +1,10 @@
 //! Run one unattended, GPU-authoritative sanctuary, isolated from player profiles.
 use std::path::PathBuf;
 
-use alife_game_app::world_epoch::{run_with_protocol, verify_snapshot, Protocol, Start};
+use alife_game_app::world_epoch::{run_with_options, verify_snapshot, Protocol, Start};
 
-const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1]\n\
-                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1]\n\
+const USAGE: &str = "world_epoch new <seed> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1] [--reclaim-work]\n\
+                     world_epoch resume <snapshot-directory> <new-directory> <until-tick> <snapshot-every> [--sleep-arm matched-control|rest-onset-v1] [--reclaim-work]\n\
                      world_epoch verify <snapshot-directory>";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,6 +29,10 @@ fn execute(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>
             return Ok(());
         }
     }
+    let (args, reclaim_work) = match args {
+        [base @ .., flag] if flag == "--reclaim-work" => (base, true),
+        _ => (args, false),
+    };
     let (args, protocol) = match args {
         [base @ .., flag, mode] if flag == "--sleep-arm" => {
             let protocol = match mode.to_str() {
@@ -52,5 +56,5 @@ fn execute(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>
         _ => return Err(USAGE.into()),
     };
     let (output, until, interval) = (PathBuf::from(destination), number(until)?, number(interval)?);
-    run_with_protocol(start, &output, until, interval, protocol)
+    run_with_options(start, &output, until, interval, protocol, reclaim_work)
 }

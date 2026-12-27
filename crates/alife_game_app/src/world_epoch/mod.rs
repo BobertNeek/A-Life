@@ -1,6 +1,7 @@
 //! Opt-in observation of unattended, ordinary New Game colonies. This module
 //! neither constructs benchmark populations nor supplies actions or rewards.
 mod observation;
+mod scratch;
 mod snapshot;
 
 pub use snapshot::verify_snapshot;
@@ -223,13 +224,22 @@ fn advance(runtime: &mut GpuLiveBrainRuntime, observations: &mut Observations, p
     }
 }
 
-fn execute(start: Start, output: &Path, until: u64, interval: u64, protocol: Protocol) -> Result<()> {
+fn execute(
+    start: Start,
+    output: &Path,
+    until: u64,
+    interval: u64,
+    protocol: Protocol,
+    reclaim_work: bool,
+) -> Result<()> {
     let work = output.join("work");
+    let fresh = reclaim_work.then(|| scratch::Fresh::before_launch(&work));
     let (mut runtime, mut observations) = match &start {
         Start::New(seed) => create(*seed, &work)?,
         Start::Resume(path) => snapshot::resume(path, &work, until, protocol)?,
     };
     validate_runtime(&runtime)?;
+    let mut scratch = fresh.map(|ticket| ticket.and_then(scratch::Fresh::start));
     let resumed_at = matches!(start, Start::Resume(_)).then_some(observations.tick);
     let source = match &start {
         Start::New(_) => None,
@@ -237,33 +247,41 @@ fn execute(start: Start, output: &Path, until: u64, interval: u64, protocol: Pro
             "receipt_blake3": hash(&path.join("receipt.json"))?})),
     };
     let policy = BrainActivityPolicyV1::production_v2();
-    write_json(
-        &output.join("run.json"),
-        &json!({
-            "schema": protocol.schema(), "protocol": protocol, "hold_completed": protocol != Protocol::Ordinary,
-            "seed": observations.seed, "start_tick": observations.tick,
-            "until_tick": until, "snapshot_every": interval, "continuation_of": source,
-            "source_revision": option_env!("QUALIA_EPOCH_REVISION"), "executable_blake3": hash(&std::env::current_exe()?)?,
-            "selection": "CertifiedStandard2048", "germline": CERTIFIED_N2048_CANDIDATE_ID,
-            "source_checkpoint_sha256": CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256,
-            "founders": ["Hearthkin M+F", "Bramblekin M+F"], "island": "nursery-grove-v5",
-            "hatch_limit": runtime.world().island_hatch_limit(), "spontaneous_mutations": true, "organ_aging": true,
-            "authority": "Gameplay", "hardware": runtime.hardware_receipt(), "activity_policy": "production_v2",
-            "policy_digest": runtime.activity_policy_digest(), "policy_version": policy.policy_version,
-            "runtime_profile_digest": runtime.runtime_profile_digest()?,
-            "archive": "work/.active.lineage", "retirement_capture": "GeneticOnly",
-            "benchmark_score": null, "teacher": false, "player_input": false, "promotion": false,
-        }),
-    )?;
+    let mut run = json!({
+        "schema": protocol.schema(), "protocol": protocol, "hold_completed": protocol != Protocol::Ordinary,
+        "seed": observations.seed, "start_tick": observations.tick,
+        "until_tick": until, "snapshot_every": interval, "continuation_of": source,
+        "source_revision": option_env!("QUALIA_EPOCH_REVISION"), "executable_blake3": hash(&std::env::current_exe()?)?,
+        "selection": "CertifiedStandard2048", "germline": CERTIFIED_N2048_CANDIDATE_ID,
+        "source_checkpoint_sha256": CERTIFIED_N2048_SOURCE_CHECKPOINT_SHA256,
+        "founders": ["Hearthkin M+F", "Bramblekin M+F"], "island": "nursery-grove-v5",
+        "hatch_limit": runtime.world().island_hatch_limit(), "spontaneous_mutations": true, "organ_aging": true,
+        "authority": "Gameplay", "hardware": runtime.hardware_receipt(), "activity_policy": "production_v2",
+        "policy_digest": runtime.activity_policy_digest(), "policy_version": policy.policy_version,
+        "runtime_profile_digest": runtime.runtime_profile_digest()?,
+        "archive": "work/.active.lineage", "retirement_capture": "GeneticOnly",
+        "benchmark_score": null, "teacher": false, "player_input": false, "promotion": false,
+    });
+    if reclaim_work {
+        run["reclaim_work"] = true.into();
+    }
+    write_json(&output.join("run.json"), &run)?;
+    let mut publish = |runtime: &mut GpuLiveBrainRuntime, observations: &Observations| -> Result<()> {
+        let assets = snapshot::capture(output, runtime, observations)?;
+        if let Some(scratch) = &mut scratch {
+            scratch::after_publication(scratch, runtime, observations.tick, &assets);
+        }
+        Ok(())
+    };
     let result = (|| -> Result<()> {
         if matches!(start, Start::New(_)) {
-            snapshot::capture(output, &mut runtime, &observations)?;
+            publish(&mut runtime, &observations)?;
         }
         while observations.tick < until && !observations.extinct() {
             advance(&mut runtime, &mut observations, protocol)?;
             let tick = observations.tick;
             if tick % interval == 0 || tick == until || observations.extinct() {
-                snapshot::capture(output, &mut runtime, &observations)?;
+                publish(&mut runtime, &observations)?;
             } else if tick % 300 == 0 {
                 println!("{}", observations.summary(runtime.world()));
             }
@@ -295,6 +313,18 @@ pub fn run(start: Start, output: &Path, until: u64, interval: u64) -> Result<()>
 /// Continue only a matching protocol. The default runner can never silently
 /// import observations made with a different sleep admission policy.
 pub fn run_with_protocol(start: Start, output: &Path, until: u64, interval: u64, protocol: Protocol) -> Result<()> {
+    run_with_options(start, output, until, interval, protocol, false)
+}
+
+/// Opt in to reclaiming superseded private writes only after verified publications.
+pub fn run_with_options(
+    start: Start,
+    output: &Path,
+    until: u64,
+    interval: u64,
+    protocol: Protocol,
+    reclaim_work: bool,
+) -> Result<()> {
     check(interval > 0 && until > 0, "positive horizon and snapshot interval required")?;
     for key in ["ALIFE_GRAPHICS_CAPTURE_DIR", "ALIFE_ACTION_TRACE_PATH", "ALIFE_LOCOMOTION_TRACE", "ALIFE_TRACE_SAVE"] {
         if std::env::var_os(key).is_some() {
@@ -302,7 +332,7 @@ pub fn run_with_protocol(start: Start, output: &Path, until: u64, interval: u64,
         }
     }
     fs::create_dir(output)?;
-    if let Err(error) = execute(start, output, until, interval, protocol) {
+    if let Err(error) = execute(start, output, until, interval, protocol, reclaim_work) {
         let _ = write_json(
             &output.join("failure.json"),
             &json!({"error": error.to_string(), "detail": format!("{error:?}")}),

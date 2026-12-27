@@ -1,6 +1,27 @@
 use super::*;
 use std::sync::Barrier;
 
+#[cfg(feature = "write-receipts")]
+#[test]
+fn write_receipts_are_scoped_to_one_tree_and_subscription_lifetime() {
+    let temp = TemporaryDirectory::new().unwrap();
+    let root = temp.path().join("private");
+    fs::create_dir(&root).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let guard = write_receipts::subscribe(root.clone(), move |path, handle, bytes| {
+        sink.lock().unwrap().push((path.to_owned(), handle.metadata().unwrap().len(), bytes.to_vec()));
+    })
+    .unwrap();
+    assert!(write_receipts::subscribe(root.clone(), |_, _, _| {}).is_none());
+    let write = |path: PathBuf| write_all(&path, &mut File::create_new(&path).unwrap(), b"receipt").unwrap();
+    write(temp.path().join("outside"));
+    write(root.join("owned"));
+    drop(guard);
+    write(root.join("after"));
+    assert_eq!(*seen.lock().unwrap(), [(PathBuf::from("owned"), 7, b"receipt".to_vec())]);
+}
+
 #[test]
 fn scratch_directories_own_only_their_tree_and_release_their_quota() {
     let parent = TemporaryDirectory::new().unwrap();

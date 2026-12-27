@@ -57,6 +57,23 @@ class EpochTests(unittest.TestCase):
             epoch.main()
         self.assertFalse((self.root / "retry").exists())
 
+    def test_reclamation_is_explicit_and_does_not_change_the_sleep_arm_or_schedule(self):
+        binary = self.root / "world_epoch"
+        binary.write_bytes(b"test only")
+        for reclaim in (False, True):
+            destination = self.root / f"cohort-{reclaim}"
+            args = ["run_world_epoch", "--binary", str(binary), "--output", str(destination),
+                    "--seeds", "41", "--every", "1200", "--until", "5400", "--sleep-arm", "matched-control"]
+            extra = ["--reclaim-work"] if reclaim else []
+            with patch("sys.argv", args + extra), patch("builtins.print"), patch.object(
+                subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")
+            ) as invoke:
+                self.assertEqual(epoch.main(), 1)
+                expected = [str(binary.resolve()), "new", "41", str(destination.resolve() / "seed-41"),
+                            "5400", "1200", "--sleep-arm", "matched-control", *extra]
+                self.assertEqual(invoke.call_args.args[0], expected)
+                self.assertEqual(epoch.read(destination / "plan.json")["commands"]["41"], expected)
+
     def test_batch_records_all_failures_and_never_reuses_output(self):
         binary = self.root / "world_epoch"
         binary.write_bytes(b"test only")

@@ -394,8 +394,50 @@ impl<W: Seek> Seek for BudgetWriter<W> {
     }
 }
 
+/// Optional process-local receipts for a caller's private output tree. Receipt
+/// collection never enumerates, deletes or changes the result of an IO operation.
+#[cfg(feature = "write-receipts")]
+pub mod write_receipts {
+    use super::*;
+
+    type Notify = dyn Fn(&Path, &File, &[u8]) + Send + Sync;
+    static CURRENT: OnceLock<Mutex<Weak<Subscription>>> = OnceLock::new();
+
+    pub struct Subscription {
+        root: PathBuf,
+        notify: Box<Notify>,
+    }
+
+    /// Only one exclusive writer may subscribe. Dropping the returned handle
+    /// stops observation, including on early return from the owning run.
+    pub fn subscribe(
+        root: PathBuf,
+        notify: impl Fn(&Path, &File, &[u8]) + Send + Sync + 'static,
+    ) -> Option<Arc<Subscription>> {
+        let mut slot = CURRENT.get_or_init(|| Mutex::new(Weak::new())).lock().ok()?;
+        if slot.upgrade().is_some() || !root.is_absolute() {
+            return None;
+        }
+        let subscription = Arc::new(Subscription { root, notify: Box::new(notify) });
+        *slot = Arc::downgrade(&subscription);
+        Some(subscription)
+    }
+
+    pub(super) fn record(path: &Path, file: &File, bytes: &[u8]) {
+        let Some(s) = CURRENT.get().and_then(|m| m.lock().ok()?.upgrade()) else {
+            return;
+        };
+        if let Ok(relative) = path.strip_prefix(&s.root) {
+            (s.notify)(relative, file, bytes);
+        }
+    }
+}
+
 pub fn write_all(path: impl AsRef<Path>, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    writer_inner(path, file)?.write_all(bytes)
+    writer_inner(path.as_ref(), &mut *file)?.write_all(bytes)?;
+    #[cfg(feature = "write-receipts")]
+    write_receipts::record(path.as_ref(), file, bytes);
+    Ok(())
 }
 
 fn create(path: &Path) -> io::Result<BudgetWriter<File>> {

@@ -118,6 +118,8 @@ def main() -> int:
     start.add_argument("--resume", type=Path, help="previous cohort directory with verified outcomes")
     start.add_argument("--recover", type=Path, help="start failed attempts from the last published milestone")
     parser.add_argument("--above-normal", action="store_true", help="Windows process priority for the observer")
+    parser.add_argument("--reclaim-work", action="store_true",
+                        help="reclaim superseded private writes after verified milestones in this new output only")
     args = parser.parse_args()
     if args.above_normal and os.name != "nt":
         parser.error("--above-normal requires Windows")
@@ -151,6 +153,8 @@ def main() -> int:
         commands[seed] = [str(binary), *source, str(output / f"seed-{seed}"), str(args.until), str(args.every)]
         if args.sleep_arm:
             commands[seed] += ["--sleep-arm", args.sleep_arm]
+        if args.reclaim_work:
+            commands[seed].append("--reclaim-work")
     output.mkdir(parents=True)
     sha = digest(binary)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

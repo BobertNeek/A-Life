@@ -132,7 +132,7 @@ rodio = { version = "0.22", default-features = false }
 alife_semantic = { path = "../alife_semantic" }
 
 [features]
-world-epoch = ["gpu-runtime"]
+world-epoch = ["gpu-runtime", "alife_storage/write-receipts"]
 hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]
 default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.

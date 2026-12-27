@@ -66,7 +66,11 @@ fn match_population(save: &PortableSaveFile, observations: &Observations) -> Res
     Ok(())
 }
 
-pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observations: &Observations) -> Result<()> {
+pub(super) fn capture(
+    output: &Path,
+    runtime: &mut GpuLiveBrainRuntime,
+    observations: &Observations,
+) -> Result<alife_world::AssetManifest> {
     drain(runtime)?;
     let tick = observations.tick;
     let partial = output.join(format!(".{tick:08}.partial"));
@@ -124,7 +128,7 @@ pub(super) fn capture(output: &Path, runtime: &mut GpuLiveBrainRuntime, observat
     write_json(&partial.join("receipt.json"), &receipt)?;
     fs::rename(partial, complete)?;
     println!("{}", json!({"snapshot": tick, "summary": summary}));
-    Ok(())
+    Ok(exact.assets)
 }
 
 fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observations, PortableSaveFile, Value)> {
