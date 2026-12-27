@@ -63,3 +63,50 @@ foreach ($seed in 21419, 53047) {
 Check that the report names the expected checkpoint hash, profile and GPU backend. Compare meals, sleep and reproduction alongside survival. Reaching the short horizon on initial energy does not establish self-feeding.
 
 For restore comparisons, check the input checkpoint, journal and private assets byte for byte. Preserve every hardware receipt. Its process-local generation contributes to the brain authority digest and thus the full world signature. To compare full signatures, run each restore in a fresh process with matching hardware and generation. Also compare per-tick frames, chosen actions, physical outcomes and saved biology directly. Timing measurements in separate training runs can change the throttle sidecar even when the learned weights agree.
+
+## Why the first pair missed every meal
+
+The 2026-12-26 lab archive `sensor-vnext-20261226` contains fresh V1 and V3 runs from the `d77e87ef` implementation, with calibration checks in `5051a32b`. The two founders had identical initial weight bits. Each trained on 512 decisions across five scenes, with another five bootstrap observations. Both optimizers reached step 10 in each lane. Each cycle changed 14,671 to 15,367 actor weights and all 2,049 critic coefficients including bias. The following counts include all 517 sealed frames per profile.
+
+| Observation | Vision V1 | Motion V3 |
+| --- | ---: | ---: |
+| Food had a grounded Eat candidate with a finite GPU logit | 226 | 229 |
+| Approach that food ranked first | 215 | 221 |
+| Best / median rank of Eat on that food | 8 / 10 | 9 / 10 |
+| Minimum body-to-food distance after locomotion, metres | 1.32045 | 1.33948 |
+| Eat commands aimed at food / other objects | 2 / 1 | 3 / 3 |
+| Rejected Eat commands / nourishing meals | 3 / 0 | 6 / 0 |
+
+Every Eat attempt was in a trained row. Even the closest pass missed the world's 1.25 m contact radius. The reconstruction uses the scene position, the recorded relocation and each locomotion channel's actual displacement. Neither learner acquired the food. The independent manipulation mask was empty throughout, so Eat depended on the representative draw. Conditional on the observed frames, the sum of food Eat probabilities was 1.05 for V1 and 0.98 for V3. Recomputing just those distributions at temperature 2.5 gives 6.77 and 6.64. These are diagnostic estimates on fixed observations. A different sample changes subsequent observations.
+
+On the two 2,400-tick public Island screens, each profile logged 19,200 hungry ticks with a food route, zero failed Eat attempts, zero pickups and zero meals on an RTX 3050 with Vulkan. The route counter includes clear paths up to 5 m. It cannot establish bite distance. The training data show both a physical shortfall and low action rank. They leave actual selection at close range unresolved.
+
+## Next matched feeding experiment
+
+[Run the pair](../../scripts/run_sensor_feeding_pair.py) with Python 3.14 on Windows. The schedule is fixed before either founder trains. Use the archived final tools for direct comparability, or supply one directory of four matching native binaries from a combined build. The runner copies and hashes them, disables audio and the semantic prior, and refuses an existing output directory. Only `run` launches executables.
+
+```powershell
+$env:TEMP = $env:TMP = 'E:\Dev\tmp'
+$runs = 'D:\Qualia-Local-Lab-20261128\runs'
+$archive = Join-Path $runs 'sensor-vnext-20261226'
+$out = Join-Path $runs 'sensor-feeding-20261227-862701'
+py -3.14 -B -m unittest discover -s scripts -p test_sensor_feeding_pair.py -q
+py -3.14 -B scripts/sensor_feeding_replay.py "$archive\native-vision-01\cycles" "$archive\native-motion-01\cycles"
+py -3.14 -B scripts/run_sensor_feeding_pair.py plan
+py -3.14 -B scripts/run_sensor_feeding_pair.py run --bin-dir "$archive\bin-final" --output $out
+py -3.14 -B scripts/run_sensor_feeding_pair.py audit --output $out
+```
+
+Both lanes construct new procedural founders with seed 862701. CPU construction only proves the initial weights. Training starts independently on the native GPU. The lanes share a matched sequence of 12 distinct training seeds through 862712. Both public seeds and the full training range are excluded from future training in each experiment checkpoint. Historical freshness remains unknown. Preserve partial outputs after interruption. Choose a new output and an unused block with `--first-seed` for a new experiment.
+
+| Block | Trained decisions per lane | Question |
+| --- | ---: | --- |
+| Longer ordinary feeding | 2 × 256 | Does staying in the same scene longer allow contact and an unassisted meal? |
+| Four held / reachable pairs | 8 × 64 | Can the learner choose Eat when food starts in hand or loose within reach? |
+| Ordinary feeding again | 2 × 256 | Do attempts and nourishment persist without prepared opportunities? |
+
+Only the prepared scenes have the trainer's ordinary spoken request. A legal setup Grab establishes the held condition before the learner acts. The loose condition leaves the food unowned. The first three pairs sample at 2.5, then the last pair and ordinary feeding use 1.0. All choices are on-policy. There is no demonstration, scripted action, bonus reward or archived replay. The blocks change several conditions, so they cannot isolate a temperature effect.
+
+Each lane's numbered evidence files separate trained and bootstrap attempts, body effects, setup credit, visible in-radius opportunities and changes to actor and critic coefficients. Native inspection verifies the replay manifest and command totals. The [independent reader](../../scripts/sensor_feeding_replay.py) checks frame identities, decoder inputs, selection likelihoods and joint outcomes. Its standalone archive mode reads the original fixed-food controls without launching the native digest verifier.
+
+The runner freezes policies 1 and 11 and retains their separate final private lives before evaluating either. Both snapshots have received real training. Compare `results.json` per seed and profile for founder meals, repeated meals and failed attempts. Public screens use only 21419 and 53047 with four newborns, natural supplies and no mutations or assistance. A survivor with zero meals earns no feeding credit. This experiment cannot qualify or promote a policy.
