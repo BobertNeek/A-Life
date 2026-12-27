@@ -7,7 +7,7 @@ use alife_world::{HeadlessScenarioBuilder, HeadlessWorldCommand, TerrainData, Wo
 
 use super::*;
 
-fn world() -> HeadlessWorld {
+pub(super) fn world() -> HeadlessWorld {
     let mut world = HeadlessScenarioBuilder::new(921).agent("learner", LEARNER, Vec3f::ZERO).build().unwrap();
     let terrain = TerrainData {
         width: 25,
