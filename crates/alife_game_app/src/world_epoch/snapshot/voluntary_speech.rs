@@ -5,6 +5,7 @@
 //! QUALIA_SPEECH_SEED and QUALIA_SPEECH_TICKS default to 21419 and 512.
 //! QUALIA_SPEECH_SNAPSHOT may name an ordinary published milestone (its
 //! seed wins). QUALIA_SPEECH_REPORT may name a new file outside that snapshot.
+mod peer;
 mod trace;
 
 use super::{check, drain, resume, write_json, GpuLiveBrainRuntime, Protocol, Result};
