@@ -54,7 +54,41 @@ macro_rules! bail_if {
 
 const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
 
+// Authority artifacts contain valid JSON saves but are immutable. Only
+// the public manifest may be replaced. Keep this grammar in sync with
+// authority_artifact_file_name, including older generations.
+fn reserved_publication_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    if name == PUBLISH_LOCK {
+        return true;
+    }
+    let Some(stem) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".json")) else { return false };
+    if stem.ends_with(".sleep-journal-v2") {
+        return true;
+    }
+    let Some((base, tag)) = stem.rsplit_once('.') else { return false };
+    let Some(parts) = tag.strip_prefix("save-g").or_else(|| tag.strip_prefix("sleep-journal-v2-g")) else {
+        return false;
+    };
+    let Some((generation, digest)) = parts.split_once('-') else { return false };
+    !base.is_empty()
+        && generation.len() == 20
+        && generation.bytes().all(|c| c.is_ascii_digit())
+        && digest.len() == 16
+        && digest.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn check_manifest_destination(path: &Path) -> Result<(), GameAppShellError> {
+    bail_if!(
+        reserved_publication_name(path),
+        invalid("GPU checkpoint destination is reserved for immutable artifacts or publication locking")
+    );
+    Ok(())
+}
+
 fn lock_cas(path: &Path) -> Result<(fs::File, MutexGuard<'static, ()>), GameAppShellError> {
+    check_manifest_destination(path)?;
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     path.parent().hash(&mut hash);
@@ -1242,22 +1276,30 @@ impl GpuDurableSaveManifest {
             false,
             &mut GpuSleepJournalPublicationTiming::default(),
         )?;
-        let published = self.commit_authority_pointer(replacement, &pointer)?;
-        bail_if!(
-            published.save != *replacement
-                || published.authority.generation() != Some(&pointer)
-                || self.load_sleep_transaction_journal(&published)? != journal,
-            invalid("atomic GPU checkpoint authority generation failed reopen validation")
-        );
-        Ok(published)
+        // The cold reopen inside the rollback boundary checks the save,
+        // pointer and journal. A further read could report an ordinary
+        // failure after an already committed publication.
+        self.commit_authority_pointer(replacement, &pointer)
     }
 
-    fn snapshot_destination(req: &Path) -> Result<PathBuf, GameAppShellError> {
+    fn snapshot_destination(req: &Path) -> Result<(PathBuf, Option<PathBuf>), GameAppShellError> {
         let req = if req.is_absolute() { req.to_path_buf() } else { std::env::current_dir()?.join(req) };
         let parent = req.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
         fs::create_dir_all(parent)?;
         let file_name = req.file_name().ok_or_else(|| invalid("GPU checkpoint save manifest requires a file name"))?;
-        Ok(fs::canonicalize(parent)?.join(file_name))
+        let path = fs::canonicalize(parent)?.join(file_name);
+        check_manifest_destination(&path)?;
+        // Check existing aliases (including Windows short names) without
+        // redirecting a write through a symlink.
+        let existing = match fs::canonicalize(&path) {
+            Ok(resolved) => {
+                check_manifest_destination(&resolved)?;
+                Some(resolved)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok((path, existing))
     }
 
     /// Complete a manual request after the live exact save has been published.
@@ -1268,14 +1310,18 @@ impl GpuDurableSaveManifest {
         destination: &Path,
         published: &GpuLoadedSaveManifest,
     ) -> Result<(), GameAppShellError> {
-        let path = Self::snapshot_destination(destination)?;
-        let same = path == self.save_path
-            || match fs::canonicalize(&path) {
-                Ok(resolved) => resolved == self.save_path,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e.into()),
-            };
+        let (path, existing) = Self::snapshot_destination(destination)?;
+        let same = path == self.save_path || existing.as_ref() == Some(&self.save_path);
         if !same {
+            // A loaded older pointer may use a custom artifact name.
+            if let Some(pointer) = published.authority.generation() {
+                for name in [&pointer.save.file_name, &pointer.journal.file_name] {
+                    let artifact = self.authority_artifact_path(name)?;
+                    if path == artifact || existing.as_ref() == Some(&artifact) {
+                        return Err(invalid("GPU checkpoint destination is an artifact of the live generation"));
+                    }
+                }
+            }
             Self::publish_snapshot(path, &self.asset_root, &published.save)?;
             return Ok(());
         }
@@ -1297,7 +1343,7 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let asset_root = fs::canonicalize(asset_root)?;
-        let save_path = Self::snapshot_destination(save_path.as_ref())?;
+        let (save_path, _) = Self::snapshot_destination(save_path.as_ref())?;
         replacement.validate_with_asset_root(&asset_root)?;
         let encoded = EncodedArtifact::new(replacement)?;
         let durable = Self { _output_budget: alife_storage::budget_for(&save_path)?, save_path, asset_root };
@@ -1592,6 +1638,28 @@ mod tests {
         let before = fs::read(durable.save_path()).unwrap();
         durable.complete_manual_save(&root.join(".").join("current.json"), &published).unwrap();
         assert_eq!(fs::read(durable.save_path()).unwrap(), before);
+        let pointer = published.authority.generation().unwrap();
+        for name in [
+            &pointer.save.file_name,
+            &pointer.journal.file_name,
+            &first.authority.generation().unwrap().journal.file_name,
+        ] {
+            let path = root.join(name);
+            let bytes = fs::read(&path).unwrap();
+            assert!(durable.complete_manual_save(&path, &published).is_err());
+            assert!(GpuDurableSaveManifest::publish_snapshot(&path, &root, &published.save).is_err());
+            assert!(reserved_publication_name(&root.join(format!("{}. ", name.to_ascii_uppercase()))));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let immutable = root.join(&pointer.save.file_name);
+        let (artifact, direct) = GpuDurableSaveManifest::open_loaded(&immutable, &root).unwrap();
+        let mut changed = direct.save.clone();
+        changed.save_id = "cannot-replace-artifact".into();
+        assert!(artifact.compare_and_swap(&direct.digest, &changed).is_err());
+        assert!(durable.complete_manual_save(&root.join(PUBLISH_LOCK), &published).is_err());
+        assert!(!reserved_publication_name(&root.join(".my.save-g1-2.json")));
+        assert_eq!(durable.load().unwrap(), published);
+        assert_eq!(fs::read(durable.save_path()).unwrap(), before);
         let alternate = root.join("other").join("copy.json");
         durable.complete_manual_save(&alternate, &published).unwrap();
         assert_eq!(GpuDurableSaveManifest::open_loaded(&alternate, &root).unwrap().1.save, published.save);
@@ -1631,6 +1699,8 @@ mod tests {
         let base = durable.load().unwrap();
         assert!(first.same_exact_save(&base));
         assert_eq!(base.exact_save_anchor_digest().unwrap(), anchor);
+        assert!(durable.complete_manual_save(&root.join(&pointer.save.file_name), &base).is_err());
+        assert_eq!(durable.load().unwrap(), base);
         let wrong =
             GpuSleepTransactionJournalV2::try_new(pointer.save.digest.0.clone(), base.save.world.tick, Vec::new())
                 .unwrap();

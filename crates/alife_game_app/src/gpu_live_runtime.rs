@@ -4995,8 +4995,12 @@ impl GpuLiveBrainRuntime {
         if !rollback_journal.entries.is_empty() {
             let exact_base = runtime.checkpoint_durability.as_ref().expect("durability was just installed");
             let cleared = GpuSleepTransactionJournalV2::empty(&exact_base.published)?;
-            exact_base.durable_manifest.publish_sleep_transaction_journal(&exact_base.published, &cleared)?;
-            let refreshed = exact_base.durable_manifest.load()?;
+            // Adopt the generation published under the lock. A second
+            // load could pair a later writer's journal with our empty count.
+            let refreshed = exact_base
+                .durable_manifest
+                .publish_sleep_transaction_journal_profiled(&exact_base.published, &cleared, false)?
+                .published;
             let durability = runtime
                 .checkpoint_durability
                 .as_mut()
