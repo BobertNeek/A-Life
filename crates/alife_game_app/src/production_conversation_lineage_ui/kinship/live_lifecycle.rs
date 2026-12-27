@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod checkpoint;
+
 const SEED: u64 = 21_419;
 const PHASE: &str = "QUALIA_LIFECYCLE_TEST_PHASE";
 
@@ -59,7 +61,7 @@ fn new_game_turnover_and_fresh_process_memorials() {
     }
 }
 
-fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary) {
+fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary, Option<PortableSaveFile>) {
     let mut launch = ProductionVoxelLaunchConfig::from_manifest(
         default_environment_manifest_path(),
         None,
@@ -71,16 +73,20 @@ fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary) {
     launch.ui_settings_path = Some(root.join("profile/ui.json"));
     launch.world_source = ProductionWorldSource::NewGame { seed: SEED };
     launch.app_launch.save_path = launch.canonical_new_game_save_path().unwrap();
+    assert!(launch.app_launch.save_path.starts_with(root));
     let assets = root.join("inputs");
-    if new_game {
+    let cold_input = if new_game {
         fs::create_dir_all(assets.join("assets")).unwrap();
         let reference = "assets/tiny_generated_weights_ref.json";
         fs::copy(launch.app_launch.asset_root.join(reference), assets.join(reference)).unwrap();
         assert_eq!(launch.new_game_founder, NewGameFounderSelection::CertifiedStandard2048);
         assert_eq!(launch.effective_population(), 4);
+        None
     } else {
         launch.world_source = ProductionWorldSource::LoadExisting;
-    }
+        // Capture the preceding process's file before admission can reconcile or republish it.
+        Some(PortableSaveFile::from_json_file(&launch.app_launch.save_path).unwrap())
+    };
     launch.app_launch.asset_root = assets;
     let (mut app, summary) = build_production_voxel_frontend_app_shell(&launch).unwrap();
     let hw = runtime(&app).hardware_receipt();
@@ -92,6 +98,7 @@ fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary) {
         summary.effective_population
     );
     assert!(summary.diagnostics.authoritative && summary.real_save_loaded && !summary.mock_data_source);
+    assert_eq!(summary.save_path, launch.app_launch.save_path);
     assert!(summary.save_path.starts_with(root) && summary.asset_root.starts_with(root));
     assert!(summary.ui_settings_path.starts_with(root) && summary.player_settings_path.starts_with(root));
     assert!(runtime(&app).player_lineage_archive().unwrap().0.root().starts_with(root));
@@ -101,7 +108,7 @@ fn open(root: &Path, new_game: bool) -> (App, ProductionVoxelLaunchSummary) {
     app.update();
     press(&mut app, KeyCode::Enter);
     app.world_mut().resource_mut::<ProductionGpuBrainTickScheduleResource>().pause();
-    (app, summary)
+    (app, summary, cold_input)
 }
 
 fn runtime(app: &App) -> &GpuLiveBrainRuntime {
@@ -197,7 +204,8 @@ fn step(app: &mut App) {
 }
 
 fn save(app: &mut App, summary: &ProductionVoxelLaunchSummary) -> PortableSaveFile {
-    let before = tick(app);
+    let requested = runtime(app).world().clone();
+    let before = requested.tick().raw();
     press(app, KeyCode::KeyS);
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
@@ -224,10 +232,7 @@ fn save(app: &mut App, summary: &ProductionVoxelLaunchSummary) -> PortableSaveFi
     assert_eq!(before, tick(app));
     assert_eq!(saved.world.tick.raw(), before);
     assert_eq!(saved.creatures.len(), runtime(app).residency_summary().handle_count);
-    assert_eq!(
-        saved.restore_headless_world().unwrap().canonical_signature_digest().unwrap(),
-        runtime(app).world().canonical_signature_digest().unwrap()
-    );
+    checkpoint::verify(&saved, &[("save request", &requested), ("after publication", runtime(app).world())]);
     println!("saved tick={before} population={} digest={}", saved.creatures.len(), digest(&saved));
     saved
 }
@@ -236,25 +241,26 @@ fn digest(value: &impl serde::Serialize) -> blake3::Hash {
     blake3::hash(&serde_json::to_vec(value).unwrap())
 }
 
-fn assert_exact(app: &mut App, saved: &PortableSaveFile) {
+fn assert_exact(app: &mut App, saved: &PortableSaveFile, phase: &str) {
     let mut host = app.world_mut().non_send_mut::<ProductionGpuBrainRuntimeResource>();
     let rt = &mut host.runtime;
+    let disk = checkpoint::verify(saved, &[(phase, rt.world())]);
     let restored = rt.capture_portable_checkpoint().unwrap();
     assert_eq!(saved.world.tick, rt.world().tick());
-    assert_eq!(digest(&saved.world), digest(&restored.world), "world changed across reload");
+    checkpoint::assert_serialized(phase, "world", &saved.world, &restored.world);
     assert_eq!(saved.creatures.len(), restored.creatures.len());
     for (expected, actual) in saved.creatures.iter().zip(&restored.creatures) {
         let brain = expected.gpu_brain.as_ref().unwrap();
         assert_eq!(brain.checkpoint_tick, saved.world.tick);
         assert_eq!(brain.sensor_profile.profile().unwrap(), SensorProfile::GroundedTerrainVisionV1);
         assert!(brain.exact_cognitive_state.is_some() && brain.life_statistics.is_some());
-        assert_eq!(digest(expected), digest(actual), "acquired state changed for {:?}", expected.organism_id);
+        checkpoint::assert_serialized(phase, &format!("creature {}", expected.organism_id.raw()), expected, actual);
         let record = rt.world().organism_registry().get(expected.organism_id).unwrap();
         assert_eq!(rt.archive_birth_manifest(expected.organism_id), record.archive().birth_manifest_digest());
     }
     assert_eq!(digest(&saved.assets), digest(&restored.assets));
     let relationships = rt.world().habitat_presentation_projection().unwrap();
-    assert_eq!(relationships, saved.restore_headless_world().unwrap().habitat_presentation_projection().unwrap());
+    assert_eq!(relationships, disk.habitat_presentation_projection().unwrap());
     let pairs = relationships.creatures.iter().map(|c| c.relationships.len()).sum::<usize>();
     let observed = relationships
         .creatures
@@ -283,7 +289,7 @@ fn assert_exact(app: &mut App, saved: &PortableSaveFile) {
 }
 
 fn hatch(root: &Path) {
-    let (mut app, summary) = open(root, true);
+    let (mut app, summary, _) = open(root, true);
     let world = runtime(&app).world();
     let founders = (1..=4).map(|id| world.organism_registry().get(OrganismId(id)).unwrap()).collect::<Vec<_>>();
     let r86 = crate::certified_n2048_germline().unwrap();
@@ -353,7 +359,7 @@ fn hatch(root: &Path) {
             .count()
             >= 3
     );
-    assert_exact(&mut app, &saved);
+    assert_exact(&mut app, &saved, "post-hatch capture");
 }
 
 // Project only the founder's organs through the real senescence curve.
@@ -524,9 +530,9 @@ fn verify_lives(app: &App) {
 }
 
 fn retire(root: &Path) {
-    let (mut app, summary) = open(root, false);
-    let saved = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    assert_exact(&mut app, &saved);
+    let (mut app, summary, cold_input) = open(root, false);
+    let saved = cold_input.unwrap();
+    assert_exact(&mut app, &saved, "cold load before retirement");
     let prior = root.join("before-retirement.json");
     saved.to_json_file(&prior).unwrap();
     for raw in 1..=4 {
@@ -569,20 +575,20 @@ fn retire(root: &Path) {
     let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
     assert!(ux.last_error.is_none(), "in-game load failed: {:?}", ux.last_error);
     assert_eq!(usize::from(ux.population), saved.creatures.len());
-    assert_exact(&mut app, &saved);
+    assert_exact(&mut app, &saved, "quick load after retirement");
     verify_lives(&app);
     verify_album(&mut app);
     // The archive still contains lives from the later world. Rewinding must
     // reattach the original births and never turn those lives into ghosts.
     load_path(&mut app, &prior);
-    assert_exact(&mut app, &PortableSaveFile::from_json_file(&prior).unwrap());
+    assert_exact(&mut app, &PortableSaveFile::from_json_file(&prior).unwrap(), "rewind to founders");
     let founder = runtime(&app).world().organism_registry().get(OrganismId(1)).unwrap().world_entity_id();
     open_family(&mut app, founder);
     assert_eq!(app.world().resource::<State>().chronicle.deceased, 0);
     press(&mut app, KeyCode::Escape);
     app.update();
     load_path(&mut app, &summary.save_path);
-    assert_exact(&mut app, &saved);
+    assert_exact(&mut app, &saved, "return from rewind");
     verify_album(&mut app);
     let (library, _) = runtime(&app).player_lineage_archive().unwrap();
     let index = library.root().join("lineage.db");
@@ -607,9 +613,9 @@ fn reject_without_mutation(app: &mut App, path: &Path) {
 }
 
 fn reopen(root: &Path) {
-    let (mut app, summary) = open(root, false);
-    let saved = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    assert_exact(&mut app, &saved);
+    let (mut app, summary, cold_input) = open(root, false);
+    let saved = cold_input.unwrap();
+    assert_exact(&mut app, &saved, "cold load after retirement");
     verify_lives(&app);
     verify_album(&mut app);
     let before = tick(&app);
@@ -642,10 +648,10 @@ fn reopen(root: &Path) {
     legacy.world.island_life.as_mut().unwrap().dressing.as_mut().unwrap().memorial_archives.clear();
     legacy.to_json_file(&legacy_path).unwrap();
     load_path(&mut app, &legacy_path);
-    assert_exact(&mut app, &legacy);
+    assert_exact(&mut app, &legacy, "legacy memorial load");
     verify_album(&mut app);
     load_path(&mut app, &summary.save_path);
-    assert_exact(&mut app, &saved);
+    assert_exact(&mut app, &saved, "return from legacy save");
     step(&mut app);
     let continued = save(&mut app, &summary);
     assert!(continued.world.tick > saved.world.tick);
