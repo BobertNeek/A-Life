@@ -16,7 +16,7 @@ use alife_core::{
 };
 use bytemuck::{Pod, Zeroable};
 
-use crate::closed_loop_buffers::GpuFixedSlotUpload;
+use crate::closed_loop_buffers::{validate_active_range, GpuFixedSlotUpload};
 use crate::{
     map_gpu_contract_error, pack_replay_eligibility_sample, unpack_replay_eligibility_sample, GpuBrainCheckpointParts,
     GpuBrainHandle, GpuBrainSlot, GpuClosedLoopBackend, GpuConsolidationRequestRecord, GpuFixedSlotRanges,
@@ -506,6 +506,8 @@ impl GpuClosedLoopBackend {
             || join_pair([state.replay_generation_lo, state.replay_generation_hi]) != staged.replay_journal_generation
             || state.replay_cursor != 0
             || state.replay_event_count != 0
+            || state.replay_event_capacity != request.max_replay_events
+            || state.replay_sample_capacity != request.max_replay_eligibility_samples
             || state.pending_valid != 0
         {
             self.mark_device_lost();
@@ -1383,8 +1385,17 @@ fn replay_reset_digest_from_words(
     state: &GpuSlotLearningStateRecord,
     generation: u64,
 ) -> Result<[u64; 4], ScaffoldContractError> {
-    let events = absolute_slice(words, ranges.mutable_state_words.start, &ranges.layout.replay_event_words)?;
-    let samples = absolute_slice(words, ranges.mutable_state_words.start, &ranges.layout.replay_sample_words)?;
+    // Growth preserves the source journal inside a larger fixed arena. Hash
+    // every logical slot (even when empty) and reject dirty arena padding.
+    let active = |range: &Range<u32>, count: usize| {
+        validate_active_range(words, ranges.mutable_state_words.start, range, count)
+            .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)
+    };
+    let event_words = (state.replay_event_capacity as usize)
+        .checked_mul(REPLAY_EVENT_WORDS)
+        .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let events = active(&ranges.layout.replay_event_words, event_words)?;
+    let samples = active(&ranges.layout.replay_sample_words, state.replay_sample_capacity as usize)?;
     let all_spans = pod_slice_from_absolute::<GpuReplaySynapseSpanRecord>(
         words,
         ranges.mutable_state_words.start,
@@ -1632,4 +1643,54 @@ fn join_digest(values: [u32; 8]) -> [u64; 4] {
 
 fn join_digest2(values: [u32; 4]) -> [u64; 2] {
     std::array::from_fn(|index| join_pair([values[index * 2], values[index * 2 + 1]]))
+}
+
+#[test]
+fn inherited_sleep_journal_hashes_identically_in_native_and_doubled_arenas() {
+    use crate::closed_loop_buffers::GpuFixedClassArenaPlan;
+    use alife_core::BrainCapacityClass;
+
+    let source = BrainCapacityClass::n2048();
+    let events = source.execution().max_replay_events();
+    let samples = source.execution().max_replay_eligibility_samples();
+    let state = GpuSlotLearningStateRecord {
+        replay_event_capacity: events,
+        replay_sample_capacity: samples,
+        replay_span_count: samples / events,
+        ..GpuSlotLearningStateRecord::zeroed()
+    };
+    let spans = (0..state.replay_span_count)
+        .map(|i| GpuReplaySynapseSpanRecord {
+            local_synapse_id: i,
+            sample_start: i * events,
+            sample_count: 0,
+            reserved: 0,
+        })
+        .collect::<Vec<_>>();
+    let expected = replay_reset_digest(2, 0, 0, events, samples, &[], &[], &spans).unwrap();
+    for class in [source, BrainCapacityClass::n4096_research()] {
+        let arena = GpuFixedClassArenaPlan::new(class, 2, 512 * 1024 * 1024).unwrap();
+        let ranges = arena.slot_ranges(1).unwrap();
+        let mut words = vec![0; ranges.mutable_state_words.len()];
+        let local = |offset: u32| (offset - ranges.mutable_state_words.start) as usize;
+        let start = local(ranges.layout.replay_span_words.start);
+        let encoded = bytemuck::cast_slice::<_, u32>(&spans);
+        words[start..start + encoded.len()].copy_from_slice(encoded);
+        let digest = |words: &[u32]| replay_reset_digest_from_words(words, &ranges, &state, 2);
+        assert_eq!(digest(&words).unwrap(), expected);
+        for (range, len) in [
+            (&ranges.layout.replay_event_words, events as usize * REPLAY_EVENT_WORDS),
+            (&ranges.layout.replay_sample_words, samples as usize),
+        ] {
+            let end = local(range.start) + len;
+            words[end - 1] = 1;
+            assert_ne!(digest(&words).unwrap(), expected, "last logical word was skipped");
+            words[end - 1] = 0;
+            if end < local(range.end) {
+                words[end] = 1;
+                assert_eq!(digest(&words), Err(ScaffoldContractError::ConsolidationGenerationMismatch));
+                words[end] = 0;
+            }
+        }
+    }
 }

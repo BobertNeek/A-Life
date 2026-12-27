@@ -9,7 +9,9 @@ pub use abi::*;
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) use bucket::pack_dendritic_and_vnext_plan_words;
 pub use bucket::*;
-pub(crate) use bucket::{GpuFixedClassArenaBuffers, GpuFixedClassArenaPlan, GpuFixedSlotRanges, ReusableReadbackPool};
+pub(crate) use bucket::{
+    validate_active_range, GpuFixedClassArenaBuffers, GpuFixedClassArenaPlan, GpuFixedSlotRanges, ReusableReadbackPool,
+};
 pub use perception::*;
 pub use upload::*;
 

@@ -455,12 +455,25 @@ fn corrupt_mask_cannot_stage_sleep_or_consume_the_journal() {
     let request =
         backend.prepare_sleep_consolidation(handle, alife_core::ConsolidationIntent { cycle_id: 1 }, &replay).unwrap();
     backend.invalidate_first_stratum_for_test(handle).unwrap();
-    assert!(backend.submit_sleep_consolidation(handle, &request, &replay).is_err());
+    assert_eq!(
+        backend.submit_sleep_consolidation(handle, &request, &replay),
+        Err(alife_core::ScaffoldContractError::NeuralBackendUnavailable)
+    );
+    assert!(matches!(backend.state(), alife_gpu_backend::GpuBackendState::DeviceLost { .. }));
+    // Rejection quarantines the backend. Compare the journal, including its
+    // physical layout and cursor, via the read-only device probe.
     let after = backend.plasticity_probe_for_test(handle).unwrap();
+    assert_eq!(after.receipt[3], 512, "WGSL must reject the malformed stratum");
+    assert_eq!(after.learning, before.learning);
+    assert_eq!(after.pending, before.pending);
     assert_eq!(after.active_fast, before.active_fast);
     assert_eq!(after.active_lifetime, before.active_lifetime);
     assert_eq!(after.host_generations, before.host_generations);
     assert_eq!(after.replay_events, before.replay_events);
+    assert_eq!(after.replay_spans, before.replay_spans);
     assert_eq!(after.replay_samples, before.replay_samples);
-    assert_eq!(backend.build_sleep_replay_batch(handle).unwrap(), replay);
+    assert_eq!(
+        backend.build_sleep_replay_batch(handle),
+        Err(alife_core::ScaffoldContractError::NeuralBackendUnavailable)
+    );
 }

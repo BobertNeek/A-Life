@@ -1058,7 +1058,7 @@ fn validate_learning_slot_layout(
     Ok(())
 }
 
-fn validate_active_range<'a>(
+pub(crate) fn validate_active_range<'a>(
     heap: &'a [u32],
     heap_base: u32,
     range: &Range<u32>,
