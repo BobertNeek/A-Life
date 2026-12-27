@@ -9,6 +9,9 @@ use alife_world::{
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "linux")]
+mod scale;
+
 fn launch() -> Result<(TemporaryDirectory, Fresh)> {
     let temp = TemporaryDirectory::new()?;
     let work = temp.path().join("work");
@@ -41,7 +44,10 @@ fn fixture() -> Result<(TemporaryDirectory, Scratch)> {
 
 // Follow the production store's create-new -> hard-link -> unlink pattern.
 fn asset(root: &Path, kind: &str) -> Result<AssetManifestEntry> {
-    let bytes = kind.as_bytes();
+    asset_bytes(root, kind, kind.as_bytes())
+}
+
+fn asset_bytes(root: &Path, kind: &str, bytes: &[u8]) -> Result<AssetManifestEntry> {
     let digest = PortableAssetDigest::for_bytes(bytes);
     let suffix = digest.0.strip_prefix("fnv1a64:").unwrap();
     let name = format!("{kind}-{suffix}.json");
@@ -370,20 +376,17 @@ fn refuses_directory_substitution() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn unlinked_receipt_stays_pinned_and_identical_recreation_survives() -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+fn identical_recreation_survives_even_if_the_inode_number_matches() -> Result<()> {
     let _serial = SERIAL.lock().unwrap();
     let (_temp, mut scratch) = fixture()?;
     let relative = PathBuf::from(asset(&scratch.root, "recycled")?.relative_path);
     let path = scratch.root.join(&relative);
     fs::remove_file(&path)?;
     fs::write(&path, b"recycled")?;
-    {
-        let receipts = scratch.writes.lock().unwrap();
-        let old = receipts.pins[&relative].metadata()?;
-        assert_eq!(old.nlink(), 0);
-        assert_ne!(old.ino(), fs::metadata(&path)?.ino());
-    }
+    // Simulate inode reuse deterministically even on a filesystem that did
+    // not immediately recycle it. The kernel identity must still disagree.
+    let id = files::id(&files::open(&path, false)?)?;
+    scratch.writes.lock().unwrap().writes.get_mut(&relative).unwrap().id = id;
     assert!(scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default()).is_err());
     assert_eq!(fs::read(path)?, b"recycled");
     Ok(())
@@ -391,23 +394,16 @@ fn unlinked_receipt_stays_pinned_and_identical_recreation_survives() -> Result<(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn excess_writes_are_not_reclaimable_without_handles() -> Result<()> {
+fn another_marked_file_cannot_inherit_a_receipt() -> Result<()> {
     let _serial = SERIAL.lock().unwrap();
     let (_temp, mut scratch) = fixture()?;
-    for n in 0..140 {
-        asset(&scratch.root, &format!("bank-{n}"))?;
-    }
-    let last = asset(&scratch.root, "unowned")?;
-    let count = {
-        let receipts = scratch.writes.lock().unwrap();
-        assert!(!receipts.writes.contains_key(Path::new(&last.relative_path)));
-        assert!(receipts.pins.len() <= 128);
-        receipts.pins.len()
-    };
-    let mut report = Report::default();
-    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
-    assert_eq!(report.files_removed, count as u64);
-    assert!(scratch.writes.lock().unwrap().pins.is_empty());
-    assert_eq!(fs::read(scratch.root.join(last.relative_path))?, b"unowned");
+    let first = PathBuf::from(asset_bytes(&scratch.root, "first", b"same")?.relative_path);
+    let second = asset_bytes(&scratch.root, "second", b"same")?;
+    let path = scratch.root.join(&first);
+    fs::rename(scratch.root.join(second.relative_path), &path)?;
+    let id = files::id(&files::open(&path, false)?)?;
+    scratch.writes.lock().unwrap().writes.get_mut(&first).unwrap().id = id;
+    assert!(scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default()).is_err());
+    assert_eq!(fs::read(path)?, b"same");
     Ok(())
 }

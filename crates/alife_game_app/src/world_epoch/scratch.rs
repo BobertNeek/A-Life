@@ -2,6 +2,8 @@
 //! listing, a manifest, or a previous run. The in-memory receipts die with us.
 mod files;
 #[cfg(target_os = "linux")]
+mod ownership;
+#[cfg(target_os = "linux")]
 mod quarantine;
 
 use std::{
@@ -116,7 +118,7 @@ type Paths = BTreeSet<PathBuf>;
 struct Receipts {
     writes: BTreeMap<PathBuf, Stamp>,
     #[cfg(target_os = "linux")]
-    pins: BTreeMap<PathBuf, File>,
+    pins: ownership::Pins,
 }
 
 impl Receipts {
@@ -126,11 +128,10 @@ impl Receipts {
         self.pins.remove(&target);
         let Ok(stamp) = Stamp::written(file, data) else { return };
         #[cfg(target_os = "linux")]
-        if target.starts_with(GPU) || target.to_str().is_some_and(|name| name.starts_with(".active.json.save-g")) {
-            // A numeric inode alone can be recycled. No pin means no receipt:
-            // unowned banks stay put and an unaccounted save stops the pass.
-            let Some(pin) = files::pin_writer(file, self.pins.len(), target.starts_with(GPU)) else { return };
-            self.pins.insert(target.clone(), pin);
+        if (target.starts_with(GPU) || target.to_str().is_some_and(|name| name.starts_with(".active.json.save-g")))
+            && !self.pins.insert(&target, file)
+        {
+            return;
         }
         self.writes.insert(target, stamp);
     }
@@ -253,6 +254,8 @@ struct Report {
     files_removed: u64,
     bytes_removed: u64,
     skipped: Option<String>,
+    #[cfg(target_os = "linux")]
+    ownership_before_retirement: ownership::Usage,
 }
 
 impl Scratch {
@@ -278,6 +281,10 @@ impl Scratch {
             #[cfg(target_os = "linux")]
             pins,
         } = &mut *receipts;
+        #[cfg(target_os = "linux")]
+        {
+            report.ownership_before_retirement = pins.usage();
+        }
         check(names(root)?.difference(&self.initial).all(|p| writes.contains_key(p)), "unknown work artifact")?;
 
         // A journal-only publication can reuse an older save. Keep the actual
@@ -291,7 +298,7 @@ impl Scratch {
             serde_json::from_slice(&bytes)?
         };
         // File identities cover equivalent Windows path spellings.
-        let mut keep = BTreeSet::from([files::id(&head)?]);
+        let mut keep = BTreeSet::new();
         for artifact in [&pointer.save, &pointer.journal] {
             let name = &artifact.file_name;
             check(
@@ -317,7 +324,11 @@ impl Scratch {
             report.skipped = Some("checkpoint reader busy".into());
             return Ok(());
         };
+        // The immutable pair and banks survive the next pass. The mutable
+        // pointer is replaced in place, so its inode can be recycled before
+        // then. Only protect that identity in this pass.
         let milestone = keep.clone();
+        keep.insert(files::id(&head)?);
         let known: BTreeSet<_> =
             assets.entries.iter().chain(&exact.entries).map(|e| e.relative_path.as_str()).collect();
         for name in readers.paths().collect::<BTreeSet<_>>().difference(&known) {
@@ -330,6 +341,29 @@ impl Scratch {
             writes.keys().filter_map(|p| p.to_str().and_then(generation)).all(|g| g <= pointer.generation),
             "uncommitted authority artifact",
         )?;
+        #[cfg(target_os = "linux")]
+        for relative in &pins.retained {
+            // Without a lifetime witness the save is never eligible for
+            // deletion. Verify its actual contents before trusting its list
+            // of dependencies, independent of the current working head.
+            #[derive(Deserialize)]
+            struct SavedAssets {
+                assets: AssetManifest,
+            }
+            let mut file = files::open(&root.join(relative), false)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let stamp = Stamp::written(&file, &bytes)?;
+            check(writes.get(relative) == Some(&stamp), "retained save changed")?;
+            keep.insert(stamp.id);
+            for entry in serde_json::from_slice::<SavedAssets>(&bytes)?.assets.entries {
+                check(
+                    entry.relative_path.strip_prefix("gpu-brain/").is_some_and(gpu_name),
+                    "unfamiliar retained bank",
+                )?;
+                keep.insert(files::id(&files::open(&root.join(entry.relative_path), false)?)?);
+            }
+        }
         // Keep the previous milestone too. Retire superseded saves before
         // their assets so an unaccounted save stops the pass.
         // A loaded reader holds its decoded save but may still need its own
@@ -358,8 +392,7 @@ impl Scratch {
             let dir = if relative.starts_with(GPU) { &self.gpu } else { &self.work };
             #[cfg(target_os = "linux")]
             {
-                let pin = pins.get(&relative).ok_or("missing scratch writer handle")?;
-                check(files::id(pin)? == stamp.id, "scratch writer handle changed")?;
+                pins.verify(&relative, &file)?;
                 let private = match &mut self.quarantine {
                     Some(existing) => existing,
                     slot => slot.insert(quarantine::Quarantine::create(&self.gpu, &root.join(GPU))?),

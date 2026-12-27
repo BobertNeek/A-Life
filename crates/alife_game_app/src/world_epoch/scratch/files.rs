@@ -10,12 +10,14 @@ use super::{check, Result};
 pub(super) type Id = (u64, u64);
 pub(super) const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
 
-// Reserve room for control files even when a capture writes thousands of
-// banks. Also leave ample headroom for the runner under a low process limit.
+// Bounded fallback when inotify is unavailable or out of watches. Respect
+// the actual process limit, leaving headroom for the runner and a separate
+// reserve for control files even during a burst of bank writes.
 #[cfg(target_os = "linux")]
 pub(super) fn pin_writer(file: &File, held: usize, bank: bool) -> Option<File> {
-    let limit = if bank { 128 } else { 160 };
-    if held >= limit {
+    const MAX_PINS: usize = 2048;
+    let reserve = if bank { 64 } else { 0 };
+    if held >= MAX_PINS - reserve {
         return None;
     }
     let limits = fs::read_to_string("/proc/self/limits").ok()?;
@@ -27,7 +29,8 @@ pub(super) fn pin_writer(file: &File, held: usize, bank: bool) -> Option<File> {
         .parse::<usize>()
         .ok()?;
     let open = fs::read_dir("/proc/self/fd").ok()?.try_fold(0usize, |n, fd| fd.ok().map(|_| n + 1))?;
-    if soft.saturating_sub(open) <= 128 {
+    let headroom = (soft / 4).clamp(128, 1024);
+    if soft.saturating_sub(open) <= headroom + reserve {
         return None;
     }
     file.try_clone().ok()
