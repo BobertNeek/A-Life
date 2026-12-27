@@ -453,7 +453,9 @@ impl MemoryCapture {
         let Some(buffer) = self.buffer else { return probes };
         if self.ticket.is_some_and(GpuCompactMapTicket::mapping_succeeded) {
             if let Ok(view) = buffer.slice(..).get_mapped_range() {
-                for (binding, bytes) in self.bindings.iter().zip(view.chunks_exact(ROW_BYTES as usize)) {
+                let (rows, remainder) = view.as_chunks::<{ ROW_BYTES as usize }>();
+                debug_assert!(remainder.is_empty() && rows.len() == self.bindings.len());
+                for (binding, bytes) in self.bindings.iter().zip(rows) {
                     let Some(tick) = ticks.get(binding.original) else { continue };
                     probes[binding.original] = binding.decode(&bytemuck::pod_read_unaligned(bytes), tick);
                 }
