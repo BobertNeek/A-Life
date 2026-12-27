@@ -59,6 +59,7 @@ impl N2048ExperimentalGraphV1 {
             profile,
             SensorProfile::GroundedObjectSlotsV1
                 | SensorProfile::GroundedTerrainVisionV1
+                | SensorProfile::GroundedTerrainMotionV3
                 | SensorProfile::GroundedTerrainObjectPortsV2
         )
     }

@@ -800,12 +800,7 @@ fn enumerate_grounded_candidates_selected(
     selected_override: Option<Vec<usize>>,
     heading_only: bool,
 ) -> Result<Vec<ActionCandidate>, ScaffoldContractError> {
-    if !matches!(
-        profile,
-        SensorProfile::GroundedObjectSlotsV1
-            | SensorProfile::GroundedTerrainVisionV1
-            | SensorProfile::GroundedTerrainObjectPortsV2
-    ) {
+    if profile == SensorProfile::PrivilegedAffordanceV1 || grounded.gaze_motion != profile.uses_gaze_motion() {
         return Err(ScaffoldContractError::SensorProfileMismatch);
     }
     if grounded.slots().len() != grounded.transports().len()

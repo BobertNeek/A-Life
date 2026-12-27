@@ -199,6 +199,23 @@ pub struct WorldObject {
 }
 
 impl WorldObject {
+    /// The same raw sensing pose feeds the current frame and post-action
+    /// successor. Projection into neural coordinates happens exactly once.
+    pub fn grounded_observer_body(&self, terrain_vision: bool) -> BodySnapshot {
+        let gaze_yaw = self.body_yaw + self.head_yaw;
+        BodySnapshot {
+            pose: Pose {
+                translation: self.position,
+                rotation: if terrain_vision {
+                    Quatf::new(0.0, (gaze_yaw * 0.5).sin(), 0.0, (gaze_yaw * 0.5).cos())
+                } else {
+                    Quatf::IDENTITY
+                },
+            },
+            velocity: Velocity { linear: self.grounded_physical.velocity, angular: Vec3f::ZERO },
+        }
+    }
+
     fn blocks_sight(&self) -> bool {
         // Peers are visible targets. Their contact spheres would otherwise
         // hide the rest of the group and food from a hatchling in a crowd.
@@ -4403,6 +4420,7 @@ impl HeadlessWorld {
             }
             SensorProfile::GroundedObjectSlotsV1
             | SensorProfile::GroundedTerrainVisionV1
+            | SensorProfile::GroundedTerrainMotionV3
             | SensorProfile::GroundedTerrainObjectPortsV2 => {
                 let terrain_vision = profile.has_terrain_vision();
                 let started = timing.as_ref().map(|_| std::time::Instant::now());
@@ -4441,7 +4459,7 @@ impl HeadlessWorld {
                     (None, false) => (None, None, self.physical_observation_snapshot(organism_id, tick)?),
                 };
                 let (mut grounded, tracked_update) =
-                    GroundedSensorExtractor::extract_staged(&snapshot, &self.tracked_objects)?;
+                    GroundedSensorExtractor::extract_staged(&snapshot, &self.tracked_objects, profile)?;
                 let embodiment = self.organism_registry.get(organism_id).map(WorldOrganismRecord::embodiment);
                 if terrain_vision {
                     grounded.calibrate(embodiment)?;
@@ -4815,16 +4833,8 @@ impl HeadlessWorld {
         index: Option<&HeadlessPerceptionBatchIndex>,
         sight_cache: Option<&ObserverSightCache>,
     ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
-        let gaze_yaw = observer.body_yaw + observer.head_yaw;
-        let observer_pose = Pose {
-            translation: observer.position,
-            rotation: if terrain_vision {
-                Quatf::new(0.0, (gaze_yaw * 0.5).sin(), 0.0, (gaze_yaw * 0.5).cos())
-            } else {
-                Quatf::IDENTITY
-            },
-        };
-        let observer_velocity = Velocity { linear: observer.grounded_physical.velocity, angular: Vec3f::ZERO };
+        let BodySnapshot { pose: observer_pose, velocity: observer_velocity } =
+            observer.grounded_observer_body(terrain_vision);
         let local_contact_obstacles = match index {
             Some(index) => Some(self.indexed_local_obstacles(
                 observer.position,

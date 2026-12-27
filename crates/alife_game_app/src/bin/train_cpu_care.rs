@@ -45,10 +45,21 @@ fn run() -> Res {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     if strs.first() == Some(&"--initialize-founder") {
-        let ["--initialize-founder", "--output", out, "--seed", seed] = strs.as_slice() else {
-            return Err("construction only: --initialize-founder --output NEW_SOURCE --seed SEED; training arguments are forbidden".into());
+        let ["--initialize-founder", "--output", out, "--seed", seed, options @ ..] = strs.as_slice() else {
+            return Err(
+                "construction only: --initialize-founder --output NEW_SOURCE --seed SEED [--sensor-profile NAME]"
+                    .into(),
+            );
         };
-        let r = app::initialize_cpu_care_founder(Path::new(out), seed.parse()?)?;
+        let r = match options {
+            [] => app::initialize_cpu_care_founder(Path::new(out), seed.parse()?)?,
+            ["--sensor-profile", name] => app::initialize_cpu_care_founder_for_profile(
+                Path::new(out),
+                seed.parse()?,
+                app::parse_fresh_care_sensor_profile(name)?,
+            )?,
+            _ => return Err("founder construction forbids training or continuation arguments".into()),
+        };
         return print_json(&r);
     }
     match strs.as_slice() {
@@ -61,7 +72,7 @@ fn run() -> Res {
     while let Some(key) = iter.next() {
         match key.as_str() {
             "--help" | "-h" => {
-                println!("Construction only: train_cpu_care --initialize-founder --output NEW_SOURCE --seed SEED. Creates an explicitly untrained disposable founder with zero world steps and zero optimizer updates; it runs no care lesson or evaluation.");
+                println!("Construction only: train_cpu_care --initialize-founder --output NEW_SOURCE --seed SEED [--sensor-profile grounded-terrain-vision-v1|grounded-terrain-motion-v3]. Creates an untrained founder with zero world steps and zero optimizer updates.");
                 println!("train_cpu_care --previous FINAL_PORTABLE_OR_CPU_SOURCE --output NEW_CPU_LANE/NEW_EPISODE --seed-history EXACT_HISTORY --seed EXPLICIT_NEW_SEED --lesson eat_held_food|eat_reachable_food|feeding|obstacle_navigation|relocated_food --decisions 1..128 [--temperature 1] [--food-need-condition newborn_v1|ordinary_healthy_aging_v1] [--food-offset-x X --food-offset-z Z] [--layout-json JSON] [--known-exclusions] [--record-diagnostic-replay]\n\nThe opt-in ordinary healthy aging condition applies only to Feeding/RelocatedFood and preserves their geometry and cues.\n\nBulky raw diagnostic replay is opt-in; in-memory training and checkpoint state are unchanged.\n\nDevelopment only: --fixture replaces --previous and --seed-history. No GPU/device is created. New prepared episode body/private cognition; full inherited founder and actor/value Adam state. A separate original individual archive remains required. No automatic curriculum progression or terminal GPU individual restore is claimed.");
                 println!("\nFood offsets are feeding-only world X/Z displacements from the founder, with finite distance 0.5..=8 world units.");
                 println!("\n--replay-execution reference|cadence-csr selects offline CPU training replay only. Reference is default; collection remains Reference. This does not accelerate GPU PPO.");

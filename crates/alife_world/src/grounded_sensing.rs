@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use alife_core::{
     BodySnapshot, Confidence, ContextStreams, GroundedObjectSlotV1, NormalizedScalar, OrganismId, PeripheralSummary,
-    Pose, SalienceComponents, ScaffoldContractError, SensoryChannels, SensorySnapshot, StableFocusIdentity, Tick,
-    TrackedObjectId, Validate, Vec3f, Velocity, WorldEntityId, MAX_GROUNDED_OBJECT_SLOTS, MAX_PERIPHERAL_SUMMARIES,
+    Pose, SalienceComponents, ScaffoldContractError, SensorProfile, SensoryChannels, SensorySnapshot,
+    StableFocusIdentity, Tick, TrackedObjectId, Validate, Vec3f, Velocity, WorldEntityId, MAX_GROUNDED_OBJECT_SLOTS,
+    MAX_PERIPHERAL_SUMMARIES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,7 @@ use crate::{PhysicalTrackingKey, PhysicalTrackingProvenance, StablePhysicalDescr
 
 pub const GROUNDED_VISION_RADIUS: f32 = 8.0;
 pub(crate) const PRESSURE_PLATE_SHAPE: [f32; 3] = [0.9, 0.08, 0.9];
+/// Frozen world-axis divisor for existing profiles. Do not convert to per-tick units here.
 pub const GROUNDED_VELOCITY_CEILING: f32 = 4.0;
 
 /// Converts only grounded sensory facts into cheap peripheral cues. It never
@@ -53,6 +55,7 @@ pub fn grounded_peripheral_summaries(
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GroundedPhysicalProperties {
+    /// World-space linear displacement over one simulation interval (metres per tick).
     pub velocity: Vec3f,
     pub color: [f32; 3],
     pub material: [f32; 3],
@@ -218,6 +221,7 @@ pub struct GroundedObjectTransport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroundedSensingFrame {
+    pub(crate) gaze_motion: bool,
     sensory: SensorySnapshot,
     body: BodySnapshot,
     slots: Vec<GroundedObjectSlotV1>,
@@ -273,11 +277,19 @@ impl GroundedSensingFrame {
 pub struct GroundedSensorExtractor;
 
 impl GroundedSensorExtractor {
+    /// Preserve the original standalone world-frame slot contract.
     pub fn extract(
         snapshot: &PhysicalObservationSnapshot,
         tracker: &mut TrackedObjectRegistry,
     ) -> Result<GroundedSensingFrame, ScaffoldContractError> {
-        let (frame, staged) = Self::extract_staged(snapshot, tracker)?;
+        Self::extract_for_profile(snapshot, tracker, SensorProfile::GroundedObjectSlotsV1)
+    }
+    pub fn extract_for_profile(
+        snapshot: &PhysicalObservationSnapshot,
+        tracker: &mut TrackedObjectRegistry,
+        profile: SensorProfile,
+    ) -> Result<GroundedSensingFrame, ScaffoldContractError> {
+        let (frame, staged) = Self::extract_staged(snapshot, tracker, profile)?;
         if let Some(candidate) = staged {
             tracker.commit_staged_observer(snapshot.observer, candidate);
         }
@@ -286,8 +298,12 @@ impl GroundedSensorExtractor {
     pub(crate) fn extract_staged(
         snapshot: &PhysicalObservationSnapshot,
         tracker: &TrackedObjectRegistry,
+        profile: SensorProfile,
     ) -> Result<(GroundedSensingFrame, Option<crate::tracked_objects::OrganismTrackedObjects>), ScaffoldContractError>
     {
+        if profile == SensorProfile::PrivilegedAffordanceV1 {
+            return Err(ScaffoldContractError::SensorProfileMismatch);
+        }
         snapshot.validate_contract()?;
         if tracker.world_seed()
             != snapshot.visible.first().map_or(tracker.world_seed(), |object| object.tracking_provenance.world_seed)
@@ -317,16 +333,22 @@ impl GroundedSensorExtractor {
                 .total_cmp(&right.distance)
                 .then_with(|| left.tracked_object_id.raw().cmp(&right.tracked_object_id.raw()))
         });
-        let linear_speed = length(snapshot.observer_velocity.linear) / GROUNDED_VELOCITY_CEILING;
+        let linear_ceiling = if profile.uses_gaze_motion() {
+            alife_core::perception::TERRAIN_MOTION_CEILING_PER_TICK
+        } else {
+            GROUNDED_VELOCITY_CEILING
+        };
+        let linear_speed = length(snapshot.observer_velocity.linear) / linear_ceiling;
+        // Angular motion has a separate unit. Headless observers currently report zero.
         let angular_speed = length(snapshot.observer_velocity.angular) / GROUNDED_VELOCITY_CEILING;
+        let yaw = 2.0 * snapshot.observer_pose.rotation.y.atan2(snapshot.observer_pose.rotation.w);
+        let (sine, cosine) = yaw.sin_cos();
         let mut slots = Vec::with_capacity(tracked.len());
         let mut transports = Vec::with_capacity(tracked.len());
         for (slot_index, tracked) in tracked.into_iter().enumerate() {
             // Game space is Y-up. The observer pose is the sensing pose, so
             // bearings rotate with its gaze while V1 identity poses are intact.
             let planar = tracked.relative.x.hypot(tracked.relative.z);
-            let yaw = 2.0 * snapshot.observer_pose.rotation.y.atan2(snapshot.observer_pose.rotation.w);
-            let (sine, cosine) = yaw.sin_cos();
             let forward = tracked.relative.x * cosine + tracked.relative.z * sine;
             let left = tracked.relative.z * cosine - tracked.relative.x * sine;
             let bearing = if planar > f32::EPSILON {
@@ -337,17 +359,23 @@ impl GroundedSensorExtractor {
                 [0.0, 1.0]
             };
             let relative_velocity = subtract(tracked.object.properties.velocity, snapshot.observer_velocity.linear);
+            let relative_velocity = if profile.uses_gaze_motion() {
+                let v = alife_core::perception::normalized_gaze_velocity(relative_velocity, (sine, cosine));
+                [v.x, v.y, v.z]
+            } else {
+                [
+                    (relative_velocity.x / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
+                    (relative_velocity.y / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
+                    (relative_velocity.z / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
+                ]
+            };
             let slot_index = u16::try_from(slot_index).map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
             let slot = GroundedObjectSlotV1 {
                 slot_index,
                 tracked_object_id: tracked.tracked_object_id,
                 bearing,
                 distance: (tracked.distance / GROUNDED_VISION_RADIUS).clamp(0.0, 1.0),
-                relative_velocity: [
-                    (relative_velocity.x / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
-                    (relative_velocity.y / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
-                    (relative_velocity.z / GROUNDED_VELOCITY_CEILING).clamp(-1.0, 1.0),
-                ],
+                relative_velocity,
                 color: tracked.object.properties.color,
                 material: tracked.object.properties.material,
                 shape: tracked.object.properties.shape,
@@ -375,6 +403,7 @@ impl GroundedSensorExtractor {
         )?;
         Ok((
             GroundedSensingFrame {
+                gaze_motion: profile.uses_gaze_motion(),
                 sensory,
                 body: BodySnapshot { pose: snapshot.observer_pose, velocity: snapshot.observer_velocity },
                 slots,

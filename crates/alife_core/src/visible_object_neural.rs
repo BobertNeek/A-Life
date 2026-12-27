@@ -16,7 +16,7 @@ pub fn visible_object_neural_lanes(
     profile: SensorProfile,
     slots: &[GroundedObjectSlotV1],
 ) -> Result<[f32; NEURAL_VISIBLE_OBJECT_LANES], ScaffoldContractError> {
-    if profile != SensorProfile::GroundedTerrainVisionV1 && profile != SensorProfile::GroundedTerrainObjectPortsV2 {
+    if !profile.has_terrain_vision() {
         return Err(ScaffoldContractError::SensorProfileMismatch);
     }
     let mut ordered = slots.iter().collect::<Vec<_>>();

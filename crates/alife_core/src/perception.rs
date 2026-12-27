@@ -201,6 +201,9 @@ pub enum SensorProfile {
     GroundedTerrainVisionV1 = 3,
     /// Terrain vision plus explicitly versioned grounded visible-object neural ports.
     GroundedTerrainObjectPortsV2 = 4,
+    /// Experimental terrain V1 ports with normalized gaze-frame linear motion.
+    /// Append only. Serde's binary enum ordinals are independent of raw IDs.
+    GroundedTerrainMotionV3 = 5,
 }
 
 impl SensorProfile {
@@ -208,7 +211,14 @@ impl SensorProfile {
         self as u16
     }
     pub const fn has_terrain_vision(self) -> bool {
-        matches!(self, Self::GroundedTerrainVisionV1 | Self::GroundedTerrainObjectPortsV2)
+        self.uses_terrain_vision_v1_layout() || matches!(self, Self::GroundedTerrainObjectPortsV2)
+    }
+    pub const fn uses_gaze_motion(self) -> bool {
+        matches!(self, Self::GroundedTerrainMotionV3)
+    }
+    /// Matching input widths and port layout do not imply compatible weights.
+    pub const fn uses_terrain_vision_v1_layout(self) -> bool {
+        matches!(self, Self::GroundedTerrainVisionV1 | Self::GroundedTerrainMotionV3)
     }
     pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
         match raw {
@@ -216,6 +226,7 @@ impl SensorProfile {
             2 => Ok(Self::GroundedObjectSlotsV1),
             3 => Ok(Self::GroundedTerrainVisionV1),
             4 => Ok(Self::GroundedTerrainObjectPortsV2),
+            5 => Ok(Self::GroundedTerrainMotionV3),
             _ => Err(ScaffoldContractError::SensorProfileMismatch),
         }
     }
@@ -308,12 +319,27 @@ pub struct BodySnapshot {
     pub velocity: Velocity,
 }
 
+/// Two agents walking head-on at 2 m/s each close at 4 m/s. World motion
+/// records store displacement over one fixed tick, independent of host speed.
+pub const TERRAIN_MOTION_CEILING_PER_TICK: f32 = 4.0 / crate::WORLD_TICKS_PER_SECOND as f32;
+
+/// GroundedTerrainMotionV3 linear lanes are forward, up, left. Use the same
+/// observer yaw as bearings and clamp only after subtracting and rotating.
+pub fn normalized_gaze_velocity(v: Vec3f, (sin, cos): (f32, f32)) -> Vec3f {
+    let lane = |x: f32| if x == 0.0 { 0.0 } else { (x / TERRAIN_MOTION_CEILING_PER_TICK).clamp(-1.0, 1.0) };
+    Vec3f::new(lane(v.x * cos + v.z * sin), lane(v.y), lane(v.z * cos - v.x * sin))
+}
+
 impl BodySnapshot {
     /// Neural observation only; authoritative poses and causal receipts keep
     /// their real coordinates. Terrain vision does not include an innate GPS.
     pub fn neural_projection(mut self, profile: SensorProfile) -> Self {
         if profile.has_terrain_vision() {
             self.pose.translation = Vec3f::ZERO;
+        }
+        if profile.uses_gaze_motion() {
+            let yaw = 2.0 * self.pose.rotation.y.atan2(self.pose.rotation.w);
+            self.velocity.linear = normalized_gaze_velocity(self.velocity.linear, yaw.sin_cos());
         }
         self
     }
@@ -1194,6 +1220,7 @@ fn validate_frame_base(draft: &PerceptionFrameDraft) -> Result<(), ScaffoldContr
         }
         SensorProfile::GroundedObjectSlotsV1
         | SensorProfile::GroundedTerrainVisionV1
+        | SensorProfile::GroundedTerrainMotionV3
         | SensorProfile::GroundedTerrainObjectPortsV2 => {
             if (draft.sensor_profile == SensorProfile::GroundedObjectSlotsV1
                 && draft.sensory.channels.visual_affordance.iter().any(|value| *value != 0.0))

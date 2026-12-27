@@ -9,8 +9,7 @@ use crate::foundation_training::{
 use crate::gpu_live_runtime::semantic_prior::RuntimeSemanticPrior;
 use crate::{FoundationFoodNeedCondition, FoundationFoodOutcome, FoundationTeacherLesson};
 use alife_core::{
-    ExperienceSequenceId, OrganismId, PerceptionFrameDraft, ScaffoldContractError, SensorProfile, Validate, Vec3f,
-    WorldEntityId,
+    ExperienceSequenceId, OrganismId, PerceptionFrameDraft, ScaffoldContractError, Validate, Vec3f, WorldEntityId,
 };
 use alife_training::native_receipt::sha256 as sha;
 use alife_training::native_receipt::sha256_file;
@@ -30,7 +29,7 @@ mod founder;
 mod layout;
 mod round;
 pub use evaluation::*;
-pub use founder::initialize_cpu_care_founder;
+pub use founder::{initialize_cpu_care_founder, initialize_cpu_care_founder_for_profile};
 pub use layout::CpuCareLayout;
 pub use round::*;
 type Result<T> = CpuContinuationResult<T>;
@@ -363,7 +362,7 @@ impl CpuEpisodeHooks for CareEpisode {
     }
     fn validate_policy(&mut self, founder: &CpuFoundationTrainer) -> Result<()> {
         let (req, s) = (&self.request, &mut self.s);
-        let grounded = founder.phenotype().sensor_profile() == SensorProfile::GroundedTerrainVisionV1;
+        let grounded = founder.phenotype().sensor_profile().uses_terrain_vision_v1_layout();
         ok(grounded, "CPU care requires grounded natural-senses")?;
         s.prior = if s.assessment {
             None

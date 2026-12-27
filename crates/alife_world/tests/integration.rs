@@ -42,5 +42,7 @@ mod gameplay_rules;
 mod generational_survivor_loop;
 #[path = "suite/grounded_contact_sensing.rs"]
 mod grounded_contact_sensing;
+#[path = "suite/grounded_motion.rs"]
+mod grounded_motion;
 #[path = "suite/sloped_carry_grip.rs"]
 mod sloped_carry_grip;

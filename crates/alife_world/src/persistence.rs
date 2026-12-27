@@ -323,6 +323,7 @@ pub fn persist_composite_genetic_birth_assets(
     phenotype_hash: PhenotypeHash,
 ) -> Result<(CompositeGeneticSaveRef, Vec<AssetManifestEntry>), PersistenceError> {
     creature_genome.validate_contract()?;
+    composite_birth_profile(creature_genome, foundation)?;
     if phenotype_hash.0 == [0; 4] {
         return Err(PersistenceError::InvalidConfig {
             field: "composite_genetics.phenotype_hash",
@@ -354,6 +355,26 @@ pub fn persist_composite_genetic_birth_assets(
         phenotype_hash,
     };
     Ok((reference, vec![genome_entry, foundation_entry]))
+}
+
+fn composite_birth_profile(
+    genome: &CreatureGenome,
+    foundation: &FoundationWeightAsset,
+) -> Result<SensorProfile, PersistenceError> {
+    let inherited = genome.n2048_foundation_candidate.as_ref();
+    if foundation.manifest().sensor_profile().uses_gaze_motion()
+        || inherited.is_some_and(|asset| asset.manifest().sensor_profile().uses_gaze_motion())
+    {
+        if inherited != Some(foundation) {
+            return Err(PersistenceError::InvalidConfig {
+                field: "creature.composite_genetics",
+                message: "motion birth requires its exact inherited foundation",
+            });
+        }
+        return Ok(SensorProfile::GroundedTerrainMotionV3);
+    }
+    // The original composite format implicitly selected object slots.
+    Ok(SensorProfile::GroundedObjectSlotsV1)
 }
 
 pub fn persist_creature_lifetime_state_asset(
@@ -1580,10 +1601,9 @@ impl PortableSaveFile {
         let development =
             expressed.development_state_at(Tick::new(u64::from(expressed.development.maturation_duration_ticks)))?;
         let capacity = BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?;
+        let profile = composite_birth_profile(&creature_genome, &foundation)?;
         let phenotype = if foundation.is_n2048_experimental_graph() {
-            if capacity.id() != BrainCapacityClass::N2048_ID
-                || foundation.manifest().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
-            {
+            if capacity.id() != BrainCapacityClass::N2048_ID || foundation.manifest().sensor_profile() != profile {
                 return Err(ScaffoldContractError::PhenotypeCompile.into());
             }
             PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
@@ -1597,7 +1617,7 @@ impl PortableSaveFile {
                 &expressed.brain_genome,
                 &capacity,
                 &development,
-                SensorProfile::GroundedObjectSlotsV1,
+                profile,
                 &foundation,
             )?
         };

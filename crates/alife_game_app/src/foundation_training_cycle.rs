@@ -269,6 +269,10 @@ fn rebind_to_profile(
     profile: SensorProfile,
     src: &FoundationWeightAsset,
 ) -> Result<(FoundationWeightAsset, BrainPhenotype)> {
+    ensure(
+        !profile.uses_gaze_motion() && !src.manifest().sensor_profile().uses_gaze_motion(),
+        "motion founders require fresh training and cannot use the legacy terrain transfer",
+    )?;
     let tpl = PhenotypeCompiler::compile_testing_procedural_baseline(g, &n2048(), d, profile)?;
     let asset =
         FoundationWeightAsset::from_trained_weights(&tpl, src.weights().to_vec(), src.manifest().training_stage())?;
@@ -1133,6 +1137,7 @@ struct CycleSpec<'a> {
     seed: u64,
     training_ticks: usize,
     previous: Option<&'a Path>,
+    fresh_sensor_profile: Option<SensorProfile>,
     food_available_world_tick: Option<u64>,
     lesson: Option<FoundationTeacherLesson>,
     preserve_objective_from: Option<u16>,
@@ -1152,6 +1157,7 @@ impl CycleSpec<'_> {
             seed,
             training_ticks,
             previous: None,
+            fresh_sensor_profile: None,
             food_available_world_tick: None,
             lesson: None,
             preserve_objective_from: None,
@@ -1174,6 +1180,27 @@ pub fn run_foundation_training_cycle(
     training_ticks: usize,
 ) -> Result<FoundationCycleReceipt> {
     run_cycle_with_spec(output, CycleSpec::new(seed, training_ticks))
+}
+/// Start a procedural founder under a chosen sensor contract. Continuation
+/// always obtains its profile from the authenticated checkpoint instead.
+pub fn run_fresh_foundation_training_cycle(
+    output: &Path,
+    seed: u64,
+    training_ticks: usize,
+    profile: SensorProfile,
+    lesson: Option<FoundationTeacherLesson>,
+    food_available_world_tick: Option<u64>,
+) -> Result<FoundationCycleReceipt> {
+    ensure(lesson.is_none() || food_available_world_tick.is_none(), "food delay and lesson cannot be combined")?;
+    run_cycle_with_spec(
+        output,
+        CycleSpec {
+            fresh_sensor_profile: Some(profile),
+            lesson,
+            food_available_world_tick,
+            ..CycleSpec::new(seed, training_ticks)
+        },
+    )
 }
 pub fn run_foundation_training_cycle_with_food_delay(
     output: &Path,
@@ -1424,6 +1451,10 @@ fn is_unambiguous_cycle_dir(p: &Path) -> bool {
 }
 
 fn admit_cycle_source(spec: &CycleSpec<'_>) -> Result<AdmittedCycleState> {
+    ensure(
+        spec.previous.is_none() || spec.fresh_sensor_profile.is_none(),
+        "cannot override a checkpoint's sensor profile",
+    )?;
     let (mut reset, mut trans_from) = (false, None);
     let (asset, pol, actor, value, founder) = if let Some(prev) = spec.previous {
         if prev.join("adaptation.json").is_file() {
@@ -1466,10 +1497,14 @@ fn admit_cycle_source(spec: &CycleSpec<'_>) -> Result<AdmittedCycleState> {
             (c.asset, c.policy_version, Some(c.actor), Some(c.value), c.founder_seed_base)
         }
     } else {
-        (initial_n2048_care_asset(spec.seed)?, 0, None, None, spec.seed)
+        let asset = match spec.fresh_sensor_profile {
+            Some(profile) => crate::initial_n2048_care_asset_for_profile(spec.seed, profile)?,
+            None => initial_n2048_care_asset(spec.seed)?,
+        };
+        (asset, 0, None, None, spec.seed)
     };
     ensure(
-        spec.lesson.is_none() || asset.manifest().sensor_profile() == SensorProfile::GroundedTerrainVisionV1,
+        spec.lesson.is_none() || asset.manifest().sensor_profile().uses_terrain_vision_v1_layout(),
         "navigation curriculum requires explicit --adapt-terrain before resuming an old founder",
     )?;
     Ok(AdmittedCycleState {
@@ -2497,6 +2532,30 @@ fn run_foundation_training_cycle_in_owned_output(
 #[cfg(test)]
 mod founder_refresh_tests {
     use super::*;
+
+    #[test]
+    fn motion_rejects_legacy_weight_transfer_in_both_directions() {
+        let seed = 77_777;
+        let legacy = SensorProfile::GroundedTerrainVisionV1;
+        let motion = SensorProfile::GroundedTerrainMotionV3;
+        for (from, to) in [(legacy, motion), (motion, legacy)] {
+            let source = crate::initial_n2048_care_asset_for_profile(seed, from).unwrap();
+            let (genome, development) = founder_genome_and_dev(seed, seed, from, &source).unwrap();
+            assert!(rebind_to_profile(&genome, &development, to, &source).is_err());
+            assert!(
+                PhenotypeCompiler::compile_from_foundation_asset(&genome, &n2048(), &development, to, &source).is_err()
+            );
+            if from == motion {
+                let archived =
+                    PhenotypeCompiler::compile_from_foundation_asset(&genome, &n2048(), &development, from, &source)
+                        .unwrap();
+                let (original, _) =
+                    PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, source).unwrap();
+                assert_eq!(archived.phenotype_hash(), original.phenotype_hash());
+                assert_eq!(archived.compiler_inputs_digest(), original.compiler_inputs_digest());
+            }
+        }
+    }
 
     fn sealed_source() -> (std::path::PathBuf, FoundationAdaptationReceipt, FoundationWeightAsset) {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/founders/terrain-care-n2048-v2");

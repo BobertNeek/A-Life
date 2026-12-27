@@ -166,8 +166,31 @@ impl CurrentTrainingCheckpointV1 {
             return Err("accepted source seed cannot be unused".into());
         }
         if let Some(life) = &self.life {
-            if alife_world::PortableSaveFile::from_json_str(&life.world_json)?.deterministic_seed != self.seed {
+            let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
+            if save.deterministic_seed != self.seed {
                 return Err("private life belongs to a different accepted episode seed".into());
+            }
+            // Older terrain transfers can retain an earlier private life. Do
+            // not extend that exception across the motion-coordinate boundary.
+            let motion = self.handoff.compiler_inputs.sensor_profile().uses_gaze_motion();
+            for brain in save.creatures.iter().filter_map(|c| c.gpu_brain.as_ref()) {
+                if brain.sensor_profile.profile()?.uses_gaze_motion() != motion {
+                    return Err("private brain and handoff use different motion profiles".into());
+                }
+            }
+            let records = save.world.organism_records.as_deref().unwrap_or_default();
+            if motion && records.is_empty() {
+                return Err("motion checkpoint lacks a private founder".into());
+            }
+            for record in records {
+                let inherited_motion = record
+                    .genome()
+                    .n2048_foundation_candidate
+                    .as_ref()
+                    .is_some_and(|asset| asset.manifest().sensor_profile().uses_gaze_motion());
+                if inherited_motion != motion {
+                    return Err("private founder and handoff use different motion profiles".into());
+                }
             }
         }
         self.handoff.validate()?;

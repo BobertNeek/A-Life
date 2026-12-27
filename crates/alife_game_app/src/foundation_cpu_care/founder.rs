@@ -4,7 +4,16 @@ use std::path::Path;
 /// Initialize only. This deliberately bypasses care episode preparation and its
 /// teacher, biology, decision collection, replay, and optimizer paths.
 pub fn initialize_cpu_care_founder(output: &Path, seed: u64) -> super::Result<serde_json::Value> {
-    alife_training::cpu::initialize_cpu_untrained_founder(output, seed, crate::initial_n2048_care_asset(seed)?)
+    initialize_cpu_care_founder_for_profile(output, seed, alife_core::SensorProfile::GroundedTerrainVisionV1)
+}
+
+pub fn initialize_cpu_care_founder_for_profile(
+    output: &Path,
+    seed: u64,
+    profile: alife_core::SensorProfile,
+) -> super::Result<serde_json::Value> {
+    let asset = crate::initial_n2048_care_asset_for_profile(seed, profile)?;
+    alife_training::cpu::initialize_cpu_untrained_founder(output, seed, asset)
 }
 
 #[cfg(test)]
@@ -42,6 +51,99 @@ mod tests {
                 (n, fs::read(e.path()).unwrap())
             })
             .collect()
+    }
+
+    #[test]
+    fn motion_founder_is_procedural_untrained_and_profile_pinned() {
+        use alife_core::SensorProfile;
+        let dir = Dir::new();
+        let src = dir.0.join("motion");
+        let profile = SensorProfile::GroundedTerrainMotionV3;
+        let seed = 77_777;
+        initialize_cpu_care_founder_for_profile(&src, seed, profile).unwrap();
+        let source = read_cpu_founder_source(&src).unwrap();
+        let handoff = source.handoff;
+        assert_eq!(source.receipt["sensor_profile"], "GroundedTerrainMotionV3");
+        assert_eq!(handoff.compiler_inputs.sensor_profile(), profile);
+        assert_eq!(handoff.actor.optimizer_step, 0);
+        assert_eq!(handoff.value.optimizer_step, 0);
+        assert_eq!(source.receipt["training_rows"], 0);
+        let (legacy, _) = crate::foundation_archived_success_replay::compile_source_with_inputs(
+            crate::initial_n2048_care_asset(seed).unwrap(),
+            seed,
+            seed,
+        )
+        .unwrap();
+        let digest = handoff.compiler_inputs.n2048_candidate_asset().unwrap().digest();
+        assert!(handoff.actor.validate_for(&legacy, digest).is_err());
+        let mut mislabeled = source.receipt;
+        mislabeled["sensor_profile"] = json!("GroundedTerrainVisionV1");
+        fs::write(src.join("cpu-cycle.json"), serde_json::to_vec(&mislabeled).unwrap()).unwrap();
+        assert!(read_cpu_founder_source(&src).is_err());
+    }
+
+    #[test]
+    fn motion_current_rejects_a_different_sensor_in_an_otherwise_valid_private_world() {
+        use alife_core::{BrainScaleTier, FoundationWeightAsset, SensorProfile};
+        use alife_training::{CheckpointSeedsV1, CurrentLifeCheckpointV1, CurrentTrainingCheckpointV1};
+        use alife_world::persistence::{AssetManifest, PortableSaveFile, RuntimeConfig};
+        let dir = Dir::new();
+        let seed = 77_777;
+        let private = |profile| {
+            let mut config = alife_world::CanonicalNewGameConfig::phase3(seed, 1).unwrap();
+            let game = if profile == SensorProfile::GroundedObjectSlotsV1 {
+                let asset = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
+                alife_world::create_canonical_new_game(&config, &asset).unwrap()
+            } else {
+                config.brain_class = BrainScaleTier::Standard2048;
+                config.sensor_profile = profile;
+                let asset = crate::initial_n2048_care_asset_for_profile(seed, profile).unwrap();
+                alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset).unwrap()
+            };
+            let save = PortableSaveFile::from_headless_world(
+                "motion-profile",
+                &game.world,
+                RuntimeConfig::deterministic_default(seed, config.brain_class),
+                AssetManifest::empty(),
+                game.creatures,
+            )
+            .unwrap();
+            CurrentLifeCheckpointV1 {
+                world_json: save.to_json_string_pretty().unwrap(),
+                sleep_journal_json: String::new(),
+                assets_base64: BTreeMap::new(),
+            }
+        };
+        let motion = SensorProfile::GroundedTerrainMotionV3;
+        let legacy = SensorProfile::GroundedTerrainVisionV1;
+        for (expected, wrong) in [(motion, legacy), (legacy, motion)] {
+            let src = dir.0.join(expected.raw().to_string());
+            initialize_cpu_care_founder_for_profile(&src, seed, expected).unwrap();
+            let mut current = CurrentTrainingCheckpointV1 {
+                schema_version: 1,
+                seed,
+                founder_seed_base: seed,
+                seeds: CheckpointSeedsV1 {
+                    historical_freshness: "unknown".into(),
+                    excluded_ranges: vec![[seed, seed]],
+                    pending_range: None,
+                },
+                handoff: read_cpu_founder_source(&src).unwrap().handoff,
+                life: Some(private(expected)),
+                same_individual: None,
+                terminal_disposition: None,
+                training_attempt_origin: None,
+                new_life_origin: None,
+            };
+            let raw = current.encode().unwrap();
+            assert!(CurrentTrainingCheckpointV1::decode(&raw).unwrap().encode().unwrap() == raw);
+            current.life = Some(private(wrong));
+            assert!(current.encode().unwrap_err().to_string().contains("different motion profiles"));
+            if expected == motion {
+                current.life = Some(private(SensorProfile::GroundedObjectSlotsV1));
+                assert!(current.encode().unwrap_err().to_string().contains("different motion profiles"));
+            }
+        }
     }
 
     #[test]

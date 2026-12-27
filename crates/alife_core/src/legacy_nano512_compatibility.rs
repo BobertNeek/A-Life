@@ -530,7 +530,7 @@ fn canonical_n2048_runtime_address_digest(
         SensorProfile::PrivilegedAffordanceV1 => &PRIVILEGED,
         SensorProfile::GroundedObjectSlotsV1 => &GROUNDED,
         SensorProfile::GroundedTerrainVisionV1 => &TERRAIN_VISION,
-        SensorProfile::GroundedTerrainObjectPortsV2 => {
+        SensorProfile::GroundedTerrainObjectPortsV2 | SensorProfile::GroundedTerrainMotionV3 => {
             return Err(ScaffoldContractError::SensorProfileMismatch);
         }
     };

@@ -288,6 +288,18 @@ impl PhenotypeCompiler {
         sensor_profile: SensorProfile,
         foundation: &FoundationWeightAsset,
     ) -> Result<BrainPhenotype, ScaffoldContractError> {
+        // Archived motion founders have no corresponding built-in to migrate.
+        // Reconstruct the exact candidate binding, including its profile and bytes.
+        if sensor_profile.uses_gaze_motion() || foundation.manifest().sensor_profile().uses_gaze_motion() {
+            let inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
+                genome.clone(),
+                capacity,
+                development.clone(),
+                sensor_profile,
+                foundation.clone(),
+            )?;
+            return Self::compile_validated(&inputs, capacity);
+        }
         if capacity.id() == BrainCapacityClass::N2048_ID
             && MigratedN2048FoundationV1Descriptor::recognizes_source_asset(sensor_profile, foundation)?
         {

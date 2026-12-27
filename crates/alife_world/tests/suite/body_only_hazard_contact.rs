@@ -199,6 +199,91 @@ fn locomotion_bundle(world: &HeadlessWorld, direction: Vec3f, orientation: Optio
 }
 
 #[test]
+fn motion_of_another_creature_tracks_its_resolved_step_and_sleep() {
+    let (mut world, body) = fixture();
+    let watcher = OrganismId(2);
+    world.spawn_social_agent("watcher", watcher, Vec3f::new(-1.5, 0., 0.), 0.).unwrap();
+    let observe = |world: &mut HeadlessWorld| {
+        let tick = world.tick();
+        let profile = SensorProfile::GroundedTerrainMotionV3;
+        let frame = world.perception_frame(watcher, tick, profile, HomeostaticSnapshot::baseline(tick)).unwrap();
+        assert_eq!(frame.grounded_object_slots().len(), 1);
+        frame.grounded_object_slots()[0]
+    };
+    assert_eq!(observe(&mut world).relative_velocity, [0.; 3]);
+    let start = world.entity(body).unwrap().position;
+    let movement = locomotion_bundle(&world, Vec3f::new(1., 0., 0.), None);
+    world.apply_registered_motor_bundle(&movement, body).unwrap();
+    world.try_advance_tick().unwrap();
+    let dx = world.entity(body).unwrap().position.x - start.x;
+    // Actual newborn steps are shorter than the commanded adult speed.
+    assert!(dx > 0. && dx < 0.1);
+    let slot = observe(&mut world);
+    assert_eq!(slot.proprioception, [0.; 2]);
+    assert_eq!(slot.relative_velocity, [dx / 0.2, 0., 0.]);
+    world.try_advance_tick_with_body_contact_candidate(&event(1., 0.)).unwrap();
+    assert!(world.organism_registry().get(ORGANISM).unwrap().biochemistry().body.sleeping);
+    assert_eq!(observe(&mut world).relative_velocity, [0.; 3]);
+}
+
+#[test]
+fn motion_uses_actual_gaze_and_displacement_then_settles_while_idle_or_asleep() {
+    let profile = SensorProfile::GroundedTerrainMotionV3;
+    for recovery in [0., 1.] {
+        let (mut world, body) = fixture();
+        let toy = world.spawn_toy("ball", Vec3f::new(0.3, 0., 0.), true).unwrap();
+        let grab = ActionCommand::structured(
+            ORGANISM,
+            HeadlessActionIds::GRAB,
+            ActionKind::Hold,
+            ActionTarget::new(Some(toy), None),
+            Intensity::new(1.).unwrap(),
+            DurationTicks::new(1),
+            Confidence::new(1.).unwrap(),
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(world.apply_command(&grab).unwrap().execution.succeeded);
+        let start = world.entity(body).unwrap().position;
+        let command = locomotion_bundle(&world, Vec3f::new(1., 0., 0.), Some(HeadlessActionIds::LOOK_LEFT));
+        world.apply_registered_motor_bundle(&command, body).unwrap();
+        world.try_advance_tick().unwrap();
+        let observer = world.entity(body).unwrap();
+        let dx = observer.position.x - start.x;
+        assert!(dx > 0.);
+        assert_eq!(observer.grounded_physical.velocity.x.to_bits(), dx.to_bits());
+        assert!(observer.head_yaw > 0.3);
+        let (s, c) = (observer.body_yaw + observer.head_yaw).sin_cos();
+        let perceive = |world: &mut HeadlessWorld| {
+            let bio = *world.organism_registry().get(ORGANISM).unwrap().biochemistry();
+            world.perception_frame(ORGANISM, bio.tick, profile, bio.homeostasis).unwrap()
+        };
+        let moved = perceive(&mut world);
+        let velocity = moved.body().neural_projection(profile).velocity.linear;
+        assert!((velocity.x - c * dx / 0.2).abs() < 1e-6);
+        assert!((velocity.z + s * dx / 0.2).abs() < 1e-6);
+        assert!(moved.grounded_object_slots()[0].relative_velocity.iter().all(|v| v.abs() < 1e-6));
+        let mut restored =
+            PortableSaveFile::from_json_str(&snapshot(&world)).unwrap().restore_headless_world().unwrap();
+        for state in [&mut world, &mut restored] {
+            state.try_advance_tick_with_body_contact_candidate(&event(recovery, 0.)).unwrap();
+            assert_eq!(state.organism_registry().get(ORGANISM).unwrap().biochemistry().body.sleeping, recovery > 0.);
+            for id in [body, toy] {
+                assert_eq!(state.entity(id).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+            }
+            let frame = perceive(state);
+            assert_eq!(frame.body().neural_projection(profile).velocity, Velocity::ZERO);
+            assert_eq!(frame.grounded_object_slots()[0].relative_velocity.map(f32::to_bits), [0; 3]);
+            assert_eq!(frame.grounded_object_slots()[0].proprioception, [0.; 2]);
+        }
+        assert_eq!(snapshot(&world), snapshot(&restored));
+    }
+}
+
+#[test]
 fn locomotion_and_body_turn_share_one_allowance_but_gaze_is_independent() {
     for (angle, primitive, expected) in [
         (15., HeadlessActionIds::TURN_LEFT, 20.),

@@ -190,7 +190,12 @@ fn care_food_ready(f: &WorldObject) -> bool {
 fn care_food_is_offered_in_trial(t: &mut HeadlessWorld, id: OrganismId, food: WorldEntityId) -> bool {
     let Some(r) = t.organism_registry().get(id) else { return false };
     let (h, tick) = (r.biochemistry().homeostasis, t.tick());
-    t.perception_frame(id, tick, SensorProfile::GroundedTerrainVisionV1, h)
+    // Preserve the existing terrain trial for all earlier founder types.
+    let profile = match &r.genome().n2048_foundation_candidate {
+        Some(asset) if asset.manifest().sensor_profile().uses_gaze_motion() => SensorProfile::GroundedTerrainMotionV3,
+        _ => SensorProfile::GroundedTerrainVisionV1,
+    };
+    t.perception_frame(id, tick, profile, h)
         .is_ok_and(|f| f.candidates().iter().any(|c| c.action_id == Act::EAT && c.target.entity == Some(food)))
 }
 fn care_food_is_offered(w: &HeadlessWorld, id: OrganismId, food: WorldEntityId) -> bool {

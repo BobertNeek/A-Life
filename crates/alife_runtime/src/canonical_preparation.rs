@@ -532,14 +532,9 @@ pub fn grounded_successor_state(
     predictor: &GroundedSuccessorPredictor,
 ) -> Result<SemanticStateVector, ScaffoldContractError> {
     let object = world.entity(world_entity_id).ok_or(ScaffoldContractError::InvalidId)?;
-    let velocity = match profile {
-        SensorProfile::GroundedObjectSlotsV1
-        | SensorProfile::GroundedTerrainVisionV1
-        | SensorProfile::GroundedTerrainObjectPortsV2 => object.grounded_physical.velocity,
-        SensorProfile::PrivilegedAffordanceV1 => Vec3f::ZERO,
-    };
-    let position = if profile.has_terrain_vision() { Vec3f::ZERO } else { object.position };
-    grounded_semantic_state(position, velocity, &biology_after.homeostasis, predictor.extra_components())
+    let body = object.grounded_observer_body(profile.has_terrain_vision()).neural_projection(profile);
+    let velocity = if profile == SensorProfile::PrivilegedAffordanceV1 { Vec3f::ZERO } else { body.velocity.linear };
+    grounded_semantic_state(body.pose.translation, velocity, &biology_after.homeostasis, predictor.extra_components())
 }
 
 pub fn apply_prediction_evidence(

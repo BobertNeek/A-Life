@@ -318,6 +318,7 @@ fn foundation_replay_sequence_with_invariants(
         let same_p = |x: &Arc<BrainPhenotype>| Arc::ptr_eq(x, p) || *x == *p;
         let id_ok = same_p(&b.phenotype)
             && same_p(&a.phenotype)
+            && f.sensor_profile() == p.sensor_profile()
             && f.organism_id() == first.frame.organism_id()
             && Some(f.tick().raw()) == first.frame.tick().raw().checked_add(idx as u64)
             && b.handle == first.before.handle
@@ -455,7 +456,21 @@ fn foundation_replay_sequence_with_invariants(
 }
 
 pub fn initial_n2048_care_asset(seed: u64) -> Result<FoundationWeightAsset> {
-    initial_asset::for_canonical_founder(seed)
+    initial_n2048_care_asset_for_profile(seed, SensorProfile::GroundedTerrainVisionV1)
+}
+
+/// Profile selection is a birth operation. Both compiler passes start from the
+/// procedural genome. There is no input asset, optimizer state or transfer path.
+pub(crate) fn initial_n2048_care_asset_for_profile(seed: u64, profile: SensorProfile) -> Result<FoundationWeightAsset> {
+    initial_asset::for_canonical_founder(seed, profile)
+}
+
+pub fn parse_fresh_care_sensor_profile(name: &str) -> Result<SensorProfile> {
+    match name {
+        "grounded-terrain-vision-v1" => Ok(SensorProfile::GroundedTerrainVisionV1),
+        "grounded-terrain-motion-v3" => Ok(SensorProfile::GroundedTerrainMotionV3),
+        _ => Err("fresh care sensor profile must be grounded-terrain-vision-v1 or grounded-terrain-motion-v3".into()),
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -982,7 +997,7 @@ fn grounded_lesson_teacher(
         }
         return assemble_grounded_teacher(f, enabled, act);
     }
-    let terrain = f.sensor_profile() == SensorProfile::GroundedTerrainVisionV1;
+    let terrain = f.sensor_profile().uses_terrain_vision_v1_layout();
     if terrain
         && matches!(lesson, Lesson::Feeding | Lesson::ObstacleNavigation | Lesson::VisionSearch | Lesson::Recovery)
     {
@@ -1623,7 +1638,7 @@ fn run_pilot(output: &Path, seed: u64, founder: u64, ticks: usize, o: Opts) -> R
                     vocab_acts > 0 && carried()
                 }
         }
-        Lesson::ObstacleNavigation if cfg.sensor_profile == SensorProfile::GroundedTerrainVisionV1 => {
+        Lesson::ObstacleNavigation if cfg.sensor_profile.uses_terrain_vision_v1_layout() => {
             let obs = steps.iter().map(|s| {
                 (
                     s.frame.candidates().iter().any(|c| c.target.entity == Some(food)),
@@ -3080,6 +3095,7 @@ impl FoundationReplayRecord {
             && &self.source == exp
             && self.source.phenotype_hash == p.phenotype_hash()
             && self.source.compiler_inputs_digest == p.compiler_inputs_digest()
+            && pre.sensor_profile() == p.sensor_profile()
             && self.sequence.ticks.len() == 1
             && self.sequence.burn_in_ticks == 0
             && self.tick == beh.tick

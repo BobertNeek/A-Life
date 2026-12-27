@@ -58,7 +58,7 @@ fn read_inner(
     if record_count > MAX_RECORDS {
         return Err("terminal query record budget exceeded".into());
     }
-    if !matches!(bank.profile.profile_id.raw(), 2..=4) {
+    if bank.profile.profile().map_err(|e| e.to_string())? == alife_core::SensorProfile::PrivilegedAffordanceV1 {
         return Err("terminal context requires grounded object observations".into());
     }
     bank.validate_contract().map_err(|e| e.to_string())?;

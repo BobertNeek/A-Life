@@ -1088,6 +1088,7 @@ fn record_frame_truncations(
     let retained_objects = match frame.sensor_profile() {
         SensorProfile::GroundedObjectSlotsV1
         | SensorProfile::GroundedTerrainVisionV1
+        | SensorProfile::GroundedTerrainMotionV3
         | SensorProfile::GroundedTerrainObjectPortsV2 => u32::try_from(frame.grounded_object_slots().len())
             .map_err(|_| GpuEvidenceError::Contract("object-slot count exceeds u32"))?,
         SensorProfile::PrivilegedAffordanceV1 => pre.visible_requested.min(16),

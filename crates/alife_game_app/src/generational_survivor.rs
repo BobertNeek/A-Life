@@ -1565,6 +1565,9 @@ fn run_cpu_cohort(
             .or_else(|| loaded.compiler_inputs.n2048_candidate_asset())
             .ok_or("missing inherited N2048 candidate")?
             .clone();
+        if asset.manifest().sensor_profile() != loaded.sensor_profile {
+            return Err("inherited CPU candidate and checkpoint use different sensor profiles".into());
+        }
         let capacity = alife_core::BrainCapacityClass::n2048();
         let development = record.phenotype().development_state_at(record.age_at(world_tick)?)?;
         let construction =

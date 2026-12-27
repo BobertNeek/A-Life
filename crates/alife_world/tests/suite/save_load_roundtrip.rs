@@ -92,20 +92,47 @@ fn temp_root(test_name: &str) -> PathBuf {
 
 #[test]
 fn composite_genome_foundation_and_nonzero_lifetime_state_survive_portable_restore() {
-    let root = temp_root("composite-genetic-restore");
+    check_composite_restore(SensorProfile::GroundedObjectSlotsV1);
+}
+
+#[test]
+fn motion_composite_restores_exact_genetics_and_acquired_state() {
+    check_composite_restore(SensorProfile::GroundedTerrainMotionV3);
+}
+
+fn check_composite_restore(profile: SensorProfile) {
+    let root = temp_root(&format!("composite-genetic-restore-{}", profile.raw()));
     let foundation_identity =
         FoundationGeneticIdentity::new(0x4E32_3034_385F_5631, 1, 0x4E32_3034_385F_FA11, BrainCapacityClass::N2048_ID)
             .unwrap();
-    let genome = CreatureGenome::early_mammal_founder(0xE10_501, foundation_identity).unwrap();
+    let mut genome = CreatureGenome::early_mammal_founder(0xE10_501, foundation_identity).unwrap();
+    let slots = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let foundation = if profile.uses_gaze_motion() {
+        let expressed = genome.express().unwrap();
+        let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
+        let native = PhenotypeCompiler::compile_testing_procedural_baseline(
+            &expressed.brain_genome,
+            &BrainCapacityClass::n2048(),
+            &expressed.development_state_at(age).unwrap(),
+            profile,
+        )
+        .unwrap();
+        let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&native).unwrap();
+        assert!(persist_composite_genetic_birth_assets(&root, &genome, &asset, native.phenotype_hash()).is_err());
+        genome = genome.with_n2048_foundation_candidate(asset.clone()).unwrap();
+        assert!(persist_composite_genetic_birth_assets(&root, &genome, &slots, native.phenotype_hash()).is_err());
+        asset
+    } else {
+        slots
+    };
     let expressed = genome.express().unwrap();
     let development =
         expressed.development_state_at(Tick::new(u64::from(expressed.development.maturation_duration_ticks))).unwrap();
-    let foundation = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
     let expected = PhenotypeCompiler::compile_from_foundation_asset(
         &expressed.brain_genome,
         &BrainCapacityClass::n2048(),
         &development,
-        SensorProfile::GroundedObjectSlotsV1,
+        profile,
         &foundation,
     )
     .unwrap();

@@ -2322,7 +2322,7 @@ fn legacy_diagnostic_features(
     ]);
     encoded.extend(pre_action.homeostasis().drives.to_array());
     encoded.extend(pre_action.homeostasis().hormones.to_array());
-    let velocity = pre_action.body().velocity;
+    let velocity = pre_action.body().neural_projection(pre_action.perception().sensor_profile()).velocity;
     encoded.extend([
         velocity.linear.x.clamp(-1.0, 1.0),
         velocity.linear.y.clamp(-1.0, 1.0),

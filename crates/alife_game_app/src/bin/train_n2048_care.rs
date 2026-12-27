@@ -14,8 +14,8 @@ type DynError = Box<dyn std::error::Error>;
 type Res<T = ()> = Result<T, DynError>;
 
 const STACK: usize = 32 * 1024 * 1024;
-const USAGE_MISSING: &str = "usage: train_n2048_care --pilot|--teacher-pilot|--cycle OUTPUT_DIRECTORY [TICKS] [--seed N] [--food-after-world-tick N] | --resume-cycle PREVIOUS_DIRECTORY OUTPUT_DIRECTORY [TICKS] [--seed N] | --refresh-terrain-founder SOURCE_DIRECTORY OUTPUT_DIRECTORY";
-const USAGE_UNKNOWN: &str = "usage: train_n2048_care --pilot|--teacher-pilot|--cycle OUTPUT_DIRECTORY [TICKS] [--seed N] [--food-after-world-tick N] | --resume-cycle PREVIOUS_DIRECTORY OUTPUT_DIRECTORY [TICKS] [--seed N]";
+const USAGE_MISSING: &str = "usage: train_n2048_care --pilot|--teacher-pilot|--cycle OUTPUT_DIRECTORY [TICKS] [--seed N] [--food-after-world-tick N] | --resume-cycle PREVIOUS_DIRECTORY OUTPUT_DIRECTORY [TICKS] [--seed N] | --refresh-terrain-founder SOURCE_DIRECTORY OUTPUT_DIRECTORY\nFresh --cycle only: [--sensor-profile grounded-terrain-vision-v1|grounded-terrain-motion-v3]";
+const USAGE_UNKNOWN: &str = USAGE_MISSING;
 
 struct Args(std::iter::Peekable<std::iter::Skip<std::env::ArgsOs>>);
 
@@ -330,6 +330,7 @@ fn run_evaluate(args: &mut Args) -> Res {
 #[derive(Default)]
 struct CycleArgs {
     previous: Option<PathBuf>,
+    fresh_sensor_profile: Option<alife_core::SensorProfile>,
     output: PathBuf,
     ticks: usize,
     seed: u64,
@@ -348,7 +349,9 @@ struct CycleArgs {
 fn run_cycle_worker(c: CycleArgs) -> Res<app::FoundationCycleReceipt> {
     let prev = |msg: &'static str| c.previous.as_deref().ok_or(msg);
     let (o, s, t, temp) = (&c.output, c.seed, c.ticks, c.temperature.unwrap_or(1.0));
-    if c.preserve_final {
+    if let Some(profile) = c.fresh_sensor_profile {
+        app::run_fresh_foundation_training_cycle(o, s, t, profile, c.lesson, c.food_after)
+    } else if c.preserve_final {
         let p = prev("final private-life capture needs an existing checkpoint")?;
         let l = c.lesson.ok_or("final private-life capture requires a lesson")?;
         let need = c.food_need.unwrap_or_default();
@@ -399,6 +402,12 @@ fn run_pilot_or_cycle(mode: &str, args: &mut Args) -> Res {
     while let Some(f) = args.0.next() {
         match f.to_string_lossy().as_ref() {
             "--seed" => c.seed = args.parse("missing training seed")?,
+            "--sensor-profile" => {
+                reject(mode != "--cycle", "--sensor-profile is only for fresh --cycle training")?;
+                reject(c.fresh_sensor_profile.is_some(), "duplicate sensor profile")?;
+                let name = args.req("missing sensor profile")?;
+                c.fresh_sensor_profile = Some(app::parse_fresh_care_sensor_profile(&name.to_string_lossy())?);
+            }
             "--preserve-final-private-life" => {
                 flag(&mut c.preserve_final, "duplicate final private-life capture flag")?
             }

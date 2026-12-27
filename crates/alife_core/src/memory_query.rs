@@ -10,8 +10,8 @@ use crate::{
     CandidateFeatureDigest, CandidateObservationRef, CanonicalDigestBuilder, Confidence, FinalizedMemoryRecall,
     HomeostaticSnapshot, MemoryId, NormalizedScalar, OrganismId, PerceptionBaseDigest, PerceptionContextBlock,
     PerceptionContextDigest, PerceptionContextKind, PerceptionFrame, PerceptionFrameDigest, PerceptionFrameDraft,
-    ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfileIdentity, SensorySnapshot, Tick, TrackedObjectId,
-    Validate, MAX_ACTION_CANDIDATES,
+    ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfile, SensorProfileIdentity, SensorySnapshot, Tick,
+    TrackedObjectId, Validate, MAX_ACTION_CANDIDATES,
 };
 
 pub const MEMORY_QUERY_V2_FEATURE_COUNT: usize = 96;
@@ -28,7 +28,8 @@ pub const MEMORY_PROFILE_RANGE: Range<usize> = 81..83;
 pub const MEMORY_LOOK_KIND_LANE: usize = 83;
 pub const MEMORY_TERRAIN_VISION_PROFILE_LANE: usize = 84;
 pub const MEMORY_OBJECT_PORT_PROFILE_LANE: usize = 85;
-pub const MEMORY_RESERVED_RANGE: Range<usize> = 86..96;
+pub const MEMORY_TERRAIN_MOTION_PROFILE_LANE: usize = 86;
+pub const MEMORY_RESERVED_RANGE: Range<usize> = 87..96;
 pub const MEMORY_LATENT_V1_COUNT: usize = 8;
 pub const MEMORY_VALUE_V1_COUNT: usize = 4;
 pub const MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE: usize = 16;
@@ -476,7 +477,8 @@ fn encode_query(
     candidate: &ActionCandidate,
 ) -> Result<CandidateMemoryQueryV2, ScaffoldContractError> {
     candidate.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    let sensor_profile = profile.profile().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    let body = body.neural_projection(sensor_profile);
     if usize::from(candidate.candidate_index) >= candidate_count {
         return Err(ScaffoldContractError::InvalidMemoryQuery);
     }
@@ -517,13 +519,7 @@ fn encode_query(
     }
     features[MEMORY_ACTION_FAMILY_RANGE.start + usize::from(candidate.family.raw())] = 1.0;
     features[MEMORY_TARGET_RANGE].copy_from_slice(&candidate.features.0);
-    match profile.profile_id.raw() {
-        1 => features[MEMORY_PROFILE_RANGE.start] = 1.0,
-        2 => features[MEMORY_PROFILE_RANGE.start + 1] = 1.0,
-        3 => features[MEMORY_TERRAIN_VISION_PROFILE_LANE] = 1.0,
-        4 => features[MEMORY_OBJECT_PORT_PROFILE_LANE] = 1.0,
-        _ => return Err(ScaffoldContractError::InvalidMemoryQuery),
-    };
+    features[profile_lane(sensor_profile)] = 1.0;
     CandidateMemoryQueryV2::try_new(EncodedCandidateMemoryQueryV2 {
         organism_id,
         tick,
@@ -546,12 +542,22 @@ fn write_mean_max(output: &mut [f32], values: &[f32]) {
     output[1] = values.iter().copied().fold(0.0, f32::max);
 }
 
+fn profile_lane(profile: SensorProfile) -> usize {
+    match profile {
+        SensorProfile::PrivilegedAffordanceV1 => MEMORY_PROFILE_RANGE.start,
+        SensorProfile::GroundedObjectSlotsV1 => MEMORY_PROFILE_RANGE.start + 1,
+        SensorProfile::GroundedTerrainVisionV1 => MEMORY_TERRAIN_VISION_PROFILE_LANE,
+        SensorProfile::GroundedTerrainObjectPortsV2 => MEMORY_OBJECT_PORT_PROFILE_LANE,
+        SensorProfile::GroundedTerrainMotionV3 => MEMORY_TERRAIN_MOTION_PROFILE_LANE,
+    }
+}
+
 fn validate_query_fields(query: &CandidateMemoryQueryV2) -> Result<(), ScaffoldContractError> {
     ensure_current_version(SchemaKind::MemoryQuery, query.schema_version)
         .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
     MemoryQueryVersion::try_from_raw(query.schema_version)?;
     query.organism_id.validate().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    query.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    let sensor_profile = query.profile.profile().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
     query.action_id.validate().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
     if !query.action_family.is_compatible_with(query.action_kind) {
         return Err(ScaffoldContractError::InvalidMemoryQuery);
@@ -577,28 +583,14 @@ fn validate_query_fields(query: &CandidateMemoryQueryV2) -> Result<(), ScaffoldC
         }
     }
     require_exact_one_hot(&query.features[MEMORY_ACTION_FAMILY_RANGE], usize::from(query.action_family.raw()))?;
-    if matches!(query.profile.profile_id.raw(), 3 | 4) {
-        let is_new = query.profile.profile_id.raw() == 4;
-        return if query.features[MEMORY_PROFILE_RANGE].iter().all(|value| *value == 0.0)
-            && query.features[MEMORY_TERRAIN_VISION_PROFILE_LANE] == f32::from(!is_new)
-            && query.features[MEMORY_OBJECT_PORT_PROFILE_LANE] == f32::from(is_new)
-        {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidMemoryQuery)
-        };
+    // Lane 83 is Look, between the two original profiles and terrain profiles.
+    let expected = profile_lane(sensor_profile);
+    for lane in MEMORY_PROFILE_RANGE.chain(MEMORY_TERRAIN_VISION_PROFILE_LANE..=MEMORY_TERRAIN_MOTION_PROFILE_LANE) {
+        if query.features[lane] != f32::from(lane == expected) {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
     }
-    if query.features[MEMORY_OBJECT_PORT_PROFILE_LANE] != 0.0
-        || query.features[MEMORY_TERRAIN_VISION_PROFILE_LANE] != 0.0
-    {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    let profile_index = match query.profile.profile_id.raw() {
-        1 => 0,
-        2 => 1,
-        _ => return Err(ScaffoldContractError::InvalidMemoryQuery),
-    };
-    require_exact_one_hot(&query.features[MEMORY_PROFILE_RANGE], profile_index)
+    Ok(())
 }
 
 fn require_exact_one_hot(values: &[f32], expected: usize) -> Result<(), ScaffoldContractError> {

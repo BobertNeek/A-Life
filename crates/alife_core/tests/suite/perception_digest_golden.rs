@@ -237,6 +237,31 @@ fn perception_digest_golden_vectors_are_stable() {
 
 #[test]
 fn digest_enum_raw_mappings_are_stable_and_reject_unknown_values() {
+    for (index, (profile, label)) in [
+        (SensorProfile::PrivilegedAffordanceV1, "PrivilegedAffordanceV1"),
+        (SensorProfile::GroundedObjectSlotsV1, "GroundedObjectSlotsV1"),
+        (SensorProfile::GroundedTerrainVisionV1, "GroundedTerrainVisionV1"),
+        (SensorProfile::GroundedTerrainObjectPortsV2, "GroundedTerrainObjectPortsV2"),
+        (SensorProfile::GroundedTerrainMotionV3, "GroundedTerrainMotionV3"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let raw = index as u16 + 1;
+        assert_eq!(profile.raw(), raw);
+        assert_eq!(SensorProfile::try_from_raw(raw).unwrap(), profile);
+        assert_eq!(serde_json::to_value(profile).unwrap(), label);
+        let wire = (index as u32).to_le_bytes();
+        let cfg = bincode::config::legacy();
+        assert_eq!(bincode::serde::encode_to_vec(profile, cfg).unwrap(), wire);
+        assert_eq!(bincode::serde::decode_from_slice::<SensorProfile, _>(&wire, cfg).unwrap(), (profile, 4));
+    }
+    assert_eq!(SensorProfile::default(), SensorProfile::PrivilegedAffordanceV1);
+    assert!(SensorProfile::try_from_raw(0).is_err());
+    assert!(SensorProfile::try_from_raw(6).is_err());
+    assert!(
+        bincode::serde::decode_from_slice::<SensorProfile, _>(&5_u32.to_le_bytes(), bincode::config::legacy()).is_err()
+    );
     let kinds = [
         ActionKind::Idle,
         ActionKind::Hold,

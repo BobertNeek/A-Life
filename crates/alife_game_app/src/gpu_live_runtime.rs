@@ -5771,7 +5771,7 @@ impl GpuLiveBrainRuntime {
     /// Explicit lessons attempt hints rather than the training dropout ablation.
     #[cfg(feature = "foundation-training")]
     pub(crate) fn require_foundation_rich_information(&mut self) -> Result<(), GameAppShellError> {
-        if self.sensor_profile != SensorProfile::GroundedTerrainVisionV1 {
+        if !self.sensor_profile.uses_terrain_vision_v1_layout() {
             return Err(GameAppShellError::InvalidProductionFrontend {
                 message: "rich-information lesson requires grounded natural senses".into(),
             });

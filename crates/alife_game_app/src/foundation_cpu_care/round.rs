@@ -245,7 +245,7 @@ fn source_handoff(previous: &Path) -> Result<FoundationTrainingHandoffV1> {
 fn capture(src: &FoundationTrainingHandoffV1, spec: &CpuCareRoundSpecV1) -> Result<CpuCollectionSnapshotV1> {
     let adm = src.clone().admit()?;
     let trainer = CpuFoundationTrainer::from_checkpoint(adm.phenotype, adm.foundation, adm.actor)?;
-    let grounded = trainer.phenotype().sensor_profile() == SensorProfile::GroundedTerrainVisionV1;
+    let grounded = trainer.phenotype().sensor_profile().uses_terrain_vision_v1_layout();
     ok(grounded, "care round requires grounded natural-senses")?;
     let value = CpuValueHead::from_checkpoint(adm.value)?;
     let next = src.policy_version.checked_add(1).ok_or("policy version overflow")?;

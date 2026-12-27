@@ -872,7 +872,7 @@ impl FoundationWeightAsset {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n512-v1-grounded.alife-foundation"
             )),
-            SensorProfile::GroundedTerrainObjectPortsV2 => {
+            SensorProfile::GroundedTerrainObjectPortsV2 | SensorProfile::GroundedTerrainMotionV3 => {
                 return Err(ScaffoldContractError::SensorProfileMismatch);
             }
         };
@@ -888,7 +888,7 @@ impl FoundationWeightAsset {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../assets/brain_foundations/n2048-v1-grounded.alife-foundation"
             )),
-            SensorProfile::GroundedTerrainObjectPortsV2 => {
+            SensorProfile::GroundedTerrainObjectPortsV2 | SensorProfile::GroundedTerrainMotionV3 => {
                 return Err(ScaffoldContractError::SensorProfileMismatch);
             }
         };

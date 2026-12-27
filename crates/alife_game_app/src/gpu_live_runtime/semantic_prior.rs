@@ -528,7 +528,7 @@ impl RuntimeSemanticPrior {
         if self.lives.get(&id.raw()).is_some_and(|l| l.suspended_resume.is_some()) {
             return Ok(draft);
         }
-        if draft.sensor_profile() != alife_core::SensorProfile::GroundedTerrainVisionV1 {
+        if !draft.sensor_profile().uses_terrain_vision_v1_layout() {
             self.lives.entry(id.raw()).or_default().input_status = PriorInputStatus::UnsupportedProfile;
             return Ok(draft);
         }

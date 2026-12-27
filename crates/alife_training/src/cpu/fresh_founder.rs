@@ -5,9 +5,7 @@ use crate::{
     native_receipt::sha256, resolve_isolated_training_output, AdamWConfig, FoundationTrainingBackendV1,
     FoundationTrainingHandoffV1, PpoValueHeadCheckpoint, StageTrainableMask,
 };
-use alife_core::{
-    BrainCapacityClass, FoundationWeightAsset, PhenotypeCompiler, SensorProfile, Tick, TrainingStageManifest,
-};
+use alife_core::{BrainCapacityClass, FoundationWeightAsset, PhenotypeCompiler, Tick, TrainingStageManifest};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -23,7 +21,7 @@ const PHASE: &str = "complete-fresh-cohort-cpu";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn construct(seed: u64, asset: &FoundationWeightAsset) -> Result<FoundationTrainingHandoffV1> {
-    if asset.manifest().sensor_profile() != SensorProfile::GroundedTerrainVisionV1
+    if !asset.manifest().sensor_profile().uses_terrain_vision_v1_layout()
         || asset.manifest().training_stage() != TrainingStageManifest::bootstrap()
     {
         return Err("untrained care founder requires the native bootstrap terrain asset".into());
@@ -78,7 +76,7 @@ fn receipt(seed: u64, handoff: &FoundationTrainingHandoffV1, pins: &BTreeMap<Str
         "critic_policy_binding":"initialized-at-version-1; no optimizer update",
         "biological_objective_version":2,"critic_objective_version":1,"objective_state_reset":false,
         "seed":seed,"founder_seed_base":seed,"new_asset_digest":digest,
-        "sensor_profile":SensorProfile::GroundedTerrainVisionV1,
+        "sensor_profile":asset.manifest().sensor_profile(),
         "world_steps":0,"canonical_valid_decisions":0,"training_rows":0,
         "actor_optimizer_updates":0,"value_optimizer_updates":0,
         "actor_optimizer_step":0,"value_optimizer_step":0,
