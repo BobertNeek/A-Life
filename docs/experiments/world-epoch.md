@@ -116,6 +116,49 @@ A successful reopen alone establishes serialization integrity. A subsequent
 successful continuation establishes GPU restore and advancement. Neither
 constitutes a bitwise comparison against an uninterrupted future.
 
+## Matched sleep experiment on the T4
+
+The default scheduler and the experimental Rest rule each ran on public seeds
+21419, 53047 and 240910 for 18,000 uninterrupted ticks. Each world started
+with the same four certified R86 founders, inherited chemistry, active ageing
+and normal mutations. Neither players nor teachers participated. The two
+conditions shared the same checkpoint schedule and waited for publication
+before resuming the world clock. Only the sleep-entry rule differed.
+
+| At tick 18,000 across three worlds | Matched control | Rest onset v1 |
+| --- | ---: | ---: |
+| Living creatures | 72 | 72 |
+| Hatches / deaths | 60 / 0 | 60 / 0 |
+| Creatures with a completed neural sleep cycle | 0 | 71 |
+| Completed neural sleep cycles | 0 | 215 |
+| Nonzero lifetime weights | 0 | 1,997,936 |
+| Acquired connections still present | 0 | 197 |
+| Bites that increased energy | 662 | 682 |
+| Creatures that ate after physical sleep | 68 | 65 |
+| Living creatures with mixed ancestry | 53 | 39 |
+| Elapsed time for three runs | 29.5 min | 227.1 min |
+
+The experimental rule enabled consolidation in all three worlds. The lifetime
+weight count only tells us how many entries were nonzero. A larger number
+does not establish recall, a better food choice or any other learned skill.
+We observed no deaths during this interval. Survival after founder turnover
+needs a longer run. These three pairs also leave the difference in mixed
+ancestry unresolved. The experimental rule stays opt-in.
+
+The GPU ran the production verifier at seven milestones per world, including
+tick zero. Each snapshot reopened successfully. All recorded sealed actions
+matched the GPU receipt counts, with no post-seal failures or premature
+reproductive drive. An independent audit of the retained reports recomputed
+126 BLAKE3 digests and checked 664 observations of residents against their
+learning, structural and asset records. These are repeated observations of
+the same populations. The disposable host retained no complete save after
+verification. The compact reports cannot support a new cold reload.
+
+- Source `cfdab851d57c0b8294b6ad72c30420189bc7457c`, Linux Vulkan, Tesla T4, 8 vCPUs.
+- Executable SHA-256 `d97f5282d05dd141c65993f36751a23c5e0429087035c875b76cc6d13892215e`.
+- Local evidence under `qualia-integration-20261226/colab-cfdab851/` in
+  `sleep-pairs/` and `independent-crosscheck.json`.
+
 ## Ordinary R86 observations on 26 December 2026
 
 On the local RTX 3050, three uninterrupted New Games reached the 24-creature
@@ -177,6 +220,15 @@ its per-life summaries recorded only 865,004 sealed actions. Each founder
 lost the presentation row for its final tick when the runtime removed it
 from the live roster. Preserve the original readings. In particular, the
 recorded bite count cannot rule out an extra bite on a terminal tick.
+
+At tick 48,000 the original run had recorded 32 hatches and 12 deaths.
+All 24 survivors were descendants, including 22 adults. Eighteen
+adults met the review criteria. The archive contains the original save,
+observations, candidate list and run record. All four matched their receipt
+digests. The older observer reported 1,005,161 sealed actions out of
+1,005,169 GPU actions. The eight missing records limit conclusions about
+these final ticks. The job stopped before 72,000 ticks. Its later working
+checkpoint at 51,133 lacks a matching set of observations.
 
 The updated observer retains those final actions through the end of the
 tick and checks the total against GPU authority. New observations also
@@ -268,6 +320,11 @@ The test compares world signatures, cognitive context, GPU receipts and
 learning changes on each tick, then checks the final resident states and
 asset references. Both processes validate the referenced assets.
 
+On the RTX 3050, the build from `07ed21dd` matched all 24 ticks and the
+final resident checkpoints. This comparison excludes the last hardware
+timing sample, which had yet to affect a tick. It tests replay with shared
+timing inputs. Different loads can produce different schedules.
+
 ## Read the evidence
 
 - `plan.json` and `cohort.json` identify the binary and outcomes. Logs keep
@@ -308,6 +365,14 @@ asset references. Both processes validate the referenced assets.
   `last_consolidated_cycle_id` in the exact save, and inspect the active fast and
   lifetime weight banks separately. Resting bodies and fast learning alone cannot
   establish durable consolidation.
+- In the current memory system, `fast_memories` counts the active records
+  used by recall, including records available after sleep and reload.
+  `lifetime_memories` counts a separate collection used by the legacy
+  memory system. A zero there does not mean a creature forgot its experiences.
+  To check specific evidence, follow the record through
+  [compaction and restore](../../crates/alife_core/tests/suite/candidate_memory_retrieval.rs)
+  and test what the creature recalls. The lifetime **weight** bank is
+  a separate measure of neural change.
 - `candidates.json` lists living, mature, post-puberty animals with positive
   health and energy, repeated and post-sleep feeding, a bite in the final
   quarter, measured energy gain or hunger relief, nonzero learning, and no
