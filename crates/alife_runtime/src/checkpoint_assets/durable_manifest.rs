@@ -769,8 +769,11 @@ impl GpuDurableSaveManifest {
     }
 
     pub fn load(&self) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        let bytes = fs::read(&self.save_path)?;
-        let (exact, digest, authority) = match parse_authority_pointer(&bytes)? {
+        self.decode_manifest(&fs::read(&self.save_path)?)
+    }
+
+    fn decode_manifest(&self, bytes: &[u8]) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        let (exact, digest, authority) = match parse_authority_pointer(bytes)? {
             Some(pointer) => {
                 pointer.validate()?;
                 let save = self.read_authority_save(&pointer)?;
@@ -785,13 +788,13 @@ impl GpuDurableSaveManifest {
                 (exact, digest, GpuCheckpointAuthoritySource::GenerationV1(pointer))
             }
             None => {
-                let text = std::str::from_utf8(&bytes)
+                let text = std::str::from_utf8(bytes)
                     .map_err(|_| invalid("legacy GPU checkpoint save must be valid UTF-8 JSON"))?;
                 let save = PortableSaveFile::from_json_str(text)?;
                 save.validate_with_asset_root(&self.asset_root)?;
                 (
                     GpuExactSave::new(save)?,
-                    GpuSaveManifestDigest::for_bytes(&bytes),
+                    GpuSaveManifestDigest::for_bytes(bytes),
                     GpuCheckpointAuthoritySource::LegacyDirectV1,
                 )
             }
@@ -1093,6 +1096,9 @@ impl GpuDurableSaveManifest {
                     &pointer.save.digest,
                     "GPU checkpoint reused authority save artifact mismatch",
                 )?;
+                // A previously valid save can lose a required brain asset
+                // between checkpoints. Never advance its journal in that case.
+                base.save.assets.validate_with_root(&self.asset_root)?;
                 self.read_authority_journal(pointer, &base.exact)?;
                 Ok(())
             },
@@ -1118,19 +1124,18 @@ impl GpuDurableSaveManifest {
             timed(measure, &mut timing.manifest_encode_wall_ns, || encode_authoritative_save(&exact.save, pointer))?;
         timed(measure, &mut timing.manifest_write_wall_ns, || write_atomic_manifest(&self.save_path, &encoded))?;
         let reopen_res = timed(measure, &mut timing.manifest_reload_validation_wall_ns, || {
+            verify_atomic_manifest(&self.save_path, &encoded)?;
             maybe_fail_authority_stage(AUTHORITY_STAGE_REOPEN)?;
             if reload_after_commit {
-                let reopened = self.load()?;
+                // The streamed check established byte equality on the new
+                // file. Reuse those bytes for the full cold validation.
+                let reopened = self.decode_manifest(&encoded)?;
                 bail_if!(
                     reopened.authority.generation() != Some(pointer) || reopened.exact != *exact,
                     invalid("GPU checkpoint exact generation failed reopen validation")
                 );
                 Ok(reopened)
             } else {
-                bail_if!(
-                    !file_equals_bytes(&self.save_path, &encoded)?,
-                    invalid("GPU checkpoint journal publication changed during commit")
-                );
                 Ok(GpuLoadedSaveManifest {
                     exact: Arc::clone(exact),
                     digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
@@ -1157,8 +1162,8 @@ impl GpuDurableSaveManifest {
         prior_public_pointer: Option<&[u8]>,
         prior_generation: Option<u64>,
     ) -> Result<(), GameAppShellError> {
-        // Even if a writer outside this protocol replaced the manifest, never
-        // undo somebody else's successful generation during recovery.
+        // Cooperating writers hold PUBLISH_LOCK. Also reject a different head
+        // if a writer outside that protocol has already replaced the file.
         bail_if!(
             !file_equals_bytes(&self.save_path, attempted)?,
             invalid("GPU checkpoint rollback refused because the public manifest changed")
@@ -1166,12 +1171,9 @@ impl GpuDurableSaveManifest {
         match prior_public_pointer {
             Some(bytes) => {
                 write_atomic_manifest(&self.save_path, bytes)?;
+                verify_atomic_manifest(&self.save_path, bytes)?;
                 bail_if!(
-                    !file_equals_bytes(&self.save_path, bytes)?,
-                    invalid("GPU checkpoint prior authority pointer rollback changed bytes")
-                );
-                bail_if!(
-                    self.load()?.authority_generation() != prior_generation,
+                    self.decode_manifest(bytes)?.authority_generation() != prior_generation,
                     invalid("GPU checkpoint prior authority pointer rollback generation mismatch")
                 );
             }
@@ -1388,14 +1390,21 @@ fn write_atomic_manifest(save_path: &Path, bytes: &[u8]) -> Result<(), GameAppSh
         alife_storage::write_all(&temp, &mut file, bytes)?;
         file.sync_all()?;
         drop(file);
-        atomic_replace(&temp, save_path)?;
-        sync_parent_directory(parent)
+        atomic_replace(&temp, save_path)
     })();
     if let Err(e) = write_res {
         let _ = alife_storage::remove_file(&temp);
         return Err(e.into());
     }
-    bail_if!(fs::read(save_path)? != bytes, invalid("atomic GPU checkpoint publication digest mismatch"));
+    Ok(())
+}
+
+// The rename has already succeeded here, so directory sync or read errors
+// must enter the same recovery path as any other failed reopen.
+fn verify_atomic_manifest(save_path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
+    let parent = save_path.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
+    sync_parent_directory(parent)?;
+    bail_if!(!file_equals_bytes(save_path, bytes)?, invalid("atomic GPU checkpoint publication digest mismatch"));
     Ok(())
 }
 
@@ -1583,6 +1592,24 @@ mod tests {
         assert!(!newer.same_exact_save(&base));
         assert_eq!(durable.load().unwrap(), newer);
         assert_eq!(durable.read_authority_save(earlier).unwrap(), base.save);
+        let journal = GpuSleepTransactionJournalV2::empty(&newer).unwrap();
+        let previous = fs::read(durable.save_path()).unwrap();
+        let required = root.join(&earlier.save.file_name);
+        let valid = fs::read(&required).unwrap();
+        for missing in [false, true] {
+            if missing {
+                alife_storage::remove_file(&required).unwrap();
+            } else {
+                let mut changed = valid.clone();
+                changed[0] ^= 1;
+                fs::write(&required, changed).unwrap();
+            }
+            assert!(durable.publish_sleep_transaction_journal(&newer, &journal).is_err());
+            assert_eq!(fs::read(durable.save_path()).unwrap(), previous);
+            fs::write(&required, &valid).unwrap();
+            assert_eq!(durable.load().unwrap(), newer);
+        }
+        durable.publish_sleep_transaction_journal(&newer, &journal).unwrap();
         assert_eq!(
             durable.load_sleep_transaction_journal(&base).unwrap(),
             GpuSleepTransactionJournalV2::empty(&base).unwrap()
